@@ -373,8 +373,7 @@ function compileIn(reading: Reading): CompiledIntakeTiming | IntakeTimingRefusal
 	const named = new Uint8Array(tokens.length);
 	for (const mention of [...workflows, ...mentions]) named.fill(1, mention.first, mention.last);
 
-	const vocabulary =
-		watch === "ci" ? eventVocabulary(language) : watch === "github" ? githubVocabulary(language) : language.fillers;
+	const vocabulary = watch === undefined ? language.fillers : watchVocabulary(language, watch);
 	const unread: Token[] = [];
 	for (let index = span.first; index < span.last; ) {
 		if (covered[index] || tail[index] || named[index] || within(index, instruction)) {
@@ -634,8 +633,7 @@ function modifierSentence(
 ): TokenSpan | undefined {
 	const timed = new Set(constructs.map((construct) => tokens[construct.start]!.sentence));
 	if (watch) for (const token of tokens) if (watchWordsOf(language, watch).has(token.text)) timed.add(token.sentence);
-	const vocabulary =
-		watch === "ci" ? eventVocabulary(language) : watch === "github" ? githubVocabulary(language) : language.fillers;
+	const vocabulary = watch === undefined ? language.fillers : watchVocabulary(language, watch);
 	for (const sentence of timed) {
 		if (excerpts.has(sentence)) continue;
 		const first = tokens.findIndex((token) => token.sentence === sentence);
@@ -1214,62 +1212,53 @@ function readsCi(language: Language, tokens: readonly Token[], span: TokenSpan):
 }
 
 const eventVocabularies = new Map<Language, readonly string[]>();
-
-/** Everything a CI watch's excerpt may hold besides constructs: fillers, subjects, outcomes and lifetime words. */
-function eventVocabulary(language: Language): readonly string[] {
-	let vocabulary = eventVocabularies.get(language);
-	if (!vocabulary) {
-		vocabulary = [
-			...language.fillers,
-			...language.eventFillers,
-			...language.ciSubjects,
-			...Object.values(language.outcomes).flat(),
-			...language.nextWords,
-			...language.ifWords,
-		];
-		eventVocabularies.set(language, vocabulary);
-	}
-	return vocabulary;
-}
-
 const githubVocabularies = new Map<Language, readonly string[]>();
 
 /**
- * Everything a GitHub watch's excerpt may hold besides constructs and typed names: fillers, its subjects, occurrence
- * words, own-pull-request and branch words, and lifetime words. Kept apart from a CI watch's.
+ * Watch fillers, subjects, outcomes or occurrences, and lifetime words outside constructs and typed names.
+ * Each source keeps its own vocabulary, so a CI excerpt cannot borrow GitHub words or vice versa.
  */
-function githubVocabulary(language: Language): readonly string[] {
-	let vocabulary = githubVocabularies.get(language);
+function watchVocabulary(language: Language, watch: "ci" | "github"): readonly string[] {
+	const cache = watch === "ci" ? eventVocabularies : githubVocabularies;
+	let vocabulary = cache.get(language);
 	if (!vocabulary) {
 		vocabulary = [
 			...language.fillers,
 			...language.eventFillers,
-			...language.githubFillers,
-			...language.githubSubjects,
-			...language.githubKinds.map(([phrase]) => phrase),
-			...language.githubOwn,
-			...language.githubBranchWords,
+			...(watch === "ci"
+				? [...language.ciSubjects, ...Object.values(language.outcomes).flat()]
+				: [
+						...language.githubFillers,
+						...language.githubSubjects,
+						...language.githubKinds.map(([phrase]) => phrase),
+						...language.githubOwn,
+						...language.githubBranchWords,
+					]),
 			...language.nextWords,
 			...language.ifWords,
 		];
-		githubVocabularies.set(language, vocabulary);
+		cache.set(language, vocabulary);
 	}
 	return vocabulary;
 }
 
 const githubWordSets = new Map<Language, ReadonlySet<string>>();
+const eventWordSets = new Map<Language, ReadonlySet<string>>();
 
 /** The single words that carry a watch of either source, for stray and modifier sentences. */
 function watchWordsOf(language: Language, watch: "ci" | "github"): ReadonlySet<string> {
-	if (watch === "ci") return eventWords(language);
-	let words = githubWordSets.get(language);
+	const cache = watch === "ci" ? eventWordSets : githubWordSets;
+	let words = cache.get(language);
 	if (!words) {
 		words = new Set(
-			[...language.githubSubjects, ...language.githubKinds.map(([phrase]) => phrase), ...language.nextWords].filter(
-				(phrase) => !phrase.includes(" "),
-			),
+			[
+				...(watch === "ci"
+					? [...language.ciSubjects, ...Object.values(language.outcomes).flat()]
+					: [...language.githubSubjects, ...language.githubKinds.map(([phrase]) => phrase)]),
+				...language.nextWords,
+			].filter((phrase) => !phrase.includes(" ")),
 		);
-		githubWordSets.set(language, words);
+		cache.set(language, words);
 	}
 	return words;
 }
@@ -1289,22 +1278,6 @@ function readsGithub(language: Language, text: string, tokens: readonly Token[],
 					text.charAt(token.start - 1) === "@",
 			);
 	return subject && language.githubKinds.some(([phrase]) => spanHas(tokens, span, phrase));
-}
-
-const eventWordSets = new Map<Language, ReadonlySet<string>>();
-
-/** Single words that carry a CI watch: its subjects, outcomes and lifetime words. */
-function eventWords(language: Language): ReadonlySet<string> {
-	let words = eventWordSets.get(language);
-	if (!words) {
-		words = new Set(
-			[...language.ciSubjects, ...Object.values(language.outcomes).flat(), ...language.nextWords].filter(
-				(phrase) => !phrase.includes(" "),
-			),
-		);
-		eventWordSets.set(language, words);
-	}
-	return words;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1405,12 +1378,7 @@ class TokenReader {
 
 	/** The longest listed phrase starting at `index`, with its value. */
 	entry<T>(index: number, entries: readonly (readonly [string, T])[]): readonly [number, T] | undefined {
-		let best: readonly [number, T] | undefined;
-		for (const [phrase, value] of entries) {
-			const end = this.phrase(index, [phrase]);
-			if (end !== undefined && (best === undefined || end > best[0])) best = [end, value];
-		}
-		return best;
+		return longestEntry(this.tokens, index, this.end, entries);
 	}
 
 	/** Skips up to two listed connector words. */

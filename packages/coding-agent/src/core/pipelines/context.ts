@@ -1,4 +1,5 @@
 import { isAbsolute, join, normalize, resolve } from "node:path";
+import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
 import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { readFilePrefixSync } from "../util/bounded-file.ts";
 import {
@@ -13,8 +14,6 @@ import {
 	type PipelineRun,
 	type PipelineStage,
 } from "./types.ts";
-
-const CHARS_PER_TOKEN = 4;
 
 function resolveUnder(baseDir: string, sandboxRoot: string, rawPath: string): string | undefined {
 	const trimmed = rawPath.trim();
@@ -113,7 +112,7 @@ export function assembleStageContext(
 		stageId: currentStage.id,
 		layers,
 		text,
-		tokenEstimate: Math.ceil(text.length / CHARS_PER_TOKEN),
+		tokenEstimate: estimateStringTokens(text),
 		contextMode,
 	};
 }

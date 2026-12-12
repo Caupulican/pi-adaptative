@@ -1,11 +1,17 @@
 /**
  * Expert Capacity Service.
  * Tracks concurrent active worker slots and leases per expert, model, provider, and local runtime.
- * Implements COST_LOAD_LOCALITY.md, schemas/expert-capacity-lease.schema.json, and HM11-030..035.
+ * Implements COST_LOAD_LOCALITY.md, the expert capacity lease contract, and HM11-030..035.
  */
 
 import { randomUUID } from "node:crypto";
-import type { ExpertBinding, ExpertCapacityLease, WorkerCapabilityRequest } from "./contracts.ts";
+import { Value } from "typebox/value";
+import {
+	type ExpertBinding,
+	type ExpertCapacityLease,
+	expertCapacityLeaseSchema,
+	type WorkerCapabilityRequest,
+} from "./contracts.ts";
 import { loadJsonArraySync, persistJsonArraySync } from "./outcome-store.ts";
 
 export interface CapacityLimits {
@@ -48,16 +54,9 @@ export class ExpertCapacityService {
 		this.defaultTtlMs = limits?.defaultTtlMs ?? 300_000; // 5 minutes
 		this.filePath = filePath;
 
-		for (const lease of loadJsonArraySync<ExpertCapacityLease>(filePath)) {
-			if (
-				!lease ||
-				typeof lease.lease_id !== "string" ||
-				!lease.lease_id ||
-				!Number.isSafeInteger(lease.fencing_token) ||
-				lease.fencing_token < 1 ||
-				!Number.isFinite(Date.parse(lease.expires_at))
-			)
-				continue;
+		for (const lease of loadJsonArraySync<unknown>(filePath)) {
+			if (!Value.Check(expertCapacityLeaseSchema, lease) || !Number.isFinite(Date.parse(lease.expires_at))) continue;
+
 			this.activeLeases.set(lease.lease_id, lease);
 			this.fencingCounter = Math.max(this.fencingCounter, lease.fencing_token);
 		}

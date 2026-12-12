@@ -1,39 +1,18 @@
-/**
- * Objective Repair Work Generation and Validation.
- * Conforms to schemas/repair-work.schema.json.
- */
-
+/** Converts failed completion gates into validated work with a concrete proof requirement. */
 import { randomUUID } from "node:crypto";
+import type { Static } from "typebox";
+import { Value } from "typebox/value";
+import { objectiveWorkError, repairWorkSchema } from "./schemas/objective-work.ts";
 
-export const REPAIR_WORK_SCHEMA_VERSION = "1.0" as const;
+export const REPAIR_WORK_SCHEMA_VERSION = repairWorkSchema.properties.schema_version.const;
+export interface RepairWork extends Readonly<Static<typeof repairWorkSchema>> {}
+export type RepairWorkClass = RepairWork["recommended_work_class"];
 
 export interface FailedGateRecord {
 	readonly gate_id?: string;
 	readonly id?: string;
 	readonly reason?: string;
 	readonly required_next_proof?: string;
-}
-
-export type RepairWorkClass =
-	| "retrieve"
-	| "investigate"
-	| "implement"
-	| "deterministic_test"
-	| "verify"
-	| "review"
-	| "replan";
-
-export interface RepairWork {
-	readonly schema_version: typeof REPAIR_WORK_SCHEMA_VERSION;
-	readonly repair_id: string;
-	readonly objective_id: string;
-	readonly failed_gate_id: string;
-	readonly reason: string;
-	readonly required_next_proof: string;
-	readonly recommended_work_class: RepairWorkClass;
-	readonly acceptance_criterion_ids?: readonly string[];
-	readonly prior_failed_strategy_fingerprints?: readonly string[];
-	readonly independent_worker_required?: boolean;
 }
 
 export class RepairWorkValidationError extends Error {
@@ -43,57 +22,9 @@ export class RepairWorkValidationError extends Error {
 	}
 }
 
-/**
- * Validates a RepairWork object against schemas/repair-work.schema.json.
- */
 export function validateRepairWork(value: unknown): asserts value is RepairWork {
-	if (!value || typeof value !== "object") {
-		throw new RepairWorkValidationError("RepairWork must be a non-null object.");
-	}
-
-	const work = value as Record<string, unknown>;
-
-	if (work.schema_version !== REPAIR_WORK_SCHEMA_VERSION) {
-		throw new RepairWorkValidationError(
-			`Invalid schema_version '${String(work.schema_version)}', expected '${REPAIR_WORK_SCHEMA_VERSION}'.`,
-		);
-	}
-
-	if (typeof work.repair_id !== "string" || !work.repair_id.trim()) {
-		throw new RepairWorkValidationError("repair_id must be a non-empty string.");
-	}
-
-	if (typeof work.objective_id !== "string" || !work.objective_id.trim()) {
-		throw new RepairWorkValidationError("objective_id must be a non-empty string.");
-	}
-
-	if (typeof work.failed_gate_id !== "string" || !work.failed_gate_id.trim()) {
-		throw new RepairWorkValidationError("failed_gate_id must be a non-empty string.");
-	}
-
-	if (typeof work.reason !== "string" || !work.reason.trim()) {
-		throw new RepairWorkValidationError("reason must be a non-empty string.");
-	}
-
-	if (typeof work.required_next_proof !== "string" || !work.required_next_proof.trim()) {
-		throw new RepairWorkValidationError("required_next_proof must be a non-empty string.");
-	}
-
-	const validClasses: ReadonlySet<RepairWorkClass> = new Set([
-		"retrieve",
-		"investigate",
-		"implement",
-		"deterministic_test",
-		"verify",
-		"review",
-		"replan",
-	]);
-	if (
-		typeof work.recommended_work_class !== "string" ||
-		!validClasses.has(work.recommended_work_class as RepairWorkClass)
-	) {
-		throw new RepairWorkValidationError(`Invalid recommended_work_class '${String(work.recommended_work_class)}'.`);
-	}
+	const error = objectiveWorkError(repairWorkSchema, value);
+	if (error) throw new RepairWorkValidationError(error);
 }
 
 /**
@@ -115,9 +46,8 @@ export function completionFailuresToRepairWork(
 	return failedGates.map((gate) => {
 		const gateId = gate.gate_id ?? gate.id ?? "unknown_gate";
 		const reason = gate.reason || "Completion gate validation failed.";
-		let recommendedClass: RepairWorkClass = "implement";
-		let requiredNextProof =
-			gate.required_next_proof || "Address gate failure and provide passing verification evidence.";
+		let recommendedClass: RepairWorkClass;
+		let requiredNextProof: string;
 		let independentWorkerRequired = false;
 
 		switch (gateId) {
@@ -146,7 +76,9 @@ export function completionFailuresToRepairWork(
 				break;
 			default:
 				recommendedClass = "implement";
-				requiredNextProof = `Provide concrete proof resolving failure in ${gateId}: ${reason}`;
+				requiredNextProof = Value.Check(repairWorkSchema.properties.required_next_proof, gate.required_next_proof)
+					? gate.required_next_proof
+					: `Provide concrete proof resolving failure in ${gateId}: ${reason}`;
 				break;
 		}
 

@@ -31,8 +31,6 @@ interface WorkerReplyRoutingPort {
 	readonly options: WorkerReplyRoutingOptions;
 	readonly sessionRootAddress: string;
 	readonly sessionRootMailbox: SessionRootMailbox;
-	readonly sessionRootReconciliationFailures: Map<string, string>;
-	readonly workerReplyReconciliationFailures: Map<string, string>;
 	readonly transcript: WorkerControlTranscript;
 	readonly getMailbox: (agentId: string) => WorkerAgentMailbox;
 	readonly requireKnownAgent: (agentId: string) => AgentBindingContract;
@@ -44,9 +42,11 @@ interface WorkerReplyRoutingPort {
 	readonly replyReconciliationAgents: () => AgentBindingContract[];
 }
 
-/** Routes worker replies and reconciles their source-side acknowledgements; the coordinator owns the maps and admission it passes in. */
+/** Routes worker replies and reconciles their source-side acknowledgements; each destination has its own warning bound. */
 export class WorkerReplyRouting {
 	private readonly port: WorkerReplyRoutingPort;
+	private readonly rootFailures = new Map<string, string>();
+	private readonly workerFailures = new Map<string, string>();
 
 	constructor(port: WorkerReplyRoutingPort) {
 		this.port = port;
@@ -308,12 +308,9 @@ export class WorkerReplyRouting {
 		let replies: SessionRootReply[];
 		try {
 			replies = this.port.sessionRootMailbox.retainedReplies();
-			this.port.sessionRootReconciliationFailures.delete("session-root-mailbox");
+			this.rootFailures.delete("session-root-mailbox");
 		} catch (error) {
-			this.recordSessionRootReconciliationFailure(
-				"session-root-mailbox",
-				error instanceof Error ? error.message : String(error),
-			);
+			this.recordReconciliationFailure("root", "session-root-mailbox", error);
 			return;
 		}
 		for (const reply of replies) {
@@ -327,7 +324,7 @@ export class WorkerReplyRouting {
 			const source = this.port.options.getLifecycle().getAgent(reply.sourceAgentId);
 			if (!source) {
 				if (reply.sourceReconciledAt) {
-					this.port.sessionRootReconciliationFailures.delete(reply.messageId);
+					this.rootFailures.delete(reply.messageId);
 					return;
 				}
 				throw new Error(`Unknown logical worker agent '${reply.sourceAgentId}'.`);
@@ -337,7 +334,7 @@ export class WorkerReplyRouting {
 			if (!request) {
 				if (reply.sourceReconciledAt) {
 					this.releaseSessionRootSourceReceiptBestEffort(reply.messageId);
-					this.port.sessionRootReconciliationFailures.delete(reply.messageId);
+					this.rootFailures.delete(reply.messageId);
 					return;
 				}
 				throw new Error("Session root reply source request is missing before reconciliation.");
@@ -361,7 +358,7 @@ export class WorkerReplyRouting {
 					);
 				}
 				this.releaseSessionRootSourceReceiptBestEffort(reply.messageId);
-				this.port.sessionRootReconciliationFailures.delete(reply.messageId);
+				this.rootFailures.delete(reply.messageId);
 				return;
 			}
 			if (request.repliedAt === undefined) {
@@ -382,41 +379,36 @@ export class WorkerReplyRouting {
 				}
 			}
 			this.releaseSessionRootSourceReceiptBestEffort(reply.messageId);
-			this.port.sessionRootReconciliationFailures.delete(reply.messageId);
+			this.rootFailures.delete(reply.messageId);
 		} catch (error) {
-			this.recordSessionRootReconciliationFailure(
-				reply.messageId,
-				error instanceof Error ? error.message : String(error),
-			);
+			this.recordReconciliationFailure("root", reply.messageId, error);
 		}
 	}
 
-	private recordSessionRootReconciliationFailure(messageId: string, reason: string): void {
-		if (this.port.sessionRootReconciliationFailures.get(messageId) === reason) return;
-		if (
-			!this.port.sessionRootReconciliationFailures.has(messageId) &&
-			this.port.sessionRootReconciliationFailures.size >= 128
-		) {
-			const oldest = this.port.sessionRootReconciliationFailures.keys().next().value;
-			if (oldest) this.port.sessionRootReconciliationFailures.delete(oldest);
+	private recordReconciliationFailure(destination: "root" | "worker", key: string, error: unknown): void {
+		const failures = destination === "root" ? this.rootFailures : this.workerFailures;
+		const reason = error instanceof Error ? error.message : String(error);
+		if (failures.get(key) === reason) return;
+		if (!failures.has(key) && failures.size >= 128) {
+			const oldest = failures.keys().next().value;
+			if (oldest) failures.delete(oldest);
 		}
-		this.port.sessionRootReconciliationFailures.set(messageId, reason);
+		failures.set(key, reason);
+		const label =
+			destination === "root" ? "Session root reply reconciliation" : "Worker reply acknowledgement recovery";
 		try {
-			this.port.options.warn?.(`Session root reply reconciliation failed for ${messageId}: ${reason}`);
+			this.port.options.warn?.(`${label} failed for ${key}: ${reason}`);
 		} catch {
-			// Diagnostics are bounded observers; durable mailboxes remain authoritative.
+			// Diagnostic failures never interfere with durable acknowledgements.
 		}
 	}
 
 	private releaseSessionRootSourceReceiptBestEffort(messageId: string): void {
 		try {
 			this.port.sessionRootMailbox.releaseSourceReplayReceipt(messageId);
-			this.port.sessionRootReconciliationFailures.delete(`receipt:${messageId}`);
+			this.rootFailures.delete(`receipt:${messageId}`);
 		} catch (error) {
-			this.recordSessionRootReconciliationFailure(
-				`receipt:${messageId}`,
-				error instanceof Error ? error.message : String(error),
-			);
+			this.recordReconciliationFailure("root", `receipt:${messageId}`, error);
 		}
 	}
 
@@ -427,12 +419,9 @@ export class WorkerReplyRouting {
 	reconcileWorkerReplyOutboxesBestEffort(): void {
 		try {
 			this.reconcileWorkerReplyOutboxes(this.port.replyReconciliationAgents());
-			this.port.workerReplyReconciliationFailures.delete("worker-reply-outbox-snapshot");
+			this.workerFailures.delete("worker-reply-outbox-snapshot");
 		} catch (error) {
-			this.recordWorkerReplyReconciliationFailure(
-				"worker-reply-outbox-snapshot",
-				error instanceof Error ? error.message : String(error),
-			);
+			this.recordReconciliationFailure("worker", "worker-reply-outbox-snapshot", error);
 		}
 	}
 
@@ -441,12 +430,9 @@ export class WorkerReplyRouting {
 		let acknowledgements: ReturnType<WorkerAgentMailbox["listReplyAcknowledgements"]>;
 		try {
 			acknowledgements = sourceMailbox.listReplyAcknowledgements();
-			this.port.workerReplyReconciliationFailures.delete(`source:${source.agentId}`);
+			this.workerFailures.delete(`source:${source.agentId}`);
 		} catch (error) {
-			this.recordWorkerReplyReconciliationFailure(
-				`source:${source.agentId}`,
-				error instanceof Error ? error.message : String(error),
-			);
+			this.recordReconciliationFailure("worker", `source:${source.agentId}`, error);
 			return;
 		}
 		for (const acknowledgement of acknowledgements) {
@@ -464,17 +450,14 @@ export class WorkerReplyRouting {
 					acknowledgement.replyContent,
 					acknowledgement.acknowledgementId,
 				);
-				this.port.workerReplyReconciliationFailures.delete(failureKey);
+				this.workerFailures.delete(failureKey);
 			} catch (error) {
 				if (error instanceof WorkerControlDeadLetteredError) {
 					// Already settled at the routing step; the obligation is closed, not a recurring failure.
-					this.port.workerReplyReconciliationFailures.delete(failureKey);
+					this.workerFailures.delete(failureKey);
 					continue;
 				}
-				this.recordWorkerReplyReconciliationFailure(
-					failureKey,
-					error instanceof Error ? error.message : String(error),
-				);
+				this.recordReconciliationFailure("worker", failureKey, error);
 			}
 		}
 	}
@@ -510,23 +493,6 @@ export class WorkerReplyRouting {
 		});
 		this.port.notifyStateChangedBestEffort();
 		throw cause;
-	}
-
-	private recordWorkerReplyReconciliationFailure(failureKey: string, reason: string): void {
-		if (this.port.workerReplyReconciliationFailures.get(failureKey) === reason) return;
-		if (
-			!this.port.workerReplyReconciliationFailures.has(failureKey) &&
-			this.port.workerReplyReconciliationFailures.size >= 128
-		) {
-			const oldest = this.port.workerReplyReconciliationFailures.keys().next().value;
-			if (oldest) this.port.workerReplyReconciliationFailures.delete(oldest);
-		}
-		this.port.workerReplyReconciliationFailures.set(failureKey, reason);
-		try {
-			this.port.options.warn?.(`Worker reply acknowledgement recovery failed for ${failureKey}: ${reason}`);
-		} catch {
-			// Diagnostics are bounded observers; durable acknowledgement evidence remains authoritative.
-		}
 	}
 
 	reconcileCompletedWorkerReplyAcknowledgement(

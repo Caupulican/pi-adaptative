@@ -1,11 +1,4 @@
-/**
- * Pure, provider-free context contracts.
- *
- * These types describe the curated working state the prompt builder will eventually
- * consume, distinct from the immutable session transcript. Adding this module makes no
- * behavior change: nothing here is wired into prompt construction yet.
- */
-
+/** Context audit and memory records describe the working set independently of the transcript. */
 export type ContextItemKind =
 	| "user_instruction"
 	| "approval"
@@ -111,25 +104,6 @@ export const HARD_RETAINED_CONTEXT_KINDS: ReadonlySet<ContextItemKind> = new Set
 	"safety_constraint",
 ]);
 
-const NO_TOKENIZER_CHARS_PER_TOKEN = 4;
-
 export function estimateLineCount(text: string): number {
 	return text.length === 0 ? 0 : text.split("\n").length;
-}
-
-/**
- * No-tokenizer sizing rule from policy-engine-spec.md: estimatedTokens = ceil(chars / 4).
- * Calibrate against provider-reported usage post-call; never treat this as semantic criticality.
- */
-export function estimateTokensFromChars(charCount: number): number {
-	return Math.ceil(Math.max(0, charCount) / NO_TOKENIZER_CHARS_PER_TOKEN);
-}
-
-/** The most characters whose estimated token count stays within `tokens` (the inverse of {@link estimateTokensFromChars}). */
-export function charsWithinEstimatedTokens(tokens: number): number {
-	return Math.max(0, Math.floor(tokens)) * NO_TOKENIZER_CHARS_PER_TOKEN;
-}
-
-export function estimateTokensFromText(text: string): number {
-	return estimateTokensFromChars(text.length);
 }

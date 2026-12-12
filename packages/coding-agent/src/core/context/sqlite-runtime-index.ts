@@ -1,40 +1,13 @@
+/** Persist path aliases and their scan cursor. Opening older session indexes preserves all existing tables. */
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ContextStore } from "./context-store.ts";
-import type { MemoryIndexStore } from "./memory-index-store.ts";
-import { constructSqliteDatabase, type SqliteDatabase } from "./sqlite-database.ts";
+import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "./sqlite-database.ts";
 
 export const SQLITE_RUNTIME_INDEX_SCHEMA_VERSION = 2;
 
 export interface SqliteRuntimeIndexOptions {
 	databasePath: string;
 	busyTimeoutMs?: number;
-}
-
-export interface SqliteContextStore extends ContextStore {
-	close(): void;
-}
-
-export interface SqliteMemoryIndexStore extends MemoryIndexStore {
-	close(): void;
-}
-
-function prepareDatabasePath(databasePath: string): void {
-	if (databasePath === ":memory:") return;
-	mkdirSync(dirname(databasePath), { recursive: true });
-}
-
-function openDatabase<T>(options: SqliteRuntimeIndexOptions, build: (database: SqliteDatabase) => T): T {
-	prepareDatabasePath(options.databasePath);
-	return constructSqliteDatabase(options, (database) => {
-		database.exec(`
-			PRAGMA foreign_keys = ON;
-			PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 5_000};
-			PRAGMA journal_mode = WAL;
-		`);
-		migrateSqliteRuntimeIndex(database);
-		return build(database);
-	});
 }
 
 function currentSchemaVersion(database: SqliteDatabase): number {
@@ -51,86 +24,10 @@ export function migrateSqliteRuntimeIndex(database: SqliteDatabase): void {
 		);
 	}
 
-	try {
-		database.exec(`
-			BEGIN IMMEDIATE;
-
-			CREATE TABLE IF NOT EXISTS context_items (
-				id TEXT PRIMARY KEY NOT NULL,
-				kind TEXT NOT NULL,
-				retention_class TEXT NOT NULL,
-				source TEXT NOT NULL,
-				created_at_turn INTEGER NOT NULL,
-				last_used_at_turn INTEGER,
-				token_estimate INTEGER NOT NULL,
-				byte_estimate INTEGER NOT NULL,
-				payload_json TEXT NOT NULL
-			) STRICT;
-
-			CREATE TABLE IF NOT EXISTS artifact_metadata (
-				id TEXT PRIMARY KEY NOT NULL,
-				kind TEXT NOT NULL,
-				storage_path TEXT,
-				session_entry_id TEXT,
-				tool_name TEXT,
-				command TEXT,
-				path TEXT,
-				byte_length INTEGER NOT NULL,
-				line_count INTEGER,
-				created_at_turn INTEGER NOT NULL,
-				reproducible INTEGER NOT NULL CHECK (reproducible IN (0, 1)),
-				payload_exists INTEGER NOT NULL DEFAULT 1 CHECK (payload_exists IN (0, 1)),
-				payload_json TEXT NOT NULL
-			) STRICT;
-
-			CREATE TABLE IF NOT EXISTS policy_score_cache (
-				cache_key TEXT PRIMARY KEY NOT NULL,
-				created_at_turn INTEGER NOT NULL,
-				payload_json TEXT NOT NULL
-			) STRICT;
-
-			CREATE TABLE IF NOT EXISTS policy_decisions (
-				id TEXT PRIMARY KEY NOT NULL,
-				context_item_id TEXT,
-				recorded_at_turn INTEGER NOT NULL,
-				decision_kind TEXT NOT NULL,
-				selected_action TEXT NOT NULL,
-				mode TEXT NOT NULL,
-				applied INTEGER NOT NULL CHECK (applied IN (0, 1)),
-				payload_json TEXT NOT NULL
-			) STRICT;
-
-			CREATE INDEX IF NOT EXISTS idx_policy_decisions_context_item_id
-				ON policy_decisions(context_item_id, recorded_at_turn);
-
-			CREATE TABLE IF NOT EXISTS retrieval_records (
-				id TEXT PRIMARY KEY NOT NULL,
-				context_item_id TEXT NOT NULL,
-				requested_at_turn INTEGER NOT NULL,
-				slice_kind TEXT NOT NULL,
-				result_summary TEXT NOT NULL,
-				payload_json TEXT NOT NULL
-			) STRICT;
-
-			CREATE INDEX IF NOT EXISTS idx_retrieval_records_context_item_id
-				ON retrieval_records(context_item_id, requested_at_turn);
-
-			CREATE TABLE IF NOT EXISTS memory_index (
-				provider_id TEXT NOT NULL,
-				item_id TEXT NOT NULL,
-				scope TEXT NOT NULL,
-				kind TEXT NOT NULL,
-				title TEXT,
-				summary TEXT NOT NULL,
-				indexed_at_turn INTEGER NOT NULL,
-				stale INTEGER NOT NULL CHECK (stale IN (0, 1)),
-				payload_json TEXT NOT NULL,
-				PRIMARY KEY (provider_id, item_id)
-			) STRICT;
-
-			CREATE INDEX IF NOT EXISTS idx_memory_index_scope
-				ON memory_index(scope, provider_id, item_id);
-
+	withSqliteTransaction(
+		database,
+		() => {
+			database.exec(`
 			CREATE TABLE IF NOT EXISTS path_aliases (
 				full_path TEXT PRIMARY KEY NOT NULL,
 				alias_id TEXT NOT NULL UNIQUE,
@@ -147,12 +44,10 @@ export function migrateSqliteRuntimeIndex(database: SqliteDatabase): void {
 			) STRICT, WITHOUT ROWID;
 
 			PRAGMA user_version = ${SQLITE_RUNTIME_INDEX_SCHEMA_VERSION};
-			COMMIT;
 		`);
-	} catch (error) {
-		if (database.isTransaction) database.exec("ROLLBACK;");
-		throw error;
-	}
+		},
+		"Path alias schema",
+	);
 }
 
 export interface SqlitePathAliasRow {
@@ -161,8 +56,13 @@ export interface SqlitePathAliasRow {
 	createdAtTurn: number;
 }
 
-export interface SqlitePathAliasStore {
+export interface SqlitePathAliasReadOnlyStore {
 	list(): SqlitePathAliasRow[];
+	getMeta(key: string): string | undefined;
+	close(): void;
+}
+
+export interface SqlitePathAliasStore extends SqlitePathAliasReadOnlyStore {
 	upsert(row: SqlitePathAliasRow): void;
 	/**
 	 * One transaction for the whole batch: a large sync can insert thousands of rows,
@@ -170,59 +70,44 @@ export interface SqlitePathAliasStore {
 	 * blocking on slow filesystems (WSL /mnt drives).
 	 */
 	upsertMany(rows: readonly SqlitePathAliasRow[]): void;
-	getMeta(key: string): string | undefined;
 	setMeta(key: string, value: string): void;
 	listScanned(): string[];
 	insertScanned(fingerprints: readonly string[]): void;
-	close(): void;
 }
 
-interface PathAliasReads {
-	list(): SqlitePathAliasRow[];
-	getMeta(key: string): string | undefined;
-}
-
-// The two read statements, named once so the writer and the read-only opener always prepare
-// the exact same SQL text rather than two copies that could drift apart.
-const PATH_ALIAS_LIST_SQL =
-	"SELECT full_path, alias_id, created_at_turn FROM path_aliases ORDER BY created_at_turn, alias_id";
-const PATH_ALIAS_GET_META_SQL = "SELECT value FROM path_alias_meta WHERE key = ?";
-
-/**
- * The SELECT-only side of the path-alias table: row mapping and the two read statements,
- * prepared against whatever already-open `database` handle the caller supplies. This never opens
- * a connection, runs a migration, or writes — it only wraps `database.prepare` calls — so
- * {@link createSqlitePathAliasStore} (which opens through the writer's `openDatabase`) and
- * {@link openPathAliasStoreReadOnly} (which never may) can share the row-mapping and read-SQL
- * logic without the read-only path inheriting any writer side effect.
- */
-function preparePathAliasReads(database: SqliteDatabase): PathAliasReads {
-	const listAll = database.prepare(PATH_ALIAS_LIST_SQL);
-	const getMetaStmt = database.prepare(PATH_ALIAS_GET_META_SQL);
+/** These statements are shared by the writer and export's read-only connection. */
+function preparePathAliasReads(database: SqliteDatabase): Pick<SqlitePathAliasReadOnlyStore, "list" | "getMeta"> {
+	const listAll = database.prepare(
+		"SELECT full_path, alias_id, created_at_turn FROM path_aliases ORDER BY created_at_turn, alias_id",
+	);
+	const getMetaStmt = database.prepare("SELECT value FROM path_alias_meta WHERE key = ?");
 	return {
 		list(): SqlitePathAliasRow[] {
-			return listAll.all().map((row) => {
-				const record = row as Record<string, unknown>;
-				return {
-					fullPath: String(record.full_path),
-					aliasId: String(record.alias_id),
-					createdAtTurn: Number(record.created_at_turn),
-				};
-			});
+			return listAll.all().map((row) => ({
+				fullPath: String(row.full_path),
+				aliasId: String(row.alias_id),
+				createdAtTurn: Number(row.created_at_turn),
+			}));
 		},
 		getMeta(key: string): string | undefined {
-			const record = getMetaStmt.get(key) as { value?: unknown } | undefined;
+			const record = getMetaStmt.get(key);
 			return typeof record?.value === "string" ? record.value : undefined;
 		},
 	};
 }
 
 export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): SqlitePathAliasStore {
-	return openDatabase(options, (database) => {
+	if (options.databasePath !== ":memory:") mkdirSync(dirname(options.databasePath), { recursive: true });
+	return constructSqliteDatabase(options, (database) => {
+		database.exec("PRAGMA journal_mode = WAL;");
+		migrateSqliteRuntimeIndex(database);
 		const { list, getMeta } = preparePathAliasReads(database);
-		const upsert = database.prepare(
+		const insert = database.prepare(
 			"INSERT INTO path_aliases(full_path, alias_id, created_at_turn) VALUES(?, ?, ?) ON CONFLICT(full_path) DO NOTHING",
 		);
+		const upsert = (row: SqlitePathAliasRow) => {
+			insert.run(row.fullPath, row.aliasId, row.createdAtTurn);
+		};
 		const setMeta = database.prepare(
 			"INSERT INTO path_alias_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 		);
@@ -230,44 +115,35 @@ export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): 
 		const insertScanned = database.prepare(
 			"INSERT INTO path_alias_scanned(fingerprint) VALUES(?) ON CONFLICT DO NOTHING",
 		);
-		const inTransaction = (write: () => void): void => {
-			database.exec("BEGIN");
-			try {
-				write();
-				database.exec("COMMIT");
-			} catch (error) {
-				try {
-					database.exec("ROLLBACK");
-				} catch {
-					// The primary failure is rethrown below; a rollback error on an already-
-					// aborted transaction must not mask it.
-				}
-				throw error;
-			}
-		};
 		return {
 			list,
-			upsert(row: SqlitePathAliasRow): void {
-				upsert.run(row.fullPath, row.aliasId, row.createdAtTurn);
-			},
+			upsert,
 			upsertMany(rows: readonly SqlitePathAliasRow[]): void {
 				if (rows.length === 0) return;
-				inTransaction(() => {
-					for (const row of rows) upsert.run(row.fullPath, row.aliasId, row.createdAtTurn);
-				});
+				withSqliteTransaction(
+					database,
+					() => {
+						for (const row of rows) upsert(row);
+					},
+					"Path aliases",
+				);
 			},
 			getMeta,
 			setMeta(key: string, value: string): void {
 				setMeta.run(key, value);
 			},
 			listScanned(): string[] {
-				return listScanned.all().map((row) => String((row as Record<string, unknown>).fingerprint));
+				return listScanned.all().map((row) => String(row.fingerprint));
 			},
 			insertScanned(fingerprints: readonly string[]): void {
 				if (fingerprints.length === 0) return;
-				inTransaction(() => {
-					for (const fingerprint of fingerprints) insertScanned.run(fingerprint);
-				});
+				withSqliteTransaction(
+					database,
+					() => {
+						for (const fingerprint of fingerprints) insertScanned.run(fingerprint);
+					},
+					"Path alias scan",
+				);
 			},
 			close(): void {
 				try {
@@ -279,37 +155,13 @@ export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): 
 	});
 }
 
-export interface SqlitePathAliasReadOnlyStore {
-	list(): SqlitePathAliasRow[];
-	getMeta(key: string): string | undefined;
-	close(): void;
-}
-
-/**
- * Read-only open for a path-alias store that may belong to a session other than the live one
- * (HTML export). Returns `undefined` when `databasePath` does not exist — the caller's signal to
- * degrade to unexpanded output, and the reason this never delegates to `openDatabase`/
- * `createSqlitePathAliasStore`: those always run `migrateSqliteRuntimeIndex` (a
- * `CREATE TABLE IF NOT EXISTS` + `PRAGMA user_version` transaction on every open) and `mkdirSync`
- * the parent directory, either of which would create a database — and schema — where none exists.
- * `close()` likewise skips the writer-side `wal_checkpoint(TRUNCATE)`: reading a closed session's
- * store must perform zero writes to it, full stop.
- */
+/** An export may inspect another session. It must not create, migrate or checkpoint its index. */
 export function openPathAliasStoreReadOnly(
 	options: SqliteRuntimeIndexOptions,
 ): SqlitePathAliasReadOnlyStore | undefined {
 	if (!existsSync(options.databasePath)) return undefined;
-	return constructSqliteDatabase(options, (database) => {
-		// Connection-scoped only — never persisted to the database file — so this cannot
-		// regress the zero-write guarantee above.
-		database.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 5_000};`);
-		const { list, getMeta } = preparePathAliasReads(database);
-		return {
-			list,
-			getMeta,
-			close(): void {
-				database[Symbol.dispose]();
-			},
-		};
-	});
+	return constructSqliteDatabase({ ...options, readOnly: true }, (database) => ({
+		...preparePathAliasReads(database),
+		close: () => database[Symbol.dispose](),
+	}));
 }

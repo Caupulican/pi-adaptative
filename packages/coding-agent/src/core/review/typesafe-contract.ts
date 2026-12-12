@@ -1,15 +1,15 @@
 import { isDeepStrictEqual } from "node:util";
 import { type Static, type TSchema, Type } from "typebox";
 import { Value } from "typebox/value";
+import { redactTypeSafeKeys } from "../security/secret-text.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 export const TYPESAFE_PROVIDER = "typesafe";
 export const OPENROUTER_PROVIDER = "openrouter";
 export const REVIEW_CONFIDENCE = { high: 0.95, max: 0.99 } as const;
-export const TYPESAFE_API_CREDENTIAL = /apikey_[A-Za-z0-9_-]+/;
 
 function diagnosticPath(path: string): string {
-	return path.replace(new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"), "[REDACTED]").slice(0, 160);
+	return redactTypeSafeKeys(path).slice(0, 160);
 }
 
 export const contextSchema = Type.Union([

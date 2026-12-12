@@ -22,7 +22,7 @@ import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 import type { JsonObject, JsonValue, WorkerReportProgress } from "../autonomy/contracts.ts";
 import { HARNESS_CAPABILITIES, type HarnessCapability } from "../capability-contract.ts";
 import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import type { WorkerContextForkReference } from "./worker-context-fork-reference.ts";
 
 export { HARNESS_CAPABILITIES, type HarnessCapability } from "../capability-contract.ts";
@@ -749,18 +749,11 @@ export type OrchestrationEventType = (typeof ORCHESTRATION_EVENT_TYPES)[number];
 export const ORCHESTRATION_ACTORS = ["human", "kernel", "runtime", "policy", "router", "worker"] as const;
 export type OrchestrationActorKind = (typeof ORCHESTRATION_ACTORS)[number];
 
-export interface OrchestrationEvent {
+export interface OrchestrationEvent extends AppendOrchestrationEventInput {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	ordinal: number;
 	eventId: string;
-	type: OrchestrationEventType;
-	aggregateId: string;
-	actor: OrchestrationActorKind;
 	occurredAt: string;
-	correlationId?: string;
-	causationId?: string;
-	idempotencyKey?: string;
-	payload: JsonObject;
 }
 
 export interface AppendOrchestrationEventInput {
@@ -806,8 +799,7 @@ export function isOrchestrationEvent(value: unknown): value is OrchestrationEven
 	if (!isPlainRecord(value)) return false;
 	return (
 		value.schemaVersion === ORCHESTRATION_SCHEMA_VERSION &&
-		Number.isSafeInteger(value.ordinal) &&
-		Number(value.ordinal) > 0 &&
+		isPositiveSafeInteger(value.ordinal) &&
 		isNonEmptyString(value.eventId) &&
 		includesString(ORCHESTRATION_EVENT_TYPES, value.type) &&
 		isNonEmptyString(value.aggregateId) &&

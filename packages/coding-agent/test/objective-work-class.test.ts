@@ -5,6 +5,16 @@ import { assertCurrentGoalObjective } from "../src/core/objective-execution/curr
 import { LedgerRouteCheckpoints } from "../src/core/objective-execution/ledger-route-checkpoints.ts";
 import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
 import {
+	completionFailuresToRepairWork,
+	RepairWorkValidationError,
+	validateRepairWork,
+} from "../src/core/objective-execution/objective-repair-work.ts";
+import {
+	ObjectiveRouteValidationError,
+	VALID_OBJECTIVE_ROUTES,
+	validateObjectiveRoute,
+} from "../src/core/objective-execution/objective-route.ts";
+import {
 	dispatchObjectiveRoute,
 	executeObjectiveRetrieval,
 	executeObjectiveSpecialist,
@@ -28,6 +38,84 @@ const grounded = {
 	independent_worker_required: noul(0.02),
 	capability_escalation_required: noul(0.02),
 };
+
+it("checks complete route and repair records against their shared work vocabulary", () => {
+	const route = {
+		schema_version: "1.0",
+		cycle_id: "c",
+		objective_id: "o",
+		reason_codes: ["needed"],
+		task_id: null,
+		attempt_id: "",
+		target_requirement_ids: [],
+	};
+	const [repair] = completionFailuresToRepairWork([{ gate_id: "stale_evidence" }], "o", {
+		acceptanceCriterionIds: ["a"],
+	});
+	const classes = ["retrieve", "investigate", "implement", "deterministic_test", "verify", "review", "replan"];
+	expect([...VALID_OBJECTIVE_ROUTES]).toEqual([
+		...classes,
+		"continue_current_worker",
+		"wait_for_worker",
+		"wait_for_tool",
+		"escalate_capability",
+		"completion_candidate",
+		"blocked_external",
+		"owner_required",
+		"cancel",
+		"unrecoverable",
+	]);
+	for (const name of VALID_OBJECTIVE_ROUTES) {
+		validateObjectiveRoute({ ...route, route: name });
+		const work = { ...repair, recommended_work_class: name, independent_worker_required: false };
+		if (classes.includes(name)) validateRepairWork(work);
+		else expect(() => validateRepairWork(work)).toThrow(RepairWorkValidationError);
+	}
+	for (const invalid of [
+		{ target_requirement_ids: null },
+		{ target_hypothesis_ids: [1] },
+		{ validation_decision_ids: "d" },
+		{ reason_codes: new Array(1) },
+		{ reason_codes: ["  "] },
+		{ extra: true },
+	]) {
+		expect(() => validateObjectiveRoute({ ...route, route: "verify", ...invalid })).toThrow(
+			ObjectiveRouteValidationError,
+		);
+	}
+	for (const invalid of [
+		{ acceptance_criterion_ids: [false] },
+		{ prior_failed_strategy_fingerprints: {} },
+		{ independent_worker_required: "false" },
+		{ required_next_proof: "\t" },
+		{ extra: true },
+	]) {
+		expect(() => validateRepairWork({ ...repair, ...invalid })).toThrow(RepairWorkValidationError);
+	}
+	expect(() => validateObjectiveRoute({ ...route, cycle_id: " " })).toThrow("cycle_id must be a non-empty string.");
+	expect(() => validateRepairWork({ ...repair, schema_version: "2" })).toThrow(
+		"Invalid schema_version '2', expected '1.0'.",
+	);
+});
+
+it("keeps the requirement check's proof without letting it override independent review", () => {
+	const proof = "Fix the outcome so the check passes; the harness reruns it at completion.";
+	const [check, blank, review] = completionFailuresToRepairWork(
+		[
+			{ gate_id: "requirement_check", reason: "failed", required_next_proof: proof },
+			{ gate_id: "requirement_check", reason: "failed", required_next_proof: " \t " },
+			{ gate_id: "review_challenge_gate", required_next_proof: proof },
+		],
+		"o",
+	);
+	expect(check.required_next_proof).toBe(proof);
+	expect(blank.required_next_proof).toBe("Provide concrete proof resolving failure in requirement_check: failed");
+	expect(review).toMatchObject({
+		recommended_work_class: "verify",
+		independent_worker_required: true,
+		required_next_proof: "Independent verification must confirm all acceptance criteria without bias.",
+	});
+});
 
 it("targets the runnable requirement and holds the watch's dependent work", () => {
 	const at = "2026-11-26T12:00:00.000Z";

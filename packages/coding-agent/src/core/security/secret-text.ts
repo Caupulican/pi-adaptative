@@ -1,26 +1,39 @@
 import { boundedLine, boundedText } from "../util/bounded-line.ts";
 
-/** High-confidence credential shapes shared by outbound-query gates and diagnostic redaction. */
-/** Provider-issued token and key formats that are unambiguous in any text, source code included. */
-const TOKEN_SHAPE_PATTERNS: readonly RegExp[] = [
+/** TypeSafe secrets can occur without a field name in validation errors and pasted text. */
+export const TYPESAFE_API_CREDENTIAL = /apikey_[A-Za-z0-9_-]+/;
+
+export function redactTypeSafeKeys(text: string, replacement = "[REDACTED]"): string {
+	return text.replace(new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"), replacement);
+}
+
+/** Distinct provider formats also rejected in Git objects, even for short credentials. */
+const CREDENTIAL_LITERALS: readonly RegExp[] = [
 	/\bpair1\.[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{44}(?![A-Za-z0-9_-])/,
-	/\bsk-(?:proj-|ant-)?[A-Za-z0-9._-]{8,}\b/i,
 	/\bsk_(?:live|test)_[A-Za-z0-9]{8,}\b/i,
 	/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/i,
 	/\b(?:npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,})\b/i,
-	/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/i,
-	// A Slack app-level token: the prefix and 20+ token characters never occur in prose, so the transcript filter drops it too.
-	/\bxapp-[A-Za-z0-9-]{20,}\b/i,
 	// A Google OAuth client secret and a Google access token: neither prefix with 20+ token characters occurs in prose.
 	/\bGOCSPX-[A-Za-z0-9_-]{20,}/,
-	// An access token may hold dots, slashes and the like inside (`ya29.c.…`): all of it is masked, a trailing dot is not.
-	/\bya29\.(?=[A-Za-z0-9._~+/-]{20})[A-Za-z0-9_-]*(?:[.~+/]+[A-Za-z0-9_-]+)*=*/,
 	/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/,
 	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
-	/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{8,}=*/i,
 	/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/,
 	/https?:\/\/[^\s/:@]+:[^\s/@]+@/i,
 ];
+
+/** These also match short documentation placeholders and prose such as "basic authentication". */
+const PROSE_TOKEN_SHAPES: readonly RegExp[] = [
+	TYPESAFE_API_CREDENTIAL,
+	/\bsk-(?:proj-|ant-)?[A-Za-z0-9._-]{8,}\b/i,
+	/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/i,
+	// A Slack app-level token: the prefix and 20+ token characters never occur in prose, so the transcript filter drops it too.
+	/\bxapp-[A-Za-z0-9-]{20,}\b/i,
+	// An access token may hold dots, slashes and the like inside (`ya29.c.…`): all of it is masked, a trailing dot is not.
+	/\bya29\.(?=[A-Za-z0-9._~+/-]{20})[A-Za-z0-9_-]*(?:[.~+/]+[A-Za-z0-9_-]+)*=*/,
+	/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{8,}=*/i,
+];
+
+const TOKEN_SHAPE_PATTERNS = [...CREDENTIAL_LITERALS, ...PROSE_TOKEN_SHAPES];
 
 // Ordinary command output can quote a password in prose. Consume escapes, spaces and a partial
 // final value as a unit so that a streamed preview never exposes the unfinished suffix.
@@ -63,7 +76,20 @@ const SECRET_LIKE_PATTERNS: readonly RegExp[] = [...TOKEN_SHAPE_PATTERNS, ...CON
  */
 const SECRET_MASK_PATTERNS: readonly RegExp[] = [...SECRET_LIKE_PATTERNS, ...OUTBOUND_ONLY_TOKEN_SHAPES];
 const GLOBAL_SECRET_MASKS = globalPatterns(SECRET_MASK_PATTERNS);
+const GLOBAL_PROSE_SHAPES = globalPatterns(PROSE_TOKEN_SHAPES);
 const GLOBAL_TOKEN_SHAPES = globalPatterns([...TOKEN_SHAPE_PATTERNS, ...OUTBOUND_ONLY_TOKEN_SHAPES]);
+
+/** Concrete key material in repository objects. Short documentation placeholders still require masking on egress. */
+export function hasCredentialLiteral(text: string): boolean {
+	if (CREDENTIAL_LITERALS.some((re) => re.test(text)) || OUTBOUND_ONLY_TOKEN_SHAPES.some((re) => re.test(text)))
+		return true;
+	for (const pattern of GLOBAL_PROSE_SHAPES) {
+		for (const match of text.matchAll(pattern)) {
+			if (match[0].length >= 32) return true;
+		}
+	}
+	return false;
+}
 
 function globalPatterns(patterns: readonly RegExp[]): RegExp[] {
 	return patterns.map((pattern) => new RegExp(pattern.source, `${pattern.flags.replace("g", "")}g`));

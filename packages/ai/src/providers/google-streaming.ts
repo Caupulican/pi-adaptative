@@ -1,15 +1,6 @@
 import type { GenerateContentConfig, GenerateContentParameters, GenerateContentResponse } from "@google/genai";
 import { resolveModelThinkingLevel } from "../model-capabilities.ts";
-import type {
-	Context,
-	Model,
-	SimpleStreamOptions,
-	StreamOptions,
-	TextContent,
-	ThinkingContent,
-	ToolCall,
-	UsageDetails,
-} from "../types.ts";
+import type { Context, Model, SimpleStreamOptions, StreamOptions, UsageDetails } from "../types.ts";
 import { calculateCost } from "../usage.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
@@ -25,7 +16,6 @@ import {
 	mapToolChoice,
 	resolveDisabledGoogleThinkingConfig,
 	resolveGoogleThinkingConfig,
-	retainThoughtSignature,
 	toGoogleGenAiThinkingConfig,
 } from "./google-shared.ts";
 import {
@@ -41,10 +31,10 @@ import {
 	completeAssistantStream,
 	createAssistantMessage,
 	executeWithAuthRecovery,
-	finishTextOrThinkingBlock,
 	markProviderTransportPreWire,
 	prepareProviderWireSend,
 	propagateProviderTransportGuard,
+	SequentialContent,
 	terminateAssistantStreamWithError,
 } from "./provider-runtime.ts";
 import { buildBaseOptions } from "./simple-options.ts";
@@ -143,10 +133,8 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 			const toolNameMap = createToolNameMap(context.tools ?? []);
 
 			stream.push({ type: "start", partial: output });
-			let currentBlock: TextContent | ThinkingContent | null = null;
+			const blocks = new SequentialContent(stream, output);
 			let generatedToolCallCount = 0;
-			const blocks = output.content;
-			const blockIndex = () => blocks.length - 1;
 			let usageMetadata: GoogleUsageMetadata | undefined;
 			let usageCredits: GoogleGenAiResponse["usageCredits"];
 			for await (const chunk of googleStream) {
@@ -165,54 +153,11 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 							// This endpoint opens a Claude turn with an empty text part, then the
 							// thought, then the answer. An empty part with no signature is not a block.
 							if (part.text.length === 0 && !part.thoughtSignature) continue;
-							if (
-								!currentBlock ||
-								(isThinking && currentBlock.type !== "thinking") ||
-								(!isThinking && currentBlock.type !== "text")
-							) {
-								finishTextOrThinkingBlock(stream, output, currentBlock, blockIndex());
-								if (isThinking) {
-									currentBlock = { type: "thinking", thinking: "", thinkingSignature: undefined };
-									output.content.push(currentBlock);
-									stream.push({ type: "thinking_start", contentIndex: blockIndex(), partial: output });
-								} else {
-									currentBlock = { type: "text", text: "" };
-									output.content.push(currentBlock);
-									stream.push({ type: "text_start", contentIndex: blockIndex(), partial: output });
-								}
-							}
-							if (currentBlock.type === "thinking") {
-								currentBlock.thinking += part.text;
-								currentBlock.thinkingSignature = retainThoughtSignature(
-									currentBlock.thinkingSignature,
-									part.thoughtSignature,
-								);
-								stream.push({
-									type: "thinking_delta",
-									contentIndex: blockIndex(),
-									delta: part.text,
-									partial: output,
-								});
-							} else {
-								currentBlock.text += part.text;
-								currentBlock.textSignature = retainThoughtSignature(
-									currentBlock.textSignature,
-									part.thoughtSignature,
-								);
-								stream.push({
-									type: "text_delta",
-									contentIndex: blockIndex(),
-									delta: part.text,
-									partial: output,
-								});
-							}
+							blocks.append(isThinking ? "thinking" : "text", part.text, part);
 						}
 
 						if (part.functionCall) {
-							if (currentBlock) {
-								finishTextOrThinkingBlock(stream, output, currentBlock, blockIndex());
-								currentBlock = null;
-							}
+							blocks.close();
 
 							const providedId = part.functionCall.id;
 							const needsNewId =
@@ -222,23 +167,13 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 								? `${part.functionCall.name}_${Date.now()}_${++generatedToolCallCount}`
 								: providedId;
 
-							const toolCall: ToolCall = {
+							blocks.toolCall({
 								type: "toolCall",
 								id: toolCallId,
 								name: toolNameMap.toOriginalName(part.functionCall.name || ""),
 								arguments: (part.functionCall.args as Record<string, unknown>) ?? {},
 								...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
-							};
-
-							output.content.push(toolCall);
-							stream.push({ type: "toolcall_start", contentIndex: blockIndex(), partial: output });
-							stream.push({
-								type: "toolcall_delta",
-								contentIndex: blockIndex(),
-								delta: JSON.stringify(toolCall.arguments),
-								partial: output,
 							});
-							stream.push({ type: "toolcall_end", contentIndex: blockIndex(), toolCall, partial: output });
 						}
 					}
 				}
@@ -256,7 +191,7 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 				}
 			}
 
-			finishTextOrThinkingBlock(stream, output, currentBlock, blockIndex());
+			blocks.close();
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {

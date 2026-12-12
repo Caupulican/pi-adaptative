@@ -44,7 +44,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/compaction/index.ts` | Compaction and summarization utilities. |
 | `kernel/compaction/loop.ts` | (no header comment) |
 | `kernel/compaction/owner-history.ts` | Bounded exact historical owner-input records and their host-rendered checkpoint suffix; never active tasks or grants. |
-| `kernel/compaction/token-budget.ts` | (no header comment) |
+| `kernel/compaction/token-budget.ts` | Plan by character count until measured provider usage can calibrate the live context window. |
 | `kernel/compaction/utils.ts` | Shared utilities for compaction and branch summarization. |
 | `kernel/compaction/verification.ts` | (no header comment) |
 | `kernel/degenerate-assistant-text.ts` | (no header comment) |
@@ -186,7 +186,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-152 kernel modules, 94 with a header comment.
+152 kernel modules, 95 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 
@@ -218,7 +218,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `foreground-lifecycle-controller.ts` | no | (no header comment) |
 | `foreground-recovery-controller.ts` | no | (no header comment) |
 | `foreground-terminal-handoff-controller.ts` | no | (no header comment) |
-| `goal-loop-controller.ts` | yes | Goal auto-continuation loop. |
+| `goal-loop-controller.ts` | yes | Drives the session's bounded continuation. |
 | `human-input-controller.ts` | no | (no header comment) |
 | `live-reload-custody.ts` | no | Publishes live prompt and tool changes through cache custody at a safe foreground boundary. |
 | `local-prefix-warm-controller.ts` | no | Best-effort, preemptible standing-prefix warmup for local and private-network OpenAI-compatible models. |

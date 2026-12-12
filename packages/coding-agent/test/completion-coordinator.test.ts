@@ -1,11 +1,20 @@
 import { expect, it, vi } from "vitest";
+import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
 import {
 	CompletionCoordinator,
 	type CompletionEvaluationContext,
 } from "../src/core/objective-execution/completion-coordinator.ts";
 import { finalizeDelivery } from "../src/core/objective-execution/finalization-coordinator.ts";
+import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
+import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
+import {
+	DEFAULT_STEERING_POLICY,
+	SteeringJudgmentUnavailableError,
+	SystemOneSteeringPlane,
+} from "../src/core/steering/index.ts";
 import { SystemOneDisabledError } from "../src/core/system-one/access.ts";
 import { ExecutionStore } from "../src/core/system-one/execution-state.ts";
+import { certificate } from "./fixtures/steering-certificate.ts";
 
 function context(): CompletionEvaluationContext {
 	const at = "2026-01-01T00:00:00Z";
@@ -49,6 +58,86 @@ function context(): CompletionEvaluationContext {
 		semanticEvaluator: { evaluateCompletion: vi.fn(async () => ({ passed: true, decisionRef: "decision" })) },
 	};
 }
+
+it.each([
+	["JEV-024", "completion_not_plausible"],
+	["JEV-025", "primary_completion_failed"],
+	["JEV-026", "adversarial_completion_failed"],
+	["JEV-028", "release_readiness_rejected"],
+	["required", "system_one_required_but_unavailable"],
+	["optional", "complete"],
+	["transaction", "complete"],
+] as const)("settles objective completion in proof order for %s", async (stop, reason) => {
+	const signal = new AbortController().signal;
+	const runtime = emptyProjection();
+	runtime.objectives = { work: context().objective };
+	const steeringPlane = new SystemOneSteeringPlane({
+		policy: { ...DEFAULT_STEERING_POLICY, mode: stop === "required" ? "system_one_required" : "system_one_optional" },
+	});
+	vi.spyOn(steeringPlane, "requireCertificates").mockResolvedValue([]);
+	const judge = vi.spyOn(steeringPlane, "requireCertificate").mockImplementation(async (id) => {
+		if ((stop === "required" || stop === "optional") && id === "JEV-024")
+			throw new SteeringJudgmentUnavailableError(id, "objective_transition", "unavailable");
+		return {
+			...certificate(id),
+			objective_id: "work",
+			checkpoint_id: id,
+			evidence_revision: 7,
+			semantic_outcome: id === stop && id !== "JEV-024" ? "fail" : "pass",
+			directive: id === "JEV-024" && id !== stop ? "completion_candidate" : "other",
+			failed_semantic_predicates: id === stop ? ["missing"] : [],
+		};
+	});
+	const controller = new ObjectiveExecutionController({
+		runtime: { reconcileObjective: async () => runtime, getEvidenceRevision: () => 7 },
+		steeringPlane,
+		systemOne:
+			stop === "transaction"
+				? { executeCompletionTransaction: async () => ({ verdict: "complete", failed_gates: [] }) }
+				: undefined,
+		executionCharter:
+			stop === "JEV-028"
+				? compileExecutionCharter({
+						objectiveId: "work",
+						initialGrants: { release: { deploy_targets: ["fixture"] } },
+					})
+				: undefined,
+	});
+	vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+		schema_version: "1.0",
+		cycle_id: "c",
+		objective_id: "work",
+		route: "completion_candidate",
+		reason_codes: [],
+	});
+	const result = await controller.runCycles("work", 1, signal);
+	const ids = judge.mock.calls.map(([id]) => id);
+	for (const [, , options] of judge.mock.calls)
+		expect(options).toMatchObject({ objectiveId: "work", evidenceRevision: 7, signal, requirePass: false });
+	if (stop === "required") {
+		expect(ids).toEqual(["JEV-024"]);
+		expect(result).toMatchObject({
+			status: "semantic_gate_unavailable",
+			reasonCodes: [reason, "jev_024_unavailable"],
+		});
+	} else if (stop === "optional" || stop === "transaction") {
+		expect(result?.status).toBe("complete");
+		expect(ids).toEqual(
+			stop === "transaction" ? ["JEV-024", "JEV-027"] : ["JEV-024", "JEV-025", "JEV-026", "JEV-027"],
+		);
+		expect(result?.deliveryBundle?.steering_certificate_refs).toEqual(stop === "transaction" ? ids : ids.slice(1));
+		if (stop === "optional") {
+			expect(result?.deliveryBundle?.limitations).toEqual([expect.stringContaining("jev_024_unavailable")]);
+			expect(judge.mock.calls[1][1]).toHaveProperty("evalResultDetails");
+			expect(judge.mock.calls[2][1]).toHaveProperty("coldChallenge", true);
+			expect(judge.mock.calls[2][1]).not.toHaveProperty("evalResultDetails");
+		}
+	} else {
+		const order: string[] = ["JEV-024", "JEV-025", "JEV-026", "JEV-028"];
+		expect(ids).toEqual(order.slice(0, order.indexOf(stop) + 1));
+		expect(result).toMatchObject({ status: "incomplete", reasonCodes: [reason, "missing"] });
+	}
+});
 
 it.each([
 	["mechanical", "mechanical"],

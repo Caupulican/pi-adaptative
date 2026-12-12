@@ -168,6 +168,8 @@ export function main(argv = process.argv.slice(2)) {
 		return;
 	}
 	const started = Date.now();
+	const checkPublication = () => run("publication guard", process.execPath, [join(scriptsDir, "check-publication.mjs")]);
+	checkPublication();
 	const ghPin = pinGithubOriginGhDefault({ cwd: repoRoot });
 	if (ghPin.setOrigin || ghPin.unset.length) {
 		process.stdout.write(`precommit: gh default pinned to origin (${ghPin.slug})\n`);
@@ -229,6 +231,8 @@ export function main(argv = process.argv.slice(2)) {
 	}
 	reportCiVerdict();
 	if (plan.typecheck) run("project type check (staged TypeScript source)", process.execPath, [join(scriptsDir, "run-tsc.mjs"), "--noEmit"]);
+	// Formatting above can restage blobs: inspect the final index, immediately before admitting the commit.
+	if (plan.biome.length > 0) checkPublication();
 	process.stdout.write(`precommit: staged gates passed in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
 }
 

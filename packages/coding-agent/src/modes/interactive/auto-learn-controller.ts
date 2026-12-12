@@ -35,7 +35,7 @@ import {
 	parseAutoLearnProposals,
 } from "../../core/learning/auto-learn-proposals.ts";
 import { reofferAutoLearnProposals } from "../../core/learning/auto-learn-reoffer.ts";
-import { readAutoLearnPolicy } from "../../core/learning/auto-learn-settings.ts";
+import { getAutoLearnPreset, readAutoLearnPolicy } from "../../core/learning/auto-learn-settings.ts";
 import {
 	type AutoLearnSkillBaselines,
 	type AutoLearnSkillContext,
@@ -48,7 +48,7 @@ import { isProcessAlive } from "../../core/process-liveness.ts";
 import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/reload-blockers.ts";
 import { describeInFlightWorkUnit } from "../../core/runtime-generation-admission.ts";
 import { isWorkerSession, PI_SESSION_ROLE_ENV } from "../../core/session-role.ts";
-import type { AutoLearnSettings, AutonomyMode } from "../../core/settings/settings-schema.ts";
+import type { AutoLearnSettings, AutonomyMode, SettingsScope } from "../../core/settings/settings-schema.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { readFileTailSync, sameFileVersion } from "../../core/util/bounded-file.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
@@ -61,7 +61,6 @@ import { getProcessWorkRun } from "../../utils/work-directory.ts";
 import type { LiveSessionServices } from "./live-session.ts";
 import { unverifiedModelWarning } from "./unverified-model-warning.ts";
 
-export const AUTONOMY_MODES: AutonomyMode[] = ["off", "safe", "balanced", "full"];
 const AUTO_LEARN_RESERVATION_MS = 2 * 60 * 1000;
 const AUTO_LEARN_HANDOFF_DIR = "handoffs";
 export const AUTO_LEARN_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -385,6 +384,18 @@ export class AutoLearnController {
 		} catch {
 			// Logging must never turn a background learner startup failure into an interactive crash.
 		}
+	}
+
+	applyAutonomyMode(mode: AutonomyMode, scope: SettingsScope = "global"): void {
+		const settings = this.deps.getSettingsManager();
+		const layer = scope === "project" ? settings.getProjectSettings() : settings.getGlobalSettings();
+		const model =
+			scope === "project"
+				? settings.getAutoLearnSettings().model
+				: (layer.autoLearn?.model ?? layer.modelRouter?.learningModel);
+		settings.setAutonomySettings({ ...layer.autonomy, mode }, scope);
+		settings.setAutoLearnSettings(getAutoLearnPreset(mode, { model }), scope);
+		this.updateAutoLearnFooter();
 	}
 
 	getEffectiveAutoLearnSettings(): Required<AutoLearnSettings> {

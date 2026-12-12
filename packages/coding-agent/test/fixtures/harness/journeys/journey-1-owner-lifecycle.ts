@@ -1317,7 +1317,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	expect(mockCredentialFields('{"password":"hunter2-secret"}'), "the password value is masked").not.toContain(
 		"hunter2-secret",
 	);
-	const tokenLaneKey = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+	const tokenLaneKey = `ghp_${"z".repeat(36)}`;
 	expect(mockCredentialFields(`{"laneKey":"${tokenLaneKey}"}`), "a token-shaped lane key is masked").not.toContain(
 		tokenLaneKey,
 	);

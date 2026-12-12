@@ -6,7 +6,7 @@
 import { fileURLToPath } from "node:url";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { renderTaskBrief } from "../comms/comms-records.ts";
-import { computeReviewDeltaFiles } from "../delegation/review-loop.ts";
+import { advanceReviewFailureStreak, computeReviewDeltaFiles } from "../delegation/review-loop.ts";
 import { type VerifierSubject, verifierBrief, verifierBriefMinBytes } from "../delegation/verifier-brief.ts";
 import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
 import { describeOutcomeForHandoff } from "../delegation/worker-outcome-words.ts";
@@ -312,7 +312,7 @@ function verifyRoundHistory(
 	];
 	const seen = new Set<string>();
 	const settledTaskIds: string[] = [];
-	const settledStatuses: Array<"succeeded" | "failed"> = [];
+	let failedRounds = 0;
 	for (const origin of origins) {
 		for (const taskId of planTaskChain(projection, origin)) {
 			if (seen.has(taskId)) continue;
@@ -320,17 +320,9 @@ function verifyRoundHistory(
 			const status = verifyTaskVerdictStatus(projection.tasks[taskId]);
 			if (status) {
 				settledTaskIds.push(taskId);
-				settledStatuses.push(status);
+				failedRounds = advanceReviewFailureStreak(failedRounds, status);
 			}
 		}
-	}
-	let failedRounds = 0;
-	for (let index = settledStatuses.length - 1; index >= 0; index -= 1) {
-		if (settledStatuses[index] === "failed") {
-			failedRounds += 1;
-			continue;
-		}
-		break;
 	}
 	let previousReviewedFiles: string[] = [];
 	for (let index = settledTaskIds.length - 1; index >= 0; index -= 1) {
@@ -340,7 +332,7 @@ function verifyRoundHistory(
 			break;
 		}
 	}
-	return { round: settledStatuses.length + 1, failedRounds, previousReviewedFiles };
+	return { round: settledTaskIds.length + 1, failedRounds, previousReviewedFiles };
 }
 
 /**

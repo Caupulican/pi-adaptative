@@ -337,6 +337,41 @@ describe("Command Code provider regressions", () => {
 	});
 
 	describe("streamed tool-input-start / tool-input-delta / tool-input-end assembly", () => {
+		it("closes explicit reasoning boundaries before publishing one complete tool call", async () => {
+			vi.stubGlobal(
+				"fetch",
+				vi
+					.fn()
+					.mockResolvedValue(
+						ndjsonResponse([
+							{ type: "reasoning-delta", text: "first" },
+							{ type: "reasoning-end" },
+							{ type: "reasoning-delta", text: "second" },
+							{ type: "tool-call", toolCallId: "c", toolName: "read", input: { path: "p" } },
+							{ type: "finish", finishReason: "tool-calls" },
+						]),
+					),
+			);
+			const stream = streamCommandCode(makeModel(), makeContext(), { apiKey: "cc-test-key" });
+			const events: string[] = [];
+			for await (const event of stream) {
+				if ("contentIndex" in event) events.push(`${event.type}:${event.contentIndex}`);
+				if (event.type === "toolcall_delta") expect(event.delta).toBe('{"path":"p"}');
+			}
+			expect(events).toEqual([
+				"thinking_start:0",
+				"thinking_delta:0",
+				"thinking_end:0",
+				"thinking_start:1",
+				"thinking_delta:1",
+				"thinking_end:1",
+				"toolcall_start:2",
+				"toolcall_delta:2",
+				"toolcall_end:2",
+			]);
+			expect((await stream.result()).stopReason).toBe("toolUse");
+		});
+
 		it("consumes tool-input-* events without spurious command_code_unread_events when tool-call completes", async () => {
 			vi.stubGlobal(
 				"fetch",

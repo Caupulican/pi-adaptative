@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { parseSessionEntries } from "../../kernel/session/session-manager.ts";
-import { readBoundedFile, readBoundedFileSync, sameFileVersion } from "../../kernel/storage/bounded-file.ts";
+import { readBoundedFile, sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import { getSessionEntryUsage } from "../../kernel/usage.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
@@ -55,15 +55,6 @@ export async function readAccountingFragment(path: string): Promise<readonly Ses
 		const marker = await readBoundedFile(accountingFragmentPath(path), 4096, "Accounting fragment marker");
 		const bytes = await readBoundedFile(path, MAX_FRAGMENT_BYTES, "Accounting fragment");
 		return validateFragmentMarker(marker, bytes, path);
-	} catch (error) {
-		return ignoreMissing(error);
-	}
-}
-
-export function readAccountingFragmentSync(path: string): readonly SessionEntry[] | undefined {
-	try {
-		const marker = readBoundedFileSync(accountingFragmentPath(path), 4096, "Accounting fragment marker");
-		return validateFragmentMarker(marker, readBoundedFileSync(path, MAX_FRAGMENT_BYTES, "Accounting fragment"), path);
 	} catch (error) {
 		return ignoreMissing(error);
 	}

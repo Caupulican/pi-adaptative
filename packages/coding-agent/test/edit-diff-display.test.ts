@@ -1,6 +1,12 @@
 import { stripVTControlCharacters } from "node:util";
+import * as fc from "fast-check";
 import { expect, it } from "vitest";
-import { generateDiffString } from "../src/core/tools/edit-diff.ts";
+import {
+	applyEditMatchPlanToSource,
+	generateDiffString,
+	normalizeToLF,
+	planEditsToNormalizedContent,
+} from "../src/core/tools/edit-diff.ts";
 import { renderDiff } from "../src/presentation/diff.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
@@ -27,4 +33,35 @@ it("keeps both line counters across elision and renders identical visible rows w
 	expect(stripVTControlCharacters(renderDiff(diff))).toBe(diff);
 	expect(stripVTControlCharacters(renderDiff(diff, { highlightContent: (text) => text }))).toBe(diff);
 	expect(generateDiffString(before, before)).toEqual({ diff: "", firstChangedLine: undefined });
+});
+
+it("edit-diff preserves line endings and replaces unique non-overlapping targets cleanly", () => {
+	fc.assert(
+		fc.property(
+			fc.uniqueArray(
+				fc.stringMatching(/^[a-z0-9]{6,14}$/).map((id) => `[${id}]`),
+				{ minLength: 4, maxLength: 10 },
+			),
+			fc.constantFrom("\n", "\r\n", "\r"),
+			fc.nat(),
+			(lines, eol, editIdxRaw) => {
+				const raw = lines.join(eol);
+				const normalized = normalizeToLF(raw);
+				expect(normalized).toBe(lines.join("\n"));
+
+				const targetIdx = editIdxRaw % lines.length;
+				const oldText = lines[targetIdx]!;
+				const newText = `${oldText}_edited`;
+				const plan = planEditsToNormalizedContent(normalized, [{ oldText, newText }], "test.ts");
+				const applied = applyEditMatchPlanToSource(raw, plan, "test.ts");
+				const expectedLines = lines.map((l, i) => (i === targetIdx ? newText : l));
+				expect(applied.baseContent).toBe(normalized);
+				expect(applied.newContent).toBe(expectedLines.join("\n"));
+				expect(applied.sourceContent).toBe(expectedLines.join(eol));
+				const start = raw.indexOf(oldText);
+				expect(applied.splices).toEqual([{ start, end: start + oldText.length, replacement: newText }]);
+			},
+		),
+		{ numRuns: 120 },
+	);
 });

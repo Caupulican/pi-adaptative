@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { MAX_WEB_RESPONSE_BYTES, nativeOperations, PublicWebClient } from "../../src/core/web/public-web-client.ts";
 import type { PublicWebOperations } from "../../src/core/web/public-web-http.ts";
-import { CA_CERTIFICATE, SERVER_CERTIFICATE, SERVER_KEY, UNTRUSTED_CERTIFICATE } from "./webfetch-native-tls.ts";
+import { createNativeTlsFixture, type NativeTlsFixture } from "./webfetch-native-tls.ts";
 
 async function listen(server: Server): Promise<number> {
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -27,6 +27,9 @@ async function closeServer(server: Server): Promise<void> {
 }
 
 async function runContract(): Promise<void> {
+	const fixturePath = process.env.PI_WEBFETCH_NATIVE_TLS_FIXTURE;
+	assert(fixturePath, "the parent must supply isolated TLS identities");
+	const tls: NativeTlsFixture = JSON.parse(await readFile(fixturePath, "utf8"));
 	const trace = (stage: string) => {
 		if (process.env.PI_WEBFETCH_NATIVE_TRACE === "1") process.stderr.write(`${stage}\n`);
 	};
@@ -96,11 +99,11 @@ async function runContract(): Promise<void> {
 		}
 	};
 	const server = createServer(handler);
-	const secureContext = createSecureContext({ key: SERVER_KEY, cert: SERVER_CERTIFICATE });
+	const secureContext = createSecureContext({ key: tls.serverKey, cert: tls.serverCertificate });
 	const secureServer = createSecureServer(
 		{
-			key: SERVER_KEY,
-			cert: SERVER_CERTIFICATE,
+			key: tls.serverKey,
+			cert: tls.serverCertificate,
 			SNICallback: (servername, callback) => {
 				servernames.push(servername);
 				callback(null, secureContext);
@@ -108,7 +111,7 @@ async function runContract(): Promise<void> {
 		},
 		handler,
 	);
-	const untrustedServer = createSecureServer({ key: SERVER_KEY, cert: UNTRUSTED_CERTIFICATE }, handler);
+	const untrustedServer = createSecureServer({ key: tls.serverKey, cert: tls.untrustedCertificate }, handler);
 	try {
 		httpPort = await listen(server);
 		const securePort = await listen(secureServer);
@@ -240,9 +243,10 @@ if (process.env.PI_WEBFETCH_NATIVE_CONTRACT_CHILD === "1") {
 	await runContract();
 } else {
 	// Runtime trust and proxy configuration are startup settings. Re-exec also works when this file
-	// is a standalone Bun executable; the PEM material stays embedded inside that executable.
+	// is a standalone Bun executable; identities are generated only in this isolated parent.
 	const directory = await mkdtemp(join(tmpdir(), "pi-webfetch-native-"));
 	const caPath = join(directory, "fixture-ca.pem");
+	const fixturePath = join(directory, "fixture-tls.json");
 	let proxyRequests = 0;
 	const proxy = createServer((_request, response) => {
 		proxyRequests++;
@@ -260,13 +264,16 @@ if (process.env.PI_WEBFETCH_NATIVE_CONTRACT_CHILD === "1") {
 	});
 	try {
 		const proxyPort = await listen(proxy);
-		await writeFile(caPath, CA_CERTIFICATE);
+		const tls = createNativeTlsFixture();
+		await writeFile(caPath, tls.caCertificate, { mode: 0o600 });
+		await writeFile(fixturePath, JSON.stringify(tls), { mode: 0o600 });
 		const proxyUrl = `http://127.0.0.1:${proxyPort}`;
 		const result = await promisify(execFile)(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
 			timeout: 20000,
 			env: {
 				...process.env,
 				PI_WEBFETCH_NATIVE_CONTRACT_CHILD: "1",
+				PI_WEBFETCH_NATIVE_TLS_FIXTURE: fixturePath,
 				NODE_EXTRA_CA_CERTS: caPath,
 				NODE_USE_ENV_PROXY: "1",
 				HTTP_PROXY: proxyUrl,
@@ -283,7 +290,10 @@ if (process.env.PI_WEBFETCH_NATIVE_CONTRACT_CHILD === "1") {
 		process.stdout.write(result.stdout);
 		process.stderr.write(result.stderr);
 	} finally {
-		await closeServer(proxy);
-		await rm(directory, { recursive: true, force: true });
+		try {
+			await closeServer(proxy);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
 	}
 }

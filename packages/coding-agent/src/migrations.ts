@@ -237,13 +237,29 @@ function prepareMigrationDirectory(path: string): boolean {
 }
 
 /** v0.30.0 saved transcripts at the root. Leave any unrecognized JSONL in place. */
-function migrateRootSession(agentDir: string, name: string): void {
+export function migrateRootSession(
+	agentDir: string,
+	name: string,
+	dryRun = false,
+): { cwd: string; targetDir: string } | { skipped: string } {
+	if (!name.endsWith(".jsonl") || /[/\\:\0]/u.test(name)) return { skipped: "invalid session file name" };
 	const file = join(agentDir, name);
 	const read = readSessionHeaderResult(file);
-	if (!read.ok || typeof read.header.cwd !== "string" || !read.header.cwd) return;
+	if (!read.ok) return { skipped: read.reason === "unreadable" ? "cannot read file" : "invalid session header" };
+	if (typeof read.header.cwd !== "string" || !read.header.cwd) return { skipped: "no cwd in session header" };
 	const root = sessionsDir(agentDir);
 	const target = join(root, legacySessionDirName(read.header.cwd));
-	if (prepareMigrationDirectory(root) && prepareMigrationDirectory(target)) moveIfVacant(file, join(target, name));
+	const destination = join(target, name);
+	if (lstatSync(destination, { throwIfNoEntry: false })) return { skipped: "target already exists" };
+	for (const directory of [root, target])
+		if (lstatSync(directory, { throwIfNoEntry: false }) && !isRealDirectory(directory))
+			return { skipped: "session directory is not a real directory" };
+	if (
+		!dryRun &&
+		!(prepareMigrationDirectory(root) && prepareMigrationDirectory(target) && moveIfVacant(file, destination))
+	)
+		return { skipped: "target already exists" };
+	return { cwd: read.header.cwd, targetDir: target };
 }
 
 /** The commands directory may be a symlink. Move the link itself. */

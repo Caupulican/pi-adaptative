@@ -167,15 +167,6 @@ export function projectAttemptUsageEvent(
 	return { accounting, charge: { kind: previous ? "increase" : "baseline", usage, recordedAt: event.occurredAt } };
 }
 
-/** Whether any metered field (`toolCalls`, token counts, `costUsd`, component costs) increased beyond `activeWallClockMs`. */
-export function hasMeteredAttemptUsageIncrease(
-	accounting: AttemptUsageAccounting,
-	identity: AttemptUsageGenerationIdentity,
-	usage: AttemptUsageSnapshot,
-): boolean {
-	return isMeteredDelta(resolveGenerationDelta(accounting, identity, usage).delta);
-}
-
 /** Deterministic SHA-256 digest over metered fields only, excluding `activeWallClockMs`. */
 export function meteredAttemptUsageDigest(usage: AttemptUsageSnapshot): string {
 	const { activeWallClockMs: _activeWallClockMs, ...metered } = usage;

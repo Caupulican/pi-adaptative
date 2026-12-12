@@ -61,8 +61,8 @@ import {
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import { PROOF_SHEET_DETAILS_KEY, type ProofSheetRecord } from "../proof/proof-sheet.ts";
-import { TYPESAFE_API_CREDENTIAL } from "../review/typesafe-contract.ts";
 import type { RuleHookRefusal } from "../rule-hooks/rule-hook-delivery.ts";
+import { redactTypeSafeKeys } from "../security/secret-text.ts";
 import { requestsBugFix } from "../system-one/bug-fix.ts";
 import {
 	COMPLETION_ACCOUNT_GUIDANCE,
@@ -1269,9 +1269,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 							} catch (error) {
 								evidenceUnavailable =
 									error instanceof Error
-										? error.message
-												.replace(new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"), "[redacted]")
-												.slice(0, 500)
+										? redactTypeSafeKeys(error.message, "[redacted]").slice(0, 500)
 										: "Evidence retention failed";
 							}
 							const recorded = applyGoalEvent(current, {

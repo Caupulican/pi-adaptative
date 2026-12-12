@@ -1,4 +1,5 @@
-/** Submit the root route on its foreground lifetime and read the outcome of that exact submission. */
+/** Submit direct and routed goal turns on one branch and read only the reply of the admitted turn. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { GoalContinuationTurnOutcome } from "../agent-session-contracts.ts";
 import {
 	assertCurrentGoalObjective,
@@ -16,62 +17,122 @@ import {
 import type { GoalSessionControllerDeps } from "./goal-session-controller.ts";
 import type { GoalState } from "./goal-state.ts";
 
-export function goalObjectiveRootExecutor(
-	deps: Pick<GoalSessionControllerDeps, "getSessionManager" | "getModel" | "prompt">,
+type TurnHost = Pick<GoalSessionControllerDeps, "getSessionManager" | "getModel" | "prompt">;
+
+export function captureGoalBranch(deps: Pick<TurnHost, "getSessionManager">) {
+	const manager = deps.getSessionManager();
+	const assertBranch = manager.captureBranchContext();
+	return () => {
+		if (deps.getSessionManager() !== manager) throw new ObjectiveExecutionInterruptedError("session_replaced");
+		try {
+			assertBranch();
+		} catch {
+			throw new ObjectiveExecutionInterruptedError("session_replaced");
+		}
+	};
+}
+
+/** Root admission belongs to this async route, even if another continuation is awaiting a worker. */
+interface GoalPass {
+	host?: TurnHost;
+	turn?: AdmittedRootTurn;
+}
+
+interface AdmittedRootTurn {
+	result?: GoalContinuationTurnOutcome;
+	completedGoal?: GoalState;
+}
+
+const activePass = new AsyncLocalStorage<GoalPass>();
+
+/** A goal edit or completion invalidates control effects, not the turn already spent on this branch. */
+export async function runGoalPass<T>(
+	host: TurnHost,
+	run: () => Promise<T>,
+	charge: (outcome?: GoalContinuationTurnOutcome["outcome"]) => void,
+) {
+	const pass: GoalPass = { host };
+	const assertCurrent = captureGoalBranch(host);
+	const result = await activePass
+		.run(pass, async () => run())
+		.then(
+			(value) => ({ value }),
+			(error: unknown) => ({ error }),
+		);
+	const { turn } = pass;
+	// Descendant background jobs may outlive this cycle. Release the session and its result now.
+	pass.host = undefined;
+	pass.turn = undefined;
+	try {
+		assertCurrent();
+		if (
+			"error" in result &&
+			result.error instanceof ObjectiveExecutionInterruptedError &&
+			(result.error.reason === "session_disposed" || result.error.reason === "session_replaced")
+		)
+			throw result.error;
+		if (turn) charge(turn.result?.outcome);
+		return { ...result, turn };
+	} catch (error) {
+		return { error, turn };
+	}
+}
+
+/** Both strategies hold the same foreground lifetime, from preparation through the final report. */
+export function createGoalTurns(
+	deps: TurnHost,
 	custody: GoalExecutionCustody,
 	readGoal: () => GoalState | undefined,
-	admit: (turn: GoalForegroundTurn | undefined) => void,
-	outcome: (value?: GoalContinuationTurnOutcome["outcome"], completed?: GoalState, endedEmpty?: boolean) => void,
-): NonNullable<ObjectiveExecutionControllerDeps["rootExecutor"]> {
-	return {
+	admit: (turn: GoalForegroundTurn | undefined) => boolean,
+) {
+	async function submit(
+		text: string,
+		goal?: GoalState,
+		route?: GoalForegroundTurn["route"],
+		signal?: AbortSignal,
+		submitted?: () => void,
+	) {
+		signal?.throwIfAborted();
+		const manager = deps.getSessionManager();
+		const assertCurrent = captureGoalBranch(deps);
+		const pass = activePass.getStore();
+		const first = manager.getEntryCount();
+		const foreground = goal && custody.openForeground(goal, signal, route);
+		let turn: AdmittedRootTurn | undefined;
+		try {
+			await deps.prompt(text, {
+				expandPromptTemplates: false,
+				processSlashCommands: false,
+				autoContinueGoal: false,
+				internalContextType: GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+				goalExecutionId: goal?.goalId,
+				signal: foreground?.signal ?? signal,
+				onGoalExecutionStart() {
+					if (turn || !admit(foreground)) return;
+					turn = {};
+					if (pass?.host === deps) pass.turn = turn;
+					submitted?.();
+				},
+			});
+			assertCurrent();
+			if (!turn) return;
+			turn.completedGoal = foreground?.completedGoal;
+			turn.result = getContinuationTurnOutcome(manager, first, deps.getModel()?.provider);
+			return turn.result;
+		} finally {
+			foreground?.release();
+		}
+	}
+
+	const executor: NonNullable<ObjectiveExecutionControllerDeps["rootExecutor"]> = {
 		reportsAdmission: true,
 		execute: async (route, signal, submitted) => {
-			signal?.throwIfAborted();
 			const goal = assertCurrentGoalObjective(route.objective_id, readGoal());
-			const manager = deps.getSessionManager();
-			const assertBranch = manager.captureBranchContext();
-			const firstTurnEntryIndex = manager.getEntryCount();
-			const turn = goal && custody.openForeground(goal, signal, route);
-			let admitted = false;
-			outcome();
-			try {
-				await deps.prompt(buildObjectiveRoutePrompt(route).text, {
-					expandPromptTemplates: false,
-					processSlashCommands: false,
-					autoContinueGoal: false,
-					internalContextType: GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
-					goalExecutionId: goal?.goalId,
-					signal: turn?.signal ?? signal,
-					preflightResult: (accepted) => {
-						if (accepted && !admitted) {
-							admitted = true;
-							admit(turn);
-							submitted?.();
-						}
-					},
-				});
-				if (deps.getSessionManager() !== manager) throw new ObjectiveExecutionInterruptedError("session_replaced");
-				try {
-					assertBranch();
-				} catch {
-					throw new ObjectiveExecutionInterruptedError("session_replaced");
-				}
-				if (!admitted) {
-					outcome("interrupted");
-					throw new ObjectiveRootTurnInterruptedError();
-				}
-				const result = getContinuationTurnOutcome(manager, firstTurnEntryIndex, deps.getModel()?.provider);
-				outcome(
-					result.outcome,
-					result.outcome === "completed" ? turn?.completedGoal : undefined,
-					result.endedEmpty,
-				);
-				if (result.outcome === "interrupted") throw new ObjectiveRootTurnInterruptedError();
-				if (result.outcome === "errored")
-					throw new ObjectiveRootTurnErroredError(result.errorMessage ?? "provider error");
-			} finally {
-				turn?.release();
-			}
+			const result = await submit(buildObjectiveRoutePrompt(route).text, goal, route, signal, submitted);
+			if (!result || result.outcome === "interrupted") throw new ObjectiveRootTurnInterruptedError();
+			if (result.outcome === "errored")
+				throw new ObjectiveRootTurnErroredError(result.errorMessage ?? "provider error");
 		},
 	};
+	return { submit, executor };
 }

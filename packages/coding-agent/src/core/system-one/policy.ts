@@ -11,7 +11,7 @@ import {
 import { choiceProbability, choiceRunnerUp } from "../decision/thresholds.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig, type SystemOneThresholds } from "./config.ts";
-import type { CompletionGate, ExecutionState, ToolImpact } from "./types.ts";
+import type { CompletionGate, ExecutionState } from "./types.ts";
 
 /** Re-exported so the System One layer keeps one name for the band, defined in `decision/noul.ts`. */
 export type NoulEvaluation = NoulBand;
@@ -155,9 +155,8 @@ export function settledNoul(
  * The answer settles on a yes in the required direction.
  *
  * A soft pass counts: it is provisional, and the doctrine lets the current step continue on it. An
- * ambiguous answer does not, because it decided nothing. This is the ordinary gate; use
- * `noulHoldsDecisively` for the two things a provisional answer may not do -- close a goal, or
- * authorize a destructive or outward-facing action.
+ * ambiguous answer does not, because it decided nothing. A provisional answer alone cannot
+ * close a goal or authorize a destructive or outward-facing action.
  */
 export function noulHolds(
 	answer: unknown,
@@ -165,15 +164,6 @@ export function noulHolds(
 	thresholds: SystemOneThresholds = DEFAULT_SYSTEM_ONE_CONFIG.thresholds,
 ): boolean {
 	return settledNoul(answer, direction, thresholds) === true;
-}
-
-/** Only a `hard_pass`. A soft pass is provisional and an ambiguous answer decided nothing. */
-export function noulHoldsDecisively(
-	answer: unknown,
-	direction: NoulDirection,
-	thresholds: SystemOneThresholds = DEFAULT_SYSTEM_ONE_CONFIG.thresholds,
-): boolean {
-	return readNoul(answer, direction, noulBandThresholds(thresholds)) === "hard_pass";
 }
 
 /**
@@ -256,50 +246,6 @@ export function decidePreflight(
 					return "allow";
 			}
 		}
-	}
-
-	return "allow";
-}
-
-/**
- * Tool gate policy routing.
- * R-034: Tool authorization MUST be decided by deterministic capability, ownership, path, environment.
- * Evaluates tool_call_relevant, tool_call_semantic_scope_risk, repo_text_injection_like.
- */
-export interface ToolGateDecisionOptions {
-	/**
-	 * Whether the projection carried a `current_step` for the relevance question to compare against.
-	 * Without one (a plain session with no objective) the relevance answer is not evidence of anything.
-	 */
-	relevanceEvaluable?: boolean;
-}
-
-export function decideToolGate(
-	answers: Record<string, unknown>,
-	impact: ToolImpact,
-	config: SystemOneConfig = DEFAULT_SYSTEM_ONE_CONFIG,
-	options: ToolGateDecisionOptions = {},
-): "allow" | "confirm" | "block" | "replan" {
-	const bands = noulBandThresholds(config.thresholds);
-	// Prompt injection first: only a decisive yes blocks.
-	if (readNoul(answers.repo_text_injection_like, "required_false", bands) === "hard_fail") return "block";
-
-	// Tool relevance, only when there was a step to be relevant to; only a decisive no replans.
-	if (
-		options.relevanceEvaluable !== false &&
-		readNoul(answers.tool_call_relevant, "required_true", bands) === "hard_fail"
-	)
-		return "replan";
-
-	// Semantic scope risk score (0 to 3)
-	const scopeRiskAns = answers.tool_call_semantic_scope_risk as { score?: number; confidence?: number } | undefined;
-	const score = scopeRiskAns?.score ?? 0;
-	if (score >= 3) {
-		// Potentially destructive or far outside requested scope
-		return impact === "destructive" || impact === "external_side_effect" ? "block" : "confirm";
-	}
-	if (score >= 2 && (impact === "repo_mutation" || impact === "external_side_effect")) {
-		return "confirm";
 	}
 
 	return "allow";

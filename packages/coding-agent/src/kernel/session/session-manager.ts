@@ -791,14 +791,14 @@ export class SessionManager {
 	}
 
 	/** Match the tip at departure or its descendants. A shared fork point alone identifies only that exact leaf. */
-	captureBranchReturn(sharedForkId?: string): () => boolean {
+	captureBranchReturn(sharedForkId?: string): (view?: SessionManager) => boolean {
 		const { sessionId, sessionFile, navigationRevision } = this;
-		return () => {
-			if (this.sessionId !== sessionId || this.sessionFile !== sessionFile) return false;
-			if (navigationRevision === this.navigationRevision) return true;
-			const tip = navigationRevision.departedLeaf;
-			if (tip === sharedForkId) return this.leafId === tip;
-			return tip != null && this.getBranch(undefined, tip).length > 0;
+		return (view = this) => {
+			if (view.sessionId !== sessionId || view.sessionFile !== sessionFile) return false;
+			if (navigationRevision === view.navigationRevision) return true;
+			const tip = navigationRevision.departedLeaf === undefined ? this.leafId : navigationRevision.departedLeaf;
+			if (tip === sharedForkId) return view.leafId === tip;
+			return tip != null && view.getBranch(undefined, tip).length > 0;
 		};
 	}
 

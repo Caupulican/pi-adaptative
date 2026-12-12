@@ -94,15 +94,6 @@ function collectLegendEntriesInto(byId: Map<string, string>, message: AgentMessa
 	return changed;
 }
 
-/** Collect retained alias entries from non-suppressed `path_alias_legend` records after sanitization. */
-export function collectRetainedPathAliasEntries(
-	messages: readonly AgentMessage[],
-): Array<{ id: string; path: string }> {
-	const byId = new Map<string, string>();
-	for (const message of messages) collectLegendEntriesInto(byId, message);
-	return [...byId.entries()].map(([id, path]) => ({ id, path }));
-}
-
 function isLegacyPathAliasLegend(message: AgentMessage): message is Extract<AgentMessage, { role: "custom" }> {
 	if (message.role !== "custom" || message.customType !== PATH_ALIAS_LEGEND_CUSTOM_TYPE) return false;
 	if (isSuppressedPathAliasLegend(message)) return false;

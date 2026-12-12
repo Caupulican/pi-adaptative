@@ -5,8 +5,11 @@ import { extname, join, resolve } from "node:path";
 
 export const CLONE_SOURCE_ROOTS = [
 	"packages/ai/src",
+	"packages/ai/scripts",
 	"packages/coding-agent/src",
+	"packages/coding-agent/scripts",
 	"packages/tui/src",
+	"packages/tui/native",
 	"scripts",
 ];
 
@@ -20,9 +23,12 @@ export const CLONE_FORMATS = [
 	"powershell",
 	"css",
 	"markup",
+	"c",
+	"c-header",
+	"cpp",
 ];
 
-export const CLONE_CROSS_FORMATS = "js-ts";
+export const CLONE_CROSS_FORMATS = "javascript,jsx,typescript,tsx;c,c-header,cpp";
 
 export const CLONE_LIMITS = Object.freeze({
 	maxBytes: 2 * 1024 * 1024,
@@ -65,6 +71,9 @@ const SOURCE_EXTENSIONS = new Set([
 	".ps1",
 	".css",
 	".html",
+	".c",
+	".h",
+	".cpp",
 ]);
 
 export const CLONE_SCANNER_IGNORES = [...NON_PRODUCTION_GLOBS, ...CLONE_EXCLUSIONS.keys()];

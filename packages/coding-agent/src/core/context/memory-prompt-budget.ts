@@ -1,9 +1,9 @@
 import {
 	charsWithinEstimatedTokens,
-	estimateLineCount,
+	estimateStringTokens,
 	estimateTokensFromChars,
-	estimateTokensFromText,
-} from "./context-item.ts";
+} from "../../kernel/compaction/token-budget.ts";
+import { estimateLineCount } from "./context-item.ts";
 
 export interface MemoryPromptBudgetInput {
 	contextWindow?: number | null;
@@ -80,11 +80,11 @@ function disabled(reason: string, compact = false): MemoryPromptBudget {
  * Enforces:
  * - `budget.enabled`
  * - `maxLines` via `estimateLineCount`
- * - `maxEstimatedTokens` via `estimateTokensFromText`
+ * - `maxEstimatedTokens` via `estimateStringTokens`
  * - `maxChars` strictly as a JS-character count (NOT UTF-8 bytes)
  * - `maxBytes`, when set, as the UTF-8 byte length (`Buffer.byteLength`)
  *
- * The `estimateTokensFromText` estimator is approximate (chars / 4);
+ * The `estimateStringTokens` estimator is approximate (chars / 4);
  * no model tokenizer is used here. It must never be treated as
  * semantically critical.
  */
@@ -98,7 +98,7 @@ export function memoryTextFitsBudget(text: string, budget: MemoryPromptBudget): 
 		return false;
 	}
 	if (estimateLineCount(text) > budget.maxLines) return false;
-	if (estimateTokensFromText(text) > budget.maxEstimatedTokens) return false;
+	if (estimateStringTokens(text) > budget.maxEstimatedTokens) return false;
 	// maxChars is a JS-character compatibility/resource bound, NOT UTF-8 bytes.
 	if (text.length > budget.maxChars) return false;
 	if (budget.maxBytes !== undefined && Buffer.byteLength(text, "utf8") > budget.maxBytes) return false;
@@ -148,7 +148,7 @@ export function resolveMemoryPromptBudget(input: MemoryPromptBudgetInput): Memor
 export function memoryTextReserve(text: string) {
 	return {
 		bytes: Buffer.byteLength(text),
-		estimatedTokens: estimateTokensFromText(text),
+		estimatedTokens: estimateStringTokens(text),
 		lines: estimateLineCount(text),
 	};
 }

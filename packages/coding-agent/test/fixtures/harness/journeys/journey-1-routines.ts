@@ -35,6 +35,7 @@ import {
 	ROUTINE_AWAY_SPEND_REFUSAL,
 	type RoutineIntakeBatch,
 	type RoutineOccurrence,
+	type RoutineSchedule,
 	routineAwaySpendRoom,
 	routineScheduleInputOf,
 } from "../../../../src/core/routines/routine-contract.ts";
@@ -259,6 +260,15 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 			store().getRoutine("out-of-range-interval"),
 			"an interval whose first occurrence exceeds the clock range cannot enter durable state",
 		).toBeUndefined();
+		for (const [action, fields, diagnostic] of [
+			["create", { prompt: original, schedule }, "create needs routineId"],
+			["list", { prompt: original }, "list does not take prompt"],
+			["pause", { routineId }, "pause needs expectedRevision"],
+			["reset_progress", { routineId, expectedRevision: 1 }, "reset_progress does not take expectedRevision"],
+		] as const) {
+			expect(await command(`routine-fields-${action}`, { action, ...fields }, true)).toContain(diagnostic);
+			expect(store().getRoutine(routineId), "invalid action fields cannot save or change a routine").toBeUndefined();
+		}
 		await command("routine-create", {
 			action: "create",
 			routineId,
@@ -267,6 +277,44 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 			profileId: profile.profileId,
 		});
 		const first = store().getRoutine(routineId)!;
+		const filters: RoutineSchedule[] = [
+			{ kind: "interval", intervalMs: 60_000, anchorAt: 0, readyBy: true, expiresAt: at },
+			{ kind: "once", at, notAfter: at + 60_000, readyBy: true, readyLeadMs: 60_000 },
+			{ kind: "calendar", cron: "0 9 * * *", timeZone: "UTC", anchorAt: 0, maxLatenessMs: 60_000 },
+			{ kind: "event", source: "ci", conclusions: ["failure"], anchorOrdinal: 0, anchorReplayGaps: "0".repeat(64) },
+			{
+				kind: "event",
+				source: "github",
+				kinds: ["pull-request-comment"],
+				ownPullRequests: true,
+				authors: ["owner"],
+				anchorAt: 0,
+				anchorOrdinal: 0,
+				anchorReplayGaps: "0".repeat(64),
+				stopAfterFirstRun: true,
+			},
+			{ kind: "event", source: "watch", condition: { type: "file", path: "notes.txt", on: "changed" } },
+		];
+		for (const saved of filters) {
+			const authored = routineScheduleInputOf({ ...saved, ...{ hostOnly: true } });
+			for (const field of ["anchorAt", "anchorOrdinal", "anchorReplayGaps", "hostOnly"])
+				expect(Object.hasOwn(authored, field), "tool reads omit host-owned schedule anchors").toBe(false);
+			for (const field of ["expiresAt", "readyBy", "readyLeadMs", "notAfter", "maxLatenessMs", "stopAfterFirstRun"])
+				expect(Object.hasOwn(authored, field), "an omitted authoring field stays absent").toBe(
+					Object.hasOwn(saved, field),
+				);
+			if (saved.kind === "event" && authored.kind === "event") {
+				if (saved.source === "ci" && authored.source === "ci") {
+					expect(authored.conclusions).toEqual(saved.conclusions);
+					expect(authored.conclusions).not.toBe(saved.conclusions);
+				} else if (saved.source === "github" && authored.source === "github") {
+					expect(authored.kinds).toEqual(saved.kinds);
+					expect(authored.kinds).not.toBe(saved.kinds);
+					expect(authored.authors).toEqual(saved.authors);
+					expect(authored.authors).not.toBe(saved.authors);
+				}
+			}
+		}
 		expect(
 			first.executionSnapshot?.savedIntent.objectiveId,
 			"a routine cannot adopt a future unrelated goal",

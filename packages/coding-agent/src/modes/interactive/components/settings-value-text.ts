@@ -1,5 +1,5 @@
 /**
- * How a settings row turns a stored value into the text its value column shows: booleans, optional strings and numbers.
+ * How a settings row turns a stored value into the text its value column shows: booleans and optional strings.
  * The value strings are also what the rows compare their options against, so they are machinery, not prose; the one
  * exception is the word shown for an absent optional string, which the catalogue supplies.
  */
@@ -19,8 +19,4 @@ export function optionalStringValue(value: string | undefined, fallback?: string
 export function normalizeOptionalString(value: string): string | undefined {
 	const trimmed = value.trim();
 	return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function numberSettingValue(value: number | undefined, defaultValue: number): string {
-	return String(value ?? defaultValue);
 }

@@ -194,51 +194,27 @@ const commandSchema = Type.Union([
 	),
 ]);
 
-// Provider function declarations require an object root. The private command schema
-// validates required and forbidden fields per action before any port call.
+// The command schema owns action fields, provider declarations and repair diagnostics together.
+const actionSchemas = new Map(
+	commandSchema.anyOf.flatMap((schema) => {
+		const action = schema.properties.action as { const?: string; enum?: readonly string[] };
+		return (action.enum ?? [action.const!]).map((name) => [name, schema] as const);
+	}),
+);
+// Providers require an object root; action-specific required fields remain enforced by commandSchema.
 const parameters = Type.Object(
 	{
-		action: StringEnum([
-			"list",
-			"get",
-			"create",
-			"update",
-			"pause",
-			"resume",
-			"delete",
-			"run",
-			"note",
-			"reset_progress",
-		] as const),
-		routineId: Type.Optional(revisionFields.routineId),
-		prompt: Type.Optional(authoringFields.prompt),
-		schedule: Type.Optional(authoringFields.schedule),
-		profileId: authoringFields.profileId,
-		knowledge: authoringFields.knowledge,
-		expectedRevision: Type.Optional(revisionFields.expectedRevision),
-		after: Type.Optional(revisionFields.routineId),
-		text: Type.Optional(noteText),
+		action: StringEnum([...actionSchemas.keys()]),
+		...Object.fromEntries(
+			commandSchema.anyOf.flatMap(({ properties }) =>
+				Object.entries(properties)
+					.filter(([name]) => name !== "action")
+					.map(([name, schema]) => [name, Type.Optional(schema)]),
+			),
+		),
 	},
 	{ additionalProperties: false },
 );
-
-const ROUTINE_ACTION_FIELDS: Readonly<
-	Record<string, { readonly required: readonly string[]; readonly optional: readonly string[] }>
-> = {
-	list: { required: [], optional: ["after"] },
-	get: { required: ["routineId"], optional: [] },
-	create: { required: ["routineId", "prompt", "schedule"], optional: ["profileId", "knowledge"] },
-	update: {
-		required: ["routineId", "prompt", "schedule", "expectedRevision"],
-		optional: ["profileId", "knowledge"],
-	},
-	pause: { required: ["routineId", "expectedRevision"], optional: [] },
-	resume: { required: ["routineId", "expectedRevision"], optional: [] },
-	delete: { required: ["routineId", "expectedRevision"], optional: [] },
-	run: { required: ["routineId", "expectedRevision"], optional: [] },
-	note: { required: ["routineId", "text"], optional: [] },
-	reset_progress: { required: ["routineId"], optional: [] },
-};
 
 /**
  * What is wrong with a routine call, by field name: the action's required fields that are absent and the supplied fields
@@ -249,11 +225,11 @@ function describeRoutineActionProblem(params: unknown): string {
 	const generic = "Routine action has missing, invalid or forbidden fields";
 	if (typeof params !== "object" || params === null) return generic;
 	const given = params as Record<string, unknown>;
-	const fields = typeof given.action === "string" ? ROUTINE_ACTION_FIELDS[given.action] : undefined;
-	if (!fields) return `${generic}: action must be one of ${Object.keys(ROUTINE_ACTION_FIELDS).join(", ")}`;
+	const schema = typeof given.action === "string" ? actionSchemas.get(given.action) : undefined;
+	if (!schema) return `${generic}: action must be one of ${[...actionSchemas.keys()].join(", ")}`;
 	const present = (key: string) => given[key] !== undefined;
-	const missing = fields.required.filter((key) => !present(key));
-	const allowed = new Set(["action", ...fields.required, ...fields.optional]);
+	const missing = (schema.required ?? []).filter((key) => !present(key));
+	const allowed = new Set(Object.keys(schema.properties));
 	const forbidden = Object.keys(given).filter((key) => given[key] !== undefined && !allowed.has(key));
 	const parts = [
 		...(missing.length > 0 ? [`${given.action} needs ${missing.join(", ")}`] : []),

@@ -10,16 +10,16 @@ import {
 	rejectAgentsMdProposal,
 	reviewAgentsMdStewardship,
 } from "../../core/learning/agents-md-stewardship.ts";
+import { AUTONOMY_AUTO_LEARN_PRESETS } from "../../core/learning/auto-learn-settings.ts";
 import type {
 	AutonomyMode,
 	AutonomySettings,
 	ResolvedEdgeSettings,
 	ResolvedLearningPolicySettings,
-	SettingsScope,
 } from "../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
-import { AUTONOMY_MODES, type AutoLearnController } from "./auto-learn-controller.ts";
+import type { AutoLearnController } from "./auto-learn-controller.ts";
 import { presentModelFitnessOutcome } from "./model-fitness-presentation.ts";
 import { appendReport, type ReportRenderHost } from "./report-commands.ts";
 
@@ -34,9 +34,9 @@ export interface AutonomyHost extends ReportRenderHost {
 	readonly session: AgentSession;
 	readonly settingsManager: AutonomyCommandsSettingsSource;
 	showStatus(message: string): void;
-	applyAutonomyMode(mode: AutonomyMode, scope?: SettingsScope): void;
 	readonly autoLearn: Pick<
 		AutoLearnController,
+		| "applyAutonomyMode"
 		| "launchManualAutoLearn"
 		| "formatAutoLearnStatus"
 		| "getEffectiveAutoLearnSettings"
@@ -70,9 +70,9 @@ export function formatAutonomyStatus(host: Pick<AutonomyHost, "settingsManager" 
 export function handleAutonomyCommand(host: AutonomyHost, text: string): void {
 	const words = interfaceText().autonomyCommands.autonomy;
 	const action = text.slice("/autonomy".length).trim() || "status";
-	if (AUTONOMY_MODES.includes(action as AutonomyMode)) {
+	if (Object.hasOwn(AUTONOMY_AUTO_LEARN_PRESETS, action)) {
 		const mode = action as AutonomyMode;
-		host.applyAutonomyMode(mode);
+		host.autoLearn.applyAutonomyMode(mode);
 		host.showStatus(words.modeSet(mode, mode === "full"));
 		return;
 	}

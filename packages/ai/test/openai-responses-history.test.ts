@@ -1,10 +1,16 @@
+import type { ResponseOutputMessage, ResponseStreamEvent } from "openai/resources/responses/responses.js";
 import { Type } from "typebox";
 import { expect, it } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix, responsesInputPrefix } from "../src/history-work.ts";
-import { buildResponsesInput, convertResponsesMessages } from "../src/providers/openai-responses-shared.ts";
+import {
+	buildResponsesInput,
+	convertResponsesMessages,
+	processResponsesStream,
+} from "../src/providers/openai-responses-shared.ts";
 import { createAssistantMessage } from "../src/providers/provider-runtime.ts";
 import type { Message, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
+import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
 
 const model: Model<"openai-responses"> = {
 	id: "fixture",
@@ -19,6 +25,56 @@ const model: Model<"openai-responses"> = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 };
 const providers = new Set(["openai"]);
+
+it("settles items once across item.done and terminal output, including completed-only blocks", async () => {
+	const message: ResponseOutputMessage = {
+		type: "message",
+		id: "m",
+		content: [],
+		role: "assistant",
+		status: "completed",
+	};
+	const reasoning = { type: "reasoning", id: "r", summary: [{ type: "summary_text", text: "plan" }] };
+	const call = { type: "function_call", id: "f", call_id: "c", name: "read", arguments: '{"path":"p"}' };
+	async function* chunks() {
+		yield { type: "response.output_item.added", item: message } as ResponseStreamEvent;
+		yield { type: "response.output_text.delta", delta: "answer" } as ResponseStreamEvent;
+		yield { type: "response.refusal.delta", delta: " declined" } as ResponseStreamEvent;
+		yield { type: "response.output_item.done", item: message } as ResponseStreamEvent;
+		yield {
+			type: "response.completed",
+			response: { status: "completed", output: [message, reasoning, call] },
+		} as ResponseStreamEvent;
+	}
+	const output = createAssistantMessage(model);
+	const stream = new AssistantMessageEventStream();
+	await processResponsesStream(chunks(), output, stream, model);
+	stream.end(output);
+	const events: string[] = [];
+	for await (const event of stream) {
+		if ("contentIndex" in event) events.push(`${event.type}:${event.contentIndex}`);
+	}
+	expect(events).toEqual([
+		"text_start:0",
+		"text_delta:0",
+		"text_delta:0",
+		"text_end:0",
+		"thinking_start:1",
+		"thinking_end:1",
+		"toolcall_start:2",
+		"toolcall_end:2",
+	]);
+	expect(output.stopReason).toBe("toolUse");
+	expect(message.content).toEqual([
+		{ type: "output_text", text: "answer", annotations: [] },
+		{ type: "refusal", refusal: " declined" },
+	]);
+	expect(output.content).toMatchObject([
+		{ text: "answer declined" },
+		{ thinking: "plan" },
+		{ id: "c|f", arguments: { path: "p" } },
+	]);
+});
 
 function owned(messages: Message[], previous?: Message[], count = previous?.length ?? 0): Message[] {
 	Object.freeze(messages);

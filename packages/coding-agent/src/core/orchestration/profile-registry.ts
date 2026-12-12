@@ -1,5 +1,6 @@
 import { formatModelBinding } from "../models/model-identity.ts";
 import { describeToolCapabilityAuthority, resolveProfileToolCapabilities } from "../tool-capability-policy.ts";
+import { deepFreeze } from "../util/deep-freeze.ts";
 import { duplicateStrings, hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import { isWorkerAuthorityPath } from "./bounded-string-array.ts";
 import type {
@@ -503,25 +504,6 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 	return profile;
 }
 
-function freezeProfile(profile: OrchestrationProfile): OrchestrationProfile {
-	const clone = structuredClone(profile);
-	for (const candidate of clone.modelPolicy.candidates) Object.freeze(candidate);
-	Object.freeze(clone.modelPolicy.candidates);
-	Object.freeze(clone.modelPolicy);
-	Object.freeze(clone.capabilityCeiling);
-	Object.freeze(clone.toolNames);
-	Object.freeze(clone.resourceProfileNames);
-	Object.freeze(clone.dispatchProfileIds);
-	if (clone.executionPolicy) {
-		Object.freeze(clone.executionPolicy.allowedExecutables);
-		Object.freeze(clone.executionPolicy.allowedEnvironmentVariables);
-		Object.freeze(clone.executionPolicy);
-	}
-	if (clone.delegationLimits) Object.freeze(clone.delegationLimits);
-	Object.freeze(clone.budget);
-	return Object.freeze(clone);
-}
-
 export class OrchestrationProfileRegistry {
 	private readonly profiles = new Map<string, OrchestrationProfile>();
 
@@ -577,7 +559,7 @@ export class OrchestrationProfileRegistry {
 		}
 		const message = checkLinks && this.invalidLink(profile);
 		if (message) throw new OrchestrationProfileError(message);
-		this.profiles.set(profile.profileId, freezeProfile(profile));
+		this.profiles.set(profile.profileId, deepFreeze(structuredClone(profile)));
 	}
 
 	get(profileId: string): OrchestrationProfile | undefined {

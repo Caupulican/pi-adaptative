@@ -1,12 +1,4 @@
-/**
- * Pure retention-eligibility helpers for ContextItem.
- *
- * These functions only classify what a runtime policy is *allowed* to do with an item;
- * they do not mutate, evict, or summarize anything themselves, and they never touch the
- * transcript or artifact stores. Per contracts-and-retention.md, dropping from model
- * context must never mean deleting from storage: these helpers only ever describe prompt
- * inclusion, not deletion.
- */
+/** Classify prompt retention without mutating stored evidence. Live retrieval is checked by the context audit. */
 
 import { type ContextItem, HARD_RETAINED_CONTEXT_KINDS } from "./context-item.ts";
 
@@ -20,22 +12,6 @@ export interface RetentionEligibility {
 	reasonCodes: string[];
 }
 
-/**
- * True if the item carries a ref at all. This is item-level and store-free by design: it
- * does not check whether an artifact ref is still resolvable in a live artifact store
- * (that check belongs to a store-aware layer, e.g. `HardConstraintFlags` in
- * policy-types.ts). Do not treat this as "retrieval is available" when wiring a real store.
- */
-function hasReferencedEvidence(item: ContextItem): boolean {
-	return item.primaryRef !== undefined || (item.evidenceRefs?.length ?? 0) > 0;
-}
-
-/**
- * True if `kind`/`retentionClass` combination must never be dropped or summarized away,
- * regardless of budget pressure. Mirrors the "Hard retention rules" in
- * contracts-and-retention.md: pinned items and the explicitly hard-retained kinds
- * (user instructions, approvals, denials, safety constraints).
- */
 export function isHardRetained(item: ContextItem): boolean {
 	return item.retentionClass === "pinned" || HARD_RETAINED_CONTEXT_KINDS.has(item.kind);
 }
@@ -55,26 +31,15 @@ export function evaluateRetentionEligibility(item: ContextItem): RetentionEligib
 		};
 	}
 
-	const retrievable = hasReferencedEvidence(item);
+	const retrievable = item.primaryRef !== undefined || (item.evidenceRefs?.length ?? 0) > 0;
 
 	switch (item.retentionClass) {
 		case "active":
-			// Current working state (active goal, open requirement, plan, blocker):
-			// must stay present while active. Summarizing requires evidence so the
-			// summary does not silently lose decision-bearing facts.
-			return {
-				allowedActions: retrievable ? ["keep_raw", "summarize"] : ["keep_raw"],
-				hardRetained: false,
-				reasonCodes: retrievable ? ["active_summarizable"] : ["active_no_retrieval_path"],
-			};
 		case "decision_bearing":
-			// Evidence for a current decision (latest failing check, current diff, etc.):
-			// keep while the decision is pending. Only summarizable with an evidence ref
-			// so exact identifiers remain recoverable.
 			return {
 				allowedActions: retrievable ? ["keep_raw", "summarize"] : ["keep_raw"],
 				hardRetained: false,
-				reasonCodes: retrievable ? ["decision_bearing_summarizable"] : ["decision_bearing_no_retrieval_path"],
+				reasonCodes: [`${item.retentionClass}_${retrievable ? "summarizable" : "no_retrieval_path"}`],
 			};
 		case "useful":
 			// Can be summarized or evicted if budget is tight AND retrieval is available.

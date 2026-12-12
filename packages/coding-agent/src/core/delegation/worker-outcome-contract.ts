@@ -15,60 +15,11 @@ export type OutcomeScope = (typeof OUTCOME_SCOPES)[number];
 export const BLOCKER_ATTRIBUTIONS = ["model", "provider", "task", "harness", "owner", "environment", "none"] as const;
 export type BlockerAttribution = (typeof BLOCKER_ATTRIBUTIONS)[number];
 
-/** The one closed blocker taxonomy. Design-specific causes ride in `Outcome.sourceCodes`, never as new members here. */
-export const BLOCKER_CODES = [
-	"none",
-	// work quality (attribution model)
-	"requirement_uncovered",
-	"evidence_missing",
-	"evidence_contradicts_claim",
-	"output_malformed",
-	"context_exhausted",
-	"time_exhausted",
-	"model_unfit",
-	"verification_failed",
-	// model fit and provider
-	"model_fit_open",
-	"model_unavailable",
-	"provider_transient",
-	"provider_quota",
-	"provider_auth",
-	// stated by the worker (declarable subset) or settled later
-	"worker_reported_blocker",
-	"missing_input",
-	"dependency_wrong",
-	"needs_owner_decision",
-	"needs_root_answer",
-	"external_unavailable",
-	// authority and scope
-	"scope_denied",
-	"owner_authority_required",
-	// verification state
-	"verification_pending",
-	"unverified_result",
-	// limits and time
-	"budget_exhausted",
-	"deadline_reached",
-	// environment and placement
-	"capacity_unavailable",
-	"placement_unreachable",
-	"interrupted",
-	"action_outcome_unknown",
-	"result_unverifiable",
-	// harness and request
-	"dependency_failed",
-	"preflight_failed",
-	"request_rejected",
-	// cancellation
-	"cancelled_by_owner",
-	"superseded",
-	"unclassified",
-] as const;
-export type BlockerCode = (typeof BLOCKER_CODES)[number];
-
-/** The blocker each code is attributed to; only `model` attribution is evidence about the model's work. */
-export const BLOCKER_ATTRIBUTION: Readonly<Record<BlockerCode, BlockerAttribution>> = {
+/** The closed blocker taxonomy. Only model attribution is evidence about the model's work.
+ * Design-specific causes ride in `Outcome.sourceCodes`, never as new members here. */
+export const BLOCKER_ATTRIBUTION = {
 	none: "none",
+	// work quality (attribution model)
 	requirement_uncovered: "model",
 	evidence_missing: "model",
 	evidence_contradicts_claim: "model",
@@ -77,35 +28,45 @@ export const BLOCKER_ATTRIBUTION: Readonly<Record<BlockerCode, BlockerAttributio
 	time_exhausted: "model",
 	model_unfit: "model",
 	verification_failed: "model",
+	// model fit and provider
 	model_fit_open: "none",
 	model_unavailable: "provider",
 	provider_transient: "provider",
 	provider_quota: "provider",
 	provider_auth: "provider",
+	// stated by the worker (declarable subset) or settled later
 	worker_reported_blocker: "task",
 	missing_input: "task",
 	dependency_wrong: "task",
 	needs_owner_decision: "owner",
 	needs_root_answer: "task",
 	external_unavailable: "environment",
+	// authority and scope
 	scope_denied: "harness",
 	owner_authority_required: "owner",
+	// verification state
 	verification_pending: "task",
 	unverified_result: "none",
+	// limits and time
 	budget_exhausted: "task",
 	deadline_reached: "task",
+	// environment and placement
 	capacity_unavailable: "environment",
 	placement_unreachable: "environment",
 	interrupted: "environment",
 	action_outcome_unknown: "environment",
 	result_unverifiable: "environment",
+	// harness and request
 	dependency_failed: "task",
 	preflight_failed: "harness",
 	request_rejected: "harness",
+	// cancellation
 	cancelled_by_owner: "owner",
 	superseded: "none",
 	unclassified: "none",
-};
+} as const satisfies Record<string, BlockerAttribution>;
+export type BlockerCode = keyof typeof BLOCKER_ATTRIBUTION;
+export const BLOCKER_CODES = Object.keys(BLOCKER_ATTRIBUTION) as readonly BlockerCode[];
 
 /** Every blocker a worker may declare through `submit_report.blockerCode` once a delegation runtime exists. */
 export const WORKER_DECLARABLE_BLOCKERS = [

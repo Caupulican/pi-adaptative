@@ -1,7 +1,16 @@
 import { expect, it, vi } from "vitest";
+import { wrapBracketedPaste } from "../src/bracketed-paste.ts";
 import { Editor, type EditorOptions } from "../src/components/editor.ts";
 import { Input } from "../src/components/input.ts";
-import { isKittyProtocolActive, matchesKey, parseKey, setKittyProtocolActive } from "../src/keys.ts";
+import {
+	decodeKittyPrintable,
+	isKeyRelease,
+	isKeyRepeat,
+	isKittyProtocolActive,
+	matchesKey,
+	parseKey,
+	setKittyProtocolActive,
+} from "../src/keys.ts";
 import type { TUI } from "../src/tui.ts";
 
 it("rejects embedded C0, DEL and C1 in raw keys while accepting Unicode text", () => {
@@ -53,6 +62,22 @@ it.each([false, true])("shares kill and yank bindings with private content set t
 		widget.handleInput("\x1b[D");
 		widget.handleInput("\x1by");
 		expect(value()).toBe(sensitive ? "" : "a");
+	}
+});
+
+it("keeps Kitty event detection independent of key identity, shifted text and previous input", () => {
+	const shifted = "\x1b[49:33:99;2:2u";
+	expect(parseKey(shifted)).toBe("shift+1");
+	expect(decodeKittyPrintable(shifted)).toBe("!");
+	for (const ending of ["u", "~", "A", "B", "C", "D", "F", "H"]) {
+		const release = `\x1b[1;5:3${ending}`;
+		const repeat = `\x1b[1;5:2${ending}`;
+		expect(isKeyRelease(release)).toBe(true);
+		expect(isKeyRepeat(repeat)).toBe(true);
+		expect(isKeyRelease(repeat)).toBe(false);
+		expect(isKeyRepeat(release)).toBe(false);
+		expect(isKeyRelease(wrapBracketedPaste(release))).toBe(false);
+		expect(isKeyRepeat(wrapBracketedPaste(repeat))).toBe(false);
 	}
 });
 
@@ -125,6 +150,9 @@ it.each([
 	["\x1bOa", "ctrl+up", "up"],
 	["\x1b[1;3D", "alt+left", "left"],
 	["\x1b[1;5:2C", "ctrl+right", "right"],
+	["\x1b[1;5:3H", "ctrl+home", "home"],
+	["\x1b[1;5:2F", "ctrl+end", "end"],
+	["\x1b[6;2:3~", "shift+pageDown", "pageDown"],
 	["\x1b[3~", "delete", "insert"],
 	["\x1b\x7f", "alt+backspace", "backspace"],
 	["\x1b[27;5;127~", "ctrl+backspace", "backspace"],

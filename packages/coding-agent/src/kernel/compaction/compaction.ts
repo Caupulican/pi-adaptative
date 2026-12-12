@@ -47,6 +47,7 @@ import {
 	stripCompactionOwnerMessages,
 	withoutCompactionOwnerHistory,
 } from "./owner-history.ts";
+import { estimateStringTokens, estimateTokensFromChars } from "./token-budget.ts";
 import {
 	addPersistedFileOperations,
 	computeFileLists,
@@ -470,9 +471,7 @@ export function shouldCompact(
 // ============================================================================
 
 function estimateTextAndImageContentChars(content: string | Array<{ type: string; text?: string }>): number {
-	if (typeof content === "string") {
-		return content.length;
-	}
+	if (typeof content === "string") return content.length;
 
 	let chars = 0;
 	for (const block of content) {
@@ -492,44 +491,30 @@ function estimateTextAndImageContentChars(content: string | Array<{ type: string
  */
 export function estimateTokens(message: AgentMessage): number {
 	let chars = 0;
-
 	switch (message.role) {
-		case "user": {
-			chars = estimateTextAndImageContentChars(
-				(message as { content: string | Array<{ type: string; text?: string }> }).content,
-			);
-			return Math.ceil(chars / 4);
-		}
-		case "assistant": {
-			const assistant = message as AssistantMessage;
-			for (const block of assistant.content) {
-				if (block.type === "text") {
-					chars += block.text.length;
-				} else if (block.type === "thinking") {
-					chars += block.thinking.length;
-				} else if (block.type === "toolCall") {
-					chars += block.name.length + JSON.stringify(block.arguments).length;
-				}
-			}
-			return Math.ceil(chars / 4);
-		}
+		case "user":
 		case "custom":
-		case "toolResult": {
+		case "toolResult":
 			chars = estimateTextAndImageContentChars(message.content);
-			return Math.ceil(chars / 4);
-		}
-		case "bashExecution": {
+			break;
+		case "assistant":
+			for (const block of message.content) {
+				if (block.type === "text") chars += block.text.length;
+				else if (block.type === "thinking") chars += block.thinking.length;
+				else if (block.type === "toolCall") chars += block.name.length + JSON.stringify(block.arguments).length;
+			}
+			break;
+		case "bashExecution":
 			chars = message.command.length + message.output.length;
-			return Math.ceil(chars / 4);
-		}
+			break;
 		case "branchSummary":
-		case "compactionSummary": {
+		case "compactionSummary":
 			chars = message.summary.length;
-			return Math.ceil(chars / 4);
-		}
+			break;
+		default:
+			message satisfies never;
 	}
-
-	return 0;
+	return estimateTokensFromChars(chars);
 }
 
 /**
@@ -1264,9 +1249,7 @@ function removeSummarySection(summary: string, heading: string): string {
 	return kept.join("\n").trim();
 }
 
-export function estimateStringTokens(text: string): number {
-	return Math.ceil(text.length / 4);
-}
+export { estimateStringTokens };
 
 export interface CompactionPreparation {
 	ownerHistory?: readonly CompactionOwnerInput[];

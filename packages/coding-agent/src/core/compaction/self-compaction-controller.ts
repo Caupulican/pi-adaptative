@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { AgentBusyError } from "../../kernel/agent.ts";
+import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import { messageRevision } from "../../kernel/message-revision.ts";
@@ -1001,7 +1002,7 @@ export class SelfCompactionController {
 		const evidence =
 			request.releaseEvidence ??
 			captureReleaseEvidence(this.deps.turnReleaseContext()?.floorTokens, legacyTokens, undefined);
-		const noteTokens = Math.max(1, Math.ceil(request.note.length / 4));
+		const noteTokens = Math.max(1, estimateStringTokens(request.note));
 		const compactableBefore =
 			evidence?.tokensBefore !== undefined ? evidence.tokensBefore - evidence.floorTokens : undefined;
 		const outcome =

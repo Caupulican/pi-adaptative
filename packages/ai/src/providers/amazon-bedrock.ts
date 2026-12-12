@@ -52,9 +52,12 @@ import { isNonNullObject, isRecord } from "../utils/value-guards.ts";
 import { isAnthropicHaiku55 } from "./anthropic-model-family.ts";
 import { getRecoverableBedrockSsoError } from "./bedrock-sso.ts";
 import {
+	appendTextOrThinkingDelta,
 	applyProviderPayloadHook,
 	commitSuccessfulAssistantParse,
+	completeAssistantStream,
 	createAssistantMessage,
+	finishContentBlock,
 	mapStandardThinkingEffort,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
@@ -238,9 +241,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 							const mapped = mapStopReason(item.messageStop.stopReason);
 							output.stopReason = mapped.stopReason;
 							if (mapped.errorMessage) output.errorMessage = mapped.errorMessage;
-							if (output.stopReason !== "error" && output.stopReason !== "aborted") {
-								commitSuccessfulAssistantParse(output);
-							}
+							commitSuccessfulAssistantParse(output);
 						} else if (item.metadata) {
 							handleMetadata(item.metadata, model, output);
 						} else if (item.internalServerException) {
@@ -260,8 +261,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 						throw new Error(output.errorMessage || "An unknown error occurred");
 					}
 
-					stream.push({ type: "done", reason: output.stopReason, message: output });
-					stream.end();
+					completeAssistantStream(stream, output);
 					break;
 				} catch (error) {
 					const guardError = unwrapProviderRequestGuardError(error);
@@ -448,8 +448,7 @@ function handleContentBlockDelta(
 			stream.push({ type: "text_start", contentIndex: index, partial: output });
 		}
 		if (block.type === "text") {
-			block.text += delta.text;
-			stream.push({ type: "text_delta", contentIndex: index, delta: delta.text, partial: output });
+			appendTextOrThinkingDelta(stream, output, block, index, delta.text);
 		}
 	} else if (delta?.toolUse && block?.type === "toolCall") {
 		const fragment = delta.toolUse.input || "";
@@ -470,13 +469,7 @@ function handleContentBlockDelta(
 
 		if (thinkingBlock?.type === "thinking") {
 			if (delta.reasoningContent.text) {
-				thinkingBlock.thinking += delta.reasoningContent.text;
-				stream.push({
-					type: "thinking_delta",
-					contentIndex: thinkingIndex,
-					delta: delta.reasoningContent.text,
-					partial: output,
-				});
+				appendTextOrThinkingDelta(stream, output, thinkingBlock, thinkingIndex, delta.reasoningContent.text);
 			}
 			if (delta.reasoningContent.redactedContent) {
 				thinkingBlock.redacted = true;
@@ -517,21 +510,12 @@ function handleContentBlockStop(
 	const index = blocks.findIndex((b) => b.index === event.contentBlockIndex);
 	const block = blocks[index];
 	if (!block) return;
-	delete (block as Block).index;
-
-	switch (block.type) {
-		case "text":
-			stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: output });
-			break;
-		case "thinking":
-			stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
-			break;
-		case "toolCall":
-			block.arguments = parseStreamingJson(block.partialJson);
-			delete (block as Block).partialJson;
-			stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
-			break;
+	delete block.index;
+	if (block.type === "toolCall") {
+		block.arguments = parseStreamingJson(block.partialJson);
+		delete block.partialJson;
 	}
+	finishContentBlock(stream, output, block, index);
 }
 
 /**

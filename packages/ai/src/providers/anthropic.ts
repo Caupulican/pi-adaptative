@@ -72,12 +72,14 @@ import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { readLineEvents } from "./line-events.ts";
 import {
+	appendTextOrThinkingDelta,
 	applyProviderPayloadHook,
 	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	completeAssistantStream,
 	createAssistantMessage,
 	executeWithAuthRecovery,
+	finishContentBlock,
 	getAnthropicCacheControl,
 	markProviderTransportPreWire,
 	prepareProviderWireSend,
@@ -663,71 +665,31 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						startBlock(block, "toolcall_start");
 					}
 				} else if (event.type === "content_block_delta") {
-					if (event.delta.type === "text_delta") {
-						const index = blocks.findIndex((b) => b.index === event.index);
-						const block = blocks[index];
-						if (block && block.type === "text") {
-							block.text += event.delta.text;
-							stream.push({
-								type: "text_delta",
-								contentIndex: index,
-								delta: event.delta.text,
-								partial: output,
-							});
-						}
-					} else if (event.delta.type === "thinking_delta") {
-						const index = blocks.findIndex((b) => b.index === event.index);
-						const block = blocks[index];
-						if (block && block.type === "thinking") {
-							block.thinking += event.delta.thinking;
-							stream.push({
-								type: "thinking_delta",
-								contentIndex: index,
-								delta: event.delta.thinking,
-								partial: output,
-							});
-						}
-					} else if (event.delta.type === "input_json_delta") {
-						const index = blocks.findIndex((b) => b.index === event.index);
-						const block = blocks[index];
-						if (block && block.type === "toolCall") {
-							block.partialJson += event.delta.partial_json;
-							stageToolArguments(block, block.partialJson, event.delta.partial_json);
-							stream.push({
-								type: "toolcall_delta",
-								contentIndex: index,
-								delta: event.delta.partial_json,
-								partial: output,
-							});
-						}
-					} else if (event.delta.type === "signature_delta") {
-						const index = blocks.findIndex((b) => b.index === event.index);
-						const block = blocks[index];
-						if (block && block.type === "thinking") {
-							// Signature deltas replace the authoritative value; they are not fragments.
-							block.thinkingSignature = event.delta.signature;
-						}
+					const index = blocks.findIndex((b) => b.index === event.index);
+					const block = blocks[index];
+					if (event.delta.type === "text_delta" && block?.type === "text") {
+						appendTextOrThinkingDelta(stream, output, block, index, event.delta.text);
+					} else if (event.delta.type === "thinking_delta" && block?.type === "thinking") {
+						appendTextOrThinkingDelta(stream, output, block, index, event.delta.thinking);
+					} else if (event.delta.type === "input_json_delta" && block?.type === "toolCall") {
+						block.partialJson += event.delta.partial_json;
+						stageToolArguments(block, block.partialJson, event.delta.partial_json);
+						stream.push({
+							type: "toolcall_delta",
+							contentIndex: index,
+							delta: event.delta.partial_json,
+							partial: output,
+						});
+					} else if (event.delta.type === "signature_delta" && block?.type === "thinking") {
+						// Signature deltas replace the authoritative value; they are not fragments.
+						block.thinkingSignature = event.delta.signature;
 					}
 				} else if (event.type === "content_block_stop") {
 					const index = blocks.findIndex((b) => b.index === event.index);
 					const block = blocks[index];
 					if (block) {
 						delete (block as any).index;
-						if (block.type === "text") {
-							stream.push({
-								type: "text_end",
-								contentIndex: index,
-								content: block.text,
-								partial: output,
-							});
-						} else if (block.type === "thinking") {
-							stream.push({
-								type: "thinking_end",
-								contentIndex: index,
-								content: block.thinking,
-								partial: output,
-							});
-						} else if (block.type === "toolCall") {
+						if (block.type === "toolCall") {
 							if (block.partialJson.length > 0) {
 								block.arguments = parseStreamingJson(block.partialJson);
 							} else if (Object.keys(block.arguments).length > 0) {
@@ -742,13 +704,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 							// Finalize in-place and strip the scratch buffer so replay only
 							// carries parsed arguments.
 							delete (block as { partialJson?: string }).partialJson;
-							stream.push({
-								type: "toolcall_end",
-								contentIndex: index,
-								toolCall: block,
-								partial: output,
-							});
 						}
+						finishContentBlock(stream, output, block, index);
 					}
 				} else if (event.type === "message_delta") {
 					if (event.delta.stop_reason) {

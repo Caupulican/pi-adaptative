@@ -1,24 +1,6 @@
-/**
- * Goal auto-continuation loop.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Drives the bounded "keep the
- * active goal moving" loop: each pass reads the goal runtime snapshot, and — only while the snapshot
- * says `continue` — submits one continuation prompt back through the session's own prompt path. It
- * owns no state; the goal state lives in the session log and is read fresh every pass. Termination is
- * gated only by real terminal conditions and limits the owner explicitly supplied: an optional
- * per-invocation turn cap, an optional per-invocation wall-clock cap, and an optional durable token
- * budget on the goal. Each submitted pass still reports turn/wall-clock telemetry; provider usage
- * and spend are attributed at the response boundary. The host compares each pass's authoritative
- * progress revision and records unchanged passes as stalls, so the continuation prompt can force
- * a different recovery approach even when a model omits a voluntary `no_progress` call.
- */
-
+/** Drives the session's bounded continuation. A routed cycle can move work without submitting a root turn. */
 import type { AgentRunawayStopInfo } from "../kernel/loop-config.ts";
-import {
-	consecutiveEmptyRepliesStopInfo,
-	createEmptyPassRunawayTracker,
-	MAX_CONSECUTIVE_EMPTY_TURNS,
-} from "../kernel/reliability/empty-turn-guard.ts";
+import { createEmptyPassRunawayTracker } from "../kernel/reliability/empty-turn-guard.ts";
 import type {
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
@@ -26,76 +8,44 @@ import type {
 	GoalContinuationOnceOptions,
 	GoalContinuationOnceResult,
 	GoalContinuationTurnOutcome,
-	PromptOptions,
 } from "./agent-session-contracts.ts";
-import {
-	buildGoalContinuationPrompt,
-	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
-} from "./goals/goal-continuation-prompt.ts";
+import { buildGoalContinuationPrompt } from "./goals/goal-continuation-prompt.ts";
 import { GoalBudgetExhaustedError } from "./goals/goal-execution-errors.ts";
 import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "./goals/goal-runtime-snapshot.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
+import {
+	ObjectiveExecutionInterruptedError,
+	sameGoalExecution,
+	sameGoalInstance,
+} from "./objective-execution/current-objective-execution.ts";
 import { isContinuationNotAdmitted } from "./run-admission.ts";
 
-/**
- * Resolve an owner-supplied durable goal budget. Wall-clock and spend counters are deliberately
- * absent here: they are telemetry unless the public goal contract grows matching explicit limits.
- * Execution limits are policy inputs, not hidden runtime defaults.
- */
-function getExplicitGoalBudgetExhaustion(state: GoalState | undefined): string | undefined {
-	if (!state || !isGoalExecutionActive(state.status)) return undefined;
-	if (state.tokenBudget !== undefined && (state.tokensUsed ?? 0) >= state.tokenBudget) {
+export function goalBudgetExhaustion(state: GoalState): string | undefined {
+	if (
+		isGoalExecutionActive(state.status) &&
+		state.tokenBudget !== undefined &&
+		(state.tokensUsed ?? 0) >= state.tokenBudget
+	) {
 		return `token budget exhausted (${state.tokensUsed ?? 0}/${state.tokenBudget})`;
 	}
 	return undefined;
 }
 
-/**
- * Maps a non-"continue" continuation action onto the loop's own stopReason vocabulary.
- * `"waiting"` (a worker is dispatched against an open requirement) gets its OWN benign stopReason so
- * a wait is never misreported as `continuation_not_allowed` (which reads as a terminal refusal) —
- * callers/telemetry can tell "paused, will resume on its own" apart from "stopped, needs a human or a
- * new decision." Every other non-continue action (ask-user/finalize/stop) keeps the existing
- * `continuation_not_allowed` stopReason unchanged.
- */
-function nonContinueStopReason(snapshot: GoalRuntimeSnapshot): GoalContinuationLoopStopReason {
-	return snapshot.continuation.action === "waiting" ? "worker_in_flight" : "continuation_not_allowed";
+export interface GoalLoopControllerDeps {
+	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot;
+	prompt(text: string, goal: GoalState): Promise<GoalContinuationTurnOutcome | undefined>;
+	reopenUnsupportedCompletion?(): boolean;
+	recordGoalContinuationFailure(error: unknown, goal: GoalState): void;
+	markGoalBudgetLimited(reason: string): void;
+	notifyContinuationEvaluated?(snapshot: GoalRuntimeSnapshot): Promise<void> | void;
+	onEmptyContinuationRunaway?(info: AgentRunawayStopInfo): void;
+	hasActiveSelfCompaction?(): boolean;
 }
 
-export interface GoalLoopControllerDeps {
-	/** Read the current goal runtime snapshot (continuation decision + goal state) fresh each pass. */
-	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot;
-	/** Submit a continuation prompt through the session's own prompt path. */
-	prompt(text: string, options?: PromptOptions): Promise<GoalContinuationTurnOutcome>;
-	/**
-	 * Report one submitted pass's turn and duration. The session execution owner persists active
-	 * time and provider usage; this report must not double-charge that time. Called once per
-	 * pass actually SUBMITTED (never for a no-op `continueGoalOnce` call).
-	 */
-	recordGoalContinuationPass(pass: {
-		turns: number;
-		wallClockMs: number;
-		goalId: string;
-		progressRevision: number;
-		stallTurns: number;
-		outcome?: GoalContinuationTurnOutcome["outcome"];
-		completionTurn?: number;
-	}): void;
-	/**
-	 * Persist an exhausted/non-retryable continuation failure as a stopped goal state. `goalId` is the
-	 * goal whose pass failed; a goal that replaced it during the pass is never stopped by it.
-	 */
-	recordGoalContinuationFailure(error: unknown, goalId: string): void;
-	/** Persist a reason-specific budget terminal state before returning control. */
-	markGoalBudgetLimited(reason: string): void;
-	/** Optional callback when a continuation decision is evaluated (used for shadow route evaluation). */
-	notifyContinuationEvaluated?(snapshot: GoalRuntimeSnapshot): Promise<void> | void;
-	/** Whether the latest finished run ended on an assistant turn with neither text nor tool calls. */
-	endedOnEmptyReply?(): boolean;
-	/** Route consecutive empty continuation replies through the session's runaway-recovery guard. */
-	onEmptyContinuationRunaway?(info: AgentRunawayStopInfo): void;
-	/** Yield goal continuation while a self-compaction handoff is active. */
-	hasActiveSelfCompaction?(): boolean;
+type LoopPass = GoalContinuationOnceResult & { stopReason?: GoalContinuationLoopStopReason };
+
+function pauseReason(snapshot: GoalRuntimeSnapshot): GoalContinuationLoopStopReason {
+	return snapshot.continuation.action === "waiting" ? "worker_in_flight" : "continuation_not_allowed";
 }
 
 export class GoalLoopController {
@@ -105,188 +55,147 @@ export class GoalLoopController {
 		this.deps = deps;
 	}
 
-	async continueGoalOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
-		const snapshot = this.deps.getGoalRuntimeSnapshot({ maxStallTurns: options.maxStallTurns });
+	continueGoalOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
+		return this.submit(this.deps.getGoalRuntimeSnapshot(options), options);
+	}
 
-		if (snapshot.continuation.action !== "continue" || this.deps.hasActiveSelfCompaction?.()) {
-			await this.deps.notifyContinuationEvaluated?.(snapshot);
+	private async submit(
+		snapshot: GoalRuntimeSnapshot,
+		options: GoalContinuationOnceOptions,
+	): Promise<GoalContinuationOnceResult> {
+		const evaluation = this.deps.notifyContinuationEvaluated?.(snapshot);
+		if (evaluation) {
+			await evaluation;
+			// A shadow route is advisory. It can outlive the branch or the owner's permission to continue.
+			const current = this.deps.getGoalRuntimeSnapshot({ maxStallTurns: options.maxStallTurns });
+			if (!snapshot.goalState || !sameGoalExecution(snapshot.goalState, current.goalState))
+				return { submitted: false, snapshot: current };
+			snapshot = current;
+		}
+		const goal = snapshot.goalState;
+		if (!goal || snapshot.continuation.action !== "continue" || this.deps.hasActiveSelfCompaction?.()) {
 			return { submitted: false, snapshot };
 		}
-
-		await this.deps.notifyContinuationEvaluated?.(snapshot);
 		const prompt = buildGoalContinuationPrompt();
-		const turnOutcome = await this.deps.prompt(prompt.text, {
-			expandPromptTemplates: false,
-			processSlashCommands: false,
-			autoContinueGoal: false,
-			internalContextType: GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
-			goalExecutionId: snapshot.goalState?.goalId,
-		});
-
+		let turn: GoalContinuationTurnOutcome | undefined;
+		try {
+			turn = await this.deps.prompt(prompt.text, goal);
+		} catch (error) {
+			if (
+				!(
+					isContinuationNotAdmitted(error) ||
+					error instanceof GoalBudgetExhaustedError ||
+					error instanceof ObjectiveExecutionInterruptedError
+				)
+			)
+				this.deps.recordGoalContinuationFailure(error, goal);
+			throw error;
+		}
+		if (!turn) return { submitted: false, snapshot, turnOutcome: "interrupted" };
+		if (turn.outcome === "errored")
+			this.deps.recordGoalContinuationFailure(new Error(turn.errorMessage ?? "provider turn ended in error"), goal);
 		return {
 			submitted: true,
 			snapshot,
 			prompt,
-			turnOutcome: turnOutcome.outcome,
-			...(turnOutcome.errorMessage ? { turnError: turnOutcome.errorMessage } : {}),
-			...(turnOutcome.endedEmpty ? { endedEmpty: true } : {}),
+			turnOutcome: turn.outcome,
+			...(turn.errorMessage ? { turnError: turn.errorMessage } : {}),
+			...(turn.endedEmpty ? { endedEmpty: true } : {}),
 		};
 	}
 
-	async continueGoalLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
-		if (!Number.isSafeInteger(options.maxTurns) || options.maxTurns < 0) {
+	async continueGoalLoop(
+		options: GoalContinuationLoopOptions,
+		route?: (before: GoalRuntimeSnapshot) => Promise<LoopPass>,
+	): Promise<GoalContinuationLoopResult> {
+		const { maxTurns, maxWallClockMinutes, maxStallTurns, now = Date.now } = options;
+		if (!Number.isSafeInteger(maxTurns) || maxTurns < 0)
 			throw new Error("Goal continuation maxTurns must be a non-negative safe integer; 0 means unbounded.");
-		}
+
+		const start = now();
+		const limit =
+			typeof maxWallClockMinutes === "number" && maxWallClockMinutes > 0 ? maxWallClockMinutes * 60_000 : undefined;
 		let turnsSubmitted = 0;
-		let emptyRunawayTriggers = 0;
-		const emptyPasses = createEmptyPassRunawayTracker();
-		const hasExplicitTurnLimit = options.maxTurns > 0;
-		const now = options.now ?? Date.now;
-		const maxWallClockMs =
-			typeof options.maxWallClockMinutes === "number" && options.maxWallClockMinutes > 0
-				? options.maxWallClockMinutes * 60_000
-				: undefined;
-		const startedAt = now();
-		const hasReachedWallClockBudget = () => maxWallClockMs !== undefined && now() - startedAt >= maxWallClockMs;
-		const snapshot = () => this.deps.getGoalRuntimeSnapshot({ maxStallTurns: options.maxStallTurns });
+		let strikes = 0;
+		const empty = createEmptyPassRunawayTracker(this.deps.onEmptyContinuationRunaway);
+		const snapshot = () => this.deps.getGoalRuntimeSnapshot({ maxStallTurns });
+		const stop = (
+			stopReason: GoalContinuationLoopStopReason,
+			finalSnapshot = snapshot(),
+		): GoalContinuationLoopResult => ({ turnsSubmitted, stopReason, finalSnapshot });
+		const exhausted = (goal: GoalState) => {
+			const reason = goalBudgetExhaustion(goal);
+			if (reason) this.deps.markGoalBudgetLimited(reason);
+			return reason !== undefined;
+		};
 
-		if (hasReachedWallClockBudget()) {
-			return { turnsSubmitted, stopReason: "wall_clock_budget_reached", finalSnapshot: snapshot() };
-		}
+		for (;;) {
+			if (this.deps.hasActiveSelfCompaction?.()) return stop("continuation_not_allowed");
+			if (maxTurns && turnsSubmitted >= maxTurns) return stop("max_turns_reached");
+			if (limit !== undefined && now() - start >= limit) return stop("wall_clock_budget_reached");
+			const before = snapshot();
+			const goal = before.goalState;
+			if (!route && goal?.status === "completed" && this.deps.reopenUnsupportedCompletion?.()) continue;
+			if (!goal || (!route && before.continuation.action !== "continue")) return stop(pauseReason(before), before);
+			if (exhausted(goal)) return stop("goal_budget_exhausted");
 
-		while (!hasExplicitTurnLimit || turnsSubmitted < options.maxTurns) {
-			if (this.deps.hasActiveSelfCompaction?.()) {
-				return { turnsSubmitted, stopReason: "continuation_not_allowed", finalSnapshot: snapshot() };
-			}
-			const beforeSnapshot = snapshot();
-			if (beforeSnapshot.continuation.action !== "continue") {
-				return { turnsSubmitted, stopReason: nonContinueStopReason(beforeSnapshot), finalSnapshot: beforeSnapshot };
-			}
-
-			// Owner-supplied durable token budget — read fresh every pass so an invocation stops as
-			// soon as its own latest persisted usage crosses the explicit ceiling.
-			const beforeBudgetExhaustion = getExplicitGoalBudgetExhaustion(beforeSnapshot.goalState);
-			if (beforeBudgetExhaustion) {
-				this.deps.markGoalBudgetLimited(beforeBudgetExhaustion);
-				return { turnsSubmitted, stopReason: "goal_budget_exhausted", finalSnapshot: snapshot() };
-			}
-
-			const passStartedAt = now();
-			const beforeGoal = beforeSnapshot.goalState;
-			if (!beforeGoal) {
-				return { turnsSubmitted, stopReason: "continuation_not_allowed", finalSnapshot: beforeSnapshot };
-			}
-			const passAccounting = {
-				turns: 1,
-				goalId: beforeGoal.goalId,
-				progressRevision: beforeGoal.progressRevision ?? 0,
-				stallTurns: beforeGoal.stallTurns,
-				completionTurn: (beforeGoal.continuationTurnsUsed ?? 0) + 1,
-			};
-			let result: GoalContinuationOnceResult;
+			let pass: LoopPass;
 			try {
-				result = await this.continueGoalOnce(options);
+				pass = route ? await route(before) : await this.submit(before, options);
 			} catch (error) {
-				// Prompt admission did not happen. A concurrent foreground owner is transient session coordination, and a host's
-				// refusal of the run waits for that host to take it up again: neither is a consumed goal turn nor evidence that
-				// the goal is blocked.
-				if (isContinuationNotAdmitted(error)) throw error;
-				if (error instanceof GoalBudgetExhaustedError) {
-					// The goal already stopped itself durably (markBudgetLimited ran synchronously before
-					// this signal was thrown) — surface the existing clean stop instead of charging a turn.
-					return { turnsSubmitted, stopReason: "goal_budget_exhausted", finalSnapshot: snapshot() };
-				}
-				turnsSubmitted++;
-				try {
-					this.deps.recordGoalContinuationPass({ ...passAccounting, wallClockMs: now() - passStartedAt });
-				} finally {
-					this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
-				}
+				if (error instanceof GoalBudgetExhaustedError) return stop("goal_budget_exhausted");
+				if (error instanceof ObjectiveExecutionInterruptedError)
+					return stop(error.reason === "session_disposed" ? "session_disposed" : "continuation_not_allowed");
 				throw error;
 			}
-			if (result.submitted) {
-				turnsSubmitted++;
-				try {
-					this.deps.recordGoalContinuationPass({
-						...passAccounting,
-						wallClockMs: now() - passStartedAt,
-						outcome: result.turnOutcome,
-					});
-				} catch (error) {
-					this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
-					throw error;
-				}
+			if (pass.submitted) turnsSubmitted++;
+			if (pass.stopReason === "session_disposed") return stop(pass.stopReason, pass.snapshot);
+			// Only the live generation may be stopped, charged for a failure or sent through recovery.
+			let after = snapshot();
+			const current = after.goalState;
+			if (!current || !sameGoalInstance(goal, current)) return stop("continuation_not_allowed", after);
+			if (current.status === "budget_limited") return stop("goal_budget_exhausted", after);
+			const unchanged = sameGoalExecution(goal, current);
+			if (unchanged && exhausted(current)) return stop("goal_budget_exhausted");
+			if (pass.turnOutcome === "errored") return stop("turn_errored", after);
+			if (!route && after.continuation.action !== "continue") return stop(pauseReason(after), after);
+			if (pass.turnOutcome === "interrupted") return stop("turn_interrupted", after);
+			if (pass.stopReason) return stop(pass.stopReason, after);
+			if (pass.continuationRestartScheduled) return stop("continuation_not_allowed", after);
+			if (!unchanged) {
+				// A primary cycle can deliberately reopen a completed goal without submitting a turn.
+				if (
+					route &&
+					!pass.submitted &&
+					goal.status === "completed" &&
+					pass.snapshot.goalState &&
+					sameGoalExecution(pass.snapshot.goalState, current) &&
+					isGoalExecutionActive(current.status)
+				)
+					continue;
+				return stop(pauseReason(after), after);
 			}
-
-			let afterSnapshot = snapshot();
-			if (afterSnapshot.goalState?.status === "budget_limited") {
-				return { turnsSubmitted, stopReason: "goal_budget_exhausted", finalSnapshot: afterSnapshot };
+			if (!pass.submitted) {
+				if (!route) return stop(pauseReason(after), after);
+				continue;
 			}
-			const afterBudgetExhaustion = getExplicitGoalBudgetExhaustion(afterSnapshot.goalState);
-			if (afterBudgetExhaustion) {
-				this.deps.markGoalBudgetLimited(afterBudgetExhaustion);
-				afterSnapshot = snapshot();
-				return { turnsSubmitted, stopReason: "goal_budget_exhausted", finalSnapshot: afterSnapshot };
+			try {
+				if (!empty.record(pass.endedEmpty === true)) continue;
+			} catch (error) {
+				this.deps.recordGoalContinuationFailure(error, goal);
+				throw error;
 			}
-			if (afterSnapshot.continuation.action !== "continue") {
-				// An earlier handler (protocol residue, budget, owner pause) already terminalized the
-				// goal during the turn; its decision owns the stop reason, errored turn or not.
-				return { turnsSubmitted, stopReason: nonContinueStopReason(afterSnapshot), finalSnapshot: afterSnapshot };
-			}
-			if (result.turnOutcome === "errored") {
-				// The provider failed after the session's own retry ladder and nothing else stopped the
-				// goal. Leaving it `active` here meant a silent stop: nothing on screen, and an automatic
-				// resume on the next reopen. Record the failure so the state says blocked and names why.
-				this.deps.recordGoalContinuationFailure(
-					new Error(result.turnError ?? "provider turn ended in error"),
-					passAccounting.goalId,
-				);
-				return { turnsSubmitted, stopReason: "turn_errored", finalSnapshot: snapshot() };
-			}
-			if (result.turnOutcome === "interrupted") {
-				return { turnsSubmitted, stopReason: "turn_interrupted", finalSnapshot: afterSnapshot };
-			}
-			if (result.submitted) {
-				const endedEmpty = this.deps.endedOnEmptyReply ? this.deps.endedOnEmptyReply() : result.endedEmpty === true;
-				if (emptyPasses.record(endedEmpty)) {
-					emptyRunawayTriggers++;
-					const handlesRunaway = this.deps.onEmptyContinuationRunaway !== undefined;
-					try {
-						this.deps.onEmptyContinuationRunaway?.(consecutiveEmptyRepliesStopInfo(MAX_CONSECUTIVE_EMPTY_TURNS));
-					} catch (error) {
-						this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
-						throw error;
-					}
-					afterSnapshot = snapshot();
-					// The first handled strike schedules a recovery pass. A second active snapshot cannot keep looping.
-					if (afterSnapshot.continuation.action === "continue" && (!handlesRunaway || emptyRunawayTriggers >= 2)) {
-						this.deps.recordGoalContinuationFailure(
-							new Error("consecutive empty continuation replies"),
-							passAccounting.goalId,
-						);
-						afterSnapshot = snapshot();
-						if (afterSnapshot.continuation.action === "continue") {
-							return { turnsSubmitted, stopReason: "turn_errored", finalSnapshot: afterSnapshot };
-						}
-					}
-					if (afterSnapshot.continuation.action !== "continue") {
-						return {
-							turnsSubmitted,
-							stopReason: nonContinueStopReason(afterSnapshot),
-							finalSnapshot: afterSnapshot,
-						};
-					}
-				}
-			}
-			if (hasReachedWallClockBudget()) {
-				return { turnsSubmitted, stopReason: "wall_clock_budget_reached", finalSnapshot: afterSnapshot };
+			// One handled strike can recover. A missing or ineffective handler must not spin forever.
+			strikes++;
+			after = snapshot();
+			if (after.continuation.action !== "continue") return stop(pauseReason(after), after);
+			if (!after.goalState || !sameGoalInstance(goal, after.goalState))
+				return stop("continuation_not_allowed", after);
+			if (!this.deps.onEmptyContinuationRunaway || strikes >= 2) {
+				this.deps.recordGoalContinuationFailure(new Error("consecutive empty continuation replies"), goal);
+				after = snapshot();
+				return stop(after.continuation.action === "continue" ? "turn_errored" : pauseReason(after), after);
 			}
 		}
-
-		return {
-			turnsSubmitted,
-			stopReason: "max_turns_reached",
-			finalSnapshot: snapshot(),
-		};
 	}
 }

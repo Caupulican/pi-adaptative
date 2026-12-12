@@ -1,5 +1,6 @@
 #!/bin/sh
 
-# Start a detached watcher for each pushed branch head. It records that commit's ci.yml verdict
-# (and failing tests) where the next commit's pre-commit gate reads it. Never blocks the push.
-node --conditions=pi-source scripts/ci-status.mjs pre-push "$@"
+# Check the exact updates Git will send before the CI watcher sees them.
+updates=$(cat) || exit 1
+printf '%s\n' "$updates" | node scripts/check-publication.mjs --push "$2" || exit 1
+printf '%s\n' "$updates" | node --conditions=pi-source scripts/ci-status.mjs pre-push "$@"

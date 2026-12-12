@@ -1,4 +1,5 @@
 import type { Model, ThinkingLevel, ThinkingLevelMap } from "../src/types.ts";
+import { isRecord } from "../src/utils/value-guards.ts";
 
 // OpenRouter's wire effort vocabulary; "off" is represented by "none", and
 // "ultra" is a harness orchestration level rather than a provider effort.
@@ -88,8 +89,4 @@ export function parseOpenRouterCatalogMetadata(value: unknown): OpenRouterCatalo
 		metadata.thinkingLevelMap = { ...metadata.thinkingLevelMap, off: null };
 	}
 	return metadata;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }

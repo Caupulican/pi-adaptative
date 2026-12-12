@@ -6,6 +6,7 @@ function fixture(onEmptyContinuationRunaway?: GoalLoopControllerDeps["onEmptyCon
 	const goal = createGoalState({ goalId: "fixture-goal", userGoal: "Finish the task", now: "2026-01-01T00:00:00Z" });
 	let blocked = false;
 	const recordGoalContinuationFailure = vi.fn<GoalLoopControllerDeps["recordGoalContinuationFailure"]>();
+	const markGoalBudgetLimited = vi.fn();
 	const loop = new GoalLoopController({
 		getGoalRuntimeSnapshot: () => ({
 			goalState: { ...goal, status: blocked ? "blocked" : "active" },
@@ -24,12 +25,14 @@ function fixture(onEmptyContinuationRunaway?: GoalLoopControllerDeps["onEmptyCon
 			learningDecisions: [],
 		}),
 		prompt: async () => ({ outcome: "completed", endedEmpty: true }),
-		recordGoalContinuationPass: () => undefined,
 		recordGoalContinuationFailure,
-		markGoalBudgetLimited: () => undefined,
+		markGoalBudgetLimited,
 		onEmptyContinuationRunaway,
 	});
 	return {
+		goal,
+		markGoalBudgetLimited,
+		loop,
 		run: () => loop.continueGoalLoop({ maxTurns: 6, maxStallTurns: 10 }),
 		block: () => {
 			blocked = true;
@@ -59,7 +62,7 @@ it.each([
 	await expect(loop.run()).resolves.toMatchObject({ turnsSubmitted: turns, stopReason: "turn_errored" });
 	expect(loop.recordGoalContinuationFailure).toHaveBeenCalledExactlyOnceWith(
 		expect.objectContaining({ message: "consecutive empty continuation replies" }),
-		"fixture-goal",
+		expect.objectContaining({ goalId: "fixture-goal" }),
 	);
 });
 
@@ -69,5 +72,32 @@ it("records and rethrows the empty guard's original failure", async () => {
 		throw failure;
 	});
 	await expect(loop.run()).rejects.toBe(failure);
-	expect(loop.recordGoalContinuationFailure).toHaveBeenCalledExactlyOnceWith(failure, "fixture-goal");
+	expect(loop.recordGoalContinuationFailure).toHaveBeenCalledExactlyOnceWith(
+		failure,
+		expect.objectContaining({ goalId: "fixture-goal" }),
+	);
+});
+
+it.each(["budget", "empty"] as const)("ignores stale %s effects after same-id owner edits", async (effect) => {
+	const empty = vi.fn();
+	const { loop, goal, markGoalBudgetLimited, recordGoalContinuationFailure } = fixture(empty);
+	let turns = 0;
+	const result = await loop.continueGoalLoop({ maxTurns: 2, maxStallTurns: 10 }, async (snapshot) => {
+		if (++turns === 2) {
+			// The owner edited the same goal after the route assembled its result.
+			goal.executionEpoch = 2;
+			if (effect === "budget") {
+				snapshot.goalState = { ...goal, executionEpoch: 0, tokenBudget: 1, tokensUsed: 1 };
+			}
+		}
+		return { snapshot, submitted: true, endedEmpty: true };
+	});
+	expect(result).toMatchObject({
+		turnsSubmitted: 2,
+		stopReason: "continuation_not_allowed",
+		finalSnapshot: { goalState: { executionEpoch: 2 } },
+	});
+	expect(empty).not.toHaveBeenCalled();
+	expect(markGoalBudgetLimited).not.toHaveBeenCalled();
+	expect(recordGoalContinuationFailure).not.toHaveBeenCalled();
 });

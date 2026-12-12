@@ -1,44 +1,21 @@
 /**
  * Pi Harness Mixture of Experts (H-MoE) — Expert Routing Contracts.
- * Conforms to schemas in core/expert-routing/schemas/ and MASTER_SPEC.md.
+ * Canonical schemas and their TypeScript views for expert routing records.
  */
 
+import { StringEnum } from "@caupulican/pi-ai/typebox-helpers";
+import { type Static, type TObject, Type } from "typebox";
 import type { ModelCapabilityCard } from "./capability-card.ts";
-import type { ExpertIndependenceLevel, HmoePreset, HmoeTeamStrategy, HmoeWeights } from "./vocabulary.ts";
+import { expertIndependenceSchema, hmoePresetSchema, hmoeTeamStrategySchema, hmoeWeightsSchema } from "./vocabulary.ts";
 
 export const EXPERT_ROUTING_SCHEMA_VERSION = "1.0" as const;
 
-export type ExpertSelectionMode =
-	| "single"
-	| "primary_critic"
-	| "parallel_scouts"
-	| "independent_verifier"
-	| "committee";
-
-export type ExpertRuntimeKind = "remote" | "local" | "managed-local";
-
-export type ExpertPrivacyClass = "remote_allowed" | "local_preferred" | "local_only";
-
-export type ExpertWorkClass =
-	| "retrieve"
-	| "investigate"
-	| "implement"
-	| "deterministic_test"
-	| "verify"
-	| "review"
-	| "replan";
-
-export type ExpertConsequence = "low" | "medium" | "high" | "critical";
-
-export type ExpertSuccessClass =
-	| "accepted"
-	| "partial_useful"
-	| "rejected"
-	| "blocked_external"
-	| "environment_failure"
-	| "routing_failure"
-	| "worker_contract_failure"
-	| "cancelled";
+export type ExpertSelectionMode = NonNullable<Static<typeof expertSelectionTraceSchema.properties.selection_mode>>;
+export type ExpertRuntimeKind = Static<typeof expertDescriptorSchema.properties.runtime_kind>;
+export type ExpertPrivacyClass = NonNullable<Static<typeof expertDescriptorSchema.properties.privacy_class>>;
+export type ExpertWorkClass = Static<typeof workerCapabilityRequestSchema.properties.work_class>;
+export type ExpertConsequence = Static<typeof workerCapabilityRequestSchema.properties.consequence>;
+export type ExpertSuccessClass = Static<typeof outcomeFields.success_class>;
 
 export type EstimateProvenance =
 	| "measured_host"
@@ -47,94 +24,106 @@ export type EstimateProvenance =
 	| "request_estimate"
 	| "unknown";
 
-export interface WorkerCapabilityRequest {
-	schema_version: typeof EXPERT_ROUTING_SCHEMA_VERSION;
-	request_id: string;
-	objective_id: string;
-	task_id: string;
-	work_class: ExpertWorkClass;
-	worker_role: string;
-	consequence: ExpertConsequence;
-	routing_band?: "cheap" | "medium" | "expensive";
+const schemaOptions = { $schema: "https://json-schema.org/draft/2020-12/schema", additionalProperties: false };
+// JSON arrays have no mutability; retain the public contracts' readonly views without duplicating their item schemas.
+const strings = Type.Unsafe<readonly string[]>(Type.Array(Type.String()));
+const object = Type.Record(Type.String(), Type.Unknown());
+const nullableNumber = Type.Union([Type.Number(), Type.Null()]);
+const nullableString = Type.Union([Type.String(), Type.Null()]);
+const nonNegativeNumber = Type.Union([Type.Number({ minimum: 0 }), Type.Null()]);
+const nonNegativeInteger = Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]);
+const modelFields = {
+	schema_version: Type.Literal(EXPERT_ROUTING_SCHEMA_VERSION),
+	expert_id: Type.String(),
+	provider: Type.String(),
+	model_id: Type.String(),
+	thinking_level: Type.String(),
+};
 
-	task_signature?: Record<string, unknown>;
-	required_capabilities?: readonly string[];
-	required_tools?: readonly string[];
+export const workerCapabilityRequestSchema = Type.Object(
+	{
+		schema_version: modelFields.schema_version,
+		request_id: Type.String(),
+		objective_id: Type.String(),
+		task_id: Type.String(),
+		work_class: StringEnum([
+			"retrieve",
+			"investigate",
+			"implement",
+			"deterministic_test",
+			"verify",
+			"review",
+			"replan",
+		] as const),
+		worker_role: Type.String(),
+		consequence: StringEnum(["low", "medium", "high", "critical"] as const),
+		routing_band: Type.Optional(StringEnum(["cheap", "medium", "expensive"] as const)),
+		task_signature: Type.Optional(object),
+		required_capabilities: Type.Optional(strings),
+		required_tools: Type.Optional(strings),
+		minimum_context_window: Type.Optional(nonNegativeInteger),
+		fresh_context_required: Type.Optional(Type.Boolean()),
+		independence_level: Type.Optional(expertIndependenceSchema),
+		excluded_expert_ids: Type.Optional(strings),
+		excluded_model_refs: Type.Optional(strings),
+		/** Exact IDs excluded across providers for independent review. IDs may contain slashes. */
+		excluded_model_ids: Type.Optional(strings),
+		excluded_providers: Type.Optional(strings),
+		local_only: Type.Optional(Type.Boolean()),
+		remote_allowed: Type.Optional(Type.Boolean()),
+		/** Metered API cost ceiling; subscriptions remain governed by their usage windows. */
+		max_cost_usd: Type.Optional(nonNegativeNumber),
+		target_latency_ms: Type.Optional(nonNegativeNumber),
+		capability_escalation_requested: Type.Optional(Type.Boolean()),
+		failure_signatures: Type.Optional(strings),
+		/** The operator's hard provider/model allowlist; automatic routes cannot leave it. */
+		allowed_model_refs: Type.Optional(strings),
+		/** Preferences rank adequate candidates only after hard admission. */
+		prefer_subscription: Type.Optional(Type.Boolean()),
+		prefer_local: Type.Optional(Type.Boolean()),
+		hmoe_preset: Type.Optional(hmoePresetSchema),
+		hmoe_weights: Type.Optional(hmoeWeightsSchema),
+		team_strategy: Type.Optional(hmoeTeamStrategySchema),
+	},
+	{ ...schemaOptions, $id: "urn:pi:hmoe:worker-capability-request:1.0" },
+);
+export interface WorkerCapabilityRequest extends Static<typeof workerCapabilityRequestSchema> {}
 
-	minimum_context_window?: number | null;
-	fresh_context_required?: boolean;
-	independence_level?: ExpertIndependenceLevel;
+export const expertDescriptorSchema = Type.Object(
+	{
+		...modelFields,
+		role: Type.String(),
+		runtime_kind: StringEnum(["remote", "local", "managed-local"] as const),
+		model_family: Type.Optional(nullableString),
+		capability_class: Type.Optional(nullableString),
+		capability_tier: Type.Optional(nullableString),
+		tool_names: Type.Optional(strings),
+		resource_profiles: Type.Optional(strings),
+		context_window: Type.Optional(nonNegativeInteger),
+		privacy_class: Type.Optional(StringEnum(["remote_allowed", "local_preferred", "local_only"] as const)),
+		host_key: Type.Optional(nullableString),
+		identity_digest: Type.Optional(Type.String()),
+	},
+	{ ...schemaOptions, $id: "urn:pi:hmoe:expert-descriptor:1.0" },
+);
+export interface ExpertDescriptor extends Static<typeof expertDescriptorSchema> {}
 
-	excluded_expert_ids?: readonly string[];
-	excluded_model_refs?: readonly string[];
-	/** Exact IDs excluded across providers for independent review. IDs may contain slashes. */
-	excluded_model_ids?: readonly string[];
-	excluded_providers?: readonly string[];
-
-	local_only?: boolean;
-	remote_allowed?: boolean;
-	/** Ceiling on a candidate's estimated metered (API) cost; a subscription-backed candidate is never refused by it. */
-	max_cost_usd?: number | null;
-	target_latency_ms?: number | null;
-
-	capability_escalation_requested?: boolean;
-	failure_signatures?: readonly string[];
-
-	/** Hard candidate allowlist as `provider/model_id` refs — the operator's customized Models pool.
-	 * When present, candidate generation never materializes a model outside it and admission
-	 * rejects any that slipped through; no automatic route may leave the pool.
-	 */
-	allowed_model_refs?: readonly string[];
-	/** Rank adequate subscription-backed candidates ahead of metered ones, after hard admission. */
-	prefer_subscription?: boolean;
-	/** Rank adequate local candidates ahead of remote ones, after hard admission. */
-	prefer_local?: boolean;
-	/** Operator H-MoE preset (balanced, quality, subscription-first, cost, speed, local-first, custom). */
-	hmoe_preset?: HmoePreset;
-	/** Operator H-MoE weights for ability, operational, reliability and subordinate components. */
-	hmoe_weights?: HmoeWeights;
-	/** Operator team strategy. */
-	team_strategy?: HmoeTeamStrategy;
-}
-
-export interface ExpertDescriptor {
-	schema_version: typeof EXPERT_ROUTING_SCHEMA_VERSION;
-	expert_id: string;
-	provider: string;
-	model_id: string;
-	role: string;
-	thinking_level: string;
-	runtime_kind: ExpertRuntimeKind;
-
-	model_family?: string | null;
-	capability_class?: string | null;
-	capability_tier?: string | null;
-	tool_names?: readonly string[];
-	resource_profiles?: readonly string[];
-	context_window?: number | null;
-	privacy_class?: ExpertPrivacyClass;
-	host_key?: string | null;
-	identity_digest?: string;
-}
-
-export interface ExpertBinding {
-	schema_version: typeof EXPERT_ROUTING_SCHEMA_VERSION;
-	selection_id: string;
-	request_id: string;
-	expert_id: string;
-
-	provider: string;
-	model_id: string;
-	thinking_level: string;
-
-	role?: string;
-	profile_id?: string;
-	family?: string | null;
-	selection_trace_id: string;
-	exploration?: boolean;
-	expected_cost_usd?: number | null;
-	expected_latency_ms?: number | null;
-}
+export const expertBindingSchema = Type.Object(
+	{
+		...modelFields,
+		selection_id: Type.String(),
+		request_id: Type.String(),
+		role: Type.Optional(Type.String()),
+		profile_id: Type.Optional(Type.String()),
+		family: Type.Optional(nullableString),
+		selection_trace_id: Type.String(),
+		exploration: Type.Optional(Type.Boolean()),
+		expected_cost_usd: Type.Optional(nullableNumber),
+		expected_latency_ms: Type.Optional(nullableNumber),
+	},
+	{ ...schemaOptions, $id: "urn:pi:hmoe:expert-binding:1.0" },
+);
+export interface ExpertBinding extends Static<typeof expertBindingSchema> {}
 
 export interface CandidateAdmissionEvaluation {
 	allowed: boolean;
@@ -240,59 +229,94 @@ export interface ExpertSelectionPlan {
 	};
 }
 
-export interface ExpertSelectionTrace {
-	schema_version: typeof EXPERT_ROUTING_SCHEMA_VERSION;
-	trace_id: string;
-	request_digest: string;
-	policy_version: string;
-	candidates: readonly Record<string, unknown>[];
-	selected_expert_ids: readonly string[];
-	selection_mode?: ExpertSelectionMode;
-	owner_pin_applied?: boolean;
-	exploration?: boolean;
-	created_at?: string;
-	effective_policy?: Record<string, unknown>;
-}
+export const expertSelectionTraceSchema = Type.Object(
+	{
+		schema_version: modelFields.schema_version,
+		trace_id: Type.String(),
+		request_digest: Type.String(),
+		policy_version: Type.String(),
+		candidates: Type.Unsafe<readonly Record<string, unknown>[]>(Type.Array(object)),
+		selected_expert_ids: Type.Unsafe<readonly string[]>(Type.Array(Type.String(), { minItems: 1 })),
+		selection_mode: Type.Optional(
+			StringEnum(["single", "primary_critic", "parallel_scouts", "independent_verifier", "committee"] as const),
+		),
+		owner_pin_applied: Type.Optional(Type.Boolean()),
+		exploration: Type.Optional(Type.Boolean()),
+		created_at: Type.Optional(Type.String()),
+		effective_policy: Type.Optional(object),
+	},
+	{ ...schemaOptions, $id: "urn:pi:hmoe:selection-trace:1.0" },
+);
+export interface ExpertSelectionTrace extends Static<typeof expertSelectionTraceSchema> {}
 
-export interface ExpertCapacityLease {
-	readonly schema_version: "1.0";
-	readonly lease_id: string;
-	readonly selection_id: string;
-	readonly attempt_id: string;
-	readonly expert_id: string;
-	readonly model_ref: string;
-	readonly provider: string;
-	readonly runtime_key?: string | null;
-	readonly fencing_token: number;
-	readonly expires_at: string;
-}
+export const expertCapacityLeaseSchema = Type.Object(
+	{
+		schema_version: modelFields.schema_version,
+		lease_id: Type.String({ minLength: 1 }),
+		selection_id: Type.String(),
+		attempt_id: Type.String(),
+		expert_id: Type.String(),
+		model_ref: Type.String(),
+		provider: Type.String(),
+		runtime_key: Type.Optional(nullableString),
+		fencing_token: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+		expires_at: Type.String(),
+	},
+	{ ...schemaOptions, $id: "urn:pi:hmoe:capacity-lease:1.0" },
+);
+export interface ExpertCapacityLease extends Readonly<Static<typeof expertCapacityLeaseSchema>> {}
 
-export interface ExpertOutcomeRecord {
-	schema_version: "1.0" | "1.1";
-	outcome_id: string;
-	expert_id: string;
-	selection_id?: string;
-	selection_trace_id?: string;
-	attempt_id?: string;
-	request_digest: string;
-	task_id: string;
-	work_class: string;
-	role?: string | null;
-	task_signature_digest?: string | null;
-	success_class: ExpertSuccessClass;
-	failure_cause: string | null;
+const outcomeFields = {
+	schema_version: StringEnum(["1.0", "1.1"] as const),
+	outcome_id: Type.String(),
+	expert_id: Type.String(),
+	selection_id: Type.Optional(Type.String()),
+	selection_trace_id: Type.Optional(Type.String()),
+	attempt_id: Type.Optional(Type.String()),
+	request_digest: Type.String(),
+	task_id: Type.String(),
+	work_class: Type.String(),
+	role: Type.Optional(nullableString),
+	task_signature_digest: Type.Optional(nullableString),
+	success_class: StringEnum([
+		"accepted",
+		"partial_useful",
+		"rejected",
+		"blocked_external",
+		"environment_failure",
+		"routing_failure",
+		"worker_contract_failure",
+		"cancelled",
+	] as const),
+	failure_cause: nullableString,
+	external_failure: Type.Optional(Type.Boolean()),
+	semantic_progress: Type.Optional(nullableNumber),
+	repair_rounds_caused: Type.Optional(Type.Integer({ minimum: 0 })),
+	verification_passed: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+	verifier_rejected: Type.Optional(Type.Boolean()),
+	cost_usd: Type.Optional(nonNegativeNumber),
+	latency_ms: Type.Optional(nonNegativeNumber),
+	input_tokens: Type.Optional(nonNegativeInteger),
+	output_tokens: Type.Optional(nonNegativeInteger),
+	recorded_at: Type.Optional(Type.String()),
+};
+export interface ExpertOutcomeRecord extends Static<TObject<typeof outcomeFields>> {}
 
-	external_failure?: boolean;
-	semantic_progress?: number | null;
-	repair_rounds_caused?: number;
-	verification_passed?: boolean | null;
-	verifier_rejected?: boolean;
-	cost_usd?: number | null;
-	latency_ms?: number | null;
-	input_tokens?: number | null;
-	output_tokens?: number | null;
-	recorded_at?: string;
-}
+export const expertOutcomeSchema = Type.Object(
+	{
+		...outcomeFields,
+		schema_version: Type.Literal("1.0"),
+		evidence_refs: Type.Optional(strings),
+	},
+	{ ...schemaOptions, $id: "urn:pi:hmoe:expert-outcome:1.0" },
+);
+export const expertOutcomeV11Schema = Type.Object(
+	{
+		...outcomeFields,
+		schema_version: Type.Literal("1.1"),
+	},
+	{ ...schemaOptions, additionalProperties: true, $id: "urn:pi:hmoe:expert-outcome:1.1" },
+);
 
 export class NoEligibleExpertError extends Error {
 	readonly request: WorkerCapabilityRequest;

@@ -1,5 +1,6 @@
 import type { Transport } from "@caupulican/pi-ai";
 import { Container, getCapabilities, type SelectItem, type SettingItem, SettingsList } from "@caupulican/pi-tui";
+import { getContextGcSettings } from "../../../core/context-gc.ts";
 import { type CostGuardSettings, DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD } from "../../../core/cost-guard.ts";
 import type {
 	HmoeIndependence,
@@ -10,24 +11,28 @@ import type {
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { LanguageSetting } from "../../../core/language/language.ts";
-import { DEFAULT_AUTO_LEARN_SETTINGS, resolveAutoLearnSettings } from "../../../core/learning/auto-learn-settings.ts";
+import {
+	AUTONOMY_AUTO_LEARN_PRESETS,
+	DEFAULT_AUTO_LEARN_SETTINGS,
+	resolveAutoLearnSettings,
+} from "../../../core/learning/auto-learn-settings.ts";
 import { describeRouterCalibrationScope } from "../../../core/model-router/calibration.ts";
 import {
-	DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE,
-	DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS,
-	DEFAULT_AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
-	DEFAULT_AUTONOMY_GOAL_CONTINUE_TURNS,
-	DEFAULT_AUTONOMY_MAX_STALL_TURNS,
-	DEFAULT_LEARNING_POLICY_AUTO_APPLY_ENABLED,
-	DEFAULT_LEARNING_POLICY_AUTO_APPLY_SUPERSESSIONS,
-	DEFAULT_LEARNING_POLICY_CONFIDENCE_THRESHOLD,
-	DEFAULT_LEARNING_POLICY_ENABLED,
-	DEFAULT_LEARNING_POLICY_MIN_OBSERVATIONS,
-	DEFAULT_RESEARCH_LANE_ENABLED,
-	DEFAULT_RESEARCH_LANE_IDLE_DELAY_MS,
-	DEFAULT_RESEARCH_LANE_MAX_RUNS_PER_SESSION,
-	DEFAULT_RESEARCH_LANE_MAX_USD,
-	DEFAULT_RESEARCH_LANE_MAX_WALL_CLOCK_MS,
+	resolveAutonomySettings,
+	resolveLearningPolicySettings,
+} from "../../../core/settings/autonomy-edge-settings.ts";
+import {
+	resolveContextCurationSettings,
+	resolveContextPromptEnforcementSettings,
+	resolveMemoryRetrievalSettings,
+} from "../../../core/settings/context-memory-settings.ts";
+import { resolveModelCapabilitySettings } from "../../../core/settings/model-routing-settings.ts";
+import { resolveResearchLaneSettings } from "../../../core/settings/proactivity-lane-settings.ts";
+import {
+	normalizeCostGuardSettings,
+	resolveSelfModificationSettings,
+} from "../../../core/settings/session-runtime-settings.ts";
+import {
 	DEFAULT_WORKER_DELEGATION_ENABLED,
 	DEFAULT_WORKER_DELEGATION_MAX_USD,
 	HMOE_INDEPENDENCE_LEVELS,
@@ -50,6 +55,7 @@ import type {
 	ModelRouterSettings,
 	ResearchLaneSettings,
 	SelfModificationSettings,
+	Settings,
 	SettingsScope,
 	WarningSettings,
 	WorkerDelegationSettings,
@@ -72,12 +78,7 @@ import {
 	screenText,
 	TextInputSubmenu,
 } from "./settings-submenu-primitives.ts";
-import {
-	booleanSettingValue,
-	normalizeOptionalString,
-	numberSettingValue,
-	optionalStringValue,
-} from "./settings-value-text.ts";
+import { booleanSettingValue, normalizeOptionalString, optionalStringValue } from "./settings-value-text.ts";
 import {
 	type WorkerDelegationEditableView,
 	WorkerDelegationSettingsSubmenu,
@@ -88,7 +89,7 @@ export { SelectSubmenu };
 const MODEL_ROUTER_UNSET_MODEL_VALUE = "__unset_model_router_model__";
 const MODEL_ROUTER_INHERIT_THINKING_VALUE = "__inherit_model_router_thinking__";
 
-const AUTONOMY_MODES: AutonomyMode[] = ["off", "safe", "balanced", "full"];
+const AUTONOMY_MODES = Object.keys(AUTONOMY_AUTO_LEARN_PRESETS);
 const AUTONOMY_GOAL_CONTINUE_TURN_VALUES = ["0", "1", "3", "5", "10", "20"];
 const AUTONOMY_MAX_STALL_TURN_VALUES = ["0", "5", "10", "20", "30", "50", "100"];
 const AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTE_VALUES = ["0", "15", "30", "60", "120", "240", "480", "1440"];
@@ -102,20 +103,7 @@ const RESEARCH_LANE_MAX_RUNS_PER_SESSION_VALUES = ["0", "1", "3", "5", "10", "25
 const CONTEXT_POLICY_PRESERVE_RECENT_MESSAGES_VALUES = ["2", "4", "8", "16", "24", "32"];
 const CONTEXT_POLICY_MIN_CHARS_VALUES = ["300", "600", "1200", "2400", "4800"];
 
-const CONTEXT_POLICY_ENFORCEMENT_DEFAULTS = {
-	enabled: false,
-	preserveRecentMessages: 24,
-	minChars: 1200,
-} as const;
-
 const CONTEXT_MEMORY_RETRIEVAL_MAX_RESULTS_VALUES = ["1", "3", "5", "10", "20"];
-
-const CONTEXT_MEMORY_RETRIEVAL_DEFAULTS = {
-	enabled: true,
-	maxResults: 5,
-	includeInPrompt: true,
-	allowExternalEgress: false,
-} as const;
 
 function routerTierValue(
 	model: string | undefined,
@@ -126,11 +114,6 @@ function routerTierValue(
 		optionalStringValue(model, fallback),
 		thinking ?? screenText().values.inherit,
 	);
-}
-
-function autoLearnModelValue(settings: AutoLearnSettings): string {
-	const model = optionalStringValue(settings.model, DEFAULT_AUTO_LEARN_SETTINGS.model);
-	return model === DEFAULT_AUTO_LEARN_SETTINGS.model ? screenText().values.active : model;
 }
 
 function selfModificationSummary(settings: SelfModificationSettings): string {
@@ -153,39 +136,19 @@ function autonomyModeValue(settings: AutonomySettings): AutonomyMode {
 
 function autonomySummary(settings: AutonomySettings): string {
 	const mode = autonomyModeValue(settings);
-	const turns = settings.goalContinueTurns ?? DEFAULT_AUTONOMY_GOAL_CONTINUE_TURNS;
-	const stall = settings.maxStallTurns ?? DEFAULT_AUTONOMY_MAX_STALL_TURNS;
-	const autoContinue = settings.goalAutoContinue ?? DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE;
+	const turns = settings.goalContinueTurns ?? defaults.autonomy.goalContinueTurns;
+	const stall = settings.maxStallTurns ?? defaults.autonomy.maxStallTurns;
+	const autoContinue = settings.goalAutoContinue ?? defaults.autonomy.goalAutoContinue;
 	const text = screenText();
 	const modeLabel = mode === "full" ? text.values.autonomyModeFull : mode;
 	const autoContinueLabel = autoContinue ? text.values.onLower : text.values.offLower;
 	return text.summaries.autonomy(modeLabel, text.summaries.turns(turns), stall, autoContinueLabel);
 }
 
-function autonomyGoalContinueTurnsValue(settings: AutonomySettings): string {
-	return String(settings.goalContinueTurns ?? DEFAULT_AUTONOMY_GOAL_CONTINUE_TURNS);
-}
-
-function autonomyMaxStallTurnsValue(settings: AutonomySettings): string {
-	return String(settings.maxStallTurns ?? DEFAULT_AUTONOMY_MAX_STALL_TURNS);
-}
-
-function autonomyGoalContinueMaxWallClockMinutesValue(settings: AutonomySettings): string {
-	return String(settings.goalContinueMaxWallClockMinutes ?? DEFAULT_AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES);
-}
-
-function autonomyGoalAutoContinueValue(settings: AutonomySettings): string {
-	return String(settings.goalAutoContinue ?? DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE);
-}
-
-function autonomyGoalAutoContinueDelayMsValue(settings: AutonomySettings): string {
-	return String(settings.goalAutoContinueDelayMs ?? DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS);
-}
-
 function researchLaneSummary(settings: ResearchLaneSettings): string {
-	if (!(settings.enabled ?? DEFAULT_RESEARCH_LANE_ENABLED)) return screenText().summaries.disabled;
-	const maxUsd = settings.maxUsd ?? DEFAULT_RESEARCH_LANE_MAX_USD;
-	const maxRuns = settings.maxRunsPerSession ?? DEFAULT_RESEARCH_LANE_MAX_RUNS_PER_SESSION;
+	if (!(settings.enabled ?? defaults.researchLane.enabled)) return screenText().summaries.disabled;
+	const maxUsd = settings.maxUsd ?? defaults.researchLane.maxUsd;
+	const maxRuns = settings.maxRunsPerSession ?? defaults.researchLane.maxRunsPerSession;
 	return screenText().summaries.researchLane(String(maxUsd), maxRuns);
 }
 
@@ -199,9 +162,9 @@ function contextCurationSummary(settings: ContextCurationSettings): string {
 
 function learningPolicySummary(settings: LearningPolicySettings): string {
 	const text = screenText();
-	if (!(settings.enabled ?? DEFAULT_LEARNING_POLICY_ENABLED)) return text.summaries.disabledLegacyDirectApply;
-	const autoApply = settings.autoApplyEnabled ?? DEFAULT_LEARNING_POLICY_AUTO_APPLY_ENABLED;
-	const confidence = settings.confidenceThreshold ?? DEFAULT_LEARNING_POLICY_CONFIDENCE_THRESHOLD;
+	if (!(settings.enabled ?? defaults.learningPolicy.enabled)) return text.summaries.disabledLegacyDirectApply;
+	const autoApply = settings.autoApplyEnabled ?? defaults.learningPolicy.autoApplyEnabled;
+	const confidence = settings.confidenceThreshold ?? defaults.learningPolicy.confidenceThreshold;
 	return text.summaries.learningPolicy(autoApply ? text.values.onLower : text.values.offLower, confidence);
 }
 
@@ -226,21 +189,21 @@ function autoLearnSummary(settings: AutoLearnSettings, autonomyMode: AutonomyMod
 }
 
 function contextPolicyEnforcementSummary(settings: ContextPromptEnforcementSettings): string {
-	if (!(settings.enabled ?? CONTEXT_POLICY_ENFORCEMENT_DEFAULTS.enabled)) return screenText().summaries.disabled;
-	const preserve = settings.preserveRecentMessages ?? CONTEXT_POLICY_ENFORCEMENT_DEFAULTS.preserveRecentMessages;
-	const minChars = settings.minChars ?? CONTEXT_POLICY_ENFORCEMENT_DEFAULTS.minChars;
+	if (!(settings.enabled ?? defaults.contextPolicyEnforcement.enabled)) return screenText().summaries.disabled;
+	const preserve = settings.preserveRecentMessages ?? defaults.contextPolicyEnforcement.preserveRecentMessages;
+	const minChars = settings.minChars ?? defaults.contextPolicyEnforcement.minChars;
 	return screenText().summaries.contextPolicy(preserve, minChars);
 }
 
 function contextMemoryRetrievalSummary(settings: MemoryRetrievalSettings): string {
 	const text = screenText();
-	const externalEgress = settings.allowExternalEgress ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.allowExternalEgress;
+	const externalEgress = settings.allowExternalEgress ?? defaults.contextMemoryRetrieval.allowExternalEgress;
 	const consent = text.summaries.contextMemoryExternalConsent(externalEgress);
-	if (!(settings.enabled ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.enabled)) {
+	if (!(settings.enabled ?? defaults.contextMemoryRetrieval.enabled)) {
 		return text.summaries.contextMemoryOff(consent);
 	}
-	const maxResults = settings.maxResults ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.maxResults;
-	const includeInPrompt = settings.includeInPrompt ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.includeInPrompt;
+	const maxResults = settings.maxResults ?? defaults.contextMemoryRetrieval.maxResults;
+	const includeInPrompt = settings.includeInPrompt ?? defaults.contextMemoryRetrieval.includeInPrompt;
 	const inPrompt = includeInPrompt ? text.summaries.contextMemoryInPrompt : "";
 	const external = text.summaries.contextMemoryExternal(externalEgress);
 	return text.summaries.contextMemory(maxResults, inPrompt, external);
@@ -341,6 +304,11 @@ function buildModelRouterThinkingOptions(
 }
 
 export interface SettingsConfig {
+	/** Show resolved values while only writing the selected layer. A project view includes inherited defaults. */
+	readSettingsScope?: (scope: SettingsScope) => {
+		values: ScopedValues;
+		layer: { [K in keyof ScopedValues]?: Partial<ScopedValues[K]> };
+	};
 	autoCompact: boolean;
 	costGuard: CostGuardSettings;
 	costGuardScope?: SettingsScope;
@@ -361,6 +329,8 @@ export interface SettingsConfig {
 	hideThinkingBlock: boolean;
 	projectContextFiles: "off" | "on-demand";
 	projectContextFilesScope?: SettingsScope;
+	readProjectContextFiles?: (scope: SettingsScope) => "off" | "on-demand";
+	readModelRouterSettings?: (scope?: SettingsScope) => ModelRouterSettings;
 	collapseChangelog: boolean;
 	doubleEscapeAction: "fork" | "tree" | "none";
 	treeFilterMode: TreeFilterMode;
@@ -474,1412 +444,580 @@ export interface SettingsCallbacks {
 	onCancel: () => void;
 }
 
-class CostGuardSettingsSubmenu extends SettingsListSubmenu {
-	private state: CostGuardSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: CostGuardSettings,
-		onChange: (settings: CostGuardSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-		this.state = { ...settings };
-		this.scope = scope;
-		this.mountSettingsList(
-			[
-				{
-					id: "cost-guard-scope",
-					label: screenText().costGuard.scope.label,
-					description: screenText().costGuard.scope.description,
-					currentValue: this.scope,
-					values: ["global", "project"],
-					valueLabels: screenText().valueLabels.scope,
-				},
-				{
-					id: "cost-guard-enabled",
-					label: screenText().costGuard.enabled.label,
-					description: screenText().costGuard.enabled.description,
-					currentValue: String(this.state.enabled),
-					values: ["false", "true"],
-					valueLabels: screenText().valueLabels.onOff,
-				},
-				{
-					id: "cost-guard-max-turn-usd",
-					label: screenText().costGuard.maxTurnUsd.label,
-					description: screenText().costGuard.maxTurnUsd.description,
-					currentValue: String(this.state.maxTurnUsd),
-					submenu: (_currentValue, done) =>
-						new TextInputSubmenu(
-							screenText().costGuard.title,
-							screenText().costGuard.description,
-							String(this.state.maxTurnUsd),
-							(value) => {
-								const maxTurnUsd = Number(value.trim());
-								if (!Number.isFinite(maxTurnUsd) || maxTurnUsd < 0) {
-									done();
-									return;
-								}
-								this.state = { ...this.state, maxTurnUsd };
-								onChange({ ...this.state }, this.scope);
-								done(String(maxTurnUsd));
-							},
-							() => done(),
-							screenText().costGuard.hint,
-						),
-				},
-				{
-					id: "cost-guard-action",
-					label: screenText().costGuard.action.label,
-					description: screenText().costGuard.action.description,
-					currentValue: this.state.action,
-					values: ["warn", "downgrade"],
-					valueLabels: screenText().valueLabels.costGuardAction,
-				},
-			],
-			(id, newValue) => {
-				switch (id) {
-					case "cost-guard-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "cost-guard-enabled":
-						this.state = {
-							...this.state,
-							enabled: newValue === "true",
-							maxTurnUsd:
-								newValue === "true" && this.state.maxTurnUsd <= 0
-									? DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD
-									: this.state.maxTurnUsd,
-						};
-						break;
-					case "cost-guard-action":
-						this.state = { ...this.state, action: newValue === "downgrade" ? "downgrade" : "warn" };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-const PROJECT_CONTEXT_SCOPE_VALUES = ["this-directory", "this-project", "all-projects"] as const;
-type ProjectContextScopeValue = (typeof PROJECT_CONTEXT_SCOPE_VALUES)[number];
-
-function projectContextScopeValue(scope: SettingsScope | undefined): ProjectContextScopeValue {
-	if (scope === "project") return "this-project";
-	if (scope === "global") return "all-projects";
-	return "this-directory";
-}
-
-function projectContextScopeFromValue(value: string): SettingsScope {
-	if (value === "this-project") return "project";
-	if (value === "all-projects") return "global";
-	return "directoryProfile";
-}
-
 function projectContextFilesSummary(mode: "off" | "on-demand", scope: SettingsScope | undefined): string {
 	const words = interfaceText().settingsScreen.projectContextScope;
 	if (mode !== "on-demand") return words.globalOnly;
 	return scope === "project" ? words.thisProject : scope === "global" ? words.allProjects : words.thisDirectory;
 }
 
-class ProjectContextFilesSubmenu extends SettingsListSubmenu {
-	private mode: "off" | "on-demand";
-	private scope: SettingsScope;
+interface ScopedRows {
+	items: SettingItem[];
+	onChange(id: string, raw: string): void;
+	heading?: string;
+}
 
+/** Changing destination rebuilds the view. Only edits to the rows below it can reach a writer. */
+class ScopedSettingsSubmenu extends SettingsListSubmenu {
 	constructor(
-		mode: "off" | "on-demand",
-		onChange: (mode: "off" | "on-demand", scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "directoryProfile",
+		title: SettingText,
+		initial: SettingsScope,
+		rows: (scope: SettingsScope) => ScopedRows,
+		cancel: () => void,
+		directory = false,
 	) {
 		super();
-		this.mode = mode;
-		this.scope = scope;
-		this.mountSettingsList(
-			[
-				{
-					id: "project-context-scope",
-					label: screenText().projectContext.scope.label,
-					description: screenText().projectContext.scope.description,
-					currentValue: projectContextScopeValue(this.scope),
-					values: [...PROJECT_CONTEXT_SCOPE_VALUES],
-					valueLabels: screenText().valueLabels.projectContextScope,
+		const words = screenText().valueLabels;
+		const mount = (scope: SettingsScope) => {
+			const { items, onChange, heading } = rows(scope);
+			this.clear();
+			if (heading) this.addChild(new SelectorHeading(heading, ""));
+			const destination: SettingItem = {
+				id: "scope",
+				...title,
+				currentValue: scope,
+				values: directory ? ["directoryProfile", "project", "global"] : ["global", "project"],
+				valueLabels: directory
+					? {
+							directoryProfile: words.projectContextScope["this-directory"],
+							project: words.projectContextScope["this-project"],
+							global: words.projectContextScope["all-projects"],
+						}
+					: words.scope,
+			};
+			this.mountSettingsList(
+				[destination, ...items],
+				(id, value) => {
+					if (id === destination.id) mount(value as SettingsScope);
+					else onChange(id, value);
 				},
-				{
-					id: "project-context-load",
-					label: screenText().projectContext.load.label,
-					description: screenText().projectContext.load.description,
-					currentValue: this.mode === "on-demand" ? "on-demand" : "global-only",
-					values: ["global-only", "on-demand"],
-					valueLabels: screenText().valueLabels.projectContextLoad,
-				},
-			],
-			(id, newValue) => {
-				if (id === "project-context-scope") {
-					this.scope = projectContextScopeFromValue(newValue);
-					onChange(this.mode, this.scope);
-					return;
-				}
-				this.mode = newValue === "on-demand" ? "on-demand" : "off";
-				onChange(this.mode, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class SelfModificationSettingsSubmenu extends SettingsListSubmenu {
-	private state: SelfModificationSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: SelfModificationSettings,
-		onChange: (settings: SelfModificationSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-
-		this.state = { ...settings, enabled: settings.enabled ?? false };
-		this.scope = scope;
-
-		const items: SettingItem[] = [
-			{
-				id: "self-modification-scope",
-				label: screenText().selfModification.scope.label,
-				description: screenText().selfModification.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "self-modification-enabled",
-				label: screenText().selfModification.enabled.label,
-				description: screenText().selfModification.enabled.description,
-				currentValue: booleanSettingValue(this.state.enabled),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "self-modification-source-path",
-				label: screenText().selfModification.sourcePath.label,
-				description: screenText().selfModification.sourcePath.description,
-				currentValue: optionalStringValue(this.state.sourcePath),
-				submenu: (_currentValue, done) =>
-					new TextInputSubmenu(
-						screenText().selfModification.sourcePathTitle,
-						screenText().selfModification.sourcePathDescription,
-						this.state.sourcePath ?? "",
-						(value) => {
-							const sourcePath = normalizeOptionalString(value);
-							this.state = { ...this.state, sourcePath };
-							onChange({ ...this.state }, this.scope);
-							done(optionalStringValue(sourcePath));
-						},
-						() => done(),
-					),
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "self-modification-scope":
-						this.scope = newValue as SettingsScope;
-						onChange({ ...this.state }, this.scope);
-						break;
-					case "self-modification-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						onChange({ ...this.state }, this.scope);
-						break;
-				}
-			},
-			onCancel,
-		);
-	}
-}
-
-class AutonomySettingsSubmenu extends SettingsListSubmenu {
-	private state: AutonomySettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: AutonomySettings,
-		onChange: (settings: AutonomySettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-		this.state = {
-			mode: autonomyModeValue(settings),
-			maxStallTurns: settings.maxStallTurns ?? DEFAULT_AUTONOMY_MAX_STALL_TURNS,
-			goalContinueTurns: settings.goalContinueTurns ?? DEFAULT_AUTONOMY_GOAL_CONTINUE_TURNS,
-			goalContinueMaxWallClockMinutes:
-				settings.goalContinueMaxWallClockMinutes ?? DEFAULT_AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
-			goalAutoContinue: settings.goalAutoContinue ?? DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE,
-			goalAutoContinueDelayMs: settings.goalAutoContinueDelayMs ?? DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS,
+				cancel,
+			);
 		};
-		this.scope = scope;
-
-		const items: SettingItem[] = [
-			{
-				id: "autonomy-scope",
-				label: screenText().autonomy.scope.label,
-				description: screenText().autonomy.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "autonomy-mode",
-				label: screenText().autonomy.mode.label,
-				description: screenText().autonomy.mode.description,
-				currentValue: autonomyModeValue(this.state),
-				values: AUTONOMY_MODES,
-				valueLabels: screenText().valueLabels.autonomyMode,
-			},
-			{
-				id: "autonomy-goal-auto-continue",
-				label: screenText().autonomy.autoContinue.label,
-				description: screenText().autonomy.autoContinue.description,
-				currentValue: autonomyGoalAutoContinueValue(this.state),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "autonomy-goal-continue-turns",
-				label: screenText().autonomy.turns.label,
-				description: screenText().autonomy.turns.description,
-				currentValue: autonomyGoalContinueTurnsValue(this.state),
-				values: AUTONOMY_GOAL_CONTINUE_TURN_VALUES,
-			},
-			{
-				id: "autonomy-max-stall-turns",
-				label: screenText().autonomy.recoveryThreshold.label,
-				description: screenText().autonomy.recoveryThreshold.description,
-				currentValue: autonomyMaxStallTurnsValue(this.state),
-				values: AUTONOMY_MAX_STALL_TURN_VALUES,
-			},
-			{
-				id: "autonomy-goal-wall-clock-minutes",
-				label: screenText().autonomy.maxMinutes.label,
-				description: screenText().autonomy.maxMinutes.description,
-				currentValue: autonomyGoalContinueMaxWallClockMinutesValue(this.state),
-				values: AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTE_VALUES,
-			},
-			{
-				id: "autonomy-goal-auto-continue-delay-ms",
-				label: screenText().autonomy.delayMs.label,
-				description: screenText().autonomy.delayMs.description,
-				currentValue: autonomyGoalAutoContinueDelayMsValue(this.state),
-				values: AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS_VALUES,
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "autonomy-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "autonomy-mode":
-						this.state = { ...this.state, mode: newValue as AutonomyMode };
-						break;
-					case "autonomy-goal-auto-continue":
-						this.state = { ...this.state, goalAutoContinue: newValue === "true" };
-						break;
-					case "autonomy-goal-continue-turns":
-						this.state = { ...this.state, goalContinueTurns: Number(newValue) };
-						break;
-					case "autonomy-max-stall-turns":
-						this.state = { ...this.state, maxStallTurns: Number(newValue) };
-						break;
-					case "autonomy-goal-wall-clock-minutes":
-						this.state = { ...this.state, goalContinueMaxWallClockMinutes: Number(newValue) };
-						break;
-					case "autonomy-goal-auto-continue-delay-ms":
-						this.state = { ...this.state, goalAutoContinueDelayMs: Number(newValue) };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
+		mount(initial);
 	}
 }
 
-class ResearchLaneSettingsSubmenu extends SettingsListSubmenu {
-	private state: ResearchLaneSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: ResearchLaneSettings,
-		onChange: (settings: ResearchLaneSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-		this.state = {
-			...settings,
-			enabled: settings.enabled ?? DEFAULT_RESEARCH_LANE_ENABLED,
-			maxUsd: settings.maxUsd ?? DEFAULT_RESEARCH_LANE_MAX_USD,
-			maxWallClockMs: settings.maxWallClockMs ?? DEFAULT_RESEARCH_LANE_MAX_WALL_CLOCK_MS,
-			idleDelayMs: settings.idleDelayMs ?? DEFAULT_RESEARCH_LANE_IDLE_DELAY_MS,
-			maxRunsPerSession: settings.maxRunsPerSession ?? DEFAULT_RESEARCH_LANE_MAX_RUNS_PER_SESSION,
-		};
-		this.scope = scope;
-
-		const items: SettingItem[] = [
-			{
-				id: "research-lane-scope",
-				label: screenText().researchLane.scope.label,
-				description: screenText().researchLane.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "research-lane-enabled",
-				label: screenText().researchLane.enabled.label,
-				description: screenText().researchLane.enabled.description,
-				currentValue: String(this.state.enabled),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "research-lane-max-usd",
-				label: screenText().researchLane.budget.label,
-				description: screenText().researchLane.budget.description,
-				currentValue: String(this.state.maxUsd),
-				values: RESEARCH_LANE_MAX_USD_VALUES,
-			},
-			{
-				id: "research-lane-max-wall-clock-ms",
-				label: screenText().researchLane.maxMilliseconds.label,
-				description: screenText().researchLane.maxMilliseconds.description,
-				currentValue: String(this.state.maxWallClockMs),
-				values: RESEARCH_LANE_MAX_WALL_CLOCK_MS_VALUES,
-			},
-			{
-				id: "research-lane-idle-delay-ms",
-				label: screenText().researchLane.idleDelayMs.label,
-				description: screenText().researchLane.idleDelayMs.description,
-				currentValue: String(this.state.idleDelayMs),
-				values: RESEARCH_LANE_IDLE_DELAY_MS_VALUES,
-			},
-			{
-				id: "research-lane-max-runs-per-session",
-				label: screenText().researchLane.runsPerSession.label,
-				description: screenText().researchLane.runsPerSession.description,
-				currentValue: String(this.state.maxRunsPerSession),
-				values: RESEARCH_LANE_MAX_RUNS_PER_SESSION_VALUES,
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "research-lane-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "research-lane-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "research-lane-max-usd":
-						this.state = { ...this.state, maxUsd: Number(newValue) };
-						break;
-					case "research-lane-max-wall-clock-ms":
-						this.state = { ...this.state, maxWallClockMs: Number(newValue) };
-						break;
-					case "research-lane-idle-delay-ms":
-						this.state = { ...this.state, idleDelayMs: Number(newValue) };
-						break;
-					case "research-lane-max-runs-per-session":
-						this.state = { ...this.state, maxRunsPerSession: Number(newValue) };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
+type ScopedValues = Pick<
+	SettingsConfig,
+	| "costGuard"
+	| "selfModification"
+	| "contextCuration"
+	| "autonomy"
+	| "autoLearn"
+	| "researchLane"
+	| "learningPolicy"
+	| "modelCapability"
+	| "contextPolicyEnforcement"
+	| "contextMemoryRetrieval"
+>;
+export function resolveScopedValues(layer: Settings) {
+	const autonomy = resolveAutonomySettings(layer);
+	return {
+		autonomy,
+		costGuard: normalizeCostGuardSettings(layer.costGuard ?? {}),
+		selfModification: resolveSelfModificationSettings(layer),
+		contextCuration: resolveContextCurationSettings(layer),
+		autoLearn: resolveAutoLearnSettings(autonomy.mode, {
+			...layer.autoLearn,
+			model: layer.autoLearn?.model ?? layer.modelRouter?.learningModel,
+		}),
+		researchLane: resolveResearchLaneSettings(layer),
+		learningPolicy: resolveLearningPolicySettings(layer),
+		modelCapability: resolveModelCapabilitySettings(layer),
+		contextPolicyEnforcement: resolveContextPromptEnforcementSettings(layer, getContextGcSettings(layer.contextGc)),
+		contextMemoryRetrieval: resolveMemoryRetrievalSettings(layer),
+	};
 }
+const defaults = resolveScopedValues({});
+type SettingText = Pick<SettingItem, "label" | "description">;
+type SettingField<T> = [
+	key: keyof T & string,
+	text: SettingText,
+	choices: string[] | NonNullable<SettingItem["submenu"]>,
+	labels?: SettingItem["valueLabels"],
+];
 
-class LearningPolicySettingsSubmenu extends SettingsListSubmenu {
-	private state: LearningPolicySettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: LearningPolicySettings,
-		onChange: (settings: LearningPolicySettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-		this.state = { ...settings };
-		this.scope = scope;
-		const items: SettingItem[] = [
-			{
-				id: "learning-policy-scope",
-				label: screenText().learningPolicy.scope.label,
-				description: screenText().learningPolicy.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "learning-policy-enabled",
-				label: screenText().learningPolicy.enabled.label,
-				description: screenText().learningPolicy.enabled.description,
-				currentValue: String(this.state.enabled ?? DEFAULT_LEARNING_POLICY_ENABLED),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "learning-policy-auto-apply",
-				label: screenText().learningPolicy.autoApply.label,
-				description: screenText().learningPolicy.autoApply.description,
-				currentValue: String(this.state.autoApplyEnabled ?? DEFAULT_LEARNING_POLICY_AUTO_APPLY_ENABLED),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "learning-policy-auto-apply-supersessions",
-				label: screenText().learningPolicy.autoApplySupersessions.label,
-				description: screenText().learningPolicy.autoApplySupersessions.description,
-				currentValue: String(this.state.autoApplySupersessions ?? DEFAULT_LEARNING_POLICY_AUTO_APPLY_SUPERSESSIONS),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "learning-policy-confidence",
-				label: screenText().learningPolicy.confidence.label,
-				description: screenText().learningPolicy.confidence.description,
-				currentValue: String(this.state.confidenceThreshold ?? DEFAULT_LEARNING_POLICY_CONFIDENCE_THRESHOLD),
-				values: ["25", "50", "60", "75", "90"],
-			},
-			{
-				id: "learning-policy-min-observations",
-				label: screenText().learningPolicy.minObservations.label,
-				description: screenText().learningPolicy.minObservations.description,
-				currentValue: String(this.state.minObservations ?? DEFAULT_LEARNING_POLICY_MIN_OBSERVATIONS),
-				values: ["1", "2", "3", "5"],
-			},
-		];
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "learning-policy-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "learning-policy-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "learning-policy-auto-apply":
-						this.state = { ...this.state, autoApplyEnabled: newValue === "true" };
-						break;
-					case "learning-policy-auto-apply-supersessions":
-						this.state = { ...this.state, autoApplySupersessions: newValue === "true" };
-						break;
-					case "learning-policy-confidence":
-						this.state = { ...this.state, confidenceThreshold: Number(newValue) };
-						break;
-					case "learning-policy-min-observations":
-						this.state = { ...this.state, minObservations: Number(newValue) };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class ModelCapabilitySettingsSubmenu extends SettingsListSubmenu {
-	private state: ModelCapabilitySettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: ModelCapabilitySettings,
-		onChange: (settings: ModelCapabilitySettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-		this.state = { ...settings };
-		this.scope = scope;
-		const items: SettingItem[] = [
-			{
-				id: "model-capability-scope",
-				label: screenText().modelCapability.scope.label,
-				description: screenText().modelCapability.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "model-capability-mode",
-				label: screenText().modelCapability.mode.label,
-				description: screenText().modelCapability.mode.description,
-				currentValue: this.state.mode ?? "auto",
-				values: ["auto", "off", "full", "lean", "minimal", "chat"],
-				valueLabels: screenText().valueLabels.modelCapability,
-			},
-		];
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "model-capability-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "model-capability-mode":
-						this.state = { ...this.state, mode: newValue as ModelCapabilitySettings["mode"] };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class ContextCurationSettingsSubmenu extends SettingsListSubmenu {
-	private state: ContextCurationSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: ContextCurationSettings,
-		modelOptions: SelectItem[] | undefined,
-		onChange: (settings: ContextCurationSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-		this.state = {
-			...settings,
-			enabled: settings.enabled ?? false,
-			maxJobsPerTurn: settings.maxJobsPerTurn ?? 4,
-		};
-		this.scope = scope;
-
-		const modelValues = ["(unset)", ...(modelOptions ?? []).map((option) => option.value).filter(Boolean)];
-		const items: SettingItem[] = [
-			{
-				id: "context-curation-scope",
-				label: screenText().contextCuration.scope.label,
-				description: screenText().contextCuration.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "context-curation-enabled",
-				label: screenText().contextCuration.enabled.label,
-				description: screenText().contextCuration.enabled.description,
-				currentValue: String(this.state.enabled),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "context-curation-model",
-				label: screenText().contextCuration.model.label,
-				description: screenText().contextCuration.model.description,
-				currentValue: this.state.model ?? "(unset)",
-				values: modelValues,
-				valueLabels: screenText().valueLabels.unsetModel,
-			},
-			{
-				id: "context-curation-max-jobs",
-				label: screenText().contextCuration.maxJobsPerTurn.label,
-				description: screenText().contextCuration.maxJobsPerTurn.description,
-				currentValue: String(this.state.maxJobsPerTurn),
-				values: ["1", "2", "4", "8", "16"],
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "context-curation-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "context-curation-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "context-curation-model":
-						this.state = { ...this.state, model: newValue === "(unset)" ? undefined : newValue };
-						break;
-					case "context-curation-max-jobs":
-						this.state = { ...this.state, maxJobsPerTurn: Number(newValue) };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
-	private state: AutoLearnSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: AutoLearnSettings,
-		autonomyMode: AutonomyMode,
-		currentModelPattern: string | undefined,
-		modelOptions: SelectItem[] | undefined,
-		onChange: (settings: AutoLearnSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-
-		this.state = { ...settings };
-		this.scope = scope;
-		const defaults = resolveAutoLearnSettings(autonomyMode, settings);
-		const modelDescription = screenText().autoLearn.model.description(currentModelPattern);
-		const selectableModelOptions = [activeModelOption(currentModelPattern), ...(modelOptions ?? [])];
-
-		const items: SettingItem[] = [
-			{
-				id: "auto-learn-scope",
-				label: screenText().autoLearn.scope.label,
-				description: screenText().autoLearn.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "auto-learn-enabled",
-				label: screenText().autoLearn.enabled.label,
-				description: screenText().autoLearn.enabled.description,
-				currentValue: booleanSettingValue(this.state.enabled, defaults.enabled),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "auto-learn-model",
-				label: screenText().autoLearn.model.label,
-				description: modelDescription,
-				currentValue: autoLearnModelValue(this.state),
-				submenu: (_currentValue, done) =>
-					new ModelSelectionSubmenu(
-						selectableModelOptions,
-						optionalStringValue(this.state.model, DEFAULT_AUTO_LEARN_SETTINGS.model),
-						(value) => {
-							this.state = { ...this.state, model: value };
-							onChange({ ...this.state }, this.scope);
-							done(autoLearnModelValue(this.state));
-						},
-						() => done(),
-					),
-			},
-			{
-				id: "auto-learn-lease-minutes",
-				label: screenText().autoLearn.lease.label,
-				description: screenText().autoLearn.lease.description,
-				currentValue: numberSettingValue(this.state.leaseMinutes, defaults.leaseMinutes),
-				values: ["30", "60", "90", "180"],
-			},
-			{
-				id: "auto-learn-max-concurrent",
-				label: screenText().autoLearn.maxLearners.label,
-				description: screenText().autoLearn.maxLearners.description,
-				currentValue: numberSettingValue(this.state.maxConcurrentLearners, defaults.maxConcurrentLearners),
-				values: ["1", "2", "3", "4"],
-			},
-			{
-				id: "auto-learn-apply-high-confidence",
-				label: screenText().autoLearn.applyHighConfidence.label,
-				description: screenText().autoLearn.applyHighConfidence.description,
-				currentValue: booleanSettingValue(this.state.applyHighConfidence, defaults.applyHighConfidence),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "auto-learn-reflection-review",
-				label: screenText().autoLearn.reflectionReview.label,
-				description: screenText().autoLearn.reflectionReview.description,
-				currentValue: booleanSettingValue(this.state.reflectionReview, defaults.reflectionReview),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "auto-learn-complex-task-tool-calls",
-				label: screenText().autoLearn.complexTaskToolCalls.label,
-				description: screenText().autoLearn.complexTaskToolCalls.description,
-				currentValue: numberSettingValue(this.state.complexTaskToolCalls, defaults.complexTaskToolCalls),
-				values: ["3", "5", "8", "12"],
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "auto-learn-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "auto-learn-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "auto-learn-lease-minutes":
-						this.state = { ...this.state, leaseMinutes: parseInt(newValue, 10) };
-						break;
-					case "auto-learn-max-concurrent":
-						this.state = { ...this.state, maxConcurrentLearners: parseInt(newValue, 10) };
-						break;
-					case "auto-learn-apply-high-confidence":
-						this.state = { ...this.state, applyHighConfidence: newValue === "true" };
-						break;
-					case "auto-learn-reflection-review":
-						this.state = { ...this.state, reflectionReview: newValue === "true" };
-						break;
-					case "auto-learn-complex-task-tool-calls":
-						this.state = { ...this.state, complexTaskToolCalls: parseInt(newValue, 10) };
-						break;
-
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class ContextPolicyEnforcementSettingsSubmenu extends SettingsListSubmenu {
-	private state: ContextPromptEnforcementSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: ContextPromptEnforcementSettings,
-		onChange: (settings: ContextPromptEnforcementSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-
-		this.state = { ...settings };
-		this.scope = scope;
-
-		const items: SettingItem[] = [
-			{
-				id: "context-policy-scope",
-				label: screenText().contextPolicy.scope.label,
-				description: screenText().contextPolicy.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "context-policy-enabled",
-				label: screenText().contextPolicy.enabled.label,
-				description: screenText().contextPolicy.enabled.description,
-				currentValue: booleanSettingValue(this.state.enabled, CONTEXT_POLICY_ENFORCEMENT_DEFAULTS.enabled),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "context-policy-preserve-recent-messages",
-				label: screenText().contextPolicy.preserveRecent.label,
-				description: screenText().contextPolicy.preserveRecent.description,
-				currentValue: numberSettingValue(
-					this.state.preserveRecentMessages,
-					CONTEXT_POLICY_ENFORCEMENT_DEFAULTS.preserveRecentMessages,
-				),
-				values: CONTEXT_POLICY_PRESERVE_RECENT_MESSAGES_VALUES,
-			},
-			{
-				id: "context-policy-min-chars",
-				label: screenText().contextPolicy.minChars.label,
-				description: screenText().contextPolicy.minChars.description,
-				currentValue: numberSettingValue(this.state.minChars, CONTEXT_POLICY_ENFORCEMENT_DEFAULTS.minChars),
-				values: CONTEXT_POLICY_MIN_CHARS_VALUES,
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "context-policy-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "context-policy-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "context-policy-preserve-recent-messages":
-						this.state = { ...this.state, preserveRecentMessages: parseInt(newValue, 10) };
-						break;
-					case "context-policy-min-chars":
-						this.state = { ...this.state, minChars: parseInt(newValue, 10) };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class ContextMemoryRetrievalSettingsSubmenu extends SettingsListSubmenu {
-	private state: MemoryRetrievalSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: MemoryRetrievalSettings,
-		onChange: (settings: MemoryRetrievalSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-	) {
-		super();
-
-		this.state = {
-			enabled: settings.enabled ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.enabled,
-			maxResults: settings.maxResults ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.maxResults,
-			includeInPrompt: settings.includeInPrompt ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.includeInPrompt,
-			allowExternalEgress: settings.allowExternalEgress ?? CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.allowExternalEgress,
-		};
-		this.scope = scope;
-
-		const items: SettingItem[] = [
-			{
-				id: "context-memory-scope",
-				label: screenText().contextMemory.scope.label,
-				description: screenText().contextMemory.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "context-memory-enabled",
-				label: screenText().contextMemory.enabled.label,
-				description: screenText().contextMemory.enabled.description,
-				currentValue: booleanSettingValue(this.state.enabled, CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.enabled),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "context-memory-max-results",
-				label: screenText().contextMemory.maxResults.label,
-				description: screenText().contextMemory.maxResults.description,
-				currentValue: numberSettingValue(this.state.maxResults, CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.maxResults),
-				values: CONTEXT_MEMORY_RETRIEVAL_MAX_RESULTS_VALUES,
-			},
-			{
-				id: "context-memory-include-in-prompt",
-				label: screenText().contextMemory.includeInPrompt.label,
-				description: screenText().contextMemory.includeInPrompt.description,
-				currentValue: booleanSettingValue(
-					this.state.includeInPrompt,
-					CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.includeInPrompt,
-				),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "context-memory-allow-external-egress",
-				label: screenText().contextMemory.externalQueries.label,
-				description: screenText().contextMemory.externalQueries.description,
-				currentValue: booleanSettingValue(
-					this.state.allowExternalEgress,
-					CONTEXT_MEMORY_RETRIEVAL_DEFAULTS.allowExternalEgress,
-				),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-		];
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "context-memory-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "context-memory-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "context-memory-max-results":
-						this.state = { ...this.state, maxResults: parseInt(newValue, 10) };
-						break;
-					case "context-memory-include-in-prompt":
-						this.state = { ...this.state, includeInPrompt: newValue === "true" };
-						break;
-					case "context-memory-allow-external-egress":
-						this.state = { ...this.state, allowExternalEgress: newValue === "true" };
-						break;
-					default:
-						return;
-				}
-				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
-	private state: ModelRouterSettings;
-	private scope: SettingsScope;
-
-	constructor(
-		settings: ModelRouterSettings,
-		currentModelPattern: string | undefined,
-		modelOptions: SelectItem[] | undefined,
-		resolveModelThinkingLevels: SettingsConfig["resolveModelThinkingLevels"],
-		onChange: (settings: ModelRouterSettings, scope: SettingsScope) => void,
-		onCancel: () => void,
-		scope: SettingsScope = "global",
-		pool?: ModelRouterPoolView,
-		onAction?: (action: string) => void,
-	) {
-		super();
-		this.state = {
-			...settings,
-			enabled: settings.enabled ?? false,
-			selectionMode: settings.selectionMode ?? "manual",
-			poolPreference: settings.poolPreference ?? "subscription-first",
-			learningModel: settings.learningModel ?? "active",
-		};
-		const manualTiers = () => this.state.selectionMode === "manual";
-		const tierValue = (model: string | undefined, thinking: ThinkingLevel | undefined): string =>
-			routerTierValue(model, thinking, manualTiers() ? screenText().values.notSet : screenText().values.auto);
-		const levelsForModel = (modelPattern: string | undefined): ThinkingLevel[] | undefined =>
-			resolveModelThinkingLevels?.(modelPattern ?? currentModelPattern);
-		const keepSupportedThinking = (
-			level: ThinkingLevel | undefined,
-			modelPattern: string | undefined,
-		): ThinkingLevel | undefined => {
-			const levels = levelsForModel(modelPattern);
-			return level && levels && !levels.includes(level) ? undefined : level;
-		};
-		this.state.cheapThinking = keepSupportedThinking(this.state.cheapThinking, this.state.cheapModel);
-		this.state.mediumThinking = keepSupportedThinking(this.state.mediumThinking, this.state.mediumModel);
-		this.state.expensiveThinking = keepSupportedThinking(this.state.expensiveThinking, this.state.expensiveModel);
-		this.state.executorThinking = keepSupportedThinking(this.state.executorThinking, this.state.executorModel);
-		this.scope = scope;
-		const candidates = routerModelOptions(modelOptions ?? [], pool);
-		const tierOptions = (clear: string): SelectItem[] => [
-			{
-				value: MODEL_ROUTER_UNSET_MODEL_VALUE,
-				label: manualTiers() ? screenText().values.unset : screenText().values.autoTier,
-				description: manualTiers() ? clear : screenText().modelRouter.autoSelectTier,
-			},
-			...candidates,
-		];
-		const tierClearLabels = {
-			cheap: screenText().modelRouter.clearCheap,
-			medium: screenText().modelRouter.clearMedium,
-			expensive: screenText().modelRouter.clearExpensive,
-		};
-		const executorModelOptions = [
-			{
-				value: MODEL_ROUTER_UNSET_MODEL_VALUE,
-				label: screenText().values.unset,
-				description: screenText().modelRouter.clearExecutor,
-			},
-			...candidates,
-		];
-		const learningModelOptions = [activeModelOption(currentModelPattern), ...candidates];
-		const routedTierThinkingOptions = (modelPattern: string | undefined) =>
-			buildModelRouterThinkingOptions(screenText().modelRouter.inheritThinking, levelsForModel(modelPattern));
-		this.addChild(new SelectorHeading(screenText().rows.modelRouter.label, ""));
-
-		const items: SettingItem[] = [
-			{
-				id: "model-router-scope",
-				label: screenText().modelRouter.scope.label,
-				description: screenText().modelRouter.scope.description,
-				currentValue: this.scope,
-				values: ["global", "project"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "model-router-enabled",
-				label: screenText().modelRouter.enabled.label,
-				description: screenText().modelRouter.enabled.description,
-				currentValue: booleanSettingValue(this.state.enabled),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "model-router-selection-mode",
-				label: screenText().modelRouter.selectionMode.label,
-				description: screenText().modelRouter.selectionMode.description,
-				currentValue: this.state.selectionMode ?? "manual",
-				values: ["manual", "auto", "hybrid"],
-				valueLabels: screenText().valueLabels.routerSelection,
-			},
-			{
-				id: "model-router-pool",
-				label: screenText().modelRouter.pool.label,
-				description: screenText().modelRouter.pool.description,
-				currentValue: modelRouterPoolSummary(pool),
-				submenu: (_currentValue, done) => {
-					const options: SelectItem[] = [
-						{
-							value: "configure-models",
-							label: screenText().modelRouter.configureModels.label,
-							description: screenText().modelRouter.configureModels.description,
-						},
-						...(pool?.refs ?? []).map((ref, index) => ({
-							value: `calibrate:${ref}`,
-							label: ref,
-							description: pool?.calibration[index] ?? ref,
-						})),
-					];
-					return new SelectSubmenu(
-						screenText().modelRouter.poolMenuTitle,
-						pool
-							? screenText().modelRouter.poolMenuDescription(
-									modelRouterPoolSummary(pool),
-									pool.subscriptionRefs.length,
-								)
-							: screenText().modelRouter.poolUnavailable,
-						options,
-						"",
-						(value) => {
-							done(modelRouterPoolSummary(pool));
-							onAction?.(value);
-						},
-						() => done(modelRouterPoolSummary(pool)),
+/** A scope change selects a destination. Only a field edit publishes, against that layer's latest sparse settings. */
+function scopedSetting<K extends keyof ScopedValues>(
+	config: SettingsConfig,
+	key: K,
+	id: string,
+	title: SettingText,
+	scopeTitle: SettingText,
+	summary: (settings: ScopedValues[K]) => string,
+	save: (settings: ScopedValues[K], scope: SettingsScope) => void,
+	fields: SettingField<ScopedValues[K]>[],
+	fallback: ScopedValues[K] = defaults[key],
+): SettingItem {
+	const initial = config[`${key}Scope`] ?? "global";
+	const local: Partial<Record<SettingsScope, ScopedValues[K]>> = { [initial]: config[key] };
+	let current: ScopedValues[K] = { ...config[key] };
+	return {
+		id,
+		...title,
+		currentValue: summary(current),
+		submenu: (_value, done) => {
+			const project = config.readSettingsScope?.("project");
+			return new ScopedSettingsSubmenu(
+				scopeTitle,
+				project ? (project.layer[key] ? "project" : "global") : initial,
+				(scope) => {
+					const state: ScopedValues[K] = config.readSettingsScope?.(scope).values[key] ?? local[scope] ?? fallback;
+					const items = fields.map(
+						([field, text, choices, labels]): SettingItem => ({
+							id: field,
+							...text,
+							currentValue: String(state[field] ?? fallback[field] ?? ""),
+							...(Array.isArray(choices) ? { values: choices } : { submenu: choices }),
+							valueLabels:
+								labels ?? (typeof fallback[field] === "boolean" ? screenText().valueLabels.onOff : undefined),
+						}),
 					);
+					return {
+						items,
+						onChange(fieldId, raw) {
+							const field = fields.find(([id]) => id === fieldId);
+							if (!field) return;
+							const [name] = field;
+							const value =
+								typeof fallback[name] === "boolean"
+									? raw === "true"
+									: typeof fallback[name] === "number"
+										? Number(raw)
+										: normalizeOptionalString(raw);
+							const target = config.readSettingsScope
+								? config.readSettingsScope(scope).layer[key]
+								: local[scope];
+							const next = { ...target, [name]: value } as ScopedValues[K];
+							if (key === "costGuard") {
+								const guard = normalizeCostGuardSettings({ ...state, ...next } as CostGuardSettings);
+								if (name === "enabled" && guard.enabled && guard.maxTurnUsd <= 0) {
+									guard.maxTurnUsd = DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD;
+									items.find((item) => item.id === "maxTurnUsd")!.currentValue = String(guard.maxTurnUsd);
+								}
+								Object.assign(next, guard);
+							}
+							save(next, scope);
+							if (!config.readSettingsScope) local[scope] = current = next;
+						},
+					};
 				},
+				() => done(summary(config.readSettingsScope?.("project").values[key] ?? current)),
+			);
+		},
+	};
+}
+
+function modelRouterRows(
+	settings: ModelRouterSettings,
+	currentModelPattern: string | undefined,
+	modelOptions: SelectItem[] | undefined,
+	resolveModelThinkingLevels: SettingsConfig["resolveModelThinkingLevels"],
+	onChange: (settings: ModelRouterSettings) => void,
+	pool?: ModelRouterPoolView,
+	onAction?: (action: string) => void,
+): ScopedRows {
+	let state: ModelRouterSettings = {
+		...settings,
+		enabled: settings.enabled ?? false,
+		selectionMode: settings.selectionMode ?? "manual",
+		poolPreference: settings.poolPreference ?? "subscription-first",
+	};
+	const manualTiers = () => state.selectionMode === "manual";
+	const tierValue = (model: string | undefined, thinking: ThinkingLevel | undefined): string =>
+		routerTierValue(model, thinking, manualTiers() ? screenText().values.notSet : screenText().values.auto);
+	const levelsForModel = (modelPattern: string | undefined): ThinkingLevel[] | undefined =>
+		resolveModelThinkingLevels?.(modelPattern ?? currentModelPattern);
+	const keepSupportedThinking = (
+		level: ThinkingLevel | undefined,
+		modelPattern: string | undefined,
+	): ThinkingLevel | undefined => {
+		const levels = levelsForModel(modelPattern);
+		return level && levels && !levels.includes(level) ? undefined : level;
+	};
+	state.cheapThinking = keepSupportedThinking(state.cheapThinking, state.cheapModel);
+	state.mediumThinking = keepSupportedThinking(state.mediumThinking, state.mediumModel);
+	state.expensiveThinking = keepSupportedThinking(state.expensiveThinking, state.expensiveModel);
+	state.executorThinking = keepSupportedThinking(state.executorThinking, state.executorModel);
+	const candidates = routerModelOptions(modelOptions ?? [], pool);
+	const tierOptions = (clear: string): SelectItem[] => [
+		{
+			value: MODEL_ROUTER_UNSET_MODEL_VALUE,
+			label: manualTiers() ? screenText().values.unset : screenText().values.autoTier,
+			description: manualTiers() ? clear : screenText().modelRouter.autoSelectTier,
+		},
+		...candidates,
+	];
+	const tierClearLabels = {
+		cheap: screenText().modelRouter.clearCheap,
+		medium: screenText().modelRouter.clearMedium,
+		expensive: screenText().modelRouter.clearExpensive,
+	};
+	const executorModelOptions = [
+		{
+			value: MODEL_ROUTER_UNSET_MODEL_VALUE,
+			label: screenText().values.unset,
+			description: screenText().modelRouter.clearExecutor,
+		},
+		...candidates,
+	];
+	const learningModelOptions = [activeModelOption(currentModelPattern), ...candidates];
+	const routedTierThinkingOptions = (modelPattern: string | undefined) =>
+		buildModelRouterThinkingOptions(screenText().modelRouter.inheritThinking, levelsForModel(modelPattern));
+
+	const items: SettingItem[] = [
+		{
+			id: "model-router-enabled",
+			label: screenText().modelRouter.enabled.label,
+			description: screenText().modelRouter.enabled.description,
+			currentValue: booleanSettingValue(state.enabled),
+			values: ["false", "true"],
+			valueLabels: screenText().valueLabels.onOff,
+		},
+		{
+			id: "model-router-selection-mode",
+			label: screenText().modelRouter.selectionMode.label,
+			description: screenText().modelRouter.selectionMode.description,
+			currentValue: state.selectionMode ?? "manual",
+			values: ["manual", "auto", "hybrid"],
+			valueLabels: screenText().valueLabels.routerSelection,
+		},
+		{
+			id: "model-router-pool",
+			label: screenText().modelRouter.pool.label,
+			description: screenText().modelRouter.pool.description,
+			currentValue: modelRouterPoolSummary(pool),
+			submenu: (_currentValue, done) => {
+				const options: SelectItem[] = [
+					{
+						value: "configure-models",
+						label: screenText().modelRouter.configureModels.label,
+						description: screenText().modelRouter.configureModels.description,
+					},
+					...(pool?.refs ?? []).map((ref, index) => ({
+						value: `calibrate:${ref}`,
+						label: ref,
+						description: pool?.calibration[index] ?? ref,
+					})),
+				];
+				return new SelectSubmenu(
+					screenText().modelRouter.poolMenuTitle,
+					pool
+						? screenText().modelRouter.poolMenuDescription(
+								modelRouterPoolSummary(pool),
+								pool.subscriptionRefs.length,
+							)
+						: screenText().modelRouter.poolUnavailable,
+					options,
+					"",
+					(value) => {
+						done(modelRouterPoolSummary(pool));
+						onAction?.(value);
+					},
+					() => done(modelRouterPoolSummary(pool)),
+				);
 			},
-			{
-				id: "model-router-pool-preference",
-				label: screenText().modelRouter.poolPreference.label,
-				description: screenText().modelRouter.poolPreference.description,
-				currentValue: this.state.poolPreference ?? "subscription-first",
-				values: ["subscription-first", "balanced"],
-				valueLabels: screenText().valueLabels.routerPoolPreference,
-			},
-			...(["cheap", "medium", "expensive"] as const).map((tier): SettingItem => {
-				const modelKey = `${tier}Model` as const;
-				const thinkingKey = `${tier}Thinking` as const;
-				return {
-					id: `model-router-${tier}`,
-					label: screenText().modelRouter[modelKey].label,
-					description: screenText().modelRouter[modelKey].description,
-					currentValue: tierValue(this.state[modelKey], this.state[thinkingKey]),
-					submenu: (_currentValue, done) =>
-						new ModelSelectionSubmenu(
-							tierOptions(tierClearLabels[tier]),
-							this.state[modelKey] ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
-							(value) => {
-								const model = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
-								this.state = {
-									...this.state,
-									[modelKey]: model,
-									[thinkingKey]: keepSupportedThinking(this.state[thinkingKey], model),
-								};
-								publishChange();
-								done(tierValue(this.state[modelKey], this.state[thinkingKey]));
-							},
-							() => done(),
-							{
-								title: screenText().modelPicker[tier].title,
-								description: screenText().modelPicker.description,
-								customTitle: screenText().modelPicker[tier].customTitle,
-								customDescription: screenText().modelPicker.customDescription,
-								customEmptyHint: screenText().modelPicker.emptyClears,
-								customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
-							},
-						),
-				};
-			}),
-			{
-				id: "model-router-executor",
-				label: screenText().modelRouter.executorModel.label,
-				description: screenText().modelRouter.executorModel.description,
-				currentValue: routerTierValue(this.state.executorModel, this.state.executorThinking),
+		},
+		{
+			id: "model-router-pool-preference",
+			label: screenText().modelRouter.poolPreference.label,
+			description: screenText().modelRouter.poolPreference.description,
+			currentValue: state.poolPreference ?? "subscription-first",
+			values: ["subscription-first", "balanced"],
+			valueLabels: screenText().valueLabels.routerPoolPreference,
+		},
+		...(["cheap", "medium", "expensive"] as const).map((tier): SettingItem => {
+			const modelKey = `${tier}Model` as const;
+			const thinkingKey = `${tier}Thinking` as const;
+			return {
+				id: `model-router-${tier}`,
+				label: screenText().modelRouter[modelKey].label,
+				description: screenText().modelRouter[modelKey].description,
+				currentValue: tierValue(state[modelKey], state[thinkingKey]),
 				submenu: (_currentValue, done) =>
 					new ModelSelectionSubmenu(
-						executorModelOptions,
-						this.state.executorModel ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
+						tierOptions(tierClearLabels[tier]),
+						state[modelKey] ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
 						(value) => {
-							const executorModel = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
-							this.state = {
-								...this.state,
-								executorModel,
-								executorThinking: keepSupportedThinking(this.state.executorThinking, executorModel),
+							const model = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
+							state = {
+								...state,
+								[modelKey]: model,
+								[thinkingKey]: keepSupportedThinking(state[thinkingKey], model),
 							};
 							publishChange();
-							done(routerTierValue(this.state.executorModel, this.state.executorThinking));
+							done(tierValue(state[modelKey], state[thinkingKey]));
 						},
 						() => done(),
 						{
-							title: screenText().modelPicker.executor.title,
-							description: screenText().modelPicker.executorDescription,
-							customTitle: screenText().modelPicker.executor.customTitle,
+							title: screenText().modelPicker[tier].title,
+							description: screenText().modelPicker.description,
+							customTitle: screenText().modelPicker[tier].customTitle,
 							customDescription: screenText().modelPicker.customDescription,
 							customEmptyHint: screenText().modelPicker.emptyClears,
 							customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
 						},
 					),
-			},
-			{
-				id: "model-router-learning",
-				label: screenText().modelRouter.learningModel.label,
-				description: screenText().modelRouter.learningModel.description,
-				currentValue: optionalStringValue(this.state.learningModel, "active"),
-				submenu: (_currentValue, done) =>
-					new ModelSelectionSubmenu(
-						learningModelOptions,
-						this.state.learningModel ?? DEFAULT_AUTO_LEARN_SETTINGS.model,
-						(value) => {
-							this.state = { ...this.state, learningModel: value };
-							publishChange();
-							done(optionalStringValue(this.state.learningModel, "active"));
-						},
-						() => done(),
-						{
-							title: screenText().modelPicker.learning.title,
-							description: screenText().modelPicker.learning.description,
-							customTitle: screenText().modelPicker.learning.customTitle,
-							customDescription: screenText().modelPicker.learning.customDescription,
-							customEmptyHint: screenText().modelPicker.learning.customEmptyHint,
-							customEmptyValue: DEFAULT_AUTO_LEARN_SETTINGS.model,
-						},
-					),
-			},
-			...(["cheap", "medium", "expensive", "executor"] as const).map((tier): SettingItem => {
-				const modelKey = `${tier}Model` as const;
-				const thinkingKey = `${tier}Thinking` as const;
-				return {
-					id: `model-router-${tier}-thinking`,
-					label: screenText().modelRouter[thinkingKey].label,
-					description: screenText().modelRouter[thinkingKey].description,
-					currentValue: this.state[thinkingKey] ?? screenText().values.inherit,
-					submenu: (_currentValue, done) =>
-						new SelectSubmenu(
-							screenText().modelRouter[`${tier}ThinkingTitle`],
-							screenText().modelRouter[`${tier}ThinkingDescription`],
-							routedTierThinkingOptions(this.state[modelKey]),
-							this.state[thinkingKey] ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
-							(value) => {
-								this.state = {
-									...this.state,
-									[thinkingKey]:
-										value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
-								};
-								publishChange();
-								done(this.state[thinkingKey] ?? screenText().values.inherit);
-							},
-							() => done(),
-						),
-				};
-			}),
-			{
-				id: "model-router-fitness-gate",
-				label: screenText().modelRouter.fitnessGate.label,
-				description: screenText().modelRouter.fitnessGate.description,
-				currentValue: booleanSettingValue(this.state.fitnessGate),
-				values: ["false", "true"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "model-router-calibrate",
-				label: screenText().modelRouter.calibrate.label,
-				description: screenText().modelRouter.calibrate.description,
-				currentValue: pool
-					? screenText().modelRouter.calibrate.currentValue(pool.needsCalibration.length)
-					: screenText().modelRouter.calibrate.currentValue(undefined),
-				submenu: (_currentValue, done) => {
-					const count = pool?.refs.length ?? 0;
-					const pending = pool?.needsCalibration.length ?? 0;
-					const options: SelectItem[] = [
-						{
-							value: "calibrate-one",
-							label: screenText().modelRouter.calibrate.one.label,
-							description: screenText().modelRouter.calibrate.one.description(describeRouterCalibrationScope()),
-						},
-						{
-							value: "calibrate-unprobed",
-							label: screenText().modelRouter.calibrate.unprobed.label(pending),
-							description: screenText().modelRouter.calibrate.unprobed.description,
-						},
-						{
-							value: "calibrate-all",
-							label: screenText().modelRouter.calibrate.all.label(count),
-							description: screenText().modelRouter.calibrate.all.description,
-						},
-					];
-					return new SelectSubmenu(
-						screenText().modelRouter.calibrate.title,
-						screenText().modelRouter.calibrate.subtitle(describeRouterCalibrationScope()),
-						options,
-						"",
-						(value) => {
-							done();
-							onAction?.(value);
-						},
-						() => done(),
-					);
-				},
-			},
-			{
-				id: "model-router-preview",
-				label: screenText().modelRouter.preview.label,
-				description: screenText().modelRouter.preview.description,
-				currentValue: screenText().values.enterTask,
-				submenu: (_currentValue, done) =>
-					new TextInputSubmenu(
-						screenText().modelRouter.preview.title,
-						screenText().modelRouter.preview.taskDescription,
-						"",
-						(value) => {
-							done();
-							const task = value.trim();
-							if (!task) return;
-							onAction?.(
-								task.startsWith("live:")
-									? `preview-live:${task.slice("live:".length).trim()}`
-									: `preview:${task}`,
-							);
-						},
-						() => done(),
-						screenText().modelRouter.preview.emptyHint,
-					),
-			},
-			{
-				id: "model-router-diagnostics",
-				label: screenText().modelRouter.diagnostics.label,
-				description: screenText().modelRouter.diagnostics.description,
-				currentValue: screenText().values.show,
+			};
+		}),
+		{
+			id: "model-router-executor",
+			label: screenText().modelRouter.executorModel.label,
+			description: screenText().modelRouter.executorModel.description,
+			currentValue: routerTierValue(state.executorModel, state.executorThinking),
+			submenu: (_currentValue, done) =>
+				new ModelSelectionSubmenu(
+					executorModelOptions,
+					state.executorModel ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
+					(value) => {
+						const executorModel = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
+						state = {
+							...state,
+							executorModel,
+							executorThinking: keepSupportedThinking(state.executorThinking, executorModel),
+						};
+						publishChange();
+						done(routerTierValue(state.executorModel, state.executorThinking));
+					},
+					() => done(),
+					{
+						title: screenText().modelPicker.executor.title,
+						description: screenText().modelPicker.executorDescription,
+						customTitle: screenText().modelPicker.executor.customTitle,
+						customDescription: screenText().modelPicker.customDescription,
+						customEmptyHint: screenText().modelPicker.emptyClears,
+						customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
+					},
+				),
+		},
+		{
+			id: "model-router-learning",
+			label: screenText().modelRouter.learningModel.label,
+			description: screenText().modelRouter.learningModel.description,
+			currentValue: optionalStringValue(state.learningModel, "active"),
+			submenu: (_currentValue, done) =>
+				new ModelSelectionSubmenu(
+					learningModelOptions,
+					state.learningModel ?? DEFAULT_AUTO_LEARN_SETTINGS.model,
+					(value) => {
+						state = { ...state, learningModel: value };
+						publishChange();
+						done(optionalStringValue(state.learningModel, "active"));
+					},
+					() => done(),
+					{
+						title: screenText().modelPicker.learning.title,
+						description: screenText().modelPicker.learning.description,
+						customTitle: screenText().modelPicker.learning.customTitle,
+						customDescription: screenText().modelPicker.learning.customDescription,
+						customEmptyHint: screenText().modelPicker.learning.customEmptyHint,
+						customEmptyValue: DEFAULT_AUTO_LEARN_SETTINGS.model,
+					},
+				),
+		},
+		...(["cheap", "medium", "expensive", "executor"] as const).map((tier): SettingItem => {
+			const modelKey = `${tier}Model` as const;
+			const thinkingKey = `${tier}Thinking` as const;
+			return {
+				id: `model-router-${tier}-thinking`,
+				label: screenText().modelRouter[thinkingKey].label,
+				description: screenText().modelRouter[thinkingKey].description,
+				currentValue: state[thinkingKey] ?? screenText().values.inherit,
 				submenu: (_currentValue, done) =>
 					new SelectSubmenu(
-						screenText().modelRouter.diagnostics.title,
-						screenText().modelRouter.diagnostics.reportInto,
-						[
-							{
-								value: "diagnostics",
-								label: screenText().modelRouter.diagnostics.show.label,
-								description: screenText().modelRouter.diagnostics.show.description,
-							},
-						],
-						"diagnostics",
+						screenText().modelRouter[`${tier}ThinkingTitle`],
+						screenText().modelRouter[`${tier}ThinkingDescription`],
+						routedTierThinkingOptions(state[modelKey]),
+						state[thinkingKey] ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
 						(value) => {
-							done();
-							onAction?.(value);
+							state = {
+								...state,
+								[thinkingKey]:
+									value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
+							};
+							publishChange();
+							done(state[thinkingKey] ?? screenText().values.inherit);
 						},
 						() => done(),
 					),
+			};
+		}),
+		{
+			id: "model-router-fitness-gate",
+			label: screenText().modelRouter.fitnessGate.label,
+			description: screenText().modelRouter.fitnessGate.description,
+			currentValue: booleanSettingValue(state.fitnessGate),
+			values: ["false", "true"],
+			valueLabels: screenText().valueLabels.onOff,
+		},
+		{
+			id: "model-router-calibrate",
+			label: screenText().modelRouter.calibrate.label,
+			description: screenText().modelRouter.calibrate.description,
+			currentValue: pool
+				? screenText().modelRouter.calibrate.currentValue(pool.needsCalibration.length)
+				: screenText().modelRouter.calibrate.currentValue(undefined),
+			submenu: (_currentValue, done) => {
+				const count = pool?.refs.length ?? 0;
+				const pending = pool?.needsCalibration.length ?? 0;
+				const options: SelectItem[] = [
+					{
+						value: "calibrate-one",
+						label: screenText().modelRouter.calibrate.one.label,
+						description: screenText().modelRouter.calibrate.one.description(describeRouterCalibrationScope()),
+					},
+					{
+						value: "calibrate-unprobed",
+						label: screenText().modelRouter.calibrate.unprobed.label(pending),
+						description: screenText().modelRouter.calibrate.unprobed.description,
+					},
+					{
+						value: "calibrate-all",
+						label: screenText().modelRouter.calibrate.all.label(count),
+						description: screenText().modelRouter.calibrate.all.description,
+					},
+				];
+				return new SelectSubmenu(
+					screenText().modelRouter.calibrate.title,
+					screenText().modelRouter.calibrate.subtitle(describeRouterCalibrationScope()),
+					options,
+					"",
+					(value) => {
+						done();
+						onAction?.(value);
+					},
+					() => done(),
+				);
 			},
-			{
-				id: "model-router-hmoe-preset",
-				label: screenText().modelRouter.hmoePreset.label,
-				description: screenText().modelRouter.hmoePreset.description,
-				currentValue: this.state.hmoePreset ?? "balanced",
-				values: [...HMOE_PRESETS],
-				valueLabels: screenText().valueLabels.hmoePreset,
-			},
-			{
-				id: "model-router-hmoe-team",
-				label: screenText().modelRouter.hmoeTeam.label,
-				description: screenText().modelRouter.hmoeTeam.description,
-				currentValue: this.state.hmoeTeamStrategy ?? "single",
-				values: [...HMOE_TEAM_STRATEGIES],
-				valueLabels: screenText().valueLabels.hmoeTeam,
-			},
-			{
-				id: "model-router-hmoe-independence",
-				label: screenText().modelRouter.hmoeIndependence.label,
-				description: screenText().modelRouter.hmoeIndependence.description,
-				currentValue: this.state.hmoeIndependence ?? "none",
-				values: [...HMOE_INDEPENDENCE_LEVELS],
-				valueLabels: screenText().valueLabels.hmoeIndependence,
-			},
-			{
-				id: "model-router-hmoe-preference",
-				label: screenText().modelRouter.hmoePreference.label,
-				description: screenText().modelRouter.hmoePreference.description,
-				currentValue: this.state.hmoePreference ?? "prefer_subscription",
-				values: [...HMOE_PREFERENCES],
-				valueLabels: screenText().valueLabels.hmoePreference,
-			},
-		];
+		},
+		{
+			id: "model-router-preview",
+			label: screenText().modelRouter.preview.label,
+			description: screenText().modelRouter.preview.description,
+			currentValue: screenText().values.enterTask,
+			submenu: (_currentValue, done) =>
+				new TextInputSubmenu(
+					screenText().modelRouter.preview.title,
+					screenText().modelRouter.preview.taskDescription,
+					"",
+					(value) => {
+						done();
+						const task = value.trim();
+						if (!task) return;
+						onAction?.(
+							task.startsWith("live:") ? `preview-live:${task.slice("live:".length).trim()}` : `preview:${task}`,
+						);
+					},
+					() => done(),
+					screenText().modelRouter.preview.emptyHint,
+				),
+		},
+		{
+			id: "model-router-diagnostics",
+			label: screenText().modelRouter.diagnostics.label,
+			description: screenText().modelRouter.diagnostics.description,
+			currentValue: screenText().values.show,
+			submenu: (_currentValue, done) =>
+				new SelectSubmenu(
+					screenText().modelRouter.diagnostics.title,
+					screenText().modelRouter.diagnostics.reportInto,
+					[
+						{
+							value: "diagnostics",
+							label: screenText().modelRouter.diagnostics.show.label,
+							description: screenText().modelRouter.diagnostics.show.description,
+						},
+					],
+					"diagnostics",
+					(value) => {
+						done();
+						onAction?.(value);
+					},
+					() => done(),
+				),
+		},
+		{
+			id: "model-router-hmoe-preset",
+			label: screenText().modelRouter.hmoePreset.label,
+			description: screenText().modelRouter.hmoePreset.description,
+			currentValue: state.hmoePreset ?? "balanced",
+			values: [...HMOE_PRESETS],
+			valueLabels: screenText().valueLabels.hmoePreset,
+		},
+		{
+			id: "model-router-hmoe-team",
+			label: screenText().modelRouter.hmoeTeam.label,
+			description: screenText().modelRouter.hmoeTeam.description,
+			currentValue: state.hmoeTeamStrategy ?? "single",
+			values: [...HMOE_TEAM_STRATEGIES],
+			valueLabels: screenText().valueLabels.hmoeTeam,
+		},
+		{
+			id: "model-router-hmoe-independence",
+			label: screenText().modelRouter.hmoeIndependence.label,
+			description: screenText().modelRouter.hmoeIndependence.description,
+			currentValue: state.hmoeIndependence ?? "none",
+			values: [...HMOE_INDEPENDENCE_LEVELS],
+			valueLabels: screenText().valueLabels.hmoeIndependence,
+		},
+		{
+			id: "model-router-hmoe-preference",
+			label: screenText().modelRouter.hmoePreference.label,
+			description: screenText().modelRouter.hmoePreference.description,
+			currentValue: state.hmoePreference ?? "prefer_subscription",
+			values: [...HMOE_PREFERENCES],
+			valueLabels: screenText().valueLabels.hmoePreference,
+		},
+	];
 
-		const publishChange = () => {
-			for (const tier of ["cheap", "medium", "expensive", "executor"] as const) {
-				const model = this.state[`${tier}Model`];
-				const thinking = this.state[`${tier}Thinking`];
-				const modelRow = items.find((item) => item.id === `model-router-${tier}`);
-				if (modelRow)
-					modelRow.currentValue =
-						tier === "executor" ? routerTierValue(model, thinking) : tierValue(model, thinking);
-				const thinkingRow = items.find((item) => item.id === `model-router-${tier}-thinking`);
-				if (thinkingRow) thinkingRow.currentValue = thinking ?? screenText().values.inherit;
+	const publishChange = () => {
+		for (const tier of ["cheap", "medium", "expensive", "executor"] as const) {
+			const model = state[`${tier}Model`];
+			const thinking = state[`${tier}Thinking`];
+			const modelRow = items.find((item) => item.id === `model-router-${tier}`);
+			if (modelRow)
+				modelRow.currentValue = tier === "executor" ? routerTierValue(model, thinking) : tierValue(model, thinking);
+			const thinkingRow = items.find((item) => item.id === `model-router-${tier}-thinking`);
+			if (thinkingRow) thinkingRow.currentValue = thinking ?? screenText().values.inherit;
+		}
+		onChange({ ...state });
+	};
+
+	return {
+		items,
+		heading: screenText().rows.modelRouter.label,
+		onChange(id, newValue) {
+			switch (id) {
+				case "model-router-enabled":
+					state = { ...state, enabled: newValue === "true" };
+					break;
+				case "model-router-selection-mode":
+					state = { ...state, selectionMode: newValue as ModelRouterSelectionMode };
+					break;
+				case "model-router-pool-preference":
+					state = { ...state, poolPreference: newValue as ModelRouterPoolPreference };
+					break;
+				case "model-router-fitness-gate":
+					state = { ...state, fitnessGate: newValue === "true" };
+					break;
+				case "model-router-hmoe-preset":
+					state = { ...state, hmoePreset: newValue as HmoePreset };
+					break;
+				case "model-router-hmoe-team":
+					state = { ...state, hmoeTeamStrategy: newValue as HmoeTeamStrategy };
+					break;
+				case "model-router-hmoe-independence":
+					state = { ...state, hmoeIndependence: newValue as HmoeIndependence };
+					break;
+				case "model-router-hmoe-preference":
+					state = { ...state, hmoePreference: newValue as HmoePreference };
+					break;
+				default:
+					return;
 			}
-			onChange({ ...this.state }, this.scope);
-		};
-
-		this.mountSettingsList(
-			items,
-			(id, newValue) => {
-				switch (id) {
-					case "model-router-scope":
-						this.scope = newValue as SettingsScope;
-						break;
-					case "model-router-enabled":
-						this.state = { ...this.state, enabled: newValue === "true" };
-						break;
-					case "model-router-selection-mode":
-						this.state = { ...this.state, selectionMode: newValue as ModelRouterSelectionMode };
-						break;
-					case "model-router-pool-preference":
-						this.state = { ...this.state, poolPreference: newValue as ModelRouterPoolPreference };
-						break;
-					case "model-router-fitness-gate":
-						this.state = { ...this.state, fitnessGate: newValue === "true" };
-						break;
-					case "model-router-hmoe-preset":
-						this.state = { ...this.state, hmoePreset: newValue as HmoePreset };
-						break;
-					case "model-router-hmoe-team":
-						this.state = { ...this.state, hmoeTeamStrategy: newValue as HmoeTeamStrategy };
-						break;
-					case "model-router-hmoe-independence":
-						this.state = { ...this.state, hmoeIndependence: newValue as HmoeIndependence };
-						break;
-					case "model-router-hmoe-preference":
-						this.state = { ...this.state, hmoePreference: newValue as HmoePreference };
-						break;
-					default:
-						return;
-				}
-				publishChange();
-			},
-			onCancel,
-		);
-	}
+			publishChange();
+		},
+	};
 }
 
 /**
@@ -1930,191 +1068,302 @@ export class SettingsSelectorComponent extends Container {
 
 		const supportsImages = getCapabilities().images;
 		const followUpKey = keyDisplayText("app.message.followUp");
-		let currentCostGuard: CostGuardSettings = { ...config.costGuard };
 		let currentWarnings = { ...config.warnings };
-		let currentSelfModification: SelfModificationSettings = { ...config.selfModification };
-		let currentAutonomy: AutonomySettings = { ...config.autonomy };
-		let currentResearchLane: ResearchLaneSettings = { ...config.researchLane };
-		let currentContextCuration: ContextCurationSettings = { ...config.contextCuration };
-		let currentLearningPolicy: LearningPolicySettings = { ...config.learningPolicy };
+		const words = screenText();
 		let currentAdvisor: AdvisorSettings & { error?: string } = { ...config.advisor };
 		const advisorDescription = () =>
 			currentAdvisor.error ??
 			screenText().peer.description(
 				screenText().scopes[config.getAdvisorSettingsScope?.() ?? config.advisorScope ?? "global"],
 			);
-		let currentModelCapability: ModelCapabilitySettings = { ...config.modelCapability };
 		let currentWorkerDelegation: WorkerDelegationSettings = { ...config.workerDelegation };
+		const routerScope = config.modelRouterScope ?? "global";
+		const localRouter: Partial<Record<SettingsScope, ModelRouterSettings>> = { [routerScope]: config.modelRouter };
+		const instructionScope = config.projectContextFilesScope ?? "directoryProfile";
+		const localInstructions: Partial<Record<SettingsScope, "off" | "on-demand">> = {
+			[instructionScope]: config.projectContextFiles,
+		};
 		let currentModelRouter: ModelRouterSettings = { ...config.modelRouter };
-		let currentAutoLearn: AutoLearnSettings = { ...config.autoLearn };
-		let currentContextPolicyEnforcement: ContextPromptEnforcementSettings = { ...config.contextPolicyEnforcement };
-		let currentContextMemoryRetrieval: MemoryRetrievalSettings = { ...config.contextMemoryRetrieval };
+		const changes = new Map<string, (value: string) => void>();
+		const bind = (item: SettingItem, change: (value: string) => void): SettingItem => {
+			changes.set(item.id, change);
+			return item;
+		};
+		const toggle = (id: string, title: SettingText, current: boolean, save: (value: boolean) => void) =>
+			bind(
+				{
+					id,
+					...title,
+					currentValue: current ? "true" : "false",
+					values: ["true", "false"],
+					valueLabels: words.valueLabels.onOff,
+				},
+				(value) => save(value === "true"),
+			);
 		const items: SettingItem[] = [
-			{
-				id: "autocompact",
-				label: screenText().rows.autoCompact.label,
-				description: screenText().rows.autoCompact.description,
-				currentValue: config.autoCompact ? "true" : "false",
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "cost-guard",
-				label: screenText().rows.costGuard.label,
-				description: screenText().rows.costGuard.description,
-				currentValue: costGuardSummary(currentCostGuard),
-				submenu: (_currentValue, done) =>
-					new CostGuardSettingsSubmenu(
-						currentCostGuard,
-						(settings, scope) => {
-							currentCostGuard = { ...settings };
-							callbacks.onCostGuardChange(settings, scope);
-						},
-						() => done(costGuardSummary(currentCostGuard)),
-						config.costGuardScope ?? "global",
-					),
-			},
-			{
-				id: "steering-mode",
-				label: screenText().rows.steeringMode.label,
-				description: screenText().rows.steeringMode.description,
-				currentValue: config.steeringMode,
-				values: ["one-at-a-time", "all"],
-				valueLabels: screenText().valueLabels.delivery,
-			},
-			{
-				id: "follow-up-mode",
-				label: screenText().rows.followUpMode.label,
-				description: screenText().rows.followUpMode.description(followUpKey),
-				currentValue: config.followUpMode,
-				values: ["one-at-a-time", "all"],
-				valueLabels: screenText().valueLabels.delivery,
-			},
-			{
-				id: "transport",
-				label: screenText().rows.transport.label,
-				description: screenText().rows.transport.description,
-				currentValue: config.transport,
-				values: ["sse", "websocket", "websocket-cached", "auto"],
-				valueLabels: screenText().valueLabels.transport,
-			},
-			{
-				id: "http-idle-timeout",
-				label: screenText().rows.httpIdleTimeout.label,
-				description: screenText().rows.httpIdleTimeout.description,
-				currentValue: formatHttpIdleTimeoutMs(config.httpIdleTimeoutMs),
-				values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
-				valueLabels: screenText().valueLabels.httpIdleTimeout,
-			},
-			{
-				id: "hide-thinking",
-				label: screenText().rows.hideThinking.label,
-				description: screenText().rows.hideThinking.description,
-				currentValue: config.hideThinkingBlock ? "true" : "false",
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
+			toggle("autocompact", words.rows.autoCompact, config.autoCompact, (value) =>
+				callbacks.onAutoCompactChange(value),
+			),
+			...(supportsImages
+				? [
+						toggle("show-images", words.rows.showImages, config.showImages, (value) =>
+							callbacks.onShowImagesChange(value),
+						),
+						bind(
+							{
+								id: "image-width-cells",
+								...words.rows.imageWidth,
+								currentValue: String(config.imageWidthCells),
+								values: ["60", "80", "120"],
+							},
+							(value) => callbacks.onImageWidthCellsChange(parseInt(value, 10)),
+						),
+					]
+				: []),
+			toggle("auto-resize-images", words.rows.autoResizeImages, config.autoResizeImages, (value) =>
+				callbacks.onAutoResizeImagesChange(value),
+			),
+			toggle("block-images", words.rows.blockImages, config.blockImages, (value) =>
+				callbacks.onBlockImagesChange(value),
+			),
+			toggle("skill-commands", words.rows.skillCommands, config.enableSkillCommands, (value) =>
+				callbacks.onEnableSkillCommandsChange(value),
+			),
+			toggle("show-hardware-cursor", words.rows.showHardwareCursor, config.showHardwareCursor, (value) =>
+				callbacks.onShowHardwareCursorChange(value),
+			),
+			bind(
+				{
+					id: "editor-padding",
+					...words.rows.editorPadding,
+					currentValue: String(config.editorPaddingX),
+					values: ["0", "1", "2", "3"],
+				},
+				(value) => callbacks.onEditorPaddingXChange(parseInt(value, 10)),
+			),
+			bind(
+				{
+					id: "autocomplete-max-visible",
+					...words.rows.autocompleteMaxItems,
+					currentValue: String(config.autocompleteMaxVisible),
+					values: ["3", "5", "7", "10", "15", "20"],
+				},
+				(value) => callbacks.onAutocompleteMaxVisibleChange(parseInt(value, 10)),
+			),
+			toggle("clear-on-shrink", words.rows.clearOnShrink, config.clearOnShrink, (value) =>
+				callbacks.onClearOnShrinkChange(value),
+			),
+			toggle("terminal-progress", words.rows.terminalProgress, config.showTerminalProgress, (value) =>
+				callbacks.onShowTerminalProgressChange(value),
+			),
+			scopedSetting(
+				config,
+				"costGuard",
+				"cost-guard",
+				words.rows.costGuard,
+				words.costGuard.scope,
+				costGuardSummary,
+				callbacks.onCostGuardChange,
+				[
+					["enabled", words.costGuard.enabled, ["false", "true"]],
+					[
+						"maxTurnUsd",
+						words.costGuard.maxTurnUsd,
+						(current, done) =>
+							new TextInputSubmenu(
+								words.costGuard.title,
+								words.costGuard.description,
+								current,
+								(text) => {
+									const amount = Number(text.trim());
+									done(Number.isFinite(amount) && amount >= 0 ? String(amount) : undefined);
+								},
+								() => done(),
+								words.costGuard.hint,
+							),
+					],
+					["action", words.costGuard.action, ["warn", "downgrade"], words.valueLabels.costGuardAction],
+				],
+			),
+			bind(
+				{
+					id: "steering-mode",
+					...words.rows.steeringMode,
+					currentValue: config.steeringMode,
+					values: ["one-at-a-time", "all"],
+					valueLabels: screenText().valueLabels.delivery,
+				},
+				(value) => callbacks.onSteeringModeChange(value as "all" | "one-at-a-time"),
+			),
+			bind(
+				{
+					id: "follow-up-mode",
+					label: screenText().rows.followUpMode.label,
+					description: screenText().rows.followUpMode.description(followUpKey),
+					currentValue: config.followUpMode,
+					values: ["one-at-a-time", "all"],
+					valueLabels: screenText().valueLabels.delivery,
+				},
+				(value) => callbacks.onFollowUpModeChange(value as "all" | "one-at-a-time"),
+			),
+			bind(
+				{
+					id: "transport",
+					...words.rows.transport,
+					currentValue: config.transport,
+					values: ["sse", "websocket", "websocket-cached", "auto"],
+					valueLabels: screenText().valueLabels.transport,
+				},
+				(value) => callbacks.onTransportChange(value as Transport),
+			),
+			bind(
+				{
+					id: "http-idle-timeout",
+					...words.rows.httpIdleTimeout,
+					currentValue: formatHttpIdleTimeoutMs(config.httpIdleTimeoutMs),
+					values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
+					valueLabels: screenText().valueLabels.httpIdleTimeout,
+				},
+				(value) => {
+					const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === value);
+					if (choice) callbacks.onHttpIdleTimeoutMsChange(choice.timeoutMs);
+				},
+			),
+			toggle("hide-thinking", words.rows.hideThinking, config.hideThinkingBlock, (value) =>
+				callbacks.onHideThinkingBlockChange(value),
+			),
 			{
 				id: "project-context-files",
-				label: screenText().rows.projectInstructions.label,
-				description: screenText().rows.projectInstructions.description,
+				...words.rows.projectInstructions,
 				currentValue: projectContextFilesSummary(config.projectContextFiles, config.projectContextFilesScope),
-				submenu: (_currentValue, done) =>
-					new ProjectContextFilesSubmenu(
-						config.projectContextFiles,
-						(mode, scope) => {
-							config.projectContextFiles = mode;
-							config.projectContextFilesScope = scope;
-							callbacks.onProjectContextFilesChange(mode, scope);
-						},
-						() => done(projectContextFilesSummary(config.projectContextFiles, config.projectContextFilesScope)),
+				submenu: (_value, done) =>
+					new ScopedSettingsSubmenu(
+						words.projectContext.scope,
 						config.projectContextFilesScope ?? "directoryProfile",
+						(scope) => ({
+							items: [
+								{
+									id: "load",
+									...words.projectContext.load,
+									currentValue: config.readProjectContextFiles?.(scope) ?? localInstructions[scope] ?? "off",
+									values: ["off", "on-demand"],
+									valueLabels: {
+										off: words.valueLabels.projectContextLoad["global-only"],
+										"on-demand": words.valueLabels.projectContextLoad["on-demand"],
+									},
+								},
+							],
+							onChange: (_id, value) => {
+								const mode = value === "on-demand" ? "on-demand" : "off";
+								callbacks.onProjectContextFilesChange(mode, scope);
+								localInstructions[scope] = config.projectContextFiles = mode;
+								config.projectContextFilesScope = scope;
+							},
+						}),
+						() => done(projectContextFilesSummary(config.projectContextFiles, config.projectContextFilesScope)),
+						true,
 					),
 			},
-			{
-				id: "collapse-changelog",
-				label: screenText().rows.collapseChangelog.label,
-				description: screenText().rows.collapseChangelog.description,
-				currentValue: config.collapseChangelog ? "true" : "false",
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "quiet-startup",
-				label: screenText().rows.quietStartup.label,
-				description: screenText().rows.quietStartup.description,
-				currentValue: config.quietStartup ? "true" : "false",
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "double-escape-action",
-				label: screenText().rows.doubleEscapeAction.label,
-				description: screenText().rows.doubleEscapeAction.description,
-				currentValue: config.doubleEscapeAction,
-				values: ["tree", "fork", "none"],
-				valueLabels: screenText().valueLabels.doubleEscape,
-			},
-			{
-				id: "tree-filter-mode",
-				label: screenText().rows.treeFilterMode.label,
-				description: screenText().rows.treeFilterMode.description,
-				currentValue: config.treeFilterMode,
-				values: [...TREE_FILTER_MODES],
-				valueLabels: screenText().valueLabels.treeFilter,
-			},
-			{
-				id: "self-modification",
-				label: screenText().rows.selfModification.label,
-				description: screenText().rows.selfModification.description,
-				currentValue: selfModificationSummary(currentSelfModification),
-				submenu: (_currentValue, done) =>
-					new SelfModificationSettingsSubmenu(
-						currentSelfModification,
-						(settings, scope) => {
-							currentSelfModification = { ...settings };
-							callbacks.onSelfModificationChange(settings, scope);
-						},
-						() => done(selfModificationSummary(currentSelfModification)),
-						config.selfModificationScope ?? "global",
-					),
-			},
-			{
-				id: "autonomy",
-				label: screenText().rows.autonomy.label,
-				description: screenText().rows.autonomy.description,
-				currentValue: autonomySummary(currentAutonomy),
-				submenu: (_currentValue, done) =>
-					new AutonomySettingsSubmenu(
-						currentAutonomy,
-						(settings, scope) => {
-							currentAutonomy = { ...settings };
-							callbacks.onAutonomyChange(settings, scope);
-						},
-						() => done(autonomySummary(currentAutonomy)),
-						config.autonomyScope ?? "global",
-					),
-			},
-			{
-				id: "research-lane",
-				label: screenText().rows.researchLane.label,
-				description: screenText().rows.researchLane.description,
-				currentValue: researchLaneSummary(currentResearchLane),
-				submenu: (_currentValue, done) =>
-					new ResearchLaneSettingsSubmenu(
-						currentResearchLane,
-						(settings, scope) => {
-							currentResearchLane = { ...settings };
-							callbacks.onResearchLaneChange(settings, scope);
-						},
-						() => done(researchLaneSummary(currentResearchLane)),
-						config.researchLaneScope ?? "global",
-					),
-			},
+			toggle("collapse-changelog", words.rows.collapseChangelog, config.collapseChangelog, (value) =>
+				callbacks.onCollapseChangelogChange(value),
+			),
+			toggle("quiet-startup", words.rows.quietStartup, config.quietStartup, (value) =>
+				callbacks.onQuietStartupChange(value),
+			),
+			bind(
+				{
+					id: "double-escape-action",
+					...words.rows.doubleEscapeAction,
+					currentValue: config.doubleEscapeAction,
+					values: ["tree", "fork", "none"],
+					valueLabels: screenText().valueLabels.doubleEscape,
+				},
+				(value) => callbacks.onDoubleEscapeActionChange(value as "fork" | "tree"),
+			),
+			bind(
+				{
+					id: "tree-filter-mode",
+					...words.rows.treeFilterMode,
+					currentValue: config.treeFilterMode,
+					values: [...TREE_FILTER_MODES],
+					valueLabels: screenText().valueLabels.treeFilter,
+				},
+				(value) => callbacks.onTreeFilterModeChange(value as TreeFilterMode),
+			),
+			scopedSetting(
+				config,
+				"selfModification",
+				"self-modification",
+				words.rows.selfModification,
+				words.selfModification.scope,
+				selfModificationSummary,
+				callbacks.onSelfModificationChange,
+				[
+					["enabled", words.selfModification.enabled, ["true", "false"]],
+					[
+						"sourcePath",
+						words.selfModification.sourcePath,
+						(current, done) =>
+							new TextInputSubmenu(
+								words.selfModification.sourcePathTitle,
+								words.selfModification.sourcePathDescription,
+								current,
+								(value) => done(value.trim()),
+								() => done(),
+							),
+						{ "": words.values.notSet },
+					],
+				],
+			),
+			scopedSetting(
+				config,
+				"autonomy",
+				"autonomy",
+				words.rows.autonomy,
+				words.autonomy.scope,
+				autonomySummary,
+				(settings, scope) => {
+					callbacks.onAutonomyChange(settings, scope);
+					const live = config.readSettingsScope?.("project").values;
+					if (live) {
+						this.settingsList.updateValue(
+							"auto-learn",
+							autoLearnSummary(live.autoLearn, autonomyModeValue(live.autonomy)),
+						);
+					}
+				},
+				[
+					["mode", words.autonomy.mode, AUTONOMY_MODES, words.valueLabels.autonomyMode],
+					["goalAutoContinue", words.autonomy.autoContinue, ["true", "false"]],
+					["goalContinueTurns", words.autonomy.turns, AUTONOMY_GOAL_CONTINUE_TURN_VALUES],
+					["maxStallTurns", words.autonomy.recoveryThreshold, AUTONOMY_MAX_STALL_TURN_VALUES],
+					[
+						"goalContinueMaxWallClockMinutes",
+						words.autonomy.maxMinutes,
+						AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTE_VALUES,
+					],
+					["goalAutoContinueDelayMs", words.autonomy.delayMs, AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS_VALUES],
+				],
+			),
+			scopedSetting(
+				config,
+				"researchLane",
+				"research-lane",
+				words.rows.researchLane,
+				words.researchLane.scope,
+				researchLaneSummary,
+				callbacks.onResearchLaneChange,
+				[
+					["enabled", words.researchLane.enabled, ["true", "false"]],
+					["maxUsd", words.researchLane.budget, RESEARCH_LANE_MAX_USD_VALUES],
+					["maxWallClockMs", words.researchLane.maxMilliseconds, RESEARCH_LANE_MAX_WALL_CLOCK_MS_VALUES],
+					["idleDelayMs", words.researchLane.idleDelayMs, RESEARCH_LANE_IDLE_DELAY_MS_VALUES],
+					["maxRunsPerSession", words.researchLane.runsPerSession, RESEARCH_LANE_MAX_RUNS_PER_SESSION_VALUES],
+				],
+			),
 			{
 				id: "worker-delegation",
-				label: screenText().rows.workerDelegation.label,
-				description: screenText().rows.workerDelegation.description,
+				...words.rows.workerDelegation,
 				currentValue: workerDelegationSummary(currentWorkerDelegation),
 				submenu: (_currentValue, done) => {
 					const readState =
@@ -2163,65 +1412,77 @@ export class SettingsSelectorComponent extends Container {
 					});
 				},
 			},
-			{
-				id: "learning-policy",
-				label: screenText().rows.learningPolicy.label,
-				description: screenText().rows.learningPolicy.description,
-				currentValue: learningPolicySummary(currentLearningPolicy),
-				submenu: (_currentValue, done) =>
-					new LearningPolicySettingsSubmenu(
-						currentLearningPolicy,
-						(settings, scope) => {
-							currentLearningPolicy = { ...settings };
-							callbacks.onLearningPolicyChange(settings, scope);
-						},
-						() => done(learningPolicySummary(currentLearningPolicy)),
-						config.learningPolicyScope ?? "global",
-					),
-			},
-			{
-				id: "model-capability",
-				label: screenText().rows.modelCapability.label,
-				description: screenText().rows.modelCapability.description,
-				currentValue: modelCapabilitySummary(currentModelCapability),
-				submenu: (_currentValue, done) =>
-					new ModelCapabilitySettingsSubmenu(
-						currentModelCapability,
-						(settings, scope) => {
-							currentModelCapability = { ...settings };
-							callbacks.onModelCapabilityChange(settings, scope);
-						},
-						() => done(modelCapabilitySummary(currentModelCapability)),
-						config.modelCapabilityScope ?? "global",
-					),
-			},
-			{
-				id: "context-curation",
-				label: screenText().rows.contextCuration.label,
-				description: screenText().rows.contextCuration.description,
-				currentValue: contextCurationSummary(currentContextCuration),
-				submenu: (_currentValue, done) =>
-					new ContextCurationSettingsSubmenu(
-						currentContextCuration,
-						config.autoLearnModelOptions,
-						(settings, scope) => {
-							currentContextCuration = { ...settings };
-							callbacks.onContextCurationChange(settings, scope);
-						},
-						() => done(contextCurationSummary(currentContextCuration)),
-						config.contextCurationScope ?? "global",
-					),
-			},
+			scopedSetting(
+				config,
+				"learningPolicy",
+				"learning-policy",
+				words.rows.learningPolicy,
+				words.learningPolicy.scope,
+				learningPolicySummary,
+				callbacks.onLearningPolicyChange,
+				[
+					["enabled", words.learningPolicy.enabled, ["true", "false"]],
+					["autoApplyEnabled", words.learningPolicy.autoApply, ["true", "false"]],
+					["autoApplySupersessions", words.learningPolicy.autoApplySupersessions, ["true", "false"]],
+					["confidenceThreshold", words.learningPolicy.confidence, ["25", "50", "60", "75", "90"]],
+					["minObservations", words.learningPolicy.minObservations, ["1", "2", "3", "5"]],
+				],
+			),
+			scopedSetting(
+				config,
+				"modelCapability",
+				"model-capability",
+				words.rows.modelCapability,
+				words.modelCapability.scope,
+				modelCapabilitySummary,
+				callbacks.onModelCapabilityChange,
+				[
+					[
+						"mode",
+						words.modelCapability.mode,
+						["auto", "off", "full", "lean", "minimal", "chat"],
+						words.valueLabels.modelCapability,
+					],
+				],
+			),
+			scopedSetting(
+				config,
+				"contextCuration",
+				"context-curation",
+				words.rows.contextCuration,
+				words.contextCuration.scope,
+				contextCurationSummary,
+				callbacks.onContextCurationChange,
+				[
+					["enabled", words.contextCuration.enabled, ["true", "false"]],
+					[
+						"model",
+						words.contextCuration.model,
+						["", ...(config.autoLearnModelOptions ?? []).map((option) => option.value).filter(Boolean)],
+						{ "": words.valueLabels.unsetModel["(unset)"]! },
+					],
+					["maxJobsPerTurn", words.contextCuration.maxJobsPerTurn, ["1", "2", "4", "8", "16"]],
+				],
+			),
 			...(config.systemOneProvider
 				? [
-						{
-							id: "system-one-provider",
-							label: screenText().rows.systemOneProvider.label,
-							description: config.describeSystemOneAccess?.(config.systemOneProvider) ?? "",
-							currentValue: config.systemOneProvider,
-							values: [...SYSTEM_ONE_PROVIDER_CHOICES],
-							valueLabels: screenText().valueLabels.systemOneProvider,
-						},
+						bind(
+							{
+								id: "system-one-provider",
+								label: screenText().rows.systemOneProvider.label,
+								description: config.describeSystemOneAccess?.(config.systemOneProvider) ?? "",
+								currentValue: config.systemOneProvider,
+								values: [...SYSTEM_ONE_PROVIDER_CHOICES],
+								valueLabels: screenText().valueLabels.systemOneProvider,
+							},
+							(value) => {
+								const choice = value as SystemOneProviderChoice;
+								callbacks.onSystemOneProviderChange?.(choice);
+								const row = items.find((item) => item.id === "system-one-provider");
+								if (row && config.describeSystemOneAccess)
+									row.description = config.describeSystemOneAccess(choice);
+							},
+						),
 					]
 				: []),
 			{
@@ -2259,83 +1520,108 @@ export class SettingsSelectorComponent extends Container {
 			},
 			{
 				id: "model-router",
-				label: screenText().rows.modelRouter.label,
-				description: screenText().rows.modelRouter.description,
+				...words.rows.modelRouter,
 				currentValue: modelRouterSummary(currentModelRouter, config.modelRouterPool),
-				submenu: (_currentValue, done) =>
-					new ModelRouterSettingsSubmenu(
-						currentModelRouter,
-						config.currentModelPattern,
-						config.autoLearnModelOptions,
-						config.resolveModelThinkingLevels,
-						(settings, scope) => {
-							currentModelRouter = { ...settings };
-							callbacks.onModelRouterChange(settings, scope);
-						},
-						() => done(modelRouterSummary(currentModelRouter, config.modelRouterPool)),
-						config.modelRouterScope ?? "global",
-						config.modelRouterPool,
-						(action) => {
-							done(modelRouterSummary(currentModelRouter, config.modelRouterPool));
-							callbacks.onModelRouterAction?.(action);
-						},
-					),
+				submenu: (_value, done) => {
+					const close = () =>
+						done(
+							modelRouterSummary(
+								config.readModelRouterSettings?.() ?? currentModelRouter,
+								config.modelRouterPool,
+							),
+						);
+					return new ScopedSettingsSubmenu(
+						words.modelRouter.scope,
+						routerScope,
+						(scope) =>
+							modelRouterRows(
+								config.readModelRouterSettings?.(scope) ?? localRouter[scope] ?? {},
+								config.currentModelPattern,
+								config.autoLearnModelOptions,
+								config.resolveModelThinkingLevels,
+								(settings) => {
+									callbacks.onModelRouterChange(settings, scope);
+									localRouter[scope] = currentModelRouter = settings;
+								},
+								config.modelRouterPool,
+								(action) => {
+									close();
+									callbacks.onModelRouterAction?.(action);
+								},
+							),
+						close,
+					);
+				},
 			},
-			{
-				id: "auto-learn",
-				label: screenText().rows.autoLearn.label,
-				description: screenText().rows.autoLearn.description,
-				currentValue: autoLearnSummary(currentAutoLearn, autonomyModeValue(currentAutonomy)),
-				submenu: (_currentValue, done) =>
-					new AutoLearnSettingsSubmenu(
-						currentAutoLearn,
-						autonomyModeValue(currentAutonomy),
-						config.currentModelPattern,
-						config.autoLearnModelOptions,
-						(settings, scope) => {
-							currentAutoLearn = { ...settings };
-							callbacks.onAutoLearnChange(settings, scope);
+			scopedSetting(
+				config,
+				"autoLearn",
+				"auto-learn",
+				words.rows.autoLearn,
+				words.autoLearn.scope,
+				(settings) => autoLearnSummary(settings, autonomyModeValue(config.autonomy ?? {})),
+				callbacks.onAutoLearnChange,
+				[
+					["enabled", words.autoLearn.enabled, ["true", "false"]],
+					[
+						"model",
+						{
+							label: words.autoLearn.model.label,
+							description: words.autoLearn.model.description(config.currentModelPattern),
 						},
-						() => done(autoLearnSummary(currentAutoLearn, autonomyModeValue(currentAutonomy))),
-						config.autoLearnScope ?? "global",
-					),
-			},
-			{
-				id: "context-policy-enforcement",
-				label: screenText().rows.contextPolicy.label,
-				description: screenText().rows.contextPolicy.description,
-				currentValue: contextPolicyEnforcementSummary(currentContextPolicyEnforcement),
-				submenu: (_currentValue, done) =>
-					new ContextPolicyEnforcementSettingsSubmenu(
-						currentContextPolicyEnforcement,
-						(settings, scope) => {
-							currentContextPolicyEnforcement = { ...settings };
-							callbacks.onContextPolicyEnforcementChange(settings, scope);
-						},
-						() => done(contextPolicyEnforcementSummary(currentContextPolicyEnforcement)),
-						config.contextPolicyEnforcementScope ?? "global",
-					),
-			},
-			{
-				id: "context-memory-retrieval",
-				label: screenText().rows.contextMemory.label,
-				description: screenText().rows.contextMemory.description,
-				currentValue: contextMemoryRetrievalSummary(currentContextMemoryRetrieval),
-				submenu: (_currentValue, done) =>
-					new ContextMemoryRetrievalSettingsSubmenu(
-						currentContextMemoryRetrieval,
-						(settings, scope) => {
-							currentContextMemoryRetrieval = { ...settings };
-							callbacks.onContextMemoryRetrievalChange(settings, scope);
-						},
-						() => done(contextMemoryRetrievalSummary(currentContextMemoryRetrieval)),
-						config.contextMemoryRetrievalScope ?? "global",
-					),
-			},
+						(model, done) =>
+							new ModelSelectionSubmenu(
+								[activeModelOption(config.currentModelPattern), ...(config.autoLearnModelOptions ?? [])],
+								model,
+								done,
+								() => done(),
+							),
+						{ [DEFAULT_AUTO_LEARN_SETTINGS.model]: words.values.active },
+					],
+					["leaseMinutes", words.autoLearn.lease, ["30", "60", "90", "180"]],
+					["maxConcurrentLearners", words.autoLearn.maxLearners, ["1", "2", "3", "4"]],
+					["applyHighConfidence", words.autoLearn.applyHighConfidence, ["false", "true"]],
+					["reflectionReview", words.autoLearn.reflectionReview, ["true", "false"]],
+					["complexTaskToolCalls", words.autoLearn.complexTaskToolCalls, ["3", "5", "8", "12"]],
+				],
+				resolveAutoLearnSettings(autonomyModeValue(config.autonomy ?? {}), config.autoLearn),
+			),
+			scopedSetting(
+				config,
+				"contextPolicyEnforcement",
+				"context-policy-enforcement",
+				words.rows.contextPolicy,
+				words.contextPolicy.scope,
+				contextPolicyEnforcementSummary,
+				callbacks.onContextPolicyEnforcementChange,
+				[
+					["enabled", words.contextPolicy.enabled, ["false", "true"]],
+					[
+						"preserveRecentMessages",
+						words.contextPolicy.preserveRecent,
+						CONTEXT_POLICY_PRESERVE_RECENT_MESSAGES_VALUES,
+					],
+					["minChars", words.contextPolicy.minChars, CONTEXT_POLICY_MIN_CHARS_VALUES],
+				],
+			),
+			scopedSetting(
+				config,
+				"contextMemoryRetrieval",
+				"context-memory-retrieval",
+				words.rows.contextMemory,
+				words.contextMemory.scope,
+				contextMemoryRetrievalSummary,
+				callbacks.onContextMemoryRetrievalChange,
+				[
+					["enabled", words.contextMemory.enabled, ["false", "true"]],
+					["maxResults", words.contextMemory.maxResults, CONTEXT_MEMORY_RETRIEVAL_MAX_RESULTS_VALUES],
+					["includeInPrompt", words.contextMemory.includeInPrompt, ["false", "true"]],
+					["allowExternalEgress", words.contextMemory.externalQueries, ["false", "true"]],
+				],
+			),
 			{
 				id: "warnings",
-				label: screenText().rows.warnings.label,
-				description: screenText().rows.warnings.description,
+				...words.rows.warnings,
 				currentValue: screenText().values.configure,
 				submenu: (_currentValue, done) =>
 					new WarningSettingsSubmenu(
@@ -2349,8 +1635,7 @@ export class SettingsSelectorComponent extends Container {
 			},
 			{
 				id: "thinking",
-				label: screenText().rows.thinkingLevel.label,
-				description: screenText().rows.thinkingLevel.description,
+				...words.rows.thinkingLevel,
 				currentValue: config.thinkingLevel,
 				submenu: (currentValue, done) =>
 					new SelectSubmenu(
@@ -2365,11 +1650,10 @@ export class SettingsSelectorComponent extends Container {
 						() => done(),
 					),
 			},
-			languageSettingsItem(config.language),
+			bind(languageSettingsItem(config.language), (value) => callbacks.onLanguageChange(value as LanguageSetting)),
 			{
 				id: "theme",
-				label: screenText().rows.theme.label,
-				description: screenText().rows.theme.description,
+				...words.rows.theme,
 				currentValue: config.currentTheme,
 				submenu: (currentValue, done) =>
 					new SelectSubmenu(
@@ -2403,8 +1687,7 @@ export class SettingsSelectorComponent extends Container {
 
 		items.push({
 			id: "resources",
-			label: screenText().rows.resources.label,
-			description: screenText().rows.resources.description,
+			...words.rows.resources,
 			currentValue: config.activeProfileName ?? screenText().values.none,
 			submenu: (_currentValue, done) => {
 				const options: SelectItem[] = [];
@@ -2457,111 +1740,6 @@ export class SettingsSelectorComponent extends Container {
 			},
 		});
 
-		// Only show image toggle if terminal supports it
-		if (supportsImages) {
-			// Insert after autocompact
-			items.splice(1, 0, {
-				id: "show-images",
-				label: screenText().rows.showImages.label,
-				description: screenText().rows.showImages.description,
-				currentValue: config.showImages ? "true" : "false",
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			});
-			items.splice(2, 0, {
-				id: "image-width-cells",
-				label: screenText().rows.imageWidth.label,
-				description: screenText().rows.imageWidth.description,
-				currentValue: String(config.imageWidthCells),
-				values: ["60", "80", "120"],
-			});
-		}
-
-		// Image auto-resize toggle (always available, affects both attached and read images)
-		items.splice(supportsImages ? 3 : 1, 0, {
-			id: "auto-resize-images",
-			label: screenText().rows.autoResizeImages.label,
-			description: screenText().rows.autoResizeImages.description,
-			currentValue: config.autoResizeImages ? "true" : "false",
-			values: ["true", "false"],
-			valueLabels: screenText().valueLabels.onOff,
-		});
-
-		// Block images toggle (always available, insert after auto-resize-images)
-		const autoResizeIndex = items.findIndex((item) => item.id === "auto-resize-images");
-		items.splice(autoResizeIndex + 1, 0, {
-			id: "block-images",
-			label: screenText().rows.blockImages.label,
-			description: screenText().rows.blockImages.description,
-			currentValue: config.blockImages ? "true" : "false",
-			values: ["true", "false"],
-			valueLabels: screenText().valueLabels.onOff,
-		});
-
-		// Skill commands toggle (insert after block-images)
-		const blockImagesIndex = items.findIndex((item) => item.id === "block-images");
-		items.splice(blockImagesIndex + 1, 0, {
-			id: "skill-commands",
-			label: screenText().rows.skillCommands.label,
-			description: screenText().rows.skillCommands.description,
-			currentValue: config.enableSkillCommands ? "true" : "false",
-			values: ["true", "false"],
-			valueLabels: screenText().valueLabels.onOff,
-		});
-
-		// Hardware cursor toggle (insert after skill-commands)
-		const skillCommandsIndex = items.findIndex((item) => item.id === "skill-commands");
-		items.splice(skillCommandsIndex + 1, 0, {
-			id: "show-hardware-cursor",
-			label: screenText().rows.showHardwareCursor.label,
-			description: screenText().rows.showHardwareCursor.description,
-			currentValue: config.showHardwareCursor ? "true" : "false",
-			values: ["true", "false"],
-			valueLabels: screenText().valueLabels.onOff,
-		});
-
-		// Editor padding toggle (insert after show-hardware-cursor)
-		const hardwareCursorIndex = items.findIndex((item) => item.id === "show-hardware-cursor");
-		items.splice(hardwareCursorIndex + 1, 0, {
-			id: "editor-padding",
-			label: screenText().rows.editorPadding.label,
-			description: screenText().rows.editorPadding.description,
-			currentValue: String(config.editorPaddingX),
-			values: ["0", "1", "2", "3"],
-		});
-
-		// Autocomplete max visible toggle (insert after editor-padding)
-		const editorPaddingIndex = items.findIndex((item) => item.id === "editor-padding");
-		items.splice(editorPaddingIndex + 1, 0, {
-			id: "autocomplete-max-visible",
-			label: screenText().rows.autocompleteMaxItems.label,
-			description: screenText().rows.autocompleteMaxItems.description,
-			currentValue: String(config.autocompleteMaxVisible),
-			values: ["3", "5", "7", "10", "15", "20"],
-		});
-
-		// Clear on shrink toggle (insert after autocomplete-max-visible)
-		const autocompleteIndex = items.findIndex((item) => item.id === "autocomplete-max-visible");
-		items.splice(autocompleteIndex + 1, 0, {
-			id: "clear-on-shrink",
-			label: screenText().rows.clearOnShrink.label,
-			description: screenText().rows.clearOnShrink.description,
-			currentValue: config.clearOnShrink ? "true" : "false",
-			values: ["true", "false"],
-			valueLabels: screenText().valueLabels.onOff,
-		});
-
-		// Terminal progress toggle (insert after clear-on-shrink)
-		const clearOnShrinkIndex = items.findIndex((item) => item.id === "clear-on-shrink");
-		items.splice(clearOnShrinkIndex + 1, 0, {
-			id: "terminal-progress",
-			label: screenText().rows.terminalProgress.label,
-			description: screenText().rows.terminalProgress.description,
-			currentValue: config.showTerminalProgress ? "true" : "false",
-			values: ["true", "false"],
-			valueLabels: screenText().valueLabels.onOff,
-		});
-
 		// Add borders
 		this.addChild(new DynamicBorder());
 
@@ -2569,85 +1747,7 @@ export class SettingsSelectorComponent extends Container {
 			items,
 			10,
 			getSettingsListTheme(),
-			(id, newValue) => {
-				switch (id) {
-					case "language":
-						callbacks.onLanguageChange(newValue as LanguageSetting);
-						break;
-					case "system-one-provider": {
-						const choice = newValue as SystemOneProviderChoice;
-						callbacks.onSystemOneProviderChange?.(choice);
-						// The row says what the new choice resolves to, not what the old one did.
-						const row = items.find((item) => item.id === id);
-						if (row && config.describeSystemOneAccess) row.description = config.describeSystemOneAccess(choice);
-						break;
-					}
-					case "autocompact":
-						callbacks.onAutoCompactChange(newValue === "true");
-						break;
-					case "show-images":
-						callbacks.onShowImagesChange(newValue === "true");
-						break;
-					case "image-width-cells":
-						callbacks.onImageWidthCellsChange(parseInt(newValue, 10));
-						break;
-					case "auto-resize-images":
-						callbacks.onAutoResizeImagesChange(newValue === "true");
-						break;
-					case "block-images":
-						callbacks.onBlockImagesChange(newValue === "true");
-						break;
-					case "skill-commands":
-						callbacks.onEnableSkillCommandsChange(newValue === "true");
-						break;
-					case "steering-mode":
-						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");
-						break;
-					case "follow-up-mode":
-						callbacks.onFollowUpModeChange(newValue as "all" | "one-at-a-time");
-						break;
-					case "transport":
-						callbacks.onTransportChange(newValue as Transport);
-						break;
-					case "http-idle-timeout": {
-						const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === newValue);
-						if (choice) {
-							callbacks.onHttpIdleTimeoutMsChange(choice.timeoutMs);
-						}
-						break;
-					}
-					case "hide-thinking":
-						callbacks.onHideThinkingBlockChange(newValue === "true");
-						break;
-					case "collapse-changelog":
-						callbacks.onCollapseChangelogChange(newValue === "true");
-						break;
-					case "quiet-startup":
-						callbacks.onQuietStartupChange(newValue === "true");
-						break;
-					case "double-escape-action":
-						callbacks.onDoubleEscapeActionChange(newValue as "fork" | "tree");
-						break;
-					case "tree-filter-mode":
-						callbacks.onTreeFilterModeChange(newValue as TreeFilterMode);
-						break;
-					case "show-hardware-cursor":
-						callbacks.onShowHardwareCursorChange(newValue === "true");
-						break;
-					case "editor-padding":
-						callbacks.onEditorPaddingXChange(parseInt(newValue, 10));
-						break;
-					case "autocomplete-max-visible":
-						callbacks.onAutocompleteMaxVisibleChange(parseInt(newValue, 10));
-						break;
-					case "clear-on-shrink":
-						callbacks.onClearOnShrinkChange(newValue === "true");
-						break;
-					case "terminal-progress":
-						callbacks.onShowTerminalProgressChange(newValue === "true");
-						break;
-				}
-			},
+			(id, value) => changes.get(id)?.(value),
 			callbacks.onCancel,
 			{ enableSearch: true },
 		);

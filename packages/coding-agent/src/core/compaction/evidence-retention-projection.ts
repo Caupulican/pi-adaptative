@@ -11,6 +11,7 @@
  */
 
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@caupulican/pi-ai";
+import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type {
@@ -99,7 +100,7 @@ export function collectToolCallResultPairs(
 			toolName: message.toolName,
 			callPayload: site.call.arguments,
 			resultPayload: text,
-			tokens: Math.ceil(text.length / 4),
+			tokens: estimateStringTokens(text),
 			occurredAt: new Date(message.timestamp).toISOString(),
 			hasError: message.isError === true,
 			isProofObligation: mentionsObligation || pinnedToolNames.has(message.toolName),

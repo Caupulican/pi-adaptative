@@ -23,7 +23,7 @@ const GIT_TIMEOUT_MS = 10_000;
 const HEAD_TTL_MS = 60_000;
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
-/** `https://user:token@Host/Org/Repo.git`, `git@host:org/repo` and `ssh://git@host/org/repo` all fold to `host/org/repo`. */
+/** `https://Host/Org/Repo.git`, `git@host:org/repo` and `ssh://git@host/org/repo` all fold to `host/org/repo`. */
 export function normalizeOrigin(url: string): string {
 	let rest = url.trim();
 	const hostOf = (authority: string): string => authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d+$/, "");

@@ -57,16 +57,3 @@ export function decodeUtf8ForEdit(buffer: Buffer, path: string): string {
 	}
 	return buffer.toString("utf-8");
 }
-
-/**
- * Returns true if the file consistently uses CRLF.
- * Consistently means it contains at least one CRLF, and no LF without a preceding CR.
- */
-export function isConsistentlyCRLF(text: string): boolean {
-	const hasCRLF = text.includes("\r\n");
-	if (!hasCRLF) {
-		return false;
-	}
-	const withoutCRLF = text.replace(/\r\n/g, "");
-	return !withoutCRLF.includes("\n");
-}

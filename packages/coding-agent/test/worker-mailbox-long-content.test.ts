@@ -1,14 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UserMessage } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
+import { ownerOrchestrationHome, sessionRootMailboxFile } from "../src/core/agent-paths.ts";
 import { mailboxTransitionTime, readMailboxTransition } from "../src/core/delegation/replay-safe-mailbox-bounds.ts";
 import { SessionRootMailbox } from "../src/core/delegation/session-root-mailbox.ts";
 import {
 	normalizeWorkerAgentNewTaskCorrelation,
 	WorkerAgentMailbox,
+	type WorkerAgentNewTaskCorrelation,
 } from "../src/core/delegation/worker-agent-control.ts";
 import { WorkerConversation } from "../src/core/delegation/worker-conversation-store.ts";
 import { workerMailboxPath } from "../src/core/delegation/worker-mailbox-record.ts";
@@ -18,6 +19,7 @@ import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bund
 import { MAX_WORKER_BRIEF_CHARS } from "../src/core/orchestration/worker-brief-attachment.ts";
 import type { SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { domainSha256 } from "../src/kernel/utils/sha256.ts";
 import { stampWorkerControl } from "../src/kernel/worker-control-stamp.ts";
 
 it("orders replay timestamps across the extended ISO year boundary", () => {
@@ -53,6 +55,13 @@ it("reopens a task, staged reply and root reply losslessly and rejects a changed
 		expect(worker().controlAcceptance("missing")).toBeUndefined();
 		expect(worker().matchesControlIntent(first.messageId, { ...input, senderAgentId: " owner " })).toBe(true);
 		expect(worker().matchesControlIntent(first.messageId, { ...input, content: different })).toBe(false);
+		const retry = (dependsOnTaskIds: string[], newTask?: WorkerAgentNewTaskCorrelation) => ({
+			...input,
+			task: { ...input.task, dependsOnTaskIds, newTask },
+		});
+		expect(worker().enqueueWithReceipt(retry([])).created).toBe(false);
+		expect(() => worker().enqueueWithReceipt(retry([], {}))).toThrow(/conflicts/);
+		expect(() => worker().enqueueWithReceipt(retry(["prior"]))).toThrow(/conflicts/);
 		expect(worker().enqueueWithReceipt(input).created).toBe(false);
 		const mailbox = worker();
 		const [snapshot] = mailbox.pendingTaskBearing();
@@ -62,7 +71,9 @@ it("reopens a task, staged reply and root reply losslessly and rejects a changed
 		expect(mailbox.awaitingReplies()).toEqual([]);
 		const wire = JSON.parse(readFileSync(workerMailboxPath(orchestrationHome, parentSessionId, agentId), "utf8"));
 		expect(wire.messages[0].content).toMatchObject({ encoding: "utf16le-base64", bytes: content.length * 2 });
-		expect(() => worker().enqueueWithReceipt({ ...input, content: different })).toThrow(/conflicts/);
+		expect(() => worker().enqueueWithReceipt({ ...input, content: different })).toThrow(
+			"Worker control idempotency identity conflicts with an existing message.",
+		);
 		mailbox.acknowledgeDelivered(first.messageId);
 		expect(mailbox.pendingTaskBearing()).toEqual([]);
 		expect(mailbox.awaitingReplies().map((message) => message.messageId)).toEqual([first.messageId]);
@@ -157,8 +168,12 @@ it("protects reply obligations from ordinary dead letters and aborts retirement 
 it("backs off full pending mailboxes without losing the accepted full-size message or its retry identity", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "worker-mail-budget-"));
 	try {
+		let closed = false;
 		const mailbox = new WorkerAgentMailbox({
 			agentDir,
+			assertNewIntake: () => {
+				if (closed) throw new Error("new intake closed");
+			},
 			orchestrationHome: ownerOrchestrationHome(agentDir),
 			parentSessionId: "parent",
 			agentId: "worker",
@@ -179,6 +194,12 @@ it("backs off full pending mailboxes without losing the accepted full-size messa
 		expect(mailbox.controlAcceptance(first.messageId)).toBe("receipt");
 		expect(mailbox.hasDeliveredControlReceipt(first.messageId)).toBe(true);
 		expect(mailbox.matchesControlIntent(first.messageId, message)).toBe(true);
+		closed = true;
+		expect(mailbox.enqueueWithReceipt(message)).toMatchObject({ status: "completed_replay", created: false });
+		expect(() => mailbox.enqueueWithReceipt({ ...message, content: "changed" })).toThrow(
+			"Worker control idempotency identity conflicts with its durable replay receipt.",
+		);
+		expect(() => mailbox.enqueueWithReceipt({ ...message, idempotencyKey: "fresh" })).toThrow("new intake closed");
 	} finally {
 		rmSync(agentDir, { recursive: true, force: true });
 	}
@@ -281,4 +302,90 @@ it("distinguishes explicit empty subscriptions from omission and rejects malform
 			subscriptions: Array(MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK + 1).fill({}),
 		}),
 	).toThrow(/collection bound/);
+});
+
+it("replays version-one worker receipts before new intake, with and without their retained message", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "worker-legacy-replay-"));
+	try {
+		const options = {
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "worker",
+		};
+		const input = {
+			kind: "follow_up" as const,
+			content: "legacy work",
+			idempotencyKey: "legacy",
+			task: { kind: "agent_turn" as const },
+		};
+		const original = new WorkerAgentMailbox(options).enqueueWithReceipt(input);
+		const path = workerMailboxPath(options.orchestrationHome, options.parentSessionId, options.agentId);
+		const state = JSON.parse(readFileSync(path, "utf8"));
+		delete state.messages[0].env;
+		delete state.replayReceipts[0].digestVersion;
+		state.replayReceipts[0].intentDigest = domainSha256(
+			"pi-worker-agent-control-intent-v1",
+			JSON.stringify([input.content, null, null, null, false, input.task]),
+		);
+		writeFileSync(path, JSON.stringify(state));
+		const mailbox = () =>
+			new WorkerAgentMailbox({
+				...options,
+				assertNewIntake: () => {
+					throw new Error("new intake closed");
+				},
+			});
+		expect(mailbox().enqueueWithReceipt({ ...input, kind: "steer" })).toMatchObject({
+			status: "retained",
+			created: false,
+		});
+		mailbox().acknowledgeDelivered(original.messageId);
+		const completed = JSON.parse(readFileSync(path, "utf8"));
+		completed.messages = [];
+		writeFileSync(path, JSON.stringify(completed));
+		expect(mailbox().enqueueWithReceipt(input)).toMatchObject({ status: "completed_replay", created: false });
+		expect(() => mailbox().enqueueWithReceipt({ ...input, content: "changed" })).toThrow(
+			"Worker control idempotency identity conflicts with its durable replay receipt.",
+		);
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+it("keeps root reply receipts and their authority after completed bodies are pruned", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "root-replay-"));
+	try {
+		const options = { orchestrationHome: ownerOrchestrationHome(agentDir), parentSessionId: "parent" };
+		const root = new SessionRootMailbox(options);
+		const content = "x".repeat(MAX_WORKER_BRIEF_CHARS);
+		const input = { sourceAgentId: "worker", requestMessageId: "original", threadId: "thread", content };
+		const first = root.enqueueReply(input);
+		if (first.status !== "retained") throw new Error("New reply did not retain its body");
+		expect(root.enqueueSourceOwnedReply(input)).toMatchObject({
+			created: false,
+			reply: { ackToken: first.reply.ackToken },
+		});
+		expect(() => root.enqueueReply({ ...input, content: "changed" })).toThrow(
+			"Session root reply identity conflicts with an existing reply.",
+		);
+		root.markSourceReconciled(first.messageId);
+		root.acknowledge(first.messageId, first.reply.ackToken);
+		for (const requestMessageId of ["later-1", "later-2"]) root.enqueueReply({ ...input, requestMessageId });
+		expect(root.getReply(first.messageId)).toBeUndefined();
+		expect(root.enqueueReply(input)).toMatchObject({ status: "completed_replay", created: false });
+		expect(root.enqueueSourceOwnedReply(input)).toMatchObject({ status: "completed_replay", created: false });
+		expect(() => root.enqueueReply({ ...input, content: "changed" })).toThrow(
+			"Session root reply identity conflicts with its durable replay receipt.",
+		);
+		const state = JSON.parse(
+			readFileSync(sessionRootMailboxFile(options.orchestrationHome, options.parentSessionId), "utf8"),
+		);
+		expect(
+			state.replayReceipts.find((receipt: { messageId: string }) => receipt.messageId === first.messageId)
+				.sourceOwned,
+		).toBeUndefined();
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
 });

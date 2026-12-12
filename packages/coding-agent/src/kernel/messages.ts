@@ -237,7 +237,7 @@ export function isWireNativeAgentMessage(message: AgentMessage): message is Mess
 		case "toolResult":
 			return true;
 		default: {
-			const _requiresConversion: Exclude<AgentMessage, Message> = message;
+			message satisfies Exclude<AgentMessage, Message>;
 			return false;
 		}
 	}
@@ -277,7 +277,7 @@ export function convertMessage(m: AgentMessage): Message | undefined {
 				timestamp: m.timestamp,
 			};
 		default: {
-			const _exhaustiveCheck: never = m;
+			m satisfies never;
 			return undefined;
 		}
 	}

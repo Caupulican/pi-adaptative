@@ -35,7 +35,6 @@ import { configureHttpDispatcher } from "../../core/http-dispatcher.ts";
 import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText, onInterfaceLanguageChange } from "../../core/language/interface-text.ts";
-import { getAutoLearnPreset } from "../../core/learning/auto-learn-settings.ts";
 import {
 	OWNER_EVIDENCE_CUSTOM_TYPE,
 	ownerPasteRestorer,
@@ -49,7 +48,7 @@ import { namedPlanViews } from "../../core/plan/plan-views-named.ts";
 import { formatMissingSessionCwdPrompt, type MissingSessionCwdError } from "../../core/session-cwd.ts";
 import { SessionImageStore } from "../../core/session-image-store.ts";
 import { getSessionRole } from "../../core/session-role.ts";
-import type { AutonomyMode, SelfModificationSettings, SettingsScope } from "../../core/settings/settings-schema.ts";
+import type { SelfModificationSettings } from "../../core/settings/settings-schema.ts";
 import { collectSelfModificationSourceCandidates } from "../../core/system-prompt-builder.ts";
 import { observeTaskStepsContract } from "../../core/tasks/task-contract-monitor.ts";
 import { describeCause, type TerminalWarnings } from "../../core/terminal-warnings.ts";
@@ -321,9 +320,6 @@ export class InteractiveMode {
 	// Convenience accessors
 	private get session(): AgentSession {
 		return this.runtimeHost.session;
-	}
-	private get agent() {
-		return this.session.agent;
 	}
 	// The runtime host builds the session and its services together and replaces them as a unit, so
 	// these read the current ones per use; the session itself no longer exposes them.
@@ -1933,7 +1929,7 @@ export class InteractiveMode {
 				break;
 			}
 			default: {
-				const _exhaustive: never = message;
+				message satisfies never;
 			}
 		}
 		if (container === this.chatContainer) {
@@ -2156,14 +2152,6 @@ export class InteractiveMode {
 	/** Gracefully shut down after stopping TUI so extension cleanup cannot repaint over exit. */
 	private shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		return this.signals.shutdown(options);
-	}
-
-	private emergencyTerminalExit(): void {
-		this.signals.emergencyTerminalExit();
-	}
-
-	private uncaughtCrash(error: unknown): void {
-		this.signals.uncaughtCrash(error);
 	}
 
 	private checkShutdownRequested(): Promise<void> {
@@ -2501,14 +2489,6 @@ export class InteractiveMode {
 		);
 	}
 
-	private applyAutonomyMode(mode: AutonomyMode, scope: SettingsScope = "global"): void {
-		const currentAutoLearn = this.settingsManager.getAutoLearnSettings();
-		const preset = getAutoLearnPreset(mode, currentAutoLearn);
-		this.settingsManager.setAutonomySettings({ ...this.settingsManager.getAutonomySettings(), mode }, scope);
-		this.settingsManager.setAutoLearnSettings(preset, scope);
-		this.autoLearnController.updateAutoLearnFooter();
-	}
-
 	/** Narrow seam shared by the /models and /fitness flows. */
 	private localModelHost(): localModelCommands.LocalModelHost {
 		return {
@@ -2555,7 +2535,6 @@ export class InteractiveMode {
 			chatContainer: this.chatContainer,
 			ui: this.ui,
 			showStatus: (message) => this.showStatus(message),
-			applyAutonomyMode: (mode, scope) => this.applyAutonomyMode(mode, scope),
 			autoLearn: this.autoLearnController,
 		};
 	}
@@ -2584,7 +2563,7 @@ export class InteractiveMode {
 			},
 			updateThinkingBlockVisibility: (hidden) => this.updateThinkingBlockVisibility(hidden),
 			validateSelfModificationSource: (settings) => this.validateSelfModificationSource(settings),
-			applyAutonomyMode: (mode, scope) => this.applyAutonomyMode(mode, scope),
+			applyAutonomyMode: (mode, scope) => this.autoLearnController.applyAutonomyMode(mode, scope),
 			validateAutoLearnModelValue: (...args) => this.autoLearnController.validateAutoLearnModelValue(...args),
 			updateAutoLearnFooter: () => this.autoLearnController.updateAutoLearnFooter(),
 			handleResourcesHubAction: (action) => this.handleResourcesHubAction(action),

@@ -1,28 +1,15 @@
-/**
- * Observe-first shadow/planning layer, one step closer to prompt construction than
- * context-audit.ts (Phase 1). This module re-shapes an already-computed `ContextAuditReport`
- * into a deterministic per-item policy plan, and can correlate that plan against the
- * legacy context-gc's actual packed records. It never enforces anything: `appliedAction` is
- * a literal `"keep_raw"` on every item -- the type itself makes it impossible for this
- * module to report having changed prompt behavior. Nothing here mutates messages, the
- * transcript, or artifact references; it only reads an already-computed report.
- *
- * Single source of truth for feature/flag construction remains context-audit.ts
- * (`buildPolicyFeatures`/`buildHardConstraintFlags`): this module reuses the hard-constraint
- * codes already computed there rather than reconstructing them, so there is exactly one
- * place that decides how a tool_output item's PolicyFeatures/HardConstraintFlags are built.
- */
+/** Project the audit into prompt choices without mutating it. The separate enforcement step owns actual changes. */
 
 import {
 	auditItemsForPolicy,
 	auditPolicyView,
 	type ContextAuditItemReport,
 	type ContextAuditReport,
+	type PolicyHardConstraintCode,
 } from "./context-audit.ts";
 import { type ContextGcPackedRecord, type ContextGcReport, contextGcPackReasons } from "./context-gc-report.ts";
 import type { ContextEvidenceRef, ContextItemKind, ContextRetentionClass, ContextSource } from "./context-item.ts";
 import type { RetentionAction } from "./context-retention.ts";
-import type { PolicyHardConstraintCode } from "./policy-types.ts";
 
 export interface PromptPolicyHardConstraints {
 	keepRaw: PolicyHardConstraintCode[];

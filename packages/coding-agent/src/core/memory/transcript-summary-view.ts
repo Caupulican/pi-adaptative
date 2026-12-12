@@ -46,7 +46,12 @@ import {
 	type TranscriptSummaryReadFence,
 } from "./transcript-summary-catalog.ts";
 import type { TranscriptSummaryMetadataRoot } from "./transcript-summary-metadata.ts";
-import { type TranscriptSummaryNode, validateParentChildren } from "./transcript-summary-node.ts";
+import {
+	summaryDependentNodeIds,
+	summaryParentIds,
+	type TranscriptSummaryNode,
+	validateParentChildren,
+} from "./transcript-summary-node.ts";
 import {
 	legacyMarksOf,
 	nodeDisagreesWithEntry,
@@ -336,17 +341,12 @@ export class TranscriptSummaryView implements TranscriptNodeExpander, Transcript
 		const corrupt = state.issues.find((issue) => issue.kind === "manifest_corrupt");
 		if (corrupt) return damaged(corrupt.detail);
 		// Damaged nodes and every ancestor built on them are left out, as recovery would revoke them.
-		const left = new Set(state.issues.map(damagedNodeId).filter((id): id is string => id !== undefined));
-		for (let grew = left.size > 0; grew; ) {
-			assertMemoryReadActive(context);
-			grew = false;
-			for (const node of state.nodes.values()) {
-				if (!left.has(node.id) && node.children?.some((child) => left.has(child))) {
-					left.add(node.id);
-					grew = true;
-				}
-			}
+		let left = new Set(state.issues.map(damagedNodeId).filter((id): id is string => id !== undefined));
+		if (left.size > 0) {
+			const checkActive = () => assertMemoryReadActive(context);
+			left = summaryDependentNodeIds(summaryParentIds(state.nodes, checkActive), left, checkActive);
 		}
+
 		// The one permanent-forget rule (shared with the coordinator's catalog): the nodes naming a forgotten session and every
 		// summary built on them. The state the load itself read is the one the nodes are filtered by.
 		if (state.forgotten.status === "unknown") return forgetUnknown(state.forgotten.reason);

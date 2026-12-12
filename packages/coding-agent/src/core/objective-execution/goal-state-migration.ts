@@ -1,6 +1,5 @@
 /**
  * Goal State Migration to DurableTaskRuntime and SystemOne.
- * Conforms to schemas/goal-migration.schema.json.
  * Implements idempotent, backup-preserving dry-run and apply migration.
  */
 
@@ -67,43 +66,22 @@ export async function migrateGoalState(
 		throw new GoalMigrationError("Invalid legacy GoalState provided for migration.");
 	}
 
-	const sourceDigest = computeGoalStateDigest(legacyState);
 	const objectiveId = legacyState.goalId;
-	const isDryRun = options?.dryRun ?? false;
-	const warnings: string[] = [];
-
-	const mappedRequirementIds: string[] = [];
-	const mappedEvidenceIds: string[] = [];
-
-	if (legacyState.requirements) {
-		for (const req of legacyState.requirements) {
-			mappedRequirementIds.push(req.id);
-		}
-	}
-
-	if (legacyState.evidence) {
-		for (const ev of legacyState.evidence) {
-			mappedEvidenceIds.push(ev.id);
-		}
-	}
-
-	// Preserve backup snapshot (Rule 55, OEL-041)
-	const backupSnapshot = JSON.parse(JSON.stringify(legacyState)) as GoalState;
-
-	if (isDryRun) {
-		return {
-			schema_version: GOAL_MIGRATION_SCHEMA_VERSION,
-			legacy_goal_id: legacyState.goalId,
-			objective_id: objectiveId,
-			migration_version: CURRENT_GOAL_MIGRATION_VERSION,
-			source_digest: sourceDigest,
-			status: "dry_run",
-			mapped_requirement_ids: mappedRequirementIds,
-			mapped_evidence_ids: mappedEvidenceIds,
-			warnings: warnings.length > 0 ? warnings : undefined,
-			backupSnapshot,
-		};
-	}
+	const identity = {
+		schema_version: GOAL_MIGRATION_SCHEMA_VERSION,
+		legacy_goal_id: objectiveId,
+		objective_id: objectiveId,
+		migration_version: CURRENT_GOAL_MIGRATION_VERSION,
+		source_digest: computeGoalStateDigest(legacyState),
+	} as const;
+	const mapped = {
+		mapped_requirement_ids: Array.from(legacyState.requirements ?? [], (req) => req.id),
+		mapped_evidence_ids: Array.from(legacyState.evidence ?? [], (ev) => ev.id),
+		warnings: undefined,
+		// Preserve an independent pre-migration backup even if applying the mapping fails (Rule 55, OEL-041).
+		backupSnapshot: JSON.parse(JSON.stringify(legacyState)) as GoalState,
+	};
+	if (options?.dryRun) return { ...identity, status: "dry_run", ...mapped };
 
 	// Apply migration to DurableTaskRuntime and SystemOneController
 	try {
@@ -153,28 +131,13 @@ export async function migrateGoalState(
 			}
 		}
 
-		return {
-			schema_version: GOAL_MIGRATION_SCHEMA_VERSION,
-			legacy_goal_id: legacyState.goalId,
-			objective_id: objectiveId,
-			migration_version: CURRENT_GOAL_MIGRATION_VERSION,
-			source_digest: sourceDigest,
-			status: "migrated",
-			mapped_requirement_ids: mappedRequirementIds,
-			mapped_evidence_ids: mappedEvidenceIds,
-			warnings: warnings.length > 0 ? warnings : undefined,
-			backupSnapshot,
-		};
+		return { ...identity, status: "migrated", ...mapped };
 	} catch (error) {
 		return {
-			schema_version: GOAL_MIGRATION_SCHEMA_VERSION,
-			legacy_goal_id: legacyState.goalId,
-			objective_id: objectiveId,
-			migration_version: CURRENT_GOAL_MIGRATION_VERSION,
-			source_digest: sourceDigest,
+			...identity,
 			status: "failed",
 			warnings: [error instanceof Error ? error.message : String(error)],
-			backupSnapshot,
+			backupSnapshot: mapped.backupSnapshot,
 		};
 	}
 }

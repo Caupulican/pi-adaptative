@@ -58,7 +58,12 @@ import type {
 	TranscriptSummaryLookupResult,
 } from "./transcript-source-tools.ts";
 import { needsReadmission, summaryApproval, type TranscriptSummaryApproval } from "./transcript-summary-admission.ts";
-import { coveredSourceRefs, isCurrentCaptureNode, type TranscriptSummaryNode } from "./transcript-summary-node.ts";
+import {
+	coveredSourceRefs,
+	isCurrentCaptureNode,
+	summaryDependentNodeIds,
+	type TranscriptSummaryNode,
+} from "./transcript-summary-node.ts";
 import type { TranscriptAnchorRequest, TranscriptRetentionAnchors } from "./transcript-summary-store.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -776,14 +781,7 @@ export class TranscriptSummaryCatalog {
 	}
 
 	private ancestorIds(id: string): Set<string> {
-		const ancestors = new Set<string>();
-		const pending = [...(this.parentsByChild.get(id) ?? [])];
-		for (let parent = pending.pop(); parent !== undefined; parent = pending.pop()) {
-			if (ancestors.has(parent)) continue;
-			ancestors.add(parent);
-			pending.push(...(this.parentsByChild.get(parent) ?? []));
-		}
-		return ancestors;
+		return summaryDependentNodeIds(this.parentsByChild, this.parentsByChild.get(id) ?? []);
 	}
 
 	private refreshApprovalCascade(id: string): void {

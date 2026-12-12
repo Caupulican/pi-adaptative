@@ -108,7 +108,6 @@ export class SystemOneSteeringPlane {
 	readonly policy: SteeringPolicyConfig;
 	readonly decisionEngine?: SemanticDecisionEngine;
 	readonly router?: DecisionEngineRouter;
-	private readonly adapter?: JevAdapter;
 	private readonly bands: NoulBandThresholds;
 	private readonly captureOrigin?: () => AccountingOrigin;
 	/**
@@ -125,7 +124,6 @@ export class SystemOneSteeringPlane {
 	constructor(deps: SystemOneSteeringPlaneDeps = {}) {
 		this.certificates = deps.certificates ?? new SteeringCertificateStore(deps.persistentPath);
 		this.policy = deps.policy ?? DEFAULT_STEERING_POLICY;
-		this.adapter = deps.adapter;
 		this.router = deps.router;
 		this.bands = noulBandThresholds(deps.thresholds);
 		this.captureOrigin = deps.captureOrigin;

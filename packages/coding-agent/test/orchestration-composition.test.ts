@@ -1,13 +1,14 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { parseTaskBrief } from "../src/core/comms/comms-records.ts";
 import { workerBatchHeadroom } from "../src/core/delegation/worker-batch-preflight.ts";
 import type { WorkerAdmission } from "../src/core/delegation/worker-fit-route.ts";
 import { pendingVerifierSlots } from "../src/core/delegation/worker-fleet-limits.ts";
 import { projectWorkerLaneRecords } from "../src/core/delegation/worker-lane-projection.ts";
+import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
 import { nativeAgentIdForAttempt, workerIdForAttempt } from "../src/core/orchestration/attempt-agent-identity.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import { ATTEMPT_STATUSES, ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contracts.ts";
@@ -17,7 +18,7 @@ import { MAX_CURSOR_BYTES } from "../src/core/orchestration/event-store-files.ts
 import { parseRiskBudget, validateRiskBudget } from "../src/core/orchestration/risk-budget.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import {
-	approvalResolutionFromPayload,
+	approvalResolutionFromValue,
 	dispatchFromValue,
 	evidenceFromPayload,
 	projectionFromSnapshot,
@@ -49,7 +50,7 @@ it("distinguishes missing and invalid durable values before decoding other field
 	expect(() => evidenceFromPayload({ evidence: { kind: "" } })).toThrow("evidence.kind is required.");
 	expect(() => evidenceFromPayload({ evidence: { kind: "future" } })).toThrow("evidence.kind is invalid.");
 	expect(() =>
-		approvalResolutionFromPayload({ resolution: { schemaVersion: ORCHESTRATION_SCHEMA_VERSION, outcome: "future" } }),
+		approvalResolutionFromValue({ schemaVersion: ORCHESTRATION_SCHEMA_VERSION, outcome: "future" }, "resolution"),
 	).toThrow("Unknown approval outcome 'future'.");
 });
 
@@ -144,7 +145,24 @@ it("replays a verification with the written reason and recognizes the same histo
 			{ ...dispatch, taskId: verifierTaskId },
 		);
 		expect(() => runtime.cancelAttempt(verifierAttemptId, "   ")).toThrow("Cancellation reason is required.");
+		const queued = runtime.getSnapshot();
 		expect(runtime.cancelAttempt(verifierAttemptId, " unavailable ").reasonCode).toBe("unavailable");
+		const cancelled = runtime.getSnapshot();
+		expect(queued.attempts[verifierAttemptId]?.status).toBe("queued");
+		const restored = projectionFromSnapshot(projectionForStorage(cancelled), cancelled.lastOrdinal);
+		const review = restored.tasks[verifierTaskId]!.task;
+		expect(review).toMatchObject({
+			verificationOfAttemptId: subjectAttemptId,
+			verificationOfTaskId: taskId,
+			status: "cancelled",
+			updatedAt: restored.attempts[verifierAttemptId]!.updatedAt,
+		});
+		expect(restored.tasks[taskId]!.task).not.toHaveProperty("verificationOfAttemptId");
+		// A malformed binding must fail at its exact path, never fall back to legacy task-only verification.
+		review.verificationOfAttemptId = "";
+		expect(() => projectionFromSnapshot(projectionForStorage(restored), restored.lastOrdinal)).toThrow(
+			"orchestration projection snapshot.tasks.review.task.verificationOfAttemptId is required.",
+		);
 		const verdict = {
 			verifierTaskId,
 			verifierAttemptId,
@@ -320,7 +338,7 @@ it("prefers a binding over the dispatch and keeps a same-named managed lane out 
 	expect(nativeAgentIdForAttempt(managed)).toBeUndefined();
 });
 
-it("keeps native task order before managed lanes and selects the first exact managed tie", () => {
+it("keeps native order and uses the first managed tie for display but the last for placement in one snapshot", () => {
 	const tasks: Record<string, unknown> = {};
 	const attempts: Record<string, unknown> = {};
 	for (const [taskId, sequence] of [
@@ -328,6 +346,7 @@ it("keeps native task order before managed lanes and selects the first exact man
 		["native", 0],
 		["winner", 2],
 		["tie", 2],
+		["other", 1],
 	] as const) {
 		tasks[taskId] = {
 			task: { taskId, title: taskId },
@@ -340,13 +359,33 @@ it("keeps native task order before managed lanes and selects the first exact man
 			createdAt: "2026-01-01T00:00:00.000Z",
 			checkpointIds: [],
 			dispatch: sequence
-				? { executionKind: "managed-process", logicalLaneId: "shared", dispatchSequence: sequence }
+				? {
+						executionKind: "managed-process",
+						logicalLaneId: taskId === "other" ? "other" : "shared",
+						dispatchSequence: sequence,
+					}
 				: {},
 		};
 	}
 	const state = { ...emptyProjection(), tasks, attempts } as TaskRuntimeProjection;
 	const all = projectWorkerLaneRecords(state, "all");
-	expect(all.map(({ attemptId }) => attemptId)).toEqual(["native", "winner"]);
+	expect(all.map(({ attemptId }) => attemptId)).toEqual(["native", "winner", "other"]);
 	expect(projectWorkerLaneRecords(state, "worker")).toEqual(all.slice(0, 1));
 	expect(projectWorkerLaneRecords(state, "managed-worker")).toEqual(all.slice(1));
+	const dir = mkdtempSync(join(tmpdir(), "pi-managed-bindings-"));
+	try {
+		const lifecycle = new WorkerLifecycle({ orchestrationHome: ownerOrchestrationHome(dir), sessionId: "bindings" });
+		const read = vi.spyOn(lifecycle.ledger.runtime, "getSnapshot").mockReturnValue(Object.freeze(state));
+		const bindings = lifecycle.getManagedBindings();
+		expect(read).toHaveBeenCalledTimes(1);
+		expect([...bindings.keys()]).toEqual(["shared", "other"]);
+		expect(bindings.get("shared")).toMatchObject({
+			taskId: "tie",
+			attemptId: "tie",
+			dispatchSequence: 2,
+			ended: false,
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

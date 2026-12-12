@@ -4,27 +4,12 @@
  */
 
 import * as Diff from "diff";
-import { constants } from "fs";
-import { access, readFile } from "fs/promises";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { EditSourceSplice } from "./edit-byte-codec.ts";
 import { decodeEditDocument } from "./edit-byte-codec.ts";
-import { resolveToCwd } from "./path-utils.ts";
-
-export function detectLineEnding(content: string): "\r\n" | "\n" {
-	const crlfIdx = content.indexOf("\r\n");
-	const lfIdx = content.indexOf("\n");
-	if (lfIdx === -1) return "\n";
-	if (crlfIdx === -1) return "\n";
-	return crlfIdx < lfIdx ? "\r\n" : "\n";
-}
 
 export function normalizeToLF(text: string): string {
-	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
-export function restoreLineEndings(text: string, ending: "\r\n" | "\n"): string {
-	return ending === "\r\n" ? text.replace(/\n/g, "\r\n") : text;
+	return text.replace(/\r\n?/g, "\n");
 }
 
 /**
@@ -55,19 +40,6 @@ function normalizeFuzzyCharacters(text: string): string {
 			// U+205F medium math space, U+3000 ideographic space
 			.replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ")
 	);
-}
-
-export interface FuzzyMatchResult {
-	/** Whether a match was found */
-	found: boolean;
-	/** The index where the match starts (in the content that should be used for replacement) */
-	index: number;
-	/** Length of the matched text */
-	matchLength: number;
-	/** Whether fuzzy matching was used (false = exact match) */
-	usedFuzzyMatch: boolean;
-	/** The original content replacements should be applied to. */
-	contentForReplacement: string;
 }
 
 export interface Edit {
@@ -103,11 +75,7 @@ export interface AppliedEditsResult {
 	newContent: string;
 }
 
-/**
- * Find oldText in content, trying exact match first, then fuzzy match.
- * Fuzzy matching searches normalized text, but returned spans still refer to
- * the original content so replacement does not normalize unrelated text.
- */
+/** Preserve original source offsets when matching without leading whitespace. */
 function collapseLeadingIndent(text: string): { collapsed: string; indexMap: number[] } {
 	const indexMap: number[] = [];
 	let collapsed = "";
@@ -127,45 +95,6 @@ function collapseLeadingIndent(text: string): { collapsed: string; indexMap: num
 	}
 	return { collapsed, indexMap };
 }
-
-export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResult {
-	// Try exact match first
-	const exactIndex = content.indexOf(oldText);
-	if (exactIndex !== -1) {
-		return {
-			found: true,
-			index: exactIndex,
-			matchLength: oldText.length,
-			usedFuzzyMatch: false,
-			contentForReplacement: content,
-		};
-	}
-
-	// Try fuzzy match - work entirely in normalized space
-	const fuzzyContent = normalizeForFuzzyMatch(content);
-	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
-	const fuzzyIndex = fuzzyContent.indexOf(fuzzyOldText);
-
-	if (fuzzyIndex === -1) {
-		return {
-			found: false,
-			index: -1,
-			matchLength: 0,
-			usedFuzzyMatch: false,
-			contentForReplacement: content,
-		};
-	}
-
-	return {
-		found: true,
-		index: fuzzyIndex,
-		matchLength: fuzzyOldText.length,
-		usedFuzzyMatch: true,
-		contentForReplacement: content,
-	};
-}
-
-export { splitBom, stripBom } from "../../utils/text.ts";
 
 function countExactOccurrences(content: string, oldText: string): number {
 	if (oldText.length === 0) return 0;
@@ -519,14 +448,6 @@ export function applyEditMatchPlan(normalizedContent: string, plan: EditMatchPla
 	return { baseContent: normalizedContent, newContent };
 }
 
-export function applyEditsToNormalizedContent(
-	normalizedContent: string,
-	edits: Edit[],
-	path: string,
-): AppliedEditsResult {
-	return applyEditMatchPlan(normalizedContent, planEditsToNormalizedContent(normalizedContent, edits, path), path);
-}
-
 /** Match in normalized text, but splice into the original source. Untouched line endings never pass through conversion. */
 export function applyEditMatchPlanToSource(
 	source: string,
@@ -712,14 +633,6 @@ export interface EditPreviewOperations {
 	readFile(absolutePath: string): Promise<Buffer>;
 }
 
-const localEditPreviewOperations: EditPreviewOperations = {
-	resolvePath: resolveToCwd,
-	async readFile(path) {
-		await access(path, constants.R_OK);
-		return readFile(path);
-	},
-};
-
 /**
  * Compute the diff for one or more edit operations without applying them.
  * Used for preview rendering in the TUI before the tool executes.
@@ -728,7 +641,7 @@ export async function computeEditsPlannedDiff(
 	path: string,
 	edits: Edit[],
 	cwd: string,
-	operations: EditPreviewOperations = localEditPreviewOperations,
+	operations: EditPreviewOperations,
 	encoding?: string,
 ): Promise<EditPlannedDiffResult | EditDiffError> {
 	try {
@@ -743,12 +656,9 @@ export async function computeEditsPlannedDiff(
 
 		const normalizedContent = normalizeToLF(document.text);
 		const plan = planEditsToNormalizedContent(normalizedContent, edits, path);
-		const { baseContent, newContent } = applyEditMatchPlan(normalizedContent, plan, path);
-		if (document.recovery) {
-			await document.recovery.encode(applyEditMatchPlanToSource(document.text, plan, path).splices);
-		}
-
-		// Generate the diff
+		const recovered = document.recovery && applyEditMatchPlanToSource(document.text, plan, path);
+		if (recovered && document.recovery) await document.recovery.encode(recovered.splices);
+		const { baseContent, newContent } = recovered ?? applyEditMatchPlan(normalizedContent, plan, path);
 		return {
 			...generateDiffString(baseContent, newContent),
 			plan,
@@ -757,27 +667,4 @@ export async function computeEditsPlannedDiff(
 	} catch (err) {
 		return { error: err instanceof Error ? err.message : String(err) };
 	}
-}
-
-export async function computeEditsDiff(
-	path: string,
-	edits: Edit[],
-	cwd: string,
-): Promise<EditDiffResult | EditDiffError> {
-	const result = await computeEditsPlannedDiff(path, edits, cwd);
-	if ("error" in result) return result;
-	return { diff: result.diff, firstChangedLine: result.firstChangedLine };
-}
-
-/**
- * Compute the diff for a single edit operation without applying it.
- * Kept as a convenience wrapper for single-edit callers.
- */
-export async function computeEditDiff(
-	path: string,
-	oldText: string,
-	newText: string,
-	cwd: string,
-): Promise<EditDiffResult | EditDiffError> {
-	return computeEditsDiff(path, [{ oldText, newText }], cwd);
 }

@@ -94,7 +94,13 @@ import {
 	type TranscriptSummaryMetadataTable,
 	type TranscriptSummaryMetadataTablePatch,
 } from "./transcript-summary-metadata.ts";
-import { parseSummaryNode, type TranscriptSummaryNode, validateParentChildren } from "./transcript-summary-node.ts";
+import {
+	parseSummaryNode,
+	summaryDependentNodeIds,
+	summaryParentIds,
+	type TranscriptSummaryNode,
+	validateParentChildren,
+} from "./transcript-summary-node.ts";
 import {
 	parseProofRecord,
 	parseSummaryJob,
@@ -644,21 +650,15 @@ function parseAcceptedEntry(id: string, raw: unknown): TranscriptSummaryAccepted
 		...(typeof raw.textDigest === "string" ? { textDigest: raw.textDigest } : {}),
 		...(typeof raw.admissionDigest === "string" ? { admissionDigest: raw.admissionDigest } : {}),
 		...(children ? { children } : {}),
-		contextRefs: raw.contextRefs as string[],
+		contextRefs: [...(raw.contextRefs as string[])],
 		...(typeof raw.oldestDependencyAt === "string" ? { oldestDependencyAt: raw.oldestDependencyAt } : {}),
 	};
 }
 
 type ManifestParse = { ok: true; manifest: TranscriptSummaryManifest } | { ok: false; reason: string };
 
-function parseManifest(raw: string): ManifestParse {
+function parseManifest(value: unknown): ManifestParse {
 	const fail = (reason: string): ManifestParse => ({ ok: false, reason });
-	let value: unknown;
-	try {
-		value = JSON.parse(raw);
-	} catch (error) {
-		return fail(`manifest is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
-	}
 	if (!isPlainRecord(value)) return fail("manifest is not an object");
 	if (value.schemaVersion !== TRANSCRIPT_SUMMARY_SCHEMA_VERSION) return fail("unsupported manifest schema version");
 	if (!isNonNegativeSafeInteger(value.writerFence) || !isNonNegativeSafeInteger(value.revision)) {
@@ -713,7 +713,7 @@ function parseManifest(raw: string): ManifestParse {
 			return fail(`frontier ${key} is invalid`);
 		}
 		manifest.frontiers[key] = {
-			nodeIds: raw.nodeIds as string[],
+			nodeIds: [...(raw.nodeIds as string[])],
 			omittedBeforeIndex: raw.omittedBeforeIndex,
 			// A selection stored before the origin was recorded takes its omitted boundary: at worst one rebuild.
 			originIndex: raw.originIndex ?? raw.omittedBeforeIndex,
@@ -1912,35 +1912,20 @@ export class TranscriptSummaryStore {
 				return { status: "ok", manifest: this.metadataCache.manifest, root: this.metadataCache.root };
 			}
 			try {
-				const tables: Record<TranscriptSummaryMetadataTable, Record<string, unknown>> = {
-					sessions: await this.metadataPages.load("sessions", paged.root.tables.sessions, undefined, options),
-					acceptedNodes: await this.metadataPages.load(
-						"acceptedNodes",
-						paged.root.tables.acceptedNodes,
-						undefined,
-						options,
-					),
-					frontiers: await this.metadataPages.load("frontiers", paged.root.tables.frontiers, undefined, options),
-					tombstones: await this.metadataPages.load(
-						"tombstones",
-						paged.root.tables.tombstones,
-						undefined,
-						options,
-					),
-					dormant: await this.metadataPages.load("dormant", paged.root.tables.dormant, undefined, options),
-				};
+				const tables: Partial<Record<TranscriptSummaryMetadataTable, Record<string, unknown>>> = {};
+				for (const table of TRANSCRIPT_SUMMARY_METADATA_TABLES)
+					tables[table] = await this.metadataPages.load(table, paged.root.tables[table], undefined, options);
+
 				assertBoundedReadActive(options);
-				const parsed = parseManifest(
-					JSON.stringify({
-						schemaVersion: paged.root.schemaVersion,
-						writerFence: paged.root.writerFence,
-						revision: paged.root.revision,
-						...(paged.root.forgetRevisionApplied !== undefined
-							? { forgetRevisionApplied: paged.root.forgetRevisionApplied }
-							: {}),
-						...tables,
-					}),
-				);
+				const parsed = parseManifest({
+					schemaVersion: paged.root.schemaVersion,
+					writerFence: paged.root.writerFence,
+					revision: paged.root.revision,
+					...(paged.root.forgetRevisionApplied !== undefined
+						? { forgetRevisionApplied: paged.root.forgetRevisionApplied }
+						: {}),
+					...tables,
+				});
 				if (!parsed.ok) return { status: "corrupt", detail: parsed.reason, raw };
 				// Only a root newer than the mirror's replaces it: an unlocked reader that started before a commit and finished
 				// after it must not displace the writer's mirror (its next patch would rebuild every table).
@@ -1980,7 +1965,17 @@ export class TranscriptSummaryStore {
 				};
 			}
 		}
-		const parsed = parseManifest(raw);
+		let value: unknown;
+		try {
+			value = JSON.parse(raw);
+		} catch (error) {
+			return {
+				status: "corrupt",
+				detail: `manifest is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				raw,
+			};
+		}
+		const parsed = parseManifest(value);
 		if (!parsed.ok) return { status: "corrupt", detail: parsed.reason, raw };
 		this.metadataCache = undefined;
 		return { status: "ok", manifest: parsed.manifest };
@@ -1997,28 +1992,10 @@ export class TranscriptSummaryStore {
 		return read.status === "ok" ? { ...read, manifest: { ...read.manifest } } : read;
 	}
 
-	private manifestTable(
-		manifest: TranscriptSummaryManifest,
-		table: TranscriptSummaryMetadataTable,
-	): Record<string, unknown> {
-		switch (table) {
-			case "sessions":
-				return manifest.sessions;
-			case "acceptedNodes":
-				return manifest.acceptedNodes;
-			case "frontiers":
-				return manifest.frontiers;
-			case "tombstones":
-				return manifest.tombstones;
-			case "dormant":
-				return manifest.dormant;
-		}
-	}
-
 	private async buildMetadataRoots(manifest: TranscriptSummaryManifest) {
 		const roots = emptyTranscriptSummaryMetadataRoots();
 		for (const table of TRANSCRIPT_SUMMARY_METADATA_TABLES) {
-			roots[table] = await this.metadataPages.build(table, this.manifestTable(manifest, table));
+			roots[table] = await this.metadataPages.build(table, manifest[table]);
 		}
 		return roots;
 	}
@@ -2064,7 +2041,7 @@ export class TranscriptSummaryStore {
 			roots[table] = await this.metadataPages.patch(table, roots[table], tablePatch);
 			// Detached from the caller's objects before the acknowledgement, so nothing after it can fail or alias the mirror.
 			applied.push({
-				record: this.manifestTable(manifest, table),
+				record: manifest[table],
 				delete: tablePatch.delete ?? [],
 				set: Object.entries(tablePatch.set ?? {}).map(([key, value]): [string, unknown] => [
 					key,
@@ -3415,26 +3392,12 @@ export class TranscriptSummaryWriter {
 	): Promise<TranscriptSummaryRevokeResult> {
 		const dropSessionCursor = typeof target === "string" ? target : undefined;
 		const selected = typeof target === "string" ? new Set([target]) : target;
-		const revoked = new Set<string>();
-		const parentsOf = new Map<string, string[]>();
-		for (const [id, entry] of Object.entries(manifest.acceptedNodes)) {
+		const entries = Object.entries(manifest.acceptedNodes);
+		const selectedIds: string[] = [];
+		for (const [id, entry] of entries)
 			if (typeof selected === "function" ? selected(id, entry) : namesTranscriptSession(entry, selected))
-				revoked.add(id);
-			for (const child of entry.children ?? []) {
-				const parents = parentsOf.get(child);
-				if (parents) parents.push(id);
-				else parentsOf.set(child, [id]);
-			}
-		}
-		const pending = [...revoked];
-		for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
-			for (const parent of parentsOf.get(id) ?? []) {
-				if (!revoked.has(parent)) {
-					revoked.add(parent);
-					pending.push(parent);
-				}
-			}
-		}
+				selectedIds.push(id);
+		const revoked = summaryDependentNodeIds(summaryParentIds(entries), selectedIds);
 
 		const now = new Date(this.store.clock()).toISOString();
 		const dormantAfter = new Map(Object.entries(manifest.dormant));

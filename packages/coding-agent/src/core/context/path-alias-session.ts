@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { countHistoryWork, inheritHistoryWork, sameUnversionedSequence } from "@caupulican/pi-ai/history-work";
 import { isLiteralCommittedToolReceipt } from "../../kernel/committed-tool-receipt.ts";
 import { readTransientRecordPayload } from "../../kernel/index.ts";
@@ -1069,7 +1069,6 @@ export class PathAliasRuntime {
 			return;
 		}
 		const databasePath = this.getDatabasePath();
-		mkdirSync(dirname(databasePath), { recursive: true });
 		this.store = createSqlitePathAliasStore({ databasePath });
 		// New rows store absolute paths; legacy rows stored cwd-relative displays and are
 		// anchored to the cwd recorded at their creation (falling back to the current one).

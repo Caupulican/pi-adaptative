@@ -1,11 +1,8 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentRunawayStopInfo } from "../../kernel/index.ts";
-import {
-	classifyFailure,
-	createEmptyPassRunawayTracker,
-	formatRunawayGoalReason,
-} from "../../kernel/reliability/index.ts";
+import { classifyFailure, formatRunawayGoalReason } from "../../kernel/reliability/index.ts";
+import { SessionAppendUncertainError } from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type {
@@ -16,7 +13,7 @@ import type {
 	GoalContinuationTurnOutcome,
 	PromptOptions,
 } from "../agent-session-contracts.ts";
-import { GoalLoopController, type GoalLoopControllerDeps } from "../goal-loop-controller.ts";
+import { GoalLoopController, goalBudgetExhaustion } from "../goal-loop-controller.ts";
 import type { OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
 import {
 	assertCurrentGoalObjective,
@@ -25,6 +22,7 @@ import {
 	type GoalForegroundTurn,
 	ObjectiveExecutionInterruptedError,
 	sameGoalExecution,
+	sameGoalInstance,
 } from "../objective-execution/current-objective-execution.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "../objective-execution/index.ts";
 import type { ObjectiveExecutionControllerDeps } from "../objective-execution/objective-execution-controller.ts";
@@ -44,21 +42,11 @@ import type { GoalCompletionSources } from "./goal-completion-admission.ts";
 import type { GoalCompletionOwnerDecision } from "./goal-completion-owner-decision.ts";
 import {
 	GoalBudgetExhaustedError,
-	getContinuationTurnOutcome,
 	isGoalProviderFailure,
 	MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS,
 	ObjectiveRootTurnErroredError,
 	ObjectiveRootTurnInterruptedError,
-	submittedGoalTurn,
 } from "./goal-execution-errors.ts";
-import {
-	type GoalExecutionLease,
-	goalExecutionLeaseMarker,
-	type MutableGoalExecutionLease,
-} from "./goal-foreground-lease.ts";
-
-export type { GoalExecutionLease } from "./goal-foreground-lease.ts";
-
 import { reportGoalIdentityConflict } from "./goal-journal-identity.ts";
 import {
 	type GoalResumeSource,
@@ -71,7 +59,7 @@ import {
 	reopenUnsupportedGoalCompletion,
 	stopGoalFromSystem,
 } from "./goal-lifecycle.ts";
-import { goalObjectiveRootExecutor } from "./goal-objective-root-turn.ts";
+import { captureGoalBranch, createGoalTurns, runGoalPass } from "./goal-objective-root-turn.ts";
 import {
 	type ObjectiveTerminalPort,
 	parkExhaustedExecutor,
@@ -94,7 +82,14 @@ import {
 	ownerChatGoal,
 	priorUserPromptText,
 } from "./natural-language-goal.ts";
-import { assertGoalIdentityUnambiguous, goalIdentityConflict } from "./session-goal-state.ts";
+import {
+	assertGoalIdentityUnambiguous,
+	type GoalUsage,
+	goalIdentityConflict,
+	postGoalUsage,
+	recoverGoalUsage,
+	retainGoalUsage,
+} from "./session-goal-state.ts";
 import { readGoalProofState, refreshGoalWorkerProof } from "./worker-requirement-evidence.ts";
 
 export interface GoalSessionControllerDeps {
@@ -150,6 +145,24 @@ export class ObjectivePrimaryBindingError extends Error {
 	}
 }
 
+/** Only the foreground submission owns this state. It ends at release, even on a failed run. */
+interface GoalExecutionLease {
+	readonly ownerEpoch: number;
+	goalId?: string;
+	routedContext?: RoutedGoalContext;
+	adoptNewGoal: boolean;
+	adoptionBaselineGoalId?: string;
+	provisionalTokenBudget?: number;
+	pending: GoalUsage;
+	assertBranch(): void;
+	onBranch(view: SessionManager): boolean;
+	/** Last persisted active-time boundary; absent until ordinary work creates its own goal. */
+	lastAccountedAtMs?: number;
+	admittedWhileActive: boolean;
+	foreground?: GoalForegroundTurn;
+	presentation?: GoalCompletionPresentation;
+}
+
 interface QueuedOwnerChatGoal {
 	text: string;
 	authority: ExplicitGoalStartAuthority;
@@ -165,36 +178,35 @@ export type GoalGuardRecovery = "resumed" | "blocked" | "no_goal";
 export class GoalSessionController {
 	private readonly deps: GoalSessionControllerDeps;
 	private readonly loop: GoalLoopController;
+	private readonly turns: ReturnType<typeof createGoalTurns>;
 	readonly executionCustody = new GoalExecutionCustody();
-	private executionLease: MutableGoalExecutionLease | undefined;
+	private executionLease: GoalExecutionLease | undefined;
 	private startAuthority: ExplicitGoalStartAuthority | undefined;
-	/** Root turns the primary loop submitted; a cycle that dispatched a worker or waited submits none. */
-	private primaryRootTurns = 0;
-	private lastPrimaryTurn?: { outcome?: GoalContinuationTurnOutcome["outcome"]; endedEmpty?: boolean };
-	private completedRootGoal?: GoalState;
 	private executorsBoundTo?: ObjectiveExecutionController;
 	private readonly queuedOwnerChatGoals = new WeakMap<AgentMessage, QueuedOwnerChatGoal>();
-	/**
-	 * Usage an ended execution lease could not save (a revision race, a refused write), by goal id. The lease itself
-	 * is gone; this usage is retained and charged with the goal's next save, so it is never silently dropped.
-	 */
-	private readonly unsavedUsage = new Map<string, { tokens: number; spendUsd: number; wallClockMs: number }>();
 
 	constructor(deps: GoalSessionControllerDeps) {
 		this.deps = deps;
+		this.turns = createGoalTurns(
+			deps,
+			this.executionCustody,
+			() => this.getState(),
+			(turn) => {
+				// Extensions can intercept a prompt and accept it without starting a run.
+				if (!this.executionLease) return false;
+				this.executionLease.foreground = turn;
+				return true;
+			},
+		);
 		this.loop = new GoalLoopController({
 			getGoalRuntimeSnapshot: (settings) => this.getRuntimeSnapshot(settings),
-			prompt: async (text, options) => {
-				const firstTurnEntryIndex = this.deps.getSessionManager().getEntryCount();
-				await this.deps.prompt(text, options);
-				return getContinuationTurnOutcome(
-					this.deps.getSessionManager(),
-					firstTurnEntryIndex,
-					this.deps.getModel()?.provider,
-				);
+			prompt: async (text, goal) => {
+				const pass = await this.runPass(goal, () => this.turns.submit(text, goal));
+				if ("error" in pass) throw pass.error;
+				return pass.value;
 			},
-			recordGoalContinuationPass: (pass) => this.recordContinuationPass(pass),
-			recordGoalContinuationFailure: (error, goalId) => this.recordContinuationFailure(error, goalId),
+			reopenUnsupportedCompletion: () => this.reopenUnsupportedCompletion(),
+			recordGoalContinuationFailure: (error, goal) => this.recordContinuationFailure(error, goal),
 			markGoalBudgetLimited: (reason) => this.markBudgetLimited(reason),
 			hasActiveSelfCompaction: deps.hasActiveSelfCompaction?.bind(deps),
 			notifyContinuationEvaluated: (snapshot) => this.evaluateShadowRoute(snapshot.continuation.action),
@@ -211,22 +223,27 @@ export class GoalSessionController {
 		if (!lease) return undefined;
 		if (lease.goalId !== undefined && lease.goalId !== goal.goalId)
 			throw new ObjectiveExecutionInterruptedError("goal_changed");
-		const manager = this.deps.getSessionManager();
-		const assertBranch = manager.captureBranchContext();
+		const assertBranch = captureGoalBranch(this.deps);
 		lease.foreground ??= this.executionCustody.openForeground(goal);
 		return this.executionCustody.prepareCompletion(lease.foreground, goal, toolCallId, () => {
 			signal?.throwIfAborted();
 			assertBranch();
-			if (
-				manager !== this.deps.getSessionManager() ||
-				this.executionLease !== lease ||
-				this.deps.getForegroundSubmissionEpoch() !== lease.ownerEpoch
-			)
+			if (this.executionLease !== lease || this.deps.getForegroundSubmissionEpoch() !== lease.ownerEpoch)
 				throw new ObjectiveExecutionInterruptedError("session_replaced");
 		});
 	}
 
-	saveState(state: GoalState, expected?: GoalStateRevision, presentation?: GoalCompletionPresentation): string {
+	/** Only the active goal tool can carry its own foreground turn through a requirement change. */
+	saveToolState(state: GoalState, expected?: GoalStateRevision, presentation?: GoalCompletionPresentation): string {
+		return this.saveState(state, expected, presentation, this.executionLease?.foreground);
+	}
+
+	saveState(
+		state: GoalState,
+		expected?: GoalStateRevision,
+		presentation?: GoalCompletionPresentation,
+		author?: GoalForegroundTurn,
+	): string {
 		refreshGoalWorkerProof(state, this.deps);
 		const current = this.getState();
 		if (expected && !matchesGoalStateRevision(current, expected)) {
@@ -235,7 +252,7 @@ export class GoalSessionController {
 			);
 		}
 		const manager = this.deps.getSessionManager();
-		const entryId = saveSessionGoal(manager, state, current, this.executionCustody, this.deps, presentation);
+		const entryId = saveSessionGoal(manager, state, current, this.executionCustody, this.deps, presentation, author);
 		if (presentation?.committed && this.executionLease) {
 			this.executionLease.presentation = presentation;
 			this.executionLease.goalId ??= state.goalId;
@@ -342,31 +359,15 @@ export class GoalSessionController {
 		return resumed.goalId;
 	}
 
-	/**
-	 * Promote high-confidence natural-language persistence into the same durable state written by the
-	 * goal tool. This is intentionally narrower than task detection: ordinary work never starts a
-	 * goal, and an unfinished goal is never replaced implicitly.
-	 */
-	admitOwnerChatGoal(
-		text: string,
-		authority: ExplicitGoalStartAuthority | undefined,
-		messages: readonly { role: string; content?: unknown }[],
-		entryId: string,
-	): ChatGoalAdmission {
-		return this.admitExplicitChatGoal(ownerChatGoal(text, authority, priorUserPromptText(messages, text)), entryId);
-	}
-
-	/**
-	 * `authority`: what the owner's typed words of `text` grant (`parseExplicitGoalStartAuthority`); none starts nothing.
-	 * `entryId`: the entry the owner's message was persisted as, whose owner source the goal records.
-	 */
-	startOwnerChatGoal(
+	/** Only the delivered owner message can authorize a start. Preserve any unfinished goal. */
+	private startOwnerChatGoal(
 		text: string,
 		authority: ExplicitGoalStartAuthority | undefined,
 		messages: readonly { role: string; content?: unknown }[],
 		entryId: string,
 	): string | undefined {
-		const admission = this.admitOwnerChatGoal(text, authority, messages, entryId);
+		const goal = ownerChatGoal(text, authority, priorUserPromptText(messages, text));
+		const admission = this.admitExplicitChatGoal(goal, entryId);
 		if (admission.status === "started") return admission.state.goalId;
 		if (admission.status === "unfinished_goal_exists") {
 			this.deps.emitWarning(
@@ -385,10 +386,7 @@ export class GoalSessionController {
 		if (this.executionLease) this.executionLease.routedContext = undefined;
 	}
 
-	/**
-	 * A queued message was delivered (its user entry persisted): the goal it asked for starts now. A message that is never
-	 * delivered starts nothing; its queued request is dropped with the message.
-	 */
+	/** A queued request starts only when the owner message reaches the journal. */
 	activateQueuedOwnerChatGoal(
 		{ message, entryId }: { readonly message: AgentMessage; readonly entryId: string },
 		messages: readonly { role: string; content?: unknown }[],
@@ -399,26 +397,17 @@ export class GoalSessionController {
 		const goalId = this.startOwnerChatGoal(queued.text, queued.authority, messages, entryId);
 		if (!goalId) return;
 		this.setStartAuthority(queued.authority);
-		// The submission running the delivery may hold an execution already: it works on the goal from here. Otherwise
-		// the goal's execution begins under that submission. Either way it ends when that submission releases the
-		// foreground.
 		const held = this.executionLease;
 		if (held) {
 			this.bindExecution(held, goalId);
 			return;
 		}
 		// A delivery no submission runs has no run to attribute, and its start authority has no turn to authorize.
-		if (this.deps.getForegroundSubmissionEpoch() === undefined || !this.beginExecution(goalId))
-			this.setStartAuthority(undefined);
+		if (this.deps.getForegroundSubmissionEpoch() === undefined) this.setStartAuthority(undefined);
+		else this.beginExecution(goalId);
 	}
 
-	/**
-	 * A goal the owner's words asked for without a goal phrase, which System One judged to set an outcome to pursue
-	 * (`OwnerGoalIntent`): it starts as an explicit chat goal does, with no token budget. Only a run that already holds an
-	 * execution is handed the goal, because the judgment returns after the owner's delivery, when another submission may be
-	 * about to begin its own execution; a goal no run holds is picked up by its own continuation. An unfinished goal is
-	 * never replaced, and that is no warning: the judgment ran while the owner's turn did.
-	 */
+	/** System One can return after delivery. Only a held execution may adopt the new goal. */
 	startJudgedOwnerGoal(objective: string, entryId: string): ChatGoalAdmission {
 		const branch = this.deps.getSessionManager().getBranch();
 		if (!branch.some((entry) => entry.id === entryId)) return { status: "not_explicit" };
@@ -429,8 +418,7 @@ export class GoalSessionController {
 			this.setStartAuthority({});
 			this.bindExecution(held, admission.state.goalId);
 		}
-		// A turn still running schedules the continuation when it ends; one that ended before the judgment returned did that
-		// when the goal did not exist yet. The goal is saved by now, so a scheduling failure is reported, not a failed start.
+		// A turn that already ended could not schedule the newly saved goal.
 		if (this.deps.getForegroundSubmissionEpoch() === undefined) {
 			try {
 				this.deps.scheduleGoalAutoContinueFromIdle();
@@ -443,12 +431,7 @@ export class GoalSessionController {
 		return admission;
 	}
 
-	/**
-	 * The goal the owner's own prompt would resume (a system-stopped goal) or start (an explicit chat goal) if it were
-	 * delivered now, read without saving anything: the prompt changes the goal only when it is delivered (see
-	 * {@link applyDeliveredOwnerPrompt}). Only the owner's typed words start a goal: `authority` is what they grant
-	 * (`parseExplicitGoalStartAuthority` over the typed words, which throws on a budget phrase it cannot parse).
-	 */
+	/** Preview the typed instruction without changing state. Delivery rechecks it against the current goal. */
 	previewOwnerPromptGoal(
 		text: string,
 		authority: ExplicitGoalStartAuthority | undefined,
@@ -466,11 +449,7 @@ export class GoalSessionController {
 		return resumed?.goalId ?? (admission.status === "started" ? admission.state.goalId : undefined);
 	}
 
-	/**
-	 * The owner's own prompt was delivered (its user entry persisted): a system-stopped goal resumes, and its automatic
-	 * recovery allowance restarts (goal-state.ts `resume_goal` without source "system"), or an explicit chat goal starts,
-	 * each against the goal state as it is now. The run that delivered the prompt works on that goal from here.
-	 */
+	/** Delivery resumes a system stop or starts an explicit goal on the submitting turn. */
 	applyDeliveredOwnerPrompt(
 		text: string,
 		authority: ExplicitGoalStartAuthority | undefined,
@@ -484,13 +463,8 @@ export class GoalSessionController {
 		if (goalId !== undefined && lease) this.bindExecution(lease, goalId);
 	}
 
-	/**
-	 * The run holding `lease` works on `goalId` from here, when it is the session's active goal. A lease that owns it already
-	 * is left as it is (an adopting lease adopts it here). Any other lease owns no goal or a goal that is no longer the
-	 * session's: what it buffered for that lost goal is settled first, under the rules that goal's usage follows, and it is
-	 * bound to `goalId`. A lease that owned no goal keeps the active time it already accounts from.
-	 */
-	private bindExecution(lease: MutableGoalExecutionLease, goalId: string): void {
+	/** Settle the previous goal before adoption. An unbound turn keeps its original start time. */
+	private bindExecution(lease: GoalExecutionLease, goalId: string): void {
 		const state = this.getState();
 		if (state?.goalId !== goalId || !isGoalExecutionActive(state.status)) return;
 		assertGoalIdentityUnambiguous(this.deps.getSessionManager(), state);
@@ -519,54 +493,50 @@ export class GoalSessionController {
 		this.persistContinuationPass(pass);
 	}
 
-	/** Attribute one host-driven pass and derive stall state from the authoritative revision. */
-	private recordContinuationPass(pass: Parameters<GoalLoopControllerDeps["recordGoalContinuationPass"]>[0]): void {
-		// The execution lease already persisted active time, including failed/interrupted turns.
-		// The loop owns pass/stall telemetry and must not charge the same interval again.
-		this.persistContinuationPass({ ...pass, wallClockMs: 0 });
+	/** Only accepted prompts spend a continuation turn. The execution lease accounts for active time. */
+	private runPass<T>(goal: GoalState, run: () => Promise<T>) {
+		return runGoalPass(this.deps, run, (outcome) =>
+			this.persistContinuationPass({ turns: 1, wallClockMs: 0 }, goal, outcome),
+		);
 	}
 
 	private persistContinuationPass(
-		pass: { turns: number; wallClockMs: number } & Partial<
-			Pick<GoalState, "goalId" | "progressRevision" | "stallTurns">
-		> & { outcome?: GoalContinuationTurnOutcome["outcome"]; completionTurn?: number },
+		pass: { turns: number; wallClockMs: number },
+		goal?: GoalState,
+		outcome?: GoalContinuationTurnOutcome["outcome"],
 	): void {
 		const state = this.getState();
 		if (!state) return;
-		if (pass.goalId !== undefined && state.goalId !== pass.goalId) {
+		if (goal && !sameGoalInstance(goal, state)) {
 			this.deps.emitWarning(
-				`Goal continuation accounting skipped because goal '${pass.goalId}' was replaced by '${state.goalId}' during the pass.`,
+				`Goal continuation accounting skipped because goal '${goal.goalId}' was replaced by '${state.goalId}' during the pass.`,
 			);
 			return;
 		}
 		const now = new Date().toISOString();
+		const current = goal && sameGoalExecution(goal, state);
 		let updated = applyGoalEvent(state, {
 			type: "record_continuation_budget",
 			turns: pass.turns,
 			wallClockMs: pass.wallClockMs,
 			tokens: 0,
 			spendUsd: 0,
-			outcome: pass.outcome,
-			completionTurn: pass.completionTurn,
+			outcome,
+			completionTurn: current && outcome === "completed" ? (goal.continuationTurnsUsed ?? 0) + 1 : undefined,
 			now,
 		});
 		if (
-			pass.progressRevision !== undefined &&
-			pass.stallTurns !== undefined &&
+			current &&
 			isGoalExecutionActive(state.status) &&
-			(state.progressRevision ?? 0) <= pass.progressRevision &&
-			state.stallTurns <= pass.stallTurns
+			(state.progressRevision ?? 0) <= (goal.progressRevision ?? 0) &&
+			state.stallTurns <= goal.stallTurns
 		) {
 			updated = applyGoalEvent(updated, { type: "no_progress", now });
 		}
 		this.saveState(updated, getGoalStateRevision(state));
 	}
 
-	/**
-	 * Begin one foreground execution for the submission holding the foreground, binding immediately or when it creates a
-	 * new goal. The execution belongs to that submission and ends exactly when it releases the foreground
-	 * ({@link endSubmissionExecution}), whatever its run's outcome; no caller ends it.
-	 */
+	/** The current submission may bind an existing goal now or adopt a new goal later. */
 	beginExecution(
 		goalId: string | undefined,
 		options: {
@@ -574,41 +544,33 @@ export class GoalSessionController {
 			provisionalTokenBudget?: number;
 			routedPrompt?: Pick<RoutedGoalContext, "content" | "timestamp">;
 		} = {},
-	): GoalExecutionLease | undefined {
+	): void {
 		if (this.executionLease) throw new Error("Goal execution attribution is already active");
 		const ownerEpoch = this.deps.getForegroundSubmissionEpoch();
 		if (ownerEpoch === undefined) throw new Error("Goal execution attribution needs a foreground submission");
+		const manager = this.deps.getSessionManager();
+		recoverGoalUsage(manager, manager, this.saveUsage);
 		const state = this.getState();
 		if (goalId) assertCurrentGoalObjective(goalObjectiveId(goalId), state);
-		if (goalId && state) assertGoalIdentityUnambiguous(this.deps.getSessionManager(), state);
-		if (goalId && (!state || !isGoalExecutionActive(state.status))) return undefined;
-		const lease: MutableGoalExecutionLease = {
+		if (goalId && state) assertGoalIdentityUnambiguous(manager, state);
+		if (goalId && (!state || !isGoalExecutionActive(state.status)))
+			throw new ObjectiveExecutionInterruptedError("goal_changed");
+		this.executionLease = {
 			ownerEpoch,
-			...(goalId ? { goalId } : {}),
-			...(goalId && options.routedPrompt
-				? { routedContext: Object.freeze({ goalId, ...options.routedPrompt }) }
-				: {}),
-			[goalExecutionLeaseMarker]: true,
+			goalId,
+			assertBranch: captureGoalBranch(this.deps),
+			onBranch: manager.captureBranchReturn(manager.getLeafId() ?? undefined),
+			routedContext: goalId && options.routedPrompt ? Object.freeze({ goalId, ...options.routedPrompt }) : undefined,
 			admittedWhileActive: false,
 			adoptNewGoal: options.adoptNewGoal === true,
-			...(options.adoptNewGoal && state ? { adoptionBaselineGoalId: state.goalId } : {}),
-			...(options.provisionalTokenBudget !== undefined
-				? { provisionalTokenBudget: options.provisionalTokenBudget }
-				: {}),
-			pendingTokens: 0,
-			pendingSpendUsd: 0,
+			adoptionBaselineGoalId: options.adoptNewGoal ? state?.goalId : undefined,
+			provisionalTokenBudget: options.provisionalTokenBudget,
+			pending: { tokens: 0, spendUsd: 0, wallClockMs: 0 },
 			lastAccountedAtMs: goalId || options.adoptNewGoal ? Date.now() : undefined,
 		};
-		this.executionLease = lease;
-		return lease;
 	}
 
-	/**
-	 * The foreground submission `epoch` is releasing the foreground: the execution it began ends, and the start
-	 * authority it ran under ends with it. The execution ends even when its final usage cannot be saved: that usage is
-	 * retained and charged with the goal's next save (see {@link unsavedUsage}), and the failure is reported, never
-	 * thrown.
-	 */
+	/** Release the foreground even if its final accounting write failed. */
 	endSubmissionExecution(epoch: number): void {
 		this.startAuthority = undefined;
 		const lease = this.executionLease;
@@ -625,25 +587,17 @@ export class GoalSessionController {
 		}
 	}
 
-	/** Keep what an ending lease could not save; a lease bound to no goal has nothing to charge it to. */
-	private retainUnsavedUsage(lease: MutableGoalExecutionLease, error: unknown, endedAtMs: number): void {
+	private retainUnsavedUsage(lease: GoalExecutionLease, error: unknown, endedAtMs: number): void {
 		const cause = error instanceof Error ? error.message : String(error);
-		const goalId = lease.goalId;
-		const wallClockMs = lease.lastAccountedAtMs === undefined ? 0 : Math.max(0, endedAtMs - lease.lastAccountedAtMs);
-		// The usage itself may already be saved (a budget stop after the save failed): then nothing is retained.
-		if (goalId === undefined || (lease.pendingTokens === 0 && lease.pendingSpendUsd === 0 && wallClockMs === 0)) {
+		const { goalId, onBranch, pending: usage } = lease;
+		usage.wallClockMs += Math.max(0, endedAtMs - (lease.lastAccountedAtMs ?? endedAtMs));
+		if (!goalId || !(usage.tokens || usage.spendUsd || usage.wallClockMs)) {
 			this.deps.emitWarning(`Goal execution could not end cleanly: ${cause}`);
 			return;
 		}
-		const carried = this.unsavedUsage.get(goalId);
-		const usage = {
-			tokens: (carried?.tokens ?? 0) + lease.pendingTokens,
-			spendUsd: (carried?.spendUsd ?? 0) + lease.pendingSpendUsd,
-			wallClockMs: (carried?.wallClockMs ?? 0) + wallClockMs,
-		};
-		this.unsavedUsage.set(goalId, usage);
+		retainGoalUsage(this.deps.getSessionManager(), { goalId, onBranch, usage });
 		this.deps.emitWarning(
-			`Goal usage for '${goalId}' could not be saved (${cause}); ${usage.tokens} tokens, $${usage.spendUsd.toFixed(6)} spend and ${usage.wallClockMs} ms are retained and charged with the goal's next save.`,
+			`Goal usage for '${goalId}' could not be saved (${cause}). Retained ${usage.tokens} tokens, $${usage.spendUsd.toFixed(6)} and ${usage.wallClockMs} ms on its original branch.`,
 		);
 	}
 
@@ -695,68 +649,45 @@ export class GoalSessionController {
 	recordExecutionUsage(message: AssistantMessage): void {
 		const lease = this.executionLease;
 		if (!lease) return;
-		const tokens = budgetedTokens({
+		if (!lease.goalId && !lease.adoptNewGoal) return;
+		lease.pending.tokens += budgetedTokens({
 			inputTokens: Math.max(0, message.usage.input),
 			outputTokens: Math.max(0, message.usage.output),
 			cacheReadTokens: Math.max(0, message.usage.cacheRead),
 			cacheWriteTokens: Math.max(0, message.usage.cacheWrite),
 			totalTokens: Math.max(0, message.usage.totalTokens),
 		});
-		const spendUsd = Math.max(0, message.usage.cost.total);
+		lease.pending.spendUsd += Math.max(0, message.usage.cost.total);
 		const state = this.resolveExecutionState(lease);
-		if (!state) {
-			if (lease.goalId === undefined && !lease.adoptNewGoal) return;
-			lease.pendingTokens += tokens;
-			lease.pendingSpendUsd += spendUsd;
-			return;
-		}
-		this.chargeExecutionUsage(lease, state, tokens + lease.pendingTokens, spendUsd + lease.pendingSpendUsd);
+		if (state) this.chargeExecutionUsage(lease, state);
 	}
 
-	private chargeExecutionUsage(
-		lease: MutableGoalExecutionLease,
-		state: GoalState,
-		tokens: number,
-		spendUsd: number,
-	): void {
-		const observedAtMs = Date.now();
-		const accountedAtMs = Math.max(lease.lastAccountedAtMs ?? observedAtMs, observedAtMs);
-		this.dropUnchargeableUsage(state.goalId);
-		// An earlier lease's retained usage rides on this save: both are charged together or neither is.
-		const carried = this.unsavedUsage.get(state.goalId);
-		const updated = applyGoalEvent(state, {
-			type: "record_continuation_budget",
-			turns: 0,
-			wallClockMs: accountedAtMs - (lease.lastAccountedAtMs ?? accountedAtMs) + (carried?.wallClockMs ?? 0),
-			tokens: tokens + (carried?.tokens ?? 0),
-			spendUsd: spendUsd + (carried?.spendUsd ?? 0),
-			now: new Date().toISOString(),
-		});
-		this.saveState(updated, getGoalStateRevision(state));
-		this.unsavedUsage.delete(state.goalId);
-		lease.lastAccountedAtMs = accountedAtMs;
-		lease.pendingTokens = 0;
-		lease.pendingSpendUsd = 0;
-		if (
-			isGoalExecutionActive(updated.status) &&
-			updated.tokenBudget !== undefined &&
-			(updated.tokensUsed ?? 0) >= updated.tokenBudget
-		) {
-			this.markBudgetLimited(
-				`token budget exhausted (${updated.tokensUsed ?? 0}/${updated.tokenBudget}) during goal execution`,
-			);
-		}
-	}
+	private readonly saveUsage = (next: GoalState, previous: GoalState) =>
+		this.saveState(next, getGoalStateRevision(previous));
 
-	/** Retained usage of a goal that is no longer the session's goal can never be charged: report it as dropped. */
-	private dropUnchargeableUsage(currentGoalId: string): void {
-		for (const [goalId, usage] of [...this.unsavedUsage]) {
-			if (goalId === currentGoalId) continue;
-			this.unsavedUsage.delete(goalId);
-			this.deps.emitWarning(
-				`Goal usage retained for '${goalId}' was dropped: the goal is no longer the session's goal; ${usage.tokens} tokens, $${usage.spendUsd.toFixed(6)} spend and ${usage.wallClockMs} ms were never charged.`,
-			);
+	private chargeExecutionUsage(lease: GoalExecutionLease, state: GoalState): void {
+		const now = Date.now();
+		const started = lease.lastAccountedAtMs ?? now;
+		const accounted = Math.max(now, started);
+		const usage = { ...lease.pending, wallClockMs: lease.pending.wallClockMs + (accounted - started) };
+		const manager = this.deps.getSessionManager();
+		const result = postGoalUsage(manager, state, usage, this.saveUsage);
+		lease.lastAccountedAtMs = accounted;
+		lease.pending = { tokens: 0, spendUsd: 0, wallClockMs: 0 };
+		if (!result.ok) {
+			if (result.error instanceof SessionAppendUncertainError) {
+				retainGoalUsage(manager, {
+					goalId: state.goalId,
+					onBranch: lease.onBranch,
+					usage,
+					uncertain: result.error,
+				});
+				this.deps.emitWarning("Goal usage write is uncertain. Reopen the session before retrying.");
+			}
+			throw result.error;
 		}
+		const exhausted = goalBudgetExhaustion(result.state);
+		if (exhausted) this.markBudgetLimited(`${exhausted} during goal execution`);
 	}
 
 	markProtocolFailureBlocked(errorMessage: string): boolean {
@@ -780,16 +711,7 @@ export class GoalSessionController {
 		return { tokenBudget: this.startAuthority?.tokenBudget ?? null, ...(ownerSourceId ? { ownerSourceId } : {}) };
 	}
 
-	/**
-	 * True once the currently held execution lease's goal has crossed into `budget_limited` — set
-	 * synchronously by `chargeExecutionUsage` as soon as a just-charged response crosses the ceiling.
-	 * Wired to the agent's `shouldStopAfterTurn` hook so a mid-turn budget stop ends the loop
-	 * gracefully BEFORE the next provider request is even planned, instead of only being caught by
-	 * `admitProviderRequest`'s throw — which still exists as the backstop for a fresh turn or an
-	 * external admission starting against an already budget_limited goal, but would otherwise also
-	 * fire for a request this same lease was already mid-flight for, surfacing a synthetic error
-	 * message where a clean turn end belongs.
-	 */
+	/** Stop cleanly at the turn boundary before planning another request. Admission guards fresh turns. */
 	hasExecutionLeaseCrossedBudgetLimit(): boolean {
 		const lease = this.executionLease;
 		if (!lease) return false;
@@ -831,7 +753,7 @@ export class GoalSessionController {
 		lease.admittedWhileActive = true;
 		const tokenBudget = state?.tokenBudget ?? lease.provisionalTokenBudget;
 		if (tokenBudget === undefined) return undefined;
-		const tokensUsed = state?.tokensUsed ?? lease.pendingTokens;
+		const tokensUsed = state?.tokensUsed ?? lease.pending.tokens;
 		const remaining = Math.max(0, tokenBudget - tokensUsed);
 		if (remaining < MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS) {
 			// Below the floor, remaining is too small to hand to the provider as an output cap without
@@ -850,7 +772,8 @@ export class GoalSessionController {
 		return remaining;
 	}
 
-	private resolveExecutionState(lease: MutableGoalExecutionLease): GoalState | undefined {
+	private resolveExecutionState(lease: GoalExecutionLease): GoalState | undefined {
+		lease.assertBranch();
 		const state = this.getState();
 		if (!state) return undefined;
 		if (lease.goalId === state.goalId) return state;
@@ -860,8 +783,9 @@ export class GoalSessionController {
 		return state;
 	}
 
-	private flushPendingExecutionUsage(lease: MutableGoalExecutionLease, includeTime = false): void {
-		const hasPendingUsage = lease.pendingTokens !== 0 || lease.pendingSpendUsd !== 0;
+	private flushPendingExecutionUsage(lease: GoalExecutionLease, includeTime = false): void {
+		const hasPendingUsage =
+			lease.pending.tokens !== 0 || lease.pending.spendUsd !== 0 || lease.pending.wallClockMs !== 0;
 		// Admission may flush new usage once, but elapsed time alone cannot mutate the request
 		// snapshot on every retry. Time commits at response/end boundaries instead.
 		if (
@@ -874,21 +798,17 @@ export class GoalSessionController {
 			// Keep explicitly owned pre-goal usage across admission checks. If no goal is ever
 			// created, ending the lease discards that unattached buffer with the lease itself.
 			if (lease.goalId === undefined) return;
-			// A lease that WAS bound to a real goal but can no longer resolve it is a genuine loss of
-			// buffered spend; fail loudly instead of silently discarding it (matches the cursor-based
-			// accounting this replaced, which stopped the goal on `goal_usage_cursor_lost`). The stop is
-			// scoped to the lease's own goal: a goal that replaced it never inherits that failure.
+			// Report lost usage against its original goal. A replacement must never inherit the failure.
 			if (hasPendingUsage) {
 				this.deps.emitWarning(
-					`Goal usage cursor is no longer resolvable for '${lease.goalId}'; ${lease.pendingTokens} pending tokens and $${lease.pendingSpendUsd.toFixed(6)} pending spend could not be attributed and were dropped.`,
+					`Goal usage cursor is no longer resolvable for '${lease.goalId}'; ${lease.pending.tokens} pending tokens and $${lease.pending.spendUsd.toFixed(6)} pending spend could not be attributed and were dropped.`,
 				);
 				this.recordContinuationFailure(new Error("goal_usage_cursor_lost"), lease.goalId);
 			}
-			lease.pendingTokens = 0;
-			lease.pendingSpendUsd = 0;
+			lease.pending = { tokens: 0, spendUsd: 0, wallClockMs: 0 };
 			return;
 		}
-		this.chargeExecutionUsage(lease, state, lease.pendingTokens, lease.pendingSpendUsd);
+		this.chargeExecutionUsage(lease, state);
 	}
 
 	markToolUnavailable(): void {
@@ -899,17 +819,8 @@ export class GoalSessionController {
 	}
 
 	recoverFromHarnessGuard(info: AgentRunawayStopInfo): GoalGuardRecovery {
-		// The blocked reason is the guard's durable identity: it is what the consumed-signature
-		// collection stores and compares. It therefore names the guard and the signature only. The
-		// repeat count varies between stops of the same loop (a later stop trips at a different
-		// threshold) and would turn one loop into "distinct" signatures; it stays in the runaway_stop
-		// record and the warning (agent-session-guards.ts), not in the identity.
+		// The durable signature must survive restarts and changes in the repeat count.
 		const reason = formatRunawayGoalReason(info);
-		// One automatic resume per guard signature. A second identical stop means the recovery cue
-		// did not change the model's behavior; resuming again bought a runaway text loop live. The
-		// goal stays blocked with the reason until the owner prompts, which resumes system blocks.
-		// The durable consumed-signature collection (goal-state.ts) is the single authority: it
-		// survives event truncation and restart, and alternating signatures cannot re-earn a resume.
 		const alreadyResumedForSignature =
 			info.reason !== "provider_turn_limit" && (this.getState()?.consumedRunawaySignatures ?? []).includes(reason);
 		if (!this.stopActiveGoal("blocked", reason)) return "no_goal";
@@ -943,7 +854,7 @@ export class GoalSessionController {
 		return goalAutoContinueModelNote(this.deps.getAutoContinueHold?.());
 	}
 
-	private async evaluateShadowRoute(legacyAction: string): Promise<void> {
+	private evaluateShadowRoute(legacyAction: string): Promise<void> | undefined {
 		const objectiveController = this.deps.getObjectiveExecutionController?.();
 		const mode = this.deps.getExecutionLoopMode?.() ?? objectiveController?.getMode() ?? "legacy_goal";
 		if (mode !== "objective_shadow" || !objectiveController) return;
@@ -951,35 +862,18 @@ export class GoalSessionController {
 		const state = this.getState();
 		if (!state?.goalId) return;
 
-		try {
-			await objectiveController.evaluateRouteOnce(goalObjectiveId(state.goalId), {
-				legacyActionHint: legacyAction,
-			});
-		} catch {
-			// Shadow evaluation must never fail or interfere with the active execution loop
-		}
+		// A shadow observation cannot decide or block this turn.
+		return objectiveController
+			.evaluateRouteOnce(goalObjectiveId(state.goalId), { legacyActionHint: legacyAction })
+			.then(
+				() => undefined,
+				() => undefined,
+			);
 	}
 
-	/**
-	 * The root model as System One's executor: one foreground turn carrying the route's brief. The
-	 * outcome is read from the transcript exactly as the legacy continuation reads it; an owner
-	 * interruption and a provider failure are thrown so the objective loop stops instead of routing
-	 * again over a turn that did not happen.
-	 */
+	/** The session's foreground executor for routed work. */
 	objectiveRootExecutor(): NonNullable<ObjectiveExecutionControllerDeps["rootExecutor"]> {
-		return goalObjectiveRootExecutor(
-			this.deps,
-			this.executionCustody,
-			() => this.getState(),
-			(turn) => {
-				if (this.executionLease) this.executionLease.foreground = turn;
-				this.primaryRootTurns++;
-			},
-			(outcome, completed, endedEmpty) => {
-				this.lastPrimaryTurn = { outcome, endedEmpty };
-				this.completedRootGoal = completed;
-			},
-		);
+		return this.turns.executor;
 	}
 
 	/** The objective controller with this session's executors bound once; undefined outside primary mode. */
@@ -1037,7 +931,7 @@ export class GoalSessionController {
 
 	continueOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
 		return this.withPrimaryOrLegacy(
-			(controller) => this.continuePrimaryOnce(controller, options),
+			async (controller) => (await this.runPrimaryCycle(controller, options)).result,
 			() => this.continueLegacyOnce(options),
 		);
 	}
@@ -1053,24 +947,11 @@ export class GoalSessionController {
 		return { submitted: false, snapshot };
 	}
 
-	/**
-	 * One System One cycle: the route is evaluated and executed (a root turn, a worker, a wait, the
-	 * completion check), then the goal follows any terminal. `submitted` says whether a root turn ran.
-	 */
-	private async continuePrimaryOnce(
-		controller: ObjectiveExecutionController,
-		options: GoalContinuationOnceOptions,
-	): Promise<GoalContinuationOnceResult> {
-		return (await this.runPrimaryCycle(controller, options)).result;
-	}
-
-	/**
-	 * The cycle behind `continuePrimaryOnce`, also telling the loop whether the session was disposed
-	 * under it. Disposal is neither a failure nor a terminal: nothing is recorded, saved or scheduled.
-	 */
+	/** One route may submit a root turn, dispatch a worker, wait, or settle without running a model. */
 	private async runPrimaryCycle(
 		controller: ObjectiveExecutionController,
 		options: GoalContinuationOnceOptions,
+		beforeSnapshot?: GoalRuntimeSnapshot,
 	): Promise<{ result: GoalContinuationOnceResult; disposed: boolean }> {
 		const state = this.getState();
 		const snapshot = () => this.getRuntimeSnapshot({ maxStallTurns: options.maxStallTurns });
@@ -1080,150 +961,92 @@ export class GoalSessionController {
 			await controller.evaluateRouteOnce(goalObjectiveId(state.goalId));
 			return { result: { submitted: false, snapshot: snapshot() }, disposed: false };
 		}
-		const admission = snapshot();
+		const admission = beforeSnapshot ?? snapshot();
 		if (parkExhaustedExecutor(this.terminalPort(() => admission)))
 			return { result: { submitted: false, snapshot: snapshot() }, disposed: false };
 		if (!state || !isGoalExecutionActive(state.status) || admission.continuation.action === "waiting")
 			return { result: { submitted: false, snapshot: admission }, disposed: false };
-		const before = this.primaryRootTurns;
+		const objectiveId = goalObjectiveId(state.goalId);
+		const signal = this.executionCustody.signalFor(objectiveId, state);
+		const pass = await this.runPass(state, () => controller.runCycles(objectiveId, 1, signal));
+		const { turn } = pass;
+		const submitted = turn !== undefined;
 		try {
-			return {
-				result: await this.continuePrimaryCycle(controller, state, before, snapshot),
-				disposed: false,
-			};
-		} catch (error) {
-			if (!(error instanceof ObjectiveExecutionInterruptedError)) throw error;
-			const submitted = this.primaryRootTurns > before;
-			const reported = this.completedRootGoal && sameGoalExecution(this.completedRootGoal, this.getState());
+			if ("error" in pass && pass.error instanceof ObjectiveExecutionInterruptedError) throw pass.error;
+			signal?.throwIfAborted();
+			if (!sameGoalExecution(state, this.getState())) throw new ObjectiveExecutionInterruptedError("goal_changed");
+			if ("error" in pass) throw pass.error;
+			const terminal = pass.value;
+			const restart =
+				terminal && (await settleObjectiveTerminal(this.terminalPort(snapshot), terminal, state.goalId, signal));
 			return {
 				result: {
 					submitted,
 					snapshot: snapshot(),
-					...(submitted ? { turnOutcome: reported ? ("completed" as const) : ("interrupted" as const) } : {}),
+					...(restart ? { continuationRestartScheduled: true } : {}),
+					...(turn ? { turnOutcome: turn.result?.outcome ?? "completed" } : {}),
+					...(turn?.result?.endedEmpty ? { endedEmpty: true } : {}),
 				},
-				disposed: error.reason === "session_disposed",
-			};
-		}
-	}
-
-	private async continuePrimaryCycle(
-		controller: ObjectiveExecutionController,
-		beforeGoal: GoalState,
-		before: number,
-		snapshot: () => GoalRuntimeSnapshot,
-	): Promise<GoalContinuationOnceResult> {
-		try {
-			const objectiveId = goalObjectiveId(beforeGoal.goalId);
-			const signal = this.executionCustody.signalFor(objectiveId, beforeGoal);
-			const terminal = await controller.runCycles(objectiveId, 1, signal);
-			if (terminal) signal?.throwIfAborted();
-			const submitted = this.primaryRootTurns > before;
-			const turnOutcome = this.lastPrimaryTurn?.outcome ?? "completed";
-			const endedEmpty = this.lastPrimaryTurn?.endedEmpty === true;
-			if (submitted) {
-				this.recordContinuationPass(submittedGoalTurn(beforeGoal, turnOutcome));
-			}
-			const continuationRestartScheduled = terminal
-				? await settleObjectiveTerminal(this.terminalPort(snapshot), terminal, beforeGoal.goalId, signal)
-				: false;
-			return {
-				submitted,
-				snapshot: snapshot(),
-				...(continuationRestartScheduled ? { continuationRestartScheduled: true } : {}),
-				...(submitted ? { turnOutcome } : {}),
-				...(submitted && endedEmpty ? { endedEmpty: true } : {}),
+				disposed: false,
 			};
 		} catch (error) {
-			// A pass whose run was not admitted (the foreground lease, which the auto-continuation owner waits for, or the host's
-			// refusal, which its host takes up again) ran no turn: recording it here would block the goal before that retry.
-			if (isContinuationNotAdmitted(error) || error instanceof ObjectiveExecutionInterruptedError) throw error;
-			if (!sameGoalExecution(beforeGoal, this.getState()))
-				throw new ObjectiveExecutionInterruptedError("goal_changed");
-			if (error instanceof ObjectiveRootTurnInterruptedError) {
-				this.recordContinuationPass(submittedGoalTurn(beforeGoal, "interrupted"));
-				return { submitted: true, snapshot: snapshot(), turnOutcome: "interrupted" };
+			if (error instanceof ObjectiveExecutionInterruptedError) {
+				const reported = turn?.completedGoal && sameGoalExecution(turn.completedGoal, this.getState());
+				return {
+					result: {
+						submitted,
+						snapshot: snapshot(),
+						...(submitted ? { turnOutcome: reported ? "completed" : "interrupted" } : {}),
+					},
+					disposed: error.reason === "session_disposed",
+				};
 			}
-			if (error instanceof ObjectiveRootTurnErroredError) {
-				this.recordContinuationPass(submittedGoalTurn(beforeGoal, "errored"));
-				this.recordContinuationFailure(error, beforeGoal.goalId);
-				return { submitted: true, snapshot: snapshot(), turnOutcome: "errored", turnError: error.message };
-			}
-			if (this.primaryRootTurns > before) {
-				this.recordContinuationPass(submittedGoalTurn(beforeGoal, this.lastPrimaryTurn?.outcome ?? "errored"));
-			}
-			this.recordContinuationFailure(error, beforeGoal.goalId);
+			if (isContinuationNotAdmitted(error) || error instanceof GoalBudgetExhaustedError) throw error;
+			if (error instanceof ObjectiveRootTurnInterruptedError)
+				return { result: { submitted, snapshot: snapshot(), turnOutcome: "interrupted" }, disposed: false };
+			this.recordContinuationFailure(error, state);
+			if (error instanceof ObjectiveRootTurnErroredError)
+				return {
+					result: { submitted, snapshot: snapshot(), turnOutcome: "errored", turnError: error.message },
+					disposed: false,
+				};
 			throw error;
 		}
 	}
 
 	continueLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
 		return this.withPrimaryOrLegacy(
-			(controller) => this.continuePrimaryLoop(controller, options),
-			() => {
-				this.reopenUnsupportedCompletion();
-				return this.loop.continueGoalLoop(options);
+			(controller) => {
+				let idleCycles = 0;
+				return this.loop.continueGoalLoop(options, async (before) => {
+					const goal = before.goalState;
+					// An unsupported completion reopens on the first cycle and does work on the next.
+					if (!goal || (!isGoalExecutionActive(goal.status) && getGoalCompletionRefusal(goal) === undefined))
+						return { submitted: false, snapshot: before, stopReason: "continuation_not_allowed" };
+					const revision = this.deps.runtimeFacts().taskRuntime?.lastOrdinal;
+					const { result, disposed } = await this.runPrimaryCycle(controller, options, before);
+					if (disposed) return { ...result, stopReason: "session_disposed" };
+					const after = result.snapshot.goalState;
+					if (!after || !sameGoalInstance(goal, after) || !isGoalExecutionActive(after.status))
+						return { ...result, stopReason: "continuation_not_allowed" };
+					const route = controller.getLastRoute()?.route;
+					if (
+						route === "wait_for_worker" ||
+						route === "wait_for_tool" ||
+						result.snapshot.continuation.action === "waiting"
+					)
+						return { ...result, stopReason: "worker_in_flight" };
+					const moved = result.submitted || this.deps.runtimeFacts().taskRuntime?.lastOrdinal !== revision;
+					idleCycles = moved ? 0 : idleCycles + 1;
+					if (idleCycles < 2) return result;
+					this.deps.emitWarning(
+						`System One routed ${route ?? "nothing"} twice without any execution; stopping this continuation pass.`,
+					);
+					return { ...result, stopReason: "continuation_not_allowed" };
+				});
 			},
+			() => this.loop.continueGoalLoop(options),
 		);
-	}
-
-	/** Cycles until a terminal, a wait, the turn or wall-clock limit, or a cycle that moved nothing. */
-	private async continuePrimaryLoop(
-		controller: ObjectiveExecutionController,
-		options: GoalContinuationLoopOptions,
-	): Promise<GoalContinuationLoopResult> {
-		const now = options.now ?? Date.now;
-		const startedAt = now();
-		const maxWallClockMs =
-			typeof options.maxWallClockMinutes === "number" && options.maxWallClockMinutes > 0
-				? options.maxWallClockMinutes * 60_000
-				: undefined;
-		let turnsSubmitted = 0;
-		let idleCycles = 0;
-		const emptyPasses = createEmptyPassRunawayTracker(this.deps.onEmptyContinuationRunaway);
-		const stop = (stopReason: GoalContinuationLoopResult["stopReason"]): GoalContinuationLoopResult => ({
-			turnsSubmitted,
-			stopReason,
-			finalSnapshot: this.getRuntimeSnapshot({ maxStallTurns: options.maxStallTurns }),
-		});
-		while (true) {
-			if (this.deps.hasActiveSelfCompaction?.()) return stop("continuation_not_allowed");
-			if (options.maxTurns > 0 && turnsSubmitted >= options.maxTurns) return stop("max_turns_reached");
-			if (maxWallClockMs !== undefined && now() - startedAt >= maxWallClockMs)
-				return stop("wall_clock_budget_reached");
-			const state = this.getState();
-			// An unsupported completion is not a settled goal: the cycle below reopens it first.
-			if (!state || (!isGoalExecutionActive(state.status) && getGoalCompletionRefusal(state) === undefined))
-				return stop("continuation_not_allowed");
-			const revisionBefore = this.deps.runtimeFacts().taskRuntime?.lastOrdinal;
-			const { result: once, disposed } = await this.runPrimaryCycle(controller, options);
-			if (disposed) return stop("session_disposed");
-			if (once.turnOutcome === "interrupted") return stop("turn_interrupted");
-			if (once.turnOutcome === "errored") return stop("turn_errored");
-			if (once.submitted) turnsSubmitted++;
-			if (once.continuationRestartScheduled) return stop("continuation_not_allowed");
-			const after = this.getState();
-			if (!after || !isGoalExecutionActive(after.status))
-				return stop(after?.status === "budget_limited" ? "goal_budget_exhausted" : "continuation_not_allowed");
-			if (once.submitted && emptyPasses.record(once.endedEmpty === true)) {
-				const recovered = this.getState();
-				if (!recovered || !isGoalExecutionActive(recovered.status)) return stop("continuation_not_allowed");
-			}
-			const route = controller.getLastRoute();
-			if (
-				route?.route === "wait_for_worker" ||
-				route?.route === "wait_for_tool" ||
-				once.snapshot.continuation.action === "waiting"
-			)
-				return stop("worker_in_flight");
-			const moved = once.submitted || this.deps.runtimeFacts().taskRuntime?.lastOrdinal !== revisionBefore;
-			idleCycles = moved ? 0 : idleCycles + 1;
-			if (idleCycles >= 2) {
-				this.deps.emitWarning(
-					`System One routed ${route?.route ?? "nothing"} twice without any execution; stopping this continuation pass.`,
-				);
-				return stop("continuation_not_allowed");
-			}
-		}
 	}
 
 	restoreAfterResume(settings: GoalRuntimeSnapshotSettings): boolean {
@@ -1241,10 +1064,12 @@ export class GoalSessionController {
 		return resumedGoalId !== undefined;
 	}
 
-	/** `goalId` names the goal whose work failed. A failure never stops a goal that replaced it. */
-	private recordContinuationFailure(error: unknown, goalId: string): void {
+	/** A lost usage cursor belongs to the whole goal. A turn failure belongs only to the execution that admitted it. */
+	private recordContinuationFailure(error: unknown, expected: GoalState | string): void {
 		const state = this.getState();
-		if (!state || !isGoalExecutionActive(state.status) || state.goalId !== goalId) return;
+		if (!state || !isGoalExecutionActive(state.status)) return;
+		const { goalId } = state;
+		if (typeof expected === "string" ? expected !== goalId : !sameGoalExecution(expected, state)) return;
 		const message = error instanceof Error ? error.message : String(error);
 		const model = this.deps.getModel();
 		const classified = classifyFailure({ message, provider: model?.provider });
@@ -1264,18 +1089,13 @@ export class GoalSessionController {
 
 		if (!this.stopActiveGoal("blocked", reason, refusedBy)) return;
 
-		// Background work running for this goal: a classified recoverable stop (a bounded guard or a
-		// transient provider failure within its streak allowance) resumes in place so that work (a
-		// worker, a tool task, a bound watch's wait) ends against an active goal. Any other reason (auth, unknown, unsupported model) stays
-		// blocked for the owner, whose next prompt resumes a system stop: unclassified failures never
-		// retry automatically.
+		// Active workers need the goal to resume in place. The resume policy still rejects permanent failures.
 		if (inFlight) {
 			this.resumeSystemBlockedGoal();
 			return;
 		}
 
-		// Watchdog ceiling: allow exactly one automatic resume per transient failure streak.
-		// A repeated failure without intervening trusted progress stays blocked and requires operator assistance.
+		// Trusted progress resets the single retry allowed per streak.
 		if (isTransient && currentStreak < 1 && this.resumeSystemBlockedGoal() !== undefined) {
 			this.deps.scheduleGoalAutoContinueFromIdle();
 		}

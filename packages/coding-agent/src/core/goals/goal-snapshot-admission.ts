@@ -3,6 +3,7 @@ import type { SessionManager } from "../../kernel/node.ts";
 import type {
 	GoalCompletionPresentation,
 	GoalExecutionCustody,
+	GoalForegroundTurn,
 } from "../objective-execution/current-objective-execution.ts";
 import { goalObjectiveId } from "../orchestration/goal-objective-id.ts";
 import { getGoalStateRevision, matchesGoalStateRevision } from "./goal-lifecycle.ts";
@@ -60,6 +61,7 @@ export function saveSessionGoal(
 	custody: GoalExecutionCustody,
 	deps: Pick<GoalSessionControllerDeps, "hasDurableGoalObjective" | "runtimeFacts">,
 	presentation?: GoalCompletionPresentation,
+	author?: GoalForegroundTurn,
 ) {
 	if (presentation) custody.assertCompleting(presentation, previous, state);
 	return writeWithCustody(
@@ -71,15 +73,16 @@ export function saveSessionGoal(
 					deps.hasDurableGoalObjective?.(id) ??
 					Boolean(deps.runtimeFacts().taskRuntime?.objectives[goalObjectiveId(id)]),
 			}),
-		presentation
+		presentation || (author && state.executionEpoch !== previous?.executionEpoch)
 			? (entryId, current) => {
 					if (
 						!current ||
 						manager.getLatestCustomEntryOnBranch(GOAL_STATE_CUSTOM_TYPE)?.id !== entryId ||
 						!matchesGoalStateRevision(current, getGoalStateRevision(state))
 					)
-						throw new Error("Could not confirm the completed goal journal entry on the admitted branch.");
-					custody.published(presentation, previous, current);
+						throw new Error("Could not confirm the goal journal entry on the admitted branch.");
+					if (presentation) custody.published(presentation, previous, current);
+					else if (author && previous) custody.requirementPublished(author, previous, current);
 				}
 			: undefined,
 	);

@@ -1,10 +1,20 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { expect, it } from "vitest";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
-import { estimateTokensFromText } from "../src/core/context/context-item.ts";
 import { planPromptPolicy } from "../src/core/context/context-prompt-policy.ts";
+import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
+import { createSqlitePathAliasStore, openPathAliasStoreReadOnly } from "../src/core/context/sqlite-runtime-index.ts";
+import { estimateStringTokens, estimateTokens } from "../src/kernel/compaction/compaction.ts";
+import {
+	charsWithinEstimatedTokens,
+	estimateTokensFromChars,
+	TokenBudget,
+} from "../src/kernel/compaction/token-budget.ts";
 import { createVersionedMessageHistory, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 
 function tool(id: string, text: string, artifactId?: string): ToolResultMessage {
@@ -19,6 +29,31 @@ function tool(id: string, text: string, artifactId?: string): ToolResultMessage 
 	};
 }
 
+it("uses one uncalibrated estimate across context, compaction and the first request", () => {
+	const budget = new TokenBudget();
+	for (const [length, tokens] of [
+		[0, 0],
+		[1, 1],
+		[4, 1],
+		[5, 2],
+		[4097, 1025],
+	]) {
+		const text = "x".repeat(length);
+		expect(estimateStringTokens(text)).toBe(tokens);
+		expect(estimateTokens({ role: "user", content: text, timestamp: 0 })).toBe(tokens);
+		expect(estimateTokens(tool("input", text))).toBe(tokens);
+		expect(budget.estimateDelta(length)).toBe(tokens);
+		expect(charsWithinEstimatedTokens(tokens)).toBe(tokens * 4);
+	}
+	const image = tool("image", "hello");
+	image.content.push({ type: "image", mimeType: "image/png", data: "AA==" });
+	expect(estimateTokens(image)).toBe(1202);
+	budget.anchor(10, 30);
+	expect(budget.estimateDelta(30)).toBe(10);
+	expect(estimateTokensFromChars(30)).toBe(8);
+	expect(estimateTokensFromChars(-4)).toBe(0);
+});
+
 it("measures exactly the newline-joined tool text across Unicode, empty and non-text blocks", () => {
 	const source = tool("joined", "λ");
 	source.content.push(
@@ -32,7 +67,7 @@ it("measures exactly the newline-joined tool text across Unicode, empty and non-
 	source.content.length = 0;
 	expect(report.items[0].item).toMatchObject({
 		byteEstimate: Buffer.byteLength(expected),
-		tokenEstimate: estimateTokensFromText(expected),
+		tokenEstimate: 2,
 	});
 });
 
@@ -53,6 +88,38 @@ it("keeps delayed reports equal to their full recompute across append, rewrite, 
 	audit.clear();
 	for (const { report, expected } of [first, second, edited, truncated]) {
 		expect(report.items).toEqual(expected);
+	}
+});
+
+it("distinguishes storage from retrieval for raw, partial and fully saved tool output", () => {
+	const artifactStore = createInMemoryArtifactStore();
+	const { ref } = artifactStore.write({
+		kind: "tool_output",
+		content: "archived",
+		createdAtTurn: 1,
+		reproducible: true,
+	});
+	const partial = tool("partial", "two outputs", ref.id);
+	partial.details = { artifactIds: [ref.id, "absent"] };
+	const inputs = [tool("raw", "transcript only"), partial, tool("saved", "one output", ref.id)];
+	for (const store of [undefined, artifactStore]) {
+		const audit = runContextAudit(inputs, {
+			turnIndex: 2,
+			artifactStore: store,
+			sessionEntryIdForToolCallId: (id) => id,
+		});
+		const policy = planPromptPolicy(audit);
+		expect(policy.items).toHaveLength(inputs.length);
+		for (const item of policy.items) {
+			const retrievable = store !== undefined && item.toolCallId === "saved";
+			expect(item.hasAvailableRetrievalPath).toBe(retrievable);
+			expect(item.hardConstraints).toEqual({
+				keepRaw: [],
+				summarize: [],
+				packToArtifact: store ? [] : ["missing_retrieval_path"],
+				dropFromPrompt: retrievable ? [] : ["missing_retrieval_path"],
+			});
+		}
 	}
 });
 
@@ -159,4 +226,44 @@ it("captures one metadata batch for retained and transient tool results and isol
 	expect(work.auditRowsMaterialized).toBe(0);
 	expect(report.items.map(({ item }) => item.createdAtTurn)).toEqual([1, 1, 1]);
 	expect(missing.items[0].item.primaryRef).toBeUndefined();
+});
+
+it("keeps older index rows when aliases are reopened and never creates a missing export database", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-alias-"));
+	try {
+		const options = { databasePath: join(dir, "runtime.sqlite") };
+		expect(openPathAliasStoreReadOnly(options)).toBeUndefined();
+		expect(existsSync(options.databasePath)).toBe(false);
+		const legacy = openSqliteDatabase(options);
+		try {
+			legacy.exec(
+				"CREATE TABLE policy_score_cache(cache_key TEXT PRIMARY KEY); INSERT INTO policy_score_cache VALUES ('prior'); PRAGMA user_version = 2",
+			);
+		} finally {
+			legacy[Symbol.dispose]();
+		}
+		const row = { fullPath: "/workspace/a", aliasId: "a", createdAtTurn: 42 };
+		const writer = createSqlitePathAliasStore(options);
+		try {
+			writer.upsertMany([row, row]);
+			writer.setMeta("fixture", "preserved");
+		} finally {
+			writer.close();
+		}
+		const reader = openPathAliasStoreReadOnly(options);
+		try {
+			expect(reader?.list()).toEqual([row]);
+			expect(reader?.getMeta("fixture")).toBe("preserved");
+		} finally {
+			reader?.close();
+		}
+		const db = openSqliteDatabase({ ...options, readOnly: true });
+		try {
+			expect(db.prepare("SELECT cache_key FROM policy_score_cache").get()?.cache_key).toBe("prior");
+		} finally {
+			db[Symbol.dispose]();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

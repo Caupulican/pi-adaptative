@@ -759,13 +759,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 					(field) => field === "kind" || field === "dependsOnTaskIds" || field === "newTask",
 				)
 			) {
-				const dependsOnTaskIds = normalizeWorkerAgentDependencyTaskIds(taskRecord.dependsOnTaskIds);
-				const newTask = normalizeWorkerAgentNewTaskCorrelation(taskRecord.newTask);
-				task = {
-					kind: "agent_turn",
-					...(dependsOnTaskIds.length > 0 ? { dependsOnTaskIds } : {}),
-					...(newTask ? { newTask } : {}),
-				};
+				task = normalizeAgentTurnTask(taskRecord.dependsOnTaskIds, taskRecord.newTask);
 			} else if (
 				taskRecord.kind === "host_event" &&
 				Object.keys(taskRecord).every((field) => field === "kind" || field === "binding")
@@ -1114,6 +1108,20 @@ export function normalizeWorkerAgentDependencyTaskIds(value: unknown): readonly 
 	});
 }
 
+/** The same bounded turn identity is stored, replayed and compared after restart. An empty declaration is new work. */
+export function normalizeAgentTurnTask(
+	dependencies: unknown,
+	correlation: unknown,
+): Extract<WorkerAgentTaskMetadata, { kind: "agent_turn" }> {
+	const dependsOnTaskIds = normalizeWorkerAgentDependencyTaskIds(dependencies);
+	const newTask = normalizeWorkerAgentNewTaskCorrelation(correlation);
+	return {
+		kind: "agent_turn",
+		...(dependsOnTaskIds.length > 0 ? { dependsOnTaskIds } : {}),
+		...(newTask ? { newTask } : {}),
+	};
+}
+
 function normalizeTaskMetadata(task: WorkerAgentTaskMetadata | undefined): WorkerAgentTaskMetadata | undefined {
 	if (task === undefined) return undefined;
 	if (task.kind === "host_event") {
@@ -1121,15 +1129,7 @@ function normalizeTaskMetadata(task: WorkerAgentTaskMetadata | undefined): Worke
 		if (!binding) throw new TypeError("Worker host-event binding is invalid.");
 		return { kind: "host_event", binding };
 	}
-	if (task.kind === "agent_turn") {
-		const dependsOnTaskIds = normalizeWorkerAgentDependencyTaskIds(task.dependsOnTaskIds);
-		const newTask = normalizeWorkerAgentNewTaskCorrelation(task.newTask);
-		return {
-			kind: "agent_turn",
-			...(dependsOnTaskIds.length > 0 ? { dependsOnTaskIds } : {}),
-			...(newTask ? { newTask } : {}),
-		};
-	}
+	if (task.kind === "agent_turn") return normalizeAgentTurnTask(task.dependsOnTaskIds, task.newTask);
 	const sourceAttemptId = normalizeOptionalIdentity(task.sourceAttemptId, "terminal source attempt id");
 	if (!sourceAttemptId) throw new TypeError("Worker terminal source attempt id is invalid.");
 	return { kind: "terminal_handoff", sourceAttemptId };
@@ -1156,28 +1156,6 @@ function normalizeControlIntent(input: ControlIntent): ControlIntent {
 		...(input.expectReply === true ? { expectReply: true } : {}),
 		...(task ? { task } : {}),
 	};
-}
-
-function sameTaskMetadata(
-	left: WorkerAgentTaskMetadata | undefined,
-	right: WorkerAgentTaskMetadata | undefined,
-): boolean {
-	if (left?.kind !== right?.kind) return false;
-	if (left?.kind === "agent_turn" && right?.kind === "agent_turn") {
-		const leftDependencies = left.dependsOnTaskIds ?? [];
-		const rightDependencies = right.dependsOnTaskIds ?? [];
-		return (
-			leftDependencies.length === rightDependencies.length &&
-			leftDependencies.every((dependencyId, index) => dependencyId === rightDependencies[index]) &&
-			isDeepStrictEqual(left.newTask, right.newTask)
-		);
-	}
-	if (left?.kind === "terminal_handoff" && right?.kind === "terminal_handoff") {
-		return left.sourceAttemptId === right.sourceAttemptId;
-	}
-	if (left?.kind === "host_event" && right?.kind === "host_event")
-		return isDeepStrictEqual(left.binding, right.binding);
-	return true;
 }
 
 function hasExternalReplayAuthority(message: Pick<WorkerAgentMessage, "replyToMessageId" | "task">): boolean {
@@ -1506,27 +1484,29 @@ export class WorkerAgentMailbox {
 						`Worker agent mailbox control replay receipt capacity reached its ${MAX_REPLAY_EVIDENCE_SLOTS} entry limit.`,
 					);
 				}
+				// `kind` records the original delivery mode; task intent is never rewritten by a retry's live activity.
+				if (
+					existing &&
+					(existing.content !== message.content ||
+						existing.senderAgentId !== message.senderAgentId ||
+						existing.threadId !== message.threadId ||
+						existing.replyToMessageId !== message.replyToMessageId ||
+						existing.expectReply !== message.expectReply ||
+						!isDeepStrictEqual(existing.task, message.task))
+				) {
+					throw new WorkerControlIdentityConflictError(
+						"Worker control idempotency identity conflicts with an existing message.",
+					);
+				}
+				if (
+					replayReceipt &&
+					(replayKeyed ? !receiptRecordsIntent(replayReceipt, message.messageId, message) : !existing)
+				) {
+					throw new WorkerControlIdentityConflictError(
+						"Worker control idempotency identity conflicts with its durable replay receipt.",
+					);
+				}
 				if (existing) {
-					// `kind` is the delivery-mode projection at first acceptance. It is deliberately not
-					// part of task intent and is never rewritten when a retry observes a different live
-					// activity state. The durable `task` identity owns whether an idle turn is required.
-					const sameIntent =
-						existing.content === message.content &&
-						existing.senderAgentId === message.senderAgentId &&
-						existing.threadId === message.threadId &&
-						existing.replyToMessageId === message.replyToMessageId &&
-						existing.expectReply === message.expectReply &&
-						sameTaskMetadata(existing.task, message.task);
-					if (!sameIntent) {
-						throw new WorkerControlIdentityConflictError(
-							"Worker control idempotency identity conflicts with an existing message.",
-						);
-					}
-					if (replayKeyed && replayReceipt && !receiptRecordsIntent(replayReceipt, message.messageId, message)) {
-						throw new WorkerControlIdentityConflictError(
-							"Worker control idempotency identity conflicts with its durable replay receipt.",
-						);
-					}
 					// A receipt-owned message that failed before delivery is reported as failed, never as accepted.
 					if (
 						(!externallyReplayOwned || hostEvent) &&
@@ -1555,11 +1535,6 @@ export class WorkerAgentMailbox {
 						: state;
 				}
 				if (replayReceipt) {
-					if (!replayKeyed || !receiptRecordsIntent(replayReceipt, message.messageId, message)) {
-						throw new WorkerControlIdentityConflictError(
-							"Worker control idempotency identity conflicts with its durable replay receipt.",
-						);
-					}
 					if (replayReceipt.failed) throw new WorkerControlDeadLetteredError(message.messageId);
 					completedReplay = true;
 					return state;

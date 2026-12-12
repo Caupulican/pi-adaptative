@@ -1,7 +1,7 @@
 /**
  * Expert Selection Trace Builder.
  * Records candidates, hard rejections, feature vectors, and chosen bindings.
- * Conforms to schemas/expert-selection-trace.schema.json.
+ * Uses the canonical expert selection trace contract.
  */
 
 import {

@@ -581,6 +581,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	// The retained inspect directive decides this route. The cycle still owns intake and both turn stages.
 	world.systemOne.enterPhase("objective-cycle", { ...GOAL_INTAKE, ...INSPECTION_STAGES });
 	world.provider.enqueue("root", text("objective-cycle-root", "Objective cycle reply."));
+	const originalTurns = session.getGoalStateSnapshot()?.continuationTurnsUsed ?? 0;
 	const cycle = await withDeadline(
 		trace,
 		"objective cycle",
@@ -617,6 +618,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	}
 	expect(cycle.stopReason, "the bounded cycle submitted its one root turn").toBe("max_turns_reached");
 	expect(cycle.turnsSubmitted).toBe(1);
+	expect(getLatestGoalStateSnapshot(created.sessionManager)?.continuationTurnsUsed).toBe(originalTurns + 1);
 
 	// Replay through the public admission API. The same idempotency key admitted twice is one durable message and one
 	// worker turn: the second admission returns the first message's id and starts nothing. The persisted mailbox proves it.
@@ -1651,6 +1653,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			reply: { content: [{ type: "text", text: "The goal is complete." }] },
 		},
 	);
+	const checkpointTurns = session.getGoalStateSnapshot()?.continuationTurnsUsed ?? 0;
 	const checkpointFile = created.sessionManager.getSessionFile();
 	if (checkpointFile === undefined) throw new Error("the checkpointed session has no file");
 	// Install the native check port before either root can yield to a pending continuation or terminal wake.
@@ -1691,6 +1694,11 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	} finally {
 		nativeProof?.restore();
 	}
+	// The refused completion and the successful repair each spent one foreground turn. Completion
+	// invalidates the route before postflight, but must not erase the cost of the completing turn.
+	await expect
+		.poll(() => getLatestGoalStateSnapshot(created.sessionManager)?.continuationTurnsUsed)
+		.toBe(checkpointTurns + 2);
 	settlement.afterAutoResume = settlementSnapshot();
 	trace.mark("root", "goal.completed");
 	expect(

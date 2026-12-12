@@ -7,8 +7,8 @@ import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { isMissingArtifactMarker } from "../context/context-artifacts.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
+import { redactTypeSafeKeys } from "../security/secret-text.ts";
 import { readBoundedFileSync } from "../util/bounded-file.ts";
-import { TYPESAFE_API_CREDENTIAL } from "./typesafe-contract.ts";
 
 export const MAX_TYPESAFE_EVIDENCE_SOURCE_BYTES = 512 * 1024;
 export const MAX_TYPESAFE_REFERENCED_EVIDENCE_BYTES = 1024 * 1024;
@@ -120,7 +120,7 @@ export class TypeSafeEvidenceMaterializer {
 		const redact =
 			this.deps.credentialBoundary?.createSensitiveTextRedactor?.(sensitiveValues) ??
 			((text: string) => this.deps.credentialBoundary?.redactSensitiveText(text, sensitiveValues) ?? text);
-		return (text) => redact(text).replace(new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"), "[REDACTED]");
+		return (text) => redactTypeSafeKeys(redact(text));
 	}
 
 	/** Binary acquisition uses exactly the text evidence owner's scope and credential-path boundary. */

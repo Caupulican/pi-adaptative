@@ -8,6 +8,7 @@ import {
 	type UserMessage,
 } from "@caupulican/pi-ai";
 import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
+import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
@@ -255,7 +256,7 @@ export function workerCacheRetention(
 		tools.length === 0
 			? 0
 			: JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length;
-	const prefixTokens = Math.ceil((systemPrompt.length + schemaChars) / 4) + estimateCharacterTokens(history);
+	const prefixTokens = estimateTokensFromChars(systemPrompt.length + schemaChars) + estimateCharacterTokens(history);
 	return prefixTokens > 4096 ? "long" : "short";
 }
 

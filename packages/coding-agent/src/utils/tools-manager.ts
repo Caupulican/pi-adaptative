@@ -483,46 +483,13 @@ export function getToolPath(tool: ManagedToolName, options?: { installedOnly: bo
 	return null;
 }
 
-/** Presence check for a SYSTEM tool the doctor only ever reports on -- never installs. */
-export interface SystemToolStatus {
-	present: boolean;
-	command?: string;
-	version?: string;
-}
-
-const PYTHON_COMMANDS = ["python3", "python"];
-
-/**
- * Detect a usable Python interpreter. SYSTEM tool (see src/core/doctor.ts):
- * the doctor reports presence/version, it never installs this itself.
- *
- * @param commands Override the candidate command names, for tests.
- */
-export function detectPython(commands: readonly string[] = PYTHON_COMMANDS): SystemToolStatus {
-	for (const command of commands) {
-		try {
-			const result = spawnSync(command, ["--version"], { encoding: "utf-8", stdio: "pipe", timeout: 5_000 });
-			if (result.error || result.status !== 0) continue;
-			// Python 2 prints its version to stderr; Python 3 prints to stdout. Some
-			// platforms' `python` alias is one or the other, so check both.
-			const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-			const version = output.match(/(?:^|\r?\n)(Python \d+\.\d+(?:\.\d+)?[^\r\n]*)(?:\r?\n|$)/)?.[1]?.trim();
-			if (!version) continue;
-			return { present: true, command, version };
-		} catch {
-			// Try the next candidate.
-		}
-	}
-	return { present: false };
-}
-
 /**
  * Runs `<command> --version` (or `versionArgs`) and returns its trimmed
  * combined stdout+stderr, or undefined if the command can't be run. Used by
  * the doctor (src/core/doctor.ts) to show a version alongside a tool it has
  * already located by some other means (e.g. getToolPath("rg"), or the binary
  * path OllamaRuntime.detect() reports) -- callers that only need a yes/no
- * presence check should use commandExists/getToolPath/detectPython instead.
+ * presence check should use commandExists or getToolPath.
  */
 export function probeVersion(command: string, versionArgs: readonly string[] = ["--version"]): string | undefined {
 	try {

@@ -56,7 +56,7 @@ For a compatibility update, update the installed client, fingerprint its exact
 artifact, and inspect the relevant native code with the BinaryAnalysis kit's
 pinned REA. Follow the authorization and refresh callers into their constants,
 scope construction, transport policy, and failure handling before admitting a
-digest. Use the existing identity generators after review; those sync commands
-execute the selected client's bounded `--version` query. Static-only generation
-can use `writeClientIdentity` with the version recovered from the reviewed bytes.
+digest. After review, Claude sync reads the version from the approved fingerprint.
+Antigravity and Grok sync also verify the selected client's bounded `--version` output.
+Static generation can use `writeClientIdentity` with the reviewed version.
 Runtime startup does not update the native clients.

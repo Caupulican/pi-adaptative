@@ -5,6 +5,8 @@ import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { ForgetProgress } from "../src/core/memory/transcript-forget-progress.ts";
 import { renderFrontier, selectFrontier, type TranscriptFrontierNode } from "../src/core/memory/transcript-frontier.ts";
+import { TRANSCRIPT_SUMMARY_SCHEMA_VERSION } from "../src/core/memory/transcript-memory-contracts.ts";
+import { summaryDependentNodeIds, summaryParentIds } from "../src/core/memory/transcript-summary-node.ts";
 import {
 	parseProofRecord,
 	TRANSCRIPT_SUMMARY_MAX_RELEASED_RECEIPTS,
@@ -12,6 +14,7 @@ import {
 } from "../src/core/memory/transcript-summary-scheduler.ts";
 import {
 	TRANSCRIPT_SUMMARY_MAX_CORRUPT_BACKUPS,
+	type TranscriptSummaryManifest,
 	TranscriptSummaryStore,
 } from "../src/core/memory/transcript-summary-store.ts";
 import {
@@ -175,5 +178,91 @@ it("keeps the counter range wider than the scheduling clock range", () => {
 	for (const attempts of [-1, 0.5, largest + 1, "1", Number.NaN]) {
 		expect(parseProofRecord({ ...reserved, attemptsFloor: attempts })).toBeUndefined();
 		expect(parseProofRecord({ ...reserved, kind: "carried", attempts })).toBeUndefined();
+	}
+});
+
+it("includes every summary ancestor once across missing children and cycles, with a bounded-read check", () => {
+	const nodes = new Map([
+		["parent", { children: ["missing", "cycle"] as [string, string] }],
+		["cycle", { children: ["parent", "sibling"] as [string, string] }],
+		["unrelated", {}],
+	]);
+	const parents = summaryParentIds(nodes);
+	const seeds = new Set(["missing"]);
+	expect(summaryDependentNodeIds(parents, seeds)).toEqual(new Set(["missing", "parent", "cycle"]));
+	expect(seeds).toEqual(new Set(["missing"]));
+	expect(summaryDependentNodeIds(parents, []).size).toBe(0);
+	const expired = new Error("read deadline reached");
+	expect(() =>
+		summaryParentIds(nodes, () => {
+			throw expired;
+		}),
+	).toThrow(expired);
+	expect(() =>
+		summaryDependentNodeIds(parents, seeds, () => {
+			throw expired;
+		}),
+	).toThrow(expired);
+});
+
+it("detaches manifest arrays from immutable metadata pages while retaining revocation and retention state", async () => {
+	const agentDir = await mkdtemp(join(tmpdir(), "pi-manifest-pages-"));
+	try {
+		const store = new TranscriptSummaryStore({ agentDir, projectId: "detachment" });
+		const acquired = await store.acquireWriter();
+		if (acquired.status !== "acquired") throw new Error(`Writer unavailable: ${acquired.status}`);
+		const leaf = "a".repeat(64),
+			parent = "b".repeat(64),
+			other = "c".repeat(64);
+		const context = "tx:context";
+		const entry = { level: 0, ordinal: 0, sessionId: "s", fromIndex: 0, toIndexExclusive: 1, contextRefs: [context] };
+		const manifest: TranscriptSummaryManifest = {
+			schemaVersion: TRANSCRIPT_SUMMARY_SCHEMA_VERSION,
+			writerFence: acquired.writer.fence,
+			revision: 1,
+			sessions: { s: { lineageDigest: "lineage", coveredSpanCount: 2, nextOrdinal: 2 } },
+			acceptedNodes: {
+				[leaf]: entry,
+				[parent]: { ...entry, level: 1, children: [leaf, other] },
+				[other]: { ...entry, ordinal: 1, fromIndex: 1, toIndexExclusive: 2 },
+			},
+			frontiers: {
+				s: {
+					nodeIds: [parent],
+					omittedBeforeIndex: 0,
+					originIndex: 0,
+					coveredThroughIndex: 2,
+					revision: 1,
+					allowanceBytes: 1000,
+					recipeVersion: 1,
+				},
+			},
+			tombstones: {},
+			dormant: {},
+		};
+		await store.locked(() => store.writeManifest(manifest));
+		const reader = new TranscriptSummaryStore({ agentDir, projectId: "detachment" });
+		const before = await reader.readManifest();
+		if (before.status !== "ok") throw new Error(`Manifest unavailable: ${before.status}`);
+		before.manifest.acceptedNodes[leaf]!.contextRefs.push("not-persisted");
+		before.manifest.acceptedNodes[parent]!.children![0] = other;
+		before.manifest.frontiers.s!.nodeIds.push(leaf);
+		await store.locked(() => store.patchManifest(manifest, { revision: 2 }));
+		const after = await reader.readManifest();
+		if (after.status !== "ok") throw new Error(`Manifest unavailable: ${after.status}`);
+		expect(after.manifest.acceptedNodes[leaf]!.contextRefs).toEqual([context]);
+		expect(after.manifest.acceptedNodes[parent]!.children).toEqual([leaf, other]);
+		expect(after.manifest.frontiers.s!.nodeIds).toEqual([parent]);
+		const revoked = await acquired.writer.revokeNodes((id) => id === leaf, "retention");
+		if (revoked.status !== "published") throw new Error(`Revocation unavailable: ${revoked.status}`);
+		expect(new Set(revoked.revoked)).toEqual(new Set([leaf, parent]));
+		const retained = await store.readManifest();
+		if (retained.status !== "ok") throw new Error(`Manifest unavailable: ${retained.status}`);
+		expect(Object.keys(retained.manifest.acceptedNodes)).toEqual([other]);
+		expect(Object.keys(retained.manifest.tombstones).sort()).toEqual([leaf, parent].sort());
+		expect(retained.manifest.frontiers.s).toBeUndefined();
+		expect(retained.manifest.sessions.s).toMatchObject({ coveredSpanCount: 0, nextOrdinal: 0 });
+	} finally {
+		await rm(agentDir, { recursive: true, force: true });
 	}
 });

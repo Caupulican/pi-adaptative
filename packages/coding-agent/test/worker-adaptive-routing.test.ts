@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Value } from "typebox/value";
 import { expect, it } from "vitest";
 import { parseAntigravityModels } from "../../ai/src/utils/antigravity.ts";
 import { resolveExpertBinding } from "../src/core/adaptive/execution-ports.ts";
@@ -8,7 +11,16 @@ import { normalizeNativeProviderSelection } from "../src/core/collaboration/nati
 import { resolveWorkerAuthority } from "../src/core/delegation/worker-authority-resolver.ts";
 import { buildWorkerUserPromptParts } from "../src/core/delegation/worker-runner.ts";
 import { CapacityExhaustedError, ExpertCapacityService } from "../src/core/expert-routing/capacity.ts";
-import type { ExpertBinding } from "../src/core/expert-routing/contracts.ts";
+import {
+	type ExpertBinding,
+	expertBindingSchema,
+	expertDescriptorSchema,
+	expertOutcomeSchema,
+	expertOutcomeV11Schema,
+	expertSelectionTraceSchema,
+	workerCapabilityRequestSchema,
+} from "../src/core/expert-routing/contracts.ts";
+import { ExpertOutcomeStore } from "../src/core/expert-routing/outcome-store.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
 it("selects an admitted preset in the same Flash family for a deep assignment", () => {
@@ -182,4 +194,148 @@ it("releases only the exact reservation, even when a plan is reused", async () =
 	expect(capacity.getAllActiveLeases()).toEqual(first);
 	capacity.release(first);
 	expect(capacity.getAllActiveLeases()).toEqual([]);
+});
+
+it("uses the current expert contract fields in its runtime schemas", () => {
+	const binding: ExpertBinding = {
+		schema_version: "1.0",
+		selection_id: "selection",
+		request_id: "request",
+		expert_id: "expert",
+		provider: "fixture",
+		model_id: "model",
+		thinking_level: "off",
+		selection_trace_id: "trace",
+		profile_id: "reader",
+		family: "family",
+		expected_cost_usd: 0,
+		expected_latency_ms: null,
+	};
+	expect(Value.Check(expertBindingSchema, binding)).toBe(true);
+	expect(Value.Check(JSON.parse(JSON.stringify(expertBindingSchema)), binding)).toBe(true);
+	expect(Value.Check(expertBindingSchema, { ...binding, parent_authority: "owner" })).toBe(false);
+	expect(
+		Value.Check(expertDescriptorSchema, {
+			schema_version: "1.0",
+			expert_id: "expert",
+			provider: "fixture",
+			model_id: "model",
+			role: "reader",
+			thinking_level: "off",
+			runtime_kind: "remote",
+			model_family: "family",
+			tool_names: ["read"],
+		}),
+	).toBe(true);
+	expect(
+		Value.Check(workerCapabilityRequestSchema, {
+			schema_version: "1.0",
+			request_id: "request",
+			objective_id: "objective",
+			task_id: "task",
+			work_class: "review",
+			worker_role: "reader",
+			consequence: "high",
+			routing_band: "cheap",
+			allowed_model_refs: ["fixture/model"],
+			excluded_model_refs: ["fixture/other"],
+			prefer_subscription: true,
+			prefer_local: false,
+			hmoe_preset: "custom",
+			hmoe_weights: { cost: 0, ability: 1 },
+			team_strategy: "adaptive_team",
+		}),
+	).toBe(true);
+	expect(
+		Value.Check(expertSelectionTraceSchema, {
+			schema_version: "1.0",
+			trace_id: "trace",
+			request_digest: "request",
+			policy_version: "1",
+			candidates: [],
+			selected_expert_ids: ["expert"],
+			effective_policy: { preset: "custom" },
+		}),
+	).toBe(true);
+	const outcome = {
+		outcome_id: "outcome",
+		expert_id: "expert",
+		request_digest: "request",
+		task_id: "task",
+		work_class: "review",
+		success_class: "accepted",
+		failure_cause: null,
+	};
+	expect(Value.Check(expertOutcomeSchema, { ...outcome, schema_version: "1.0", evidence_refs: ["receipt"] })).toBe(
+		true,
+	);
+	expect(Value.Check(expertOutcomeV11Schema, { ...outcome, schema_version: "1.1" })).toBe(true);
+	expect([
+		Reflect.get(expertBindingSchema, "$id"),
+		Reflect.get(expertDescriptorSchema, "$id"),
+		Reflect.get(workerCapabilityRequestSchema, "$id"),
+		Reflect.get(expertSelectionTraceSchema, "$id"),
+		Reflect.get(expertOutcomeSchema, "$id"),
+		Reflect.get(expertOutcomeV11Schema, "$id"),
+	]).toEqual([
+		"urn:pi:hmoe:expert-binding:1.0",
+		"urn:pi:hmoe:expert-descriptor:1.0",
+		"urn:pi:hmoe:worker-capability-request:1.0",
+		"urn:pi:hmoe:selection-trace:1.0",
+		"urn:pi:hmoe:expert-outcome:1.0",
+		"urn:pi:hmoe:expert-outcome:1.1",
+	]);
+});
+
+it("restores only complete expert leases before counting capacity and advancing fencing tokens", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-expert-leases-"));
+	try {
+		const path = join(dir, "leases.json");
+		const limits = { maxSlotsPerExpert: 1 };
+		const binding: ExpertBinding = {
+			schema_version: "1.0",
+			selection_id: "selection",
+			request_id: "request",
+			expert_id: "expert",
+			provider: "fixture",
+			model_id: "model",
+			thinking_level: "off",
+			selection_trace_id: "trace",
+		};
+		const original = new ExpertCapacityService(limits, path);
+		const first = await original.reserve([binding], { task_id: "first" });
+		writeFileSync(
+			path,
+			JSON.stringify([
+				...first,
+				{ lease_id: "incomplete", fencing_token: 999, expires_at: new Date(Date.now() + 600000).toISOString() },
+			]),
+		);
+		const restored = new ExpertCapacityService(limits, path);
+		expect(restored.getAllActiveLeases()).toEqual(first);
+		await expect(restored.reserve([binding], { task_id: "full" })).rejects.toBeInstanceOf(CapacityExhaustedError);
+		restored.release(first);
+		const second = await restored.reserve([binding], { task_id: "second" });
+		expect(second[0]?.fencing_token).toBe(first[0]!.fencing_token + 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("filters expert outcomes by their recorded worker role before applying the result limit", async () => {
+	const store = new ExpertOutcomeStore();
+	const input = {
+		expert_id: "expert",
+		request_digest: "request",
+		task_id: "task",
+		work_class: "review",
+		success_class: "accepted" as const,
+		failure_cause: null,
+	};
+	const reviewer = await store.record({ ...input, role: "reviewer" });
+	const implementer = await store.record({ ...input, role: "implementer" });
+	expect(await store.getOutcomes({ role: "reviewer", limit: 1 })).toEqual([reviewer]);
+	expect(await store.getOutcomes({ role: "implementer" })).toEqual([implementer]);
+	expect(await store.getOutcomes({ role: "absent" })).toEqual([]);
+	expect(await store.getOutcomes()).toEqual([reviewer, implementer]);
 });

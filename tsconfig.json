@@ -2,6 +2,11 @@
 	"extends": "./tsconfig.base.json",
 	"compilerOptions": {
 		"noEmit": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noFallthroughCasesInSwitch": true,
+		"allowUnreachableCode": false,
+		"allowUnusedLabels": false,
 		"paths": {
 			"*": ["./*"],
 			"@caupulican/pi-ai": ["./packages/ai/src/index.ts"],

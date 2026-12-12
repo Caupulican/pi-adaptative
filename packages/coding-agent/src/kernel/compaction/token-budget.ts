@@ -1,6 +1,20 @@
+/** Plan by character count until measured provider usage can calibrate the live context window. */
 const MIN_CHARS_PER_TOKEN = 2.2;
 const MAX_CHARS_PER_TOKEN = 6;
 const DEFAULT_CHARS_PER_TOKEN = 4;
+
+export function estimateTokensFromChars(chars: number): number {
+	return Math.ceil(Math.max(0, chars) / DEFAULT_CHARS_PER_TOKEN);
+}
+
+export function estimateStringTokens(text: string): number {
+	return estimateTokensFromChars(text.length);
+}
+
+/** Character allowance that fits within whole estimated tokens. */
+export function charsWithinEstimatedTokens(tokens: number): number {
+	return Math.max(0, Math.floor(tokens)) * DEFAULT_CHARS_PER_TOKEN;
+}
 
 export class TokenBudget {
 	private _ratio = DEFAULT_CHARS_PER_TOKEN;

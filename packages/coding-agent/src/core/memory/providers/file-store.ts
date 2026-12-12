@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Static, Type } from "typebox";
+import { estimateStringTokens } from "../../../kernel/compaction/token-budget.ts";
 import { TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../../../kernel/index.ts";
 import { sha256Hex, sha256Json } from "../../../kernel/utils/sha256.ts";
 import {
@@ -11,7 +12,6 @@ import {
 	managedProjectMemoryStateFile,
 	projectMemoryDir,
 } from "../../agent-paths.ts";
-import { estimateTokensFromText } from "../../context/context-item.ts";
 import { type MemoryPromptBudget, memoryTextFitsBudget } from "../../context/memory-prompt-budget.ts";
 import {
 	OKF_MEMORY_LIMITS,
@@ -758,7 +758,7 @@ export class FileStoreProvider implements MemoryProvider {
 	 * exceeds the approximate token budget for the prompt view.
 	 */
 	generalMemoryOverBudget(): boolean {
-		return estimateTokensFromText(this.lastWrittenMemory) > FileStoreProvider.BUDGET_MEMORY.tokens;
+		return estimateStringTokens(this.lastWrittenMemory) > FileStoreProvider.BUDGET_MEMORY.tokens;
 	}
 
 	/**
@@ -2106,7 +2106,7 @@ export class FileStoreProvider implements MemoryProvider {
 											const currentBytes = Buffer.byteLength(currentOnDisk);
 											const revisionText = `Current revision: ${revision.currentDigest}; managed revision: ${revision.managedDigest ?? revision.stateStatus}; pending revision: ${revision.pendingDigest ?? "none"}; prompt snapshot: ${promptDigest ?? "unavailable"}.`;
 											return {
-												text: `## ${label} (${currentBytes} bytes, ${estimateTokensFromText(currentOnDisk)} approximate tokens, prompt allocation ${promptTokens} tokens, resource ceiling ${FileStoreProvider.RESOURCE_CEILING} bytes)\n${revisionText}\n${revision.drift ? `Drift detected. ${MEMORY_DRIFT_RECOVERY}\n` : ""}${currentOnDisk.trim() || "(empty)"}`,
+												text: `## ${label} (${currentBytes} bytes, ${estimateStringTokens(currentOnDisk)} approximate tokens, prompt allocation ${promptTokens} tokens, resource ceiling ${FileStoreProvider.RESOURCE_CEILING} bytes)\n${revisionText}\n${revision.drift ? `Drift detected. ${MEMORY_DRIFT_RECOVERY}\n` : ""}${currentOnDisk.trim() || "(empty)"}`,
 												details: {
 													target,
 													path: filePath,

@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import { getCapabilities, setCapabilities } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, vi } from "vitest";
 import type { ModelRouterSettings } from "../src/core/settings/settings-schema.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -18,6 +19,148 @@ const enter = "\r";
 const cancel = "\x1b";
 const down = "\x1b[B";
 const up = "\x1b[A";
+
+it.each([null, "kitty"] as const)("keeps the plain settings order and typed callbacks with %s images", (images) => {
+	const previous = getCapabilities();
+	const received: Array<[string, unknown, boolean]> = [];
+	const callbacks: Partial<SettingsCallbacks> = {};
+	const rows: ReadonlyArray<readonly [string, string, boolean | number]> = [
+		["autocompact", "onAutoCompactChange", true],
+		...(images
+			? ([
+					["show-images", "onShowImagesChange", true],
+					["image-width-cells", "onImageWidthCellsChange", 80],
+				] as const)
+			: []),
+		["auto-resize-images", "onAutoResizeImagesChange", true],
+		["block-images", "onBlockImagesChange", true],
+		["skill-commands", "onEnableSkillCommandsChange", true],
+		["show-hardware-cursor", "onShowHardwareCursorChange", true],
+		["editor-padding", "onEditorPaddingXChange", 1],
+		["autocomplete-max-visible", "onAutocompleteMaxVisibleChange", 5],
+		["clear-on-shrink", "onClearOnShrinkChange", true],
+		["terminal-progress", "onShowTerminalProgressChange", true],
+	] as const;
+	for (const [id, callback] of rows)
+		Object.assign(callbacks, {
+			[callback]: function (this: typeof callbacks, value: unknown) {
+				received.push([id, value, this === callbacks]);
+			},
+		});
+	try {
+		setCapabilities({ ...previous, images });
+		const list = new SettingsSelectorComponent(
+			{ imageWidthCells: 60, editorPaddingX: 0, autocompleteMaxVisible: 3 } as SettingsConfig,
+			callbacks as SettingsCallbacks,
+		).getSettingsList();
+		for (let index = 0; index < rows.length; index++) {
+			if (index > 0) list.handleInput(down);
+			list.handleInput(enter);
+		}
+		expect(received).toEqual(rows.map(([id, , value]) => [id, value, true]));
+	} finally {
+		setCapabilities(previous);
+	}
+});
+
+it.each([
+	["steering-mode", { steeringMode: "all" }, "onSteeringModeChange", "one-at-a-time"],
+	["follow-up-mode", { followUpMode: "all" }, "onFollowUpModeChange", "one-at-a-time"],
+	["transport", { transport: "sse" }, "onTransportChange", "websocket"],
+	["double-escape-action", { doubleEscapeAction: "tree" }, "onDoubleEscapeActionChange", "fork"],
+	["tree-filter-mode", { treeFilterMode: "default" }, "onTreeFilterModeChange", "no-tools"],
+	["hide-thinking", { hideThinkingBlock: false }, "onHideThinkingBlockChange", true],
+	["collapse-changelog", { collapseChangelog: false }, "onCollapseChangelogChange", true],
+	["quiet-startup", { quietStartup: false }, "onQuietStartupChange", true],
+] as const)("retains the choice and callback of %s", (id, config, callback, value) => {
+	const save = vi.fn();
+	const list = new SettingsSelectorComponent(
+		config as SettingsConfig,
+		{ [callback]: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	expect(list.openItem(id)).toBe(true);
+	expect(save).toHaveBeenCalledExactlyOnceWith(value);
+});
+
+it("refreshes the System One description after delivering its choice", () => {
+	const save = vi.fn();
+	const describe = vi.fn((choice: string) => `resolved-${choice}`);
+	const config: Partial<SettingsConfig> = { systemOneProvider: "auto", describeSystemOneAccess: describe };
+	const list = new SettingsSelectorComponent(
+		config as SettingsConfig,
+		{ onSystemOneProviderChange: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	expect(list.openItem("system-one-provider")).toBe(true);
+	expect(save).toHaveBeenCalledExactlyOnceWith("typesafe");
+	expect(describe).toHaveBeenLastCalledWith("typesafe");
+	expect(list.render(168).map(stripVTControlCharacters).join("\n")).toContain("resolved-typesafe");
+});
+
+it.each([
+	["self-modification", "onSelfModificationChange", 1, { enabled: true }],
+	["context-curation", "onContextCurationChange", 3, { maxJobsPerTurn: 8 }],
+	["cost-guard", "onCostGuardChange", 1, { enabled: true, maxTurnUsd: 0.5, action: "warn" }],
+	["research-lane", "onResearchLaneChange", 2, { maxUsd: 0.5 }],
+	["learning-policy", "onLearningPolicyChange", 4, { confidenceThreshold: 60 }],
+	["model-capability", "onModelCapabilityChange", 1, { mode: "off" }],
+	["auto-learn", "onAutoLearnChange", 3, { leaseMinutes: 180 }],
+	["context-policy-enforcement", "onContextPolicyEnforcementChange", 2, { preserveRecentMessages: 32 }],
+	["context-memory-retrieval", "onContextMemoryRetrievalChange", 3, { includeInPrompt: false }],
+] as const)("changes only the selected scope on %s and saves the next typed value", (id, callback, offset, edit) => {
+	const save = vi.fn();
+	const list = new SettingsSelectorComponent(
+		{ initialItemId: id } as SettingsConfig,
+		{ [callback]: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	list.handleInput(enter);
+	expect(save).not.toHaveBeenCalled();
+	for (let row = 0; row < offset; row++) list.handleInput(down);
+	list.handleInput(enter);
+	list.handleInput(cancel);
+	expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(edit), "project");
+});
+
+it("switches the instruction destination without changing admission until the load row is edited", () => {
+	const save = vi.fn();
+	const list = new SettingsSelectorComponent(
+		{ initialItemId: "project-context-files", projectContextFiles: "off" } as SettingsConfig,
+		{ onProjectContextFilesChange: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	for (const key of [enter, enter, enter]) list.handleInput(key);
+	expect(save).not.toHaveBeenCalled();
+	for (const key of [down, enter, cancel]) list.handleInput(key);
+	expect(save).toHaveBeenCalledExactlyOnceWith("on-demand", "directoryProfile");
+});
+
+it("does not promote project settings when a standalone selector has no reader for another scope", () => {
+	const save = vi.fn();
+	const list = new SettingsSelectorComponent(
+		{
+			initialItemId: "autonomy",
+			autonomyScope: "project",
+			autonomy: { mode: "safe", maxStallTurns: 50 },
+		} as SettingsConfig,
+		{ onAutonomyChange: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	for (const key of [enter, down, down, enter, cancel]) list.handleInput(key);
+	expect(save).toHaveBeenCalledExactlyOnceWith({ goalAutoContinue: false }, "global");
+});
+
+it("keeps the learning model picker cancellable and saves the selected model only once", () => {
+	const save = vi.fn();
+	const list = new SettingsSelectorComponent(
+		{
+			initialItemId: "auto-learn",
+			autoLearnModelOptions: [{ value: "fixture/low", label: "low" }],
+		} as SettingsConfig,
+		{ onAutoLearnChange: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	for (const key of [down, down, enter, down, cancel]) list.handleInput(key);
+	expect(save).not.toHaveBeenCalled();
+	for (const key of [enter, down, enter, cancel]) list.handleInput(key);
+	expect(save).toHaveBeenCalledExactlyOnceWith({ model: "fixture/low" }, "global");
+});
+
 const initial: ModelRouterSettings = {
 	enabled: true,
 	selectionMode: "manual",
@@ -58,6 +201,36 @@ function openRouter() {
 	const row = (label: string) => lines().find((line) => line.includes(label));
 	return { save, press, moveDown, lines, row };
 }
+
+it("changes the router destination without writing or carrying project effort into global edits", () => {
+	const { save, press } = openRouter();
+	press(enter);
+	expect(save).not.toHaveBeenCalled();
+	press(down, enter, cancel);
+	expect(save).toHaveBeenCalledOnce();
+	const [settings, scope] = save.mock.calls[0]!;
+	expect(scope).toBe("global");
+	expect(settings.enabled).toBe(true);
+	expect(settings.cheapThinking).toBeUndefined();
+});
+
+it("rejects invalid cost guard amounts and refreshes the default when explicitly enabled", () => {
+	const save = vi.fn();
+	const list = new SettingsSelectorComponent(
+		{ initialItemId: "cost-guard", costGuard: { enabled: false, maxTurnUsd: 0, action: "warn" } } as SettingsConfig,
+		{ onCostGuardChange: save } as unknown as SettingsCallbacks,
+	).getSettingsList();
+	for (const key of [down, down, enter, "x", enter]) list.handleInput(key);
+	expect(save).not.toHaveBeenCalled();
+	for (const key of [up, enter]) list.handleInput(key);
+	expect(save).toHaveBeenCalledExactlyOnceWith({ enabled: true, maxTurnUsd: 0.5, action: "warn" }, "global");
+	expect(
+		list
+			.render(176)
+			.map(stripVTControlCharacters)
+			.find((line) => line.includes(screenText().costGuard.maxTurnUsd.label)),
+	).toContain("0.5");
+});
 
 const tiers = ["cheap", "medium", "expensive", "executor"] as const;
 it.each(tiers)("keeps the %s model and thinking rows synchronized with the saved scope", (tier) => {
@@ -121,15 +294,8 @@ it("updates automatic defaults in the open menu and keeps the executor explicitl
 	expect(save).toHaveBeenCalledExactlyOnceWith({ ...initial, selectionMode: "auto" }, "project");
 });
 
-it("saves routing before warning about unresolved medium and executor models", () => {
-	const events: string[] = [];
-	const settingsManager = SettingsManager.inMemory({
-		modelRouter: { mediumModel: "fixture/medium", executorModel: "fixture/executor" },
-	});
-	vi.spyOn(settingsManager, "setModelRouterSettings").mockImplementation(() => {
-		events.push("save");
-	});
-	const host: Partial<SettingsSelectorHost> = {
+function selectorHost(settingsManager: SettingsManager, ...keys: string[]): Partial<SettingsSelectorHost> {
+	return {
 		settingsManager,
 		session: {
 			getRouterCandidatePool: () => ({ customized: false, source: "favorites", models: [] }),
@@ -145,9 +311,56 @@ it("saves routing before warning about unresolved medium and executor models", (
 		getAutoLearnModelOptions: () => [],
 		showSelector: (create) => {
 			const { focus } = create(vi.fn());
-			focus.handleInput?.(down);
-			focus.handleInput?.(enter);
+			for (const key of keys) focus.handleInput?.(key);
 		},
+		showStatus: vi.fn(),
+		updateAutoLearnFooter: vi.fn(),
+	};
+}
+
+it("validates inherited sources and learning models after a project edit without copying them", () => {
+	const settingsManager = SettingsManager.inMemory({
+		selfModification: { enabled: false, sourcePaths: ["global-checkout"] },
+		autoLearn: { model: "fixture/global" },
+	});
+	settingsManager.setSelfModificationSettings({ sourcePath: "project" }, "project");
+	settingsManager.setAutoLearnSettings({ enabled: false }, "project");
+	const validateSelfModificationSource = vi.fn();
+	const validateAutoLearnModelValue = vi.fn();
+	showSettingsSelector(
+		{
+			...selectorHost(settingsManager, down, down, enter, "\x05", "x", enter),
+			validateSelfModificationSource,
+		} as SettingsSelectorHost,
+		"self-modification",
+	);
+	expect(validateSelfModificationSource).toHaveBeenCalledExactlyOnceWith({
+		enabled: false,
+		sourcePaths: ["global-checkout"],
+		sourcePath: "projectx",
+	});
+	expect(settingsManager.getProjectSettings().selfModification).toEqual({ sourcePath: "projectx" });
+	showSettingsSelector(
+		{
+			...selectorHost(settingsManager, down, down, down, enter),
+			validateAutoLearnModelValue,
+		} as SettingsSelectorHost,
+		"auto-learn",
+	);
+	expect(validateAutoLearnModelValue).toHaveBeenCalledExactlyOnceWith("fixture/global");
+	expect(settingsManager.getProjectSettings().autoLearn).toEqual({ enabled: false, leaseMinutes: 180 });
+});
+
+it("saves routing before warning about unresolved medium and executor models", () => {
+	const events: string[] = [];
+	const settingsManager = SettingsManager.inMemory({
+		modelRouter: { mediumModel: "fixture/medium", executorModel: "fixture/executor" },
+	});
+	vi.spyOn(settingsManager, "setModelRouterSettings").mockImplementation(() => {
+		events.push("save");
+	});
+	const host: Partial<SettingsSelectorHost> = {
+		...selectorHost(settingsManager, down, enter),
 		validateAutoLearnModelValue: (value, setting) => {
 			events.push(`${setting}/${value}`);
 			return unverifiedModelWarning(value, [], setting);

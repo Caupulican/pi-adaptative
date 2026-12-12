@@ -9,21 +9,6 @@ import { classifyFailure, isAssistantReplyEmpty } from "../../kernel/reliability
 import { MAX_SESSION_ENTRY_VISIT_COUNT, type SessionManager } from "../../kernel/session/session-manager.ts";
 import { type GoalContinuationTurnOutcome, isInterruptedAssistantStopReason } from "../agent-session-contracts.ts";
 
-import type { GoalState } from "./goal-state.ts";
-
-/** Telemetry for a root turn belongs to the generation that admitted it. */
-export function submittedGoalTurn(goal: GoalState, outcome: GoalContinuationTurnOutcome["outcome"]) {
-	return {
-		turns: 1,
-		wallClockMs: 0,
-		goalId: goal.goalId,
-		progressRevision: goal.progressRevision ?? 0,
-		stallTurns: goal.stallTurns,
-		outcome,
-		...(outcome === "completed" ? { completionTurn: (goal.continuationTurnsUsed ?? 0) + 1 } : {}),
-	};
-}
-
 /** Classified reasons that mean the provider, not the harness, ended the turn. */
 const PROVIDER_FAILURE_REASONS: ReadonlySet<string> = new Set([
 	"overloaded",
@@ -80,15 +65,6 @@ export function getContinuationTurnOutcome(
 	};
 }
 
-/**
- * Thrown by `GoalSessionController#admitProviderRequest` when a goal's token budget is exhausted —
- * either already recorded (`status: "budget_limited"`) or just crossed by this very admission. The
- * durable stop (`markBudgetLimited`) is always applied synchronously BEFORE this is thrown, so by the
- * time a caller observes it the goal state already reflects the clean stop. Callers that own a
- * bounded "keep going until told to stop" contract (the goal continuation loop) must recognize this
- * distinctly from a genuine unexpected failure and report their own clean stop reason instead of
- * reclassifying an intentional, already-recorded stop as a continuation failure.
- */
 /** A System One route ran as a root turn and the owner interrupted it; the goal stays as it was. */
 export class ObjectiveRootTurnInterruptedError extends Error {
 	constructor() {
@@ -118,6 +94,7 @@ export class ObjectiveRootTurnErroredError extends Error {
  */
 export const MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS = 1_000;
 
+/** Provider admission has already recorded a clean budget stop. */
 export class GoalBudgetExhaustedError extends Error {
 	constructor(message: string) {
 		super(message);

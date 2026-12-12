@@ -518,13 +518,14 @@ function mergeAnthropicMessagesCompat(model: Model<Api>, compat: AnthropicMessag
 }
 
 function applyThinkingLevelMetadata(model: Model<any>, modelId = model.id): void {
+	const isGpt5Or6 = modelId.startsWith("gpt-5") || isOpenAiGpt6(modelId);
 	if (
 		(model.api === "openai-responses" || model.api === "azure-openai-responses") &&
-		(modelId.startsWith("gpt-5") || isOpenAiGpt6(modelId))
+		isGpt5Or6
 	) {
 		mergeThinkingLevelMap(model, { off: null });
 	}
-	if (model.provider === "github-copilot" && (modelId.startsWith("gpt-5") || isOpenAiGpt6(modelId))) {
+	if (model.provider === "github-copilot" && isGpt5Or6) {
 		mergeThinkingLevelMap(model, { minimal: "low" });
 	}
 	if (
@@ -851,7 +852,7 @@ async function fetchAiGatewayModels(): Promise<Model<any>[]> {
 	}
 }
 
-async function loadModelsDevData(): Promise<Model<any>[]> {
+export async function loadModelsDevData(): Promise<Model<any>[]> {
 	try {
 		console.log("Fetching models from models.dev API...");
 		const response = await fetchModelCatalogResponse("https://models.dev/api.json");
@@ -893,88 +894,17 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 			}
 		}
 
-		// Process Anthropic models
-		if (data.anthropic?.models) {
-			for (const [modelId, model] of Object.entries(data.anthropic.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "anthropic-messages",
-					provider: "anthropic",
-					baseUrl: "https://api.anthropic.com",
-					...getModelsDevMetadata(m),
-				});
-			}
-		}
-
-		// Process Google models
-		if (data.google?.models) {
-			for (const [modelId, model] of Object.entries(data.google.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "google-generative-ai",
-					provider: "google",
-					baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-					...getModelsDevMetadata(m),
-				});
-			}
-		}
-
-		// Process OpenAI models
-		if (data.openai?.models) {
-			for (const [modelId, model] of Object.entries(data.openai.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-responses",
-					provider: "openai",
-					baseUrl: "https://api.openai.com/v1",
-					...getModelsDevMetadata(m),
-				});
-			}
-		}
-
-		// Process Groq models
-		if (data.groq?.models) {
-			for (const [modelId, model] of Object.entries(data.groq.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider: "groq",
-					baseUrl: "https://api.groq.com/openai/v1",
-					...getModelsDevMetadata(m),
-				});
-			}
-		}
-
-		// Process Cerebras models
-		if (data.cerebras?.models) {
-			for (const [modelId, model] of Object.entries(data.cerebras.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider: "cerebras",
-					baseUrl: "https://api.cerebras.ai/v1",
-					...getModelsDevMetadata(m),
-				});
+		// These feeds share the exact models.dev projection; retain the original provider order.
+		for (const [provider, api, baseUrl] of [
+			["anthropic", "anthropic-messages", "https://api.anthropic.com"],
+			["google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta"],
+			["openai", "openai-responses", "https://api.openai.com/v1"],
+			["groq", "openai-completions", "https://api.groq.com/openai/v1"],
+			["cerebras", "openai-completions", "https://api.cerebras.ai/v1"],
+		] as const) {
+			for (const [modelId, model] of Object.entries(data[provider]?.models ?? {})) {
+				if (model.tool_call !== true) continue;
+				models.push(createModelsDevCatalogEntry(modelId, model, { api, provider, baseUrl }));
 			}
 		}
 
@@ -1095,14 +1025,11 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 				const m = model as ModelsDevModel;
 				if (m.tool_call !== true) continue;
 
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
+				models.push(createModelsDevCatalogEntry(modelId, m, {
 					api: "mistral-conversations",
 					provider: "mistral",
 					baseUrl: "https://api.mistral.ai",
-					...getModelsDevMetadata(m),
-				});
+				}));
 			}
 		}
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseAntigravityCredits } from "../src/providers/antigravity-credits.ts";
 import { convertMessages } from "../src/providers/google-shared.ts";
+import { streamGoogleGenAi } from "../src/providers/google-streaming.ts";
 import { ANTIGRAVITY_USAGE_ACCOUNTING, mergeGoogleUsage, projectGoogleUsage } from "../src/providers/google-usage.ts";
 import type { AssistantMessage } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
@@ -16,6 +17,50 @@ import { antigravityOAuthProvider } from "../src/utils/oauth/google-antigravity.
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Antigravity packaged provider", () => {
+	it("retains signatures across fragments but never across tool calls", async () => {
+		const [model] = parseAntigravityModels({ "gemini-4-neon-medium": { maxTokens: 8192, maxOutputTokens: 1024 } });
+		async function* chunks() {
+			yield {
+				candidates: [
+					{
+						content: {
+							parts: [
+								{ text: "" },
+								{ text: "a", thought: true, thoughtSignature: "c2ln" },
+								{ text: "b", thought: true },
+								{ text: "answer" },
+								{ text: "", thoughtSignature: "eA==" },
+								{ functionCall: { id: "c", name: "read", args: { path: "p" } } },
+								{ text: "after" },
+							],
+						},
+					},
+				],
+			};
+		}
+		const stream = streamGoogleGenAi(model!, { messages: [] }, undefined, () => ({
+			models: { generateContentStream: async () => chunks() },
+		}));
+		const deltas: [number, string][] = [];
+		for await (const event of stream) {
+			if ("delta" in event) deltas.push([event.contentIndex, event.delta]);
+		}
+		expect(deltas).toEqual([
+			[0, "a"],
+			[0, "b"],
+			[1, "answer"],
+			[1, ""],
+			[2, '{"path":"p"}'],
+			[3, "after"],
+		]);
+		expect((await stream.result()).content).toEqual([
+			{ type: "thinking", thinking: "ab", thinkingSignature: "c2ln" },
+			{ type: "text", text: "answer", textSignature: "eA==" },
+			{ type: "toolCall", id: "c", name: "read", arguments: { path: "p" } },
+			{ type: "text", text: "after" },
+		]);
+	});
+
 	it("replays the first parallel call's signature after a Neon effort switch", () => {
 		const [model] = parseAntigravityModels({
 			"gemini-4-neon-xhigh": {

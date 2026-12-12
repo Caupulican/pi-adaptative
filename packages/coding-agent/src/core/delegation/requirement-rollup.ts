@@ -5,7 +5,7 @@ import { attemptReviewVerdict } from "../orchestration/review-verdict.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
 import type { VerifierVerdict } from "../orchestration/verification-verdict.ts";
-import { isManagedWorkerAttempt, selectedManagedWorkerAttempt } from "./worker-lane-projection.ts";
+import { isManagedWorkerAttempt, managedLaneId, selectedManagedWorkerAttempt } from "./worker-lane-projection.ts";
 
 /** The claim fields that decide whether a worker's result covers a requirement. */
 export type RollupClaim = Pick<
@@ -63,7 +63,7 @@ export interface RequirementRollup {
 
 /** One generation owner for both worker reports and delayed host measurements. */
 export function workerGenerationOwnerId(attempt: AttemptRuntimeState): string {
-	if (isManagedWorkerAttempt(attempt)) return `managed:${attempt.dispatch.logicalLaneId ?? attempt.taskId}`;
+	if (isManagedWorkerAttempt(attempt)) return `managed:${managedLaneId(attempt)}`;
 	const agentId = nativeAgentIdForAttempt(attempt);
 	return agentId ? `agent:${agentId}` : `task:${attempt.taskId}`;
 }
@@ -77,8 +77,9 @@ export function currentWorkerLaneGenerations(snapshot: TaskRuntimeProjection): R
 	if (cached) return cached;
 	const current = new Map<string, string>();
 	for (const attempt of Object.values(snapshot.attempts)) {
-		const laneId = attempt.dispatch.logicalLaneId ?? attempt.taskId;
-		const selected = isManagedWorkerAttempt(attempt) ? selectedManagedWorkerAttempt(snapshot, laneId) : attempt;
+		const selected = isManagedWorkerAttempt(attempt)
+			? selectedManagedWorkerAttempt(snapshot, managedLaneId(attempt))
+			: attempt;
 		if (selected) current.set(workerGenerationOwnerId(selected), selected.attemptId);
 	}
 	for (const attempt of latestAgentAttemptsByDurableOrder(snapshot).values())
@@ -190,7 +191,7 @@ export function rollupAttemptsFromSnapshot(
 		if (!task || (objectiveId !== undefined && task.task.objectiveId !== objectiveId)) continue;
 		const requirementIds = attempt.dispatch.requirementIds ?? [];
 		const managed = isManagedWorkerAttempt(attempt);
-		const laneId = managed ? (attempt.dispatch.logicalLaneId ?? task.task.taskId) : task.task.taskId;
+		const laneId = managed ? managedLaneId(attempt) : task.task.taskId;
 		const generationOwnerId = workerGenerationOwnerId(attempt);
 		let claim: RollupClaim | undefined;
 		for (const candidate of claims) {

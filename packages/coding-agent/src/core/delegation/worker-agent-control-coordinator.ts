@@ -22,6 +22,7 @@ import { agentThirdPartyOrigin } from "../orchestration/agent-turn-basis.ts";
 import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { latestAgentAttemptsByDurableOrder, selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { AgentBindingContract, WorkerResultContract } from "../orchestration/contracts.ts";
+import { goalObjectiveId } from "../orchestration/goal-objective-id.ts";
 import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
 import type { SpecialistContextClaim } from "../orchestration/specialist-context-ownership.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
@@ -48,8 +49,7 @@ import {
 } from "./session-root-mailbox.ts";
 import type { WorkerClaimSnapshotPayload } from "./session-worker-claim.ts";
 import {
-	normalizeWorkerAgentDependencyTaskIds,
-	normalizeWorkerAgentNewTaskCorrelation,
+	normalizeAgentTurnTask,
 	type SessionRootWorkerAgentMessageOptions,
 	type WorkerAgentActivity,
 	type WorkerAgentBroadcastOptions,
@@ -109,13 +109,17 @@ import { formatWorkerDispatchWait, withWorkerQueueState } from "./worker-queue-v
 import { type QueuedPeerMessage, WorkerReplyRouting } from "./worker-reply-routing.ts";
 import { isWorkerTaskPrompt } from "./worker-runner.ts";
 import { specialistReleaseSkipReason } from "./worker-specialization-match.ts";
-import { type TaskBearingReconciliation, WorkerTaskReconciler } from "./worker-task-reconciliation.ts";
+import { WorkerTaskReconciler } from "./worker-task-reconciliation.ts";
 import { projectWorkerTaskSessionView } from "./worker-task-view.ts";
 import { buildWorkerTerminalHandoffContent } from "./worker-terminal-handoff-content.ts";
 import { workerTerminalOutputArtifact } from "./worker-terminal-output-artifact.ts";
 
 export { boundWorkerWaitTimeoutMs } from "./worker-agent-wait.ts";
 export { buildWorkerTerminalHandoffContent };
+
+function unstartedTask(skipReason: string, messageId = "") {
+	return { started: false, steering: false, messageId, skipReason } as const;
+}
 
 export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOptions {
 	agentDir: string;
@@ -211,8 +215,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	private readonly taskBearingContinuationAgentIds = new Set<string>();
 	private readonly sessionRootMailbox: SessionRootMailbox;
 	private readonly sessionRootAddress: string;
-	private readonly sessionRootReconciliationFailures = new Map<string, string>();
-	private readonly workerReplyReconciliationFailures = new Map<string, string>();
 	private readonly laneHalts = new WorkerLaneHalts();
 	private readonly hostEventTransport: WorkerHostEventTransport;
 	private readonly runtimeWaiters = new Map<string, () => void>();
@@ -269,13 +271,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.replyRouting = new WorkerReplyRouting({
 			...mailboxPort,
 			sessionRootMailbox: this.sessionRootMailbox,
-			sessionRootReconciliationFailures: this.sessionRootReconciliationFailures,
-			workerReplyReconciliationFailures: this.workerReplyReconciliationFailures,
 			requireKnownAgent: (agentId) => this.requireKnownAgent(agentId),
 			assertIdempotencyTarget: (targetAgentId, idempotencyKey) =>
 				this.assertIdempotencyTarget(targetAgentId, idempotencyKey),
 			reconcileTaskBearingMailbox: (agentId, expectedMessageId) =>
-				this.reconcileTaskBearingMailbox(agentId, expectedMessageId),
+				this.taskReconciler.reconcileTaskBearingMailbox(agentId, expectedMessageId),
 			replyReconciliationAgents: () => this.replyReconciliationAgents(),
 		});
 		this.taskReconciler = new WorkerTaskReconciler({
@@ -663,7 +663,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			return { started: false, steering: !delegated, messageId: queued.messageId };
 		}
 		if (agent.status !== "registered") {
-			return { started: false, steering: false, messageId: "", skipReason: `agent_${agent.status}` };
+			return unstartedTask(`agent_${agent.status}`);
 		}
 		return this.startIdleAgentTask(agent, message, options);
 	}
@@ -679,13 +679,13 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	): { started: boolean; steering: false; messageId: string; record?: LaneRecord; skipReason?: string } {
 		this.requireControl();
 		const agent = this.findSessionPeer(agentId, options);
-		if (!agent) return { started: false, steering: false, messageId: "", skipReason: "unknown_agent" };
+		if (!agent) return unstartedTask("unknown_agent");
 		this.assertControlScope(agent, options);
-		const dependsOnTaskIds = normalizeWorkerAgentDependencyTaskIds(options.dependsOnTaskIds);
 		// Bounded ids only: what rides the durable mailbox must survive a restart without carrying a
 		// copy of the goal state, whose own durable objective is admitted below before the message is.
 		const { goal, ...correlation } = options.newTask ?? {};
-		const newTask = normalizeWorkerAgentNewTaskCorrelation(
+		const task = normalizeAgentTurnTask(
+			options.dependsOnTaskIds,
 			options.newTask && { ...correlation, goalId: goal?.goalId },
 		);
 		if (options.idempotencyKey !== undefined) {
@@ -695,34 +695,21 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				// This caller turn already admitted work on another specialist; re-aiming it here would
 				// silently start different work under a receipt that means something else. No message id
 				// is returned: nothing was accepted into THIS specialist's mailbox.
-				return {
-					started: false,
-					steering: false,
-					messageId: "",
-					skipReason: "worker_task_replay_target_conflict",
-				};
+				return unstartedTask("worker_task_replay_target_conflict");
 			}
-			const replay = this.replayWorkerAgentTask(agent, message, options.idempotencyKey, dependsOnTaskIds, newTask);
-			if (replay)
-				return replay.record
-					? { ...replay, record: withWorkerQueueState(replay.record, this.options.scheduler) }
-					: replay;
+			const replay = this.replayWorkerAgentTask(agent.agentId, message, options.idempotencyKey, messageId, task);
+			if (replay) return replay;
 		}
 		const activity = this.activityForAgent(agent);
 		if (activity !== "idle") {
-			return { started: false, steering: false, messageId: "", skipReason: `worker_${activity}` };
+			return unstartedTask(`worker_${activity}`);
 		}
 		if (agent.status !== "registered") {
-			return { started: false, steering: false, messageId: "", skipReason: `agent_${agent.status}` };
+			return unstartedTask(`agent_${agent.status}`);
 		}
 		// Durable idleness is not release: the previous execution may still be disposing its tools.
 		if (this.options.isSpecialistSettled?.(agent.agentId) === false) {
-			return {
-				started: false,
-				steering: false,
-				messageId: "",
-				skipReason: this.cleanupPendingSkipReason(agent.agentId),
-			};
+			return unstartedTask(this.cleanupPendingSkipReason(agent.agentId));
 		}
 		// A turn this host does not own (the parent's) is pending first on this agent: the agent is the parent's until that
 		// turn runs, so nothing is queued behind it here.
@@ -733,14 +720,13 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				.pendingTaskBearing()
 				.some((pending) => !runsControlMessage(pending.messageId))
 		) {
-			return { started: false, steering: false, messageId: "", skipReason: "worker_specialist_busy" };
+			return unstartedTask("worker_specialist_busy");
 		}
 		return this.startIdleAgentTask(
 			agent,
 			message,
 			options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey },
-			dependsOnTaskIds,
-			newTask,
+			task,
 			goal,
 			true,
 			options.receiptOrigin,
@@ -757,119 +743,58 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private replayWorkerAgentTask(
-		agent: AgentBindingContract,
+		agentId: string,
 		message: string,
 		idempotencyKey: string,
-		dependsOnTaskIds: readonly string[],
-		newTask?: WorkerAgentNewTaskCorrelation,
-	): { started: boolean; steering: false; messageId: string; record?: LaneRecord; skipReason?: string } | undefined {
-		this.assertIdempotencyTarget(agent.agentId, idempotencyKey);
-		const messageId = workerAgentMessageId(this.options.parentSessionId, idempotencyKey);
-		const mailbox = this.getMailbox(agent.agentId);
-		const correlatedAttempt = this.controlMessageAttemptById(agent.agentId, messageId);
-		if (correlatedAttempt) {
-			if (correlatedAttempt.dispatch.instructions !== message) {
+		messageId: string,
+		task: ReturnType<typeof normalizeAgentTurnTask>,
+	): ReturnType<WorkerAgentControlPort["startWorkerAgentTask"]> | undefined {
+		this.assertIdempotencyTarget(agentId, idempotencyKey);
+		const mailbox = this.getMailbox(agentId);
+		let attempt = this.controlMessageAttemptById(agentId, messageId);
+		if (attempt) {
+			if (attempt.dispatch.instructions !== message) {
 				throw new WorkerControlIdentityConflictError(
 					"Worker control idempotency identity conflicts with its durable dispatch.",
 				);
 			}
-			this.assertAttemptDependencyIdentity(correlatedAttempt, dependsOnTaskIds);
-			// A replay that re-files the same instructions under a different goal -- or that changes its
-			// mind between new work and continuation -- is different work, and the ledger would reject
-			// it. Report that rather than handing back the original start as if the caller's
-			// correlation had been honoured.
+			this.assertAttemptDependencyIdentity(attempt, task.dependsOnTaskIds ?? []);
+			// Require both durable intent (including new work vs continuation) and the task's actual
+			// correlation. A pruned message still has its receipt. Missing evidence cannot prove a replay.
 			if (
-				!this.hasMatchingReceiptIntent(agent.agentId, messageId, message, dependsOnTaskIds, newTask) ||
-				!this.hasMatchingNewTaskCorrelation(correlatedAttempt, newTask)
-			) {
-				return {
-					started: false,
-					steering: false,
-					messageId,
-					skipReason: "worker_task_new_task_correlation_conflict",
-				};
+				this.getMailbox(agentId).matchesControlIntent(messageId, { content: message, task }) !== true ||
+				!this.hasMatchingNewTaskCorrelation(attempt, task.newTask)
+			)
+				return unstartedTask("worker_task_new_task_correlation_conflict", messageId);
+		} else {
+			const evidence = mailbox.controlAcceptance(messageId);
+			if (evidence === undefined) return undefined;
+			const acceptance =
+				evidence === "message"
+					? mailbox.enqueueWithReceipt({ kind: "follow_up", content: message, idempotencyKey, task })
+					: undefined;
+			if (!acceptance || acceptance.status === "completed_replay")
+				return unstartedTask("worker_task_receipt_without_attempt", messageId);
+			// Recheck after the mailbox transaction. Another admission can have prepared the turn.
+			attempt = this.controlMessageAttempt(agentId, acceptance.message);
+			if (!attempt) {
+				if (acceptance.message.deliveredAt !== undefined)
+					return unstartedTask("worker_task_delivered_without_attempt", messageId);
+				return this.reconcileAcceptedTask(agentId, messageId);
 			}
-			const record = this.options.getLifecycle().getRecord(correlatedAttempt.taskId);
-			if (!record) {
-				return {
-					started: false,
-					steering: false,
-					messageId,
-					skipReason: "orchestration_projection_missing",
-				};
-			}
-			return { started: true, steering: false, messageId, record };
 		}
-		const evidence = mailbox.controlAcceptance(messageId);
-		if (evidence !== "message") {
-			return evidence === "receipt"
-				? {
-						started: false,
-						steering: false,
-						messageId,
-						skipReason: "worker_task_receipt_without_attempt",
-					}
-				: undefined;
-		}
-		const acceptance = mailbox.enqueueWithReceipt({
-			kind: "follow_up",
-			content: message,
-			idempotencyKey,
-			task: {
-				kind: "agent_turn",
-				...(dependsOnTaskIds.length > 0 ? { dependsOnTaskIds } : {}),
-				...(newTask ? { newTask } : {}),
-			},
-		});
-		if (acceptance.status === "completed_replay") {
-			return {
-				started: false,
-				steering: false,
-				messageId,
-				skipReason: "worker_task_receipt_without_attempt",
-			};
-		}
-		const accepted = acceptance.message;
-		const attempt = this.controlMessageAttempt(agent.agentId, accepted);
-		if (attempt) {
-			const record = this.options.getLifecycle().getRecord(attempt.taskId);
-			if (!record) {
-				return {
-					started: false,
-					steering: false,
-					messageId,
-					skipReason: "orchestration_projection_missing",
-				};
-			}
-			// Idempotent API replay returns the original accepted start even after that attempt became
-			// terminal. The record carries its current projection; no second task or scheduler entry is made.
-			return { started: true, steering: false, messageId, record };
-		}
-		if (accepted.deliveredAt !== undefined) {
-			return {
-				started: false,
-				steering: false,
-				messageId,
-				skipReason: "worker_task_delivered_without_attempt",
-			};
-		}
-		const reconciliation = this.reconcileTaskBearingMailbox(agent.agentId, messageId);
-		this.notifyStateChangedBestEffort();
-		return {
-			started: reconciliation.started,
-			steering: false,
-			messageId,
-			...(reconciliation.record ? { record: reconciliation.record } : {}),
-			...(reconciliation.skipReason ? { skipReason: reconciliation.skipReason } : {}),
-		};
+		// Even a terminal attempt replays the original accepted start without a second scheduler entry.
+		const record = this.options.getLifecycle().getRecord(attempt.taskId);
+		return record
+			? { started: true, steering: false, messageId, record: withWorkerQueueState(record, this.options.scheduler) }
+			: unstartedTask("orchestration_projection_missing", messageId);
 	}
 
 	private startIdleAgentTask(
 		agent: AgentBindingContract,
 		message: string,
 		options: WorkerAgentMessageOptions,
-		dependsOnTaskIds: readonly string[] = [],
-		newTask?: WorkerAgentNewTaskCorrelation,
+		task: ReturnType<typeof normalizeAgentTurnTask> = { kind: "agent_turn" },
 		newTaskGoal?: GoalState,
 		requireRuntimeAdmission = false,
 		receiptOrigin?: WorkerReceiptOrigin,
@@ -878,27 +803,23 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			kind: "worker-control",
 			label: agent.agentId,
 		});
+		const { newTask } = task;
 		if (!reader && requireRuntimeAdmission) {
-			return { started: false, steering: false, messageId: "", skipReason: "runtime_generation_replacement" };
+			return unstartedTask("runtime_generation_replacement");
 		}
 		try {
 			if (!this.isAcceptedControlReplay(agent.agentId, options.idempotencyKey)) {
 				const headroomSkipReason = reader ? this.options.taskStartHeadroomSkipReason?.(agent) : undefined;
-				if (headroomSkipReason)
-					return { started: false, steering: false, messageId: "", skipReason: headroomSkipReason };
+				if (headroomSkipReason) return unstartedTask(headroomSkipReason);
 				const skipReason = this.reusableTaskAdmissionSkipReason(agent.agentId);
-				if (skipReason) return { started: false, steering: false, messageId: "", skipReason };
+				if (skipReason) return unstartedTask(skipReason);
 			}
 			const queued = this.enqueuePeerMessage(
 				agent,
 				"follow_up",
 				message,
 				options,
-				{
-					kind: "agent_turn",
-					...(dependsOnTaskIds.length > 0 ? { dependsOnTaskIds } : {}),
-					...(newTask ? { newTask } : {}),
-				},
+				task,
 				// The goal's acceptance criteria are durable orchestration state that an accepted message
 				// needs on recovery, so they are still written BEFORE the message. The mailbox calls this
 				// only once it has ruled out every deterministic refusal (bounds, replay identity, pending
@@ -909,62 +830,39 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 							if (newTask?.objectiveRouteOrigin)
 								lifecycle.ledger.assertRoutedObjective(
 									newTask.objectiveRouteOrigin,
-									newTask.goalId ? `goal:${newTask.goalId}` : newTask.objectiveRouteOrigin.objectiveId,
+									newTask.goalId ? goalObjectiveId(newTask.goalId) : newTask.objectiveRouteOrigin.objectiveId,
 								);
 							if (newTaskGoal) lifecycle.synchronizeGoalState(newTaskGoal);
 						}
 					: undefined,
 				receiptOrigin,
 			);
-			if (queued.status === "completed_replay") {
-				return {
-					started: false,
-					steering: false,
-					messageId: queued.messageId,
-					skipReason: "worker_message_already_finalized",
-				};
-			}
-			const reconciliation = this.reconcileTaskBearingMailbox(agent.agentId, queued.messageId, reader);
-			this.notifyStateChangedBestEffort();
-			return {
-				started: reconciliation.started,
-				steering: false,
-				messageId: queued.messageId,
-				...(reconciliation.record
-					? { record: withWorkerQueueState(reconciliation.record, this.options.scheduler) }
-					: {}),
-				...(reconciliation.skipReason ? { skipReason: reconciliation.skipReason } : {}),
-			};
+			if (queued.status === "completed_replay")
+				return unstartedTask("worker_message_already_finalized", queued.messageId);
+			return this.reconcileAcceptedTask(agent.agentId, queued.messageId, reader);
 		} finally {
 			reader?.release();
 		}
 	}
 
-	/**
-	 * Did this receipt originally declare the same intent? New work and continuation are different
-	 * requests for the same text, so the discriminator belongs to the receipt's identity: the durable
-	 * mailbox message records what was admitted, and a replay that changed its mind is not a replay.
-	 */
-	private hasMatchingReceiptIntent(
+	private reconcileAcceptedTask(
 		agentId: string,
 		messageId: string,
-		message: string,
-		dependsOnTaskIds: readonly string[],
-		newTask: WorkerAgentNewTaskCorrelation | undefined,
-	): boolean {
-		// The mailbox owns replay-intent normalization: it answers from the retained message when it
-		// has one, and from that message's durable replay receipt once bounded retention pruned the
-		// body. `undefined` means it holds no evidence either way, and unproven is not equal.
-		return (
-			this.getMailbox(agentId).matchesControlIntent(messageId, {
-				content: message,
-				task: {
-					kind: "agent_turn",
-					...(dependsOnTaskIds.length > 0 ? { dependsOnTaskIds } : {}),
-					...(newTask ? { newTask } : {}),
-				},
-			}) === true
+		reader?: RuntimeWorkLease,
+	): ReturnType<WorkerAgentControlPort["startWorkerAgentTask"]> {
+		const { started, record, skipReason } = this.taskReconciler.reconcileTaskBearingMailbox(
+			agentId,
+			messageId,
+			reader,
 		);
+		this.notifyStateChangedBestEffort();
+		return {
+			started,
+			steering: false,
+			messageId,
+			...(record ? { record: withWorkerQueueState(record, this.options.scheduler) } : {}),
+			...(skipReason ? { skipReason } : {}),
+		};
 	}
 
 	/** Does a durable attempt already carry exactly the correlation this start is asking for? */
@@ -976,7 +874,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const task = this.options.getLifecycle().getTask(attempt.taskId)?.task;
 		if (!task) return false;
 		const objectiveId = newTask.goalId
-			? `goal:${newTask.goalId}`
+			? goalObjectiveId(newTask.goalId)
 			: (newTask.objectiveRouteOrigin?.objectiveId ?? `session:${this.options.parentSessionId}`);
 		return (
 			task.objectiveId === objectiveId &&
@@ -1299,7 +1197,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			throw new Error(`Logical worker agent '${target.agentId}' cannot retire while ${activity}.`);
 		const mailbox = this.getMailbox(target.agentId);
 		if (mailbox.pendingTaskBearing().length > 0) {
-			this.reconcileTaskBearingMailbox(target.agentId);
+			this.taskReconciler.reconcileTaskBearingMailbox(target.agentId);
 			target = this.requireControllableAgent(target.agentId, scope);
 		}
 		this.replyRouting.reconcileWorkerReplyOutboxesBestEffort();
@@ -1453,7 +1351,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.replyRouting.reconcileWorkerReplyOutboxes(agents);
 		for (const agent of agents) {
 			if (this.options.runsAgent?.(agent.agentId) !== false) this.reconcileInactiveHostEvents(agent);
-			this.reconcileTaskBearingMailbox(agent.agentId);
+			this.taskReconciler.reconcileTaskBearingMailbox(agent.agentId);
 		}
 	}
 
@@ -1551,7 +1449,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			this.notifyStateChangedBestEffort();
 			return { messageId: queued.messageId, started: false, accepted: true };
 		}
-		const reconciliation = this.reconcileTaskBearingMailbox(parent.agentId, queued.messageId);
+		const reconciliation = this.taskReconciler.reconcileTaskBearingMailbox(parent.agentId, queued.messageId);
 		this.notifyStateChangedBestEffort();
 		return {
 			messageId: queued.messageId,
@@ -1559,14 +1457,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			accepted: true,
 			...(reconciliation.skipReason ? { skipReason: reconciliation.skipReason } : {}),
 		};
-	}
-
-	private reconcileTaskBearingMailbox(
-		agentId: string,
-		expectedMessageId?: string,
-		runtimeLease?: RuntimeWorkLease,
-	): TaskBearingReconciliation {
-		return this.taskReconciler.reconcileTaskBearingMailbox(agentId, expectedMessageId, runtimeLease);
 	}
 
 	/** Stop deferred admissions; durable mailbox intent remains available to the next session owner. */
@@ -1774,7 +1664,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	reconcileDelegatedMessages(delegationObjectiveId: string): void {
 		this.requireControl();
 		for (const agentId of this.agentIdsWithPendingDelegatedMessage(delegationObjectiveId))
-			this.reconcileTaskBearingMailbox(agentId);
+			this.taskReconciler.reconcileTaskBearingMailbox(agentId);
 	}
 
 	private agentIdsWithPendingDelegatedMessage(delegationObjectiveId: string): string[] {

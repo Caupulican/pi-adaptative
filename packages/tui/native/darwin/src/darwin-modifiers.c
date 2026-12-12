@@ -1,18 +1,9 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <dlfcn.h>
-#include <stdbool.h>
-#include <stddef.h>
 #include <string.h>
 
-#define NAPI_AUTO_LENGTH ((size_t)-1)
+#include "../../node-addon.h"
 
-typedef void* napi_env;
-typedef void* napi_value;
-typedef void* napi_callback_info;
-typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
-typedef int (*napi_create_function_fn)(napi_env, const char*, size_t, napi_callback, void*, napi_value*);
-typedef int (*napi_set_named_property_fn)(napi_env, napi_value, const char*, napi_value);
-typedef int (*napi_get_boolean_fn)(napi_env, bool, napi_value*);
 typedef int (*napi_get_cb_info_fn)(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
 typedef int (*napi_get_value_string_utf8_fn)(napi_env, napi_value, char*, size_t, size_t*);
 
@@ -31,7 +22,6 @@ static CGEventFlags modifier_mask_for_name(const char* name) {
 static napi_value is_modifier_pressed(napi_env env, napi_callback_info info) {
     napi_get_cb_info_fn napi_get_cb_info = (napi_get_cb_info_fn)node_symbol("napi_get_cb_info");
     napi_get_value_string_utf8_fn napi_get_value_string_utf8 = (napi_get_value_string_utf8_fn)node_symbol("napi_get_value_string_utf8");
-    napi_get_boolean_fn napi_get_boolean = (napi_get_boolean_fn)node_symbol("napi_get_boolean");
 
     bool pressed = false;
     if (napi_get_cb_info && napi_get_value_string_utf8) {
@@ -50,21 +40,9 @@ static napi_value is_modifier_pressed(napi_env env, napi_callback_info info) {
         }
     }
 
-    napi_value result = 0;
-    if (napi_get_boolean) napi_get_boolean(env, pressed, &result);
-    return result;
+    return node_boolean(env, pressed);
 }
 
 __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_env env, napi_value exports) {
-    napi_create_function_fn napi_create_function = (napi_create_function_fn)node_symbol("napi_create_function");
-    napi_set_named_property_fn napi_set_named_property = (napi_set_named_property_fn)node_symbol("napi_set_named_property");
-
-    napi_value fn = 0;
-    if (napi_create_function &&
-        napi_set_named_property &&
-        napi_create_function(env, "isModifierPressed", NAPI_AUTO_LENGTH, is_modifier_pressed, 0, &fn) == 0) {
-        napi_set_named_property(env, exports, "isModifierPressed", fn);
-    }
-
-    return exports;
+    return export_function(env, exports, "isModifierPressed", is_modifier_pressed);
 }

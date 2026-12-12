@@ -594,6 +594,42 @@ export function validateParentChildren(
 	return { ok: true };
 }
 
+/** The reverse links of a loaded summary hierarchy; a missing child can still have a readable parent. */
+export function summaryParentIds(
+	nodes: Iterable<readonly [string, Pick<TranscriptSummaryNode, "children">]>,
+	checkActive?: () => void,
+): Map<string, string[]> {
+	const parentsOf = new Map<string, string[]>();
+	for (const [id, node] of nodes) {
+		checkActive?.();
+		for (const child of node.children ?? []) {
+			const parents = parentsOf.get(child);
+			if (parents) parents.push(id);
+			else parentsOf.set(child, [id]);
+		}
+	}
+	return parentsOf;
+}
+
+/** A revoked or damaged summary takes every parent built on it with it, once even in a damaged cycle. */
+export function summaryDependentNodeIds(
+	parentsOf: ReadonlyMap<string, Iterable<string>>,
+	nodeIds: Iterable<string>,
+	checkActive?: () => void,
+): Set<string> {
+	const dependent = new Set(nodeIds);
+	const pending = [...dependent];
+	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+		checkActive?.();
+		for (const parent of parentsOf.get(id) ?? []) {
+			if (dependent.has(parent)) continue;
+			dependent.add(parent);
+			pending.push(parent);
+		}
+	}
+	return dependent;
+}
+
 /**
  * The exact source parts a node covers, in order: a leaf's own, a parent's through its two children. Undefined when a
  * summary it is built on is not known to `lookup`. With `limit`, only that many parts are produced.

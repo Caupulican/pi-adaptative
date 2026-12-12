@@ -47,11 +47,14 @@ import { createOpenAIClient } from "./openai-client.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { detectOpenRouterCacheControlFormat, resolveCachePolicyFormat } from "./openrouter-cache.ts";
 import {
+	appendTextOrThinkingDelta,
 	applyProviderPayloadHook,
 	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	commitSuccessfulAssistantParse,
+	completeAssistantStream,
 	createAssistantMessage,
+	finishContentBlock,
 	getAnthropicCacheControl,
 	markProviderTransportPreWire,
 	prepareSdkRequest,
@@ -229,43 +232,6 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			const blocks = output.content as StreamingBlock[];
 			const toolNameMap = createToolNameMap(context.tools ?? []);
 			const getContentIndex = (block: StreamingBlock) => blocks.indexOf(block);
-			const finishBlock = (block: StreamingBlock) => {
-				const contentIndex = getContentIndex(block);
-				if (contentIndex === -1) {
-					return;
-				}
-				if (block.type === "text") {
-					stream.push({
-						type: "text_end",
-						contentIndex,
-						content: block.text,
-						partial: output,
-					});
-				} else if (block.type === "thinking") {
-					stream.push({
-						type: "thinking_end",
-						contentIndex,
-						content: block.thinking,
-						partial: output,
-					});
-				} else if (block.type === "toolCall") {
-					const parseResult = parseStreamingJsonState(block.partialArgs);
-					block.arguments = parseResult.value;
-					if (output.stopReason !== "toolUse" && block.partialArgs?.trim() && !parseResult.complete) {
-						block.errorMessage = `Tool call arguments were truncated before complete JSON was received (stop reason: ${output.stopReason}). Retry the tool call with complete JSON arguments.`;
-					}
-					// Finalize in-place and strip the scratch buffers so replay only
-					// carries parsed arguments.
-					delete block.partialArgs;
-					delete block.streamIndex;
-					stream.push({
-						type: "toolcall_end",
-						contentIndex,
-						toolCall: block,
-						partial: output,
-					});
-				}
-			};
 			const ensureTextBlock = () => {
 				if (!textBlock) {
 					textBlock = { type: "text", text: "" };
@@ -383,58 +349,28 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 						output.errorMessage = finishReasonResult.errorMessage;
 					}
 					hasFinishReason = true;
-					if (output.stopReason !== "aborted" && output.stopReason !== "error") {
-						commitSuccessfulAssistantParse(output);
-					}
+					commitSuccessfulAssistantParse(output);
 				}
 
 				if (choice.delta) {
-					if (
-						choice.delta.content !== null &&
-						choice.delta.content !== undefined &&
-						choice.delta.content.length > 0
-					) {
+					if (choice.delta.content && choice.delta.content.length > 0) {
 						const block = ensureTextBlock();
-						block.text += choice.delta.content;
-						stream.push({
-							type: "text_delta",
-							contentIndex: getContentIndex(block),
-							delta: choice.delta.content,
-							partial: output,
-						});
+						appendTextOrThinkingDelta(stream, output, block, getContentIndex(block), choice.delta.content);
 					}
 
 					// Some endpoints return reasoning in reasoning_content (llama.cpp),
 					// or reasoning (other openai compatible endpoints)
 					// Use the first non-empty reasoning field to avoid duplication
 					// (e.g., chutes.ai returns both reasoning_content and reasoning with same content)
-					const reasoningFields = ["reasoning_content", "reasoning", "reasoning_text"];
 					const deltaFields = choice.delta as Record<string, unknown>;
-					let foundReasoningField: string | null = null;
-					for (const field of reasoningFields) {
-						const value = deltaFields[field];
-						if (typeof value === "string" && value.length > 0) {
-							foundReasoningField = field;
-							break;
-						}
-					}
-
-					if (foundReasoningField) {
-						const delta = deltaFields[foundReasoningField];
-						if (typeof delta === "string" && delta.length > 0) {
-							const thinkingSignature =
-								model.provider === "opencode-go" && foundReasoningField === "reasoning"
-									? "reasoning_content"
-									: foundReasoningField;
-							const block = ensureThinkingBlock(thinkingSignature);
-							block.thinking += delta;
-							stream.push({
-								type: "thinking_delta",
-								contentIndex: getContentIndex(block),
-								delta,
-								partial: output,
-							});
-						}
+					for (const field of ["reasoning_content", "reasoning", "reasoning_text"]) {
+						const delta = deltaFields[field];
+						if (typeof delta !== "string" || !delta) continue;
+						const signature =
+							model.provider === "opencode-go" && field === "reasoning" ? "reasoning_content" : field;
+						const block = ensureThinkingBlock(signature);
+						appendTextOrThinkingDelta(stream, output, block, getContentIndex(block), delta);
+						break;
 					}
 
 					if (choice?.delta?.tool_calls) {
@@ -476,8 +412,19 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				}
 			}
 
-			for (const block of blocks) {
-				finishBlock(block);
+			for (const [contentIndex, block] of blocks.entries()) {
+				if (block.type === "toolCall") {
+					const parseResult = parseStreamingJsonState(block.partialArgs);
+					block.arguments = parseResult.value;
+					if (output.stopReason !== "toolUse" && block.partialArgs?.trim() && !parseResult.complete) {
+						block.errorMessage = `Tool call arguments were truncated before complete JSON was received (stop reason: ${output.stopReason}). Retry the tool call with complete JSON arguments.`;
+					}
+					// Finalize in-place and strip the scratch buffers so replay only
+					// carries parsed arguments.
+					delete block.partialArgs;
+					delete block.streamIndex;
+				}
+				finishContentBlock(stream, output, block, contentIndex);
 			}
 
 			if (output.stopReason === "aborted") {
@@ -488,8 +435,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			}
 			if (!hasFinishReason) throw new Error("Stream ended without finish_reason");
 
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			completeAssistantStream(stream, output);
 		} catch (error) {
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
 				formatError: (caught) => {

@@ -6,6 +6,7 @@
 import { basename } from "node:path";
 import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
+import { estimateTokensFromChars } from "../kernel/compaction/token-budget.ts";
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../kernel/reliability/classifier.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -697,19 +698,20 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 	const curationStatus = deps.getContextCurationStatus();
 	const spawned = deps.getSpawnedUsage();
 	const promptInclusion = deps.getMemoryPromptInclusionReport();
-	const memoryEvidenceTokens = promptInclusion.status === "included" ? Math.ceil(promptInclusion.blockChars / 4) : 0;
+	const memoryEvidenceTokens =
+		promptInclusion.status === "included" ? estimateTokensFromChars(promptInclusion.blockChars) : 0;
 	// Query projections are applied at send time. In-place short/hidden views save against the
 	// raw message shown here; tail overlays restore evidence after GC and therefore add tokens.
 	const projectionTokens = (item: (typeof enforcementItems)[number], visibility = item.deliveredVisibility) => {
 		const originalChars = item.originalChars ?? 0;
 		if (visibility === "hidden") return 50;
-		if (visibility === "short") {
-			return Math.ceil((Math.min(originalChars, CONTEXT_VISIBILITY_SHORT_CHARS) + 256) / 4);
-		}
-		if (visibility === "long") {
-			return Math.ceil((Math.min(originalChars, CONTEXT_VISIBILITY_LONG_CHARS) + 256) / 4);
-		}
-		return Math.ceil((originalChars + 256) / 4);
+		const limit =
+			visibility === "short"
+				? CONTEXT_VISIBILITY_SHORT_CHARS
+				: visibility === "long"
+					? CONTEXT_VISIBILITY_LONG_CHARS
+					: originalChars;
+		return estimateTokensFromChars(Math.min(originalChars, limit) + 256);
 	};
 	const enforcementSavedTokens = enforcementItems
 		.filter(
@@ -723,7 +725,7 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 				sum +
 				Math.max(
 					0,
-					Math.ceil((item.originalChars ?? 0) / 4) -
+					estimateTokensFromChars(item.originalChars ?? 0) -
 						projectionTokens(item, item.retainedVisibility ?? item.deliveredVisibility),
 				),
 			0,

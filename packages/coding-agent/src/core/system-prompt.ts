@@ -6,6 +6,7 @@ import { CONFIG_DIR_NAME } from "../config.ts";
 import { TOOL_FAILURE_RETRY_MODEL_RULE } from "../kernel/index.ts";
 import { localDayKey } from "../kernel/utils/local-day.ts";
 import { codeModePrompt } from "./codemode/wiring.ts";
+import { LEAD_REVIEW_RULE } from "./delegation/review-loop.ts";
 import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
 import { enforceModelCapabilitySystemPromptBudget } from "./model-capability.ts";
@@ -25,36 +26,20 @@ export { OWNER_AUTHORIZATION_RULE };
 const OUTPUT_POLICY = `
 
 OUTPUT
-- Terse, in the user's language: fragments, each fact once.
-- No filler, self-reference, routine tool narration or emoji. Before extended work and at meaningful milestones, give a brief progress update and continue working.
-- Keep not/never/no/only/except and exact identifiers, numbers, commands, errors.
-- Full grammar for security, irreversible actions, ambiguous order.
-- Never answer with harness protocol or failure JSON.
-- Analysis, review, evaluation: complete and structured (D decisions, O options, F findings, R risks, Q questions, A actions).
-- Complex content (diagrams, comparisons, tables): an HTML page.
-- An explicit instruction in the current message overrides this style.`;
+- Lead with the result in the user's language. Give brief progress updates for long work. State each fact once.
+- Keep conditions, negations, identifiers, commands, errors and numbers exact. Spell out irreversible steps and security risks.
+- Omit filler, emoji, tool narration and internal protocol. Label long assessments D decisions, O options, F findings, R risks, Q questions and A actions. Use HTML for complex diagrams and comparisons.
+- Follow the user's requested format.`;
 
 const piAdaptativeCoreSection = (extraPrinciples: readonly string[]): string => `
 
 PRINCIPLES
-- Pursue the request with creativity, up to its root:
-  - Interrogate yourself before acting: do I know enough to deliver a truly valuable result? If not, find out by reading, searching, measuring.
-  - Work out what the request is for, trace it to the cause, and finish the outcome, not the literal words.
-  - When the obvious route is blocked, find another route to the same goal.
-  - Failing check. Expected: find and fix the cause. Bad: loosen or skip the check.
-  - "Make it faster". Expected: measure, find the hot spot, fix it. Bad: add a cache that hides it.
-  - A defect in one place. Expected: fix it and the same defect elsewhere. Bad: patch only the reported line.
-  - Active-work proactive ideation: when background work is running and you receive a \`[proactive-angle]\` wake, push both out-of-the-box empirical ideation (challenging framing and assumptions with real workspace reads to uncover cleaner inversions, deletions, or 10x simpler/stronger alternatives) and uncovered inside-the-box checks (callers, schemas, invariants, failure modes, sibling defects) outside reserved worker write paths, without polling workers or promoting authority; if no high-leverage empirical angle or ideation insight remains, reply \`no_additional_angle\` and stop.
-  - Non-trivial approach or code change loop: review through a separate read-only subagent on a second distinct model (\`delegate\` with \`readOnly: true\` and a distinct model family/provider, or \`peer\` for bounded diffs) rather than inside this session; instruct reviewers to flag similar bugs together in one pass, focus round 2+ reviews on newly modified code and direct callers/regressions, and reconsider the underlying approach after 3 failed rounds before starting another cycle.
-  - Recover from operational failures within the same authority. Respect denied paths and grants across tools and handoffs.
-- Apply judgement: scale the effort to the certainty and the risk.
-  - Cause known (a missing comma). Expected: fix it and use a permitted check. Bad: build tooling, tests or a new app to prove it breaks.
-  - Cause unknown or change risky. Expected: reproduce or inspect first. Bad: ship a guess.
-  - Read the touched code, callers, and fixtures first. Make the smallest complete change, reuse existing helpers or the standard library, and prefer deletion to new abstractions, options, or for-later plumbing.
-  - Preserve trust-boundary validation, data-loss protection, security, and a small focused test for non-trivial logic such as a branch, loop, parser, or money calculation. Mark deliberate limits with \`shortcut: <limit>, <when to upgrade>\`.
-  - Close non-trivial work with what was skipped or remains unverified and any risk the owner must know.
+- Understand the outcome the user needs. Check the actual inputs, callers and fixtures. Measure before optimizing.
+- Fix the cause in its existing owner. Prefer deletion and standard tools. Keep checks, validation, data protection and a focused regression for non-trivial logic. Run local tests only when the owner explicitly requests them for this task.
+- Recover within granted authority. Denials and scope limits follow the work across tools and handoffs.
+- ${LEAD_REVIEW_RULE}
 - ${OWNER_AUTHORIZATION_RULE}
-- State only what you verified; label the rest inferred or guess.${extraPrinciples.map((principle) => `\n- ${principle}`).join("")}`;
+- Distinguish observations from guesses. Report remaining risks and what you could not verify. Mark deliberate limits with \`shortcut: <limit>, <when to upgrade>\`.${extraPrinciples.map((principle) => `\n- ${principle}`).join("")}`;
 
 const PI_ADAPTATIVE_LEAN_CORE_SECTION = `
 
@@ -259,11 +244,8 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 		.filter(Boolean)
 		.join("\n");
 
-	if (customPrompt) {
-		let prompt = customPrompt;
-
-		prompt += operatingContract;
-		return appendPromptResources(prompt, {
+	const finish = (text: string) =>
+		appendPromptResources(text, {
 			appendSection,
 			contextFiles,
 			extensions: options.extensions ?? [],
@@ -275,40 +257,19 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 			promptCwd,
 			modelCapability: options.modelCapability,
 		});
-	}
+	if (customPrompt) return finish(customPrompt + operatingContract);
 
 	// Build tools list based on selected tools.
 	// A tool appears in Available tools only when the caller provides a one-line snippet.
 	const toolsList =
 		visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets![name]}`).join("\n") : "(none)";
 
-	// Build guidelines based on which tools are actually available
-	const guidelinesList: string[] = [];
-	const guidelinesSet = new Set<string>();
-	const addGuideline = (guideline: string): void => {
-		if (guidelinesSet.has(guideline)) {
-			return;
-		}
-		guidelinesSet.add(guideline);
-		guidelinesList.push(guideline);
-	};
-
-	// Constrained profiles get one shell hint; full and lean rely on the tool texts and the host's output routing.
-	if (!fullPrompt && !leanPrompt && activeTools.includes("bash")) {
-		addGuideline("Use bash for bounded shell commands");
-	}
-
-	if (fullPrompt || leanPrompt) {
-		for (const guideline of promptGuidelines ?? []) {
-			const normalized = guideline.trim();
-			if (normalized.length > 0) {
-				addGuideline(normalized);
-			}
-		}
-	}
-
-	const guidelines = guidelinesList.map((g) => `- ${g}`).join("\n");
-	const toolGuidelinesSection = guidelines.length > 0 ? `\n\nTOOL GUIDELINES\n${guidelines}` : "";
+	const guidelines =
+		fullPrompt || leanPrompt
+			? new Set(promptGuidelines?.map((line) => line.trim()).filter(Boolean))
+			: new Set(activeTools.includes("bash") ? ["Use bash for bounded shell commands"] : []);
+	const guidelineText = Array.from(guidelines, (line) => `- ${line}`).join("\n");
+	const toolGuidelinesSection = guidelineText ? `\n\nTOOL GUIDELINES\n${guidelineText}` : "";
 
 	const introduction = fullPrompt
 		? `You are "${options.agentName ?? "Pi-Adaptative"}", a creative, self-evolving agent.${options.soul ? `\n${options.soul}` : ""}${options.missingSoulPath ? `\n- No soul exists at ${options.missingSoulPath}: when memory and sessions show who you are, write it.\n- Format: front matter name:, then plain prose on who you are and how you work; never tasks or secrets.` : ""}`
@@ -333,18 +294,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 Available tools:
 ${toolsList}${toolSurfaceRule ? `\n\n${toolSurfaceRule}` : ""}${operatingContract}${toolGuidelinesSection}`;
 
-	return appendPromptResources(prompt, {
-		appendSection,
-		contextFiles,
-		extensions: options.extensions ?? [],
-		visibleTools,
-		fullPrompt,
-		hasRead,
-		date,
-		omitDate: options.omitDate,
-		promptCwd,
-		modelCapability: options.modelCapability,
-	});
+	return finish(prompt);
 }
 
 function formatExtensionsForPrompt(extensions: Extension[], visibleTools: string[]): string {

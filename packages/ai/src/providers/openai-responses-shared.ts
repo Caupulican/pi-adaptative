@@ -9,8 +9,6 @@ import type {
 	ResponseInputText,
 	ResponseOutputItem,
 	ResponseOutputMessage,
-	ResponseOutputRefusal,
-	ResponseOutputText,
 	ResponseReasoningItem,
 	ResponseStreamEvent,
 } from "openai/resources/responses/responses.js";
@@ -63,7 +61,7 @@ import {
 	rememberResponsesInput,
 	withoutForeignThinking,
 } from "./openai-responses-history.ts";
-import { commitSuccessfulAssistantParse } from "./provider-runtime.ts";
+import { appendTextOrThinkingDelta, commitSuccessfulAssistantParse, finishContentBlock } from "./provider-runtime.ts";
 import { joinTextContent, MessageTransformCursor } from "./transform-messages.ts";
 
 const RESERVED_RESPONSES_TOOL_NAMES = new Set([
@@ -665,22 +663,6 @@ export async function processResponsesStream<TApi extends Api>(
 	const reasoningBlocksById = new Map<string, ThinkingContent>();
 	const blocks = output.content;
 	const blockIndex = () => blocks.length - 1;
-	const ensureMessageOutputTextPart = (): ResponseOutputText | undefined => {
-		if (currentItem?.type !== "message") return undefined;
-		const lastPart = currentItem.content[currentItem.content.length - 1];
-		if (lastPart?.type === "output_text") return lastPart;
-		const part: ResponseOutputText = { type: "output_text", text: "", annotations: [] };
-		currentItem.content.push(part);
-		return part;
-	};
-	const ensureMessageRefusalPart = (): ResponseOutputRefusal | undefined => {
-		if (currentItem?.type !== "message") return undefined;
-		const lastPart = currentItem.content[currentItem.content.length - 1];
-		if (lastPart?.type === "refusal") return lastPart;
-		const part: ResponseOutputRefusal = { type: "refusal", refusal: "" };
-		currentItem.content.push(part);
-		return part;
-	};
 	const backfillReasoningSignatures = (responseOutput: ResponseReasoningItem[]): void => {
 		for (const item of responseOutput) {
 			if (!item.encrypted_content) continue;
@@ -735,19 +717,14 @@ export async function processResponsesStream<TApi extends Api>(
 		if (currentBlock?.type === "toolCall") return currentBlock;
 		return undefined;
 	};
-	const contentIndexOf = (block: AssistantMessage["content"][number]): number => output.content.indexOf(block);
-	const applyCompletedOutputItem = (
-		responseItem:
-			| ResponseReasoningItem
-			| ResponseOutputMessage
-			| ResponseFunctionToolCall
-			| Extract<ResponseOutputItem, { type: "tool_search_call" }>,
-		emit: boolean,
-	): void => {
+	const applyCompletedOutputItem = (responseItem: ResponseOutputItem): void => {
 		const item = normalizeToolSearchItem(responseItem);
 		if (!item || (item.type !== "reasoning" && item.type !== "message" && item.type !== "function_call")) return;
 		const keys = outputItemKeys(item);
 		if (keys.some((key) => finalizedOutputItemKeys.has(key))) return;
+
+		let block: TextContent | ThinkingContent | (ToolCall & { partialJson?: string }) | undefined;
+		let isNew: boolean;
 
 		if (item.type === "reasoning") {
 			if (item.summary) {
@@ -757,9 +734,9 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 			const summaryText = normalizeReasoningSummaryText(item.summary);
 			const contentText = item.content?.map((part) => part.text).join("\n\n") || "";
-			let block = item.id ? reasoningBlocksById.get(item.id) : undefined;
+			block = item.id ? reasoningBlocksById.get(item.id) : undefined;
 			if (!block && currentBlock?.type === "thinking") block = currentBlock;
-			const isNew = !block;
+			isNew = !block;
 			if (!block) {
 				block = { type: "thinking", thinking: "" };
 				output.content.push(block);
@@ -767,31 +744,12 @@ export async function processResponsesStream<TApi extends Api>(
 			block.thinking = summaryText || contentText || block.thinking;
 			block.thinkingSignature = JSON.stringify(item);
 			if (item.id) reasoningBlocksById.set(item.id, block);
-			if (emit) {
-				const contentIndex = contentIndexOf(block);
-				if (isNew) {
-					stream.push({ type: "thinking_start", contentIndex, partial: output });
-				}
-				stream.push({
-					type: "thinking_end",
-					contentIndex,
-					content: block.thinking,
-					partial: output,
-				});
-			}
-			if (currentBlock === block) currentBlock = null;
-			for (const key of keys) finalizedOutputItemKeys.add(key);
-			return;
-		}
-
-		if (item.type === "message") {
+		} else if (item.type === "message") {
 			const text = (item.content ?? [])
 				.map((part) => (part.type === "output_text" ? part.text : part.refusal))
 				.join("");
-			let block: TextContent | undefined;
-			if (currentBlock?.type === "text") {
-				block = currentBlock;
-			} else if (item.id) {
+			block = currentBlock?.type === "text" ? currentBlock : undefined;
+			if (!block && item.id) {
 				block = output.content.find(
 					(candidate): candidate is TextContent =>
 						candidate.type === "text" && parseTextSignature(candidate.textSignature)?.id === item.id,
@@ -814,86 +772,46 @@ export async function processResponsesStream<TApi extends Api>(
 								candidate.text.startsWith(text)),
 					);
 			}
-			const isNew = !block;
+			isNew = !block;
 			if (!block) {
 				block = { type: "text", text: "" };
 				output.content.push(block);
 			}
 			if (text.length > 0) block.text = text;
 			if (item.id) block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
-			if (emit) {
-				const contentIndex = contentIndexOf(block);
-				if (isNew) {
-					stream.push({ type: "text_start", contentIndex, partial: output });
-				}
-				stream.push({ type: "text_end", contentIndex, content: block.text, partial: output });
-			}
-			if (currentBlock === block) currentBlock = null;
-			for (const key of keys) finalizedOutputItemKeys.add(key);
-			return;
-		}
-
-		const id = `${item.call_id}|${item.id}`;
-		let block = findFunctionCallBlock(item);
-		const isNew = !block;
-		if (!block) {
-			block = {
-				type: "toolCall",
-				id,
-				name: options?.toolNameMap?.toOriginalName(item.name) ?? item.name,
-				arguments: {},
-			};
-			output.content.push(block);
 		} else {
-			block.id = id;
-			block.name = options?.toolNameMap?.toOriginalName(item.name) ?? item.name;
-		}
-		block.arguments = parseStreamingJson(
-			"toolSearch" in item ? item.arguments : block.partialJson || item.arguments || "{}",
-		);
-		if ("toolSearch" in item) block.toolSearch = item.toolSearch;
-		delete block.partialJson;
-		registerFunctionCallBlock(item, block);
-		if (emit) {
-			const contentIndex = contentIndexOf(block);
-			if (isNew) {
-				stream.push({ type: "toolcall_start", contentIndex, partial: output });
+			const id = `${item.call_id}|${item.id}`;
+			const name = options?.toolNameMap?.toOriginalName(item.name) ?? item.name;
+			block = findFunctionCallBlock(item);
+			isNew = !block;
+			if (!block) {
+				block = { type: "toolCall", id, name, arguments: {} };
+				output.content.push(block);
+			} else {
+				block.id = id;
+				block.name = name;
 			}
-			stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+			block.arguments = parseStreamingJson(
+				"toolSearch" in item ? item.arguments : block.partialJson || item.arguments || "{}",
+			);
+			if ("toolSearch" in item) block.toolSearch = item.toolSearch;
+			delete block.partialJson;
+			registerFunctionCallBlock(item, block);
 		}
+		const contentIndex = output.content.indexOf(block);
+		if (isNew) {
+			const type = block.type === "toolCall" ? "toolcall_start" : (`${block.type}_start` as const);
+			stream.push({ type, contentIndex, partial: output });
+		}
+		finishContentBlock(stream, output, block, contentIndex);
 		if (currentBlock === block) currentBlock = null;
 		for (const key of keys) finalizedOutputItemKeys.add(key);
 	};
-	const applyResponseOutput = (
-		responseOutput: NonNullable<
-			Extract<ResponseStreamEvent, { type: "response.completed" | "response.incomplete" }>["response"]["output"]
-		>,
-	): void => {
-		for (const item of responseOutput) {
-			if (
-				item.type === "reasoning" ||
-				item.type === "message" ||
-				item.type === "function_call" ||
-				item.type === "tool_search_call"
-			) {
-				applyCompletedOutputItem(item, true);
-			}
-		}
+	const applyResponseOutput = (responseOutput: ResponseOutputItem[]): void => {
+		for (const item of responseOutput) applyCompletedOutputItem(item);
 		if (!currentBlock) return;
-		const contentIndex = blockIndex();
-		if (currentBlock.type === "text") {
-			stream.push({ type: "text_end", contentIndex, content: currentBlock.text, partial: output });
-		} else if (currentBlock.type === "thinking") {
-			stream.push({
-				type: "thinking_end",
-				contentIndex,
-				content: currentBlock.thinking,
-				partial: output,
-			});
-		} else {
-			delete currentBlock.partialJson;
-			stream.push({ type: "toolcall_end", contentIndex, toolCall: currentBlock, partial: output });
-		}
+		if (currentBlock.type === "toolCall") delete currentBlock.partialJson;
+		finishContentBlock(stream, output, currentBlock, blockIndex());
 		currentBlock = null;
 	};
 	const finalizeResponse = (
@@ -985,10 +903,7 @@ export async function processResponsesStream<TApi extends Api>(
 		if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
 			output.stopReason = "toolUse";
 		}
-		if (output.stopReason !== "error" && output.stopReason !== "aborted") {
-			committedSuccessfulTerminal = true;
-			commitSuccessfulAssistantParse(output);
-		}
+		if (commitSuccessfulAssistantParse(output)) committedSuccessfulTerminal = true;
 	};
 
 	try {
@@ -1052,25 +967,13 @@ export async function processResponsesStream<TApi extends Api>(
 					}
 					if (partText.trim().length > 0) {
 						const delta = `${partText}\n\n`;
-						currentBlock.thinking += delta;
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: blockIndex(),
-							delta,
-							partial: output,
-						});
+						appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), delta);
 					}
 					currentReasoningSummaryPartText = "";
 				}
 			} else if (event.type === "response.reasoning_text.delta") {
 				if (currentItem?.type === "reasoning" && currentBlock?.type === "thinking") {
-					currentBlock.thinking += event.delta;
-					stream.push({
-						type: "thinking_delta",
-						contentIndex: blockIndex(),
-						delta: event.delta,
-						partial: output,
-					});
+					appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), event.delta);
 				}
 			} else if (event.type === "response.content_part.added") {
 				if (currentItem?.type === "message") {
@@ -1080,34 +983,18 @@ export async function processResponsesStream<TApi extends Api>(
 						currentItem.content.push(event.part);
 					}
 				}
-			} else if (event.type === "response.output_text.delta") {
-				if (currentItem?.type === "message" && currentBlock?.type === "text") {
-					const lastPart = ensureMessageOutputTextPart();
-					if (lastPart) {
-						currentBlock.text += event.delta;
-						lastPart.text += event.delta;
-						stream.push({
-							type: "text_delta",
-							contentIndex: blockIndex(),
-							delta: event.delta,
-							partial: output,
-						});
-					}
+			} else if (event.type === "response.output_text.delta" || event.type === "response.refusal.delta") {
+				if (currentItem?.type !== "message" || currentBlock?.type !== "text") continue;
+				const kind = event.type === "response.output_text.delta" ? "output_text" : "refusal";
+				let part = currentItem.content.at(-1);
+				if (part?.type !== kind) {
+					part = kind === "output_text" ? { type: kind, text: "", annotations: [] } : { type: kind, refusal: "" };
+					currentItem.content.push(part);
 				}
-			} else if (event.type === "response.refusal.delta") {
-				if (currentItem?.type === "message" && currentBlock?.type === "text") {
-					const lastPart = ensureMessageRefusalPart();
-					if (lastPart) {
-						currentBlock.text += event.delta;
-						lastPart.refusal += event.delta;
-						stream.push({
-							type: "text_delta",
-							contentIndex: blockIndex(),
-							delta: event.delta,
-							partial: output,
-						});
-					}
-				}
+				currentBlock.text += event.delta;
+				if (part.type === "output_text") part.text += event.delta;
+				else part.refusal += event.delta;
+				stream.push({ type: "text_delta", contentIndex: blockIndex(), delta: event.delta, partial: output });
 			} else if (event.type === "response.function_call_arguments.delta") {
 				if (currentItem?.type === "function_call" && currentBlock?.type === "toolCall") {
 					currentBlock.partialJson = (currentBlock.partialJson ?? "") + event.delta;
@@ -1139,15 +1026,7 @@ export async function processResponsesStream<TApi extends Api>(
 					}
 				}
 			} else if (event.type === "response.output_item.done") {
-				const item = event.item;
-				if (
-					item.type === "reasoning" ||
-					item.type === "message" ||
-					item.type === "function_call" ||
-					item.type === "tool_search_call"
-				) {
-					applyCompletedOutputItem(item, true);
-				}
+				applyCompletedOutputItem(event.item);
 			} else if (event.type === "response.completed" || event.type === "response.incomplete") {
 				finalizeResponse(event.response);
 			} else if (event.type === "error") {

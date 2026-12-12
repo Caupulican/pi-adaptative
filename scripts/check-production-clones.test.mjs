@@ -101,16 +101,31 @@ test("native TypeScript scans retain real type-only clones", (context) => {
 	assert.equal(scanFixture(context, files, true).duplicates.length, 0, "type declarations have no runtime token sequence");
 });
 
+test("a native function copied between source and header stays visible", (context) => {
+	const body = readFileSync(join(repositoryRoot, "packages/tui/native/node-addon.h"), "utf8");
+	const report = scanFixture(context, { "source.c": body, "shared.h": body }, true);
+	assert.equal(report.statistics.total.sources, 2);
+	assert.ok(report.duplicates.some(({ firstFile, secondFile }) => firstFile.name !== secondFile.name));
+});
+
 test("production clone scope covers every owned runtime language without broad exclusions", () => {
 	const paths = new Set(productionCandidates.map((candidate) => candidate.path));
 
 	assert.deepEqual(CLONE_SOURCE_ROOTS, [
 		"packages/ai/src",
+		"packages/ai/scripts",
 		"packages/coding-agent/src",
+		"packages/coding-agent/scripts",
 		"packages/tui/src",
+		"packages/tui/native",
 		"scripts",
 	]);
 	assert.ok(paths.has("packages/coding-agent/src/core/agent-session.ts"));
+	assert.ok(paths.has("packages/ai/scripts/generate-models.ts"));
+	assert.ok(paths.has("packages/coding-agent/scripts/postinstall-python-runtime.mjs"));
+	assert.ok(paths.has("packages/tui/native/node-addon.h"));
+	assert.ok(paths.has("packages/tui/native/win32/src/win32-console-mode.c"));
+	assert.ok(paths.has("packages/tui/native/darwin/src/darwin-modifiers.c"));
 	assert.ok(paths.has("packages/coding-agent/src/bundled-resources/runtimes/pi-shell-engine/main.py"));
 	assert.ok(paths.has("packages/coding-agent/src/core/export-html/template.css"));
 	assert.ok(paths.has("packages/coding-agent/src/core/export-html/template.html"));
@@ -217,7 +232,7 @@ test("jscpd configuration and root check keep the zero-clone gate enforceable", 
 		reporters: ["json"],
 		threshold: 0,
 	});
-	assert.equal(CLONE_CROSS_FORMATS, "js-ts");
+	assert.equal(CLONE_CROSS_FORMATS, "javascript,jsx,typescript,tsx;c,c-header,cpp");
 	assert.equal(packageJson.scripts["check:clone-config"], "node --test scripts/check-production-clones.test.mjs");
 	assert.equal(packageJson.scripts["check:clones"], "node scripts/check-production-clones.mjs");
 	assert.match(scannerVersion, /^5\.\d+\.\d+$/);

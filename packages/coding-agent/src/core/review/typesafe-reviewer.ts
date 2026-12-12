@@ -9,6 +9,7 @@ import { isRequestSpendRefusal, type RequestSpendBudget, RequestSpendRefusal } f
 import { choiceProbability } from "../decision/thresholds.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { redactCredentialContent } from "../secrets/credential-model-content.ts";
+import { redactTypeSafeKeys, TYPESAFE_API_CREDENTIAL } from "../security/secret-text.ts";
 import { type SystemOneAccessResolver, SystemOneDisabledError } from "../system-one/access.ts";
 import { getSystemOneProviderDriver, type SystemOneProviderDriver } from "../system-one/provider-driver.ts";
 import {
@@ -34,7 +35,6 @@ import {
 	REVIEW_CONFIDENCE,
 	type ReviewInput,
 	serializeEvaluation,
-	TYPESAFE_API_CREDENTIAL,
 	TypeSafeInputError,
 	validateEvaluationResponse,
 	validateTypeSafeInput,
@@ -77,7 +77,7 @@ function snapshotInput<K extends keyof ReviewerInputs>(
 
 function redactReviewText(text: string, key: string | undefined): string {
 	const redacted = key ? text.split(key).join("[REDACTED]") : text;
-	return redacted.replace(new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"), "[REDACTED]");
+	return redactTypeSafeKeys(redacted);
 }
 
 function preserveEvaluationKey(path: readonly (string | number)[], key: string): boolean {

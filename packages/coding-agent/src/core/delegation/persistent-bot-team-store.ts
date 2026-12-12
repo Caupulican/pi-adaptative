@@ -355,7 +355,7 @@ export function sameActiveChatTarget(a: ActiveChatTarget, b: ActiveChatTarget): 
 		case "team":
 			return b.kind === "team" && a.teamId === b.teamId;
 		default: {
-			const _exhaustive: never = a;
+			a satisfies never;
 			return false;
 		}
 	}

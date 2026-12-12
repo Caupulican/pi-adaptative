@@ -204,7 +204,7 @@ export const SETTINGS_SCREEN = {
 			`Project context files: ${load} (${where}). Run /reload to apply.`,
 		selfModificationSaved: (scope: string) =>
 			`Self modification settings saved to ${scope}. Start a new session or /reload for system-prompt guardrails to fully refresh.`,
-		autonomySaved: (mode: string, scope: string) => `Autonomy mode ${mode} saved to ${scope}. Use /autonomy status.`,
+		autonomySaved: (scope: string) => `Autonomy settings saved to ${scope}. Use /autonomy status.`,
 		researchLaneSaved: (scope: string) =>
 			`Research lane settings saved to ${scope}. Use /autonomy research or /autonomy diagnostics.`,
 		workerDelegationSaved: (scope: string) =>

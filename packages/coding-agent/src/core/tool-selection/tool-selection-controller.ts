@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { estimateStringTokens, estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import type { WorkerToolSelection } from "../delegation/worker-attempt-executor.ts";
 import {
 	candidateFromStats,
@@ -139,7 +140,7 @@ function estimateTokens(value: unknown): number | undefined {
 	try {
 		const serialized = typeof value === "string" ? value : JSON.stringify(value);
 		if (!serialized) return undefined;
-		return Math.max(1, Math.ceil(serialized.length / 4));
+		return estimateStringTokens(serialized);
 	} catch {
 		return undefined;
 	}
@@ -152,7 +153,7 @@ function estimateContentTokens(content: readonly unknown[]): number | undefined 
 		const candidate = block as { type?: unknown; text?: unknown };
 		if (candidate.type === "text" && typeof candidate.text === "string") length += candidate.text.length;
 	}
-	return length === 0 ? undefined : Math.ceil(length / 4);
+	return length === 0 ? undefined : estimateTokensFromChars(length);
 }
 
 function modelToolKey(modelRef: string, intentClass: ToolSelectionIntentClass, tool: string): ToolPerformanceKey {

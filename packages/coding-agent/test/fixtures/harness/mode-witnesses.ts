@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
+import { stripVTControlCharacters } from "node:util";
 import { type Api, type Model, OPENAI_CODEX_CLIENT_VERSION } from "@caupulican/pi-ai";
-import { getKeybindings, setKeybindings, type Terminal } from "@caupulican/pi-tui";
+import { getKeybindings, SettingsList, setKeybindings, type Terminal } from "@caupulican/pi-tui";
 import type * as Undici from "undici";
 import undiciDefault from "undici";
 import { expect, type Mock, vi } from "vitest";
@@ -19,11 +20,13 @@ import {
 	configureHttpDispatcher,
 	disposeHttpDispatcher,
 } from "../../../src/core/http-dispatcher.ts";
+import { AUTONOMY_AUTO_LEARN_PRESETS } from "../../../src/core/learning/auto-learn-settings.ts";
 import { AccountModelCatalog } from "../../../src/core/model-router/account-models.ts";
 import { ModelAdaptationStore } from "../../../src/core/models/adaptation-store.ts";
 import { TerminalWarnings } from "../../../src/core/terminal-warnings.ts";
 import type { TimerPort } from "../../../src/kernel/timer-port.ts";
 import { FooterComponent } from "../../../src/modes/interactive/components/footer.ts";
+import { screenText } from "../../../src/modes/interactive/components/settings-submenu-primitives.ts";
 import { EditorOverlayHost } from "../../../src/modes/interactive/editor-overlay-host.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { SIGNAL_SHUTDOWN_DEADLINE_MS, SignalLifecycle } from "../../../src/modes/interactive/signal-lifecycle.ts";
@@ -779,6 +782,146 @@ async function createInteractiveHarness(
 		exited,
 		signalCleanupFinished,
 	};
+}
+
+/** Submit the real command, drive the focused selector and read the settings back through a fresh storage binding. */
+async function verifyAutonomySettings(world: HarnessWorld): Promise<void> {
+	const { mode, runtime } = await createInteractiveHarness(world, { holdDispose: false });
+	const settings = runtime.services.settingsManager;
+	const presets = vi.spyOn(settings, "setAutoLearnSettings");
+	const open = async (section = "autonomy") => {
+		await mode["submitRouter"].route("/settings");
+		const list = mode["ui"].getFocusedComponent();
+		if (!(list instanceof SettingsList)) throw new Error("/settings did not focus the settings list");
+		expect(list.openItem(section)).toBe(true);
+		const press = (...keys: string[]) => {
+			for (const key of keys) list.handleInput(key);
+		};
+		return { list, press };
+	};
+	const down = "\x1b[B";
+	const enter = "\r";
+	const cancel = "\x1b";
+	try {
+		await withDeadline(world.trace, "settings: start the real interactive mode", mode.init());
+		settings.setAutonomySettings({ maxStallTurns: 50, goalAutoContinueDelayMs: 250 });
+		settings.setAutonomySettings({ goalContinueTurns: 3, goalAutoContinue: true }, "project");
+		settings.setAutoLearnSettings({ enabled: false, leaseMinutes: 17 });
+		await settings.flush();
+		const global = settings.getGlobalSettings();
+		const project = settings.getProjectSettings();
+		presets.mockClear();
+		const { press: edit } = await open();
+		edit(down, down, enter);
+		expect(runtime.session.backgroundLanes.goalAutoContinueHold()).toBe("off");
+		expect(settings.getProjectSettings().autonomy).toEqual({ goalContinueTurns: 3, goalAutoContinue: false });
+		edit(down, enter, down, enter, down, enter, down, enter, cancel, cancel);
+		const limits = {
+			goalAutoContinue: false,
+			goalContinueTurns: 5,
+			maxStallTurns: 100,
+			goalContinueMaxWallClockMinutes: 15,
+			goalAutoContinueDelayMs: 1000,
+		};
+		expect(settings.getAutonomySettings()).toEqual({ mode: "off", ...limits });
+		await settings.flush();
+		expect(settings.sibling().getProjectSettings()).toEqual({ ...project, autonomy: limits });
+		expect(presets).not.toHaveBeenCalled();
+		const { list, press: reopened } = await open();
+		reopened(down, enter, cancel);
+		const autonomy = { ...limits, mode: "safe" };
+		const autoLearn = AUTONOMY_AUTO_LEARN_PRESETS.safe;
+		expect(list.openItem("auto-learn")).toBe(true);
+		const lease = () =>
+			list
+				.render(176)
+				.map(stripVTControlCharacters)
+				.find((line) => line.includes(screenText().autoLearn.lease.label));
+		expect(lease()).toContain(String(autoLearn.leaseMinutes));
+		reopened(enter);
+		expect(lease()).toContain("17");
+		reopened(cancel, cancel);
+		expect(presets).toHaveBeenCalledExactlyOnceWith(autoLearn, "project");
+		expect(settings.getAutonomySettings()).toEqual(autonomy);
+		await settings.flush();
+		expect(settings.sibling().getProjectSettings()).toEqual({ ...project, autonomy, autoLearn });
+		expect(settings.getGlobalSettings()).toEqual(global);
+
+		// A selector can outlive project trust. Changing scope only changes the view, then the global row
+		// advances from its own 50 to 100, without copying the project's mode, limits or learning preset.
+		const { press: switchScope } = await open();
+		settings.setProjectTrusted(false);
+		switchScope(enter);
+		expect(settings.getGlobalSettings()).toEqual(global);
+		switchScope(down, down, down, down, enter, cancel, cancel);
+		await settings.flush();
+		expect(settings.sibling().getGlobalSettings()).toEqual({
+			...global,
+			autonomy: { maxStallTurns: 100, goalAutoContinueDelayMs: 250 },
+		});
+		expect(settings.getAutonomySettings().mode).toBe("off");
+		expect(runtime.session.backgroundLanes.goalAutoContinueHold()).not.toBe("off");
+		expect(presets).toHaveBeenCalledOnce();
+
+		// Visiting a scope must never publish settings, including when the old scope has source paths
+		// or model pins. A subsequent explicit edit uses only the selected destination's values.
+		settings.setProjectTrusted(true);
+		settings.setSelfModificationSettings({ enabled: false, sourcePaths: ["global-checkout"] });
+		settings.setSelfModificationSettings(
+			{ enabled: false, sourcePath: "project-checkout", sourcePaths: ["extra"] },
+			"project",
+		);
+		settings.setContextCurationSettings({ enabled: false, maxJobsPerTurn: 4 });
+		settings.setContextCurationSettings({ enabled: false, model: "fixture/project", maxJobsPerTurn: 1 }, "project");
+		settings.setCostGuardSettings({ enabled: false, maxTurnUsd: 3, action: "warn" });
+		settings.setCostGuardSettings({ enabled: false, maxTurnUsd: 9, action: "downgrade" }, "project");
+		settings.setProjectContextFiles("off", "project");
+		settings.setModelRouterSettings({ enabled: false, selectionMode: "manual" });
+		settings.setModelRouterSettings(
+			{ enabled: false, selectionMode: "hybrid", cheapModel: "fixture/project" },
+			"project",
+		);
+		await settings.flush();
+		const before = settings.getGlobalSettings();
+		const overlay = settings.getProjectSettings();
+		const directory = settings.getDirectoryResourceProfileSettings();
+		const { list: menu, press } = await open("self-modification");
+		press(enter);
+		expect(settings.getGlobalSettings()).toEqual(before);
+		press(down, down, enter, "x", enter, cancel);
+		expect(settings.getGlobalSettings().selfModification).toEqual({ ...before.selfModification, sourcePath: "x" });
+		for (const [id, keys] of [
+			["context-curation", [down, down, down, enter]],
+			["cost-guard", [down, down, down, enter]],
+			["model-router", [down, down, enter]],
+			["project-context-files", [enter]],
+		] as const) {
+			const previous = settings.getGlobalSettings();
+			expect(menu.openItem(id)).toBe(true);
+			press(enter);
+			expect(settings.getGlobalSettings(), id).toEqual(previous);
+			press(...keys, cancel);
+		}
+		press(cancel);
+		await settings.flush();
+		const stored = settings.sibling();
+		expect(stored.getProjectSettings()).toEqual(overlay);
+		expect(stored.getDirectoryResourceProfileSettings()).toEqual(directory);
+		expect(stored.getGlobalSettings()).toEqual({
+			...before,
+			selfModification: { ...before.selfModification, sourcePath: "x" },
+			contextPolicy: { ...before.contextPolicy, curation: { enabled: false, maxJobsPerTurn: 8 } },
+			costGuard: { enabled: false, maxTurnUsd: 3, action: "downgrade" },
+			modelRouter: { ...before.modelRouter, selectionMode: "auto" },
+		});
+	} finally {
+		presets.mockRestore();
+		try {
+			mode.stop();
+		} finally {
+			await runtime.dispose();
+		}
+	}
 }
 
 /**
@@ -2155,6 +2298,7 @@ async function verifyModeWitnessesBody(world: HarnessWorld): Promise<void> {
 		"a crash during shutdown leaves an untracked owned child alone",
 	).toEqual([]);
 
+	await verifyAutonomySettings(world);
 	const standard = await runInteractiveStop(world, false);
 	expect(standard.failures, "a stop with nothing failing rethrows nothing").toEqual([]);
 	expect(standard.warnings, "the held warning is released by the stop").toEqual([INTERACTIVE_STOP_WARNING]);

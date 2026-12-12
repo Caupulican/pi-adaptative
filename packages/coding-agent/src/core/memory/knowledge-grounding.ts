@@ -1,6 +1,7 @@
 /** Whole-original grounding in bounded windows, shared by the collector and explicit admission. */
+
+import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
-import { estimateTokensFromChars } from "../context/context-item.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionResult } from "../decision/evaluation.ts";
 import { createDecisionProgram } from "../decision/program.ts";

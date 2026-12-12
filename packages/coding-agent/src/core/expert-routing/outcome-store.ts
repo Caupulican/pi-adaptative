@@ -51,10 +51,6 @@ export class ExpertOutcomeStore {
 		this.records = loadJsonArraySync<ExpertOutcomeRecord>(filePath);
 	}
 
-	private _persist(): void {
-		persistJsonArraySync(this.filePath, this.records);
-	}
-
 	/**
 	 * Records a verified outcome from a completed worker attempt.
 	 * Host verification owns truth; worker self-reports are not directly accepted.
@@ -92,7 +88,7 @@ export class ExpertOutcomeStore {
 		};
 
 		this.records.push(record);
-		this._persist();
+		persistJsonArraySync(this.filePath, this.records);
 		return record;
 	}
 
@@ -108,9 +104,7 @@ export class ExpertOutcomeStore {
 		if (filter?.workClass) {
 			result = result.filter((r) => r.work_class === filter.workClass);
 		}
-		if (filter?.role) {
-			// Task signatures or roles can be filtered
-		}
+		if (filter?.role) result = result.filter((r) => r.role === filter.role);
 		if (filter?.successClass) {
 			result = result.filter((r) => r.success_class === filter.successClass);
 		}

@@ -15,6 +15,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME } from "../config.ts";
+import { estimateTokensFromChars } from "../kernel/compaction/token-budget.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import { localDayKey } from "../kernel/utils/local-day.ts";
 import { resolvePath } from "../utils/paths.ts";
@@ -22,7 +23,6 @@ import type { AgentIdentity } from "./agent-identity.ts";
 import type { SessionConfinement } from "./autonomy/session-confinement.ts";
 import type { CodeModeSourceTool } from "./codemode/catalog.ts";
 import { codeModePrompt, isCodeModeTool } from "./codemode/wiring.ts";
-import { estimateTokensFromChars } from "./context/context-item.ts";
 import { resolveMemoryPromptBudget } from "./context/memory-prompt-budget.ts";
 import { instructionFilePlaces } from "./delegation/worker-parent-ceiling.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";

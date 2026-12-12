@@ -2146,7 +2146,7 @@ export class AgentSession {
 			createMemoryReloadSnapshot: () => this._memory.createReloadSnapshot(),
 			restoreMemoryReloadSnapshot: (snapshot) => this._memory.restoreReloadSnapshot(snapshot),
 			initializeMemory: () => this._memory.initialize(),
-			saveGoalStateSnapshot: (...args) => this._goals.saveState(...args),
+			saveGoalStateSnapshot: (...args) => this._goals.saveToolState(...args),
 			prepareCompletionPresentation: (...args) => this._goals.prepareCompletionPresentation(...args),
 			getGoalAutoContinueNote: () => this._goals.autoContinueNote(),
 			goalClock: config.timers.port("goal-continuation"),

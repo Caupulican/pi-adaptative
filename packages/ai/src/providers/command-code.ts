@@ -8,17 +8,7 @@
  */
 
 import { calculateCost } from "../models.ts";
-import type {
-	AssistantMessage,
-	Context,
-	Model,
-	SimpleStreamOptions,
-	StreamFunction,
-	StreamOptions,
-	TextContent,
-	ThinkingContent,
-	ToolCall,
-} from "../types.ts";
+import type { AssistantMessage, Context, Model, SimpleStreamOptions, StreamFunction, StreamOptions } from "../types.ts";
 import { appendAssistantMessageDiagnostic, singleLinePreview } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { parseStreamingJsonState } from "../utils/json-parse.ts";
@@ -43,11 +33,11 @@ import {
 	completeAssistantStream,
 	createAssistantMessage,
 	createProviderRetryOptions,
-	finishTextOrThinkingBlock,
 	markProviderTransportPreWire,
 	prepareProviderWireSend,
 	propagateProviderTransportGuard,
 	resolveCacheRetention,
+	SequentialContent,
 	terminateAssistantStreamWithError,
 } from "./provider-runtime.ts";
 
@@ -372,10 +362,9 @@ function isLengthFinish(finish: ServiceEvent): boolean {
 
 /** One model turn being assembled from the service's events, over one or more posts. */
 class CommandCodeTurn {
-	private open: TextContent | ThinkingContent | undefined;
 	private readonly model: Model<"command-code-generate">;
 	private readonly output: AssistantMessage;
-	private readonly stream: AssistantMessageEventStream;
+	private readonly blocks: SequentialContent;
 	private readonly toolNameMap: ToolNameMap;
 	/** The tools' own schemas by provider tool name. */
 	private readonly toolSchemas: ReadonlyMap<string, object>;
@@ -391,7 +380,7 @@ class CommandCodeTurn {
 	) {
 		this.model = model;
 		this.output = output;
-		this.stream = stream;
+		this.blocks = new SequentialContent(stream, output);
 		this.toolNameMap = toolNameMap;
 		this.toolSchemas = toolSchemas;
 	}
@@ -405,17 +394,17 @@ class CommandCodeTurn {
 		for await (const event of readEvents(response, signal)) {
 			switch (event.type) {
 				case "text-delta":
-					if (typeof event.text === "string" && event.text) this.append("text", event.text);
+					if (typeof event.text === "string" && event.text) this.blocks.append("text", event.text);
 					break;
 				case "reasoning-start":
 				case "reasoning-end":
-					this.close();
+					this.blocks.close();
 					break;
 				case "reasoning-delta":
-					if (typeof event.text === "string" && event.text) this.append("thinking", event.text);
+					if (typeof event.text === "string" && event.text) this.blocks.append("thinking", event.text);
 					break;
 				case "tool-input-start": {
-					this.close();
+					this.blocks.close();
 					const id = toolInputEventId(event);
 					if (id) {
 						pendingToolInputs.set(id, {
@@ -447,7 +436,7 @@ class CommandCodeTurn {
 				case "tool-input-end":
 					break;
 				case "tool-call": {
-					this.close();
+					this.blocks.close();
 					const id = toolInputEventId(event);
 					if (id) pendingToolInputs.delete(id);
 					if (event.providerExecuted !== true) this.toolCall(event);
@@ -455,7 +444,7 @@ class CommandCodeTurn {
 				}
 				case "tool-result":
 					// The result of a call the service ran itself.
-					this.close();
+					this.blocks.close();
 					break;
 				case "cache-write-tokens":
 					cacheWriteSeen = tokenCount(event.cacheWriteTokens) || cacheWriteSeen;
@@ -473,7 +462,7 @@ class CommandCodeTurn {
 					this.unreadKinds.add(event.type);
 			}
 		}
-		this.close();
+		this.blocks.close();
 		if (!finish) {
 			signal?.throwIfAborted();
 			throw new CommandCodeError(
@@ -515,29 +504,6 @@ class CommandCodeTurn {
 		});
 	}
 
-	private append(kind: "text" | "thinking", text: string): void {
-		let block = this.open;
-		if (block?.type !== kind) {
-			this.close();
-			block = kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" };
-			this.open = block;
-			this.output.content.push(block);
-			this.stream.push({ type: `${kind}_start`, contentIndex: this.lastIndex(), partial: this.output });
-		}
-		if (block.type === "text") block.text += text;
-		else block.thinking += text;
-		this.stream.push({ type: `${kind}_delta`, contentIndex: this.lastIndex(), delta: text, partial: this.output });
-	}
-
-	private close(): void {
-		finishTextOrThinkingBlock(this.stream, this.output, this.open, this.lastIndex());
-		this.open = undefined;
-	}
-
-	private lastIndex(): number {
-		return this.output.content.length - 1;
-	}
-
 	private toolCall(event: ServiceEvent): void {
 		const input = readToolInput(event.input ?? event.args);
 		const providerToolName = typeof event.toolName === "string" ? event.toolName : "";
@@ -548,23 +514,13 @@ class CommandCodeTurn {
 	}
 
 	private emitToolCall(id: string | undefined, providerToolName: string, input: ToolInput): void {
-		const toolCall: ToolCall = {
+		this.blocks.toolCall({
 			type: "toolCall",
 			id: id || `call_${uuidv7()}`,
 			name: this.toolNameMap.toOriginalName(providerToolName),
 			arguments: input.arguments,
 			...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
-		};
-		this.output.content.push(toolCall);
-		const contentIndex = this.lastIndex();
-		this.stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
-		this.stream.push({
-			type: "toolcall_delta",
-			contentIndex,
-			delta: JSON.stringify(toolCall.arguments),
-			partial: this.output,
 		});
-		this.stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: this.output });
 	}
 
 	private finishLeg(finish: ServiceEvent, cacheWriteSeen: number | undefined): string | undefined {

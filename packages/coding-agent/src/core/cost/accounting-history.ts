@@ -15,7 +15,7 @@ import {
 	type AccountingSourceRevision,
 	accountingProjectionPath,
 } from "./accounting-evidence.ts";
-import { readAccountingFragment, readAccountingFragmentSync } from "./accounting-fragments.ts";
+import { readAccountingFragment } from "./accounting-fragments.ts";
 import { type HistoricalAccountingProjection, projectHistoricalAccounting } from "./accounting-projection.ts";
 import { decodeAccountingProjection } from "./accounting-projection-codec.ts";
 import { readSemanticAccountingEvidence } from "./semantic-accounting-evidence.ts";
@@ -262,47 +262,6 @@ export async function readAccountedSession(
 	if (!entries || !(await versionsMatch(loaded.versions)))
 		throw new FileSnapshotChangedError("Accounting source changed before projection.");
 	return { projection: loaded.projection, entries: projectHistoricalAccounting(entries, loaded.projection) };
-}
-
-/** The synchronous API retains the same captured-byte validation for non-interactive callers. */
-export function readProjectedSessionEntriesSync(sessionFile: string): readonly SessionEntry[] | undefined {
-	try {
-		let projection = decodeAccountingProjection(
-			JSON.parse(
-				decodeBytes(
-					readBoundedFileSync(
-						accountingProjectionPath(sessionFile),
-						MAX_ACCOUNTING_BYTES,
-						"Accounting projection",
-					),
-				),
-			),
-		);
-		const raw = readBoundedFileSync(sessionFile, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting session source");
-		const entries = capturedEntries(projection, raw, sessionFile);
-		if (!entries) return undefined;
-		const evidenceStates = new Map<string, string>();
-		for (const source of revisions(projection)) {
-			try {
-				const bytes =
-					source.path === sessionFile
-						? raw
-						: readBoundedFileSync(source.path, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting evidence");
-				if (!matchesBytes(source, bytes, source.path === sessionFile)) {
-					if (source.path === sessionFile) return undefined;
-					evidenceStates.set(revisionKey(source), "changed after reconciliation; retained parent accounting");
-				}
-			} catch (error) {
-				if (!isMissingFileError(error) || source.path === sessionFile) throw error;
-				evidenceStates.set(revisionKey(source), "absent after reconciliation; retained parent accounting");
-			}
-		}
-		projection = annotateEvidence(projection, evidenceStates);
-		return projectHistoricalAccounting(entries, projection);
-	} catch (error) {
-		if (isMissingFileError(error)) return readAccountingFragmentSync(sessionFile);
-		throw error;
-	}
 }
 
 /** Reconcile existing evidence only. No transcript writes, runtime creation or execution recovery. */

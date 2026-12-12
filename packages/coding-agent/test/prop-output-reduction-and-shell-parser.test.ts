@@ -1,12 +1,5 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import {
-	applyEditMatchPlan,
-	detectLineEnding,
-	normalizeToLF,
-	planEditsToNormalizedContent,
-	restoreLineEndings,
-} from "../src/core/tools/edit-diff.ts";
 import { formatOutputReductionNotice, reduceToolOutput } from "../src/core/tools/output-reduction.ts";
 import {
 	MAX_COMPOUND_DEPTH,
@@ -14,7 +7,7 @@ import {
 	tokenizeShellCommand,
 } from "../src/core/tools/shell-command-parser.ts";
 
-describe("prop: output-reduction, shell-command-parser, and edit-diff invariants", () => {
+describe("prop: output-reduction and shell-command-parser invariants", () => {
 	it("reduceToolOutput preserves byte reduction invariants, determinism, and valid notice formatting", () => {
 		const cmdArb = fc.constantFrom("rg foo src/", "git status", "cargo check", "tsc --noEmit", "echo hi", "ls -la");
 		const lineArb = fc.oneof(
@@ -95,31 +88,6 @@ describe("prop: output-reduction, shell-command-parser, and edit-diff invariants
 				}
 			}),
 			{ numRuns: 30 },
-		);
-	});
-
-	it("edit-diff preserves line endings and replaces unique non-overlapping targets cleanly", () => {
-		fc.assert(
-			fc.property(
-				fc.uniqueArray(fc.stringMatching(/^[a-z0-9]{6,14}$/), { minLength: 4, maxLength: 10 }),
-				fc.constantFrom<"\n" | "\r\n">("\n", "\r\n"),
-				fc.integer({ min: 0, max: 3 }),
-				(lines, eol, editIdxRaw) => {
-					const raw = lines.join(eol);
-					expect(detectLineEnding(raw)).toBe(eol);
-					const normalized = normalizeToLF(raw);
-					expect(restoreLineEndings(normalized, eol)).toBe(raw);
-
-					const targetIdx = editIdxRaw % lines.length;
-					const oldText = lines[targetIdx]!;
-					const newText = `${oldText}_edited`;
-					const plan = planEditsToNormalizedContent(normalized, [{ oldText, newText }], "test.ts");
-					const applied = applyEditMatchPlan(normalized, plan, "test.ts");
-					const expectedLines = lines.map((l, i) => (i === targetIdx ? newText : l));
-					expect(restoreLineEndings(applied.newContent, eol)).toBe(expectedLines.join(eol));
-				},
-			),
-			{ numRuns: 120 },
 		);
 	});
 });

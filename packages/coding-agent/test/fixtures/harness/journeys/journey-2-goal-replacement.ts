@@ -44,6 +44,7 @@ async function verifyReplacementVariant(
 	const routeReached = createBarrier();
 	const releaseRoute = createBarrier();
 	let preflightArmed = false;
+	let intercept = false;
 	const extensionErrors: string[] = [];
 	const { session } = await world.createRootSession("root", {
 		agentDir,
@@ -51,6 +52,11 @@ async function verifyReplacementVariant(
 		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
 		extensionFactories: [
 			(pi) => {
+				pi.on("input", () => {
+					if (!intercept) return;
+					intercept = false;
+					return { action: "handled" };
+				});
 				pi.on("before_agent_start", async () => {
 					if (!preflightArmed) return;
 					preflightArmed = false;
@@ -83,14 +89,28 @@ async function verifyReplacementVariant(
 		const beforeRequests = world.provider.requests.length;
 		const beforeEntries = manager.getBranch().length;
 		const pendingContext = `${label}: retained next-turn evidence`;
-		if (world.systemOne.enabled) {
+		if (world.systemOne.enabled || holdAtPreflight) {
 			if (holdAtPreflight) {
+				// Accepting input in an extension does not open a foreground model execution.
+				intercept = true;
+				world.systemOne.enterPhase(`${label}-intercepted-a`, ROUTE_JUDGMENTS);
+				const handled = await withDeadline(
+					world.trace,
+					"extension intercepts the continuation",
+					session.continueGoalOnce({ maxStallTurns: 3 }),
+				);
+				expect(intercept).toBe(false);
+				expect(handled.submitted).toBe(false);
+				expect(session.getGoalStateSnapshot()?.continuationTurnsUsed).toBe(1);
+				expect(world.provider.requests).toHaveLength(beforeRequests);
+
 				await session.sendCustomMessage(
 					{ customType: "goal-replacement-context", content: pendingContext, display: false },
 					{ deliverAs: "nextTurn" },
 				);
 				preflightArmed = true;
-				world.systemOne.enterPhase(`${label}-held-a-preflight`, ROUTE_JUDGMENTS);
+				// The extension consumed no work, so the unchanged route needs no fresh judgment.
+				world.systemOne.enterPhase(`${label}-held-a-preflight`, {});
 			} else
 				world.systemOne.enterPhase(`${label}-held-a-route`, ROUTE_JUDGMENTS, {
 					gate: releaseRoute.promise,
@@ -176,7 +196,7 @@ async function verifyReplacementVariant(
 			outcome: "completed",
 		});
 		await withDeadline(world.trace, `${label}: B foreground released`, session.waitForForegroundIdle());
-		if (holdAtPreflight && world.systemOne.enabled) {
+		if (holdAtPreflight) {
 			const request = world.provider.requests[beforeRequests];
 			expect(request, `${label}: B owns the preserved context request`).toBeDefined();
 			expect(
@@ -192,6 +212,7 @@ async function verifyReplacementVariant(
 			goalId: `${label}-b`,
 			status: "active",
 			tokenBudget: 50_000,
+			continuationTurnsUsed: 1,
 		});
 		expect(
 			manager

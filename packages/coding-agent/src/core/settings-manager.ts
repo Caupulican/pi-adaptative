@@ -1518,11 +1518,11 @@ export class SettingsManager {
 		this.modelRouterDefaultEnabled = enabled;
 	}
 
-	getModelRouterSettings() {
+	getModelRouterSettings(scope?: SettingsScope) {
 		return resolveModelRouterSettings(
-			this.settings.modelRouter,
+			(scope ? this.scopeRecord(scope) : this.settings).modelRouter,
 			this.modelRouterDefaultEnabled,
-			this.getProfileModelRouterSettings(),
+			scope ? undefined : this.getProfileModelRouterSettings(),
 		);
 	}
 

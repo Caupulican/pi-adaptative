@@ -589,7 +589,7 @@ describe("worker mutation review", () => {
 		conversation.appendMessage({ role: "user", content: "second", timestamp: 2 });
 		conversation.recordChangedFile("b", "second.txt");
 		expect(conversation.getAttemptTranscript("a")?.messages.map(({ message }) => message.content)).toEqual(["first"]);
-		expect(conversation.getLastAttemptMessage("b")?.content).toBe("second");
+		expect(conversation.getAttemptTranscript("b")?.messages.at(-1)?.message.content).toBe("second");
 		session.appendCustomEntry(WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE, { attemptId: "a" });
 		conversation.recordChangedFile("a", "later.txt");
 		expect(conversation.getAttemptTranscript("a")).toBeUndefined();

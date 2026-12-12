@@ -38,6 +38,7 @@ import {
 	type TaskPostflightRuleInput,
 } from "../project-rules/types.ts";
 import {
+	type SteeringCertificate,
 	SteeringJudgmentUnavailableError,
 	SteeringSemanticFailedError,
 	type SystemOneSteeringPlane,
@@ -118,7 +119,7 @@ import {
 	ObjectiveProgressMarkerGuard,
 	type StallEvaluation,
 } from "./objective-stall-fingerprint.ts";
-import { judgeTransition } from "./transition-judgment.ts";
+import { judgeTransition, type TransitionJudgment } from "./transition-judgment.ts";
 
 export type ExecutionLoopMode = "legacy_goal" | "objective_shadow" | "objective_primary" | "start_only" | "interactive";
 
@@ -1303,9 +1304,6 @@ export class ObjectiveExecutionController {
 					const holdOnUnsettled = profile === "system_one_required";
 					const steeringCertRefs: string[] = [];
 					const completionAdvice: string[] = [];
-					const recordCompletionAdvice = (advice: string): void => {
-						completionAdvice.push(advice);
-					};
 
 					// FC-070, FC-071, FC-072: Canonical proof state on real projection without asserted verificationPassed:true
 					const objRecord = runtime.objectives[objectiveId];
@@ -1385,28 +1383,44 @@ export class ObjectiveExecutionController {
 							: {}),
 					};
 
+					const proofScope = {
+						objectiveId,
+						evidenceRevision,
+						signal,
+						holdOnUnsettled,
+						onAdvisory: (advice: string) => completionAdvice.push(advice),
+					};
+					const settleTransition = (
+						judgment: TransitionJudgment<SteeringCertificate>,
+						reason: string,
+						requiredDirective?: string,
+					) => {
+						if (judgment.certificate) steeringCertRefs.push(judgment.certificate.certificate_id);
+						if (judgment.kind === "held")
+							return this.heldCompletion(admission?.key, objectiveId, runtime, judgment.reasonCodes);
+						if (judgment.kind === "advisory") return undefined;
+						const cert = judgment.certificate;
+						if (
+							cert.semantic_outcome === "pass" &&
+							(requiredDirective === undefined || cert.directive === requiredDirective)
+						)
+							return undefined;
+						return this.rejectedCompletion(signal, objectiveId, runtime, [
+							reason,
+							...(cert.failed_semantic_predicates ?? []),
+						]);
+					};
+
 					// 1. PH-150, FC-062: JEV-024 completion plausibility on canonical proof state BEFORE finalization gates
 					if (this.deps.steeringPlane) {
-						const j24 = await judgeTransition(this.deps.steeringPlane, "JEV-024", canonicalProofState, {
-							objectiveId,
-							evidenceRevision,
-							signal,
-							holdOnUnsettled,
-							onAdvisory: recordCompletionAdvice,
-						});
-						if (j24.certificate) steeringCertRefs.push(j24.certificate.certificate_id);
-						if (j24.kind === "held")
-							return this.heldCompletion(admission?.key, objectiveId, runtime, j24.reasonCodes);
-						if (
-							j24.kind === "judged" &&
-							(j24.certificate.semantic_outcome !== "pass" ||
-								j24.certificate.directive !== "completion_candidate")
-						) {
-							return this.rejectedCompletion(signal, objectiveId, runtime, [
-								"completion_not_plausible",
-								...(j24.certificate.failed_semantic_predicates ?? []),
-							]);
-						}
+						const j24 = await judgeTransition(
+							this.deps.steeringPlane,
+							"JEV-024",
+							canonicalProofState,
+							proofScope,
+						);
+						const stop = settleTransition(j24, "completion_not_plausible", "completion_candidate");
+						if (stop) return stop;
 					}
 
 					// RCG-043: completion project rules. A blocking violation queues repair work and
@@ -1529,18 +1543,10 @@ export class ObjectiveExecutionController {
 									evalResultDetails: evalResult,
 									bugFix,
 								},
-								{ objectiveId, evidenceRevision, signal, holdOnUnsettled, onAdvisory: recordCompletionAdvice },
+								proofScope,
 							);
-							if (j25.certificate) steeringCertRefs.push(j25.certificate.certificate_id);
-							if (j25.kind === "held")
-								return this.heldCompletion(admission?.key, objectiveId, runtime, j25.reasonCodes);
-
-							if (j25.kind === "judged" && j25.certificate.semantic_outcome !== "pass") {
-								return this.rejectedCompletion(signal, objectiveId, runtime, [
-									"primary_completion_failed",
-									...(j25.certificate.failed_semantic_predicates ?? []),
-								]);
-							}
+							const primaryStop = settleTransition(j25, "primary_completion_failed");
+							if (primaryStop) return primaryStop;
 
 							// 4. PH-153, FC-064, FC-073: JEV-026 cold adversarial challenge (cold proof-bearing)
 							const coldProofState = {
@@ -1553,24 +1559,9 @@ export class ObjectiveExecutionController {
 								diffDigest,
 								...completionEvidence,
 							};
-							const j26 = await judgeTransition(this.deps.steeringPlane, "JEV-026", coldProofState, {
-								objectiveId,
-								evidenceRevision,
-								signal,
-								holdOnUnsettled,
-								onAdvisory: recordCompletionAdvice,
-							});
-							if (j26.certificate) steeringCertRefs.push(j26.certificate.certificate_id);
-							if (j26.kind === "held")
-								return this.heldCompletion(admission?.key, objectiveId, runtime, j26.reasonCodes);
-							// The challenge pack's own failures (a missing requirement among them) are the certificate's
-							// failed predicates; its outcome is the whole verdict.
-							if (j26.kind === "judged" && j26.certificate.semantic_outcome !== "pass") {
-								return this.rejectedCompletion(signal, objectiveId, runtime, [
-									"adversarial_completion_failed",
-									...(j26.certificate.failed_semantic_predicates ?? []),
-								]);
-							}
+							const j26 = await judgeTransition(this.deps.steeringPlane, "JEV-026", coldProofState, proofScope);
+							const challengeStop = settleTransition(j26, "adversarial_completion_failed");
+							if (challengeStop) return challengeStop;
 						}
 
 						// 5. PH-154, FC-042: jscpd + JEV-044 final semantic-dedup sweep
@@ -1623,25 +1614,10 @@ export class ObjectiveExecutionController {
 										releaseRules: activeCharter.release,
 										...(packageArtifact !== undefined ? { packageArtifact } : {}),
 									},
-									{
-										objectiveId,
-										evidenceRevision,
-										signal,
-										holdOnUnsettled,
-										onAdvisory: recordCompletionAdvice,
-									},
+									proofScope,
 								);
-								if (j28.certificate) steeringCertRefs.push(j28.certificate.certificate_id);
-								if (j28.kind === "held")
-									return this.heldCompletion(admission?.key, objectiveId, runtime, j28.reasonCodes);
-
-								// deploy_safe is one of the outcome's predicates: a pass already means it held.
-								if (j28.kind === "judged" && j28.certificate.semantic_outcome !== "pass") {
-									return this.rejectedCompletion(signal, objectiveId, runtime, [
-										"release_readiness_rejected",
-										...(j28.certificate.failed_semantic_predicates ?? []),
-									]);
-								}
+								const stop = settleTransition(j28, "release_readiness_rejected");
+								if (stop) return stop;
 							}
 						}
 

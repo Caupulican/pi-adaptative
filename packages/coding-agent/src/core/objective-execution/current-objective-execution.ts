@@ -13,11 +13,15 @@ export class ObjectiveExecutionInterruptedError extends Error {
 	}
 }
 
+/** Accounting follows the goal's lifetime across edits. Control effects belong to exactly one execution. */
+export function sameGoalInstance(expected: GoalState, current: GoalState): boolean {
+	return current.goalId === expected.goalId && current.createdAt === expected.createdAt;
+}
+
 export function sameGoalExecution(expected: GoalState, current: GoalState | undefined): boolean {
 	return (
 		current !== undefined &&
-		current.goalId === expected.goalId &&
-		current.createdAt === expected.createdAt &&
+		sameGoalInstance(expected, current) &&
 		current.status === expected.status &&
 		current.ownerCorrection?.ownerEntryId === expected.ownerCorrection?.ownerEntryId &&
 		(current.executionEpoch ?? 0) === (expected.executionEpoch ?? 0)
@@ -131,14 +135,29 @@ export class GoalExecutionCustody {
 			pending.committed ||
 			!sameGoalExecution(pending.goal, previous) ||
 			!sameGoalExecution(pending.goal, pending.turn.goal) ||
-			next.goalId !== previous?.goalId ||
-			next.createdAt !== previous.createdAt ||
+			!previous ||
+			!sameGoalInstance(next, previous) ||
 			next.status !== "completed" ||
 			next.events.at(-1)?.type !== "complete_goal"
 		)
 			throw new ObjectiveExecutionInterruptedError("goal_changed");
 		receipt.signal.throwIfAborted();
 		pending.assertCurrent();
+	}
+
+	/** The goal tool may refine a requirement while the submitting foreground is working on it. */
+	requirementPublished(author: GoalForegroundTurn, previous: GoalState, next: GoalState): void {
+		const turn = this.foreground.get(author);
+		const event = next.events.at(-1)?.type;
+		if (
+			turn &&
+			(event === "add_requirement" || event === "set_requirement_check") &&
+			sameGoalExecution(turn.goal, previous) &&
+			sameGoalInstance(previous, next) &&
+			next.status === previous.status &&
+			next.revision === (previous.revision ?? 0) + 1
+		)
+			turn.goal = next;
 	}
 
 	/** Promote only the submitting turn after the exact completed journal entry has been read back. */

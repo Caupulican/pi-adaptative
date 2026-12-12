@@ -3,8 +3,9 @@ import { createEmptyUsage } from "@caupulican/pi-ai";
 import { describe, expect, it } from "vitest";
 import { redactCredentialContent } from "../src/core/secrets/credential-model-content.ts";
 import { createProviderRequestSecretPolicy } from "../src/core/secrets/provider-request-secrets.ts";
+import { hasCredentialLiteral, redactKnownSecrets, redactTokenShapes } from "../src/core/security/secret-text.ts";
 
-const secret = "sk-opaque-credential-shaped-value";
+const secret = `sk-${"fixture".repeat(5)}`;
 const redact = (text: string) => text.replaceAll(secret, "[redacted]");
 const model: Model<Api> = {
 	id: "local-crypto",
@@ -159,4 +160,20 @@ describe("provider cryptographic provenance", () => {
 			),
 		).toThrow("signed-content");
 	});
+});
+
+it("refuses key-shaped source and redacts unregistered TypeSafe and OpenRouter keys", () => {
+	const marker = "f".repeat(64);
+	for (const key of [
+		`apikey_${marker}_${marker}`,
+		`sk-or-v1-${marker}`,
+		`AKIA${"X".repeat(16)}`,
+		`glpat-${"z".repeat(20)}`,
+	]) {
+		const text = ["sk-example-only", key, key].join(" ");
+		expect(hasCredentialLiteral(text)).toBe(true);
+		expect(redactKnownSecrets(text)).not.toContain(marker);
+		expect(redactTokenShapes(text)).not.toContain(marker);
+	}
+	expect(hasCredentialLiteral("Read TYPESAFE_API_KEY or OPENROUTER_API_KEY from the environment.")).toBe(false);
 });

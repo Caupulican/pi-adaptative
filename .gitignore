@@ -14,6 +14,13 @@ __pycache__/
 
 # Environment
 .env
+.env.*
+!.env.example
+.pi/agent/auth.json
+*.key
+*.p12
+*.pfx
+*.pem
 
 # Editor files
 .vscode/

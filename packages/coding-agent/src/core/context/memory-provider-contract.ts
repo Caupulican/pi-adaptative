@@ -1,12 +1,7 @@
+import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
 import type { MemoryReadContext } from "../memory/memory-read-context.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
-import {
-	type ContextEvidenceRef,
-	type ContextItem,
-	type ContextMemoryRef,
-	estimateTokensFromText,
-	type MemoryScope,
-} from "./context-item.ts";
+import type { ContextEvidenceRef, ContextItem, ContextMemoryRef, MemoryScope } from "./context-item.ts";
 
 export type MemoryProviderSource = "pi_native" | "custom_local" | "external_provider" | "transcript_recall";
 
@@ -259,7 +254,7 @@ export function memorySearchResultToContextItem(result: MemorySearchResult, crea
 		summary,
 		primaryRef: { type: "memory", ref: primaryRef },
 		evidenceRefs: contextEvidenceRefs(item.evidenceRefs),
-		tokenEstimate: estimateTokensFromText(summary),
+		tokenEstimate: estimateStringTokens(summary),
 		byteEstimate: Buffer.byteLength(summary),
 		retrievalScore: result.score,
 		...(item.stale !== undefined ? { stale: item.stale } : {}),

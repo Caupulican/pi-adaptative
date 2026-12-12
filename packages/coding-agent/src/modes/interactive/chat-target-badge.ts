@@ -43,7 +43,7 @@ export function formatActiveChatTargetBadge(
 			return text.chat.teamBadgeOnly(target.teamId);
 		}
 		default: {
-			const _exhaustive: never = target;
+			target satisfies never;
 			return text.chat.rootBadge;
 		}
 	}

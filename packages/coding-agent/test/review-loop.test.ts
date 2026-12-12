@@ -8,7 +8,6 @@ import {
 	computeReviewDeltaFiles,
 	finalizePeerReviewLoop,
 	MAX_FAILED_REVIEW_ROUNDS,
-	ReviewLoopTracker,
 	renderReviewLoopDirectives,
 	selectReviewerSubagentModel,
 	summarizePeerReviewLoop,
@@ -39,10 +38,39 @@ import {
 	type PlanRecord,
 	type PlanRuntimeState,
 } from "../src/core/plan/plan-graph.ts";
-import { directorRolePrompt } from "../src/core/provider-prompt-contracts.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+function createPeerReviewFixture() {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+	const journal = new PeerReviewJournal(() => manager);
+	const scope = {
+		sessionId: manager.getSessionId(),
+		objectiveId: "goal-1",
+		contractDigest: "digest-1",
+		semanticEnabled: false,
+		candidateId: "cand-1",
+		candidateKind: "repository" as const,
+	};
+	const makeReceipt = (
+		key: string,
+		verdict: PeerReviewReceipt["verdict"],
+		extra?: Partial<PeerReviewReceipt>,
+	): PeerReviewReceipt => ({
+		key,
+		scope,
+		stage: "delivery",
+		outcome: "reviewed",
+		...(verdict ? { verdict } : {}),
+		peer: "openai-codex/gpt-6.2-sol",
+		summary: `Summary ${key}`,
+		limitations: verdict === "insufficient_evidence" ? ["Current-candidate evidence is unavailable"] : [],
+		findings: verdict === "findings" ? [{ summary: "Bug", evidence: "x", requiredCheck: "Inspect the owner" }] : [],
+		...extra,
+	});
+	return { manager, journal, scope, makeReceipt };
+}
 
 describe("Host-tracked two-model iterative review loop", () => {
 	it("selects configured peer first, then distinct family, distinct model, and warns on same-model fallback", () => {
@@ -127,44 +155,74 @@ describe("Host-tracked two-model iterative review loop", () => {
 		expect(check("second/shared", "second/shared")).toContain("independence_violation");
 	});
 
-	it("scopes follow-up review rounds to newly modified files and forces reconsideration after 3 failed rounds", () => {
+	it("scopes follow-up review rounds to newly modified files", () => {
 		expect(computeReviewDeltaFiles(["a.ts", "b.ts"], ["a.ts"])).toEqual(["b.ts"]);
 		expect(computeReviewDeltaFiles(["a.ts"], ["a.ts"], ["c.ts", "c.ts"])).toEqual(["c.ts"]);
 		expect(computeReviewDeltaFiles(["a.ts"], ["a.ts"])).toEqual(["a.ts"]);
+	});
 
-		const tracker = new ReviewLoopTracker();
-		const r1 = tracker.nextRoundPlan("goal-1", { candidateId: "rev-1", modifiedFiles: ["src/a.ts", "src/b.ts"] });
-		expect(r1.round).toBe(1);
-		expect(r1.reconsiderRequired).toBe(false);
-		expect(r1.directiveText).toContain("Flag similar bugs together");
-		expect(r1.directiveText).not.toContain("Focus subsequent reviews on newly modified code");
-
-		for (let i = 1; i <= MAX_FAILED_REVIEW_ROUNDS; i += 1) {
-			tracker.recordRound("goal-1", {
-				verdict: "failed",
-				candidateId: `rev-${i}`,
-				modifiedFiles: i === 1 ? ["src/a.ts", "src/b.ts"] : ["src/b.ts", "src/c.ts"],
-				findingClasses: ["toctou-race", "stale-cache"],
-			});
-		}
-
-		const after3 = tracker.nextRoundPlan("goal-1", {
-			candidateId: "rev-4",
-			modifiedFiles: ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"],
+	it("replays journal rounds once, groups sibling findings and reconsiders after three failed rounds", () => {
+		const { manager, journal, scope, makeReceipt } = createPeerReviewFixture();
+		const summarize = () =>
+			summarizePeerReviewLoop(new PeerReviewJournal(() => manager).read(), scope, "delivery", ["src/b.ts"]);
+		expect(summarize()).toMatchObject({ round: 1, failedRounds: 0, reconsiderApproach: false });
+		const first = makeReceipt("r1", "findings", {
+			findings: [
+				{ summary: "Stale result", evidence: "first sibling", requiredCheck: "Inspect both result consumers" },
+				{ summary: "Stale result", evidence: "second sibling", requiredCheck: "Inspect both result consumers" },
+			],
 		});
-		expect(after3.round).toBe(4);
-		expect(after3.failedRounds).toBe(3);
-		expect(after3.reconsiderRequired).toBe(true);
-		expect(after3.focusFiles).toEqual(["src/a.ts", "src/d.ts"]);
-		expect(after3.directiveText).toContain("Focus subsequent reviews on newly modified code");
-		expect(after3.directiveText).toContain("APPROACH RECONSIDERATION REQUIRED");
-		expect(after3.directiveText).toContain("stale-cache, toctou-race");
+		journal.record(makeReceipt("r1", undefined, { outcome: "pending" }));
+		expect(summarize()).toMatchObject({ round: 1, failedRounds: 0 });
+		journal.record(first);
+		expect(journal.read()[0]?.findings).toHaveLength(2);
+		expect(summarize()).toMatchObject({ round: 2, failedRounds: 1 });
+		journal.record({ ...first, acknowledgement: "Both siblings addressed", settled: true });
+		expect(summarize()).toMatchObject({ round: 2, failedRounds: 1 });
 
-		const reset = tracker.resetApproach("goal-1", "Replace custom locking with single queue owner");
-		expect(reset.approachGeneration).toBe(2);
-		expect(reset.failedRounds).toBe(0);
-		expect(reset.reconsiderRequired).toBe(false);
-		expect(reset.rounds).toEqual([]);
+		journal.record(makeReceipt("unavailable", undefined, { outcome: "unavailable" }));
+		journal.record(makeReceipt("stale-clean", "no_findings", { staleReason: "Candidate changed" }));
+		journal.record(makeReceipt("indeterminate", "insufficient_evidence"));
+		expect(summarize()).toMatchObject({ round: 3, failedRounds: 1, reconsiderApproach: false });
+		expect(finalizePeerReviewLoop(summarize(), "insufficient_evidence")).toEqual(summarize());
+		for (let round = 2; round <= MAX_FAILED_REVIEW_ROUNDS; round += 1) {
+			const expected = finalizePeerReviewLoop(summarize(), "findings");
+			journal.record(makeReceipt(`r${round}`, "findings"));
+			expect(summarize()).toEqual({ ...expected, round: expected.round + 1 });
+		}
+		const failed = summarize();
+		expect(failed).toMatchObject({ round: 5, failedRounds: 3, reconsiderApproach: true });
+		const directives = renderReviewLoopDirectives(failed);
+		expect(directives).toContain("Flag similar bugs together");
+		expect(directives).toContain("Focus subsequent reviews on newly modified code");
+		expect(directives).toContain("APPROACH RECONSIDERATION REQUIRED");
+		expect(directives).toContain("after 3 failed rounds");
+
+		journal.record(makeReceipt("clean", "no_findings"));
+		expect(summarize()).toMatchObject({ round: 6, failedRounds: 0, reconsiderApproach: false });
+		journal.record(makeReceipt("next-failure", "findings"));
+		expect(summarize()).toMatchObject({ round: 7, failedRounds: 1, reconsiderApproach: false });
+	});
+
+	it("keeps journal-backed rounds independent across sessions, objectives and review stages", () => {
+		const { journal, scope, makeReceipt } = createPeerReviewFixture();
+		journal.record(makeReceipt("delivery", "findings"));
+		journal.record(makeReceipt("plan", "no_findings", { stage: "plan" }));
+		journal.record(makeReceipt("other-goal", "no_findings", { scope: { ...scope, objectiveId: "goal-2" } }));
+		const other = createPeerReviewFixture();
+		other.journal.record(other.makeReceipt("other-session", "no_findings"));
+		expect(() => journal.record(other.makeReceipt("wrong-session", "findings"))).toThrow(
+			"Peer review session changed",
+		);
+		const receipts = [...journal.read(), ...other.journal.read()];
+		expect(summarizePeerReviewLoop(receipts, scope, "delivery")).toMatchObject({ round: 2, failedRounds: 1 });
+		for (const independent of [
+			summarizePeerReviewLoop(receipts, scope, "plan"),
+			summarizePeerReviewLoop(receipts, { ...scope, objectiveId: "goal-2" }, "delivery"),
+			summarizePeerReviewLoop(receipts, other.scope, "delivery"),
+		]) {
+			expect(independent).toMatchObject({ round: 2, failedRounds: 0, reconsiderApproach: false });
+		}
 	});
 
 	it("wires review-loop directives into verifierBrief and peer-review loop summaries", () => {
@@ -182,8 +240,6 @@ describe("Host-tracked two-model iterative review loop", () => {
 				round: 4,
 				failedRounds: 3,
 				newlyModifiedFiles: ["src/retry.ts"],
-				priorFindingClasses: ["race-condition"],
-				reconsiderRequired: true,
 			},
 		);
 		expect(brief).toContain("Flag similar bugs together");
@@ -345,32 +401,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 	});
 
 	it("ignores stale peer receipts and preserves review completion chronology in PeerReviewJournal", () => {
-		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
-		const journal = new PeerReviewJournal(() => manager);
-		const scope = {
-			sessionId: manager.getSessionId(),
-			objectiveId: "goal-1",
-			contractDigest: "digest-1",
-			semanticEnabled: false,
-			candidateId: "cand-1",
-			candidateKind: "repository" as const,
-		};
-		const makeReceipt = (
-			key: string,
-			verdict: "findings" | "no_findings",
-			extra?: Partial<PeerReviewReceipt>,
-		): PeerReviewReceipt => ({
-			key,
-			scope,
-			stage: "delivery",
-			outcome: "reviewed",
-			verdict,
-			peer: "openai-codex/gpt-6.2-sol",
-			summary: `Summary ${key}`,
-			limitations: [],
-			findings: verdict === "findings" ? [{ summary: "Bug", evidence: "x", requiredCheck: "test" }] : [],
-			...extra,
-		});
+		const { journal, scope, makeReceipt } = createPeerReviewFixture();
 
 		journal.record(makeReceipt("r1", "findings"));
 		journal.record(makeReceipt("r2", "no_findings"));
@@ -1664,29 +1695,34 @@ describe("Host-tracked two-model iterative review loop", () => {
 		expect(finalBindingWarning).not.toContain("gemini-4-hydrogen-high");
 	});
 
-	it("embeds two-model subagent review loop rules cleanly in system and director prompts", () => {
-		const systemPrompt = buildSystemPrompt({
-			cwd: "/tmp/project",
-			selectedTools: ["read", "edit", "delegate", "peer"],
-			toolSnippets: { read: "read files", edit: "edit files", delegate: "delegate workers", peer: "peer review" },
-			date: "2026-12-06",
-		});
-		expect(systemPrompt).toContain("second distinct model");
-		expect(systemPrompt).toContain("flag similar bugs together");
-		expect(systemPrompt).toContain("newly modified code");
-		expect(systemPrompt).toContain("reconsider the underlying approach after 3 failed rounds");
-
-		const directorPrompt = directorRolePrompt({
-			root: true,
-			writes: true,
-			writesConfigDir: true,
-			plan: true,
-			configDir: ".pi",
-		});
-		expect(directorPrompt).toContain("Work directly by default");
-		expect(directorPrompt).toContain("two-model review loop");
-		expect(directorPrompt).toContain("reconsider the approach after 3 failed rounds");
-	});
+	it.each(["root", "bot", "custom", "standalone"] as const)(
+		"gives the composed %s prompt one review policy",
+		(mode) => {
+			const directorRole =
+				mode === "root" || mode === "bot"
+					? { root: mode === "root", writes: true, writesConfigDir: true }
+					: undefined;
+			const prompt = buildSystemPrompt({
+				cwd: "/tmp/project",
+				directorRole,
+				customPrompt: mode === "custom" ? "Review a migration." : undefined,
+				selectedTools: ["read", "edit", "delegate", "peer"],
+				toolSnippets: { read: "read files", edit: "edit files", delegate: "delegate workers", peer: "peer review" },
+				date: "2026-12-06",
+			});
+			if (directorRole) expect(prompt).toContain("Work directly by default");
+			for (const rule of [
+				"two-model review loop",
+				"second distinct model",
+				"flag similar bugs together",
+				"newly modified code",
+				"reconsider the underlying approach after 3 failed rounds",
+				"YOLO:",
+			]) {
+				expect(prompt.split(rule), rule).toHaveLength(2);
+			}
+		},
+	);
 
 	it("decodes a legacy oversized 16-subject plan via planRecordFromValue and persists replan hold in real DurableTaskRuntime", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-legacy-plan-hold-"));

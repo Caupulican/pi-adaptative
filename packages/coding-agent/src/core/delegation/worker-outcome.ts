@@ -402,7 +402,7 @@ export function projectOutcome(input: ProjectOutcomeInput): Outcome | undefined 
 		generation: input.generation,
 		status,
 		blocker,
-		attribution: blocker === "none" ? "none" : BLOCKER_ATTRIBUTION[blocker],
+		attribution: BLOCKER_ATTRIBUTION[blocker],
 		sourceCodes,
 		coverage,
 		assurance: assuranceFor(status, required, facts, coverage, verdict),
@@ -758,7 +758,7 @@ export function aggregateOutcomes(
 		scope,
 		status,
 		blocker,
-		attribution: blocker === "none" ? "none" : BLOCKER_ATTRIBUTION[blocker],
+		attribution: BLOCKER_ATTRIBUTION[blocker],
 		sourceCodes: [...new Set(children.flatMap((child) => child.sourceCodes))].slice(0, OUTCOME_LIMITS.maxSourceCodes),
 		coverage: {
 			required,

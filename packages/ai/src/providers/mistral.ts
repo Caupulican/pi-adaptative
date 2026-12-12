@@ -16,8 +16,6 @@ import type {
 	StopReason,
 	StreamFunction,
 	StreamOptions,
-	TextContent,
-	ThinkingContent,
 	Tool,
 	ToolCall,
 } from "../types.ts";
@@ -34,10 +32,11 @@ import {
 	buildClampedSimpleOptions,
 	completeAssistantStream,
 	createAssistantMessage,
-	finishTextOrThinkingBlock,
+	finishContentBlock,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
 	requireProviderApiKey,
+	SequentialContent,
 	terminateAssistantStreamWithError,
 	unwrapProviderRequestGuardError,
 	wrapProviderWireFetch,
@@ -242,29 +241,8 @@ export async function consumeChatStream(
 	mistralStream: AsyncIterable<CompletionEvent>,
 	toolNameMap: ToolNameMap,
 ): Promise<void> {
-	let currentBlock: TextContent | ThinkingContent | null = null;
-	const blocks = output.content;
-	const blockIndex = () => blocks.length - 1;
+	const blocks = new SequentialContent(stream, output);
 	const toolBlocksByKey = new Map<string | number, number>();
-
-	const finishCurrentBlock = (block?: typeof currentBlock) => {
-		finishTextOrThinkingBlock(stream, output, block, blockIndex());
-	};
-	const appendTextDelta = (textDelta: string) => {
-		if (currentBlock?.type !== "text") {
-			finishCurrentBlock(currentBlock);
-			currentBlock = { type: "text", text: "" };
-			output.content.push(currentBlock);
-			stream.push({ type: "text_start", contentIndex: blockIndex(), partial: output });
-		}
-		currentBlock.text += textDelta;
-		stream.push({
-			type: "text_delta",
-			contentIndex: blockIndex(),
-			delta: textDelta,
-			partial: output,
-		});
-	};
 
 	for await (const event of mistralStream) {
 		const chunk = event.data;
@@ -293,7 +271,7 @@ export async function consumeChatStream(
 			const contentItems = typeof delta.content === "string" ? [delta.content] : delta.content;
 			for (const item of contentItems) {
 				if (typeof item === "string") {
-					appendTextDelta(sanitizeSurrogates(item));
+					blocks.append("text", sanitizeSurrogates(item));
 					continue;
 				}
 
@@ -304,34 +282,19 @@ export async function consumeChatStream(
 						.join("");
 					const thinkingDelta = sanitizeSurrogates(deltaText);
 					if (!thinkingDelta) continue;
-					if (currentBlock?.type !== "thinking") {
-						finishCurrentBlock(currentBlock);
-						currentBlock = { type: "thinking", thinking: "" };
-						output.content.push(currentBlock);
-						stream.push({ type: "thinking_start", contentIndex: blockIndex(), partial: output });
-					}
-					currentBlock.thinking += thinkingDelta;
-					stream.push({
-						type: "thinking_delta",
-						contentIndex: blockIndex(),
-						delta: thinkingDelta,
-						partial: output,
-					});
+					blocks.append("thinking", thinkingDelta);
 					continue;
 				}
 
 				if (item.type === "text") {
-					appendTextDelta(sanitizeSurrogates(item.text));
+					blocks.append("text", sanitizeSurrogates(item.text));
 				}
 			}
 		}
 
 		const toolCalls = delta.toolCalls || [];
 		for (const toolCall of toolCalls) {
-			if (currentBlock) {
-				finishCurrentBlock(currentBlock);
-				currentBlock = null;
-			}
+			blocks.close();
 			const callId =
 				toolCall.id && toolCall.id !== "null"
 					? toolCall.id
@@ -377,7 +340,7 @@ export async function consumeChatStream(
 		}
 	}
 
-	finishCurrentBlock(currentBlock);
+	blocks.close();
 	for (const index of toolBlocksByKey.values()) {
 		const block = output.content[index];
 		if (block.type !== "toolCall") continue;
@@ -386,12 +349,7 @@ export async function consumeChatStream(
 		// Finalize in-place and strip the scratch buffer so replay only
 		// carries parsed arguments.
 		delete toolBlock.partialArgs;
-		stream.push({
-			type: "toolcall_end",
-			contentIndex: index,
-			toolCall: toolBlock,
-			partial: output,
-		});
+		finishContentBlock(stream, output, toolBlock, index);
 	}
 }
 

@@ -10,6 +10,7 @@
 
 import { readFile } from "node:fs/promises";
 import type { Model, ModelCost, ModelCostTier, ThinkingLevelMap } from "../src/types.ts";
+import { isRecord } from "../src/utils/value-guards.ts";
 
 export const COMMAND_CODE_PROVIDER = "command-code";
 export const COMMAND_CODE_CATALOG_URL = "https://api.commandcode.ai/provider/v1/models?view=client";
@@ -57,10 +58,6 @@ const UPSTREAM_BY_GROUP: Record<string, NonNullable<Model<"command-code-generate
 function readUpstream(display: unknown): CommandCodeCatalogModel["upstream"] {
 	const group = isRecord(display) ? display.group : undefined;
 	return typeof group === "string" && Object.hasOwn(UPSTREAM_BY_GROUP, group) ? UPSTREAM_BY_GROUP[group] : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isRate(value: unknown): value is number {

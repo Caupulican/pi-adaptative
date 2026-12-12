@@ -29,6 +29,7 @@ import type {
 	StreamOptions,
 	TextContent,
 	ThinkingContent,
+	ToolCall,
 } from "../types.ts";
 import { createEmptyUsage } from "../usage.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
@@ -61,14 +62,15 @@ type StreamingScratchField = "index" | "partialArgs" | "partialJson" | "streamIn
 const committedSuccessfulParses = new WeakSet<AssistantMessage>();
 const MAX_CACHE_POLICY_SCAN_BLOCKS = 2048;
 
-function isSuccessfulStopReason(stopReason: AssistantMessage["stopReason"]): boolean {
+function isSuccessfulStopReason(stopReason: AssistantMessage["stopReason"]) {
 	return stopReason !== "aborted" && stopReason !== "error";
 }
 
 /** Mark a fully parsed assistant message so a later iterator abort cannot rewrite it. */
-export function commitSuccessfulAssistantParse(output: AssistantMessage): void {
-	if (!isSuccessfulStopReason(output.stopReason)) return;
+export function commitSuccessfulAssistantParse(output: AssistantMessage): boolean {
+	if (!isSuccessfulStopReason(output.stopReason)) return false;
 	committedSuccessfulParses.add(output);
+	return true;
 }
 
 export function createAssistantMessage<TApi extends Api>(
@@ -191,7 +193,7 @@ export function completeAssistantStream(
 	output: AssistantMessage,
 	_signal?: AbortSignal,
 ): void {
-	if (output.stopReason === "aborted" || output.stopReason === "error") {
+	if (!isSuccessfulStopReason(output.stopReason)) {
 		throw new Error("An unknown error occurred");
 	}
 	stream.push({ type: "done", reason: output.stopReason, message: output });
@@ -444,18 +446,76 @@ export function terminateAssistantStreamWithError(
 	stream.end();
 }
 
-export function finishTextOrThinkingBlock(
+export function appendTextOrThinkingDelta(
 	stream: AssistantMessageEventStream,
 	output: AssistantMessage,
-	block: TextContent | ThinkingContent | null | undefined,
+	block: TextContent | ThinkingContent,
+	contentIndex: number,
+	delta: string,
+): void {
+	if (block.type === "text") block.text += delta;
+	else block.thinking += delta;
+	stream.push({ type: `${block.type}_delta`, contentIndex, delta, partial: output });
+}
+
+/** Call after provider-specific finalization (including parsing tool input and clearing scratch fields). */
+export function finishContentBlock(
+	stream: AssistantMessageEventStream,
+	output: AssistantMessage,
+	block: AssistantMessage["content"][number],
 	contentIndex: number,
 ): void {
-	if (!block) return;
-	if (block.type === "text") {
-		stream.push({ type: "text_end", contentIndex, content: block.text, partial: output });
-		return;
+	if (block.type === "toolCall") {
+		stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+	} else {
+		const content = block.type === "text" ? block.text : block.thinking;
+		stream.push({ type: `${block.type}_end`, contentIndex, content, partial: output });
 	}
-	stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
+}
+
+/** For protocols with at most one open text or thinking block, always at the end of the message. */
+export class SequentialContent {
+	private readonly stream: AssistantMessageEventStream;
+	private readonly output: AssistantMessage;
+	private open?: TextContent | ThinkingContent;
+
+	constructor(stream: AssistantMessageEventStream, output: AssistantMessage) {
+		this.stream = stream;
+		this.output = output;
+	}
+
+	append(kind: "text" | "thinking", delta: string, signedPart?: Pick<ToolCall, "thoughtSignature">): void {
+		const { stream, output } = this;
+		if (this.open?.type !== kind) {
+			this.close();
+			this.open = kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" };
+			if (signedPart && this.open.type === "thinking") this.open.thinkingSignature = undefined;
+			output.content.push(this.open);
+			stream.push({ type: `${kind}_start`, contentIndex: output.content.length - 1, partial: output });
+		}
+		if (signedPart) {
+			// The signature can arrive on any fragment. Keep the last non-empty one on this block alone.
+			const incoming = signedPart.thoughtSignature;
+			const signature = typeof incoming === "string" && incoming ? incoming : undefined;
+			if (this.open.type === "text") this.open.textSignature = signature ?? this.open.textSignature;
+			else this.open.thinkingSignature = signature ?? this.open.thinkingSignature;
+		}
+		appendTextOrThinkingDelta(stream, output, this.open, output.content.length - 1, delta);
+	}
+
+	close(): void {
+		if (!this.open) return;
+		finishContentBlock(this.stream, this.output, this.open, this.output.content.length - 1);
+		this.open = undefined;
+	}
+
+	toolCall(toolCall: ToolCall): void {
+		const { stream, output } = this;
+		const contentIndex = output.content.push(toolCall) - 1;
+		stream.push({ type: "toolcall_start", contentIndex, partial: output });
+		stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(toolCall.arguments), partial: output });
+		finishContentBlock(stream, output, toolCall, contentIndex);
+	}
 }
 
 export function mapStandardThinkingEffort(

@@ -506,7 +506,6 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 				learningDecisions: [],
 			}),
 			prompt: async () => ({ outcome: "completed", endedEmpty: true }),
-			recordGoalContinuationPass: () => undefined,
 			recordGoalContinuationFailure: () => undefined,
 			markGoalBudgetLimited: () => undefined,
 			onEmptyContinuationRunaway: (info) => {

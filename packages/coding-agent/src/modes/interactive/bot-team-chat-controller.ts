@@ -396,7 +396,7 @@ export class BotTeamChatController {
 						});
 					return this.dispatchChat(port, target, addressed.body);
 				default: {
-					const _exhaustive: never = target;
+					target satisfies never;
 					return false;
 				}
 			}

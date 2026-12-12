@@ -1,7 +1,9 @@
 import { isActiveLaneStatus, type LaneRecord, type LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
+import { formatModelBinding } from "../models/model-identity.ts";
 import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
+import { sourceGoalId } from "../orchestration/goal-objective-id.ts";
 
 export { attemptAwaitsParent, attemptVerification } from "../orchestration/verification-identity.ts";
 
@@ -26,6 +28,10 @@ export function workerAgentLane(attempt: AttemptRuntimeState | undefined): Worke
 
 export function isManagedWorkerAttempt(attempt: AttemptRuntimeState): boolean {
 	return attempt.dispatch.executionKind === "managed-process";
+}
+
+export function managedLaneId(attempt: AttemptRuntimeState): string {
+	return attempt.dispatch.logicalLaneId ?? attempt.taskId;
 }
 
 /**
@@ -135,29 +141,23 @@ export function projectWorkerAttemptLaneRecord(
 		task.task.title === genericTitle ? task.task.description : task.task.title,
 		genericTitle,
 	);
-	const goalId = objective?.objective.objectiveId.startsWith("goal:")
-		? objective.objective.objectiveId.slice("goal:".length)
-		: undefined;
+	const goalId = objective && sourceGoalId(objective.objective.objectiveId);
+	// A quota failover can move the attempt off its original contract binding.
+	const worker = attempt.dispatch.executionContract?.worker;
+	const model = worker && (attempt.runningModel ?? worker.modelBinding);
 	// A terminal result seals execution, not subsequent received billing. Legacy managed results
 	// have no generation accounting and retain their reported cost.
 	const costUsd = recordedAttemptCostUsd(attempt, snapshot.checkpoints);
 	const outcome = sameOutcomeAttempt(task.outcome, attempt.attemptId);
 	return {
-		laneId: managed ? (attempt.dispatch.logicalLaneId ?? taskId) : taskId,
+		laneId: managed ? managedLaneId(attempt) : taskId,
 		type: managed ? "managed-worker" : "worker",
 		attemptId: attempt.attemptId,
 		...(agentId ? { agentId } : {}),
 		status,
 		label,
 		profileId: attempt.dispatch.profileId,
-		...(attempt.dispatch.executionContract
-			? {
-					// The model the attempt actually ran on: a quota failover moved it off the contract's first binding.
-					modelRef: `${(attempt.runningModel ?? attempt.dispatch.executionContract.worker.modelBinding).provider}/${(attempt.runningModel ?? attempt.dispatch.executionContract.worker.modelBinding).modelId}`,
-					thinkingLevel: (attempt.runningModel ?? attempt.dispatch.executionContract.worker.modelBinding)
-						.thinkingLevel,
-				}
-			: {}),
+		...(model ? { modelRef: formatModelBinding(model), thinkingLevel: model.thinkingLevel } : {}),
 		...(reasonCode ? { reasonCode } : {}),
 		...(status === "canceled" && attempt.reasonDetail ? { reasonDetail: attempt.reasonDetail } : {}),
 		queuedAt: attempt.createdAt,
@@ -175,27 +175,32 @@ export function projectWorkerAttemptLaneRecord(
 	};
 }
 
+type LaneScope = "worker" | "managed-worker" | "all";
+
 /** Keep task order for local workers, then the newest selected turn per managed lane in lane order. */
-export function projectWorkerLaneRecords(
-	snapshot: TaskRuntimeProjection,
-	scope: "worker" | "managed-worker" | "all",
-): LaneRecord[] {
-	const records: LaneRecord[] = [];
-	const latest = new Map<string, { attempt: AttemptRuntimeState; record: LaneRecord }>();
+export function* selectedWorkerLaneAttempts(snapshot: TaskRuntimeProjection, scope: LaneScope) {
+	const latest = new Map<string, AttemptRuntimeState>();
 	for (const taskId of Object.keys(snapshot.tasks)) {
 		const attempt = selectedTaskAttempt(snapshot, taskId);
-		if (!attempt || (scope !== "all" && isManagedWorkerAttempt(attempt) !== (scope === "managed-worker"))) continue;
-		const record = projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
-		if (!record) continue;
-		if (record.type === "worker") records.push(record);
-		else {
-			const current = latest.get(record.laneId);
+		if (!attempt || !snapshot.tasks[attempt.taskId]) continue;
+		if (!isManagedWorkerAttempt(attempt)) {
+			if (scope !== "managed-worker") yield attempt;
+		} else if (scope !== "worker") {
+			const laneId = managedLaneId(attempt);
+			const current = latest.get(laneId);
 			// Unlike the all-attempt index below, selected task records keep the first exact tie.
-			if (!current || compareManagedAttemptOrder(attempt, current.attempt) > 0)
-				latest.set(record.laneId, { attempt, record });
+			if (!current || compareManagedAttemptOrder(attempt, current) > 0) latest.set(laneId, attempt);
 		}
 	}
-	for (const { record } of latest.values()) records.push(record);
+	yield* latest.values();
+}
+
+export function projectWorkerLaneRecords(snapshot: TaskRuntimeProjection, scope: LaneScope): LaneRecord[] {
+	const records: LaneRecord[] = [];
+	for (const attempt of selectedWorkerLaneAttempts(snapshot, scope)) {
+		const record = projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
+		if (record) records.push(record);
+	}
 	return records;
 }
 

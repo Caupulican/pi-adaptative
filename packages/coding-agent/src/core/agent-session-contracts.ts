@@ -417,6 +417,8 @@ export interface PromptOptions {
 	signal?: AbortSignal;
 	/** Active goal whose autonomous foreground execution owns this internal turn's provider usage. */
 	goalExecutionId?: string;
+	/** @internal Only an admitted foreground run takes a goal turn. Handled or queued input does not. */
+	onGoalExecutionStart?: () => void;
 	/**
 	 * The kept input (`AgentSession.keepQueuedInput`) this submission sends: it leaves the pending queue as this submission
 	 * takes it, and a submission whose kept input was taken back or cleared meanwhile sends nothing (ended `withdrawn`).
@@ -617,7 +619,7 @@ export interface GoalContinuationOnceResult {
 	/** Completion stayed open and a fresh autonomous continuation was scheduled. */
 	continuationRestartScheduled?: boolean;
 	prompt?: GoalContinuationPrompt;
-	/** Terminal outcome of the submitted provider turn; absent when no prompt was submitted. */
+	/** The turn outcome, including interruption during preparation before a run was admitted. */
 	turnOutcome?: GoalContinuationTurnOutcome["outcome"];
 	/** Provider error text when `turnOutcome` is `errored`. */
 	turnError?: string;

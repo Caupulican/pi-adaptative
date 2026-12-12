@@ -1,5 +1,6 @@
 import { estimatedToolSchemaTokens, type Tool } from "@caupulican/pi-ai";
 import { estimateTokens } from "../../kernel/compaction/compaction.ts";
+import { estimateStringTokens, estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { isNonNegativeSafeInteger, isRecordObject } from "../util/value-guards.ts";
 import type { CurationTelemetrySnapshot } from "./brain-curator.ts";
@@ -122,10 +123,6 @@ export interface BuildContextCompositionInput {
 	extraObservations?: string[];
 }
 
-function estimateTextTokens(text: string): number {
-	return Math.ceil(text.length / 4);
-}
-
 function messageText(message: AgentMessage): string {
 	const content = (message as { content?: unknown }).content;
 	if (typeof content === "string") return content;
@@ -232,7 +229,7 @@ function latestToolSchemaDisclosure(messages: readonly AgentMessage[]): ToolSche
 }
 
 export function buildContextCompositionReport(input: BuildContextCompositionInput): ContextCompositionReport {
-	const systemPromptTokens = estimateTextTokens(input.systemPrompt);
+	const systemPromptTokens = estimateStringTokens(input.systemPrompt);
 
 	const tools: ToolCompositionRow[] = input.tools
 		.map((tool) => ({
@@ -407,7 +404,7 @@ export function formatContextCompositionDashboard(report: ContextCompositionRepo
 	if (report.curation) {
 		const t = report.curation.telemetry;
 		lines.push(
-			`brain curation: ${report.curation.enabled ? "enabled" : "disabled"} — ${t.jobsRun} job(s) run, ${t.parseFailures} parse failure(s), ${t.digestsServed} digest(s) served into stubs, ${t.queued} queued, ~${Math.ceil(t.localChars / 4)} tokens processed locally${
+			`brain curation: ${report.curation.enabled ? "enabled" : "disabled"} — ${t.jobsRun} job(s) run, ${t.parseFailures} parse failure(s), ${t.digestsServed} digest(s) served into stubs, ${t.queued} queued, ~${estimateTokensFromChars(t.localChars)} tokens processed locally${
 				report.curation.lastSkipReason ? ` · last skip: ${report.curation.lastSkipReason}` : ""
 			}`,
 		);

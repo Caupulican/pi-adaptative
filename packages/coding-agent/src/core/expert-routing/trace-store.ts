@@ -23,10 +23,6 @@ export class ExpertSelectionTraceStore {
 		this.traces = loadJsonArraySync<ExpertSelectionTrace>(filePath);
 	}
 
-	private _persist(): void {
-		persistJsonArraySync(this.filePath, this.traces);
-	}
-
 	async saveTrace(trace: ExpertSelectionTrace): Promise<void> {
 		const existingIdx = this.traces.findIndex((t) => t.trace_id === trace.trace_id);
 		if (existingIdx >= 0) {
@@ -34,7 +30,7 @@ export class ExpertSelectionTraceStore {
 		} else {
 			this.traces.push(trace);
 		}
-		this._persist();
+		persistJsonArraySync(this.filePath, this.traces);
 	}
 
 	async getTrace(traceId: string): Promise<ExpertSelectionTrace | undefined> {

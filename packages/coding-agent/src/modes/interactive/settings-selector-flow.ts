@@ -13,15 +13,9 @@ import type { Component, Container, EditorComponent, SelectItem, TUI } from "@ca
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { CostGuardSettings } from "../../core/cost-guard.ts";
 import { previewWorkerModel } from "../../core/delegation/worker-authority-resolver.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
-} from "../../core/expert-routing/vocabulary.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { DEFAULT_AUTO_LEARN_SETTINGS, resolveAutoLearnSettings } from "../../core/learning/auto-learn-settings.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { resolveCliModel } from "../../core/model-resolver.ts";
 import { formatRouterCalibrationRow } from "../../core/model-router/calibration.ts";
@@ -41,8 +35,6 @@ import type {
 	MemoryRetrievalSettings,
 	ModelCapabilitySettings,
 	ModelFavorite,
-	ModelRouterPoolPreference,
-	ModelRouterSelectionMode,
 	ModelRouterSettings,
 	ResearchLaneSettings,
 	ResolvedLearningPolicySettings,
@@ -53,7 +45,6 @@ import type {
 	Settings,
 	SettingsScope,
 	SystemOneSettings,
-	ThinkingLevel,
 	TransportSetting,
 	TreeFilterMode,
 	WarningSettings,
@@ -62,14 +53,18 @@ import type {
 	WorkerThinkingPolicy,
 } from "../../core/settings/settings-schema.ts";
 import type { WorkerDelegationSettingsPatch } from "../../core/settings/worker-delegation-settings.ts";
-import type { PlainSettingKey } from "../../core/settings-manager.ts";
+import type { PlainSettingKey, SettingsManager } from "../../core/settings-manager.ts";
 import type { SystemOneProviderChoice } from "../../core/system-one/access.ts";
 import { describeSystemOneAccess } from "../../core/system-one/access.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { getAvailableThemes, setTheme } from "../../presentation/theme/theme.ts";
 import type { CustomEditor } from "./components/custom-editor.ts";
 import type { FooterComponent } from "./components/footer.ts";
-import { type ModelRouterPoolView, SettingsSelectorComponent } from "./components/settings-selector.ts";
+import {
+	type ModelRouterPoolView,
+	resolveScopedValues,
+	SettingsSelectorComponent,
+} from "./components/settings-selector.ts";
 import { scopeLabel } from "./components/settings-submenu-primitives.ts";
 import type { WorkerDelegationEditableView } from "./components/worker-delegation-settings-submenu.ts";
 import { applyHistoryDisplayState } from "./history-render-support.ts";
@@ -87,6 +82,7 @@ export interface SettingsSelectorFlowSettingsSource {
 	getAutoLearnSettings(): AutoLearnSettings;
 	getAutocompleteMaxVisible(): number;
 	getAutonomySettings(): Required<AutonomySettings>;
+	setAutonomySettings(settings: AutonomySettings, scope?: SettingsScope): void;
 	getBlockImages(): boolean;
 	getClearOnShrink(): boolean;
 	getCollapseChangelog(): boolean;
@@ -109,26 +105,8 @@ export interface SettingsSelectorFlowSettingsSource {
 	};
 	getModelCapabilitySettings(): Required<ModelCapabilitySettings>;
 	getModelFavorites(): ModelFavorite[];
-	getModelRouterSettings(): {
-		enabled: boolean;
-		selectionMode: ModelRouterSelectionMode;
-		poolPreference: ModelRouterPoolPreference;
-		cheapModel?: string;
-		mediumModel?: string;
-		expensiveModel?: string;
-		learningModel?: string;
-		executorModel?: string;
-		fitnessGate: boolean;
-		cheapThinking?: ThinkingLevel;
-		mediumThinking?: ThinkingLevel;
-		expensiveThinking?: ThinkingLevel;
-		executorThinking?: ThinkingLevel;
-		hmoePreset?: HmoePreset;
-		hmoeTeamStrategy?: HmoeTeamStrategy;
-		hmoeIndependence?: HmoeIndependence;
-		hmoePreference?: HmoePreference;
-		hmoeWeights?: HmoeWeights;
-	};
+	getModelRouterSettings: SettingsManager["getModelRouterSettings"];
+	getDirectoryResourceProfileSettings(): Settings;
 	getProfileRegistry(): ProfileRegistry;
 	getGlobalSettings(): Settings;
 	getProjectContextFiles(): "on-demand" | "off";
@@ -368,11 +346,54 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 					description: profile.description ?? plainLabel(profile.source),
 				})),
 		];
+		const current = () => {
+			const autonomy = host.settingsManager.getAutonomySettings();
+			return {
+				autonomy,
+				selfModification: host.settingsManager.getSelfModificationSettings(),
+				contextCuration: host.settingsManager.getContextCurationSettings(),
+				costGuard: host.settingsManager.getCostGuardSettings(),
+				autoLearn: resolveAutoLearnSettings(autonomy.mode, host.settingsManager.getAutoLearnSettings()),
+				researchLane: host.settingsManager.getResearchLaneSettings(),
+				learningPolicy: host.settingsManager.getLearningPolicySettings(),
+				modelCapability: host.settingsManager.getModelCapabilitySettings(),
+				contextPolicyEnforcement: host.settingsManager.getContextPromptEnforcementSettings(),
+				contextMemoryRetrieval: host.settingsManager.getMemoryRetrievalSettings(),
+			};
+		};
+		const layerFor = (scope: SettingsScope) =>
+			scope === "project" ? host.settingsManager.getProjectSettings() : host.settingsManager.getGlobalSettings();
+		const readSettingsScope = (scope: SettingsScope) => {
+			const layer = layerFor(scope);
+			return {
+				layer: {
+					autonomy: layer.autonomy,
+					selfModification: layer.selfModification,
+					contextCuration: layer.contextPolicy?.curation,
+					costGuard: layer.costGuard,
+					autoLearn: layer.autoLearn,
+					researchLane: layer.researchLane,
+					learningPolicy: layer.learningPolicy,
+					modelCapability: layer.modelCapability,
+					contextPolicyEnforcement: layer.contextPolicy?.enforcement,
+					contextMemoryRetrieval: layer.contextPolicy?.memory,
+				},
+				get values() {
+					return scope === "project" ? current() : resolveScopedValues(layer);
+				},
+			};
+		};
 		const selector = new SettingsSelectorComponent(
 			{
+				...current(),
+				readProjectContextFiles: (scope) =>
+					(scope === "directoryProfile"
+						? host.settingsManager.getDirectoryResourceProfileSettings()
+						: layerFor(scope)
+					).projectContextFiles ?? "off",
+				readModelRouterSettings: (scope) => host.settingsManager.getModelRouterSettings(scope),
+				readSettingsScope,
 				autoCompact: host.session.autoCompactionEnabled,
-				costGuard: host.settingsManager.getCostGuardSettings(),
-				costGuardScope: projectSettings.costGuard ? "project" : "global",
 				showImages: host.settingsManager.getShowImages(),
 				imageWidthCells: host.settingsManager.getImageWidthCells(),
 				autoResizeImages: host.settingsManager.getImageAutoResize(),
@@ -405,44 +426,26 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				clearOnShrink: host.settingsManager.getClearOnShrink(),
 				showTerminalProgress: host.settingsManager.getShowTerminalProgress(),
 				warnings: host.settingsManager.getWarnings(),
-				selfModification: host.settingsManager.getSelfModificationSettings(),
-				selfModificationScope: projectSettings.selfModification ? "project" : "global",
-				autonomy: host.settingsManager.getAutonomySettings(),
-				autonomyScope: projectSettings.autonomy ? "project" : "global",
-				researchLane: host.settingsManager.getResearchLaneSettings(),
-				researchLaneScope: projectSettings.researchLane ? "project" : "global",
 				workerDelegation: host.settingsManager.getWorkerDelegationSettings(),
 				workerDelegationScope: projectSettings.workerDelegation ? "project" : "global",
 				readWorkerDelegationState: (scope) => readWorkerDelegationState(host, scope),
 				workerRoutingProviderOptions: buildWorkerRoutingProviderOptions(host),
-				contextCuration: host.settingsManager.getContextCurationSettings(),
-				contextCurationScope: projectSettings.contextPolicy?.curation ? "project" : "global",
-				learningPolicy: host.settingsManager.getLearningPolicySettings(),
-				learningPolicyScope: projectSettings.learningPolicy ? "project" : "global",
 				advisor: host.settingsManager.getAdvisorSettings(),
 				advisorScope: host.settingsManager.getAdvisorSettingsScope() ?? "global",
 				readAdvisorScopeSettings: (scope) => host.settingsManager.getAdvisorSettingsForScope(scope),
 				getAdvisorSettingsScope: () => host.settingsManager.getAdvisorSettingsScope(),
-				modelCapability: host.settingsManager.getModelCapabilitySettings(),
-				modelCapabilityScope: projectSettings.modelCapability ? "project" : "global",
 				modelRouter: host.settingsManager.getModelRouterSettings(),
 				systemOneProvider: host.settingsManager.getSystemOneSettings().provider,
 				describeSystemOneAccess: (choice) =>
 					describeSystemOneAccess(choice, (provider) => host.modelRegistry.authStorage.hasAuth(provider)),
 				modelRouterScope: projectSettings.modelRouter ? "project" : "global",
 				modelRouterPool: buildModelRouterPoolView(host),
-				autoLearn: host.settingsManager.getAutoLearnSettings(),
-				autoLearnScope: projectSettings.autoLearn ? "project" : "global",
 				autoLearnModelOptions: host.getAutoLearnModelOptions(),
 				resolveModelThinkingLevels: (modelPattern) => {
 					if (!modelPattern) return host.session.getAvailableThinkingLevels();
 					const resolved = resolveCliModel({ cliModel: modelPattern, modelRegistry: host.modelRegistry });
 					return resolved.model ? getSupportedThinkingLevels(resolved.model) : undefined;
 				},
-				contextPolicyEnforcement: host.settingsManager.getContextPromptEnforcementSettings(),
-				contextPolicyEnforcementScope: projectSettings.contextPolicy?.enforcement ? "project" : "global",
-				contextMemoryRetrieval: host.settingsManager.getMemoryRetrievalSettings(),
-				contextMemoryRetrievalScope: projectSettings.contextPolicy?.memory ? "project" : "global",
 				currentModelPattern: host.session.model ? formatModelRef(host.session.model) : undefined,
 				activeProfileName: host.settingsManager.getActiveResourceProfileNames()[0],
 				profileOptions,
@@ -588,17 +591,21 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				},
 				onSelfModificationChange: (settings, scope) => {
 					host.settingsManager.setSelfModificationSettings(settings, scope);
-					const validationMessage = host.validateSelfModificationSource(settings);
+					const validationMessage = host.validateSelfModificationSource(
+						readSettingsScope(scope).values.selfModification,
+					);
 					if (validationMessage) {
 						host.showWarning(validationMessage);
 					}
 					host.showStatus(interfaceText().settingsScreen.statuses.selfModificationSaved(scopeLabel(scope)));
 				},
 				onAutonomyChange: (settings, scope) => {
-					host.applyAutonomyMode(settings.mode ?? "off", scope);
-					host.showStatus(
-						interfaceText().settingsScreen.statuses.autonomySaved(settings.mode ?? "off", scopeLabel(scope)),
-					);
+					if (settings.mode !== undefined && settings.mode !== layerFor(scope).autonomy?.mode) {
+						host.applyAutonomyMode(settings.mode, scope);
+					} else {
+						host.settingsManager.setAutonomySettings(settings, scope);
+					}
+					host.showStatus(interfaceText().settingsScreen.statuses.autonomySaved(scopeLabel(scope)));
 				},
 				onResearchLaneChange: (settings, scope) => {
 					host.settingsManager.setResearchLaneSettings(settings, scope);
@@ -643,7 +650,11 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 						"learningModel",
 						"executorModel",
 					] as const) {
-						const validationMessage = host.validateAutoLearnModelValue(settings[key], "modelRouter");
+						const model =
+							key === "learningModel"
+								? (settings.learningModel ?? DEFAULT_AUTO_LEARN_SETTINGS.model)
+								: settings[key];
+						const validationMessage = host.validateAutoLearnModelValue(model, "modelRouter");
 						if (validationMessage) host.showWarning(validationMessage);
 					}
 					host.updateAutoLearnFooter();
@@ -651,7 +662,9 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				},
 				onAutoLearnChange: (settings, scope) => {
 					host.settingsManager.setAutoLearnSettings(settings, scope);
-					const validationMessage = host.validateAutoLearnModelValue(settings.model);
+					const validationMessage = host.validateAutoLearnModelValue(
+						readSettingsScope(scope).values.autoLearn.model,
+					);
 					if (validationMessage) {
 						host.showWarning(validationMessage);
 					}

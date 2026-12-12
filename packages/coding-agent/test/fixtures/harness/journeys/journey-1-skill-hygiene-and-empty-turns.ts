@@ -148,7 +148,8 @@ export async function runJourney1SkillHygieneAndEmptyTurnsPhase(world: HarnessWo
 			},
 			reply: { content: [{ type: "text", text: "Worker finished without affecting root goal." }] },
 		},
-		// Next 4 requests belong to root's goal continuation loop: 2 empty -> runaway recovery -> 2 empty -> blocked.
+		{ name: "j1-a-interrupted", reply: { content: [], stopReason: "aborted" } },
+		// A fresh manual continuation after interruption gets its own empty-turn guard.
 		{
 			name: "j1-a-root-empty-1",
 			reply: { content: [{ type: "thinking", thinking: "silent 1" }], stopReason: "stop" },
@@ -208,6 +209,35 @@ export async function runJourney1SkillHygieneAndEmptyTurnsPhase(world: HarnessWo
 		expect(
 			smA.getEntries().filter((e) => e.type === "custom" && e.customType === RUNAWAY_STOP_CUSTOM_TYPE),
 		).toHaveLength(0);
+
+		// Both loop modes reject an invalid limit before a turn, even when the deadline has also elapsed.
+		const before = sessionA.getGoalStateSnapshot();
+		const attempt = (maxTurns: number) => {
+			let now = 0;
+			return sessionA.continueGoalLoop({
+				maxTurns,
+				maxStallTurns: 10,
+				maxWallClockMinutes: 1,
+				now: () => (now += 60_000),
+			});
+		};
+		for (const limit of [-1, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+			await attempt(limit).then(
+				() => expect.fail(`Invalid maxTurns was admitted: ${limit}`),
+				(error: unknown) =>
+					trace.claimRejection(error, /^Goal continuation maxTurns must be a non-negative safe integer/),
+			);
+		}
+		await expect(attempt(0)).resolves.toMatchObject({ turnsSubmitted: 0, stopReason: "wall_clock_budget_reached" });
+		expect(sessionA.getGoalStateSnapshot()).toEqual(before);
+
+		const interrupted = await withDeadline(
+			trace,
+			"J1 interrupted after admission",
+			sessionA.continueGoalLoop({ maxTurns: 2, maxStallTurns: 10 }),
+		);
+		expect(interrupted).toMatchObject({ stopReason: "turn_interrupted", turnsSubmitted: 1 });
+		expect(sessionA.getGoalStateSnapshot()?.continuationTurnsUsed).toBe((before?.continuationTurnsUsed ?? 0) + 1);
 
 		const loopResult = await withDeadline(
 			trace,

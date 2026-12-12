@@ -566,27 +566,25 @@ export class SessionRootMailbox {
 		this.update((state) => {
 			const existing = state.replies.find((candidate) => candidate.messageId === reply.messageId);
 			const receipt = state.replayReceipts.find((candidate) => candidate.messageId === reply.messageId);
-			if (existing) {
-				if (
-					existing.sourceAgentId !== sourceAgentId ||
+			if (
+				existing &&
+				(existing.sourceAgentId !== sourceAgentId ||
 					existing.requestMessageId !== requestMessageId ||
 					existing.threadId !== threadId ||
-					existing.content !== content
-				) {
-					throw new Error("Session root reply identity conflicts with an existing reply.");
-				}
-				if (receipt && !sameReplayIntent(receipt, reply)) {
-					throw new Error("Session root reply identity conflicts with its durable replay receipt.");
-				}
+					existing.content !== content)
+			) {
+				throw new Error("Session root reply identity conflicts with an existing reply.");
+			}
+			if (receipt && !sameReplayIntent(receipt, reply)) {
+				throw new Error("Session root reply identity conflicts with its durable replay receipt.");
+			}
+			if (existing) {
 				accepted = existing;
 				return receipt
 					? state
 					: { ...state, replayReceipts: [...state.replayReceipts, replayReceipt(existing, sourceOwned)] };
 			}
 			if (receipt) {
-				if (!sameReplayIntent(receipt, reply)) {
-					throw new Error("Session root reply identity conflicts with its durable replay receipt.");
-				}
 				completedReplay = true;
 				return state;
 			}

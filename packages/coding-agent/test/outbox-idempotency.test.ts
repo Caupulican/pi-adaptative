@@ -222,6 +222,8 @@ import type { AgentMessage } from "../src/kernel/types.ts";
 import { strictCanonicalJson } from "../src/kernel/utils/strict-canonical-json.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
+const fixtureRefreshToken = `1//${"fixture".repeat(7)}`;
+
 describe("outbox state machine and capability enforcement", () => {
 	it("releases only on proved unsent failure and holds claim on unknown failure", async () => {
 		expect(shouldReleaseOutboxClaim("unsent")).toBe(true);
@@ -15937,7 +15939,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
-						AccessKeyId: "AKIAIOSFODNN7EXAMPLE",
+						AccessKeyId: `AKIA${"X".repeat(16)}`,
 						SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 						Token: "session-token",
 						Expiration: new Date(Date.now() + 300_000).toISOString(),
@@ -20801,7 +20803,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			JSON.stringify({
 				client_id: "123456-abcdef.apps.googleusercontent.com",
 				client_secret: "secret_1234567890",
-				refresh_token: "1//refresh_token_1234567890123456789012345678901234",
+				refresh_token: fixtureRefreshToken,
 			}),
 			{ encoding: "utf8", mode: 0o600 },
 		);
@@ -22302,7 +22304,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				JSON.stringify({
 					client_id: "123456-abcdef.apps.googleusercontent.com",
 					client_secret: "secret_1234567890",
-					refresh_token: "1//refresh_token_1234567890123456789012345678901234",
+					refresh_token: fixtureRefreshToken,
 				}),
 				{ encoding: "utf8", mode: 0o600 },
 			);
@@ -23746,7 +23748,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					JSON.stringify({
 						client_id: "123456-abc123.apps.googleusercontent.com",
 						client_secret: "csec-1234567890",
-						refresh_token: "1//refreshTokenValue1234567890abcdef1234567890abcdef",
+						refresh_token: fixtureRefreshToken,
 					}),
 					{ mode: 0o600 },
 				);
@@ -25236,7 +25238,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				JSON.stringify({
 					client_id: "123456-abc123.apps.googleusercontent.com",
 					client_secret: "csec-1234567890",
-					refresh_token: "1//refreshTokenValue1234567890abcdef1234567890abcdef",
+					refresh_token: fixtureRefreshToken,
 				}),
 				{ mode: 0o600 },
 			);

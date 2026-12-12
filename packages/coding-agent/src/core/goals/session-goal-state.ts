@@ -1,4 +1,10 @@
 import type { SessionManager } from "../../kernel/node.ts";
+import { encodeSessionEntry } from "../../kernel/session/lifecycle-ledger.ts";
+import {
+	SessionAppendCommittedError,
+	SessionAppendUncertainError,
+} from "../../kernel/session/session-append-receipt.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import {
 	decodeGoalJournalPayload,
@@ -27,6 +33,101 @@ export {
 	GOAL_STATE_CUSTOM_TYPE,
 	goalIdentityConflict,
 } from "./goal-journal-identity.ts";
+
+export interface GoalUsage {
+	tokens: number;
+	spendUsd: number;
+	wallClockMs: number;
+}
+
+interface UnsettledUsage {
+	goalId: string;
+	usage: GoalUsage;
+	onBranch(view: SessionManager): boolean;
+	uncertain?: SessionAppendUncertainError;
+}
+
+// Managers share this set only across an explicit runtime handoff. Independent runtimes never share by filename.
+const unsettled = new WeakMap<SessionManager, Set<UnsettledUsage>>();
+
+export function retainGoalUsage(manager: SessionManager, debt: UnsettledUsage): void {
+	const pending = unsettled.get(manager);
+	if (pending) pending.add(debt);
+	else unsettled.set(manager, new Set([debt]));
+}
+
+/** A pre-commit failure leaves the charge with its caller. A lost receipt must never prompt a blind retry. */
+export function postGoalUsage(
+	manager: SessionManager,
+	state: GoalState,
+	usage: GoalUsage,
+	save: (next: GoalState, current: GoalState) => void,
+): { ok: true; state: GoalState } | { ok: false; error: unknown } {
+	const next = applyGoalEvent(state, {
+		type: "record_continuation_budget",
+		turns: 0,
+		...usage,
+		now: new Date(Date.now()).toISOString(),
+	});
+	try {
+		save(next, state);
+		return { ok: true, state: next };
+	} catch (error) {
+		if (
+			!(error instanceof SessionAppendUncertainError || error instanceof SessionAppendCommittedError) &&
+			!matchesGoalStateRevision(getLatestGoalStateSnapshot(manager), getGoalStateRevision(next))
+		)
+			throw error;
+		return { ok: false, error };
+	}
+}
+
+/** Replay only a known missing charge. During activation the new controller has not read the journal yet. */
+export function recoverGoalUsage(
+	previous: SessionManager,
+	manager: SessionManager,
+	save = (next: GoalState, current: GoalState) => appendGoalStateSnapshot(manager, next, current),
+): void {
+	const pending = unsettled.get(previous);
+	if (!pending?.size) return;
+	unsettled.set(manager, pending);
+	for (const debt of pending) {
+		if (!debt.onBranch(manager)) continue;
+		if (debt.uncertain && goalAppendPublished(manager, debt.uncertain)) {
+			pending.delete(debt);
+			continue;
+		}
+		const state = getLatestGoalStateSnapshot(manager);
+		if (state?.goalId !== debt.goalId) continue;
+		const result = postGoalUsage(manager, state, debt.usage, save);
+		if (!result.ok && result.error instanceof SessionAppendUncertainError) debt.uncertain = result.error;
+		else pending.delete(debt);
+		if (!result.ok) throw result.error;
+	}
+}
+
+/** Only the reopened journal can settle a lost receipt. A different row under the same ID proves nothing. */
+function goalAppendPublished(manager: SessionManager, error: SessionAppendUncertainError): boolean {
+	const { sessionId, sessionFile, entries } = error.identity;
+	const [expected] = entries;
+	if (
+		manager.isPersistenceStateUncertain() ||
+		manager.getSessionId() !== sessionId ||
+		manager.getSessionFile() !== sessionFile ||
+		entries.length !== 1 ||
+		expected?.type !== "custom"
+	)
+		throw error;
+	const entry = manager.getEntry(expected.id);
+	if (!entry) return false;
+	if (
+		entry.type !== "custom" ||
+		entry.customType !== GOAL_STATE_CUSTOM_TYPE ||
+		sha256Hex(encodeSessionEntry(entry)) !== expected.encodedDigest
+	)
+		throw error;
+	return true;
+}
 
 /**
  * Persist one state transition. Canonical reducer transitions are journaled as a bounded event

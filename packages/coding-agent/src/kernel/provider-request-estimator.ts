@@ -1,13 +1,13 @@
 import { projectMessagesForModelImageSupport } from "@caupulican/pi-ai";
 import { countHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/history-work";
 import type { Api, Context, ImageContent, Message, Model, TextContent } from "@caupulican/pi-ai/types";
+import { charsWithinEstimatedTokens, estimateTokensFromChars } from "./compaction/token-budget.ts";
 import { messageContentRevision } from "./message-revision.ts";
 import { PrefixFoldByFirstItem } from "./prefix-fold.ts";
 import { visitJsonTokens } from "./utils/json-traversal.ts";
 
-const CHARS_PER_TOKEN_ESTIMATE = 4;
 export const ESTIMATED_IMAGE_TOKENS = 1_200;
-export const ESTIMATED_IMAGE_CHARS = ESTIMATED_IMAGE_TOKENS * CHARS_PER_TOKEN_ESTIMATE;
+export const ESTIMATED_IMAGE_CHARS = charsWithinEstimatedTokens(ESTIMATED_IMAGE_TOKENS);
 
 type JsonStringMeasure = (value: string) => number;
 
@@ -141,9 +141,9 @@ function semanticMessage(message: Message, addImageChars: () => void): unknown {
 				content: semanticImageContent(message.content, addImageChars),
 				isError: message.isError,
 			};
+		default:
+			return message satisfies never;
 	}
-	const exhaustive: never = message;
-	return exhaustive;
 }
 
 interface SemanticMessageMeasure {
@@ -296,5 +296,5 @@ export function estimateProviderRequestTokens(context: Context, model?: Model<Ap
 	if (context.tools !== undefined) {
 		serializedLength += 1 + TOOLS_FIELD_LENGTH + toolsLength(context.tools);
 	}
-	return Math.ceil((serializedLength + imageChars) / CHARS_PER_TOKEN_ESTIMATE);
+	return estimateTokensFromChars(serializedLength + imageChars);
 }

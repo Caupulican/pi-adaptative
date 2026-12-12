@@ -65,10 +65,12 @@ import { generatedWorkerLaneId, generatedWorkerLaneNumber } from "./worker-lane-
 import {
 	attemptAwaitsVerification,
 	isManagedWorkerAttempt,
+	managedLaneId,
 	projectWorkerAttemptLaneRecord,
 	projectWorkerLaneRecord,
 	projectWorkerLaneRecords,
 	selectedManagedWorkerAttempt,
+	selectedWorkerLaneAttempts,
 } from "./worker-lane-projection.ts";
 import { WorkerOutcomeRecorder } from "./worker-outcome-recorder.ts";
 import { isLocalProcessAlive, isLocalWorkerProcessOwnerProvenDead } from "./worker-process-owner.ts";
@@ -852,34 +854,34 @@ export class WorkerLifecycle {
 		return projectWorkerLaneRecord(this.ledger.runtime.getSnapshot(), laneId);
 	}
 
-	getManagedRecord(laneId: string): LaneRecord | undefined {
-		return this.getManagedRecords().find((record) => record.laneId === laneId);
+	getManagedRecord(laneId: string, snapshot = this.ledger.runtime.getSnapshot()): LaneRecord | undefined {
+		for (const attempt of selectedWorkerLaneAttempts(snapshot, "managed-worker")) {
+			if (managedLaneId(attempt) === laneId) return projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
+		}
+		return undefined;
 	}
 
 	getManagedAttempt(laneId: string): AttemptRuntimeState | undefined {
 		return selectedManagedWorkerAttempt(this.ledger.runtime.getSnapshot(), laneId);
 	}
 
-	/** The durable attempt a managed lane runs under, read back by a replayed placement. */
-	getManagedBinding(laneId: string): ManagedLaneBinding | undefined {
-		const attempt = this.getManagedAttempt(laneId);
-		if (!attempt) return undefined;
-		return {
-			attemptId: attempt.attemptId,
-			taskId: attempt.taskId,
-			dispatchSequence: attempt.dispatch.dispatchSequence ?? 1,
-			authorizationId: attempt.dispatch.authorizationId,
-			...(attempt.dispatch.placement ? { placement: attempt.dispatch.placement } : {}),
-			ended: !NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status),
-		};
-	}
-
 	/** Every managed lane's durable binding, by lane id: a restart reads the placer-side lanes a predecessor left open. */
 	getManagedBindings(): ReadonlyMap<string, ManagedLaneBinding> {
+		const snapshot = this.ledger.runtime.getSnapshot();
 		const bindings = new Map<string, ManagedLaneBinding>();
-		for (const record of this.getManagedRecords()) {
-			const binding = this.getManagedBinding(record.laneId);
-			if (binding) bindings.set(record.laneId, binding);
+		for (const selected of selectedWorkerLaneAttempts(snapshot, "managed-worker")) {
+			// Selected tasks determine lane membership. Placement reads the last durable attempt on each lane.
+			const laneId = managedLaneId(selected);
+			const attempt = selectedManagedWorkerAttempt(snapshot, laneId);
+			if (!attempt) continue;
+			bindings.set(laneId, {
+				attemptId: attempt.attemptId,
+				taskId: attempt.taskId,
+				dispatchSequence: attempt.dispatch.dispatchSequence ?? 1,
+				authorizationId: attempt.dispatch.authorizationId,
+				...(attempt.dispatch.placement ? { placement: attempt.dispatch.placement } : {}),
+				ended: !NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status),
+			});
 		}
 		return bindings;
 	}
@@ -967,9 +969,7 @@ export class WorkerLifecycle {
 		laneId: string,
 	): { notificationId: string; status: "pending" | "delivered"; record: LaneRecord } | undefined {
 		let snapshot = this.ledger.runtime.getSnapshot();
-		const record =
-			projectWorkerLaneRecord(snapshot, laneId) ??
-			projectWorkerLaneRecords(snapshot, "managed-worker").find((candidate) => candidate.laneId === laneId);
+		const record = projectWorkerLaneRecord(snapshot, laneId) ?? this.getManagedRecord(laneId, snapshot);
 		if (!record || isActiveLaneStatus(record.status)) return undefined;
 		if (this.enqueueTerminalNotificationFrom(snapshot, record)) snapshot = this.ledger.runtime.getSnapshot();
 		const attempt = selectedTaskAttempt(snapshot, laneId) ?? selectedManagedWorkerAttempt(snapshot, laneId);
@@ -1071,10 +1071,6 @@ export class WorkerLifecycle {
 			attemptId: attempt.attemptId,
 		});
 		this.bindGrant(attempt.attemptId, grant);
-		return this.ledger.start(
-			attempt.attemptId,
-			leaseTtlMs,
-			`managed:${attempt.dispatch.logicalLaneId ?? attempt.taskId}`,
-		);
+		return this.ledger.start(attempt.attemptId, leaseTtlMs, `managed:${managedLaneId(attempt)}`);
 	}
 }

@@ -182,60 +182,25 @@ export function projectionFromSnapshot(projection: JsonObject, throughOrdinal: n
 	const snapshotRecords = {} as Record<ProjectionRecordField, Record<string, unknown>>;
 	for (const field of PROJECTION_RECORD_FIELDS) snapshotRecords[field] = record(candidate[field], `${label}.${field}`);
 	assertProjectionCollections(snapshotRecords, label);
+	function readRows<T>(field: ProjectionRecordField, decode: (value: unknown, path: string) => T): Record<string, T> {
+		return Object.fromEntries(
+			Object.entries(snapshotRecords[field]).map(([id, value]) => [id, decode(value, `${label}.${field}.${id}`)]),
+		);
+	}
 	const normalized: TaskRuntimeProjection = {
 		...parseHostEventProjection(
 			Object.fromEntries(HOST_EVENT_RECORD_FIELDS.map((field) => [field, candidate[field]])),
 		),
 		lastOrdinal: throughOrdinal,
 		...retentionArchiveIdsField(candidate),
-		agents: Object.fromEntries(
-			Object.entries(snapshotRecords.agents).map(([agentId, value]) => [
-				agentId,
-				normalizeAgentBinding(value, `${label}.agents.${agentId}`, true),
-			]),
-		),
-		objectives: Object.fromEntries(
-			Object.entries(snapshotRecords.objectives).map(([objectiveId, value]) => [
-				objectiveId,
-				objectiveRuntimeStateFromValue(value, `${label}.objectives.${objectiveId}`),
-			]),
-		),
-		tasks: Object.fromEntries(
-			Object.entries(snapshotRecords.tasks).map(([taskId, value]) => [
-				taskId,
-				taskRuntimeStateFromValue(value, `${label}.tasks.${taskId}`),
-			]),
-		),
-		attempts: Object.fromEntries(
-			Object.entries(snapshotRecords.attempts).map(([attemptId, value]) => [
-				attemptId,
-				attemptRuntimeStateFromValue(value, `${label}.attempts.${attemptId}`),
-			]),
-		),
-		checkpoints: Object.fromEntries(
-			Object.entries(snapshotRecords.checkpoints).map(([checkpointId, value]) => [
-				checkpointId,
-				checkpointFromValue(value, `${label}.checkpoints.${checkpointId}`),
-			]),
-		),
-		approvals: Object.fromEntries(
-			Object.entries(snapshotRecords.approvals).map(([approvalId, value]) => [
-				approvalId,
-				approvalRuntimeStateFromValue(value, `${label}.approvals.${approvalId}`),
-			]),
-		),
-		notifications: Object.fromEntries(
-			Object.entries(snapshotRecords.notifications).map(([notificationId, value]) => [
-				notificationId,
-				notificationRuntimeStateFromValue(value, `${label}.notifications.${notificationId}`),
-			]),
-		),
-		plans: Object.fromEntries(
-			Object.entries(snapshotRecords.plans).map(([planId, value]) => [
-				planId,
-				planRuntimeStateFromValue(value, `${label}.plans.${planId}`),
-			]),
-		),
+		agents: readRows("agents", (value, path) => normalizeAgentBinding(value, path, true)),
+		objectives: readRows("objectives", objectiveRuntimeStateFromValue),
+		tasks: readRows("tasks", taskRuntimeStateFromValue),
+		attempts: readRows("attempts", attemptRuntimeStateFromValue),
+		checkpoints: readRows("checkpoints", checkpointFromValue),
+		approvals: readRows("approvals", approvalRuntimeStateFromValue),
+		notifications: readRows("notifications", notificationRuntimeStateFromValue),
+		plans: readRows("plans", planRuntimeStateFromValue),
 	};
 	validateSnapshotTaskGraph(normalized);
 	validateHostEventGraph(normalized);
@@ -261,6 +226,20 @@ const MAX_DISPATCH_PATH_LENGTH = 4_096;
 
 function optionalDispatchIdentifier(value: unknown, label: string, maxLength?: number): string | undefined {
 	return value === undefined ? undefined : dispatchIdentifier(value, label, maxLength);
+}
+
+/** Preserve absence. A supplied empty or malformed identifier must fail with its full record path. */
+function optionalIdentifiers<K extends string>(
+	row: Record<string, unknown>,
+	label: string,
+	...keys: K[]
+): Partial<Record<K, string>> {
+	const fields: Partial<Record<K, string>> = {};
+	for (const key of keys) {
+		const value = optionalDispatchIdentifier(row[key], `${label}.${key}`);
+		if (value !== undefined) fields[key] = value;
+	}
+	return fields;
 }
 
 function dispatchInstructions(value: unknown, label: string): string {
@@ -368,17 +347,15 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 	if (executionKind !== undefined && executionKind !== "in-process" && executionKind !== "managed-process") {
 		throw new DurableTaskRuntimeError(`${label}.executionKind is invalid.`);
 	}
-	const logicalLaneId = optionalDispatchIdentifier(dispatch.logicalLaneId, `${label}.logicalLaneId`);
-	const controlMessageId = optionalDispatchIdentifier(dispatch.controlMessageId, `${label}.controlMessageId`);
-	const controlForkMode = optionalDispatchIdentifier(dispatch.controlForkMode, `${label}.controlForkMode`);
-	const parentAgentId = optionalDispatchIdentifier(dispatch.parentAgentId, `${label}.parentAgentId`);
+	const lane = optionalIdentifiers(dispatch, label, "logicalLaneId");
+	const control = optionalIdentifiers(dispatch, label, "controlMessageId", "controlForkMode");
+	const parent = optionalIdentifiers(dispatch, label, "parentAgentId");
 	const provider = optionalDispatchIdentifier(
 		dispatch.provider,
 		`${label}.provider`,
 		MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
 	);
-	const authorizationId = optionalDispatchIdentifier(dispatch.authorizationId, `${label}.authorizationId`);
-	const worktreeLaneKey = optionalDispatchIdentifier(dispatch.worktreeLaneKey, `${label}.worktreeLaneKey`);
+	const placementIds = optionalIdentifiers(dispatch, label, "authorizationId", "worktreeLaneKey");
 	const worktreeLanePath = optionalDispatchIdentifier(
 		dispatch.worktreeLanePath,
 		`${label}.worktreeLanePath`,
@@ -387,8 +364,7 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 	const routeLabel = `${label}.modelRouteSource`;
 	const route = optionalDispatchIdentifier(dispatch.modelRouteSource, routeLabel);
 	const modelRouteSource = route && oneOf(route, WORKER_MODEL_ROUTE_SOURCES, routeLabel);
-	const modelPinSource = optionalDispatchIdentifier(dispatch.modelPinSource, `${label}.modelPinSource`);
-	const senderAgentId = optionalDispatchIdentifier(dispatch.senderAgentId, `${label}.senderAgentId`);
+	const sources = optionalIdentifiers(dispatch, label, "modelPinSource", "senderAgentId");
 	if (dispatch.dispatchSequence !== undefined && !isPositiveSafeInteger(dispatch.dispatchSequence)) {
 		throw new DurableTaskRuntimeError(`${label}.dispatchSequence is invalid.`);
 	}
@@ -416,28 +392,25 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 			: { receiptOrigin: workerReceiptOriginFromValue(dispatch.receiptOrigin) }),
 		...(dispatch.turnOrigin === undefined ? {} : { turnOrigin: dispatchTurnOrigin(dispatch.turnOrigin, label) }),
 		...ownerDirectDispatchField(dispatch.ownerDirect, label),
-		...(parentAgentId ? { parentAgentId } : {}),
+		...parent,
 		requirementIds:
 			dispatch.requirementIds === undefined
 				? []
 				: dispatchIdentifierArray(dispatch.requirementIds, `${label}.requirementIds`),
 		...(goalRequirementKeys !== undefined ? { goalRequirementKeys } : {}),
 		...(executionKind ? { executionKind } : {}),
-		...(logicalLaneId ? { logicalLaneId } : {}),
+		...lane,
 		...(typeof dispatch.dispatchSequence === "number" ? { dispatchSequence: dispatch.dispatchSequence } : {}),
-		...(controlMessageId ? { controlMessageId } : {}),
-		...(controlForkMode ? { controlForkMode } : {}),
+		...control,
 		...(provider ? { provider } : {}),
-		...(authorizationId ? { authorizationId } : {}),
-		...(worktreeLaneKey ? { worktreeLaneKey } : {}),
+		...placementIds,
 		...(worktreeLanePath ? { worktreeLanePath } : {}),
 		...(dispatch.placement === undefined
 			? {}
 			: { placement: dispatchPlacement(dispatch.placement, `${label}.placement`) }),
 		...attachments,
 		...(modelRouteSource ? { modelRouteSource } : {}),
-		...(modelPinSource ? { modelPinSource } : {}),
-		...(senderAgentId ? { senderAgentId } : {}),
+		...sources,
 	};
 }
 
@@ -491,11 +464,7 @@ function objectiveFromValue(value: unknown, label: string): ObjectiveContract {
 			id: dispatchIdentifier(criterion.id, `${label}.acceptanceCriteria[${index}].id`),
 			description: retainedDescription(criterion.description, `${label}.acceptanceCriteria[${index}].description`),
 			required: boolean(criterion.required, `${label}.acceptanceCriteria[${index}].required`),
-			...(criterion.evaluator === undefined
-				? {}
-				: {
-						evaluator: dispatchIdentifier(criterion.evaluator, `${label}.acceptanceCriteria[${index}].evaluator`),
-					}),
+			...optionalIdentifiers(criterion, `${label}.acceptanceCriteria[${index}]`, "evaluator"),
 		};
 	});
 	assertAcceptanceCriteria(acceptanceCriteria);
@@ -532,9 +501,7 @@ function evidenceFromValue(value: unknown, label: string): EvidenceContract {
 	const kind = oneOf(evidence.kind, ["observation", "command", "test", "review", "external"], `${label}.kind`);
 	return {
 		evidenceId: dispatchIdentifier(evidence.evidenceId, `${label}.evidenceId`),
-		...(evidence.criterionId === undefined
-			? {}
-			: { criterionId: dispatchIdentifier(evidence.criterionId, `${label}.criterionId`) }),
+		...optionalIdentifiers(evidence, label, "criterionId"),
 		kind,
 		summary: retainedDescription(evidence.summary, `${label}.summary`),
 		artifactIds: dispatchIdentifierArray(evidence.artifactIds, `${label}.artifactIds`),
@@ -615,27 +582,11 @@ export function taskFromValue(value: unknown, label: string): TaskContract {
 		dependsOn: dispatchIdentifierArray(task.dependsOn, `${label}.dependsOn`),
 		requiredCapabilities,
 		acceptanceCriterionIds: dispatchIdentifierArray(task.acceptanceCriterionIds, `${label}.acceptanceCriterionIds`),
-		...(task.verificationOfAttemptId === undefined
-			? {}
-			: {
-					verificationOfAttemptId: dispatchIdentifier(
-						task.verificationOfAttemptId,
-						`${label}.verificationOfAttemptId`,
-					),
-				}),
-		...(task.verificationOfTaskId === undefined
-			? {}
-			: {
-					verificationOfTaskId: dispatchIdentifier(task.verificationOfTaskId, `${label}.verificationOfTaskId`),
-				}),
+		...optionalIdentifiers(task, label, "verificationOfAttemptId", "verificationOfTaskId"),
 		riskBudget,
 		createdAt: isoDate(task.createdAt, `${label}.createdAt`),
 		updatedAt: isoDate(task.updatedAt, `${label}.updatedAt`),
 	};
-}
-
-export function taskFromPayload(payload: JsonObject): TaskContract {
-	return taskFromValue(payload.task, "task");
 }
 
 export function verificationFromValue(value: unknown, label: string) {
@@ -651,9 +602,7 @@ export function verificationFromValue(value: unknown, label: string) {
 	return {
 		verifierTaskId: dispatchIdentifier(entry.verifierTaskId, `${label}.verifierTaskId`),
 		verifierAttemptId: dispatchIdentifier(entry.verifierAttemptId, `${label}.verifierAttemptId`),
-		...(entry.subjectAttemptId === undefined
-			? {}
-			: { subjectAttemptId: dispatchIdentifier(entry.subjectAttemptId, `${label}.subjectAttemptId`) }),
+		...optionalIdentifiers(entry, label, "subjectAttemptId"),
 		verdict,
 		reasonCode: dispatchIdentifier(entry.reasonCode, `${label}.reasonCode`),
 		completedAt: isoDate(entry.completedAt, `${label}.completedAt`),
@@ -690,7 +639,7 @@ function resourcePointerFromValue(value: unknown, label: string): ResourcePointe
 		kind,
 		uri,
 		readOnly: boolean(pointer.readOnly, `${label}.readOnly`),
-		...(pointer.digest === undefined ? {} : { digest: dispatchIdentifier(pointer.digest, `${label}.digest`) }),
+		...optionalIdentifiers(pointer, label, "digest"),
 		...metadataField(pointer.metadata, label),
 	};
 }
@@ -882,15 +831,13 @@ function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRun
 		taskId: dispatchIdentifier(attempt.taskId, `${label}.taskId`),
 		dispatch,
 		status,
-		...(attempt.reasonCode === undefined
-			? {}
-			: { reasonCode: dispatchIdentifier(attempt.reasonCode, `${label}.reasonCode`) }),
+		...optionalIdentifiers(attempt, label, "reasonCode"),
 		...(attempt.reasonDetail === undefined
 			? {}
 			: { reasonDetail: cancellationDetail(attempt.reasonDetail, `${label}.reasonDetail`) }),
-		...(attempt.grantId === undefined ? {} : { grantId: dispatchIdentifier(attempt.grantId, `${label}.grantId`) }),
+		...optionalIdentifiers(attempt, label, "grantId"),
 		...(grant ? { grant } : {}),
-		...(attempt.agentId === undefined ? {} : { agentId: dispatchIdentifier(attempt.agentId, `${label}.agentId`) }),
+		...optionalIdentifiers(attempt, label, "agentId"),
 		...(attempt.lease === undefined ? {} : { lease: leaseFromPayload(toJsonObject({ lease: attempt.lease })) }),
 		...(attempt.retry === undefined ? {} : { retry: retryStateFromValue(attempt.retry, `${label}.retry`) }),
 		...(attempt.runningModel === undefined
@@ -972,11 +919,7 @@ export function runningModelFromValue(value: unknown, label: string): Orchestrat
 	}
 }
 
-export function checkpointFromPayload(payload: JsonObject): AttemptCheckpoint {
-	return checkpointFromValue(payload.checkpoint, "checkpoint");
-}
-
-function checkpointFromValue(value: unknown, label: string): AttemptCheckpoint {
+export function checkpointFromValue(value: unknown, label: string): AttemptCheckpoint {
 	const checkpoint = exactRecord(value, label, [
 		"checkpointId",
 		"attemptId",
@@ -1130,11 +1073,7 @@ function usageAccountingFromValue(value: unknown, label: string): AttemptUsageAc
 	return { total, generations };
 }
 
-export function resultFromPayload(payload: JsonObject): WorkerResultContract {
-	return resultFromValue(payload.result, "result");
-}
-
-function resultFromValue(value: unknown, label: string): WorkerResultContract {
+export function resultFromValue(value: unknown, label: string): WorkerResultContract {
 	const result = exactRecord(value, label, [
 		"schemaVersion",
 		"resultId",
@@ -1192,9 +1131,7 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 			artifactId: dispatchIdentifier(artifact.artifactId, `${label}.artifacts[${index}].artifactId`),
 			kind,
 			uri: retainedDescription(artifact.uri, `${label}.artifacts[${index}].uri`),
-			...(artifact.digest === undefined
-				? {}
-				: { digest: dispatchIdentifier(artifact.digest, `${label}.artifacts[${index}].digest`) }),
+			...optionalIdentifiers(artifact, `${label}.artifacts[${index}]`, "digest"),
 			...(typeof artifact.sizeBytes === "number" ? { sizeBytes: artifact.sizeBytes } : {}),
 			createdAt: dispatchIdentifier(artifact.createdAt, `${label}.artifacts[${index}].createdAt`),
 			...metadataField(artifact.metadata, `${label}.artifacts[${index}]`),
@@ -1351,35 +1288,14 @@ function normalizeAgentBinding(value: unknown, label: string, carriesTurns: bool
 		...(sessionDir ? { sessionDir } : {}),
 		...(sessionFile ? { sessionFile } : {}),
 		cwd,
-		...(context.worktreeLaneKey === undefined
-			? {}
-			: {
-					worktreeLaneKey: dispatchIdentifier(context.worktreeLaneKey, `${label}.resumeContext.worktreeLaneKey`),
-				}),
-		...(context.orchestrationProfileId === undefined
-			? {}
-			: {
-					orchestrationProfileId: dispatchIdentifier(
-						context.orchestrationProfileId,
-						`${label}.resumeContext.orchestrationProfileId`,
-					),
-				}),
+		...optionalIdentifiers(context, `${label}.resumeContext`, "worktreeLaneKey", "orchestrationProfileId"),
 		resourceProfileNames: dispatchIdentifierArray(
 			context.resourceProfileNames,
 			`${label}.resumeContext.resourceProfileNames`,
 		),
-		...(context.modelRef === undefined
-			? {}
-			: { modelRef: dispatchIdentifier(context.modelRef, `${label}.resumeContext.modelRef`) }),
+		...optionalIdentifiers(context, `${label}.resumeContext`, "modelRef"),
 		contextPointers: resourcePointersFromValue(context.contextPointers, `${label}.resumeContext.contextPointers`),
-		...(context.latestCheckpointId === undefined
-			? {}
-			: {
-					latestCheckpointId: dispatchIdentifier(
-						context.latestCheckpointId,
-						`${label}.resumeContext.latestCheckpointId`,
-					),
-				}),
+		...optionalIdentifiers(context, `${label}.resumeContext`, "latestCheckpointId"),
 	};
 	try {
 		createAgentIdentity(agentId, resumeContext);
@@ -1401,9 +1317,7 @@ function normalizeAgentBinding(value: unknown, label: string, carriesTurns: bool
 		depth,
 		role,
 		status,
-		...(agent.activeAttemptId === undefined
-			? {}
-			: { activeAttemptId: dispatchIdentifier(agent.activeAttemptId, `${label}.activeAttemptId`) }),
+		...optionalIdentifiers(agent, label, "activeAttemptId"),
 		...(carriesTurns ? optionalPrunedTurns(agent.prunedTurns, `${label}.prunedTurns`, CARRY_READERS) : {}),
 		createdAt,
 		updatedAt,
@@ -1445,10 +1359,7 @@ function approvalFromValue(value: unknown, label: string): ApprovalRequestContra
 		schemaVersion,
 		approvalId: dispatchIdentifier(approval.approvalId, `${label}.approvalId`),
 		objectiveId: dispatchIdentifier(approval.objectiveId, `${label}.objectiveId`),
-		...(approval.taskId !== undefined ? { taskId: dispatchIdentifier(approval.taskId, `${label}.taskId`) } : {}),
-		...(approval.attemptId !== undefined
-			? { attemptId: dispatchIdentifier(approval.attemptId, `${label}.attemptId`) }
-			: {}),
+		...optionalIdentifiers(approval, label, "taskId", "attemptId"),
 		reasonCode: dispatchIdentifier(approval.reasonCode, `${label}.reasonCode`),
 		summary: retainedDescription(approval.summary, `${label}.summary`),
 		requestedCapabilities: capabilities,
@@ -1464,11 +1375,7 @@ export function assertApprovalOutcome(outcome: unknown): asserts outcome is Appr
 	}
 }
 
-export function approvalResolutionFromPayload(payload: JsonObject): ApprovalResolutionContract {
-	return approvalResolutionFromValue(payload.resolution, "resolution");
-}
-
-function approvalResolutionFromValue(value: unknown, label: string): ApprovalResolutionContract {
+export function approvalResolutionFromValue(value: unknown, label: string): ApprovalResolutionContract {
 	const resolution = exactRecord(value, label, ["schemaVersion", "approvalId", "outcome", "reasonCode", "resolvedAt"]);
 	const schemaVersion = readSchemaVersion(resolution.schemaVersion, label);
 	const outcome = string(resolution.outcome, `${label}.outcome`);
@@ -1540,9 +1447,7 @@ function notificationRuntimeStateFromValue(value: unknown, label: string): Notif
 	return {
 		notificationId: dispatchIdentifier(notification.notificationId, `${label}.notificationId`),
 		objectiveId: dispatchIdentifier(notification.objectiveId, `${label}.objectiveId`),
-		...(notification.attemptId === undefined
-			? {}
-			: { attemptId: dispatchIdentifier(notification.attemptId, `${label}.attemptId`) }),
+		...optionalIdentifiers(notification, label, "attemptId"),
 		status,
 		message: retainedDescription(notification.message, `${label}.message`),
 		createdAt,

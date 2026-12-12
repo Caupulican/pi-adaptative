@@ -1,6 +1,6 @@
 {
 	"absolute": true,
-	"format": ["typescript", "tsx", "javascript", "jsx", "python", "bash", "powershell", "css", "markup"],
+	"format": ["typescript", "tsx", "javascript", "jsx", "python", "bash", "powershell", "css", "markup", "c", "c-header", "cpp"],
 	"ignore": [
 		"**/*.test.*",
 		"**/*.spec.*",

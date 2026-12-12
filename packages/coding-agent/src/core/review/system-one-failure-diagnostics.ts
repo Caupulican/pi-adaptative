@@ -1,3 +1,4 @@
+import { redactTypeSafeKeys } from "../security/secret-text.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { SystemOneReviewError } from "./system-one-review-port.ts";
 
@@ -112,8 +113,7 @@ export function systemOneFailureReasons(error: unknown): readonly string[] {
 		}
 	} else if (typeof kind === "string" && FAILURE_KINDS.has(kind)) reasons.push(`failure kind=${kind}`);
 	return reasons.slice(0, 6).map((line) => {
-		const safe = line
-			.replace(/apikey_[A-Za-z0-9_-]+/g, "[REDACTED]")
+		const safe = redactTypeSafeKeys(line)
 			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 			.replace(/\s+/g, " ")
 			.trim();

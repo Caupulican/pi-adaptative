@@ -1202,6 +1202,13 @@ export function readPathAliases(path: string): Array<{ full_path: string; alias_
 	if (sqlite === undefined) throw new Error("node:sqlite is unavailable");
 	const database = new sqlite.DatabaseSync(path, { readOnly: true });
 	try {
+		const tables = database
+			.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+			.all();
+		expect(
+			tables.map(({ name }) => name),
+			"a new alias index creates only its three live tables",
+		).toEqual(["path_alias_meta", "path_alias_scanned", "path_aliases"]);
 		return database.prepare("SELECT full_path, alias_id FROM path_aliases").all() as Array<{
 			full_path: string;
 			alias_id: string;

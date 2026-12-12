@@ -309,12 +309,14 @@ const watchEventSchema = Type.Object(
 );
 
 // Persisted schedules admit the authored fields plus their host-owned anchors.
-const intervalFields = Object.keys(intervalSchema.properties);
-const calendarFields = Object.keys(calendarSchema.properties);
-const ciFields = Object.keys(ciEventSchema.properties);
-const githubFields = Object.keys(githubEventSchema.properties);
-const watchFields = Object.keys(watchEventSchema.properties);
-const onceFields = Object.keys(onceSchema.properties);
+const scheduleInputFields = {
+	interval: Object.keys(intervalSchema.properties),
+	calendar: Object.keys(calendarSchema.properties),
+	ci: Object.keys(ciEventSchema.properties),
+	github: Object.keys(githubEventSchema.properties),
+	watch: Object.keys(watchEventSchema.properties),
+	once: Object.keys(onceSchema.properties),
+};
 
 /** Only schedules the host can execute are accepted; calendar rules are validated by the calendar owner. */
 export const routineScheduleInputSchema = Type.Union([
@@ -395,33 +397,16 @@ export type RoutineSchedule =
 	 * `expiresAt`: no new slot or attempt is taken at or after it; the routine is retired once its runs are delivered.
 	 * `readyBy`/`readyLeadMs` ({@link RoutineReadyWindow}) let a clock slot start early.
 	 */
-	| ({
-			readonly kind: "interval";
-			readonly intervalMs: number;
-			readonly anchorAt: number;
-			readonly expiresAt?: number;
-	  } & RoutineReadyWindow)
-	| ({ readonly kind: "once"; readonly at: number; readonly notAfter?: number } & RoutineReadyWindow)
+	| (Readonly<Static<typeof intervalSchema>> & { readonly anchorAt: number })
+	| Readonly<Static<typeof onceSchema>>
 	/** Slots strictly after anchorAt (the authoring instant) in the stored zone. */
-	| ({
-			readonly kind: "calendar";
-			readonly cron: string;
-			readonly timeZone: string;
-			readonly anchorAt: number;
-			readonly maxLatenessMs?: number;
-			readonly expiresAt?: number;
-	  } & RoutineReadyWindow)
+	| (Readonly<Static<typeof calendarSchema>> & { readonly timeZone: string; readonly anchorAt: number })
 	/** Root-applicable CI attempts accepted into the session ledger after `anchorOrdinal`. */
-	| {
-			readonly kind: "event";
-			readonly source: "ci";
+	| (Readonly<Omit<Static<typeof ciEventSchema>, "conclusions">> & {
 			readonly conclusions: readonly CiTerminalConclusion[];
-			readonly workflowPath?: string;
-			readonly stopAfterFirstRun?: true;
-			readonly expiresAt?: number;
 			readonly anchorOrdinal: number;
 			readonly anchorReplayGaps: string;
-	  }
+	  })
 	/**
 	 * GitHub occurrences accepted into the session ledger after `anchorOrdinal` that happened at or after `anchorAt` (the
 	 * instant the filter was saved, kept while it is unchanged). Kinds are in contract order, authors lowercase.
@@ -435,21 +420,11 @@ export type RoutineSchedule =
  * up to the lead before it ({@link routineStartWindow}); `readyLeadMs` fixes the lead, otherwise it is derived from
  * the routine's measured runs ({@link routineReadyLead}). Neither is part of slot identity ({@link routineSlotRule}).
  */
-export interface RoutineReadyWindow {
-	readonly readyBy?: true;
-	readonly readyLeadMs?: number;
-}
+export interface RoutineReadyWindow extends Readonly<Pick<Static<typeof intervalSchema>, "readyBy" | "readyLeadMs">> {}
 
-export interface RoutineGithubSchedule {
-	readonly kind: "event";
-	readonly source: "github";
+export interface RoutineGithubSchedule extends Readonly<Omit<Static<typeof githubEventSchema>, "kinds" | "authors">> {
 	readonly kinds: readonly GithubThreadEventKind[];
-	readonly pullRequest?: number;
-	readonly branch?: string;
-	readonly ownPullRequests?: true;
 	readonly authors?: readonly string[];
-	readonly stopAfterFirstRun?: true;
-	readonly expiresAt?: number;
 	readonly anchorOrdinal: number;
 	readonly anchorReplayGaps: string;
 	readonly anchorAt: number;
@@ -459,12 +434,8 @@ export interface RoutineGithubSchedule {
  * A condition the host evaluates in code while the session is open. It is decided by the watch monitor and the store,
  * never by the session's host-event ledger, so it carries no ledger anchor.
  */
-export interface RoutineWatchSchedule {
-	readonly kind: "event";
-	readonly source: "watch";
+export interface RoutineWatchSchedule extends Readonly<Omit<Static<typeof watchEventSchema>, "condition">> {
 	readonly condition: WatchCondition;
-	readonly stopAfterFirstRun?: true;
-	readonly expiresAt?: number;
 }
 
 /** The event schedules the session's host-event ledger decides: CI attempts and GitHub occurrences. */
@@ -1273,7 +1244,7 @@ export function parseRoutineScheduleInput(
 	const expiry = value.expiresAt === undefined ? {} : { expiresAt: value.expiresAt as number };
 	if (
 		value.kind === "interval" &&
-		hasOnlyKeys(value, intervalFields) &&
+		hasOnlyKeys(value, scheduleInputFields.interval) &&
 		isNonNegativeSafeInteger(value.intervalMs) &&
 		value.intervalMs >= MIN_ROUTINE_INTERVAL_MS &&
 		value.intervalMs <= MAX_DATE_EPOCH_MS
@@ -1286,7 +1257,7 @@ export function parseRoutineScheduleInput(
 		};
 	if (
 		value.kind === "once" &&
-		hasOnlyKeys(value, onceFields) &&
+		hasOnlyKeys(value, scheduleInputFields.once) &&
 		isEpochMillis(value.at) &&
 		(value.notAfter === undefined ||
 			(isEpochMillis(value.notAfter) && value.notAfter >= value.at + MIN_ROUTINE_START_WINDOW_MS))
@@ -1297,7 +1268,7 @@ export function parseRoutineScheduleInput(
 			...(value.notAfter === undefined ? {} : { notAfter: value.notAfter }),
 			...readyWindowOf(value),
 		};
-	if (value.kind === "calendar" && hasOnlyKeys(value, calendarFields)) {
+	if (value.kind === "calendar" && hasOnlyKeys(value, scheduleInputFields.calendar)) {
 		const cron = canonicalCalendarCron(value.cron);
 		if (
 			value.maxLatenessMs !== undefined &&
@@ -1317,7 +1288,7 @@ export function parseRoutineScheduleInput(
 	}
 	if (value.kind === "event" && (value.stopAfterFirstRun === undefined || value.stopAfterFirstRun === true)) {
 		const policy = value.stopAfterFirstRun ? { stopAfterFirstRun: true as const, ...expiry } : expiry;
-		if (value.source === "ci" && hasOnlyKeys(value, ciFields))
+		if (value.source === "ci" && hasOnlyKeys(value, scheduleInputFields.ci))
 			return {
 				kind: "event",
 				source: "ci",
@@ -1327,9 +1298,9 @@ export function parseRoutineScheduleInput(
 					: { workflowPath: boundedString(value.workflowPath, MAX_ROUTINE_WORKFLOW_PATH_CHARS, "workflow path") }),
 				...policy,
 			};
-		if (value.source === "github" && hasOnlyKeys(value, githubFields))
+		if (value.source === "github" && hasOnlyKeys(value, scheduleInputFields.github))
 			return { ...githubRoutineFilter(value), ...policy };
-		if (value.source === "watch" && hasOnlyKeys(value, watchFields))
+		if (value.source === "watch" && hasOnlyKeys(value, scheduleInputFields.watch))
 			return {
 				kind: "event",
 				source: "watch",
@@ -1342,15 +1313,7 @@ export function parseRoutineScheduleInput(
 	);
 }
 
-interface GithubRoutineFilter {
-	kind: "event";
-	source: "github";
-	kinds: GithubThreadEventKind[];
-	pullRequest?: number;
-	branch?: string;
-	ownPullRequests?: true;
-	authors?: string[];
-}
+type GithubRoutineFilter = Omit<Static<typeof githubEventSchema>, "stopAfterFirstRun" | "expiresAt">;
 
 /**
  * The canonical GitHub filter: kinds in contract order, logins lowercase and distinct, and the kind table's listener
@@ -1425,71 +1388,16 @@ function canonicalRoutineConclusions(value: unknown): CiTerminalConclusion[] {
 
 /** Authored form of a stored schedule, without host-owned anchors. */
 export function routineScheduleInputOf(schedule: RoutineSchedule): RoutineScheduleInput {
-	const expiry = schedule.kind === "once" || schedule.expiresAt === undefined ? {} : { expiresAt: schedule.expiresAt };
-	const ready =
-		schedule.kind === "event" || !schedule.readyBy
-			? {}
-			: {
-					readyBy: true as const,
-					...(schedule.readyLeadMs === undefined ? {} : { readyLeadMs: schedule.readyLeadMs }),
-				};
-	switch (schedule.kind) {
-		case "interval":
-			return { kind: "interval", intervalMs: schedule.intervalMs, ...expiry, ...ready };
-		case "once":
-			return {
-				kind: "once",
-				at: schedule.at,
-				...(schedule.notAfter === undefined ? {} : { notAfter: schedule.notAfter }),
-				...ready,
-			};
-		case "calendar":
-			return {
-				kind: "calendar",
-				cron: schedule.cron,
-				timeZone: schedule.timeZone,
-				...(schedule.maxLatenessMs === undefined ? {} : { maxLatenessMs: schedule.maxLatenessMs }),
-				...expiry,
-				...ready,
-			};
-		case "event":
-			if (schedule.source === "watch")
-				return {
-					kind: "event",
-					source: "watch",
-					condition: schedule.condition,
-					...(schedule.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-					...expiry,
-				};
-			if (schedule.source === "github")
-				return {
-					...githubFilterOf(schedule),
-					...(schedule.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-					...expiry,
-				};
-			return {
-				kind: "event",
-				source: schedule.source,
-				conclusions: [...schedule.conclusions],
-				...(schedule.workflowPath === undefined ? {} : { workflowPath: schedule.workflowPath }),
-				...(schedule.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-				...expiry,
-			};
+	const fields = scheduleInputFields[schedule.kind === "event" ? schedule.source : schedule.kind];
+	const input: Record<string, unknown> = {};
+	for (const field of fields) {
+		const value = (schedule as unknown as Record<string, unknown>)[field];
+		if (value === undefined || (field === "readyLeadMs" && !("readyBy" in schedule && schedule.readyBy))) continue;
+		if (field === "readyBy" || field === "stopAfterFirstRun" || field === "ownPullRequests") {
+			if (value) input[field] = true;
+		} else input[field] = Array.isArray(value) ? [...value] : value;
 	}
-}
-
-function githubFilterOf(
-	schedule: Pick<RoutineGithubSchedule, "kinds" | "pullRequest" | "branch" | "ownPullRequests" | "authors">,
-): GithubRoutineFilter {
-	return {
-		kind: "event",
-		source: "github",
-		kinds: [...schedule.kinds],
-		...(schedule.pullRequest === undefined ? {} : { pullRequest: schedule.pullRequest }),
-		...(schedule.branch === undefined ? {} : { branch: schedule.branch }),
-		...(schedule.ownPullRequests ? { ownPullRequests: true as const } : {}),
-		...(schedule.authors === undefined ? {} : { authors: [...schedule.authors] }),
-	};
+	return input as RoutineScheduleInput;
 }
 
 /**

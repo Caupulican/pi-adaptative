@@ -165,11 +165,9 @@ async function checkCatalog(catalog) {
 		const addedIds = [...newIds].filter((id) => !oldIds.has(id));
 
 		console.error(`${catalog.label}: DRIFT DETECTED against the committed catalog.`);
-		if (addedIds.length > 0) {
-			console.error(`  Added upstream (${addedIds.length}): ${addedIds.slice(0, 20).join(", ")}${addedIds.length > 20 ? ", ..." : ""}`);
-		}
-		if (removedIds.length > 0) {
-			console.error(`  Removed upstream (${removedIds.length}): ${removedIds.slice(0, 20).join(", ")}${removedIds.length > 20 ? ", ..." : ""}`);
+		for (const [label, ids] of [["Added", addedIds], ["Removed", removedIds]]) {
+			if (ids.length > 0)
+				console.error(`  ${label} upstream (${ids.length}): ${ids.slice(0, 20).join(", ")}${ids.length > 20 ? ", ..." : ""}`);
 		}
 		const otherFieldsChanged = removedIds.length === 0 && addedIds.length === 0;
 		if (otherFieldsChanged) {

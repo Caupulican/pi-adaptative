@@ -62,13 +62,13 @@ import {
 	admittedTurnOriginFromValue,
 	agentFromPayload,
 	approvalFromPayload,
-	approvalResolutionFromPayload,
+	approvalResolutionFromValue,
 	assertDispatchMatchesTask,
 	assertNotificationTarget,
 	assertReferencedAcceptanceCriteriaRetained,
 	attemptParentWriteBodyFromValue,
 	cancellationDetail,
-	checkpointFromPayload,
+	checkpointFromValue,
 	dispatchFromValue,
 	dispatchIdentifier,
 	executionGrantFromValue,
@@ -77,10 +77,10 @@ import {
 	managedLaneLifetimeFromValue,
 	number,
 	objectiveFromPayload,
-	resultFromPayload,
+	resultFromValue,
 	runningModelFromValue,
 	string,
-	taskFromPayload,
+	taskFromValue,
 	usageFromPayload,
 	usageGenerationIdentityFromValue,
 	validateTaskContractForState,
@@ -279,10 +279,24 @@ export function assertAgentNotRetired(agent: AgentBindingContract, transition: s
 	}
 }
 
-function withoutAttemptRetry(attempt: AttemptRuntimeState): AttemptRuntimeState {
-	const next = { ...attempt };
+function terminalAttempt(
+	attempt: AttemptRuntimeState,
+	updatedAt: string,
+	end: Pick<AttemptRuntimeState, "reasonCode" | "reasonDetail" | "result"> & {
+		status: WorkerResultContract["status"] | "expired";
+	},
+): AttemptRuntimeState {
+	const next = { ...attempt, ...end, updatedAt };
 	delete next.retry;
 	return next;
+}
+
+function withTaskStatus(
+	current: TaskRuntimeState,
+	status: OrchestrationTaskStatus,
+	updatedAt: string,
+): TaskRuntimeState {
+	return { ...current, task: { ...current.task, status, updatedAt } };
 }
 
 function cancelOpenObjectiveWork(
@@ -298,31 +312,16 @@ function cancelOpenObjectiveWork(
 	for (const taskId of objective?.taskIds ?? []) {
 		const taskState = tasks[taskId];
 		if (taskState && !terminalTaskStatus(taskState.task.status)) {
-			tasks[taskId] = {
-				...taskState,
-				task: { ...taskState.task, status: "cancelled", updatedAt: at },
-			};
+			tasks[taskId] = withTaskStatus(taskState, "cancelled", at);
 		}
 		for (const attemptId of taskState?.attemptIds ?? []) {
 			const attempt = attempts[attemptId];
 			if (attempt && !terminalAttemptStatus(attempt.status)) {
-				attempts[attemptId] = withoutAttemptRetry({
-					...attempt,
-					status: "cancelled",
-					reasonCode,
-					updatedAt: at,
-				});
+				attempts[attemptId] = terminalAttempt(attempt, at, { status: "cancelled", reasonCode });
 				releaseAttemptAgent(agents, attempt, at);
 			}
 		}
 	}
-}
-
-function taskStatusForResult(status: WorkerResultContract["status"]): OrchestrationTaskStatus {
-	if (status === "completed") return "completed";
-	if (status === "failed") return "failed";
-	if (status === "cancelled") return "cancelled";
-	return "blocked";
 }
 
 function releaseAttemptAgent(
@@ -482,7 +481,7 @@ function refreshReadyTasks(state: TaskRuntimeProjection, objectiveId: string, at
 		const current = mutableTasks[taskId];
 		if (current?.task.status !== "pending") continue;
 		if (taskDependencyReadiness(state, current).state === "ready") {
-			mutableTasks[taskId] = { ...current, task: { ...current.task, status: "ready", updatedAt: at } };
+			mutableTasks[taskId] = withTaskStatus(current, "ready", at);
 		}
 	}
 }
@@ -581,15 +580,12 @@ function applyAttemptQueued(
 		createdAt: occurredAt,
 		updatedAt: occurredAt,
 	};
-	const nextTask: TaskRuntimeState = {
-		...task,
-		task: {
-			...task.task,
-			status: taskDependencyReadiness(state, task).state === "ready" ? "ready" : "pending",
-			updatedAt: occurredAt,
-		},
-		attemptIds: [...task.attemptIds, attemptId],
-	};
+	const nextTask = withTaskStatus(
+		task,
+		taskDependencyReadiness(state, task).state === "ready" ? "ready" : "pending",
+		occurredAt,
+	);
+	nextTask.attemptIds = [...task.attemptIds, attemptId];
 	tasks[taskId] = nextTask;
 }
 
@@ -1130,17 +1126,14 @@ export function applyOrchestrationEvent(
 			applyObjectiveLifecycle(state, event.aggregateId, "cancelled", event.occurredAt);
 			break;
 		}
-		case "task.created": {
-			const task = taskFromPayload(event.payload);
-			assertEventAggregateId(event, task.objectiveId, "Created task objective");
-			applyTaskCreated(state, task, event);
-			break;
-		}
+		case "task.created":
 		case "task.attempt_prepared": {
-			const task = taskFromPayload(event.payload);
-			assertEventAggregateId(event, task.taskId, "Prepared task");
+			const task = taskFromValue(event.payload.task, "task");
+			const prepared = event.type === "task.attempt_prepared";
+			if (prepared) assertEventAggregateId(event, task.taskId, "Prepared task");
+			else assertEventAggregateId(event, task.objectiveId, "Created task objective");
 			applyTaskCreated(state, task, event);
-			applyAttemptQueued(state, event.payload, event.occurredAt);
+			if (prepared) applyAttemptQueued(state, event.payload, event.occurredAt);
 			break;
 		}
 		case "task.cancelled": {
@@ -1158,7 +1151,7 @@ export function applyOrchestrationEvent(
 				throw new DurableTaskRuntimeError(`Task '${taskId}' has an active attempt; cancel the attempt instead.`);
 			}
 			dispatchIdentifier(event.payload.reasonCode, "task.cancelled.reasonCode");
-			tasks[taskId] = { ...current, task: { ...current.task, status: "cancelled", updatedAt: event.occurredAt } };
+			tasks[taskId] = withTaskStatus(current, "cancelled", event.occurredAt);
 			break;
 		}
 		case "plan.recorded":
@@ -1173,7 +1166,7 @@ export function applyOrchestrationEvent(
 			const taskId = string(event.payload.taskId, "task.failed.taskId");
 			const reasonCode = string(event.payload.reasonCode, "task.failed.reasonCode");
 			const { task: current } = assertTaskFailureTransition(state, event.aggregateId, taskId, reasonCode);
-			tasks[taskId] = { ...current, task: { ...current.task, status: "failed", updatedAt: event.occurredAt } };
+			tasks[taskId] = withTaskStatus(current, "failed", event.occurredAt);
 			break;
 		}
 		case "task.outcome_recorded": {
@@ -1240,16 +1233,10 @@ export function applyOrchestrationEvent(
 				if (event.aggregateId !== taskId || !tasks[taskId])
 					throw new DurableTaskRuntimeError("Unknown verification subject.");
 				assertVerificationRecord(state, taskId, verification);
-				const current = tasks[taskId]!;
-				tasks[taskId] = {
-					...current,
-					task: {
-						...current.task,
-						status: verification.verdict === "accepted" ? "completed" : "blocked",
-						updatedAt: event.occurredAt,
-					},
-					verification,
-				};
+				const status = verification.verdict === "accepted" ? "completed" : "blocked";
+				const reviewed = withTaskStatus(tasks[taskId]!, status, event.occurredAt);
+				reviewed.verification = verification;
+				tasks[taskId] = reviewed;
 			} else {
 				const { subject, subjectAttempt } = assertVerificationTransition(state, event.aggregateId, {
 					...verification,
@@ -1259,14 +1246,7 @@ export function applyOrchestrationEvent(
 				attempts[subjectAttemptId] = { ...subjectAttempt, verification: { ...verification, subjectAttemptId } };
 				const status = taskStatusWithVerification(subject.task.status, verification);
 				if (selectedTaskAttempt(state, taskId)?.attemptId === subjectAttemptId && status !== subject.task.status) {
-					tasks[taskId] = {
-						...subject,
-						task: {
-							...subject.task,
-							status,
-							updatedAt: event.occurredAt,
-						},
-					};
+					tasks[taskId] = withTaskStatus(subject, status, event.occurredAt);
 				}
 			}
 			refreshReadyTasks(state, tasks[taskId]!.task.objectiveId, event.occurredAt);
@@ -1378,10 +1358,7 @@ export function applyOrchestrationEvent(
 				updatedAt: event.occurredAt,
 			};
 			const task = requireTask(state, attempt.taskId);
-			tasks[attempt.taskId] = {
-				...task,
-				task: { ...task.task, status: "running", updatedAt: event.occurredAt },
-			};
+			tasks[attempt.taskId] = withTaskStatus(task, "running", event.occurredAt);
 			break;
 		}
 		case "attempt.started": {
@@ -1446,7 +1423,7 @@ export function applyOrchestrationEvent(
 			break;
 		}
 		case "attempt.checkpointed": {
-			const checkpoint = checkpointFromPayload(event.payload);
+			const checkpoint = checkpointFromValue(event.payload.checkpoint, "checkpoint");
 			const leaseId = string(event.payload.leaseId, "attempt.checkpointed.leaseId");
 			const attempt = assertAttemptCheckpointTransition(
 				state,
@@ -1576,12 +1553,10 @@ export function applyOrchestrationEvent(
 				...(retry ? { retry } : {}),
 				updatedAt: event.occurredAt,
 			};
-			if (attempt.agentId) {
-				const agent = agents[attempt.agentId];
-				if (agent) {
-					assertAgentNotRetired(agent, "suspend an attempt");
-					agents[attempt.agentId] = { ...agent, status: "suspended", updatedAt: event.occurredAt };
-				}
+			const agent = agents[attempt.agentId];
+			if (agent) {
+				assertAgentNotRetired(agent, "suspend an attempt");
+				agents[attempt.agentId] = { ...agent, status: "suspended", updatedAt: event.occurredAt };
 			}
 			break;
 		}
@@ -1595,22 +1570,15 @@ export function applyOrchestrationEvent(
 			if (terminalAttemptStatus(attempt.status)) {
 				throw new DurableTaskRuntimeError(`Attempt '${attemptId}' cannot cancel from '${attempt.status}'.`);
 			}
-			attempts[attemptId] = withoutAttemptRetry({
-				...attempt,
+			attempts[attemptId] = terminalAttempt(attempt, event.occurredAt, {
 				status: "cancelled",
 				reasonCode: string(event.payload.reasonCode, "attempt.cancelled.reasonCode"),
 				...(event.payload.reasonDetail === undefined
 					? {}
 					: { reasonDetail: cancellationDetail(event.payload.reasonDetail, "attempt.cancelled.reasonDetail") }),
-				updatedAt: event.occurredAt,
 			});
 			const task = tasks[attempt.taskId];
-			if (task) {
-				tasks[attempt.taskId] = {
-					...task,
-					task: { ...task.task, status: "cancelled", updatedAt: event.occurredAt },
-				};
-			}
+			if (task) tasks[attempt.taskId] = withTaskStatus(task, "cancelled", event.occurredAt);
 			releaseAttemptAgent(agents, attempt, event.occurredAt);
 			break;
 		}
@@ -1635,18 +1603,11 @@ export function applyOrchestrationEvent(
 			break;
 		}
 		case "attempt.finished": {
-			const result = resultFromPayload(event.payload);
+			const result = resultFromValue(event.payload.result, "result");
 			const { attempt, task } = assertAttemptFinishTransition(state, event.aggregateId, result, event.occurredAt);
-			attempts[result.attemptId] = withoutAttemptRetry({
-				...attempt,
-				status: result.status,
-				result,
-				updatedAt: event.occurredAt,
-			});
-			tasks[result.taskId] = {
-				...task,
-				task: { ...task.task, status: taskStatusForResult(result.status), updatedAt: event.occurredAt },
-			};
+			attempts[result.attemptId] = terminalAttempt(attempt, event.occurredAt, { status: result.status, result });
+			const status = result.status === "partial" ? "blocked" : result.status;
+			tasks[result.taskId] = withTaskStatus(task, status, event.occurredAt);
 			releaseAttemptAgent(agents, attempt, event.occurredAt);
 			refreshReadyTasks(state, task.task.objectiveId, event.occurredAt);
 			break;
@@ -1657,18 +1618,12 @@ export function applyOrchestrationEvent(
 			if (!isLeasedOrRunningAttemptStatus(attempt.status) || attempt.agentId) {
 				throw new DurableTaskRuntimeError(`Attempt '${attemptId}' cannot expire from '${attempt.status}'.`);
 			}
-			attempts[attemptId] = withoutAttemptRetry({
-				...attempt,
+			attempts[attemptId] = terminalAttempt(attempt, event.occurredAt, {
 				status: "expired",
 				...(typeof event.payload.reasonCode === "string" ? { reasonCode: event.payload.reasonCode } : {}),
-				updatedAt: event.occurredAt,
 			});
 			const task = tasks[attempt.taskId];
-			if (task)
-				tasks[attempt.taskId] = {
-					...task,
-					task: { ...task.task, status: "ready", updatedAt: event.occurredAt },
-				};
+			if (task) tasks[attempt.taskId] = withTaskStatus(task, "ready", event.occurredAt);
 			break;
 		}
 		case "approval.requested": {
@@ -1690,7 +1645,7 @@ export function applyOrchestrationEvent(
 			break;
 		}
 		case "approval.resolved": {
-			const resolution = approvalResolutionFromPayload(event.payload);
+			const resolution = approvalResolutionFromValue(event.payload.resolution, "resolution");
 			const approval = assertApprovalResolutionTransition(state, event.aggregateId, resolution);
 			approvals[resolution.approvalId] = {
 				...approval,
@@ -1708,19 +1663,12 @@ export function applyOrchestrationEvent(
 			if (resolution.outcome === "rejected" && approval.request.attemptId) {
 				const attempt = attempts[approval.request.attemptId];
 				if (attempt && !terminalAttemptStatus(attempt.status)) {
-					attempts[attempt.attemptId] = withoutAttemptRetry({
-						...attempt,
+					attempts[attempt.attemptId] = terminalAttempt(attempt, event.occurredAt, {
 						status: "blocked",
 						reasonCode: "approval_rejected",
-						updatedAt: event.occurredAt,
 					});
 					const task = tasks[attempt.taskId];
-					if (task) {
-						tasks[attempt.taskId] = {
-							...task,
-							task: { ...task.task, status: "blocked", updatedAt: event.occurredAt },
-						};
-					}
+					if (task) tasks[attempt.taskId] = withTaskStatus(task, "blocked", event.occurredAt);
 				}
 			}
 			break;

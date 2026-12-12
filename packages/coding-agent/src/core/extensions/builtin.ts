@@ -1,5 +1,6 @@
 import { Type } from "typebox";
-import { estimateStringTokens, estimateTokens } from "../../kernel/compaction/compaction.ts";
+import { estimateTokens } from "../../kernel/compaction/compaction.ts";
+import { estimateStringTokens, estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isSuppressedPathAliasLegend, sanitizeLegacyPathAliasLegends } from "../../kernel/legacy-path-alias-legend.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
@@ -388,7 +389,7 @@ export function createCoreDiagnosticsToolDefinitions(
 						promptGuidelines: tool.promptGuidelines,
 					})),
 				).length;
-				const toolSchemaTokens = Math.ceil(toolSchemaChars / 4);
+				const toolSchemaTokens = estimateTokensFromChars(toolSchemaChars);
 				const rowTokenSum = rows.reduce((sum, row) => sum + row.tokens, 0);
 				const effectiveRowTokenSum = Math.max(0, rowTokenSum - (contextGcReport?.savedTokens ?? 0));
 				const usageText = contextUsage

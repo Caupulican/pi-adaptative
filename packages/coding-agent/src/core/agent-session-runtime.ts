@@ -20,6 +20,7 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "./extensions/index.ts";
+import { recoverGoalUsage } from "./goals/session-goal-state.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
 import { SessionBundleLeaseReleaseError, withSessionBundleLeases } from "./orchestration/session-bundle-lifecycle.ts";
 import { newSessionStorageRoots, retryOnSessionHomeChange, sessionStorageRootsOfFile } from "./orchestration-homes.ts";
@@ -586,11 +587,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 				try {
 					await this.teardownCurrent(options.reason, targetSessionFile);
 					phase = "activation";
-					const file = sessionManager.getSessionFile();
-					// Reload a same-file candidate only after the predecessor has retired its writes.
-					if (file && file === previous.session.sessionFile && existsSync(file))
-						sessionManager.setSessionFile(file);
-					await this.activateReplacement(prepared, options);
+					await this.activateReplacement(prepared, previous.sessionManager, options);
 				} catch (error: unknown) {
 					const restore = await this.restorePreviousAfterRuntimeFailure(
 						previous,
@@ -652,9 +649,15 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 
 	private async activateReplacement(
 		prepared: PreparedReplacement,
+		retired: SessionManager,
 		options?: SessionReplacementOptions,
 	): Promise<void> {
 		this.assertReplacementOpen();
+		// In either direction the retired owner may have committed after the incoming view was loaded.
+		const file = prepared.sessionManager.getSessionFile();
+		if (file && file === retired.getSessionFile() && existsSync(file)) prepared.sessionManager.setSessionFile(file);
+		// Reconcile the retired owner's journal before the new session reads its budgets, even for a completed goal.
+		recoverGoalUsage(this.sessionManager, prepared.sessionManager);
 		prepared.result = await prepared.runtime.activate(prepared.sessionManager, this.replacementActivation.signal);
 		this.assertReplacementOpen();
 		// The same resource objects survive a rollback. Their current stop status must survive it too.
@@ -725,7 +728,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 				},
 			});
 			restoration = { runtime, sessionManager: previous.sessionManager };
-			await this.activateReplacement(restoration);
+			await this.activateReplacement(restoration, failed.sessionManager);
 			// Only a fully restored session takes the warnings; a failure before this keeps them for the error the host shows.
 			this.flushDiscardedWarnings();
 		} catch (recoveryError: unknown) {

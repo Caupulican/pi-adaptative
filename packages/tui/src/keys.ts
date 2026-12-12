@@ -450,150 +450,69 @@ function legacyKey(data: string) {
  */
 export type KeyEventType = "press" | "repeat" | "release";
 
-interface ParsedKittySequence {
+interface ParsedKey {
 	codepoint: number;
-	shiftedKey?: number; // Shifted version of the key (when shift is pressed)
 	baseLayoutKey?: number; // Key in standard PC-101 layout (for non-Latin layouts)
 	modifier: number;
-	eventType: KeyEventType;
 }
 
-interface ParsedModifyOtherKeysSequence {
-	codepoint: number;
-	modifier: number;
+const KITTY_RELEASE = /:3[u~ABCDFH]/;
+const KITTY_REPEAT = /:2[u~ABCDFH]/;
+
+// A pasted string can contain event-like text such as ":3F" inside a MAC address.
+// Terminal re-wraps paste in bracketed markers before delivering it to the TUI.
+function hasKittyEvent(data: string, event: RegExp): boolean {
+	return !data.includes("\x1b[200~") && event.test(data);
 }
 
-// Store the last parsed event type for isKeyRelease() to query
-let _lastEventType: KeyEventType = "press";
-
-/**
- * Check if the last parsed key event was a key release.
- * Only meaningful when Kitty keyboard protocol with flag 2 is active.
- */
 export function isKeyRelease(data: string): boolean {
-	// Don't treat bracketed paste content as key release, even if it contains
-	// patterns like ":3F" (e.g., bluetooth MAC addresses like "90:62:3F:A5").
-	// Terminal.ts re-wraps paste content with bracketed paste markers before
-	// passing to TUI, so pasted data will always contain \x1b[200~.
-	if (data.includes("\x1b[200~")) {
-		return false;
-	}
-
-	// Quick check: release events with flag 2 contain ":3"
-	// Format: \x1b[<codepoint>;<modifier>:3u
-	if (
-		data.includes(":3u") ||
-		data.includes(":3~") ||
-		data.includes(":3A") ||
-		data.includes(":3B") ||
-		data.includes(":3C") ||
-		data.includes(":3D") ||
-		data.includes(":3H") ||
-		data.includes(":3F")
-	) {
-		return true;
-	}
-	return false;
+	return hasKittyEvent(data, KITTY_RELEASE);
 }
 
-/**
- * Check if the last parsed key event was a key repeat.
- * Only meaningful when Kitty keyboard protocol with flag 2 is active.
- */
 export function isKeyRepeat(data: string): boolean {
-	// Don't treat bracketed paste content as key repeat, even if it contains
-	// patterns like ":2F". See isKeyRelease() for details.
-	if (data.includes("\x1b[200~")) {
-		return false;
-	}
-
-	if (
-		data.includes(":2u") ||
-		data.includes(":2~") ||
-		data.includes(":2A") ||
-		data.includes(":2B") ||
-		data.includes(":2C") ||
-		data.includes(":2D") ||
-		data.includes(":2H") ||
-		data.includes(":2F")
-	) {
-		return true;
-	}
-	return false;
+	return hasKittyEvent(data, KITTY_REPEAT);
 }
 
-function parseEventType(eventTypeStr: string | undefined): KeyEventType {
-	if (!eventTypeStr) return "press";
-	const eventType = parseInt(eventTypeStr, 10);
-	if (eventType === 2) return "repeat";
-	if (eventType === 3) return "release";
-	return "press";
-}
+// CSI-u groups: <codepoint>[:<shifted>[:<base>]][;<mod>][:<event>]u.
+// Key identity reads the base layout and printable text reads the shifted key.
+const KITTY_CSI_U_REGEX = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::\d+)?u$/;
+const KITTY_NAVIGATION: Record<string, number> = {
+	A: FUNCTIONAL_CODEPOINTS.up,
+	B: FUNCTIONAL_CODEPOINTS.down,
+	C: FUNCTIONAL_CODEPOINTS.right,
+	D: FUNCTIONAL_CODEPOINTS.left,
+	F: FUNCTIONAL_CODEPOINTS.end,
+	H: FUNCTIONAL_CODEPOINTS.home,
+};
+const KITTY_FUNCTIONS: Record<number, number> = {
+	2: FUNCTIONAL_CODEPOINTS.insert,
+	3: FUNCTIONAL_CODEPOINTS.delete,
+	5: FUNCTIONAL_CODEPOINTS.pageUp,
+	6: FUNCTIONAL_CODEPOINTS.pageDown,
+	7: FUNCTIONAL_CODEPOINTS.home,
+	8: FUNCTIONAL_CODEPOINTS.end,
+};
 
-function parseKittySequence(data: string): ParsedKittySequence | null {
-	// CSI u format with alternate keys (flag 4):
-	// \x1b[<codepoint>u
-	// \x1b[<codepoint>;<mod>u
-	// \x1b[<codepoint>;<mod>:<event>u
-	// \x1b[<codepoint>:<shifted>;<mod>u
-	// \x1b[<codepoint>:<shifted>:<base>;<mod>u
-	// \x1b[<codepoint>::<base>;<mod>u (no shifted key, only base)
-	//
-	// With flag 2, event type is appended after modifier colon: 1=press, 2=repeat, 3=release
-	// With flag 4, alternate keys are appended after codepoint with colons
-	const csiUMatch = data.match(/^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/);
-	if (csiUMatch) {
-		const codepoint = parseInt(csiUMatch[1]!, 10);
-		const shiftedKey = csiUMatch[2] && csiUMatch[2].length > 0 ? parseInt(csiUMatch[2], 10) : undefined;
-		const baseLayoutKey = csiUMatch[3] ? parseInt(csiUMatch[3], 10) : undefined;
-		const modValue = csiUMatch[4] ? parseInt(csiUMatch[4], 10) : 1;
-		const eventType = parseEventType(csiUMatch[5]);
-		_lastEventType = eventType;
-		return { codepoint, shiftedKey, baseLayoutKey, modifier: modValue - 1, eventType };
-	}
-
-	// Arrow keys with modifier: \x1b[1;<mod>A/B/C/D or \x1b[1;<mod>:<event>A/B/C/D
-	const arrowMatch = data.match(/^\x1b\[1;(\d+)(?::(\d+))?([ABCD])$/);
-	if (arrowMatch) {
-		const modValue = parseInt(arrowMatch[1]!, 10);
-		const eventType = parseEventType(arrowMatch[2]);
-		const arrowCodes: Record<string, number> = { A: -1, B: -2, C: -3, D: -4 };
-		_lastEventType = eventType;
-		return { codepoint: arrowCodes[arrowMatch[3]!]!, modifier: modValue - 1, eventType };
-	}
-
-	// Functional keys: \x1b[<num>~ or \x1b[<num>;<mod>~ or \x1b[<num>;<mod>:<event>~
-	const funcMatch = data.match(/^\x1b\[(\d+)(?:;(\d+))?(?::(\d+))?~$/);
-	if (funcMatch) {
-		const keyNum = parseInt(funcMatch[1]!, 10);
-		const modValue = funcMatch[2] ? parseInt(funcMatch[2], 10) : 1;
-		const eventType = parseEventType(funcMatch[3]);
-		const funcCodes: Record<number, number> = {
-			2: FUNCTIONAL_CODEPOINTS.insert,
-			3: FUNCTIONAL_CODEPOINTS.delete,
-			5: FUNCTIONAL_CODEPOINTS.pageUp,
-			6: FUNCTIONAL_CODEPOINTS.pageDown,
-			7: FUNCTIONAL_CODEPOINTS.home,
-			8: FUNCTIONAL_CODEPOINTS.end,
+function parseKittySequence(data: string): ParsedKey | null {
+	const csi = data.match(KITTY_CSI_U_REGEX);
+	if (csi) {
+		return {
+			codepoint: parseInt(csi[1]!, 10),
+			baseLayoutKey: csi[3] ? parseInt(csi[3], 10) : undefined,
+			modifier: csi[4] ? parseInt(csi[4], 10) - 1 : 0,
 		};
-		const codepoint = funcCodes[keyNum];
-		if (codepoint !== undefined) {
-			_lastEventType = eventType;
-			return { codepoint, modifier: modValue - 1, eventType };
-		}
 	}
 
-	// Home/End with modifier: \x1b[1;<mod>H/F or \x1b[1;<mod>:<event>H/F
-	const homeEndMatch = data.match(/^\x1b\[1;(\d+)(?::(\d+))?([HF])$/);
-	if (homeEndMatch) {
-		const modValue = parseInt(homeEndMatch[1]!, 10);
-		const eventType = parseEventType(homeEndMatch[2]);
-		const codepoint = homeEndMatch[3] === "H" ? FUNCTIONAL_CODEPOINTS.home : FUNCTIONAL_CODEPOINTS.end;
-		_lastEventType = eventType;
-		return { codepoint, modifier: modValue - 1, eventType };
+	const navigation = data.match(/^\x1b\[1;(\d+)(?::\d+)?([ABCDFH])$/);
+	if (navigation) {
+		return { codepoint: KITTY_NAVIGATION[navigation[2]!]!, modifier: parseInt(navigation[1]!, 10) - 1 };
 	}
 
-	return null;
+	const functional = data.match(/^\x1b\[(\d+)(?:;(\d+))?(?::\d+)?~$/);
+	if (!functional) return null;
+	const codepoint = KITTY_FUNCTIONS[parseInt(functional[1]!, 10)];
+	if (codepoint === undefined) return null;
+	return { codepoint, modifier: functional[2] ? parseInt(functional[2], 10) - 1 : 0 };
 }
 
 function isPrintableKey(code: number): boolean {
@@ -618,7 +537,7 @@ function matchesKittySequence(data: string, expectedCodepoint: number, expectedM
 	return keyIdentity(parsed.codepoint, parsed.modifier, parsed.baseLayoutKey) === expectedCodepoint;
 }
 
-function parseModifyOtherKeysSequence(data: string): ParsedModifyOtherKeysSequence | null {
+function parseModifyOtherKeysSequence(data: string): ParsedKey | null {
 	const match = data.match(/^\x1b\[27;(\d+);(\d+)~$/);
 	if (!match) return null;
 	const modValue = parseInt(match[1]!, 10);
@@ -893,15 +812,8 @@ function formatParsedKey(codepoint: number, modifier: number, baseLayoutKey?: nu
  * @returns Key identifier string (e.g., "ctrl+c") or undefined
  */
 export function parseKey(data: string): string | undefined {
-	const kitty = parseKittySequence(data);
-	if (kitty) {
-		return formatParsedKey(kitty.codepoint, kitty.modifier, kitty.baseLayoutKey);
-	}
-
-	const modifyOtherKeys = parseModifyOtherKeysSequence(data);
-	if (modifyOtherKeys) {
-		return formatParsedKey(modifyOtherKeys.codepoint, modifyOtherKeys.modifier);
-	}
+	const parsed = parseKittySequence(data) ?? parseModifyOtherKeysSequence(data);
+	if (parsed) return formatParsedKey(parsed.codepoint, parsed.modifier, parsed.baseLayoutKey);
 
 	// Mode-aware legacy sequences
 	// When Kitty protocol is active, ambiguous sequences are interpreted as custom terminal mappings:
@@ -962,7 +874,6 @@ export function parseKey(data: string): string | undefined {
 // Kitty CSI-u Printable Decoding
 // =============================================================================
 
-const KITTY_CSI_U_REGEX = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/;
 const KITTY_PRINTABLE_ALLOWED_MODIFIERS = MODIFIERS.shift | LOCK_MASK;
 const KITTY_FUNCTIONAL_PUA_START = 0xe000;
 const KITTY_FUNCTIONAL_PUA_END = 0xf8ff;
@@ -985,7 +896,6 @@ export function decodeKittyPrintable(data: string): string | undefined {
 	const match = data.match(KITTY_CSI_U_REGEX);
 	if (!match) return undefined;
 
-	// CSI-u groups: <codepoint>[:<shifted>[:<base>]];<mod>[:<event>]u
 	const codepoint = Number.parseInt(match[1] ?? "", 10);
 	if (!Number.isFinite(codepoint)) return undefined;
 

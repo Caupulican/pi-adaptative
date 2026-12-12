@@ -981,11 +981,6 @@ export class WorkerConversation {
 		return this.sessionManager.activeProviderToolInvocationIdentity(toolCallId, toolName);
 	}
 
-	/** True when provider context is a compacted projection rather than the raw transcript prefix. */
-	hasProviderCompaction(): boolean {
-		return this.sessionManager.getBranch().some((entry) => entry.type === "compaction");
-	}
-
 	/** Raw entry offset including custom records and metadata. */
 	get transcriptEntryCount(): number {
 		return this.sessionManager.getEntryCount();
@@ -1176,29 +1171,6 @@ export class WorkerConversation {
 			false,
 			"inspection",
 		);
-	}
-
-	/** Last durable provider message owned by one attempt, never an earlier persistent-worker turn. */
-	getLastAttemptMessage(attemptId: string): Message | undefined {
-		const window = attemptUsageWindow(this.sessionManager, assertAttemptUsageId(attemptId));
-		if (!window) {
-			if (this.usageAccountingVersion === 1) return undefined;
-			const legacyLast = this.getProviderMessages().at(-1);
-			return legacyLast ? clonePersistableWorkerMessage(legacyLast) : undefined;
-		}
-		let lastMessage: Message | undefined;
-		visitWorkerSessionEntries(this.sessionManager, window.first, window.end, (entry) => {
-			if (entry.type !== "message") return;
-			if (
-				entry.message.role !== "user" &&
-				entry.message.role !== "assistant" &&
-				entry.message.role !== "toolResult"
-			) {
-				return;
-			}
-			lastMessage = clonePersistableWorkerMessage(entry.message);
-		});
-		return lastMessage;
 	}
 
 	/** Durable host-observed mutation progress. Custom entries never enter provider context. */

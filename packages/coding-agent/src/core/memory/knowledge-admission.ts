@@ -1,8 +1,8 @@
 /** One admission path for collected and model-proposed knowledge changes. */
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
-import { estimateTokensFromChars } from "../context/context-item.ts";
 import type { ConfidenceProvenance } from "../decision/confidence.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";

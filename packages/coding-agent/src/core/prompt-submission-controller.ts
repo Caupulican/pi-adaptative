@@ -1192,8 +1192,7 @@ export class PromptSubmissionController {
 
 		let submissionFailure: { readonly error: unknown } | undefined;
 		try {
-			// The captured goal must still own this turn after the awaited hooks, before context is consumed
-			// or acceptance is reported. Its execution ends with the foreground submission on every outcome.
+			// Recheck ownership after hooks and before consuming the captured context.
 			this.deps.goals.beginExecution(admittedGoalId, {
 				adoptNewGoal: goalToolStartAuthority !== undefined,
 				provisionalTokenBudget: goalToolStartAuthority?.tokenBudget,
@@ -1208,6 +1207,7 @@ export class PromptSubmissionController {
 			this.deps.goals.setStartAuthority(goalToolStartAuthority);
 			// Messages added while hooks ran remain past this captured count for the following turn.
 			stagedNextTurn.commit();
+			options?.onGoalExecutionStart?.();
 			preflightResult?.(true);
 			this.deps.toolProtocol.resetTurnState();
 			let taskDirectoryUnavailableNoted = false;

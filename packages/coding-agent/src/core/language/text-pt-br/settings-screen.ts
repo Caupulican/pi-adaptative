@@ -196,8 +196,7 @@ export const SETTINGS_SCREEN = {
 			`Arquivos de contexto do projeto: ${load} (${where}). Rode /reload para aplicar.`,
 		selfModificationSaved: (scope: string) =>
 			`Configurações de automodificação salvas no escopo ${scope}. Inicie uma nova sessão ou rode /reload para as proteções do prompt de sistema atualizarem por completo.`,
-		autonomySaved: (mode: string, scope: string) =>
-			`Modo de autonomia ${mode} salvo no escopo ${scope}. Use /autonomy status.`,
+		autonomySaved: (scope: string) => `Configurações de autonomia salvas no escopo ${scope}. Use /autonomy status.`,
 		researchLaneSaved: (scope: string) =>
 			`Configurações de pesquisa em segundo plano salvas no escopo ${scope}. Use /autonomy research ou /autonomy diagnostics.`,
 		workerDelegationSaved: (scope: string) =>

@@ -1,27 +1,11 @@
 /**
- * Live observe-only bridge from AgentMessage[] to the ContextItem/policy-engine layer
- * (Phase 1 audit pass). This module only ever reads messages and the artifact store; it
- * never mutates messages, the transcript, or artifact references. It is the first thing to
- * consume the context-item.ts/context-retention.ts/policy-engine.ts contracts against live
- * session state, but it does not yet change what the model sees -- see
- * docs/context-management-rework/implementation-phases.md for where this sits.
- *
- * Scope for this pass: only `toolResult` messages become `ContextItem`s (kind
- * "tool_output"). Other roles (user/assistant) are skipped; representing them is later
- * work once their ContextItemKind mapping (user_instruction/approval/etc.) is designed.
- *
- * Retrieval-path semantics (deliberately narrower than context-retention.ts's item-level
- * `hasReferencedEvidence`): a transcript ref is attached to every item as provenance
- * evidence (which live message this item came from), but it never counts toward
- * `HardConstraintFlags.hasAvailableRetrievalPath` on its own -- there is no live mechanism
- * today for the model to fetch an older message back into context by session-entry id, so
- * claiming that would overclaim retrievability (the same fail-closed principle
- * `artifact_retrieve` follows). Only a resolved artifact ref (the store still has the
- * payload) counts as an available retrieval path.
+ * Snapshot tool output once for the context report and the live prompt policy. A transcript entry
+ * establishes provenance. Dropping output requires every referenced artifact to remain retrievable.
  */
 
 import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
+import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import {
 	type MessageHistoryVersion,
@@ -29,16 +13,9 @@ import {
 	unchangedMessagePrefix,
 } from "../../kernel/message-revision.ts";
 import { type ArtifactStore, readArtifactRefs } from "./context-artifacts.ts";
-import {
-	type ContextArtifactRef,
-	type ContextEvidenceRef,
-	type ContextItem,
-	estimateTokensFromChars,
-} from "./context-item.ts";
+import type { ContextArtifactRef, ContextEvidenceRef, ContextItem } from "./context-item.ts";
 import { evaluateRetentionEligibility, type RetentionEligibility } from "./context-retention.ts";
 import { getToolResultArtifactIds, isPromptPolicyEnforced, measureToolResultText } from "./context-tool-result.ts";
-import { evaluateHardConstraints } from "./policy-engine.ts";
-import type { HardConstraintFlags, PolicyHardConstraintCode } from "./policy-types.ts";
 import type { SessionToolResultEntrySnapshot } from "./session-tool-result-entries.ts";
 
 export interface ContextAuditOptions {
@@ -49,6 +26,8 @@ export interface ContextAuditOptions {
 	/** Resolve the persisted session-entry id for a toolResult message's toolCallId, if known. */
 	sessionEntryIdForToolCallId?: (toolCallId: string) => string | undefined;
 }
+
+export type PolicyHardConstraintCode = "missing_retrieval_path";
 
 export interface ContextAuditItemReport {
 	item: ContextItem;
@@ -71,12 +50,6 @@ export interface ContextAuditItemReport {
 export interface ContextAuditReport {
 	turnIndex: number;
 	items: ContextAuditItemReport[];
-}
-
-export interface BuiltToolOutputItem {
-	item: ContextItem;
-	/** True only if an artifact ref was found AND resolved against a live store. */
-	hasResolvedArtifact: boolean;
 }
 
 interface AuditToolIdentity {
@@ -112,12 +85,13 @@ function measureToolResult(message: ToolResultMessage, messageIndex: number): To
 	};
 }
 
-function buildToolOutputItem(
+function evaluateRow(
 	row: ToolRow,
 	turnIndex: number,
 	artifacts: readonly ContextArtifactRef[],
 	sessionEntryId: string | undefined,
-): BuiltToolOutputItem {
+	storeAvailable: boolean,
+): ContextAuditItemReport {
 	const { messageIndex } = row;
 	const [artifact, ...additionalArtifacts] = artifacts;
 	let primaryRef: ContextEvidenceRef | undefined = artifact && { type: "artifact", ref: { ...artifact } };
@@ -136,11 +110,7 @@ function buildToolOutputItem(
 		kind: "tool_output",
 		retentionClass: "ephemeral",
 		source: "tool",
-		// Transcript-only items (no artifact ref) have no real creation-turn source threaded
-		// in yet, so this falls back to the current audit turn as an approximation --
-		// deliberately not left silently wrong: no evaluator reads createdAtTurn today, but
-		// any future staleness/break-even math must use the real per-item value above, not
-		// this fallback, once one exists for non-artifact items too.
+		// Only stored artifacts carry the original creation turn.
 		createdAtTurn: artifact?.createdAtTurn ?? turnIndex,
 		summary: `${row.toolName} tool result`,
 		primaryRef,
@@ -149,57 +119,18 @@ function buildToolOutputItem(
 		byteEstimate: row.byteEstimate,
 	};
 
-	return { item, hasResolvedArtifact: artifacts.length > 0 && artifacts.length === row.artifactIds.length };
-}
-
-// Tool-output hard constraints use these invariant facts. Cost and probability estimates are only for scoring.
-const TOOL_OUTPUT_FEATURES = {
-	isDecisionBearing: false,
-	isPinned: false,
-	isOpenRequirement: false,
-	isLatestFailure: false,
-	isCurrentDiff: false,
-} as const;
-
-function buildHardConstraintFlags(built: BuiltToolOutputItem, artifactStoreAvailable: boolean): HardConstraintFlags {
-	return {
-		isApprovalOrDenial: false,
-		isSafetyConstraint: false,
-		isActiveBlocker: false,
-		isCurrentValidationResult: false,
-		isPathOrToolScope: false,
-		// Only a resolved artifact counts; a transcript ref is provenance, not a live
-		// retrieval mechanism -- see the module doc comment.
-		hasAvailableRetrievalPath: built.hasResolvedArtifact,
-		artifactStoreAvailable,
-		hasEvidenceRefForSummary: built.item.primaryRef !== undefined || (built.item.evidenceRefs?.length ?? 0) > 0,
-		pathOrToolBoundariesEnforced: true,
-		validationAvailableAndStrong: false,
-		priorAttemptFailedForReasoningOrArchitecture: false,
-		isHighImpactOrBroadMultiFileEdit: false,
-	};
-}
-
-function resolvedToolArtifacts(
-	row: ToolRow,
-	refs: ReadonlyMap<string, ContextArtifactRef> | undefined,
-): ContextArtifactRef[] {
-	return refs ? row.artifactIds.flatMap((id) => refs.get(id) ?? []) : [];
-}
-
-function evaluateRow(row: ToolRow, built: BuiltToolOutputItem, storeAvailable: boolean): ContextAuditItemReport {
-	const { item } = built;
-	const flags = buildHardConstraintFlags(built, storeAvailable);
+	// Packing can create the first artifact. Dropping raw output requires an existing, complete set.
 	return {
 		item,
 		toolCallId: row.toolCallId,
 		messageIndex: row.messageIndex,
 		...(row.artifactIds.length > 1 ? { artifactIds: row.artifactIds } : {}),
 		retention: evaluateRetentionEligibility(item),
-		keepRawHardConstraints: evaluateHardConstraints("keep_raw", TOOL_OUTPUT_FEATURES, flags),
-		packToArtifactHardConstraints: evaluateHardConstraints("pack_to_artifact", TOOL_OUTPUT_FEATURES, flags),
-		dropFromPromptHardConstraints: evaluateHardConstraints("drop_from_prompt", TOOL_OUTPUT_FEATURES, flags),
-		summarizeHardConstraints: evaluateHardConstraints("summarize", TOOL_OUTPUT_FEATURES, flags),
+		keepRawHardConstraints: [],
+		packToArtifactHardConstraints: storeAvailable ? [] : ["missing_retrieval_path"],
+		dropFromPromptHardConstraints:
+			artifacts.length && artifacts.length === row.artifactIds.length ? [] : ["missing_retrieval_path"],
+		summarizeHardConstraints: [],
 	};
 }
 
@@ -289,13 +220,8 @@ function captureReport(
 	const artifacts = artifactStore && artifactIds.size ? readArtifactRefs(artifactStore, artifactIds) : undefined;
 	if (artifacts) countHistoryWork(messages, "auditArtifactRefsChecked", artifactIds.size);
 	function evaluate(row: ToolRow): ContextAuditItemReport {
-		const built = buildToolOutputItem(
-			row,
-			turnIndex,
-			resolvedToolArtifacts(row, artifacts),
-			sessionEntryIdForToolCallId?.(row.toolCallId),
-		);
-		return evaluateRow(row, built, storeAvailable);
+		const resolved = artifacts ? row.artifactIds.flatMap((id) => artifacts.get(id) ?? []) : [];
+		return evaluateRow(row, turnIndex, resolved, sessionEntryIdForToolCallId?.(row.toolCallId), storeAvailable);
 	}
 	let canonical: ContextAuditItemReport[] | undefined;
 	function materialize(): ContextAuditItemReport[] {

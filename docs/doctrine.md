@@ -773,7 +773,9 @@ assurance for the complete group. Ordering a verifier after a writer gives no re
 A review of a landed merge reads the combined checkout. The completion account carries the
 cited check’s current authoritative observations in receipt order so the judge can assess a
 workflow claim. Missing proof is visible to the director without creating a permission request.
-Enforced by: packages/coding-agent/src/kernel/sealed-directives.ts; packages/coding-agent/src/core/plan/joins.ts; packages/coding-agent/test/composition-contract.test.ts; packages/coding-agent/test/completion-account-composition.test.ts; packages/coding-agent/test/request-only-context.test.ts; packages/coding-agent/test/review-loop.test.ts
+Each lead gets one review instruction. The journal owns the round count and changed-file scope.
+Delivery preserves a worker's assignment across retries and mailbox replay.
+Enforced by: packages/coding-agent/src/kernel/sealed-directives.ts; packages/coding-agent/src/core/plan/joins.ts; packages/coding-agent/test/composition-contract.test.ts; packages/coding-agent/test/completion-account-composition.test.ts; packages/coding-agent/test/request-only-context.test.ts; packages/coding-agent/test/review-loop.test.ts; packages/coding-agent/test/worker-mailbox-long-content.test.ts
 
 **Workers deny by default; the shell is the one host guarantee.** A worker's other tools come from
 the parent's active tool set; root-only launchers and team tools (`delegate`, `assign`, `plan`,
@@ -1291,8 +1293,10 @@ model-facing text contains redacted values rather than credentials. The credenti
 stored API and OAuth values, runtime overrides and configured provider values without refreshing
 OAuth or executing credential commands merely to redact. Root and worker requests, isolated review
 and compaction, tool results and System One evidence use that boundary. Authentication headers and
-local source remain usable; redaction preserves ordinary text and unchanged request references.
-Enforced by: .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts (asserts only credential field masking of secret-keyed and token-shaped values)
+local source remain usable. Redaction preserves unchanged requests and authenticated provider
+reasoning payloads. The commit and push hooks check staged objects and outgoing history for known
+credential formats. They report a match without printing its contents.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts; packages/coding-agent/test/provider-request-secrets.test.ts; scripts/check-publication.mjs; packages/coding-agent/test/publication-secrets.test.ts
 
 **A refusal names a real ambiguity or a real risk, never a shape the harness can absorb.** The
 credential guard accepts a literal filename prefix as a narrow glob, treats the harness's own
@@ -1328,7 +1332,9 @@ Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only: isWork
 Enforced by: packages/coding-agent/src/core/memory/providers/file-store.ts (refuses memory writes on drift until /memory accept or /memory restore)
 
 **Memory projections share the final prompt allowance.** Static memory receives only the capacity
-left after the core contract, tool surface, paths, and caller instructions. The 5,120-character
+left after the core contract, tool surface, paths, and caller instructions. The core contract fits
+3,700 bytes and scales orientation, evaluation and implementation to the request. Existing
+authorization applies within its original scope. The 5,120-character
 minimal limit remains unchanged; omitted preferences arrive through the existing persona record,
 whose model budget charges its complete wire framing. Without a model budget, static and persona
 projections select the same whole preference lines. Reload retains the bounded notice identity for
@@ -1346,10 +1352,23 @@ semantic-rule controller keys reuse by the ordered instruction paths and complet
 AGENTS-family edit takes effect even when its byte count does not change.
 Enforced by: prose only
 
-**Goal accounting starts at ownership, and instructions scale to intent.** A goal created during
-a foreground run acquires that run's lease at creation; earlier unrelated usage stays outside it.
-Usage and active time flush once at response/end boundaries. Orientation, requested evaluation,
-and implementation have different workloads. Existing explicit in-scope authorization is reused.
+**Maintenance commands use the same contracts as startup.** Moving a legacy transcript requires
+a valid session header and a vacant destination. A dry run leaves the filesystem unchanged.
+Provider setup commands must load before inspecting an installation. A catalog refresh keeps
+provider order, tool support and pricing when several providers share the same feed.
+Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts
+
+**Goal accounting starts when a foreground execution takes ownership.** Direct and System One
+continuations share one admission and settlement path. A foreground run spends one turn even if it
+fails, is interrupted or completes the goal. Preparation, intercepted input and worker-only routes
+spend none. A pass can only count its own turn on its original branch. Editing the same goal keeps
+usage already incurred and invalidates pending control decisions. Only the submitting goal tool
+can follow its own published requirement edit. Failed writes retain usage on the original branch.
+A confirmed write is charged once even when notification fails. After an uncertain write, the
+controller keeps the amount in memory. On reopening, it compares the original row and digest.
+An absent row permits retry. A conflicting row blocks it.
+Manual and automatic continuation record provider failures alike. Deadlines apply between passes so work in progress can settle.
+A new goal takes ownership at creation. Response and release boundaries flush usage and active time.
 Goal continuation bounded recovery rearms transient provider failures once per streak, or waits when
 independent in-flight workers or background tool tasks are active for that goal; repeated failures
 without verified progress block until the owner prompts. The failure streak resets strictly on
@@ -1362,8 +1381,17 @@ neither provider successes nor trusted evidence reopen a consumed signature. Onl
 prompt resets both allowances: it resumes any system-blocked goal (`resume_goal` without
 `source: "system"`) and clears the streak and the collection; automatic resumes never impersonate
 owner intent. Explicit owner pause, block, stop and `autoContinueGoal: false` are untouched.
-These contracts fit the 3,700-byte core prompt budget and the 5,120-character minimal-profile ceiling.
-Enforced by: prose only
+Enforced by: packages/coding-agent/src/core/goals/goal-session-controller.ts; packages/coding-agent/src/core/goals/goal-state.ts; packages/coding-agent/test/goal-check-retention.test.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts
+
+**Settings follow the selected scope.** Changing the destination of an edit leaves every saved
+value intact. The next edit writes only the chosen field to that destination. Reopening the menu
+reads it back from the same place.
+Enforced by: packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts
+
+**Dropping tool output under the prompt policy requires every referenced artifact to be retrievable.** A writable
+store alone permits archiving. Older session indexes keep their existing data. New indexes create
+only the tables used to track aliases and scan progress.
+Enforced by: packages/coding-agent/test/context-audit-history.test.ts; packages/coding-agent/src/core/context/sqlite-runtime-index.ts
 
 **A feature earns its tokens or is gated by tier, never removed.** `scripts/feature-ledger.mjs`
 measures each subsystem's cost and benefit from session files; a subsystem without a benefit
@@ -1416,7 +1444,7 @@ Enforced by: packages/coding-agent/src/core/learning/agents-md-stewardship.ts; p
 **Skill repair hard-rejects ephemeral session/temp leaks and surfaces sizing advisories.** `repairSkillFile` rejects embedded session UUIDs/identifiers (except explicit placeholder UUIDs) and OS temp-directory paths, returns front-loaded trigger-cue (>240 chars) and conciseness (>150 lines) warnings, and propagates them through `skill` tool results and AutoLearn reports.
 Enforced by: packages/coding-agent/src/core/skill-repair.ts; packages/coding-agent/src/core/tools/skill.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
 
-**Consecutive empty/reasoning-only replies halt runaways without worker-to-root goal hijacking.** `EmptyTurnTracker` stops the agent loop after two consecutive non-error turns with neither visible non-commentary text nor tool calls (resetting on intermediate `error`/`aborted` turns), and isolated child completions never invoke foreground goal recovery. The legacy continuation loop allows one recovery strike and records a failure if the handler is absent or a second strike still leaves the goal active.
+**Consecutive empty/reasoning-only replies halt runaways without worker-to-root goal hijacking.** `EmptyTurnTracker` stops the agent loop after two consecutive non-error turns with neither visible non-commentary text nor tool calls (resetting on intermediate `error`/`aborted` turns), and isolated child completions never invoke foreground goal recovery. The shared continuation loop allows one recovery strike and records a failure if the handler is absent or a second strike still leaves the goal active.
 Enforced by: packages/coding-agent/src/kernel/reliability/empty-turn-guard.ts; packages/coding-agent/src/kernel/agent-loop.ts; packages/coding-agent/src/core/reflection-controller.ts; packages/coding-agent/src/core/goal-loop-controller.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
 
 **Worker wall-clock timeouts distinguish `infra_degraded` from task exhaustion.** `RunInfraDegradationTracker` records retry backoff waits and stream stalls (`worker-provider-backoff.ts`, `retry-controller.ts`, `watchdogs.ts`), reclassifies timeouts meeting the lost-time floor/ratio to `infra_degraded` (`provider_transient` -> E5b escalation), emits `autonomy.infra_degraded` telemetry, and aligns bounded `read` continuation `offset=<N>` hints strictly with retained newlines inside the 8 KB byte cap.
