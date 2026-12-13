@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Pi now keeps `repo-tiers.json` in the agent directory at startup so repository approval rules stay active. The updater recognizes the file and no longer warns about it. Previously archived copies stay inactive.
+
 ## [0.105.30] - 2026-12-13
 
 ### Changed

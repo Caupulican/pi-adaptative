@@ -13,6 +13,7 @@ import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { normalizeSlashes } from "../../kernel/utils/paths.ts";
+import { configFile, REPO_TIERS_FILE_NAME } from "../agent-paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { collectMutatedPaths } from "../tool-gate-controller.ts";
 import { expandPath } from "../tools/path-utils.ts";
@@ -138,7 +139,7 @@ function isValidManifest(raw: unknown): raw is RepoTiersManifest {
 
 /** Load and stat-cache `<agentDir>/repo-tiers.json`; returns undefined when absent or malformed. */
 export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | undefined {
-	const filePath = nodePath.join(agentDir, "repo-tiers.json");
+	const filePath = configFile(agentDir, REPO_TIERS_FILE_NAME);
 	try {
 		const stat = statSync(filePath);
 		if (
@@ -249,7 +250,7 @@ export function resolveRepoTier(input: {
 // Deterministic Tier 1 classification
 
 const SECRET_FILE_BASENAMES = new Set([".npmrc", ".pypirc", "auth.json", "id_rsa", "id_ed25519", "id_ecdsa"]);
-const AUTHORITY_FILENAMES = new Set(["settings.json", "repo-tiers.json", "auth.json"]);
+const AUTHORITY_FILENAMES = new Set(["settings.json", REPO_TIERS_FILE_NAME, "auth.json"]);
 const DEPLOY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
 	wrangler: new Set(["deploy", "publish"]),
 	fly: new Set(["deploy"]),

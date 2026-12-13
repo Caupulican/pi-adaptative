@@ -1444,7 +1444,8 @@ Enforced by: prose only
 ## Host Policy & Reliability Contracts
 
 **Two-tier repository boundaries stay hard-gated in every execution mode.** Repository tier (`personal`, `shared`, `client`) resolves exclusively from host-owned configuration (`~/.pi/agent/repo-tiers.json` and global/directory profile `edge.repoTier`), never from repo-local settings. Force pushes, tags/releases/publishes, credential writes, non-git deletions, authority changes, and shared/client writes that require owner approval never bypass gating even under `yolo`.
-Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts
+Startup preserves the active `repo-tiers.json` in the agent root. Archived copies stay inactive because the owner may have revoked those permissions.
+Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/migration-layout.test.ts
 
 **Local test execution is gated on explicit current-turn owner demand.** Root sessions and workers block local test-runner invocations (`vitest`, `jest`, `pytest`, `cargo test`, `npm test`, harness journey/regression runners, `node --test`) in `ToolGateController` unless the current owner prompt explicitly requests test execution, while build and static checks remain unrestricted.
 Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; packages/coding-agent/src/core/tool-gate-controller.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts

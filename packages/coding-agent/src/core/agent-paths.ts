@@ -8,7 +8,7 @@
  * Canonical layout:
  * ```
  * <agentDir>/
- *   auth.json settings.json models.json keybindings.json MEMORY.md USER.md SYSTEM.md …   user CONFIG/MEMORY (root, kept)
+ *   auth.json settings.json repo-tiers.json models.json keybindings.json MEMORY.md …   user CONFIG/MEMORY (root, kept)
  *   okf-memory/                                                                            authored OKF memory (root, kept)
  *   graph-memory/                                                                          operator-supplied graph (root, kept; read-only to the harness)
  *   ESTOP AGENTS.md CLAUDE.md GEMINI.md                                                    operator-owned root files (kept)
@@ -103,10 +103,13 @@ export const BOTS_DIR_NAME = "bots";
 /** `<agentDir>/collaboration` -- the collaboration backend's own configuration (`collaboration/herdr/config.toml`). */
 export const COLLABORATION_DIR_NAME = "collaboration";
 
+export const REPO_TIERS_FILE_NAME = "repo-tiers.json";
+
 /** Root entries reserved for user-authored configuration and memory. */
 export const AGENT_ROOT_FILE_NAMES = [
 	"auth.json",
 	"settings.json",
+	REPO_TIERS_FILE_NAME,
 	"models.json",
 	"keybindings.json",
 	"MEMORY.md",

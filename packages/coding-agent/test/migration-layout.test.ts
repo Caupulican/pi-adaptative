@@ -16,7 +16,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
+import { inspectAgentDirectoryLayout } from "../src/core/agent-directory-layout.ts";
 import { configBackupsDir, stateFile, steeringCertificatesFile } from "../src/core/agent-paths.ts";
+import { getHarnessWriteProtectedPaths } from "../src/core/autonomy/lane-private-paths.ts";
+import { type RepoTier, resolveRepoTier } from "../src/core/autonomy/repo-tier-policy.ts";
 import { MAX_SESSION_HEADER_BYTES } from "../src/kernel/session/session-identity.ts";
 import { migrateAgentDirLayout, migrateRootSession, runMigrations } from "../src/migrations.ts";
 
@@ -143,6 +146,29 @@ it.skipIf(process.platform === "win32")(
 		expect(run([], missing)).toContain(`No session files found in ${missing}`);
 	},
 );
+
+it("keeps the active repository policy at startup without reactivating archived permissions", () => {
+	const policy = (defaultTier: RepoTier) =>
+		JSON.stringify({ schemaVersion: 1, defaultTier, precedence: [], rules: [], overrides: [] });
+	const tier = () => resolveRepoTier({ cwd: root, agentDir: root, remotes: [] });
+	const archive = stateFile(root, "legacy-layout", "root-files");
+	mkdirSync(archive, { recursive: true });
+	writeFileSync(join(archive, "repo-tiers.json"), policy("personal"));
+	migrateAgentDirLayout(root);
+	expect(tier()).toBeUndefined();
+
+	const active = join(root, "repo-tiers.json");
+	writeFileSync(active, policy("client"));
+	writeFileSync(join(root, "unrelated.json"), "{}");
+	expect(inspectAgentDirectoryLayout(root).unexpectedEntries).toEqual(["unrelated.json"]);
+	expect(getHarnessWriteProtectedPaths(root, root)).toContain(active);
+	expect(tier()).toBe("client");
+	migrateAgentDirLayout(root);
+	expect(readFileSync(active, "utf8")).toBe(policy("client"));
+	expect(tier()).toBe("client");
+	expect(readFileSync(join(archive, "unrelated.json"), "utf8")).toBe("{}");
+	expect(readFileSync(join(archive, "repo-tiers.json"), "utf8")).toBe(policy("personal"));
+});
 
 it("leaves dedicated migrations their inputs and preserves both binaries on a collision", () => {
 	for (const dir of ["commands", "tools", "bin"]) mkdirSync(join(root, dir));
