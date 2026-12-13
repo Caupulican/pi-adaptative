@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the model catalog. OpenRouter and Command Code now share a marker for sign-ins with no expiry so clients can skip date conversion.
+
 ## [0.105.31] - 2026-12-13
 
 ## [0.105.30] - 2026-12-13

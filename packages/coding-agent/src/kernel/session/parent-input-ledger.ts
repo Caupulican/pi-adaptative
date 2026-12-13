@@ -223,6 +223,11 @@ export interface ParentWakeInput {
 	readonly payloadDigest: string;
 }
 
+/** Both detached wakes and owner notes bind the same canonical delivery identity. */
+export function parentWakeInput({ entryId, metadata }: PersistedParentInput): ParentWakeInput {
+	return { entryId, deliveryId: metadata.deliveryId, payloadDigest: metadata.payloadDigest };
+}
+
 export interface ParentNoteSelection {
 	readonly ownerInputId: string;
 	readonly inputs: readonly ParentWakeInput[];
@@ -532,6 +537,11 @@ export interface ParentInputWake {
 export interface ParentWakeRequestWindow {
 	admitsPriorEntry(entryId: string): boolean;
 	readonly hasExcludedHistory: boolean;
+}
+
+/** An unsaved steer is new to this window. Recheck its durable entry once it has one. */
+export function parentEntryAdmitted(window: ParentWakeRequestWindow | undefined, id: string | undefined): boolean {
+	return id === undefined || window?.admitsPriorEntry(id) !== false;
 }
 
 /** Retain the accepted manifest and previous exchanges bound to it, leaving earlier history available for recall. */

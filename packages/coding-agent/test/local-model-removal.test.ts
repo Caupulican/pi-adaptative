@@ -12,6 +12,40 @@ import {
 	removeLocalModel,
 } from "../src/modes/interactive/local-model-commands.ts";
 
+it("lists installed generations newest first without treating parameter sizes as versions", async () => {
+	const fitness = vi
+		.spyOn(FitnessStore, "forAgentDir")
+		.mockReturnValue({ getForHost: () => [] } as unknown as FitnessStore);
+	try {
+		const serverModels = ["qwen3-1.7B", "qwen2.5-72B", "qwen3.8:27b"].map((name) => ({ name, sizeBytes: 1e9 }));
+		const showStatus = vi.fn<(message: string) => void>();
+		const host = {
+			session: {
+				getLocalRuntime: () => ({
+					detect: async () => ({ serverUp: true, serverModels, ownedStore: { modelCount: 3 } }),
+				}),
+				getTransformersRuntime: (id: string) => ({ detect: async () => ({ cacheDir: `/cache/${id}` }) }),
+			},
+			modelRegistry: {
+				getAll: () => ["lfm2.5", "lfm3"].map((id) => ({ provider: registration.HF_TRANSFORMERS_PROVIDER, id })),
+			},
+			showStatus,
+			showError: vi.fn(),
+		} as unknown as LocalModelHost;
+		await handleModelsCommand(host, "list");
+		expect(host.showError).not.toHaveBeenCalled();
+		const lines = showStatus.mock.calls.map(([line]) => line);
+		expect(lines.filter((line) => line.includes("qwen"))).toEqual([
+			expect.stringContaining("qwen3.8:27b"),
+			expect.stringContaining("qwen3-1.7B"),
+			expect.stringContaining("qwen2.5-72B"),
+		]);
+		expect(lines.find((line) => line.includes("lfm"))).toContain("/cache/lfm3");
+	} finally {
+		fitness.mockRestore();
+	}
+});
+
 it("removes empty Pi providers while retaining shared llama.cpp settings", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-unregister-"));
 	try {

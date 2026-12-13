@@ -21,6 +21,8 @@ const MAX_SUMMARY_BUDGET_SCALE = 4;
 
 export interface ModelAndAuth extends ResolvedProviderRequestAuth {
 	model: Model<any>;
+	/** The selected tier when the host's auxiliary policy has already chosen the session model. */
+	modelTier?: CompactionCycleParams["modelTier"];
 	failure?: string;
 }
 
@@ -40,7 +42,13 @@ export interface CompactionLoopDeps {
 		params: CompactionCycleParams,
 	): Promise<{ result: CompactionResult }> | { result: CompactionResult };
 	apply(result: CompactionResult): Promise<void> | void;
-	onTransition(info: { cycle: number; from: string; cause: string; detail?: string }): void;
+	onTransition(info: {
+		cycle: number;
+		from: string;
+		cause: string;
+		detail?: string;
+		failedTier?: CompactionCycleParams["modelTier"];
+	}): void;
 	getBaseKeepRecentTokens?(): number;
 	verifyPostApplyEffect?(): boolean;
 	/** Permit one new checkpoint to tighten the immediately preceding compaction during request replanning. */
@@ -91,14 +99,12 @@ function markDeterministic(result: CompactionResult, cause: string): CompactionR
 }
 
 /** A cycle that runs again: its cause is logged, then the host's transition callback receives the same info. */
-function transition(
-	deps: CompactionLoopDeps,
-	info: { cycle: number; from: string; cause: string; detail?: string },
-): void {
+function transition(deps: CompactionLoopDeps, info: Parameters<CompactionLoopDeps["onTransition"]>[0]): void {
 	harnessLog.warn("compaction", "a compaction checkpoint is retried", {
 		cycle: info.cycle,
 		from: info.from,
 		cause: info.cause,
+		failedTier: info.failedTier,
 	});
 	deps.onTransition(info);
 }
@@ -158,6 +164,7 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 	): Promise<CompactionLoopOutcome> {
 		try {
 			const built = await deps.buildDeterministicCheckpoint(params);
+			if (deps.signal?.aborted) return { kind: "failed", reason: "aborted", cycles: cycle };
 			const result = markDeterministic(
 				mergeCompactionVerificationReports(built.result, pendingVerificationReports),
 				cause,
@@ -226,17 +233,19 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 			);
 		}
 
-		let modelInfo: ModelAndAuth;
+		let modelInfo: ModelAndAuth | undefined;
 		try {
 			modelInfo = await deps.resolveModelAndAuth(params.modelTier);
 		} catch {
-			lastCause = "auth-failed";
-			transition(deps, { cycle: cycle + 1, from: "step0", cause: lastCause });
-			continue;
+			modelInfo = undefined;
 		}
-		if (modelInfo.failure) {
+		if (deps.signal?.aborted) return { kind: "failed", reason: "aborted", cycles: cycle };
+		if (modelInfo?.modelTier === "session") params = { ...params, modelTier: "session" };
+		if (!modelInfo || modelInfo.failure) {
+			// The next cycle needs the attempted tier even when resolution stopped before summarization.
+			lastParams = params;
 			lastCause = "auth-failed";
-			transition(deps, { cycle: cycle + 1, from: "step0", cause: lastCause });
+			transition(deps, { cycle: cycle + 1, from: "step0", cause: lastCause, failedTier: params.modelTier });
 			continue;
 		}
 		const currentModelKey = modelKey(modelInfo.model);
@@ -313,7 +322,7 @@ function selectCycleParams(
 	lastParams: CompactionCycleParams | undefined,
 	baseKeepRecent: number,
 ): CompactionCycleParams {
-	if (cycle >= MAX_CYCLES) {
+	if (cycle >= MAX_CYCLES || (cause === "auth-failed" && lastParams?.modelTier === "session")) {
 		return {
 			modelTier: lastParams?.modelTier ?? "session",
 			keepRecentTokens: Math.max(1, Math.floor((lastParams?.keepRecentTokens ?? baseKeepRecent) / 2)),

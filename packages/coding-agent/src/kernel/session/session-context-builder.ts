@@ -14,7 +14,13 @@ import {
 import type { AgentMessage } from "../types.ts";
 import { parseWorkerControlRecord, stampWorkerControl, workerControlOf } from "../worker-control-stamp.ts";
 import { parentInputContextIds } from "./parent-input-ledger.ts";
-import type { BranchSummaryEntry, CompactionEntry, CustomMessageEntry, SessionEntry } from "./session-entries.ts";
+import {
+	type BranchSummaryEntry,
+	COMPACTION_PREPARED_CUSTOM_TYPE,
+	type CompactionEntry,
+	type CustomMessageEntry,
+	type SessionEntry,
+} from "./session-entries.ts";
 import type { SessionContext } from "./session-manager-types.ts";
 import { visitSessionAncestry } from "./session-tree.ts";
 
@@ -79,8 +85,6 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 	return null;
 }
 
-/** Same custom type as `COMPACTION_PREPARED_CUSTOM_TYPE` in the compaction controller. The kernel cannot import that module. */
-const COMPACTION_PREPARED_ENTRY_TYPE = "compaction_prepared";
 /** Trailer `applyResult` appends to an original-user summary. The prepared record keeps the summary without it. */
 const PREPARED_SUMMARY_TRANSCRIPT_TRAILER = /^\n\nFull pre-compaction transcript: [^\n]+$/;
 
@@ -97,7 +101,7 @@ function userMessageText(message: AgentMessage): string {
 
 /** Summary text of an original-user `compaction_prepared` entry that names its parent. */
 function readPreparedSummary(entry: SessionEntry): string | undefined {
-	if (entry.type !== "custom" || entry.customType !== COMPACTION_PREPARED_ENTRY_TYPE || !entry.parentId) {
+	if (entry.type !== "custom" || entry.customType !== COMPACTION_PREPARED_CUSTOM_TYPE || !entry.parentId) {
 		return undefined;
 	}
 	const data = entry.data;

@@ -21,10 +21,9 @@ import {
 	resolveEffectiveModelPricing,
 } from "./compaction/early-compaction-economics.ts";
 import type { SelfCompactionReleaseOutcome } from "./compaction/self-compaction.ts";
-import type { CompactionCacheFacts } from "./compaction-controller.ts";
 import type { LastSentRequest } from "./compaction-support.ts";
 import type { CacheCustody } from "./context/cache-custody.ts";
-import type { CacheKnowledge } from "./context/cache-knowledge.ts";
+import type { CacheKnowledge, CompactionCacheFacts } from "./context/cache-knowledge.ts";
 import { CacheLaneGuard } from "./context/cache-lane-guard.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import type { WorkerResponseObservation } from "./delegation/worker-attempt-executor.ts";
@@ -238,19 +237,9 @@ export class SessionCacheController {
 	/** The learned cache facts an early compaction of the session's own lane on `model` is priced with, at `now`. */
 	compactionEconomics(model: Model<Api>, now: number): CompactionCacheFacts {
 		const lane = cacheLaneKey(model.api, model.provider, model.id);
-		const sessionId = this.deps.getSessionId();
-		const { previous, retained } = this.knowledge.currentRetention(sessionId, lane, now);
-		const lineage = this.knowledge.lineage(sessionId, this.deps.getForegroundLineage(), now);
-		const outcome = this.knowledge.compactionOutcome(lane, now);
-		return {
-			retainedAt: (gapMs) => this.knowledge.retainedAfter(lane, gapMs, now, previous),
-			returnGapsMs: (holder) => this.knowledge.returnGaps(holder, now),
-			gapResolutionMs: this.knowledge.gapResolution(lane, now, previous),
-			...(retained ? { retained } : {}),
-			// Without a lineage that long on record, the lineage's own elapsed requests stand in.
-			...(lineage ? { remainingRequests: lineage.remaining ?? lineage.elapsed } : {}),
-			...(outcome ? { outcome } : {}),
-		};
+		return this.knowledge.compactionFacts(this.deps.getSessionId(), lane, now, () =>
+			this.deps.getForegroundLineage(),
+		);
 	}
 
 	/** Whether the lane's cache is expected gone at the real idle gap: a surface change there costs nothing. */

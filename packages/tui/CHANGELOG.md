@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- `SelectList.compareMatches` and the optional fourth argument of `fuzzyFilter` can prioritize matching items while keeping relevance as the tiebreaker.
+
 ## [0.105.31] - 2026-12-13
 
 ## [0.105.30] - 2026-12-13

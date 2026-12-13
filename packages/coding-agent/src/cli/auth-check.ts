@@ -1,10 +1,17 @@
 import { findEnvKeys, getEnvApiKey } from "@caupulican/pi-ai/env-api-keys";
 import { getProviders } from "@caupulican/pi-ai/models";
-import { getOAuthProvider, getOAuthProviders, needsOAuthCredentialUpdate } from "@caupulican/pi-ai/oauth";
+import {
+	getOAuthProvider,
+	getOAuthProviders,
+	needsOAuthCredentialUpdate,
+	OAUTH_NO_EXPIRY,
+} from "@caupulican/pi-ai/oauth";
 import chalk from "chalk";
 import { AuthStorage } from "../core/auth-storage.ts";
 import { ModelRegistry } from "../core/model-registry.ts";
 import { resolveCliModel } from "../core/model-resolver.ts";
+
+const EXPIRING_SOON_MS = 5 * 60_000;
 
 export interface ProviderAuthReport {
 	provider: string;
@@ -86,7 +93,7 @@ export async function checkProviderAuth(
 			let error: string | undefined;
 			if (
 				!options.noRefresh &&
-				(credential.expires - Date.now() < 5 * 60_000 ||
+				((Number.isFinite(credential.expires) && credential.expires - Date.now() < EXPIRING_SOON_MS) ||
 					(oauthProvider ? needsOAuthCredentialUpdate(oauthProvider, credential) : false))
 			) {
 				try {
@@ -100,30 +107,27 @@ export async function checkProviderAuth(
 							error = "Provider account metadata could not be refreshed";
 					}
 				} catch (err) {
-					error = err instanceof Error ? err.message : String(err);
+					error = (err instanceof Error ? err.message : String(err)) || "OAuth credential refresh failed";
 				}
 			}
-			const expiresAt = new Date(credential.expires).toISOString();
-			const expiresInMs = credential.expires - Date.now();
-			const status = error
-				? "error"
-				: expiresInMs <= 0
-					? "expired"
-					: expiresInMs < 5 * 60_000
-						? "expiring_soon"
-						: "valid";
-
-			return {
+			const report: ProviderAuthReport = {
 				provider,
 				configured: true,
 				source: "stored",
 				type: "oauth",
-				status,
-				expiresAt,
-				expiresInMs,
+				status: error === undefined ? "valid" : "error",
 				tokenRefreshed,
 				error,
 			};
+			const { expires } = credential;
+			if (expires === OAUTH_NO_EXPIRY) return report;
+			const expiresAt = Number.isFinite(expires) && new Date(expires).toJSON();
+			if (!expiresAt) return { ...report, status: "error", error: error ?? "Invalid OAuth credential expiry" };
+			const expiresInMs = expires - Date.now();
+			if (error === undefined && expiresInMs < EXPIRING_SOON_MS) {
+				report.status = expiresInMs <= 0 ? "expired" : "expiring_soon";
+			}
+			return { ...report, expiresAt, expiresInMs };
 		}
 	}
 

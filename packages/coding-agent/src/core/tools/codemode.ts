@@ -127,6 +127,8 @@ export { CODEMODE_PURE_WIRE_SYMBOL } from "../../kernel/provider-tool-projection
 const PROGRESS_THROTTLE_MS = 150;
 const MAX_VALUE_PREVIEW_CHARS = 240;
 const MAX_EXPANDED_RESULT_LINES = 20;
+const NESTED_EXECUTION_GUIDANCE =
+	"Nested calls run in the foreground. Use an authorized service manager for persistent servers.";
 
 const REFUSING_NESTED_HOST: NestedCallHost = {
 	resolveTool: () => undefined,
@@ -247,10 +249,12 @@ function readOnlyEmptyReport(): CodeModeReport {
 	};
 }
 
-function toExecutionError(error: unknown, report: CodeModeReport | undefined, runAborted = false): unknown {
+type RunInterruption = "cancelled" | "deadline";
+
+function toExecutionError(error: unknown, report: CodeModeReport | undefined, interruption?: RunInterruption): unknown {
 	if (readAgentToolPolicyDeniedError(error) !== undefined) return error;
 	const siblingCancelNote =
-		report && report.outcomes.cancelled > 0 && !runAborted
+		report && report.outcomes.cancelled > 0 && !interruption
 			? "\nNote: An uncaught rejection aborted the script and cancelled in-flight sibling calls; use Promise.allSettled(...) for independent batches so one failure does not cancel siblings."
 			: "";
 	const receipt = codeModeFailureReceipt(report);
@@ -282,8 +286,13 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined, ru
 	}
 	const classified = classifyExecutionFailure(error);
 	const reportText = report && report.calls > 0 ? formatCodeModeReport(report) : undefined;
+	// Failure memory retains the diagnostic line but strips the trace. Count successes only after the abort drain.
+	const deadlineNote =
+		interruption === "deadline" && report?.calls
+			? ` ${report.outcomes.ok}/${report.calls} calls succeeded. Other effects are unknown. Verify state before a bounded retry.`
+			: "";
 	return new AgentToolExecutionError(
-		formatBoundedCodeModeOutput(`${classified.message}${siblingCancelNote}`, reportText),
+		formatBoundedCodeModeOutput(`${classified.message}${deadlineNote}${siblingCancelNote}`, reportText),
 		classified.failureCode,
 		"",
 		classified.errorKind,
@@ -359,7 +368,7 @@ export function createCodeModeExecuteToolDefinition(
 		executionMode: "sequential",
 		description:
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
-		promptSnippet: "Execute JavaScript in a confined VM with tools.*",
+		promptSnippet: `Execute JavaScript in a confined VM with tools.* (shared deadline ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}s by default, ${MAX_CODEMODE_TIMEOUT_SECONDS}s max). ${NESTED_EXECUTION_GUIDANCE} Shell descendants can keep a call open even with nohup or disown. Check server readiness separately.`,
 		promptGuidelines: [
 			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use String.raw`...` inside bash/regex arguments with backslashes, and return only the distilled result. Submit executable JavaScript directly.",
 			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
@@ -371,7 +380,7 @@ export function createCodeModeExecuteToolDefinition(
 		async execute(toolCallId, input: CodeModeExecuteInput, signal, onUpdate) {
 			let deadline: ReturnType<typeof setTimeout> | undefined;
 			let closedReport: CodeModeReport | undefined;
-			let runAborted = signal?.aborted === true;
+			let interruption: RunInterruption | undefined = signal?.aborted ? "cancelled" : undefined;
 			try {
 				if (signal?.aborted) {
 					closedReport = readOnlyEmptyReport();
@@ -402,7 +411,7 @@ export function createCodeModeExecuteToolDefinition(
 				deadline = setTimeout(() => {
 					timeout.abort(
 						new CodeModeLimitError(
-							`Code Mode exceeded its ${timeoutMs / 1000}s deadline. Check what the child call completed, then continue with a bounded step or a host-managed background task.`,
+							`Code Mode exceeded its ${timeoutMs / 1000}s deadline. ${NESTED_EXECUTION_GUIDANCE}`,
 						),
 					);
 				}, timeoutMs);
@@ -471,9 +480,9 @@ export function createCodeModeExecuteToolDefinition(
 						},
 					};
 				} catch (error) {
-					runAborted = runSignal.aborted;
+					if (runSignal.aborted) interruption = signal?.aborted ? "cancelled" : "deadline";
 					const resumeAfterIdle = bridge.getResumeAfterIdle();
-					if (!runAborted && resumeAfterIdle !== undefined) {
+					if (!interruption && resumeAfterIdle !== undefined) {
 						bridge.abort();
 						await bridge.drain(undefined, 250);
 						closedReport = bridge.close();
@@ -492,7 +501,7 @@ export function createCodeModeExecuteToolDefinition(
 							},
 						};
 					}
-					if (timeout.signal.aborted && !signal?.aborted) throw timeout.signal.reason;
+					if (interruption === "deadline") throw timeout.signal.reason;
 					throw error;
 				} finally {
 					if (!closedReport) {
@@ -502,7 +511,7 @@ export function createCodeModeExecuteToolDefinition(
 					}
 				}
 			} catch (error) {
-				throw toExecutionError(error, closedReport, runAborted);
+				throw toExecutionError(error, closedReport, interruption);
 			} finally {
 				if (deadline !== undefined) clearTimeout(deadline);
 			}

@@ -52,6 +52,8 @@ export class SelectList implements Component {
 	public onSelect?: (item: SelectItem) => void;
 	public onCancel?: () => void;
 	public onSelectionChange?: (item: SelectItem) => void;
+	/** An optional primary order for search matches. Equally ranked items keep their relevance order. */
+	public compareMatches?: (a: SelectItem, b: SelectItem) => number;
 
 	constructor(items: SelectItem[], maxVisible: number, theme: SelectListTheme, layout: SelectListLayoutOptions = {}) {
 		this.items = items;
@@ -111,7 +113,9 @@ export class SelectList implements Component {
 			}
 		}
 
-		ranked.sort((a, b) => a.tier - b.tier || a.score - b.score || a.index - b.index);
+		ranked.sort(
+			(a, b) => this.compareMatches?.(a.item, b.item) || a.tier - b.tier || a.score - b.score || a.index - b.index,
+		);
 		this.filteredItems = ranked.map((entry) => entry.item);
 		// Reset selection when filter changes
 		this.selectedIndex = 0;

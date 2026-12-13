@@ -175,6 +175,7 @@ it("links the exact host receipt and rolls back a calibration-only admission on 
 		{
 			getReceiverId: () => "fixture-receiver",
 			getCandidate,
+			getCandidateScope: () => getCandidate().scope,
 			captureCandidate: async () => getCandidate(),
 			captureFence: () => () => true,
 			storage: {
@@ -204,10 +205,10 @@ it("links the exact host receipt and rolls back a calibration-only admission on 
 	);
 	async function collect(command: string) {
 		const args = { command };
-		const link = await coordinator.checkOperation({ tool: "bash", args, cwd: "/workspace", nativeTool: true });
-		expect(link).toBeDefined();
-		const callId = await coordinator.beginCall(undefined, "bash", "/workspace", link);
-		await coordinator.finishCall({ callId, tool: "bash", args, output: { status: "observed" }, succeeded: true });
+		await coordinator.executeOperation({ tool: "bash", args, cwd: "/workspace", nativeTool: true }, async () => ({
+			content: [{ type: "text", text: "observed" }],
+			details: {},
+		}));
 		return coordinator.status().receipts.at(-1)!.id;
 	}
 	async function resolve(id: string, receiptId: string) {
@@ -239,14 +240,18 @@ it("links the exact host receipt and rolls back a calibration-only admission on 
 	expect(repository.promoteCalibration(calibration, undefined)).toBe(true);
 	coordinator.require("peer_review", ["Check a second source rule"]);
 	const pending = coordinator.status().obligations[0]!.id;
+	const denied = vi.fn();
 	operation = answers(0.65, 0.05, 0.04, 0.06);
 	await expect(
-		coordinator.checkOperation({
-			tool: "bash",
-			args: { command: "node unknown.mjs" },
-			cwd: "/workspace",
-			nativeTool: true,
-		}),
+		coordinator.executeOperation(
+			{
+				tool: "bash",
+				args: { command: "node unknown.mjs" },
+				cwd: "/workspace",
+				nativeTool: true,
+			},
+			denied,
+		),
 	).rejects.toThrow("local_effects_unproven");
 	resolutionAccepted = false;
 	const inconclusiveReceipt = await collect("tsc --noEmit");
@@ -264,22 +269,29 @@ it("links the exact host receipt and rolls back a calibration-only admission on 
 		]),
 	);
 	await expect(
-		coordinator.checkOperation({
-			tool: "bash",
-			args: { command: "tsc --noEmit" },
-			cwd: "/workspace",
-			nativeTool: true,
-		}),
+		coordinator.executeOperation(
+			{
+				tool: "bash",
+				args: { command: "tsc --noEmit" },
+				cwd: "/workspace",
+				nativeTool: true,
+			},
+			denied,
+		),
 	).rejects.toThrow("local_effects_unproven");
 	operation = answers(0.12, 0.05, 0.04, 0.06);
 	await expect(
-		coordinator.checkOperation({
-			tool: "bash",
-			args: { command: "biome check" },
-			cwd: "/workspace",
-			nativeTool: true,
-		}),
+		coordinator.executeOperation(
+			{
+				tool: "bash",
+				args: { command: "biome check" },
+				cwd: "/workspace",
+				nativeTool: true,
+			},
+			denied,
+		),
 	).rejects.toThrow("primary_hard_fail");
+	expect(denied).not.toHaveBeenCalled();
 	const stored = database.prepare("SELECT * FROM verification_operation_observations").all();
 	expect(stored).toEqual(
 		expect.arrayContaining([expect.objectContaining({ label_provenance: "host_verified_hold" })]),

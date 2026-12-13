@@ -1,6 +1,6 @@
 import { ANTIGRAVITY_EFFORT_ORDER, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { Api } from "@caupulican/pi-ai/types";
-import { getKeybindings, Spacer, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
+import { fuzzyFilter, getKeybindings, Spacer, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import type { AuthStatus } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { antigravityGeminiEffortFamily } from "../../../core/models/antigravity-effort.ts";
@@ -9,6 +9,7 @@ import { modelIdentityKey } from "../../../core/models/model-identity.ts";
 import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
+import { modelOrder } from "../../../presentation/model-catalog.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -63,17 +64,15 @@ interface ProviderAuthInfo {
 }
 
 /** One provider's models under a header that expands and retracts. */
-interface ModelGroup {
+interface ModelGroup extends ProviderAuthInfo {
 	key: string;
-	label: string;
-	category: AuthCategory;
-	badge: string;
-	items: ModelItem[];
+	rows: ModelRow[];
+	current?: ModelItem;
+	favorite: boolean;
 }
 
-type SelectorRow =
-	| { kind: "group"; group: ModelGroup; expanded: boolean }
-	| { kind: "model"; item: ModelItem; group: ModelGroup };
+type ModelRow = { kind: "model"; item: ModelItem; favorite: boolean; searchText?: string };
+type SelectorRow = { kind: "group"; group: ModelGroup; expanded: boolean } | ModelRow;
 
 function apiBadge(status: AuthStatus): string {
 	const text = interfaceText().selectors.model;
@@ -154,15 +153,18 @@ function groupAntigravityModels(models: Model<Api>[], currentModel?: Model<any>)
 }
 
 /**
- * Component that renders a model selector with search. Models sit under one header per provider (a subscription or
- * OAuth account, an API credential, or a local runtime); one header is expanded at a time, and a search or the
- * favorites view opens every header so the matches are visible.
+ * Browse one provider at a time. When several providers are open, show their models together
+ * by version with each provider and account label beside its model.
  */
 export class ModelSelectorComponent extends SearchableListSurface {
 	private allModels: ModelItem[] = [];
 	private scopedModelItems: ModelItem[] = [];
-	private activeModels: ModelItem[] = [];
+	private catalog: ModelRow[] = [];
 	private groups: ModelGroup[] = [];
+	private readonly order = modelOrder<ModelRow>(
+		(row) => row.item.model.id,
+		(a, b) => Number(b.favorite) - Number(a.favorite) || (this.lastQuery ? 0 : a.item.id.localeCompare(b.item.id)),
+	);
 	private readonly listState = new SelectorListState<SelectorRow>(() => this.updateList());
 	private currentModel?: Model<any>;
 	private modelRegistry: ModelSelectorModelSource;
@@ -237,16 +239,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		// Load models and do initial render
 		this.loadModels().then(() => {
 			this.loading = false;
-			this.activeModels = this.getActiveModels();
-			this.expandedGroupKey = this.currentModel?.provider ?? this.activeModels[0]?.provider ?? null;
-			// Search input can change while the registry is loading.
-			if (this.searchInput.getValue()) {
-				this.lastQuery = "";
-				this.filterModels();
-			} else {
-				this.groups = this.groupsOf(this.activeModels);
-				this.rebuildRows({ modelKey: this.currentModelKey() });
-			}
+			this.refreshScope(this.scope, true);
 			tui.requestRender();
 		});
 	}
@@ -276,27 +269,11 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			return;
 		}
 
-		this.allModels = this.sortModels(groupAntigravityModels(models, this.currentModel));
+		this.allModels = groupAntigravityModels(models, this.currentModel);
 		this.scopedModelItems = groupAntigravityModels(
 			this.scopedModels.map(({ model }) => this.modelRegistry.find(model.provider, model.id) ?? model),
 			this.currentModel,
 		);
-	}
-
-	private sortModels(models: ModelItem[]): ModelItem[] {
-		const sorted = [...models];
-		// Sort: favorites first, then current model, provider, and id.
-		sorted.sort((a, b) => {
-			const aIsCurrent = modelsAreEqual(this.currentModel, a.model);
-			const bIsCurrent = modelsAreEqual(this.currentModel, b.model);
-			const aIsFavorite = this.isFavorite(a);
-			const bIsFavorite = this.isFavorite(b);
-			if (aIsFavorite !== bIsFavorite) return aIsFavorite ? -1 : 1;
-			if (aIsCurrent && !bIsCurrent) return -1;
-			if (!aIsCurrent && bIsCurrent) return 1;
-			return a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id);
-		});
-		return sorted;
 	}
 
 	private refreshFavoriteKeys(): void {
@@ -305,11 +282,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				.getModelFavorites()
 				.map((favorite) => modelIdentityKey(favorite.provider, favorite.modelId)),
 		);
-	}
-
-	private currentModelKey(): string | undefined {
-		const current = this.activeModels.find((item) => this.isCurrent(item));
-		return current ? modelIdentityKey(current.provider, current.id) : undefined;
 	}
 
 	private isCurrent(item: ModelItem): boolean {
@@ -391,36 +363,44 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		);
 	}
 
-	private refreshScope(scope = this.scope): void {
+	private refreshScope(scope = this.scope, initial = false): void {
 		const selected = this.listState.selected;
 		const scopeChanged = scope !== this.scope;
 		this.scope = scope;
-		this.activeModels = this.getActiveModels();
-		this.filterModels(
-			selected?.kind === "model" ? modelIdentityKey(selected.item.provider, selected.item.id) : undefined,
-			scopeChanged,
-		);
+		const items = this.getActiveModels();
+		this.groups = this.groupsOf(items);
+		this.catalog = this.groups.flatMap((group) => group.rows);
+		let preferred = selected?.kind === "model" ? selected.item : undefined;
+		if (initial) {
+			this.expandedGroupKey =
+				this.currentModel?.provider ??
+				items.find((item) => this.isFavorite(item))?.provider ??
+				items[0]?.provider ??
+				null;
+			// A query entered during loading takes precedence over the current model.
+			this.lastQuery = "";
+			if (!this.searchInput.getValue()) preferred = items.find((item) => this.isCurrent(item));
+		}
+		this.filterModels(preferred && modelIdentityKey(preferred.provider, preferred.id), scopeChanged);
 		if (scopeChanged) {
 			this.scopeText.setText(this.getScopeText());
 			this.scopeHintText.setText(this.getScopeHintText());
 		}
 	}
 
-	private searchText(item: ModelItem): string {
+	private searchText(row: ModelRow): string {
+		if (row.searchText !== undefined) return row.searchText;
+		const { item } = row;
 		const { id, provider, displayName, variants } = item;
 		const auth = this.authInfo(item);
 		const accountWords =
 			auth.category === "subscription" ? interfaceText().selectors.modelSearch.subscriptionAccount : auth.category;
-		return `${id} ${provider} ${provider}/${id} ${displayName ?? ""} ${variants?.map((model) => model.id).join(" ") ?? ""} ${auth.label} ${auth.badge} ${accountWords}`;
+		row.searchText = `${id} ${provider} ${provider}/${id} ${displayName ?? ""} ${variants?.map((model) => model.id).join(" ") ?? ""} ${auth.label} ${auth.badge} ${accountWords}`;
+		return row.searchText;
 	}
 
 	private filterModels(preferredKey?: string, scopeChanged = false): void {
 		const query = this.searchInput.getValue();
-		const matches = this.filterItems(this.activeModels, (item) => this.searchText(item));
-		const pinned: ModelItem[] = [];
-		const other: ModelItem[] = [];
-		for (const item of matches) (this.isFavorite(item) ? pinned : other).push(item);
-		this.groups = this.groupsOf([...pinned, ...other]);
 		// If a scope lost its open header, open its first group unless the user explicitly retracted it.
 		if (
 			scopeChanged &&
@@ -443,15 +423,15 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		for (const item of items) {
 			let group = groups.get(item.provider);
 			if (!group) {
-				const auth = this.authInfo(item);
-				group = { key: item.provider, label: auth.label, category: auth.category, badge: auth.badge, items: [] };
+				group = { key: item.provider, ...this.authInfo(item), rows: [], favorite: false };
 				groups.set(item.provider, group);
 			}
-			group.items.push(item);
+			const favorite = this.isFavorite(item);
+			group.favorite ||= favorite;
+			if (this.isCurrent(item)) group.current = item;
+			group.rows.push({ kind: "model", item, favorite });
 		}
-		const rank = (group: ModelGroup): number =>
-			(group.items.some((item) => this.isCurrent(item)) ? 0 : 2) +
-			(group.items.some((item) => this.isFavorite(item)) ? 0 : 1);
+		const rank = (group: ModelGroup): number => (group.current ? 0 : 2) + (group.favorite ? 0 : 1);
 		return [...groups.values()].sort(
 			(a, b) =>
 				AUTH_CATEGORY_ORDER[a.category] - AUTH_CATEGORY_ORDER[b.category] ||
@@ -460,7 +440,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		);
 	}
 
-	/** Every header is open while a search is active, in the favorites and scoped views, or after the expand-all key. */
+	/** A search, the favorites and scoped views, and the expand-all key reveal all matching providers. */
 	private allOpen(): boolean {
 		return (
 			this.allGroupsExpanded ||
@@ -470,19 +450,26 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		);
 	}
 
-	private rebuildRows(target?: { modelKey?: string; groupKey?: string; firstModel?: boolean }): void {
-		const open = this.allOpen();
+	private visibleRows(): SelectorRow[] {
+		if (this.allOpen()) {
+			return fuzzyFilter(this.catalog, this.lastQuery, (row) => this.searchText(row), this.order);
+		}
 		const rows: SelectorRow[] = [];
 		for (const group of this.groups) {
-			const expanded = open || group.key === this.expandedGroupKey;
+			const expanded = group.key === this.expandedGroupKey;
 			rows.push({ kind: "group", group, expanded });
-			if (expanded) for (const item of group.items) rows.push({ kind: "model", item, group });
+			if (expanded) for (const row of group.rows.toSorted(this.order)) rows.push(row);
 		}
-		this.listState.refresh(rows, (row) => {
+		return rows;
+	}
+
+	private rebuildRows(target?: { modelKey?: string; groupKey?: string; firstModel?: boolean }): void {
+		this.listState.refresh(this.visibleRows(), (row) => {
 			if (target?.modelKey !== undefined) {
 				return row.kind === "model" && modelIdentityKey(row.item.provider, row.item.id) === target.modelKey;
 			}
-			if (target?.groupKey !== undefined) return row.kind === "group" && row.group.key === target.groupKey;
+			if (target?.groupKey !== undefined)
+				return (row.kind === "group" ? row.group.key : row.item.provider) === target.groupKey;
 			return !!target?.firstModel && row.kind === "model";
 		});
 	}
@@ -490,15 +477,15 @@ export class ModelSelectorComponent extends SearchableListSurface {
 	/** Opens one header (closing the others) and moves onto its current or first model. */
 	private expandGroup(group: ModelGroup): void {
 		this.expandedGroupKey = group.key;
-		const inside = group.items.find((item) => this.isCurrent(item)) ?? group.items[0];
-		this.rebuildRows(inside ? { modelKey: modelIdentityKey(inside.provider, inside.id) } : { groupKey: group.key });
+		const current = group.current;
+		this.rebuildRows(current ? { modelKey: modelIdentityKey(current.provider, current.id) } : { firstModel: true });
 	}
 
 	/** Closes the open header and keeps the selection on it. Does nothing while every header is held open. */
-	private retractGroup(group: ModelGroup): boolean {
+	private retractGroup(key: string): boolean {
 		if (this.allOpen()) return false;
 		this.expandedGroupKey = null;
-		this.rebuildRows({ groupKey: group.key });
+		this.rebuildRows({ groupKey: key });
 		return true;
 	}
 
@@ -509,8 +496,8 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			this.onSelectCallback(row.item.model);
 			return;
 		}
-		// Enter steps into a group held open by the current search or view.
-		if (!row.expanded || !this.retractGroup(row.group)) this.expandGroup(row.group);
+		if (row.expanded) this.retractGroup(row.group.key);
+		else this.expandGroup(row.group);
 	}
 
 	private updateList(): void {
@@ -521,19 +508,20 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			const prefix = isSelected ? theme.fg("accent", "→ ") : " ".repeat(visibleWidth("→ "));
 			let line: string;
 			if (row.kind === "group") {
-				const holdsCurrent = row.group.items.some((item) => this.isCurrent(item));
 				const title = isSelected ? theme.fg("accent", row.group.label) : row.group.label;
-				const detail = theme.fg("muted", `[${row.group.badge}] ${row.group.items.length}`);
-				const checkmark = holdsCurrent ? theme.fg("success", " ✓") : "";
+				const detail = theme.fg("muted", `[${row.group.badge}] ${row.group.rows.length}`);
+				const checkmark = row.group.current ? theme.fg("success", " ✓") : "";
 				line = `${prefix}${theme.fg("accent", row.expanded ? "▾" : "▸")} ${title} ${detail}${checkmark}`;
 			} else {
 				const { item } = row;
-				const favoriteMark = this.isFavorite(item) ? theme.fg("accent", "★ ") : " ".repeat(visibleWidth("★ "));
+				const favoriteMark = row.favorite ? theme.fg("accent", "★ ") : " ".repeat(visibleWidth("★ "));
 				const modelText = isSelected
 					? theme.fg("accent", item.displayName ?? item.id)
 					: (item.displayName ?? item.id);
 				const checkmark = this.isCurrent(item) ? theme.fg("success", " ✓") : "";
-				line = `${prefix}  ${favoriteMark}${modelText}${checkmark}`;
+				const auth = this.authInfo(item);
+				const provider = this.allOpen() ? theme.fg("muted", ` [${auth.label} · ${auth.badge}]`) : "";
+				line = `${prefix}  ${favoriteMark}${modelText}${checkmark}${provider}`;
 			}
 			const rowText = isSelected && theme.hasBg("selectedBg") ? theme.bg("selectedBg", `${line} `) : line;
 
@@ -562,7 +550,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 					? text.groupDetail(
 							selected.group.label,
 							selected.group.badge,
-							selected.group.items.length,
+							selected.group.rows.length,
 							keyHint(
 								"tui.select.confirm",
 								selected.expanded && !this.allOpen() ? text.retractHint : text.expandHint,
@@ -599,6 +587,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		if (kb.matches(keyData, "app.models.toggleProvider")) {
 			const row = this.listState.selected;
 			this.allGroupsExpanded = !this.allGroupsExpanded;
+			if (row?.kind === "model" && !this.allOpen()) this.expandedGroupKey = row.item.provider;
 			this.rebuildRows(
 				row
 					? row.kind === "model"
@@ -613,7 +602,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			if (selected?.kind === "model") {
 				this.settingsManager.toggleModelFavorite(selected.item.provider, selected.item.model.id);
 				this.refreshFavoriteKeys();
-				this.allModels = this.sortModels(this.allModels);
 				this.refreshScope();
 			}
 			return;
@@ -622,7 +610,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		if (lower || kb.matches(keyData, "app.models.effortHigher")) {
 			const selected = this.listState.selected;
 			if (selected?.kind === "group") {
-				if (lower) this.retractGroup(selected.group);
+				if (lower) this.retractGroup(selected.group.key);
 				else if (!selected.expanded) this.expandGroup(selected.group);
 				return;
 			}
@@ -642,7 +630,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				return;
 			}
 			// A model without effort variants: Left retracts its header and lands on it.
-			if (selected && lower && this.retractGroup(selected.group)) return;
+			if (selected && lower && this.retractGroup(selected.item.provider)) return;
 		}
 		if (this.listState.handleNavigation(keyData, "wrap", kb)) return;
 		if (kb.matches(keyData, "tui.select.confirm")) {
@@ -662,7 +650,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		// Pass everything else to search input
 		else {
 			this.searchInput.handleInput(keyData);
-			this.filterModels();
+			if (this.searchInput.getValue() !== this.lastQuery) this.filterModels();
 		}
 	}
 }

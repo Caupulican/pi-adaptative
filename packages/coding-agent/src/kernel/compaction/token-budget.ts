@@ -16,55 +16,66 @@ export function charsWithinEstimatedTokens(tokens: number): number {
 	return Math.max(0, Math.floor(tokens)) * DEFAULT_CHARS_PER_TOKEN;
 }
 
+interface ReadingSource {
+	readonly checkpointId: string;
+	readonly timestamp: number;
+}
+
 export class TokenBudget {
-	private _ratio = DEFAULT_CHARS_PER_TOKEN;
-	private _anchorTokens = 0;
-	private _hasAnchor = false;
-	private _recentAbsError = 0;
-	private _sampleCount = 0;
+	private reading?: {
+		source?: ReadingSource;
+		inputTokens: number;
+		coveredChars: number;
+		ratio: number;
+		recentAbsError: number;
+	};
 
 	get ratio(): number {
-		return this._ratio;
+		return this.reading?.ratio ?? DEFAULT_CHARS_PER_TOKEN;
 	}
 
-	anchor(inputTokens: number, coveredChars: number): void {
-		if (!Number.isFinite(inputTokens) || !Number.isFinite(coveredChars) || inputTokens <= 0 || coveredChars <= 0) {
+	/** Only the exact provider reading can supply an absolute base. The learned ratio can still estimate a delta. */
+	covers(checkpointId: string, timestamp: number, inputTokens: number): boolean {
+		const sample = this.reading;
+		return (
+			sample?.source?.checkpointId === checkpointId &&
+			sample.source.timestamp === timestamp &&
+			sample.inputTokens === inputTokens
+		);
+	}
+
+	anchor(inputTokens: number, coveredChars: number, source?: ReadingSource): void {
+		if (!Number.isFinite(inputTokens) || !Number.isFinite(coveredChars) || inputTokens <= 0 || coveredChars <= 0)
 			return;
-		}
-
-		const observedRatio = clampRatio(coveredChars / inputTokens);
-		if (this._hasAnchor) {
-			const previousEstimate = this.estimateDelta(coveredChars);
-			const absError = Math.abs(previousEstimate - inputTokens);
-			this._recentAbsError = this._sampleCount === 0 ? absError : this._recentAbsError * 0.5 + absError * 0.5;
-			this._ratio = clampRatio(this._ratio + (observedRatio - this._ratio) * 0.5);
-			this._sampleCount += 1;
-		} else {
-			this._ratio = observedRatio;
-			this._recentAbsError = 0;
-			this._sampleCount = 1;
-			this._hasAnchor = true;
-		}
-
-		this._anchorTokens = Math.ceil(inputTokens);
+		const previous = this.reading;
+		if (
+			source &&
+			previous?.coveredChars === coveredChars &&
+			this.covers(source.checkpointId, source.timestamp, inputTokens)
+		)
+			return;
+		const observed = clampRatio(coveredChars / inputTokens);
+		this.reading = {
+			source: source && { ...source },
+			inputTokens,
+			coveredChars,
+			ratio: previous ? clampRatio(previous.ratio + (observed - previous.ratio) * 0.5) : observed,
+			recentAbsError: previous
+				? previous.recentAbsError * 0.5 + Math.abs(this.estimateDelta(coveredChars) - inputTokens) * 0.5
+				: 0,
+		};
 	}
 
 	estimateDelta(chars: number): number {
-		if (!Number.isFinite(chars) || chars <= 0) {
-			return 0;
-		}
-		return Math.ceil(chars / this._ratio);
+		return Number.isFinite(chars) && chars > 0 ? Math.ceil(chars / this.ratio) : 0;
 	}
 
 	current(deltaChars: number, window: number): number {
 		const delta = this.estimateDelta(deltaChars);
-		if (!this._hasAnchor) {
-			return delta;
-		}
-
+		if (!this.reading) return delta;
 		const marginByWindow = Number.isFinite(window) && window > 0 ? Math.ceil(0.02 * window) : 0;
-		const marginByError = Math.ceil(2 * this._recentAbsError);
-		return this._anchorTokens + delta + Math.max(marginByWindow, marginByError);
+		const marginByError = Math.ceil(2 * this.reading.recentAbsError);
+		return Math.ceil(this.reading.inputTokens) + delta + Math.max(marginByWindow, marginByError);
 	}
 }
 

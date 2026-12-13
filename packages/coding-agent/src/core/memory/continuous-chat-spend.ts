@@ -42,6 +42,9 @@ export const CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS = DEFAULT_RETRY_POLICY.maxDe
 
 export type ContinuousChatUnresolvedReason = "unknown_usage" | "abandoned_claim" | "pending_ack";
 
+/** Milliseconds of cooldown (zero admits work), or a live request holding the physical slot. */
+export type ContinuousChatAccountingWait = number | "in-flight";
+
 export interface ContinuousChatUnresolvedCircuit {
 	readonly key: string;
 	readonly status: Circuit["status"];
@@ -401,13 +404,13 @@ export class ContinuousChatSpendMeter {
 		);
 		this.save(state);
 	}
-	private remaining(state: SpendState, key: string): number {
+	private remaining(state: SpendState, key: string): ContinuousChatAccountingWait {
 		const circuit = state.circuits[key];
-		if (!circuit || circuit.status === "settled") return 0;
+		if (!circuit) return 0;
+		if (this.unresolvedReason(circuit) !== undefined) throw new ContinuousChatAccountingUnresolved();
+		if (circuit.status === "settled") return 0;
 		if (circuit.status === "held") return Math.max(0, circuit.until - this.timers.now());
-		if (circuit.status === "unknown") throw new ContinuousChatAccountingUnresolved();
-		if (this.owners.judge(circuit.owner) !== "dead") return DEFAULT_RETRY_POLICY.baseDelayMs;
-		throw new ContinuousChatAccountingUnresolved();
+		return "in-flight";
 	}
 
 	/**
@@ -867,7 +870,7 @@ export class ContinuousChatSpendMeter {
 		const date = new Date(now);
 		return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1) - now;
 	}
-	accountingWait(key: string): number {
+	accountingWait(key: string): ContinuousChatAccountingWait {
 		this.reconcile();
 		return this.locked((state) => this.remaining(state, key));
 	}
@@ -887,7 +890,7 @@ export class ContinuousChatSpendMeter {
 		this.reconcile();
 		return this.locked((state, validatedDay) => {
 			this.assertAccountAdmission(state, validatedDay, metered);
-			if (this.remaining(state, key) > 0 || this.isScopeCancelBacklogFull(key, reference))
+			if (this.remaining(state, key) !== 0 || this.isScopeCancelBacklogFull(key, reference))
 				throw new ContinuousChatAccountingBusy();
 			const existing = state.circuits[key];
 			if (existing?.status === "held" && existing.pendingCancel) {

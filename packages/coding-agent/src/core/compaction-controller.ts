@@ -11,8 +11,6 @@ import {
 	calculateContextTokens,
 	compact,
 	createDeterministicCompaction,
-	estimateCharacterTokens,
-	estimateContextTokens,
 	prepareCompaction,
 	shouldCompact,
 } from "../kernel/compaction/compaction.ts";
@@ -22,6 +20,7 @@ import {
 	NothingToCompactError,
 	runCompactionLoop,
 } from "../kernel/compaction/loop.ts";
+import { MessageTokenTotals } from "../kernel/compaction/message-tokens.ts";
 import type { CompactionOwnerHistoryPort } from "../kernel/compaction/owner-history.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { ResolvedProviderRequestAuth } from "../kernel/index.ts";
@@ -34,7 +33,11 @@ import {
 	type RetryPolicy,
 	sleepAbortable,
 } from "../kernel/reliability/index.ts";
-import type { CompactionEntry, SessionEntry } from "../kernel/session/session-entries.ts";
+import {
+	COMPACTION_PREPARED_CUSTOM_TYPE,
+	type CompactionEntry,
+	type SessionEntry,
+} from "../kernel/session/session-entries.ts";
 import {
 	isSessionLifecycleEntry,
 	isWholePathCompaction,
@@ -53,7 +56,6 @@ import {
 } from "./compaction/compaction-words.ts";
 import {
 	type CompactionEconomicsInput,
-	type CompactionEconomicsVerdict,
 	compactionPricingFor,
 	compactionVerdictDecision,
 	planIdlePreparation,
@@ -74,15 +76,17 @@ import {
 	type RetentionPinContext,
 	resolvePreserveRecentPairs,
 } from "./compaction/evidence-retention-projection.ts";
+import { IdlePreparation, type IdlePreparationView } from "./compaction/idle-preparation.ts";
 import {
+	type CompactionSupport,
 	compactionAuthStream,
 	type LastSentRequest,
 	resolveCompactionEndFields,
 	sameCacheLane,
 	sessionLaneSummarizerRequest,
 } from "./compaction-support.ts";
+import type { CompactionCacheFacts } from "./context/cache-knowledge.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
-import { IdlePreparationTimer } from "./context/idle-preparation-timer.ts";
 import { latestAssistantMessage } from "./context/message-text.ts";
 import { estimateRequestEnvelopeTokens } from "./context/prompt-headroom.ts";
 import { packSupersededHostRecords } from "./context-gc.ts";
@@ -298,10 +302,7 @@ export interface CompactionControllerDeps {
 	commitPendingTurnMessages?(): void;
 	getCompactionModelSetting(): string;
 	getRequestAuth(model: Model<Api>): Promise<RequestAuth>;
-	resolveModelAndAuth(
-		compactionModel: Model<Api>,
-		sessionModel: Model<Api>,
-	): Promise<{ model: Model<Api>; failure?: string } & ResolvedProviderRequestAuth>;
+	resolveModelAndAuth: CompactionSupport["resolveModelAndAuth"];
 	resolveModel(sessionModel: Model<Api>): Model<Api>;
 	getSelectionReason(): string | undefined;
 	resolveThinkingLevel(compactionModel: Model<Api>, sessionModel: Model<Api>): ThinkingLevel | undefined;
@@ -363,60 +364,14 @@ export interface CompactionControllerDeps {
 	}): void;
 }
 
-/** Learned facts behind an early-compaction price (see `priceCompaction`). */
-export interface CompactionCacheFacts {
-	/** The share of the prefix the next request finds cached after the lane's real idle gap. */
-	readonly retained?: { readonly retained: number; readonly standardError: number };
-	/** Requests expected on this history, the next one included. */
-	readonly remainingRequests?: number;
-	/** What a compaction on this lane leaves and generates, as shares of the context before it. */
-	readonly outcome?: { readonly afterRatio: number; readonly outputRatio: number };
-	/** The lane's survival curve at any idle gap, for deciding over idle time. */
-	retainedAt?(gapMs: number): { readonly retained: number; readonly standardError: number } | undefined;
-	/** Learned idle gaps that ended with `holder` waking a lane. */
-	returnGapsMs?(holder: "owner" | "tool" | "host"): readonly number[];
-	/** The curve's measurement resolution: the moments a decision over idle time can act at. */
-	readonly gapResolutionMs?: readonly number[];
-}
-
-/** Session custom entry holding a compaction summarized while the lane idled, not yet applied. */
-export const COMPACTION_PREPARED_CUSTOM_TYPE = "compaction_prepared";
-
-/**
- * What the session lane's idle preparation is doing, for the operator: armed with the moment it will
- * prepare and the value it expects, preparing, prepared, or how the next request resumed (fresh from the
- * prepared summary with its saving, or warm on the full history).
- */
-export type IdlePreparationView =
-	| { readonly state: "armed"; readonly prepareAt: number; readonly valueUsd: number }
-	| { readonly state: "preparing"; readonly since: number }
-	| { readonly state: "prepared"; readonly at: number }
-	| { readonly state: "resumed"; readonly fresh: boolean; readonly savedUsd?: number; readonly at: number };
+export type { IdlePreparationView };
 
 /** What a `compaction_prepared` entry records: the result to apply, and the lane it was read on. */
-export interface PreparedCompactionRecord {
+interface PreparedCompactionRecord {
 	readonly result: CompactionResult;
 	readonly lane: { readonly provider: string; readonly id: string; readonly api: string };
 	readonly settingsKey: string;
 	readonly preparedAt: number;
-}
-
-/**
- * The session entry keeps this copy. `applyResult` adds the transcript pointer on the compaction
- * entry, and that assignment must not change the prepared summary that was written.
- */
-function isolatedPreparedRecord(record: PreparedCompactionRecord): PreparedCompactionRecord {
-	return {
-		result: {
-			...record.result,
-			...(record.result.summarizedGapEntryIds !== undefined
-				? { summarizedGapEntryIds: [...record.result.summarizedGapEntryIds] }
-				: {}),
-		},
-		lane: { ...record.lane },
-		settingsKey: record.settingsKey,
-		preparedAt: record.preparedAt,
-	};
 }
 
 /** What the applied retention plan did to the branch this compaction actually compacted. */
@@ -481,19 +436,8 @@ export class CompactionController {
 	private pendingRequestFrontier: PendingRequestFrontier | undefined;
 	/** The last early-compaction verdict (`proceed` or its deferral reason), so a deferral is reported once. */
 	private lastEarlyVerdictKey: string | undefined;
-	/** Fires the planned preparation while the session lane idles (see `onLaneIdle`). */
-	private readonly idleTimer = new IdlePreparationTimer();
-	/** A compaction being summarized while the lane idles, not yet recorded. */
-	private idlePreparation:
-		| {
-				abort: AbortController;
-				settingsKey: string;
-				done: Promise<PreparedCompactionRecord | undefined>;
-		  }
-		| undefined;
-	private idlePreparationSettingsKey: string | undefined;
-	private unsubscribeIdleRuntime: (() => void) | undefined;
-	private idleView: IdlePreparationView | undefined;
+	private readonly idle = new IdlePreparation();
+	private readonly messageTokens = new MessageTokenTotals();
 	private compactableHistory: { key: string; value: boolean } | undefined;
 	/** The running ICM turn's entries from its start to the leaf, remembered with the leaf they were walked to. */
 	private turnBranchWalk:
@@ -760,7 +704,7 @@ export class CompactionController {
 	/** What a summarizer reads, for capacity checks: the running turn's own messages under ICM, else the live context. */
 	estimateSummarizationInputTokens(): number {
 		if (!this.isContinuousChatActive()) return this.deps.estimateCurrentContextTokens(this.deps.agent.state.messages);
-		return estimateCharacterTokens(this.compactableMessages() ?? []);
+		return this.compactableTokens();
 	}
 
 	/** The fixed part of every request, for overflow messages: under ICM the chat view and turn state ride in it. */
@@ -777,18 +721,16 @@ export class CompactionController {
 			: "history";
 	}
 
-	/**
-	 * The live messages host compaction can shrink, for token estimates: every message outside ICM, the running turn's
-	 * own messages under ICM, undefined when nothing is compactable.
-	 */
-	private compactableMessages(): AgentMessage[] | undefined {
+	/** Only the running turn can shrink under ICM. Outside it the whole active history can shrink. */
+	private compactableTokens(): number {
 		const scope = this.compactionScope();
-		if (scope.kind === "session") return this.deps.agent.state.messages;
-		if (scope.kind === "none") return undefined;
+		if (scope.kind === "none") return 0;
 		const messages = this.deps.agent.state.messages;
+		if (scope.kind === "session") return this.messageTokens.measure(messages).tokens;
 		const start = resolveContinuousChatTurnStart(scope.turn, messages);
-		return "error" in start ? undefined : messages.slice(start.index);
+		return "error" in start ? 0 : this.messageTokens.measure(messages.slice(start.index)).tokens;
 	}
+
 	hasCompactableHistory(): boolean {
 		const settings = this.deps.getAdaptedSettings();
 		const scope = this.compactionScope();
@@ -971,7 +913,7 @@ export class CompactionController {
 	}
 
 	async admitProviderRequest(input: ProviderRequestCompactionInput): Promise<ProviderRequestCompactionDecision> {
-		this.onLaneBusy();
+		this.idle.disarm();
 		// What this request's send would commit (a cheap routed turn's prompt) is committed first, whatever the compaction
 		// settings: every admission below and after this one (the goal budget's, which reads the goal a delivered owner
 		// prompt resumed) sees the prompt delivered, and under ICM a compaction's scope starts at the turn's persisted start.
@@ -1113,7 +1055,6 @@ export class CompactionController {
 		this.closed = true;
 		this.abort();
 		this.cancelIdlePreparation();
-		this.idleTimer.disarm();
 		// A compaction in flight has an open durable lifecycle: it is settled as cancelled NOW, before the session reports closed,
 		// so a result that resumes later (an extension's `session_before_compact` handler) writes nothing and the one terminal
 		// record is the evidence. The later cancellation path finds the lifecycle already ended and appends no duplicate. If that
@@ -1358,14 +1299,7 @@ export class CompactionController {
 		if (extension.cancelled) throw new Error("Compaction cancelled");
 		if (extension.result) {
 			await this.applyResult(extension.result, true);
-			this.finishCompactionLifecycle("success");
-			this.deps.emit({
-				type: "compaction_end",
-				reason: "manual",
-				result: extension.result,
-				aborted: false,
-				willRetry: false,
-			});
+			this.finishAppliedCompaction("manual", extension.result, false);
 			return extension.result;
 		}
 
@@ -1376,10 +1310,8 @@ export class CompactionController {
 			getPostApplyMargin: () => 0,
 			getBranch: () => this.getCompactionBranch(),
 			getBaseKeepRecentTokens: () => settings.keepRecentTokens,
-			resolveModelAndAuth: async (modelTier) => {
-				const model = modelTier === "cheap" ? selectedCompactionModel : sessionModel;
-				return this.deps.resolveModelAndAuth(model, sessionModel);
-			},
+			resolveModelAndAuth: (tier) =>
+				this.deps.resolveModelAndAuth(tier === "cheap" ? selectedCompactionModel : sessionModel, sessionModel),
 			summarizeAndVerify: async (params, model, auth, branch) => {
 				const preparation = this.prepareRetry(branch, settings, params, "manual");
 				const thinking = this.deps.resolveThinkingLevel(model, sessionModel);
@@ -1423,16 +1355,14 @@ export class CompactionController {
 		if (outcome.kind === "skip" || !appliedResult) {
 			throw new Error(outcome.kind === "skip" ? outcome.reason : "Compaction failed");
 		}
-		this.finishCompactionLifecycle("success");
-		if (appliedResult.deterministic) this.emitDeterministicFallbackWarning(appliedResult.deterministic.cause);
-		this.deps.emit({
-			type: "compaction_end",
-			reason: "manual",
-			result: appliedResult,
-			aborted: false,
-			willRetry: false,
-		});
+		this.finishAppliedCompaction("manual", appliedResult, false);
 		return appliedResult;
+	}
+
+	private finishAppliedCompaction(reason: CompactionTrigger, result: CompactionResult, willRetry: boolean): void {
+		this.finishCompactionLifecycle("success");
+		if (result.deterministic) this.emitDeterministicFallbackWarning(result.deterministic.cause);
+		this.deps.emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 	}
 
 	/**
@@ -1513,33 +1443,15 @@ export class CompactionController {
 		// summary no request sends. Within the turn, request admission compacts the turn when a request needs room.
 		if (this.isContinuousChatActive()) return false;
 
-		let contextTokens: number;
-		if (assistantMessage.stopReason === "error") {
-			const messages = this.deps.agent.state.messages;
-			const estimate = estimateContextTokens(messages);
-			if (estimate.lastUsageIndex !== null) {
-				const usageMessage = messages[estimate.lastUsageIndex];
-				if (
-					usageMessage.role === "assistant" &&
-					this.isAssistantFromBeforeCompaction(usageMessage, compactionEntry)
-				) {
-					return false;
-				}
-			}
-			contextTokens = estimate.tokens;
-		} else {
-			contextTokens = calculateContextTokens(assistantMessage.usage);
-			const estimate = estimateContextTokens(this.deps.agent.state.messages);
-			if (estimate.lastUsageIndex === null) {
-				contextTokens = Math.max(contextTokens, estimate.tokens);
-			} else {
-				const usageMessage = this.deps.agent.state.messages[estimate.lastUsageIndex];
-				const usageIsPostCompaction = !(
-					usageMessage.role === "assistant" && this.isAssistantFromBeforeCompaction(usageMessage, compactionEntry)
-				);
-				if (usageIsPostCompaction) contextTokens = Math.max(contextTokens, estimate.tokens);
-			}
-		}
+		const messages = this.deps.agent.state.messages;
+		const estimate = this.messageTokens.estimateContext(messages);
+		const anchor = estimate.lastUsageIndex === null ? undefined : messages[estimate.lastUsageIndex];
+		const stale = anchor?.role === "assistant" && this.isAssistantFromBeforeCompaction(anchor, compactionEntry);
+		if (stale && assistantMessage.stopReason === "error") return false;
+		const contextTokens = Math.max(
+			assistantMessage.stopReason === "error" ? 0 : calculateContextTokens(assistantMessage.usage),
+			stale ? 0 : estimate.tokens,
+		);
 		const need = assessCompactionNeed(contextTokens, contextWindow, settings, model?.autoCompactionTriggerTokens);
 		if (need !== "none") {
 			if (need === "early" && model && !this.shouldProceedEarlyEconomics(contextTokens, model)) {
@@ -1836,9 +1748,7 @@ export class CompactionController {
 				this.dropTrailingAssistantErrors();
 				if (reason === "provider_recovery") this.appendProviderRecoveryContinuation();
 			}
-			this.finishCompactionLifecycle("success");
-			if (result.deterministic) this.emitDeterministicFallbackWarning(result.deterministic.cause);
-			this.deps.emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			this.finishAppliedCompaction(reason, result, willRetry);
 			if (willRetry) return true;
 			return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
 		} catch (error) {
@@ -2010,86 +1920,62 @@ export class CompactionController {
 		return this.earlyCompactionFeedback;
 	}
 
-	/**
-	 * The catalog-priced, learned inputs every compaction price on `model` shares: the prefix, what a
-	 * compaction is expected to leave and generate (learned shares of the prefix), and the lane's prices,
-	 * with the summarizer's own when it runs on another lane.
-	 */
 	private idleCompactableTokens(settings: CompactionSettings): number | undefined {
-		const messages = this.compactableMessages();
-		if (!messages) return undefined;
-		const tokens = estimateCharacterTokens(messages);
+		const tokens = this.compactableTokens();
 		return tokens > settings.keepRecentTokens ? tokens : undefined;
 	}
 
 	private compactionPricing(
 		model: Model<Api>,
 		prefixTokens: number,
-		outcome: { readonly afterRatio: number; readonly outputRatio: number },
-		remainingRequests: number,
-		compactableTokens: number,
-		nonCompactableTokens = Math.max(0, prefixTokens - compactableTokens),
-	): Omit<CompactionEconomicsInput, "retained"> {
+		facts: CompactionCacheFacts | undefined,
+		compactableTokens?: number,
+		nonCompactableTokens?: number,
+	): CompactionEconomicsInput | undefined {
+		if (!facts?.outcome) return;
 		const summarizer = this.deps.resolveModel(model);
 		return compactionPricingFor({
 			model,
 			summarizer,
 			summarizerSharesLane: sameCacheLane(summarizer, model) && this.summarizerReadsSentPrefix(),
 			prefixTokens,
-			nonCompactableTokens,
-			outcome,
-			remainingRequests,
+			nonCompactableTokens:
+				nonCompactableTokens ?? Math.max(0, prefixTokens - (compactableTokens ?? this.compactableTokens())),
+			facts,
 		});
 	}
 
-	/**
-	 * The session lane just went idle (its response stream closed): plan a compaction to prepare at the
-	 * moment the expected value of having one ready is highest (`planIdlePreparation`), and arm the timer
-	 * for it. No plan without a recorded compaction, learned return gaps, or a positive value; an
-	 * extension that owns compaction also owns when to prepare one.
-	 */
-	/** The idle preparation's state for the Decision graph, undefined when the lane plans none. */
 	getIdlePreparationView(): IdlePreparationView | undefined {
-		return this.idleView;
+		return this.idle.view;
 	}
 
+	/** Price an idle preparation only when the lane has usage, a learned outcome and return times. */
 	onLaneIdle(reply: AssistantMessage): void {
-		if (this.closed) return;
-		this.idleTimer.disarm();
-		this.idlePreparationSettingsKey = undefined;
-		// A resume outcome stays visible until a new preparation is planned.
-		if (this.idleView?.state !== "resumed") this.idleView = undefined;
+		if (this.closed || this.idle.job) return;
+		this.idle.cancel();
 		const model = this.deps.getModel();
-		if (
-			!model ||
-			this.idlePreparation ||
-			this.isRunning() ||
-			this.deps.getExtensionRunner().hasHandlers("session_before_compact")
-		)
-			return;
+		if (!model || this.isRunning() || this.deps.getExtensionRunner().hasHandlers("session_before_compact")) return;
 		const settings = this.deps.getAdaptedSettings();
 		if (!settings.enabled) return;
-		const compactableTokens = this.idleCompactableTokens(settings);
-		if (compactableTokens === undefined) return;
+		const prefixTokens = reply.usage ? calculateContextTokens(reply.usage) : 0;
+		if (!Number.isFinite(prefixTokens) || prefixTokens <= 0) return;
 		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);
 		if (!facts?.outcome || !facts.retainedAt || !facts.returnGapsMs) return;
-		const usage = reply.usage;
-		const prefixTokens =
-			(usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0) + (usage?.output ?? 0);
-		if (prefixTokens <= 0) return;
+		const candidateTimesMs = facts.gapResolutionMs;
+		if (!candidateTimesMs?.some((time) => time > 0)) return;
+		const compactableTokens = this.idleCompactableTokens(settings);
+		if (compactableTokens === undefined) return;
 		const holder = reply.stopReason === "toolUse" ? "tool" : "owner";
+		const returnGapsMs = facts.returnGapsMs(holder);
+		if (!returnGapsMs.length) return;
+		const pricing = this.compactionPricing(model, prefixTokens, facts, compactableTokens);
+		if (!pricing) return;
 		const plan = planIdlePreparation({
-			...this.compactionPricing(
-				model,
-				prefixTokens,
-				facts.outcome,
-				Math.max(1, facts.remainingRequests ?? 1),
-				compactableTokens,
-			),
+			...pricing,
 			retainedAt: facts.retainedAt,
-			returnGapsMs: facts.returnGapsMs(holder),
-			candidateTimesMs: facts.gapResolutionMs ?? [],
+			returnGapsMs,
+			candidateTimesMs,
 		});
 		if (!plan) return;
 		this.deps.recordCacheDecision?.({
@@ -2100,21 +1986,29 @@ export class CompactionController {
 			savingUsd: plan.valueUsd,
 			detail: { prefixTokens, prepareAtMs: plan.prepareAtMs, holder },
 		});
-		this.idleTimer.arm(plan.prepareAtMs, () => this.startIdlePreparation());
-		this.idlePreparationSettingsKey = this.idlePreparationKey(settings);
-		this.idleView = { state: "armed", prepareAt: now + plan.prepareAtMs, valueUsd: plan.valueUsd };
-	}
-
-	/** The lane is busy again (a request is being admitted): nothing idle remains to prepare for. */
-	onLaneBusy(): void {
-		this.idleTimer.disarm();
-		this.idlePreparationSettingsKey = undefined;
-		if (this.idleView?.state === "armed") this.idleView = undefined;
+		const settingsKey = this.idlePreparationKey(settings);
+		this.idle.arm(
+			{ state: "armed", prepareAt: now + plan.prepareAtMs, valueUsd: plan.valueUsd },
+			settingsKey,
+			this.deps.runtimeAdmission,
+			async (signal) => {
+				try {
+					return await this.runIdlePreparation(signal, model, settingsKey);
+				} catch (error) {
+					if (!signal.aborted)
+						this.deps.emit({
+							type: "warning",
+							message: `idle compaction preparation failed: ${error instanceof Error ? error.message : String(error)}`,
+						});
+					return false;
+				}
+			},
+		);
 	}
 
 	/** Invalidate optional idle work admitted under a compaction policy that is no longer current. */
 	reconcileIdlePreparationSettings(): void {
-		const admitted = this.idlePreparationSettingsKey ?? this.idlePreparation?.settingsKey;
+		const admitted = this.idle.settingsKey;
 		if (admitted !== undefined && admitted !== this.idlePreparationKey(this.deps.getAdaptedSettings())) {
 			this.cancelIdlePreparation();
 		}
@@ -2122,21 +2016,14 @@ export class CompactionController {
 
 	/** Drop the idle timer and abort a preparation in flight (an owner message, a model change, shutdown). */
 	cancelIdlePreparation(): void {
-		this.unsubscribeIdleRuntime?.();
-		this.unsubscribeIdleRuntime = undefined;
-		this.idleTimer.disarm();
-		this.idlePreparation?.abort.abort();
-		this.idlePreparationSettingsKey = undefined;
-		if (this.idleView?.state !== "resumed") this.idleView = undefined;
+		this.idle.cancel();
 	}
 
 	/** Cancellation joins the tracked speculative work before a runtime writer may replace what it reads. */
 	async cancelIdlePreparationAndWait(): Promise<void> {
 		this.cancelIdlePreparation();
-		const preparation = this.idlePreparation;
+		const preparation = this.idle.job;
 		if (!preparation) return;
-		let finished = false;
-		let failure: { error: unknown } | undefined;
 		await waitFor<true>({
 			id: "compaction.idle_preparation_release",
 			signal: undefined,
@@ -2145,22 +2032,15 @@ export class CompactionController {
 					id: "compaction.idle_preparation_settled",
 					subscribe: (wake) => {
 						let active = true;
-						void preparation.done.then(
-							() => {
-								finished = true;
-								if (active) wake();
-							},
-							(error: unknown) => {
-								failure = { error };
-								finished = true;
-								if (active) wake();
-							},
-						);
+						const settled = () => {
+							if (active) wake();
+						};
+						void preparation.done.then(settled, settled);
 						return () => {
 							active = false;
 						};
 					},
-					check: () => (finished ? { kind: "satisfied", value: true } : undefined),
+					check: () => (this.idle.job !== preparation ? { kind: "satisfied", value: true } : undefined),
 				},
 			],
 			steer: {
@@ -2175,67 +2055,7 @@ export class CompactionController {
 			clock: this.deps.retryTimers,
 			report: (event) => this.deps.emit(event),
 		});
-		if (failure) throw failure.error;
-	}
-
-	private startIdlePreparation(): void {
-		if (this.closed || this.idlePreparation || this.isRunning()) return;
-		const reader = this.deps.runtimeAdmission.tryAdmitWork({ kind: "compaction", label: "idle preparation" });
-		if (!reader) {
-			// This timer is a host intent, not awaited lifecycle work. Keep one event-driven wake,
-			// without inheriting candidate callback authority or polling the replacement.
-			this.unsubscribeIdleRuntime ??= this.deps.runtimeAdmission.subscribeAvailability(() => {
-				if (this.deps.runtimeAdmission.isReplacing) return;
-				this.unsubscribeIdleRuntime?.();
-				this.unsubscribeIdleRuntime = undefined;
-				this.startIdlePreparation();
-			});
-			return;
-		}
-		let started = false;
-		try {
-			const settings = this.deps.getAdaptedSettings();
-			const model = this.deps.getModel();
-			const settingsKey = this.idlePreparationKey(settings);
-			if (!settings.enabled || !model || this.idlePreparationSettingsKey !== settingsKey) {
-				this.cancelIdlePreparation();
-				return;
-			}
-			this.idleView = { state: "preparing", since: Date.now() };
-			const abort = new AbortController();
-			const preparation: {
-				abort: AbortController;
-				settingsKey: string;
-				done: Promise<PreparedCompactionRecord | undefined>;
-			} = {
-				abort,
-				settingsKey,
-				done: Promise.resolve()
-					.then(() => this.runIdlePreparation(abort.signal, settings, settingsKey))
-					.catch((error: unknown) => {
-						if (!abort.signal.aborted) {
-							this.deps.emit({
-								type: "warning",
-								message: `idle compaction preparation failed: ${error instanceof Error ? error.message : String(error)}`,
-							});
-						}
-						return undefined;
-					})
-					.then((prepared) => {
-						if (this.idleView?.state === "preparing")
-							this.idleView = prepared ? { state: "prepared", at: Date.now() } : undefined;
-						return prepared;
-					})
-					.finally(() => {
-						if (this.idlePreparation === preparation) this.idlePreparation = undefined;
-						reader.release();
-					}),
-			};
-			this.idlePreparation = preparation;
-			started = true;
-		} finally {
-			if (!started) reader.release();
-		}
+		await preparation.done;
 	}
 
 	/**
@@ -2246,23 +2066,35 @@ export class CompactionController {
 	 */
 	private async runIdlePreparation(
 		signal: AbortSignal,
-		settings: CompactionSettings,
+		plannedModel: Model<Api>,
 		settingsKey: string,
-	): Promise<PreparedCompactionRecord | undefined> {
-		if (signal.aborted || this.closed) return undefined;
+	): Promise<boolean> {
+		if (signal.aborted || this.closed || (this.isRunning() && this.automaticRun?.abort.signal !== signal))
+			return false;
 		const model = this.deps.getModel();
-		if (!model) return undefined;
-		if (this.idleCompactableTokens(settings) === undefined) return undefined;
+		const settings = this.deps.getAdaptedSettings();
+		if (
+			!model ||
+			!sameCacheLane(model, plannedModel) ||
+			!settings.enabled ||
+			this.idlePreparationKey(settings) !== settingsKey ||
+			this.deps.getExtensionRunner().hasHandlers("session_before_compact") ||
+			this.idleCompactableTokens(settings) === undefined
+		)
+			return false;
 		const scope = this.compactionScope();
 		const scopeStartEntryId = scope.kind === "turn" ? scope.startEntryId : undefined;
 		const sessionId = this.deps.sessionManager.getSessionId();
 		const readLeafId = this.deps.sessionManager.getLeafEntry()?.id;
 		const preparation = this.prepareCompactionWithPackedHostRecords(this.getRawCompactionBranch(), settings);
-		if (!preparation || readLeafId === undefined) return undefined;
+		if (!preparation || readLeafId === undefined) return false;
 		const summarizer = this.deps.resolveModel(model);
-		const auth = await this.deps.resolveModelAndAuth(summarizer, model);
+		let auth = await this.deps.resolveModelAndAuth(summarizer, model);
+		// Idle preparation has no retry loop. Keep its raw-stream session fallback here.
+		if (auth.failure && auth.modelTier === "cheap" && this.deps.isRawStream() && !signal.aborted && !this.closed)
+			auth = await this.deps.resolveModelAndAuth(model, model);
 		if (auth.failure) throw new Error(auth.failure);
-		if (signal.aborted || this.closed) return undefined;
+		if (signal.aborted || this.closed) return false;
 		const usageComponents: UsageComponent[] = [];
 		const runIdleCompact = (summaryBudgetScale = 1) =>
 			this.retrySummary(
@@ -2284,20 +2116,17 @@ export class CompactionController {
 			if (!message.includes("summary-length-stop") || signal.aborted) throw error;
 			result = await runIdleCompact(2);
 		}
-		result = {
-			...result,
-			usageComponents,
-			usage: combineUsage(...usageComponents.map((component) => component.usage)),
-		};
 		// Record it only on the history it read: the same session, whose branch still leads from the entry
 		// the preparation read up to, with no new conversational entry, request, or compaction since.
 		if (signal.aborted || this.deps.sessionManager.getSessionId() !== sessionId || !this.leadsFrom(readLeafId)) {
-			return undefined;
+			return false;
 		}
 		const coveredThroughEntryId = result.coveredThroughEntryId ?? preparation.coveredThroughEntryId ?? readLeafId;
 		const record: PreparedCompactionRecord = {
 			result: {
 				...result,
+				usageComponents,
+				usage: combineUsage(...usageComponents.map((component) => component.usage)),
 				...(coveredThroughEntryId ? { coveredThroughEntryId } : {}),
 				...(scopeStartEntryId !== undefined ? { scopeStartEntryId } : {}),
 			},
@@ -2305,9 +2134,8 @@ export class CompactionController {
 			settingsKey,
 			preparedAt: Date.now(),
 		};
-		const stored = isolatedPreparedRecord(record);
-		this.deps.sessionManager.appendCustomEntry(COMPACTION_PREPARED_CUSTOM_TYPE, stored);
-		return stored;
+		this.deps.sessionManager.appendCustomEntry(COMPACTION_PREPARED_CUSTOM_TYPE, record);
+		return true;
 	}
 
 	/** Whether the live branch still leads from `entryId` with no new conversational entry, request, or compaction after it. */
@@ -2332,7 +2160,7 @@ export class CompactionController {
 	private findPreparedCompaction(
 		model: Model<Api>,
 		settingsKey: string,
-	): { entryId: string; result: CompactionResult } | undefined {
+	): { entryId: string; parentId: string | null; record: PreparedCompactionRecord } | undefined {
 		const scope = this.compactionScope();
 		if (scope.kind === "none") return undefined;
 		// A summary read over another scope (a different ICM turn, or the whole session) does not describe this one.
@@ -2350,6 +2178,7 @@ export class CompactionController {
 				if (
 					!lane ||
 					record.settingsKey !== settingsKey ||
+					!record.result ||
 					record.result.scopeStartEntryId !== scopeStartEntryId ||
 					lane.provider !== model.provider ||
 					lane.id !== model.id ||
@@ -2357,14 +2186,7 @@ export class CompactionController {
 				) {
 					return undefined;
 				}
-				// Records written before coveredThroughEntryId existed were appended as a child of the
-				// leaf the summary read. Messages after that leaf, including the one that opens the
-				// next turn, were not in the summary. The returned record is a copy so applying it
-				// cannot rewrite the summary stored on this entry.
-				const { result } = isolatedPreparedRecord(record);
-				if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && entry.parentId)
-					result.coveredThroughEntryId = entry.parentId;
-				return { entryId: entry.id, result };
+				return { entryId: entry.id, parentId: entry.parentId, record };
 			}
 		}
 		return undefined;
@@ -2383,40 +2205,29 @@ export class CompactionController {
 		nonCompactableTokens?: number,
 	): Promise<boolean> {
 		if (this.isRunning() || this.activeCompactionLifecycle) return false;
-		const candidate = this.idlePreparation;
+		const candidate = this.idle.job;
 		const inFlight =
 			candidate && !candidate.abort.signal.aborted && candidate.settingsKey === settingsKey ? candidate : undefined;
-		if (this.idlePreparation && !inFlight) this.idlePreparation.abort.abort();
+		if (candidate && !inFlight) this.idle.cancel();
 		const sessionId = this.deps.sessionManager.getSessionId();
 		const recorded = this.findPreparedCompaction(model, settingsKey);
-		if (!recorded && !inFlight) return false;
-		const settings = this.deps.getAdaptedSettings(model);
-		const compactableTokens = this.idleCompactableTokens(settings);
-		if (compactableTokens === undefined) {
-			inFlight?.abort.abort();
-			this.idleView = undefined;
+		if (!recorded && !inFlight) {
+			if (this.idle.view?.state === "prepared") this.idle.cancel();
 			return false;
 		}
+		const settings = this.deps.getAdaptedSettings(model);
 		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);
-		if (!facts?.outcome) {
-			inFlight?.abort.abort();
-			this.idleView = undefined;
+		const compactableTokens = facts?.outcome && this.idleCompactableTokens(settings);
+		const pricing =
+			compactableTokens === undefined
+				? undefined
+				: this.compactionPricing(model, requestTokens, facts, compactableTokens, nonCompactableTokens);
+		if (!pricing) {
+			this.idle.cancel();
 			return false;
 		}
-		const pricing = this.compactionPricing(
-			model,
-			requestTokens,
-			facts.outcome,
-			Math.max(1, facts.remainingRequests ?? 1),
-			compactableTokens,
-			nonCompactableTokens,
-		);
-		const verdict = priceCompaction({
-			...pricing,
-			...(facts.retained ? { retained: facts.retained } : {}),
-			summaryPrepared: true,
-		});
+		const verdict = priceCompaction({ ...pricing, summaryPrepared: true });
 		this.deps.recordCacheDecision?.(
 			compactionVerdictDecision("prepared_resume", verdict, now, {
 				prefixTokens: requestTokens,
@@ -2424,8 +2235,7 @@ export class CompactionController {
 			}),
 		);
 		if (!verdict.proceed) {
-			inFlight?.abort.abort();
-			this.idleView = { state: "resumed", fresh: false, at: now };
+			this.idle.cancel({ state: "resumed", fresh: false, at: now });
 			return false;
 		}
 		if (this.closed || this.isRunning()) return false;
@@ -2436,7 +2246,12 @@ export class CompactionController {
 			if (signal.aborted || this.closed) return false;
 			const prepared = this.findPreparedCompaction(model, settingsKey);
 			if (!prepared || (recorded && recorded.entryId !== prepared.entryId)) return false;
-			const { result } = prepared;
+			// Keep the durable prepared entry immutable. Older records were appended as a child of
+			// the leaf the summary read, so restore that implicit coverage only on the applied copy.
+			const result = { ...prepared.record.result };
+			if (result.summarizedGapEntryIds) result.summarizedGapEntryIds = [...result.summarizedGapEntryIds];
+			if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && prepared.parentId)
+				result.coveredThroughEntryId = prepared.parentId;
 			let lifecycle: ActiveCompactionLifecycle | undefined;
 			try {
 				this.deps.emit({ type: "compaction_start", reason: "threshold" });
@@ -2461,12 +2276,12 @@ export class CompactionController {
 				});
 				return committed;
 			}
-			this.idleView = {
+			this.idle.cancel({
 				state: "resumed",
 				fresh: true,
 				...(verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {}),
 				at: now,
-			};
+			});
 			this.deps.emit({ type: "compaction_end", reason: "threshold", result, aborted: false, willRetry: false });
 			return true;
 		}, inFlight?.abort ?? new AbortController());
@@ -2491,38 +2306,23 @@ export class CompactionController {
 	private shouldProceedEarlyEconomics(contextTokens: number, model: Model<Api>): boolean {
 		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);
-		const remainingRequests = Math.max(1, facts?.remainingRequests ?? 1);
-		let verdict: CompactionEconomicsVerdict;
-		let detail: Record<string, number | string> = { prefixTokens: contextTokens, remainingRequests };
-		if (!facts?.outcome) {
-			verdict = {
-				proceed: false,
-				reason: "insufficient_evidence",
-				detail: "no compaction on record to learn a compaction's size and cost from",
-			};
-		} else {
-			const pricing = this.compactionPricing(
-				model,
-				contextTokens,
-				facts.outcome,
-				remainingRequests,
-				estimateCharacterTokens(this.compactableMessages() ?? []),
-			);
-			verdict = priceCompaction({ ...pricing, ...(facts.retained ? { retained: facts.retained } : {}) });
-			detail = {
-				...detail,
-				compactedTokens: pricing.compactedTokens,
-				summaryOutputTokens: pricing.summaryOutputTokens,
-				summarizerSharesLane: pricing.summarizerSharesLane ? 1 : 0,
-				...(facts.retained
-					? { retained: facts.retained.retained, retainedStandardError: facts.retained.standardError }
-					: {}),
-			};
-		}
+		const pricing = this.compactionPricing(model, contextTokens, facts);
+		const verdict = priceCompaction(pricing);
+		const remainingRequests = pricing?.remainingRequests ?? 1;
 		const key = verdict.proceed ? "proceed" : verdict.reason;
 		const changed = key !== this.lastEarlyVerdictKey;
 		this.lastEarlyVerdictKey = key;
 		if (changed || verdict.proceed) {
+			const detail: Record<string, number> = { prefixTokens: contextTokens, remainingRequests };
+			if (pricing) {
+				detail.compactedTokens = pricing.compactedTokens;
+				detail.summaryOutputTokens = pricing.summaryOutputTokens;
+				detail.summarizerSharesLane = pricing.summarizerSharesLane ? 1 : 0;
+				if (pricing.retained) {
+					detail.retained = pricing.retained.retained;
+					detail.retainedStandardError = pricing.retained.standardError;
+				}
+			}
 			this.deps.recordCacheDecision?.(compactionVerdictDecision("early_compaction", verdict, now, detail));
 		}
 		if (verdict.proceed) {
@@ -2666,7 +2466,7 @@ export class CompactionController {
 		if (this.closed) return compactionEntryId;
 		// Telemetry only: the messages compaction could shrink, before and after. A turn whose start no longer resolves
 		// measures as empty here; the chat projection refuses that turn's next request with the precise reason.
-		const messageTokensBefore = estimateCharacterTokens(this.compactableMessages() ?? []);
+		const messageTokensBefore = this.compactableTokens();
 		if (scope.kind === "turn") {
 			// The turn's wire now begins at this checkpoint: the chat projection re-finds the turn by it on the next plan,
 			// and by the entry the checkpoint kept before its summary (a rebuilt custom message is a new object).
@@ -2684,7 +2484,7 @@ export class CompactionController {
 			);
 		}
 		this.deps.refreshAfterCompaction();
-		const messageTokensAfter = estimateCharacterTokens(this.compactableMessages() ?? []);
+		const messageTokensAfter = this.compactableTokens();
 		// Under ICM the live messages still hold the pre-turn history the wire never carries: the turn's next request is
 		// its non-compactable floor (recorded when the request that led here was admitted) plus the turn's messages.
 		const turnFloor = scope.kind === "turn" ? this.turnRequestFloorTokens() : undefined;

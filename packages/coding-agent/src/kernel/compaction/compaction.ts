@@ -18,8 +18,7 @@ import { uuidv7 } from "@caupulican/pi-ai/uuid";
 import { harnessLog } from "../harness-log.ts";
 import type { StreamFn } from "../loop-config.ts";
 import { convertToLlm } from "../messages.ts";
-import { PrefixFold } from "../prefix-fold.ts";
-import { ESTIMATED_IMAGE_CHARS, estimateProviderRequestTokens } from "../provider-request-estimator.ts";
+import { estimateProviderRequestTokens } from "../provider-request-estimator.ts";
 import { parentCompactionInputs } from "../session/parent-input-ledger.ts";
 import {
 	isWholePathCompaction,
@@ -39,6 +38,7 @@ import {
 	readPersistedCompactionUserFacts,
 	renderFactsBlock,
 } from "./extraction.ts";
+import { estimateCharacterTokens, estimateContextTokens, estimateTokens } from "./message-tokens.ts";
 import {
 	boundCompactionOwnerHistory,
 	type CompactionOwnerHistoryPort,
@@ -47,7 +47,7 @@ import {
 	stripCompactionOwnerMessages,
 	withoutCompactionOwnerHistory,
 } from "./owner-history.ts";
-import { estimateStringTokens, estimateTokensFromChars } from "./token-budget.ts";
+import { estimateStringTokens } from "./token-budget.ts";
 import {
 	addPersistedFileOperations,
 	computeFileLists,
@@ -274,131 +274,16 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 // Token calculation
 // ============================================================================
 
-/**
- * Calculate total context tokens from usage.
- * Uses the native totalTokens field when available, falls back to computing from components.
- */
-export function calculateContextTokens(usage: Usage): number {
-	return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-}
-
-/**
- * Get usage from an assistant message if available.
- * Skips aborted and error messages as they don't have valid usage data.
- */
-function getAssistantUsage(msg: AgentMessage): Usage | undefined {
-	if (msg.role === "assistant" && "usage" in msg) {
-		const assistantMsg = msg as AssistantMessage;
-		if (
-			assistantMsg.stopReason !== "aborted" &&
-			assistantMsg.stopReason !== "error" &&
-			assistantMsg.usage &&
-			calculateContextTokens(assistantMsg.usage) > 0
-		) {
-			return assistantMsg.usage;
-		}
-	}
-	return undefined;
-}
-
-/**
- * Find the last non-aborted assistant message usage from session entries.
- */
-export function getLastAssistantUsage(entries: SessionEntry[]): Usage | undefined {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type === "message") {
-			const usage = getAssistantUsage(entry.message);
-			if (usage) return usage;
-		}
-	}
-	return undefined;
-}
-
-export interface ContextUsageEstimate {
-	tokens: number;
-	usageTokens: number;
-	trailingTokens: number;
-	lastUsageIndex: number | null;
-}
-
-/**
- * Find the newest assistant usage that still describes the current message prefix.
- *
- * Compaction can insert a newer summary before retained older messages. Usage recorded by an
- * assistant before that inserted message describes the pre-compaction prefix and must not anchor
- * the rebuilt context estimate. Walking forward lets the newest timestamp in the prefix invalidate
- * those stale usage blocks while still accepting the first response produced after compaction.
- */
-export function getApplicableAssistantUsageInfo(
-	messages: readonly AgentMessage[],
-): { usage: Usage; index: number } | undefined {
-	const scan = createUsageScan();
-	for (let index = 0; index < messages.length; index++) scanUsage(scan, messages[index], index);
-	return scan.usageInfo;
-}
-
-interface UsageScan {
-	latestPrefixTimestamp: number;
-	usageInfo: { usage: Usage; index: number } | undefined;
-}
-
-function createUsageScan(): UsageScan {
-	return { latestPrefixTimestamp: Number.NEGATIVE_INFINITY, usageInfo: undefined };
-}
-
-function scanUsage(scan: UsageScan, message: AgentMessage, index: number): void {
-	const usage = getAssistantUsage(message);
-	if (usage && message.timestamp >= scan.latestPrefixTimestamp) scan.usageInfo = { usage, index };
-	scan.latestPrefixTimestamp = Math.max(scan.latestPrefixTimestamp, message.timestamp);
-}
-
-/**
- * The same answer as {@link getApplicableAssistantUsageInfo}, replayed only over the messages
- * appended since the previous call on this finder. The walk is a left fold whose state is one
- * timestamp and one candidate, so an append-only history never re-reads its prefix. One finder
- * per call site: each site hands it one lineage of arrays.
- */
-export function createApplicableAssistantUsageFinder(): (
-	messages: readonly AgentMessage[],
-) => { usage: Usage; index: number } | undefined {
-	const fold = new PrefixFold<AgentMessage, UsageScan>(createUsageScan, scanUsage);
-	return (messages) => fold.fold(messages).usageInfo;
-}
-
-/**
- * Estimate context tokens from messages, using the last assistant usage when available.
- * If there are messages after the last usage, estimate their tokens with estimateTokens.
- */
-export function estimateContextTokens(messages: readonly AgentMessage[]): ContextUsageEstimate {
-	const usageInfo = getApplicableAssistantUsageInfo(messages);
-
-	if (!usageInfo) {
-		let estimated = 0;
-		for (const message of messages) {
-			estimated += estimateTokens(message);
-		}
-		return {
-			tokens: estimated,
-			usageTokens: 0,
-			trailingTokens: estimated,
-			lastUsageIndex: null,
-		};
-	}
-
-	const usageTokens = calculateContextTokens(usageInfo.usage);
-	let trailingTokens = 0;
-	for (let i = usageInfo.index + 1; i < messages.length; i++) {
-		trailingTokens += estimateTokens(messages[i]);
-	}
-
-	return {
-		tokens: usageTokens + trailingTokens,
-		usageTokens,
-		trailingTokens,
-		lastUsageIndex: usageInfo.index,
-	};
-}
+export {
+	type ContextUsageEstimate,
+	calculateContextTokens,
+	createApplicableAssistantUsageFinder,
+	estimateCharacterTokens,
+	estimateContextTokens,
+	estimateTokens,
+	getApplicableAssistantUsageInfo,
+	getLastAssistantUsage,
+} from "./message-tokens.ts";
 
 /**
  * Minimum projected space saving for the EARLY (fractional) compaction trigger to fire. Anti-thrashing
@@ -469,66 +354,6 @@ export function shouldCompact(
 // ============================================================================
 // Cut point detection
 // ============================================================================
-
-function estimateTextAndImageContentChars(content: string | Array<{ type: string; text?: string }>): number {
-	if (typeof content === "string") return content.length;
-
-	let chars = 0;
-	for (const block of content) {
-		if (block.type === "text" && block.text) {
-			chars += block.text.length;
-		} else if (block.type === "image") {
-			chars += ESTIMATED_IMAGE_CHARS;
-		}
-	}
-	return chars;
-}
-
-/**
- * Estimate token count for a message using chars/4 heuristic.
- * This is a rough planning heuristic; code and structured text can be denser than 4 chars/token,
- * so callers that must stay under a provider bound need additional headroom.
- */
-export function estimateTokens(message: AgentMessage): number {
-	let chars = 0;
-	switch (message.role) {
-		case "user":
-		case "custom":
-		case "toolResult":
-			chars = estimateTextAndImageContentChars(message.content);
-			break;
-		case "assistant":
-			for (const block of message.content) {
-				if (block.type === "text") chars += block.text.length;
-				else if (block.type === "thinking") chars += block.thinking.length;
-				else if (block.type === "toolCall") chars += block.name.length + JSON.stringify(block.arguments).length;
-			}
-			break;
-		case "bashExecution":
-			chars = message.command.length + message.output.length;
-			break;
-		case "branchSummary":
-		case "compactionSummary":
-			chars = message.summary.length;
-			break;
-		default:
-			message satisfies never;
-	}
-	return estimateTokensFromChars(chars);
-}
-
-/**
- * Estimate pure character-based token count across a message list without provider usage metadata.
- * Used when comparing pre- and post-compaction message volume on an identical basis or measuring
- * compactable message tokens separately from the non-compactable request envelope.
- */
-export function estimateCharacterTokens(messages: readonly AgentMessage[]): number {
-	let total = 0;
-	for (const message of messages) {
-		total += estimateTokens(message);
-	}
-	return total;
-}
 
 /**
  * Find valid cut points: indices of user, assistant, custom, or bashExecution messages.
@@ -932,7 +757,7 @@ export async function generateSummaryWithUsage(
 	const inputTokens =
 		precomputedConversationText !== undefined
 			? estimateStringTokens(precomputedConversationText)
-			: currentMessages.reduce((total, message) => total + estimateTokens(message), 0);
+			: estimateCharacterTokens(currentMessages);
 	const summaryBudget = getSummaryBudget(reserveTokens, model, factsBlock, inputTokens, summaryBudgetScale);
 	const maxTokens = summaryBudget;
 
@@ -1460,7 +1285,7 @@ export function prepareCompaction(
 			firstKeptEntryId,
 			messagesToSummarize,
 			turnPrefixMessages: [],
-			summarizerInputTokens: messagesToSummarize.reduce((sum, message) => sum + estimateTokens(message), 0),
+			summarizerInputTokens: estimateCharacterTokens(messagesToSummarize),
 			isSplitTurn: false,
 			tokensBefore,
 			retention: originalUserEntry
@@ -1509,10 +1334,8 @@ export function prepareCompaction(
 	const packHostRecords = options?.packHostRecords;
 	const messagesToSummarize = packHostRecords ? packHostRecords(rawMessagesToSummarize) : rawMessagesToSummarize;
 	const turnPrefixMessages = packHostRecords ? packHostRecords(rawTurnPrefixMessages) : rawTurnPrefixMessages;
-	const summarizerInputTokens = [...messagesToSummarize, ...turnPrefixMessages].reduce(
-		(sum, message) => sum + estimateTokens(message),
-		0,
-	);
+	const summarizerInputTokens =
+		estimateCharacterTokens(messagesToSummarize) + estimateCharacterTokens(turnPrefixMessages);
 
 	// Extract file operations from messages and previous compaction
 	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);

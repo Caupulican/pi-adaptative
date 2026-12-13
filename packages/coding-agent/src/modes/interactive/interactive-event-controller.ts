@@ -138,6 +138,16 @@ const LANE_REFRESH_TOOLS: ReadonlySet<string> = new Set(["task_steps", "goal", "
 
 type ToolProgress = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
+interface StreamingReply {
+	component: AssistantMessageComponent;
+	message: AssistantMessage;
+	paint:
+		| { phase: "painted" | "hidden"; at: number }
+		| { phase: "scheduled"; at: number; timer: ReturnType<typeof setTimeout> };
+}
+
+type StreamingUpdatePhase = "start" | "boundary" | "progress" | "end";
+
 function trackRunningTool(
 	workbench: WorkbenchController,
 	id: string,
@@ -159,13 +169,12 @@ function trackRunningTool(
  */
 export class InteractiveEventController {
 	private readonly port: InteractiveEventPort;
-	private streamingComponent: AssistantMessageComponent | undefined;
-	private streamingMessage: AssistantMessage | undefined;
-	private streamingUiUpdateTimer: ReturnType<typeof setTimeout> | undefined;
-	private lastStreamingUiUpdateAt = 0;
+	private streaming: StreamingReply | undefined;
 	private readonly streamingAliases = new StreamingPathAliasDisplay();
-	private readonly toolProgress = new Map<string, { component: ToolExecutionState; event: ToolProgress }>();
-	private toolProgressTimer?: ReturnType<typeof setTimeout>;
+	private toolProgress?: {
+		updates: Map<string, { component: ToolExecutionState; event: ToolProgress }>;
+		timer: ReturnType<typeof setTimeout>;
+	};
 	private retryCountdown: CountdownTimer | undefined;
 
 	constructor(port: InteractiveEventPort) {
@@ -173,34 +182,48 @@ export class InteractiveEventController {
 	}
 
 	getStreamingComponent(): AssistantMessageComponent | undefined {
-		return this.streamingComponent;
+		return this.streaming?.component;
 	}
 
 	getStreamingMessage(): AssistantMessage | undefined {
-		return this.streamingMessage;
+		return this.streaming?.message;
+	}
+
+	refreshThinkingVisibility(hidden: boolean): void {
+		const reply = this.streaming;
+		if (!reply) return;
+		if (!hidden && reply.paint.phase === "hidden") this.paintStreamingReply(reply, "progress");
+		else this.port.runtimeStatus.updateRuntimeStatus(reply.message);
+		if (!this.port.chatContainer.children.includes(reply.component)) reply.component.setHideThinkingBlock(hidden);
+	}
+
+	dispose(): void {
+		this.discardStreaming();
+		this.discardToolProgress();
+		this.clearRetryCountdown();
 	}
 
 	/** Forgets the streaming reply when the transcript it was drawn into is replaced. */
 	discardStreaming(): void {
-		this.clearPendingStreamingUiUpdate();
+		if (this.streaming?.paint.phase === "scheduled") clearTimeout(this.streaming.paint.timer);
 		this.streamingAliases.clear();
-		this.streamingComponent = undefined;
-		this.streamingMessage = undefined;
+		this.streaming = undefined;
 	}
 
 	discardToolProgress(): void {
-		clearTimeout(this.toolProgressTimer);
-		this.toolProgressTimer = undefined;
-		this.toolProgress.clear();
+		if (this.toolProgress) clearTimeout(this.toolProgress.timer);
+		this.toolProgress = undefined;
 	}
 
 	private queueToolProgress(component: ToolExecutionState, event: ToolProgress): void {
-		this.toolProgress.set(event.toolCallId, { component, event });
-		if (this.toolProgressTimer) return;
-		this.toolProgressTimer = setTimeout(() => {
-			this.toolProgressTimer = undefined;
-			const updates = [...this.toolProgress];
-			this.toolProgress.clear();
+		if (this.toolProgress) {
+			this.toolProgress.updates.set(event.toolCallId, { component, event });
+			return;
+		}
+		const updates = new Map([[event.toolCallId, { component, event }]]);
+		const timer = setTimeout(() => {
+			if (this.toolProgress?.updates !== updates) return;
+			this.toolProgress = undefined;
 			const workbench = this.port.getWorkbench();
 			let changed = false;
 			for (const [id, { component, event }] of updates) {
@@ -212,12 +235,15 @@ export class InteractiveEventController {
 			}
 			if (changed) this.port.ui.requestRender();
 		}, TOOL_PROGRESS_INTERVAL_MS);
+		this.toolProgress = { timer, updates };
 	}
 
 	private takeToolProgress(id: string, component: ToolExecutionState | undefined): ToolProgress | undefined {
-		const pending = this.toolProgress.get(id);
-		this.toolProgress.delete(id);
-		return pending && pending.component === component ? pending.event : undefined;
+		const pending = this.toolProgress?.updates.get(id);
+		if (!pending || !this.toolProgress) return undefined;
+		this.toolProgress.updates.delete(id);
+		if (!this.toolProgress.updates.size) this.discardToolProgress();
+		return pending.component === component ? pending.event : undefined;
 	}
 
 	/** The working loader belongs to RuntimeStatusController; this is the controller's view of it. */
@@ -233,12 +259,6 @@ export class InteractiveEventController {
 	private updateCommentaryActivity(message: AssistantMessage): void {
 		const label = latestAssistantCommentaryLabel(message);
 		if (label) this.port.activityLane?.update("runtime:turn", label);
-	}
-
-	private clearPendingStreamingUiUpdate(): void {
-		if (!this.streamingUiUpdateTimer) return;
-		clearTimeout(this.streamingUiUpdateTimer);
-		this.streamingUiUpdateTimer = undefined;
 	}
 
 	/**
@@ -264,46 +284,46 @@ export class InteractiveEventController {
 		}
 	}
 
-	private applyStreamingMessageUpdate(message: AssistantMessage, phase: "boundary" | "progress" | "end"): void {
-		this.streamingMessage = message;
-		this.port.runtimeStatus.updateRuntimeStatus(message);
-		if (!this.streamingComponent) return;
+	private paintStreamingReply(reply: StreamingReply, phase: StreamingUpdatePhase): void {
+		if (this.streaming !== reply) return;
+		if (reply.paint.phase === "scheduled") clearTimeout(reply.paint.timer);
+		this.updateCommentaryActivity(reply.message);
+		this.port.runtimeStatus.updateRuntimeStatus(reply.message);
+		const displayMessage = this.streamingAliases.expand(this.port.getSession().peekPathAliasTable(), reply.message);
+		reply.component.updateContent(displayMessage);
+		this.attachStreamingToolActions(displayMessage, phase === "end");
+		reply.paint = { phase: "painted", at: performance.now() };
+		if (phase !== "end") this.port.ui.requestRender();
+	}
 
-		const now = performance.now();
-		const elapsed = now - this.lastStreamingUiUpdateAt;
-		const shouldUpdateNow = phase !== "progress" || elapsed >= STREAMING_UI_UPDATE_INTERVAL_MS;
-		const argumentsComplete = phase === "end";
-		const update = () => {
-			if (!this.streamingComponent || !this.streamingMessage) return;
-			const displayMessage = this.streamingAliases.expand(
-				this.port.getSession().peekPathAliasTable(),
-				this.streamingMessage,
-			);
-			this.streamingComponent.updateContent(displayMessage);
-			this.attachStreamingToolActions(displayMessage, argumentsComplete);
-			this.lastStreamingUiUpdateAt = performance.now();
-			this.port.ui.requestRender();
-		};
-
-		if (shouldUpdateNow) {
-			this.clearPendingStreamingUiUpdate();
-			update();
+	private applyStreamingMessageUpdate(message: AssistantMessage, phase: StreamingUpdatePhase): void {
+		const reply = this.streaming;
+		if (!reply) return;
+		reply.message = message;
+		const elapsed = performance.now() - reply.paint.at;
+		if (phase !== "progress" || elapsed >= STREAMING_UI_UPDATE_INTERVAL_MS) {
+			this.paintStreamingReply(reply, phase);
 			return;
 		}
-
-		if (this.streamingUiUpdateTimer) return;
-		this.streamingUiUpdateTimer = setTimeout(
-			() => {
-				this.streamingUiUpdateTimer = undefined;
-				if (this.port.isInitialized()) update();
-			},
-			Math.max(0, STREAMING_UI_UPDATE_INTERVAL_MS - elapsed),
-		);
+		if (reply.paint.phase === "scheduled") return;
+		reply.paint = {
+			phase: "scheduled",
+			at: reply.paint.at,
+			timer: setTimeout(
+				() => {
+					if (this.streaming !== reply) return;
+					reply.paint = { phase: "painted", at: reply.paint.at };
+					if (this.port.isInitialized()) this.paintStreamingReply(reply, "progress");
+				},
+				Math.max(0, STREAMING_UI_UPDATE_INTERVAL_MS - elapsed),
+			),
+		};
 	}
 
 	async handle(event: AgentSessionEvent): Promise<void> {
 		if (!this.port.isInitialized()) await this.port.init();
-		this.port.footer.invalidate();
+		// Progress changes the live component only. Message boundaries and usage events own footer accounting.
+		if (event.type !== "message_update" && event.type !== "tool_execution_update") this.port.footer.invalidate();
 		const text = interfaceText();
 		const notices = text.notices;
 
@@ -366,19 +386,16 @@ export class InteractiveEventController {
 				break;
 
 			case "usage_updated":
-				this.port.footer.invalidate();
 				this.port.ui.requestRender();
 				break;
 
 			case "session_info_changed":
 				this.port.updateTerminalTitle();
 				this.port.refreshActivityLane();
-				this.port.footer.invalidate();
 				this.port.ui.requestRender();
 				break;
 
 			case "thinking_level_changed":
-				this.port.footer.invalidate();
 				this.port.updateEditorBorderColor();
 				break;
 
@@ -398,7 +415,6 @@ export class InteractiveEventController {
 			case "delegate_workers":
 				this.port.footerDataProvider.setExtensionStatus("delegate", undefined);
 				this.port.refreshActivityLane();
-				this.port.footer.invalidate();
 				break;
 
 			case "goal_state_changed":
@@ -442,36 +458,41 @@ export class InteractiveEventController {
 					this.port.addMessageToChat(event.message);
 					this.port.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					this.clearPendingStreamingUiUpdate();
-					this.streamingAliases.clear();
-					this.streamingComponent = this.port.createStreamingReply(event.message);
-					this.streamingMessage = event.message;
-					this.port.chatContainer.addChild(this.streamingComponent);
-					this.updateCommentaryActivity(this.streamingMessage);
-					this.applyStreamingMessageUpdate(this.streamingMessage, "boundary");
+					this.discardStreaming();
+					this.streaming = {
+						component: this.port.createStreamingReply(event.message),
+						message: event.message,
+						paint: { phase: "painted", at: 0 },
+					};
+					this.port.chatContainer.addChild(this.streaming.component);
+					this.applyStreamingMessageUpdate(event.message, "start");
 				}
 				break;
 
-			case "message_update":
+			case "message_update": {
 				if (event.message.role !== "assistant") break;
+				const update = event.assistantMessageEvent;
+				const hidden = update.type === "thinking_delta" && this.port.isThinkingHidden();
 				// Provider activity and visible output are separate clocks: hidden thinking proves the
 				// provider answered, but must not claim that the operator has received readable output.
-				if (isFirstTokenEvent(event.assistantMessageEvent)) {
-					const visibility =
-						event.assistantMessageEvent.type === "thinking_delta" && this.port.isThinkingHidden()
-							? "hidden"
-							: "visible";
-					this.port.activityLane?.markFirstToken(RUNTIME_TURN_ACTIVITY_ID, visibility);
+				if (isFirstTokenEvent(update)) {
+					this.port.activityLane?.markFirstToken(RUNTIME_TURN_ACTIVITY_ID, hidden ? "hidden" : "visible");
 				}
-				if (this.streamingComponent) {
-					this.updateCommentaryActivity(event.message);
-					const type = event.assistantMessageEvent.type;
-					this.applyStreamingMessageUpdate(
-						event.message,
-						type === "toolcall_start" || type === "toolcall_end" ? "boundary" : "progress",
-					);
+				if (hidden && this.streaming) {
+					// A pending visible paint still runs. Otherwise keep only the latest hidden content until reveal.
+					this.streaming.message = event.message;
+					if (this.streaming.paint.phase === "painted" && update.delta.trim()) {
+						this.streaming.paint.phase = "hidden";
+						this.port.runtimeStatus.updateRuntimeStatus(event.message);
+					}
+					break;
 				}
+				this.applyStreamingMessageUpdate(
+					event.message,
+					update.type === "toolcall_start" || update.type === "toolcall_end" ? "boundary" : "progress",
+				);
 				break;
+			}
 
 			case "message_end":
 				if (event.message.role === "user") {
@@ -480,24 +501,22 @@ export class InteractiveEventController {
 					queueMicrotask(() => this.port.reconcileUserMessageEchoes());
 					break;
 				}
-				if (this.streamingComponent && event.message.role === "assistant") {
-					const streamingComponent = this.streamingComponent;
-					this.streamingMessage = event.message;
-					this.updateCommentaryActivity(this.streamingMessage);
+				if (this.streaming && event.message.role === "assistant") {
+					const streamingComponent = this.streaming.component;
 					let errorMessage: string | undefined;
-					if (this.streamingMessage.stopReason === "aborted") {
+					if (event.message.stopReason === "aborted") {
 						// The transcript keeps this text in English, because a model reads it; the screen words it.
 						errorMessage = abortedTurnText(this.port.getSession().retryAttempt, englishText().conversation);
-						this.streamingMessage.errorMessage = errorMessage;
+						event.message.errorMessage = errorMessage;
 					}
 					// Mark final before flushing the update so the Markdown transforms see
 					// isStreaming:false, matching the message's now-complete state.
 					streamingComponent.setStreaming(false);
-					this.applyStreamingMessageUpdate(this.streamingMessage, "end");
+					this.applyStreamingMessageUpdate(event.message, "end");
 					this.port.activeToolCalls.recordAssistant(event.message);
 					this.port.rememberAssistantCheckpoint(streamingComponent, event.message);
-					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
-						errorMessage ??= this.streamingMessage.errorMessage || interfaceText().notices.errorWord;
+					if (event.message.stopReason === "aborted" || event.message.stopReason === "error") {
+						errorMessage ??= event.message.errorMessage || interfaceText().notices.errorWord;
 						for (const [id, component] of this.port.activeToolCalls.activeEntries()) {
 							component.updateResult(
 								{ content: [{ type: "text", text: errorMessage }], isError: true },
@@ -510,7 +529,6 @@ export class InteractiveEventController {
 						for (const [, component] of this.port.activeToolCalls.activeEntries()) component.setArgsComplete();
 					}
 					this.discardStreaming();
-					this.port.footer.invalidate();
 				}
 				if (
 					event.message.role === "assistant" &&
@@ -633,8 +651,8 @@ export class InteractiveEventController {
 				if (this.loadingAnimation && !this.port.getSession().getSessionWorkState().foregroundBusy) {
 					this.port.runtimeStatus.clearWorkingLoader();
 				}
-				if (this.streamingComponent) {
-					this.port.chatContainer.removeChild(this.streamingComponent);
+				if (this.streaming) {
+					this.port.chatContainer.removeChild(this.streaming.component);
 					this.discardStreaming();
 				}
 				this.port.clearActiveToolCalls({ keepPendingResults: true });
@@ -723,7 +741,6 @@ export class InteractiveEventController {
 					kind: "runtime",
 					label: retryMessage(Math.ceil(event.delayMs / 1000)),
 				});
-				this.loadingAnimation?.setMessage(retryMessage(Math.ceil(event.delayMs / 1000)));
 				this.retryCountdown = new CountdownTimer(
 					event.delayMs,
 					this.port.ui,

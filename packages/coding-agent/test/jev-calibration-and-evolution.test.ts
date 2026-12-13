@@ -32,6 +32,7 @@ import {
 } from "../src/core/system-one/code-duplicates.ts";
 import { readOperationEffects, readOperationRequest } from "../src/core/system-one/operation-classifier.ts";
 import { MAX_PROJECTION_BYTES, StateProjector } from "../src/core/system-one/projector.ts";
+import { verificationEvaluationReasons } from "../src/core/system-one/semantic-evaluation-ledger.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../src/core/system-one/tool-names.ts";
 import type { ExecutionState } from "../src/core/system-one/types.ts";
 import {
@@ -44,6 +45,7 @@ import {
 	VerificationCoordinator,
 } from "../src/core/system-one/verification-coordinator.ts";
 import {
+	captureVerificationArguments,
 	MIN_RESOLUTION_CONFIDENCE,
 	SemanticVerificationObligationTracker,
 	type SemanticVerificationSnapshot,
@@ -137,6 +139,7 @@ it("recognizes PowerShell observations and refuses script effects as bounded rec
 		{
 			getReceiverId: () => "fixture-receiver",
 			getCandidate: () => candidate,
+			getCandidateScope: () => candidate.scope,
 			captureCandidate: async () => candidate,
 			captureFence: () => () => true,
 			storage: {
@@ -151,17 +154,22 @@ it("recognizes PowerShell observations and refuses script effects as bounded rec
 		{ calibrationPort: createVerificationCalibrationLoop(() => store) },
 	);
 	verification.require("peer_review", ["Check a changed invariant"]);
+	const invoke = vi.fn(async () => ({ content: [], details: {} }));
 	for (const action of ["status", "evidence", "uncertainties", "resolve_uncertainty"]) {
-		await verification.checkOperation({ tool: SYSTEM_ONE_TOOL_NAME, args: { action }, cwd: process.cwd() });
+		await verification.executeOperation({ tool: SYSTEM_ONE_TOOL_NAME, args: { action }, cwd: process.cwd() }, invoke);
 	}
-	await verification.checkOperation({
-		tool: "powershell",
-		args: { command: "Get-Content README.md" },
-		cwd: process.cwd(),
-	});
+	await verification.executeOperation(
+		{
+			tool: "powershell",
+			args: { command: "Get-Content README.md" },
+			cwd: process.cwd(),
+		},
+		invoke,
+	);
 	await expect(
-		verification.checkOperation({ tool: "bash", args: { command: "git push" }, cwd: process.cwd() }),
+		verification.executeOperation({ tool: "bash", args: { command: "git push" }, cwd: process.cwd() }, invoke),
 	).rejects.toThrow();
+	expect(invoke).toHaveBeenCalledTimes(5);
 	expect(judge).not.toHaveBeenCalled();
 	expect(store.listGroundedObservations()).toMatchObject([
 		{ decision: "deterministic_hold", expectedAllow: false, probabilities: [] },
@@ -486,6 +494,32 @@ it("holds live reload until the foreground is cold and drops a changed session g
 	});
 });
 
+it("records only host-named verification questions, declared choices and usable probabilities", () => {
+	const choice = { type: "choice" as const, instructions: "Check the proof.", criteria: { refutes: "Direct check" } };
+	expect(
+		verificationEvaluationReasons(
+			{
+				verified: { type: "boolean", instructions: "Resolved?" },
+				reproduction: choice,
+				recheck: choice,
+				missing: { type: "boolean", instructions: "Present?" },
+			},
+			{
+				verified: { noul: 0.929 },
+				reproduction: { choice: "refutes", confidence: 0.99, probabilities: { refutes: 0.7 } },
+				recheck: { choice: "unexpected response text" },
+				missing: { noul: Number.NaN },
+				unasked: { choice: "extra data" },
+			},
+		),
+	).toEqual([
+		"verified P=0.929",
+		"reproduction choice=refutes P=0.7",
+		"recheck missing or invalid choice",
+		"missing P=none",
+	]);
+});
+
 it("scopes previously judged proof to its candidate and reads legacy tokens", () => {
 	let snapshot: SemanticVerificationSnapshot | undefined;
 	const tracker = new SemanticVerificationObligationTracker({
@@ -519,7 +553,7 @@ it("scopes previously judged proof to its candidate and reads legacy tokens", ()
 					candidateAfter: candidateId,
 					succeeded: true,
 					tool: "repo_read",
-					args: {},
+					args: captureVerificationArguments({}),
 					output: "bounded host evidence",
 				}),
 			},
@@ -547,6 +581,7 @@ it("scopes previously judged proof to its candidate and reads legacy tokens", ()
 	const next = proof("next");
 	const nextPrepared = tracker.prepareResolution(next);
 	if (!nextPrepared.ready) throw new Error(nextPrepared.reason);
+	expect(nextPrepared.priorRejections).toBe(0);
 	expect(
 		tracker.resolve({
 			...next,

@@ -32,6 +32,7 @@ export function createSessionVerificationHost(
 	return {
 		storage: createSessionVerificationStorage(getManager),
 		getReceiverId,
+		getCandidateScope: (cwd) => locateCandidate(cwd).scope,
 		getCandidate: (operationCwd) => {
 			const where = locateCandidate(operationCwd);
 			return where.kind === "outcome" ? where : { id: captureCandidateSnapshot(where.scope).digest, ...where };
@@ -90,48 +91,18 @@ export function wrapToolWithVerification<TParameters extends TSchema, TDetails>(
 		async execute(callId, args, signal, onUpdate) {
 			const verification = getVerification();
 			if (!verification) return executor.execute(callId, args, signal, onUpdate);
-			const input = structuredClone(args);
-			const invocationCwd = context?.cwd ?? getCwd();
-			const invocationReceiverId = options?.receiverId ?? context?.sessionId;
-			const link = await verification.checkOperation(
+			return verification.executeOperation(
 				{
 					tool: tool.name,
-					args: input,
-					cwd: invocationCwd,
+					args,
+					cwd: context?.cwd ?? getCwd(),
 					readOnly: tool.readOnly === true,
 					nativeTool: options?.nativeTool === true,
-					receiverId: invocationReceiverId,
+					receiverId: options?.receiverId ?? context?.sessionId,
 				},
+				(input) => executor.execute(callId, input, signal, onUpdate),
 				signal,
 			);
-			signal?.throwIfAborted();
-			const receiptCallId = await verification.beginCall(
-				invocationReceiverId,
-				tool.name,
-				invocationCwd,
-				link,
-				input,
-			);
-			try {
-				const result = await executor.execute(callId, input, signal, onUpdate);
-				await verification.finishCall({
-					callId: receiptCallId,
-					tool: tool.name,
-					args: input,
-					output: result,
-					succeeded: result.isError !== true && signal?.aborted !== true,
-				});
-				return result;
-			} catch (error) {
-				await verification.finishCall({
-					callId: receiptCallId,
-					tool: tool.name,
-					args: input,
-					output: { error: error instanceof Error ? error.message : String(error) },
-					succeeded: false,
-				});
-				throw error;
-			}
 		},
 	}));
 }

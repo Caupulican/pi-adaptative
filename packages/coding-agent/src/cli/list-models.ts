@@ -3,9 +3,9 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
-import { fuzzyFilter } from "@caupulican/pi-tui";
 import chalk from "chalk";
 import { formatNoModelsAvailableMessage } from "../core/auth-guidance.ts";
+import { createModelSearch } from "../presentation/model-catalog.ts";
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface ListModelsModelSource {
@@ -44,23 +44,13 @@ export async function listModels(modelRegistry: ListModelsModelSource, searchPat
 		return;
 	}
 
-	// Apply fuzzy filter if search pattern provided
-	let filteredModels: Model<Api>[] = models;
-	if (searchPattern) {
-		filteredModels = fuzzyFilter(models, searchPattern, (m) => `${m.provider} ${m.id}`);
-	}
+	const searchModels = createModelSearch();
+	const filteredModels = searchModels(models, searchPattern);
 
 	if (filteredModels.length === 0) {
 		console.log(`No models matching "${searchPattern}"`);
 		return;
 	}
-
-	// Sort by provider, then by model id
-	filteredModels.sort((a, b) => {
-		const providerCmp = a.provider.localeCompare(b.provider);
-		if (providerCmp !== 0) return providerCmp;
-		return a.id.localeCompare(b.id);
-	});
 
 	// Calculate column widths
 	const rows = filteredModels.map((m) => ({

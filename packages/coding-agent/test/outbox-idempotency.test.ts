@@ -5177,6 +5177,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			expect(h.seenPromptBatches).toEqual([["initial request", "live approval 3"]]);
 			expect(h.pendingQueue.snapshot().followUp).toEqual([]);
 			expect(h.agent.refusedQueuedInputCount()).toBe(2);
+			expect(h.agent.queuedInputProgress).toBe(3);
 		} finally {
 			if (holdLease) h.fg.releaseSubmission(holdLease);
 			h.dispose();

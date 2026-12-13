@@ -127,6 +127,28 @@ it("never clears a later draft or a replacement editor when a command finishes",
 	}
 });
 
+it.each([true, false])("orders /model completions by version across providers (scoped %s)", async (scoped) => {
+	const models = [
+		{ provider: "local", id: "qwen3.5-397b" },
+		{ provider: "gateway", id: "qwen/qwen3.8-27b" },
+		{ provider: "local", id: "qwen3.7-max" },
+	];
+	const provider = createBaseAutocompleteProvider({
+		sessionManager: { getCwd: () => process.cwd() },
+		session: { promptTemplates: [], scopedModels: scoped ? models.map((model) => ({ model })) : [] },
+		settingsManager: { getEnableSkillCommands: () => false },
+		extensionRunner: { getRegisteredCommands: () => [] },
+		modelRegistry: { getAvailable: () => (scoped ? [] : models) },
+	} as unknown as AutocompleteProviderHost);
+	const line = "/model qwen";
+	const result = await provider.getSuggestions([line], 0, line.length, { signal: new AbortController().signal });
+	expect(result?.items.map((item) => item.value)).toEqual([
+		"gateway/qwen/qwen3.8-27b",
+		"local/qwen3.7-max",
+		"local/qwen3.5-397b",
+	]);
+});
+
 it("offers each callable extension alias and the built-in once alongside the active skills", async () => {
 	const provider = createBaseAutocompleteProvider({
 		sessionManager: { getCwd: () => process.cwd() },

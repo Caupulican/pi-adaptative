@@ -1,6 +1,19 @@
 # Subscription client compatibility
 
-Pi packages these reviewed installed client identities:
+A native CLI update does not change Pi's login adapters or its packaged client versions.
+The OAuth registry and the packaged version sources are separate:
+
+| Client | Pi provider ID | Packaged version source |
+| --- | --- | --- |
+| Claude Code | `anthropic` | [Claude configuration](../packages/ai/src/providers/anthropic-client-config.generated.ts) |
+| Antigravity CLI | `google-antigravity` | [Antigravity configuration](../packages/ai/src/providers/antigravity-client-config.generated.ts) |
+| Grok CLI | `xai` | [xAI configuration](../packages/ai/src/providers/xai-client-config.generated.ts) |
+| Command Code | `command-code` | [Command Code request adapter](../packages/ai/src/providers/command-code-request.ts) |
+
+See the [login registry](../packages/ai/src/utils/oauth/index.ts) for the adapters and
+[provider guide](../packages/coding-agent/docs/providers.md#subscriptions) for checking local sign-in state.
+
+## Historical review snapshots (November 30 and December 6)
 
 | Client | Version | SHA-256 |
 | --- | --- | --- |
@@ -9,7 +22,7 @@ Pi packages these reviewed installed client identities:
 | Grok CLI | 1.0.96 | `1b4b99dd057eed06065988c046f3045bb3da27f698cc9a2e5d1f934b08f5ea1f` |
 | Command Code | 1.95.0 | `ea02a8a61c543d968ae2873fab53ee20f16d123b735d9cd312c7b43b6e9fa623` |
 
-The November 30 and December 6 reviews cover Linux x86-64 executables and Command Code’s shipped
+These reviews cover Linux x86-64 executables and Command Code’s shipped
 `dist/cli.mjs` bundle. BinaryAnalysis holds each digest and its REA or source comparison
 under the corresponding case.
 

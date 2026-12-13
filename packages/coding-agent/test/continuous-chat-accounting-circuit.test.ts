@@ -10,8 +10,10 @@ import {
 	ContinuousChatCompactionCoordinator,
 } from "../src/core/memory/continuous-chat-compaction.ts";
 import { ContinuousChatCompactionAdapter } from "../src/core/memory/continuous-chat-compaction-adapter.ts";
+import { ContinuousChatRuntime } from "../src/core/memory/continuous-chat-runtime.ts";
 import { validateContinuousChatSummaryModel } from "../src/core/memory/continuous-chat-settings.ts";
 import { ContinuousChatSpendMeter } from "../src/core/memory/continuous-chat-spend.ts";
+import { ContinuousChatStore } from "../src/core/memory/continuous-chat-store.ts";
 import type { TimerPort } from "../src/core/util/timer-port.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
 
@@ -196,6 +198,7 @@ function setup(fs?: FaultableFs) {
 	};
 	return {
 		adapter,
+		directory,
 		journal,
 		refuseIdentity: (value: boolean) => {
 			refuseIdentity = value;
@@ -271,6 +274,7 @@ describe("continuous chat response accounting circuit", () => {
 			}>;
 			expect(reserved).toHaveLength(1);
 			expect(reserved[0]!.status).toBe("reserved");
+			expect(h.adapter.dispatchHold()?.reasons).toEqual(["in-flight"]);
 			h.switchSession("session-b");
 			const second = h.start();
 			if (outcome === "pending acknowledgement") h.refuseAck();
@@ -280,6 +284,14 @@ describe("continuous chat response accounting circuit", () => {
 			} else {
 				h.settle(0, { ...measured, cost: { ...measured.cost, total: outcome === "cap" ? 10 : 0.25 } });
 				await expect(second).resolves.toBe("summary");
+			}
+			if (outcome === "cap") {
+				h.switchSession("session-a");
+				expect(h.adapter.dispatchHold()).toMatchObject({
+					reasons: ["spend", "in-flight"],
+					message: expect.stringContaining("daily limit"),
+				});
+				h.switchSession("session-b");
 			}
 			h.releasePaused();
 			if (outcome === "healthy") {
@@ -347,6 +359,41 @@ describe("continuous chat response accounting circuit", () => {
 		await expect(h.start()).rejects.toBeInstanceOf(ContinuousChatAccountingHold);
 		expect(h.retained).toHaveLength(0);
 		expect(h.unresolved).toHaveLength(0);
+	});
+
+	it("rechecks queued work on completion without warning or advancing the live request's alarm", async () => {
+		const h = setup();
+		const warn = vi.fn();
+		const runtime = await ContinuousChatRuntime.open({
+			store: new ContinuousChatStore({ agentDir: h.directory, projectKey: "0123456789abcdef" }),
+			port: h.adapter,
+			timers: h.timers,
+			prefixHead: () => prefix,
+			warn,
+		});
+		const input = { kind: "user", date: "2026-11-19T15:37:50.000Z", text: "A".repeat(4096) } as const;
+		let settled = 0;
+		try {
+			await runtime.append({ ...input, sourceKey: "first" });
+			runtime.start();
+			await vi.waitFor(() => expect(h.ticketCount()).toBe(1));
+			await runtime.append({ ...input, sourceKey: "second" });
+			await vi.waitFor(() => expect(h.pendingTimers()).toBe(1));
+			expect(h.adapter.dispatchHold()?.reasons).toEqual(["in-flight"]);
+			expect(h.ticketCount()).toBe(1);
+			expect(warn).not.toHaveBeenCalled();
+			h.settle(settled++, measured);
+			await vi.waitFor(() => expect(h.ticketCount()).toBe(2));
+			expect(warn).not.toHaveBeenCalled();
+			h.settle(settled++, missing);
+			await vi.waitFor(() =>
+				expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ reasons: ["accounting"] })),
+			);
+		} finally {
+			const stopped = runtime.stop();
+			while (settled < h.ticketCount()) h.settle(settled++, measured);
+			await stopped;
+		}
 	});
 
 	it("holds a backlog, admits one half-open request, and only releases it after measured retention", async () => {
@@ -469,7 +516,9 @@ describe("continuous chat response accounting circuit", () => {
 		await expect(h.start()).rejects.toBeInstanceOf(ContinuousChatAccountingHold);
 		expect(h.adapter.dispatchHold()).toBeDefined();
 		h.refuseLease(false);
-		h.advance(120_000);
+		h.advance(118_000);
+		expect(h.adapter.dispatchHold()).toMatchObject({ reasons: ["accounting"], retryInMs: 2_000 });
+		h.advance(2_000);
 		h.refuseRequest(true);
 		await expect(h.start()).rejects.toBeInstanceOf(ContinuousChatAccountingHold);
 		expect(h.adapter.dispatchHold()).toBeDefined();

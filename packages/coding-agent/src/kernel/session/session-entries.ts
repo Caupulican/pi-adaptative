@@ -7,6 +7,7 @@ import type { WorkerControlRecord } from "../worker-control-stamp.ts";
 export const GOAL_STATE_CUSTOM_TYPE = "goal_state";
 export const GOAL_OWNER_CORRECTION_CUSTOM_TYPE = "goal_owner_correction";
 export const QUEUED_INPUT_CUSTOM_TYPE = "queued_owner_input";
+export const COMPACTION_PREPARED_CUSTOM_TYPE = "compaction_prepared";
 
 export interface SessionEntryBase {
 	type: string;

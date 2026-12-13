@@ -5,6 +5,10 @@ export const PEER_REVIEW_EVIDENCE_SOURCE = "peer_review_evidence";
 
 export const peerReportId = (key: string): string => `peer_review:${key}`;
 
+/** A report disposition records the lead's decision separately from receipt-based validation. */
+export const PEER_DISPOSITION_GUIDANCE =
+	'After investigating every item, the root may use peer {action:"acknowledge", acknowledgement:{reviewKey,evidence}} for the whole report. Use reviews[].key from peer status and concrete evidence. This is root_decision_only and grants no validation.';
+
 /** Formats one peer finding or evidence gap into its canonical verification obligation reason string. */
 export function peerFindingReason(finding: { summary: string; requiredCheck: string; evidence: string }): string {
 	return `${finding.summary}: ${finding.requiredCheck}. Evidence: ${finding.evidence}`;

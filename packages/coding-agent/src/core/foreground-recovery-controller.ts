@@ -49,6 +49,11 @@ type ForegroundRecoveryEvent =
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
 	| WaitStatusEvent;
 
+type ForegroundRoundDecision =
+	| { kind: "recover" | "runtime" | "unauthorized" }
+	| { kind: "ordinary"; message: AgentMessage }
+	| { kind: "stop"; reason?: "runtime" | "usage" };
+
 const foregroundSubmissionLeaseMarker: unique symbol = Symbol("foregroundSubmissionLease");
 
 /** Identity-bound authority to prepare and execute one logical foreground submission. */
@@ -1017,6 +1022,38 @@ export class ForegroundRecoveryController {
 				!unauthorized() && !this.deps.agent.hasQueuedMessages() && !this.input?.hasHandableInput();
 			let goalLoopRounds = 1;
 			const atRoundCap = (): boolean => maxGoalLoopRounds !== 0 && goalLoopRounds >= maxGoalLoopRounds;
+			const decideNextRound = async (lease: ForegroundSubmissionLease): Promise<ForegroundRoundDecision> => {
+				const failed = this.lastAssistantMessage?.stopReason === "error" && !signal?.aborted;
+				// Failure recovery has priority over a runtime update. Other turns settle the runtime first.
+				if (!failed) {
+					const update = await this.settleRuntimeUpdate(lease, signal);
+					if (update === "stop") return { kind: "stop", reason: "runtime" };
+					if (update === "continue") return { kind: "runtime" };
+				} else if (atRoundCap()) {
+					this.finishRetry(false, this.lastAssistantMessage?.errorMessage);
+					this.lastAssistantMessage = undefined;
+					await this.settleRuntimeUpdate(lease, signal);
+					return { kind: "stop" };
+				}
+				if (failed ? cancelUnauthorized() : unauthorized()) return { kind: "unauthorized" };
+				const answer = this.lastAssistantMessage;
+				const recovery = atRoundCap() ? "end" : await this.handlePostAgentRun();
+				if (recovery === "recover") return { kind: "recover" };
+				if (failed) await this.settleRuntimeUpdate(lease, signal);
+				if (recovery === "usage_limit_stop") return { kind: "stop", reason: "usage" };
+				if (failed) return { kind: "stop" };
+				const next = await reviewForegroundStop(
+					this.deps.ordinaryWork,
+					this.turnOrigin,
+					ownerOpening,
+					answer,
+					signal,
+					atRoundCap(),
+					available,
+					(message) => this.deps.emit({ type: "warning", message }),
+				);
+				return next ? { kind: "ordinary", message: next } : { kind: "stop" };
+			};
 			let stoppedReason: "runtime" | "usage" | undefined;
 			this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
 			this.activeRunAuthorized = isAuthorized;
@@ -1032,71 +1069,29 @@ export class ForegroundRecoveryController {
 				if (mode !== "committed" && !this.deps.agent.state.errorMessage) onDispatched?.();
 			}
 			while (!this.deps.hasPendingCompactionHandoff?.()) {
-				const failed = this.lastAssistantMessage?.stopReason === "error" && !signal?.aborted;
-				if (failed) {
-					if (atRoundCap()) {
-						this.finishRetry(false, this.lastAssistantMessage?.errorMessage);
-						this.lastAssistantMessage = undefined;
-						await this.settleRuntimeUpdate(lease, signal);
-						break;
-					}
-					if (cancelUnauthorized()) {
-						if (this.isClosing(signal)) return;
-						break;
-					}
-					const recovery = await this.handlePostAgentRun();
-					if (recovery !== "recover") {
-						if (recovery === "usage_limit_stop") stoppedReason = "usage";
-						await this.settleRuntimeUpdate(lease, signal);
-						break;
-					}
-					goalLoopRounds++;
-				} else {
-					const update = await this.settleRuntimeUpdate(lease, signal);
-					if (update === "stop") {
-						stoppedReason = "runtime";
-						break;
-					}
-					if (update !== "continue") {
-						if (unauthorized()) {
-							if (this.isClosing(signal)) return;
-							break;
-						}
-						const answer = this.lastAssistantMessage;
-						const recovery = atRoundCap() ? "end" : await this.handlePostAgentRun();
-						if (recovery !== "recover") {
-							if (recovery === "usage_limit_stop") stoppedReason = "usage";
-							const next =
-								recovery === "end" &&
-								(await reviewForegroundStop(
-									this.deps.ordinaryWork,
-									this.turnOrigin,
-									ownerOpening,
-									answer,
-									signal,
-									atRoundCap(),
-									available,
-									(message) => this.deps.emit({ type: "warning", message }),
-								));
-							if (next && !atRoundCap() && available()) {
-								goalLoopRounds++;
-								this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
-								this.lastAssistantMessage = undefined;
-								await this.deps.agent.continueWith(next);
-								continue;
-							}
-							break;
-						}
-						goalLoopRounds++;
-					}
+				const next = await decideNextRound(lease);
+				if (next.kind === "stop") {
+					stoppedReason = next.reason;
+					break;
 				}
-				// Guard every recovery round after backoff/compaction waits before calling continue().
-				if (cancelUnauthorized()) {
+				if (next.kind === "unauthorized") {
 					if (this.isClosing(signal)) return;
 					break;
 				}
+				if (this.deps.hasPendingCompactionHandoff?.()) break;
+				// Recheck the authority and queue after every awaited decision, just before dispatch.
+				if (next.kind === "ordinary") {
+					if (atRoundCap() || !available()) break;
+				} else if (cancelUnauthorized()) {
+					if (this.isClosing(signal)) return;
+					break;
+				}
+				if (next.kind !== "runtime") goalLoopRounds++;
 				this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
-				await this.deps.agent.continue();
+				if (next.kind === "ordinary") {
+					this.lastAssistantMessage = undefined;
+					await this.deps.agent.continueWith(next.message);
+				} else await this.deps.agent.continue();
 			}
 			// Clear open retry windows before any stranded delivery round runs.
 			this.recoveryRoundSignal = undefined;
@@ -1162,35 +1157,25 @@ export class ForegroundRecoveryController {
 		return signal?.aborted === true || this.shutdownReason !== undefined;
 	}
 
-	/** Messages that entered the transcript as input (user or custom), the measure of queue delivery. */
-	private countInputMessages(): number {
-		let count = this.deps.agent.refusedQueuedInputCount?.() ?? 0;
-		for (const message of this.deps.agent.state.messages)
-			if (message.role === "user" || message.role === "custom") count++;
-		return count;
-	}
-
 	/** Drain admitted input until delivery stalls, cancellation holds it, or a saved handoff claims the next round. */
 	private async deliverStrandedInput(signal?: AbortSignal, mayContinue?: () => boolean): Promise<void> {
+		const { agent } = this.deps;
 		try {
 			while (
-				this.deps.agent.hasQueuedMessages() &&
+				agent.hasQueuedMessages() &&
 				!this.isClosing(signal) &&
 				!this.deps.hasPendingCompactionHandoff?.() &&
-				(mayContinue?.() !== false || this.deps.agent.state.messages.at(-1)?.role === "assistant")
+				(mayContinue?.() !== false || agent.state.messages.at(-1)?.role === "assistant")
 			) {
-				const before = this.countInputMessages();
-				await this.deps.agent.continue();
-				if (this.countInputMessages() === before) break;
+				const before = agent.queuedInputProgress;
+				await agent.continue();
+				if (agent.queuedInputProgress === before) break;
 			}
 		} finally {
 			// The run's last queue check: from here it consumes nothing, so later input waits for the next run instead.
 			this.setConsumingRun(false);
 			// A scheduled handoff is the next consumer of admitted input. Cancellation still holds that input for its owner.
-			if (
-				this.deps.agent.hasQueuedMessages() &&
-				(this.isClosing(signal) || !this.deps.hasPendingCompactionHandoff?.())
-			)
+			if (agent.hasQueuedMessages() && (this.isClosing(signal) || !this.deps.hasPendingCompactionHandoff?.()))
 				this.deps.holdUndeliveredQueue?.();
 		}
 	}

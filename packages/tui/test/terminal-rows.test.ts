@@ -587,6 +587,28 @@ function createCaptureTerminal(writes: string[], rows = 10): Terminal {
 	};
 }
 
+it("prioritizes matching items while preserving relevance for ties and the original list on clear", () => {
+	const items = ["first match", "match", "absent"].map((value) => ({ value, label: value }));
+	const list = new SelectList(items, 3, {
+		selectedPrefix: String,
+		selectedText: String,
+		description: String,
+		scrollInfo: String,
+		noMatch: String,
+	});
+	list.setFilter("match");
+	expect(list.getSelectedItem()).toBe(items[1]);
+	list.compareMatches = (a, b) => a.value.localeCompare(b.value);
+	list.setFilter("match");
+	expect(list.getSelectedItem()).toBe(items[0]);
+	expect(list.render(50)).toHaveLength(2);
+	list.compareMatches = () => 0;
+	list.setFilter("match");
+	expect(list.getSelectedItem()).toBe(items[1]);
+	list.setFilter("");
+	expect(list.getSelectedItem()).toBe(items[0]);
+});
+
 it("pads selected commands once with or without a description column", () => {
 	const selectedText = vi.fn((text: string) => text);
 	const list = new SelectList([{ value: "x", label: "界", description: "details" }], 1, {

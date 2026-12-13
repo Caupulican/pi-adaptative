@@ -62,7 +62,7 @@ import {
 	quotaSelectionExpiresAt,
 	selectQuotaWindows,
 } from "./components/usage-window-status.ts";
-import { WorkbenchComponent } from "./components/workbench.ts";
+import { WorkbenchComponent, type WorkbenchOptions } from "./components/workbench.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
 import { WorkbenchController } from "./workbench-controller.ts";
 import type { WorkbenchHistoryPager } from "./workbench-history-pager.ts";
@@ -118,10 +118,7 @@ export interface InteractiveLayoutPort {
 	history?: WorkbenchHistoryPager;
 	/** Invalidate cached non-root chat containers */
 	onInvalidateCachedConversations?: () => void;
-	/** The header's conversation name (e.g. the live bot or team); absent shows the catalogue's word for it. */
-	getConversationTitle?: () => string;
-	/** Label of the header chip that opens the Bot & Team chat switcher; absent hides the chip. */
-	getSwitchChatChip?: () => string | undefined;
+	getConversationHeader?: WorkbenchOptions["conversationHeader"];
 	/** Opens the Bot & Team chat switcher from the header chip. */
 	onSwitchChat?: () => void;
 	/** The Chats & Teams roster for the left pane; absent, the pane offers only the Graph. */
@@ -832,8 +829,7 @@ export class InteractiveLayout {
 			operatorStatus,
 			brand: APP_NAME,
 			title: () => port.getSessionManager().getSessionName() || path.basename(port.getSessionManager().getCwd()),
-			conversationTitle: () => port.getConversationTitle?.() ?? interfaceText().panes.conversation,
-			switchChatChip: () => port.getSwitchChatChip?.(),
+			conversationHeader: port.getConversationHeader,
 			chatRoster: () => this.rosterProjection?.read(),
 			autoFoldEmptyChats: true,
 			branch: () => port.footerDataProvider.getGitBranch(),

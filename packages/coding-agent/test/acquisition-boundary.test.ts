@@ -116,6 +116,22 @@ def load_config(path):
 		).toBeUndefined();
 	});
 
+	it("separates literal CLI version queries from npm inspection without clearing unknown programs or installs", () => {
+		const versions = 'for tool in alpha beta; do echo $tool; "$tool" --version </dev/null 2>&1 | head -4; done';
+		const classify = (command: string) => classifyAcquisition("bash", { command });
+		expect(classify(`${versions}; npm prefix -g; node --version`)).toBeUndefined();
+		expect(classify(`${versions}; npm install -g ./pkg`)?.reasons).toContain("package_install");
+		for (const dynamic of [
+			versions.replace("alpha beta", '"$tools"'),
+			versions.replace('"$tool"', '"$other"'),
+			versions.replace("--version", "install pkg"),
+			versions.replace("echo $tool", 'tool="$other"'),
+			versions.replace("--version", "--version $(npm install pkg)"),
+		]) {
+			expect(classify(`${dynamic}; npm prefix -g`)?.isAcquisition).toBe(true);
+		}
+	});
+
 	it("keeps unresolved acquisition, sudo/doas, and curl|sh flagged", () => {
 		const dynamicSudo = classifyAcquisition("bash", { command: 'sudo "$cmd" --install' });
 		expect(dynamicSudo?.isAcquisition).toBe(true);

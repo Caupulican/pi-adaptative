@@ -9,7 +9,13 @@ import {
 	SettingsSelectorComponent,
 } from "../src/modes/interactive/components/settings-selector.ts";
 import { screenText } from "../src/modes/interactive/components/settings-submenu-primitives.ts";
-import { type SettingsSelectorHost, showSettingsSelector } from "../src/modes/interactive/settings-selector-flow.ts";
+import { modelPickerOptions } from "../src/modes/interactive/model-picker-options.ts";
+import { routerCalibration } from "../src/modes/interactive/model-router-setup-commands.ts";
+import {
+	buildModelRouterPoolView,
+	type SettingsSelectorHost,
+	showSettingsSelector,
+} from "../src/modes/interactive/settings-selector-flow.ts";
 import { unverifiedModelWarning } from "../src/modes/interactive/unverified-model-warning.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
@@ -172,7 +178,7 @@ const initial: ModelRouterSettings = {
 	executorThinking: "high",
 };
 
-function openRouter() {
+function openRouter(overrides: Partial<SettingsConfig> = {}) {
 	const save = vi.fn<SettingsCallbacks["onModelRouterChange"]>();
 	const config: Partial<SettingsConfig> = {
 		initialItemId: "model-router",
@@ -185,6 +191,7 @@ function openRouter() {
 		})),
 		resolveModelThinkingLevels: (model) =>
 			model === "fixture/unknown" ? undefined : model === "fixture/low" ? ["low"] : ["low", "high"],
+		...overrides,
 	};
 	const callbacks: Partial<SettingsCallbacks> = { onModelRouterChange: save };
 	const list = new SettingsSelectorComponent(
@@ -201,6 +208,50 @@ function openRouter() {
 	const row = (label: string) => lines().find((line) => line.includes(label));
 	return { save, press, moveDown, lines, row };
 }
+
+it("keeps newer versions above the active favorite in peer choices and router searches", () => {
+	const models = ["gpt-6.3-astra", "gpt-6.10-astra"].map((id) => ({ provider: "fixture", id }));
+	const registry = {
+		refresh: vi.fn(),
+		getAvailable: () => models,
+		getProviderDisplayName: (provider: string) => provider,
+		hasConfiguredAuth: () => true,
+		isUsingSubscription: () => true,
+		authStorage: { get: () => ({ type: "oauth" }) },
+	} as unknown as Parameters<typeof modelPickerOptions>[0];
+	const older = "fixture/gpt-6.3-astra";
+	const newer = "fixture/gpt-6.10-astra";
+	const peer = modelPickerOptions(registry, undefined, { enabled: true, model: older });
+	expect(peer.items.map((item) => item.value)).toEqual([newer, older]);
+	const { items } = modelPickerOptions(registry, registry.getAvailable()[0]);
+	expect(items.map((item) => item.value)).toEqual([newer, older]);
+	const lane = { succeeded: 1, total: 1 };
+	const host = {
+		modelRegistry: registry,
+		settingsManager: { getModelFavorites: () => [{ provider: "fixture", modelId: "gpt-6.3-astra" }] },
+		session: {
+			getRouterCandidatePool: () => ({ customized: true, source: "models_selector", models }),
+			getStoredFitnessReports: () => [
+				{ model: newer, at: new Date().toISOString(), report: { research: lane, worker: lane, toolCall: lane } },
+			],
+			getToolProbeRecord: () => undefined,
+		},
+	} as unknown as Parameters<typeof buildModelRouterPoolView>[0];
+	const modelRouterPool = buildModelRouterPoolView(host);
+	expect(modelRouterPool.refs).toEqual([newer, older]);
+	expect(modelRouterPool.calibration[0]).toContain(newer);
+	expect(routerCalibration(host).executionRows.map((row) => row.ref)).toEqual([older, newer]);
+	const pending = routerCalibration(host, true);
+	expect(pending.rows.map((row) => row.ref)).toEqual([older]);
+	expect(pending.executionRows).toEqual(pending.rows);
+	expect(models[0]?.id).toBe("gpt-6.3-astra");
+	const { save, moveDown, press, row } = openRouter({ autoLearnModelOptions: items, modelRouterPool });
+	moveDown(5);
+	press(enter);
+	expect(row(older)).toContain(screenText().modelPicker.favoriteMark);
+	press(..."astra", enter);
+	expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cheapModel: newer }), "project");
+});
 
 it("changes the router destination without writing or carrying project effort into global edits", () => {
 	const { save, press } = openRouter();

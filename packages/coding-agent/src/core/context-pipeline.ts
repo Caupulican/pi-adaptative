@@ -24,17 +24,11 @@
 
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model, Usage } from "@caupulican/pi-ai";
-import {
-	calculateContextTokens,
-	createApplicableAssistantUsageFinder,
-	estimateTokens,
-	getApplicableAssistantUsageInfo,
-	getEffectiveContextWindow,
-} from "../kernel/compaction/compaction.ts";
+import { getEffectiveContextWindow } from "../kernel/compaction/compaction.ts";
+import { MessageTokenTotals } from "../kernel/compaction/message-tokens.ts";
 import { TokenBudget } from "../kernel/compaction/token-budget.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
-import { messageContentRevision } from "../kernel/message-revision.ts";
 import { PrefixFold } from "../kernel/prefix-fold.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
@@ -42,6 +36,7 @@ import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import type { EdgeGrantView } from "./autonomy/edge-policy.ts";
 import {
+	coldInputPrice,
 	priceSentPrefixRewrite,
 	resolveEffectiveModelPricing,
 	type SentPrefixRewriteVerdict,
@@ -158,48 +153,6 @@ export interface ContextPolicyLane {
 	readonly previews: AcceptedPromptPreviews;
 }
 
-/** Token counts depend on the individual message, regardless of its branch or position. */
-type TokenMemo = WeakMap<AgentMessage, { revision: number; tokens: number }>;
-
-interface ContextTokenEstimate {
-	tokens: number;
-	usageTokens: number;
-	trailingTokens: number;
-	lastUsageIndex: number | null;
-}
-
-/** Use the canonical usage anchor and reuse estimates for messages whose published contents still match. */
-function estimateContextTokensMemoized(
-	messages: AgentMessage[],
-	memo?: TokenMemo,
-	findUsage: (
-		messages: readonly AgentMessage[],
-	) => ReturnType<typeof getApplicableAssistantUsageInfo> = getApplicableAssistantUsageInfo,
-): ContextTokenEstimate {
-	const tokensFor = (message: AgentMessage): number => {
-		const cached = memo?.get(message);
-		const revision = messageContentRevision(message);
-		if (cached?.revision === revision) return cached.tokens;
-		const tokens = estimateTokens(message);
-		memo?.set(message, { revision, tokens });
-		return tokens;
-	};
-
-	const usageInfo = findUsage(messages);
-	let result: ContextTokenEstimate;
-	if (!usageInfo) {
-		let estimated = 0;
-		for (const message of messages) estimated += tokensFor(message);
-		result = { tokens: estimated, usageTokens: 0, trailingTokens: estimated, lastUsageIndex: null };
-	} else {
-		const usageTokens = calculateContextTokens(usageInfo.usage);
-		let trailingTokens = 0;
-		for (let i = usageInfo.index + 1; i < messages.length; i++) trailingTokens += tokensFor(messages[i]);
-		result = { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex: usageInfo.index };
-	}
-	return result;
-}
-
 /** A non-foreground lane a history is packed for (see `ContextPipeline.applyContextGc`). */
 export interface ContextGcLane {
 	readonly model: Model<Api>;
@@ -296,16 +249,12 @@ export class ContextPipeline {
 	private _latestPromptPolicyGcCorrelation: PromptPolicyGcCorrelationReport | undefined = undefined;
 	private _latestPromptEnforcementReport: PromptEnforcementReport | undefined = undefined;
 	private readonly _tokenBudget = new TokenBudget();
-	private _hasTokenBudgetAnchor = false;
-	private _tokenBudgetAnchorCompactionId: string | undefined = undefined;
-	private _lastTokenBudgetAnchorKey: string | undefined = undefined;
 	private readonly _sessionToolResultEntries = new SessionToolResultEntries();
 	private readonly _auditHistory = new ContextAuditHistory();
 	private _acceptedPromptPreviews = new AcceptedPromptPreviews();
 	/** Each worker conversation's own context-policy lane, keyed like its path aliases. */
 	private readonly _workerContextPolicyLanes = new Map<string, ContextPolicyLane>();
-	private readonly _usageFinder = createApplicableAssistantUsageFinder();
-	private readonly _tokenMemo: TokenMemo = new WeakMap();
+	private readonly _messageTokens = new MessageTokenTotals();
 	private readonly _coveredChars = new PrefixFold<AgentMessage, { count: number }>(
 		() => ({ count: 0 }),
 		(sum, message) => {
@@ -1024,7 +973,11 @@ export class ContextPipeline {
 				if (committed) return;
 				committed = true;
 				result.commit();
-				logContextGcPass(messages, result.report, lane ? lane.conversation : "root");
+				logContextGcPass(
+					result.report,
+					lane ? lane.conversation : "root",
+					() => this._messageTokens.measure(messages).tokens,
+				);
 				for (const job of pendingCuration) this._brainCurator.enqueue({ kind: "stub_digest", ...job });
 				// Count digest serves on the REAL per-turn pass only, once per packed record that rendered one.
 				if (curationSettings.enabled) {
@@ -1096,13 +1049,8 @@ export class ContextPipeline {
 	): SentPrefixRewriteVerdict {
 		const model = lane ? lane.model : this.deps.getModel();
 		if (!model) return { admit: false, reason: "no model; the sent prefix stays as sent" };
-		const frameTokens = frame?.messages?.reduce((tokens, message) => tokens + estimateTokens(message), 0) ?? 0;
-		let turnTokens = 0;
-		let requests = 0;
-		for (const message of messages) {
-			turnTokens += estimateTokens(message);
-			if (message.role === "assistant") requests++;
-		}
+		const frameTokens = frame?.messages ? this._messageTokens.measure(frame.messages).tokens : 0;
+		const { tokens: turnTokens, requests } = this._messageTokens.measure(messages);
 		const trigger = lane ? lane.compactionTriggerTokens : this.deps.getCompactionTriggerTokens?.();
 		const currentTokens = frameTokens + turnTokens;
 		const growthPerRequest = requests > 0 ? turnTokens / requests : 0;
@@ -1127,7 +1075,7 @@ export class ContextPipeline {
 						? `learned from ${lineage?.lineages ?? 0} lineages`
 						: "the lineage's elapsed requests",
 			cacheReadUsdPerMillion: pricing?.cacheRead,
-			coldUsdPerMillion: pricing ? (pricing.cacheWrite > 0 ? pricing.cacheWrite : pricing.input) : undefined,
+			coldUsdPerMillion: pricing && coldInputPrice(pricing),
 		});
 	}
 
@@ -1150,31 +1098,18 @@ export class ContextPipeline {
 		const compactionEntry = this._latestCompactionScan.find(this.deps.getSessionManager()).checkpoint;
 		if (!compactionEntry || usageMessage.timestamp <= new Date(compactionEntry.timestamp).getTime()) return;
 
-		const estimate = this._estimateContextTokens(messages);
+		const estimate = this._messageTokens.estimateContext(messages);
 		if (estimate.lastUsageIndex === null || messages[estimate.lastUsageIndex] !== usageMessage) return;
 
 		const coveredChars = this._coveredChars.fold(messages, estimate.lastUsageIndex + 1).count;
-		if (estimate.usageTokens <= 0 || coveredChars <= 0) {
-			return;
-		}
-
-		const anchorKey = `${compactionEntry.id}:${usageMessage.timestamp}:${estimate.usageTokens}:${coveredChars}`;
-		if (anchorKey === this._lastTokenBudgetAnchorKey) {
-			return;
-		}
-
-		this._tokenBudget.anchor(estimate.usageTokens, coveredChars);
-		this._hasTokenBudgetAnchor = true;
-		this._tokenBudgetAnchorCompactionId = compactionEntry.id;
-		this._lastTokenBudgetAnchorKey = anchorKey;
-	}
-
-	private _estimateContextTokens(messages: AgentMessage[]): ContextTokenEstimate {
-		return estimateContextTokensMemoized(messages, this._tokenMemo, this._usageFinder);
+		this._tokenBudget.anchor(estimate.usageTokens, coveredChars, {
+			checkpointId: compactionEntry.id,
+			timestamp: usageMessage.timestamp,
+		});
 	}
 
 	estimateCurrentContextTokens(messages: AgentMessage[]): number {
-		const estimate = this._estimateContextTokens(messages);
+		const estimate = this._messageTokens.estimateContext(messages);
 		if (estimate.lastUsageIndex === null) {
 			return this._tokenBudget.estimateDelta(this._coveredChars.fold(messages).count);
 		}
@@ -1184,13 +1119,13 @@ export class ContextPipeline {
 		if (usageMessage?.role !== "assistant" || !compactionEntry) {
 			return estimate.tokens;
 		}
-		const usageTimestamp = (usageMessage as AssistantMessage).timestamp;
+		const usageTimestamp = usageMessage.timestamp;
 		const compactionTimestamp = new Date(compactionEntry.timestamp).getTime();
 		if (usageTimestamp <= compactionTimestamp) {
 			return this._tokenBudget.estimateDelta(this._coveredChars.fold(messages).count);
 		}
 
-		if (!this._hasTokenBudgetAnchor || this._tokenBudgetAnchorCompactionId !== compactionEntry.id) {
+		if (!this._tokenBudget.covers(compactionEntry.id, usageTimestamp, estimate.usageTokens)) {
 			return estimate.tokens;
 		}
 
@@ -1208,7 +1143,7 @@ const CONTEXT_GC_INFO_SHARE = 0.2;
  * and estimated tokens before and after. A stage that removes {@link CONTEXT_GC_INFO_SHARE} of the context is also an
  * info line. The stage tally and the context total are computed only when info is on.
  */
-function logContextGcPass(messages: readonly AgentMessage[], report: ContextGcReport, conversation: string): void {
+function logContextGcPass(report: ContextGcReport, conversation: string, getContextTokens: () => number): void {
 	const rewrite = report.sentPrefixRewrite;
 	if (rewrite) {
 		harnessLog.debug("context", "a sent-prefix rewrite was priced", () => ({
@@ -1229,7 +1164,7 @@ function logContextGcPass(messages: readonly AgentMessage[], report: ContextGcRe
 		stage.tokensAfter += record.packedTokens;
 		stages.set(record.reason, stage);
 	}
-	const contextTokens = messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+	const contextTokens = getContextTokens();
 	for (const [stage, totals] of stages) {
 		const line = { conversation, stage, ...totals, contextTokens };
 		harnessLog.debug("context", "context-gc packed a stage's items", line);

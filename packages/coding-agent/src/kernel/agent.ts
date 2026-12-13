@@ -316,6 +316,7 @@ export class Agent {
 	private listeners: readonly ((event: AgentEvent, signal: AbortSignal) => Promise<void> | void)[] = [];
 	private readonly steeringQueue: PendingMessageQueue;
 	private readonly followUpQueue: PendingMessageQueue;
+	private consumedQueuedInputs = 0;
 	private refusedQueuedInputs = 0;
 	private readonly startedQueuedInputs = new WeakSet<AgentMessage>();
 
@@ -589,6 +590,11 @@ export class Agent {
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+	}
+
+	/** Each drained occurrence advances once at start or refusal. Returning an unstarted batch does not. */
+	get queuedInputProgress(): number {
+		return this.consumedQueuedInputs;
 	}
 
 	/** Number of drained queued inputs terminally refused during admission instead of entering the transcript. */
@@ -951,7 +957,9 @@ export class Agent {
 	}
 
 	private settleQueuedInput(message: AgentMessage): boolean {
-		return this.steeringQueue.noteStarted(message) || this.followUpQueue.noteStarted(message);
+		if (!this.steeringQueue.noteStarted(message) && !this.followUpQueue.noteStarted(message)) return false;
+		this.consumedQueuedInputs++;
+		return true;
 	}
 
 	/**

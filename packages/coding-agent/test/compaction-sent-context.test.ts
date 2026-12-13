@@ -79,6 +79,50 @@ it.each([
 	},
 );
 
+it("checks one raw summarizer at a time and never skips readiness on the session model", async () => {
+	const auxiliary = { ...model, id: "auxiliary" };
+	const getApiKeyAndHeaders = vi.fn(async (candidate: Model<Api>) =>
+		candidate === auxiliary ? { ok: false } : { ok: true, model, providerAccountKey: "fixture" },
+	);
+	const ensureModelReady = vi.fn(async () => {
+		throw new Error("Model offline");
+	});
+	const support = new CompactionSupport({
+		isRawStream: () => true,
+		getModelRegistry: () => ({
+			getApiKeyAndHeaders,
+			canUseResolvedRequestAuth: (_candidate: unknown, auth: { ok: boolean }) => auth.ok,
+		}),
+		ensureModelReady,
+	} as unknown as CompactionSupportDeps);
+	await expect(support.resolveModelAndAuth(auxiliary, model)).resolves.toMatchObject({
+		model: auxiliary,
+		modelTier: "cheap",
+		failure: expect.stringContaining("authentication"),
+	});
+	expect(getApiKeyAndHeaders).toHaveBeenCalledExactlyOnceWith(auxiliary);
+	expect(ensureModelReady).not.toHaveBeenCalled();
+	await expect(support.resolveModelAndAuth(model, model)).resolves.toMatchObject({
+		modelTier: "session",
+		failure: expect.stringContaining("Model offline"),
+	});
+	expect(ensureModelReady).toHaveBeenCalledExactlyOnceWith(model);
+	expect(getApiKeyAndHeaders).toHaveBeenCalledTimes(2);
+});
+
+it("reports a throwing resolver's selected tier without retaining its exception text", async () => {
+	const support = new CompactionSupport({
+		isRawStream: () => false,
+		getRequestAuthResolver: () => async () => {
+			throw new Error("private provider detail");
+		},
+	} as unknown as CompactionSupportDeps);
+	const result = await support.resolveModelAndAuth({ ...model }, model);
+	expect(result.modelTier).toBe("session");
+	expect(result.failure).toContain("authentication");
+	expect(result.failure).not.toContain("private provider detail");
+});
+
 const prepare = (lastSent: LastSentRequest, liveMessages: AgentMessage[]) =>
 	sessionLaneSummarizerRequest({
 		compactionModel: model,

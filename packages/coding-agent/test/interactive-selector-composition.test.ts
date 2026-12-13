@@ -1,7 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { CURSOR_MARKER, getKeybindings, SettingsList, setKeybindings, type TUI } from "@caupulican/pi-tui";
-import { beforeAll, expect, it, vi } from "vitest";
+import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -98,14 +98,24 @@ it("declines a resource change by default and ignores a superseded selector", as
 	expect(done).toHaveBeenCalledOnce();
 });
 
-it("uses the live search when the model catalog finishes loading", async () => {
-	const models = ["axe", "azure"].map((id) => ({ provider: "ollama", id, name: id }) as Model<Api>);
+function pickerModel(id: string, provider = "ollama"): Model<Api> {
+	return { provider, id, name: id } as Model<Api>;
+}
+
+function useModelKeys(bindings = new KeybindingsManager()): void {
+	const previous = getKeybindings();
+	setKeybindings(bindings);
+	onTestFinished(() => setKeybindings(previous));
+}
+
+function modelPicker(models: Model<Api>[], favorites: Model<Api>[] = []) {
+	useModelKeys();
 	const select = vi.fn();
 	const rendered = Promise.withResolvers<void>();
 	const picker = new ModelSelectorComponent(
 		{ requestRender: rendered.resolve } as unknown as TUI,
 		models[0],
-		{ getModelFavorites: () => [], toggleModelFavorite: vi.fn() },
+		SettingsManager.inMemory({ modelFavorites: favorites.map(({ provider, id }) => ({ provider, modelId: id })) }),
 		{
 			refresh: vi.fn(),
 			getError: () => undefined,
@@ -120,12 +130,84 @@ it("uses the live search when the model catalog finishes loading", async () => {
 		select,
 		vi.fn(),
 	);
+	return { picker, models, select, rendered: rendered.promise };
+}
+
+it("uses the live search when the model catalog finishes loading", async () => {
+	const { picker, models, select, rendered } = modelPicker([pickerModel("axe"), pickerModel("azure")]);
 	picker.focused = true;
 	expect(picker.getSearchInput().focused).toBe(true);
 	picker.handleInput("z");
-	await rendered.promise;
+	await rendered;
 	picker.handleInput("\r");
 	expect(select).toHaveBeenCalledExactlyOnceWith(models[1]);
+});
+
+it("keeps the selected scope and latest matching favorite when loading finishes", async () => {
+	const models = ["gpt-5.6", "gpt-6.10", "gpt-6.3"].map((id) => pickerModel(id));
+	const { picker, select, rendered } = modelPicker(models, [models[0]!, models[2]!]);
+	picker.handleInput("\t");
+	for (const key of "gpt") picker.handleInput(key);
+	await rendered;
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(models[2]);
+});
+
+it("keeps newer releases above the active favorite through search and pin changes", async () => {
+	const models = ["gpt-5.6-sol", "gpt-6.3-astra", "gpt-6.10-sol", "gpt-6.3.1-astra"].map((id) => pickerModel(id));
+	const { picker, select, rendered } = modelPicker(models, models.slice(0, 3));
+	await rendered;
+	const rows = () => stripVTControlCharacters(picker.render(160).join("\n")).match(/gpt-[\d.]+-\w+/g);
+	const favorites = ["gpt-6.10-sol", "gpt-6.3-astra", "gpt-5.6-sol"];
+	// The detail line repeats the focused model below the list.
+	expect(rows()?.slice(0, 4)).toEqual(["gpt-6.10-sol", "gpt-6.3.1-astra", "gpt-6.3-astra", "gpt-5.6-sol"]);
+	picker.handleInput("\t");
+	expect(rows()?.slice(0, 3)).toEqual(favorites);
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(models[0]);
+	picker.handleInput("s");
+	expect(rows()?.slice(0, 3)).toEqual(favorites);
+	picker.handleInput("\x06");
+	expect(rows()?.slice(0, 2)).toEqual(["gpt-6.3-astra", "gpt-5.6-sol"]);
+});
+
+it("merges matching releases across providers without losing the selected model's identity", async () => {
+	const models = [
+		pickerModel("claude-opus-4-8", "anthropic"),
+		pickerModel("anthropic/claude-opus-5.5", "openrouter"),
+		pickerModel("claude-opus-5", "anthropic"),
+	];
+	const { picker, select, rendered } = modelPicker(models, [models[0]!]);
+	await rendered;
+	for (const key of "opus") picker.handleInput(key);
+	const rows = picker
+		.render(160)
+		.map(stripVTControlCharacters)
+		.filter((row) => row.includes("claude-opus-") && row.includes("["));
+	expect(rows).toHaveLength(3);
+	expect(rows[0]).toContain("anthropic/claude-opus-5.5 [openrouter");
+	expect(rows[1]).toContain("claude-opus-5 [anthropic");
+	expect(rows[2]).toContain("claude-opus-4-8 ✓ [anthropic");
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(models[1]);
+});
+
+it("searches across the saved subset and remaining catalog, then restores the custom order", () => {
+	const allModels = ["gpt-5.6", "gpt-6.3-astra", "gpt-6.10-astra"].map((id) => pickerModel(id));
+	const callbacks = { onChange: vi.fn(), onPersist: vi.fn(), onCancel: vi.fn() };
+	const automatic = new ScopedModelsSelectorComponent({ allModels, enabledModelIds: null }, callbacks);
+	for (const key of "astra") automatic.handleInput(key);
+	automatic.handleInput("\r");
+	expect(callbacks.onChange).toHaveBeenCalledExactlyOnceWith(["ollama/gpt-6.10-astra"]);
+	const enabledModelIds = ["ollama/gpt-5.6", "ollama/gpt-6.3-astra"];
+	const custom = new ScopedModelsSelectorComponent({ allModels, enabledModelIds }, callbacks);
+	custom.handleInput("\x1b[B");
+	for (const key of "astra") custom.handleInput(key);
+	custom.handleInput("\r");
+	expect(callbacks.onChange).toHaveBeenLastCalledWith([...enabledModelIds, "ollama/gpt-6.10-astra"]);
+	custom.handleInput("\x03");
+	custom.handleInput("\r");
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(["ollama/gpt-6.3-astra", "ollama/gpt-6.10-astra"]);
 });
 
 it.each(["keep", "clear", "switch"])(
@@ -166,26 +248,41 @@ it.each(["keep", "clear", "switch"])(
 	},
 );
 
+it("applies bulk edits in registry order while keeping unavailable saved models", () => {
+	useModelKeys();
+	const allModels = [pickerModel("gpt-5.6"), pickerModel("gpt-6.10"), pickerModel("qwen3", "other")];
+	const callbacks = { onChange: vi.fn(), onPersist: vi.fn(), onCancel: vi.fn() };
+	const picker = new ScopedModelsSelectorComponent({ allModels, enabledModelIds: ["offline/saved"] }, callbacks);
+	for (const key of "gpt") picker.handleInput(key);
+	picker.handleInput("\x01");
+	const saved = ["offline/saved", "ollama/gpt-5.6", "ollama/gpt-6.10"];
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(saved);
+	picker.handleInput("\x10");
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(["offline/saved"]);
+	picker.handleInput("\x10");
+	picker.handleInput("\x13");
+	expect(callbacks.onPersist).toHaveBeenCalledExactlyOnceWith(saved);
+	picker.handleInput("\x18");
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(["offline/saved"]);
+});
+
 it("keeps the reordered model selected across a hidden neighbor and publishes copies", () => {
-	const previous = getKeybindings();
-	setKeybindings(new KeybindingsManager({ "app.models.reorderDown": "x" }));
-	try {
-		const onChange = vi.fn();
-		const onPersist = vi.fn();
-		const picker = new ScopedModelsSelectorComponent(
-			{ allModels: [], enabledModelIds: ["q1", "hidden", "q2"] },
-			{ onChange, onPersist, onCancel: vi.fn() },
-		);
-		picker.handleInput("q");
-		picker.handleInput("x");
-		expect(onChange).toHaveBeenCalledExactlyOnceWith(["hidden", "q1", "q2"]);
-		onChange.mock.calls[0]![0].pop();
-		picker.handleInput("\r");
-		picker.handleInput("\x13");
-		expect(onPersist).toHaveBeenCalledExactlyOnceWith(["hidden", "q2"]);
-	} finally {
-		setKeybindings(previous);
-	}
+	useModelKeys(new KeybindingsManager({ "app.models.reorderDown": "x" }));
+	const onChange = vi.fn();
+	const onPersist = vi.fn();
+	const picker = new ScopedModelsSelectorComponent(
+		{ allModels: [], enabledModelIds: ["q1", "hidden", "q2"] },
+		{ onChange, onPersist, onCancel: vi.fn() },
+	);
+	picker.handleInput("q");
+	// The search lists q2 first. Move q1 past its hidden neighbor in the saved order.
+	picker.handleInput("\x1b[B");
+	picker.handleInput("x");
+	expect(onChange).toHaveBeenCalledExactlyOnceWith(["hidden", "q1", "q2"]);
+	onChange.mock.calls[0]![0].pop();
+	picker.handleInput("\r");
+	picker.handleInput("\x13");
+	expect(onPersist).toHaveBeenCalledExactlyOnceWith(["hidden", "q2"]);
 });
 
 it("refreshes the profile header on a single toggle and clears search before canceling", () => {
@@ -223,12 +320,12 @@ it("closes the profile picker before applying and returns to settings only after
 		ui: {
 			showSelector,
 			showSettingsSelector,
-			getAutoLearnModelOptions: () => [],
+			getAutoLearnModelOptions: () => [{ value: "fixture/gpt-6.3", label: "GPT 6.3" }],
 		} as unknown as ProfileMenuControllerUi,
 	});
 	const actions = menu as unknown as {
 		applyProfile(value: string): Promise<void>;
-		selectProfileModel(): Promise<string | null | undefined>;
+		selectProfileModel(profileModel?: string): Promise<string | null | undefined>;
 	};
 	const pending = Promise.withResolvers<void>();
 	const apply = vi.spyOn(actions, "applyProfile").mockReturnValue(pending.promise);
@@ -246,6 +343,12 @@ it("closes the profile picker before applying and returns to settings only after
 	showSelector.mock.calls[1]![0](done).onSuperseded?.();
 	await expect(model).resolves.toBeUndefined();
 	expect(done).toHaveBeenCalledOnce();
+
+	const saved = actions.selectProfileModel("fixture/gpt-5.6");
+	const { focus } = showSelector.mock.calls[2]![0](done);
+	focus.handleInput?.("\x1b[A");
+	focus.handleInput?.("\r");
+	await expect(saved).resolves.toBe("fixture/gpt-6.3");
 });
 
 function workerSettings() {
@@ -306,6 +409,25 @@ it("accepts fractional worker budgets but rejects fractional milliseconds withou
 		menu.handleInput("\r");
 	}
 	expect(onPatch).toHaveBeenCalledExactlyOnceWith({ maxUsd: 0.1 }, "global");
+});
+
+it("inserts a saved model by version and keeps matching actions behind numbered search results", () => {
+	const select = vi.fn();
+	const saved = "fixture/gpt-6.10-astra";
+	const menu = new ModelSelectionSubmenu(
+		[
+			{ value: "active", label: "Astra" },
+			{ value: "fixture/gpt-6.3-astra", label: "fixture/gpt-6.3-astra" },
+		],
+		saved,
+		select,
+		vi.fn(),
+	);
+	const rendered = stripVTControlCharacters(menu.render(160).join("\n"));
+	expect(rendered).toMatch(/Astra[\s\S]+gpt-6\.10-astra[\s\S]+gpt-6\.3-astra/);
+	for (const key of "astra") menu.handleInput(key);
+	menu.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(saved);
 });
 
 it("keeps manual input last and returns to the same choice on cancel", () => {

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Api, createEmptyUsage, type Model } from "@caupulican/pi-ai";
+import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
 import {
@@ -15,9 +16,14 @@ import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journa
 import { TypeSafeEvidenceMaterializer } from "../src/core/review/typesafe-evidence-materializer.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { findCandidateRepository } from "../src/core/system-one/candidate-snapshot.ts";
-import { createSessionVerificationHost } from "../src/core/system-one/session-verification-host.ts";
+import {
+	createSessionVerificationHost,
+	wrapToolWithVerification,
+} from "../src/core/system-one/session-verification-host.ts";
 import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
 import {
+	captureVerificationArguments,
+	normalizeSnapshot,
 	SemanticVerificationObligationTracker,
 	VERIFICATION_OBLIGATIONS_CUSTOM_TYPE,
 } from "../src/core/system-one/verification-obligations.ts";
@@ -51,13 +57,212 @@ const leadModel: Model<Api> = {
 };
 const peerModel = { ...leadModel, id: "reviewer", name: "Reviewer" };
 
+function operationFixture() {
+	const scope = join(tmpdir(), "receipt-root");
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	const host = createSessionVerificationHost(
+		() => manager,
+		() => scope,
+	);
+	const candidate = { scope, kind: "repository" as const, id: "initial" };
+	const lookup = vi.spyOn(host, "getCandidate").mockReturnValue(candidate);
+	vi.spyOn(host, "getCandidateScope").mockReturnValue(scope);
+	const capture = vi.spyOn(host, "captureCandidate").mockResolvedValue(candidate);
+	const judge = vi.fn(async () => ({ id: "unused", answers: {} }));
+	const coordinator = new VerificationCoordinator(host, judge);
+	const operation = { tool: "edit", cwd: scope, args: { path: "input.ts" } };
+	const result = { content: [], details: {} };
+	return { scope, host, candidate, lookup, capture, judge, coordinator, operation, result };
+}
+
 describe("cross-repo peer verification scope, recovery, and storage compaction", () => {
+	it("resolves scope without a snapshot and captures evidence once on each side of the operation", async () => {
+		const { scope, host, candidate, lookup, capture, judge, coordinator, result } = operationFixture();
+		const other = join(tmpdir(), "receipt-other");
+		coordinator.syncCompletionFindings([], "empty", true);
+		expect(lookup).not.toHaveBeenCalled();
+		coordinator.requireReport("peer_review:receipt", [{ source: "peer_review", reasons: ["verify the result"] }]);
+		const read = vi.spyOn(host.storage, "readRecords");
+		const before = coordinator.status();
+		expect(before.obligations).toHaveLength(1);
+		expect(read).toHaveBeenCalledTimes(1);
+		const args = { path: join(other, "input.ts") };
+		await coordinator.executeOperation({ tool: "edit", args, cwd: scope, nativeTool: true }, async (input) => {
+			expect(capture).toHaveBeenCalledExactlyOnceWith(scope);
+			expect(host.getCandidateScope).toHaveBeenCalledExactlyOnceWith(scope);
+			input.path = "executor mutation";
+			capture.mockResolvedValue({ ...candidate, id: "changed" });
+			return result;
+		});
+		expect(capture).toHaveBeenCalledTimes(2);
+		expect(args.path).toBe(join(other, "input.ts"));
+		expect(before.receipts).toEqual([]);
+		expect(coordinator.status().receipts).toMatchObject([
+			{ candidateBefore: "initial", candidateAfter: "changed", args: JSON.stringify(args) },
+		]);
+		vi.mocked(host.getCandidateScope).mockReturnValue(other);
+		expect(await coordinator.executeOperation({ tool: "read", args, cwd: other }, async () => result)).toBe(result);
+		expect(capture).toHaveBeenCalledTimes(2);
+		expect(coordinator.status().receipts).toHaveLength(1);
+		expect(judge).not.toHaveBeenCalled();
+	});
+
+	it("uses the final classification snapshot for dispatch and rejects changed work without calibration", async () => {
+		const { coordinator, scope, capture, candidate, judge, result } = operationFixture();
+		coordinator.require("review", ["original"]);
+		judge.mockResolvedValue({
+			id: "allowed",
+			answers: {
+				verification_operation_safe: { noul: 0.98 },
+				verification_recovery_mixed_with_progress: { noul: 0.02 },
+				verification_operation_effects_missing: { noul: 0.02 },
+				verification_operation_independence_unproven: { noul: 0.02 },
+			},
+		});
+		const operation = {
+			tool: "python",
+			cwd: join(scope, "subdirectory"),
+			args: { code: "print(1)" },
+			nativeTool: true,
+		};
+		const invoke = vi.fn(async () => {
+			expect(capture).toHaveBeenCalledTimes(2);
+			return result;
+		});
+		capture.mockResolvedValueOnce(candidate).mockResolvedValueOnce({ ...candidate, id: "changed" });
+		await expect(coordinator.executeOperation(operation, invoke)).rejects.toThrow("candidate_changed");
+		expect(invoke).not.toHaveBeenCalled();
+		expect(coordinator.status().receipts).toEqual([]);
+		capture.mockClear();
+		expect(await coordinator.executeOperation(operation, invoke)).toBe(result);
+		expect(capture).toHaveBeenCalledTimes(3);
+		expect(capture.mock.calls).toEqual([[scope], [scope], [scope]]);
+		expect(judge).toHaveBeenCalledTimes(2);
+		expect(coordinator.status().receipts).toMatchObject([{ candidateBefore: candidate.id, succeeded: true }]);
+	});
+
+	it("dispatches immediately without active findings and never credits a finding opened mid-call", async () => {
+		const { coordinator, capture, host, operation, result } = operationFixture();
+		const invoke = vi.fn(async (args: { path: string }) => {
+			args.path = "private";
+			coordinator.require("review", ["opened during execution"]);
+			return result;
+		});
+		const run = coordinator.executeOperation(operation, invoke);
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(await run).toBe(result);
+		expect(operation.args.path).toBe("input.ts");
+		expect(host.getCandidateScope).not.toHaveBeenCalled();
+		expect(capture).not.toHaveBeenCalled();
+		expect(coordinator.status()).toMatchObject({
+			receipts: [],
+			obligations: [{ reason: "opened during execution" }],
+		});
+	});
+
+	it.each(["abort", "branch", "host", "finding"] as const)(
+		"stops before dispatch if the %s changes during evidence capture",
+		async (change) => {
+			const { coordinator, capture, host, candidate, operation } = operationFixture();
+			coordinator.require("review", ["original"]);
+			const abort = new AbortController();
+			let current = true;
+			vi.spyOn(host, "captureFence").mockReturnValue(() => current);
+			capture.mockImplementationOnce(async () => {
+				if (change === "abort") abort.abort(new Error("cancelled"));
+				if (change === "branch") current = false;
+				if (change === "host") coordinator.bindHost(host);
+				if (change === "finding") coordinator.require("review", ["another"]);
+				return candidate;
+			});
+			const invoke = vi.fn();
+			await expect(coordinator.executeOperation(operation, invoke, abort.signal)).rejects.toThrow(
+				change === "abort" ? "cancelled" : change === "finding" ? "obligations_changed" : "receiving_lane_changed",
+			);
+			expect(invoke).not.toHaveBeenCalled();
+			expect(coordinator.status().receipts).toEqual([]);
+		},
+	);
+
+	it.each(["capture", "append", "stale"] as const)(
+		"preserves the completed result without inventing evidence on %s failure",
+		async (failure) => {
+			const { coordinator, capture, candidate, host, operation, result } = operationFixture();
+			coordinator.require("review", ["still open"]);
+			let current = true;
+			vi.spyOn(host, "captureFence").mockReturnValue(() => current);
+			const write = vi.spyOn(host.storage, "appendRecord");
+			if (failure === "append")
+				write.mockImplementationOnce(() => {
+					throw new Error("journal unavailable");
+				});
+			capture.mockResolvedValueOnce(candidate).mockImplementationOnce(async () => {
+				if (failure === "capture") throw new Error("snapshot unavailable");
+				if (failure === "stale") current = false;
+				return candidate;
+			});
+			const invoke = vi.fn(async () => result);
+			expect(await coordinator.executeOperation(operation, invoke)).toBe(result);
+			expect(invoke).toHaveBeenCalledTimes(1);
+			expect(capture).toHaveBeenCalledTimes(2);
+			expect(write).toHaveBeenCalledTimes(failure === "append" ? 1 : 0);
+			expect(coordinator.status()).toMatchObject({ receipts: [], obligations: [{ reason: "still open" }] });
+		},
+	);
+
+	it("keeps overlapping calls with the same provider ID separate even when the first fails last", async () => {
+		const { coordinator, scope, result } = operationFixture();
+		coordinator.require("review", ["check both"]);
+		const gate = Promise.withResolvers<void>();
+		const failure = new Error("first failed");
+		const tool = wrapToolWithVerification(
+			{
+				name: "edit",
+				label: "Edit",
+				description: "Fixture edit",
+				parameters: Type.Object({ path: Type.String() }),
+				async execute(_id, args) {
+					if (args.path === "first") {
+						await gate.promise;
+						throw failure;
+					}
+					return result;
+				},
+			},
+			() => coordinator,
+			() => scope,
+		);
+		const first = tool.execute("shared", { path: "first" });
+		try {
+			expect(await tool.execute("shared", { path: "second" })).toBe(result);
+		} finally {
+			gate.resolve();
+		}
+		await expect(first).rejects.toBe(failure);
+		const receipts = coordinator.status().receipts;
+		expect(receipts).toMatchObject([
+			{ succeeded: true, args: JSON.stringify({ path: "second" }) },
+			{ succeeded: false, args: JSON.stringify({ path: "first" }) },
+		]);
+		expect(new Set(receipts.map((item) => item.callId)).size).toBe(2);
+	});
+
 	it("infers sibling repository scope for peer review and resolves cross-repo repairs and systemone evidence", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-cross-repo-verify-"));
 		try {
 			const sessionRepo = initGitRepo(join(root, "pi-adaptative"), "app.ts", "export const ok = true;\n");
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
 
+			const fromWorkspace = {
+				stage: "delivery" as const,
+				cwd: root,
+				newlyModifiedFiles: ["pi-adaptative/app.ts"],
+				evidence: "The comparison also mentions file:BinaryAnalysis/analyzer.py",
+			};
+			expect(resolvePeerReviewOperationCwd(fromWorkspace, root)).toBe(sessionRepo);
+			expect(
+				resolvePeerReviewOperationCwd({ ...fromWorkspace, cwd: ".", newlyModifiedFiles: ["app.ts"] }, sessionRepo),
+			).toBeUndefined();
 			expect(
 				resolvePeerReviewOperationCwd(
 					{ cwd: "../BinaryAnalysis", evidence: "def analyze(): return 1" },
@@ -187,6 +392,27 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			expect(peerTool.description).toContain("acknowledge");
 			expect(peerTool.description).toContain("resolve");
 
+			const completion = vi.spyOn(deps, "runCompletion");
+			for (const newlyModifiedFiles of [
+				["app.ts", "../BinaryAnalysis/analyzer.py"],
+				["app.ts", "../notes.md"],
+			]) {
+				const mixed = await controller.review({
+					stage: "delivery",
+					objective: "Review two checkouts",
+					artifact: "Diff across projects",
+					evidence: "app.ts and analyzer.py",
+					cwd: root,
+					newlyModifiedFiles,
+				});
+				expect(mixed).toMatchObject({
+					status: "unavailable",
+					reason: expect.stringContaining("one review per checkout"),
+				});
+			}
+			expect(completion).not.toHaveBeenCalled();
+			expect(journal.read()).toHaveLength(0);
+			expect(coordinator.status().obligations).toHaveLength(0);
 			const reviewed = await controller.review({
 				stage: "delivery",
 				objective: "Fix BinaryAnalysis analyzer",
@@ -200,59 +426,62 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			expect(obligations).toHaveLength(1);
 			expect(obligations[0]?.scope).toBe(siblingRepo);
 
+			const output = { content: [], details: {} };
+			const run = (operation: Parameters<typeof coordinator.executeOperation>[0]) =>
+				coordinator.executeOperation(operation, async () => output);
 			// Operations in sessionRepo are NOT locked out by obligations scoped to siblingRepo.
 			await expect(
-				coordinator.checkOperation({ tool: "edit", args: { path: "app.ts" }, cwd: sessionRepo, nativeTool: true }),
-			).resolves.toBeUndefined();
+				run({ tool: "edit", args: { path: "app.ts" }, cwd: sessionRepo, nativeTool: true }),
+			).resolves.toBe(output);
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "bash",
 					args: { command: "npm test" },
 					cwd: sessionRepo,
 					nativeTool: true,
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toBe(output);
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "goal",
 					args: { action: "start", goalId: "g1", userGoal: "work in sessionRepo" },
 					cwd: sessionRepo,
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toBe(output);
 
 			// Cross-repo recovery operations and peer/python/sed are admitted cleanly.
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "peer",
 					args: { action: "recover_result" },
 					cwd: sessionRepo,
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toBe(output);
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "peer",
 					args: { action: "review", review: { cwd: "../BinaryAnalysis" } },
 					cwd: sessionRepo,
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toBe(output);
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "python",
 					args: { code: "print(1)", cwd: siblingRepo },
 					cwd: sessionRepo,
 					nativeTool: true,
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toBe(output);
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "bash",
 					args: { command: "sed -n '1,5p' ../BinaryAnalysis/analyzer.py" },
 					cwd: sessionRepo,
 					nativeTool: true,
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toBe(output);
 			await expect(
-				coordinator.checkOperation({
+				run({
 					tool: "bash",
 					args: { command: "git -C ../BinaryAnalysis push" },
 					cwd: sessionRepo,
@@ -270,38 +499,20 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			await expect(materializer.materialize(["file:/etc/passwd"])).rejects.toThrow(/outside the task directory/);
 
 			// Cross-repo reproduction -> repair -> recheck -> resolve succeeds on siblingRepo candidate.
-			const reproId = await coordinator.beginCall(undefined, "read", sessionRepo, undefined, {
-				path: "../BinaryAnalysis/analyzer.py",
+			const prior = coordinator.status().receipts.length;
+			const args = { path: "../BinaryAnalysis/analyzer.py" };
+			const read = (text: string) =>
+				coordinator.executeOperation({ tool: "read", cwd: sessionRepo, args }, async () => ({
+					content: [{ type: "text", text }],
+					details: {},
+				}));
+			await read("return 1");
+			await coordinator.executeOperation({ tool: "edit", cwd: sessionRepo, args }, async () => {
+				writeFileSync(join(siblingRepo, "analyzer.py"), "def analyze():\n    return 2\n", "utf8");
+				return { content: [{ type: "text", text: "updated" }], details: {} };
 			});
-			await coordinator.finishCall({
-				callId: reproId,
-				tool: "read",
-				args: { path: "../BinaryAnalysis/analyzer.py" },
-				output: { content: [{ type: "text", text: "return 1" }] },
-				succeeded: true,
-			});
-			const repairCallId = await coordinator.beginCall(undefined, "edit", sessionRepo, undefined, {
-				path: "../BinaryAnalysis/analyzer.py",
-			});
-			writeFileSync(join(siblingRepo, "analyzer.py"), "def analyze():\n    return 2\n", "utf8");
-			await coordinator.finishCall({
-				callId: repairCallId,
-				tool: "edit",
-				args: { path: "../BinaryAnalysis/analyzer.py" },
-				output: { content: [{ type: "text", text: "updated" }] },
-				succeeded: true,
-			});
-			const recheckCallId = await coordinator.beginCall(undefined, "read", sessionRepo, undefined, {
-				path: "../BinaryAnalysis/analyzer.py",
-			});
-			await coordinator.finishCall({
-				callId: recheckCallId,
-				tool: "read",
-				args: { path: "../BinaryAnalysis/analyzer.py" },
-				output: { content: [{ type: "text", text: "return 2" }] },
-				succeeded: true,
-			});
-			const receipts = coordinator.status().receipts;
+			await read("return 2");
+			const receipts = coordinator.status().receipts.slice(prior);
 			expect(receipts).toHaveLength(3);
 			expect(receipts[1]!.candidateBefore).not.toBe(receipts[1]!.candidateAfter);
 			const resolved = await coordinator.resolve({
@@ -314,6 +525,15 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				],
 			});
 			expect(resolved).toMatchObject({ status: "resolved", resolved: true });
+			expect(judge.mock.calls.at(-1)).toMatchObject([
+				{ obligation: { reason: obligations[0]!.reason }, disposition: "repaired" },
+				{
+					reproduction_addresses_finding: {
+						instructions: expect.stringMatching(/obligation\.reason.*before the repair/),
+					},
+				},
+				undefined,
+			]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -345,7 +565,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			candidateAfter: "cand-a",
 			succeeded: true,
 			tool: "read",
-			args: { path: "foo.ts" },
+			args: captureVerificationArguments({ path: "foo.ts" }),
 			output: { content: [{ type: "text", text: "short body" }], details: { truncation: false } },
 		});
 		const entriesAfterFirst = manager
@@ -358,7 +578,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			candidateAfter: "cand-a",
 			succeeded: true,
 			tool: "read",
-			args: { path: "foo.ts" },
+			args: captureVerificationArguments({ path: "foo.ts" }),
 			output: { content: [{ type: "text", text: "short body" }], details: { truncation: false } },
 		});
 		expect(dupRead).toBe(firstRead);
@@ -375,10 +595,10 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			candidateAfter: "cand-a",
 			succeeded: true,
 			tool: "grep",
-			args: { pattern: "foo" },
+			args: captureVerificationArguments({ pattern: "foo" }),
 			output: { content: [{ type: "text", text: "a".repeat(12_000) }], details: { extra: "b".repeat(8_000) } },
 		});
-		const bigReceipt = tracker.readReceipts().at(-1)!;
+		const bigReceipt = tracker.status().receipts.at(-1)!;
 		expect(bigReceipt.output.length).toBeLessThanOrEqual(2_000);
 		expect(bigReceipt.truncated).toBe(true);
 
@@ -391,7 +611,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				candidateAfter: "cand-a",
 				succeeded: true,
 				tool: "bash",
-				args: { command: `check-${index}` },
+				args: captureVerificationArguments({ command: `check-${index}` }),
 				output: { content: [{ type: "text", text: `ok-${index}` }] },
 			});
 		}
@@ -411,6 +631,35 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 		const reloaded = createSessionVerificationStorage(() => manager).readRecords(receiverId);
 		expect(reloaded?.obligations).toHaveLength(1);
 		expect(reloaded?.receipts.at(-1)?.args).toContain("check-44");
+	});
+
+	it("shares only validated immutable journal records on their original branch", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		const storage = createSessionVerificationStorage(() => manager);
+		const tracker = new SemanticVerificationObligationTracker(storage);
+		const branch = storage.getBranchKey();
+		tracker.recordReceipt({
+			callId: "read-1",
+			receiverId: branch,
+			candidateBefore: "before",
+			candidateAfter: "after",
+			succeeded: true,
+			tool: "read",
+			args: captureVerificationArguments({}),
+			output: "seen",
+		});
+		const snapshot = storage.readRecords(branch)!;
+		expect(normalizeSnapshot(snapshot, branch)).toBe(snapshot);
+		expect(tracker.status().receipts).toBe(snapshot.receipts);
+		expect(Object.isFrozen(snapshot.receipts)).toBe(true);
+		expect(Object.isFrozen(snapshot.receipts[0])).toBe(true);
+		expect(() => normalizeSnapshot(snapshot, "other")).toThrow(/Invalid semantic verification/);
+		const input = structuredClone(snapshot);
+		const parsed = normalizeSnapshot(input, branch);
+		input.receipts[0]!.callId = "changed";
+		expect(parsed.receipts[0]!.callId).toBe("read-1");
+		input.receipts.push(input.receipts[0]!);
+		expect(() => normalizeSnapshot(Object.freeze(input), branch)).toThrow(/Malformed semantic verification/);
 	});
 
 	it("routes python through judge when obligations are open and rejects unsafe python", async () => {
@@ -440,26 +689,35 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				siblingRepo,
 			);
 
+			const output = { content: [], details: {} };
+			const invoke = vi.fn(async () => output);
 			await expect(
-				coordinator.checkOperation({
-					tool: "python",
-					args: { code: "print(1)", cwd: siblingRepo },
-					cwd: sessionRepo,
-					nativeTool: true,
-				}),
-			).resolves.toBeDefined();
+				coordinator.executeOperation(
+					{
+						tool: "python",
+						args: { code: "print(1)", cwd: siblingRepo },
+						cwd: sessionRepo,
+						nativeTool: true,
+					},
+					invoke,
+				),
+			).resolves.toBe(output);
 			expect(judge).toHaveBeenCalledTimes(1);
 
 			allowPython = false;
 			await expect(
-				coordinator.checkOperation({
-					tool: "python",
-					args: { code: "import subprocess; subprocess.run(['git', 'push'])", cwd: siblingRepo },
-					cwd: sessionRepo,
-					nativeTool: true,
-				}),
+				coordinator.executeOperation(
+					{
+						tool: "python",
+						args: { code: "import subprocess; subprocess.run(['git', 'push'])", cwd: siblingRepo },
+						cwd: sessionRepo,
+						nativeTool: true,
+					},
+					invoke,
+				),
 			).rejects.toThrow("same_lane_verification_required");
 			expect(judge).toHaveBeenCalledTimes(2);
+			expect(invoke).toHaveBeenCalledTimes(1);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -478,9 +736,18 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const file = join(nested, "input.ts");
 			writeFileSync(file, "");
 			expect(findCandidateRepository(nested)).toBe(siblingRepo);
+			const linked = join(sessionRepo, "linked-source");
+			symlinkSync(nested, linked, "dir");
+			const reviewChanges = (...newlyModifiedFiles: string[]) =>
+				resolvePeerReviewOperationCwd({ stage: "delivery", newlyModifiedFiles, evidence: "" }, sessionRepo);
+			expect(findCandidateRepository(linked)).toBe(siblingRepo);
+			expect(reviewChanges("linked-source/input.ts", "linked-source/deleted.ts")).toBe(siblingRepo);
+			expect(reviewChanges("linked-source", "app.ts")).toBeUndefined();
+			expect(() => reviewChanges("app.ts", "linked-source/input.ts")).toThrow("one review per checkout");
 			expect(resolvePeerReviewOperationCwd({ cwd: file, evidence: "" }, sessionRepo)).toBe(siblingRepo);
 			writeFileSync(join(nested, ".git", "HEAD"), "ref: refs/heads/main");
 			expect(resolvePeerReviewOperationCwd({ cwd: file, evidence: "" }, sessionRepo)).toBe(nested);
+			expect(reviewChanges("linked-source/input.ts")).toBe(nested);
 
 			// Incidental external path in evidence (weight 1) must not beat newlyModifiedFiles in sessionRepo (weight 4).
 			expect(

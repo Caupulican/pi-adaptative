@@ -2,8 +2,9 @@ import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { ANTIGRAVITY_CLIENT_CONFIG } from "../../ai/src/providers/antigravity-client-config.generated.ts";
 import { ANTIGRAVITY_CATALOG_VERSION } from "../../ai/src/utils/antigravity.ts";
-import { checkProviderAuth, refreshStaleModelCatalogs } from "../src/cli/auth-check.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
+import { checkProviderAuth, refreshStaleModelCatalogs, runAuthCheck } from "../src/cli/auth-check.ts";
+import { AuthStorage, OAuthCredentialUnusableError } from "../src/core/auth-storage.ts";
+import { isOAuthCredentialUnusableText } from "../src/core/delegation/worker-credential-health.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { requestAuthOrThrow } from "../src/core/model-registry-contract.ts";
 import { workerModelAllocator } from "../src/core/model-router/candidate-pool.ts";
@@ -114,13 +115,58 @@ it("allows the session model without resolving the worker pool and reads the liv
 	expect(allowed(other)).toBe(true);
 });
 
+it("keeps permanent keys and later providers in the report after an invalid expiry, including on replay", async () => {
+	const now = Date.UTC(2026, 11, 13);
+	const oauth = (expires: number) => ({ type: "oauth" as const, refresh: "", access: "fixture", expires });
+	const fixtures = {
+		"bad-date": oauth(Number.MAX_SAFE_INTEGER - 1),
+		"command-code": oauth(Number.MAX_SAFE_INTEGER),
+		openrouter: oauth(Number.MAX_SAFE_INTEGER),
+		"timed-key": oauth(now + 3_600_000),
+	};
+	const storage = AuthStorage.inMemory(fixtures);
+	const registry = ModelRegistry.inMemory(storage);
+	const refresh = vi.spyOn(storage, "getOAuthApiKey");
+	const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+	const print = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		for (let pass = 0; pass < 2; pass++) {
+			const report = await runAuthCheck(["--no-refresh", "--json"], storage, registry);
+			expect(report.success).toBe(false);
+			const rows = report.providers.filter((row) => Object.hasOwn(fixtures, row.provider));
+			expect(rows.map((row) => [row.provider, row.status])).toEqual([
+				["bad-date", "error"],
+				["command-code", "valid"],
+				["openrouter", "valid"],
+				["timed-key", "valid"],
+			]);
+			for (const row of rows.slice(0, 3)) {
+				expect(row).not.toHaveProperty("expiresAt");
+				expect(row).not.toHaveProperty("expiresInMs");
+			}
+			expect(rows[3]).toMatchObject({ expiresAt: "2026-12-13T01:00:00.000Z", expiresInMs: 3_600_000 });
+		}
+		expect(refresh).not.toHaveBeenCalled();
+	} finally {
+		print.mockRestore();
+		clock.mockRestore();
+	}
+});
+
+it.each([0, -Number.MAX_SAFE_INTEGER])("keeps worker login recovery recognizable for expiry %s", (expiry) => {
+	const error = new OAuthCredentialUnusableError("xai", expiry, "refused");
+	expect(error.message).toContain("(refused). Run /login xai");
+	expect(isOAuthCredentialUnusableText(error.message)).toBe(true);
+	expect(isOAuthCredentialUnusableText("request timed out")).toBe(false);
+});
+
 it("refreshes stale catalog metadata on explicit auth check even while the token is valid", async () => {
 	const id = "google-antigravity";
 	const credential = {
 		type: "oauth" as const,
 		refresh: "fixture",
 		access: "active-fixture",
-		expires: Date.now() + 3600000,
+		expires: Number.MAX_SAFE_INTEGER,
 	};
 	const storage = AuthStorage.inMemory({ [id]: credential });
 	const resolve = vi.spyOn(storage, "getOAuthApiKey").mockResolvedValue(credential.access);
@@ -131,15 +177,51 @@ it("refreshes stale catalog metadata on explicit auth check even while the token
 	expect(resolve).not.toHaveBeenCalled();
 	expect(await checkProviderAuth(id, storage, {})).toMatchObject({ status: "error", tokenRefreshed: false });
 	expect(resolve).toHaveBeenCalledOnce();
-	resolve.mockImplementationOnce(async () => {
-		storage.set(id, {
-			...credential,
-			catalogVersion: ANTIGRAVITY_CATALOG_VERSION,
-			clientVersion: ANTIGRAVITY_CLIENT_CONFIG.version,
-		});
-		return credential.access;
+	resolve.mockRejectedValueOnce(new Error("")).mockRejectedValueOnce(new Error(""));
+	await expect(checkProviderAuth(id, storage)).resolves.toMatchObject({
+		status: "error",
+		error: "OAuth credential refresh failed",
 	});
-	expect(await checkProviderAuth(id, storage, {})).toMatchObject({ status: "valid", tokenRefreshed: false });
+	const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await refreshStaleModelCatalogs(storage);
+		expect(warn).toHaveBeenCalledWith(`Could not refresh the ${id} model catalog. Using cached models.`);
+	} finally {
+		warn.mockRestore();
+	}
+	storage.set(id, { ...credential, expires: -Number.MAX_SAFE_INTEGER });
+	resolve.mockRejectedValueOnce(new Error("refresh refused"));
+	await expect(checkProviderAuth(id, storage)).resolves.toMatchObject({ status: "error", error: "refresh refused" });
+	for (const [expires, refreshed] of [
+		[Number.MAX_SAFE_INTEGER, false],
+		[Date.now() + 3_600_000, true],
+	] as const) {
+		storage.set(id, credential);
+		resolve.mockClear().mockImplementationOnce(async () => {
+			storage.set(id, {
+				...credential,
+				expires,
+				catalogVersion: ANTIGRAVITY_CATALOG_VERSION,
+				clientVersion: ANTIGRAVITY_CLIENT_CONFIG.version,
+			});
+			return credential.access;
+		});
+		const updated = await checkProviderAuth(id, storage);
+		const replay = await checkProviderAuth(id, storage);
+		expect(updated.tokenRefreshed).toBe(refreshed);
+		expect(replay.tokenRefreshed).toBe(false);
+		expect(resolve).toHaveBeenCalledOnce();
+		for (const report of [updated, replay]) {
+			expect(report.status).toBe("valid");
+			if (expires === Number.MAX_SAFE_INTEGER) {
+				expect(report).not.toHaveProperty("expiresAt");
+				expect(report).not.toHaveProperty("expiresInMs");
+			} else {
+				expect(report.expiresAt).toBe(new Date(expires).toISOString());
+				expect(report.expiresInMs).toEqual(expect.any(Number));
+			}
+		}
+	}
 });
 
 it("makes a newly advertised model selectable on upgrade without refreshing a current cache again", async () => {

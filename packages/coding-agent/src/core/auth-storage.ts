@@ -104,10 +104,10 @@ export class OAuthCredentialUnusableError extends Error {
 	readonly reason: string;
 
 	constructor(providerId: string, expiresAtMs: number, reason: string) {
-		const expiresAt = new Date(expiresAtMs);
+		const expiresAt = new Date(Number.isFinite(expiresAtMs) ? expiresAtMs : Number.NaN);
 		super(
-			`OAuth credential for ${providerId} expired on ${expiresAt.toISOString()} and could not be refreshed ` +
-				`(${reason}). Run pi login ${providerId} to reauthorize.`,
+			`OAuth credential for ${providerId} expired on ${expiresAt.toJSON() ?? "an unknown date"} and could not be refreshed ` +
+				`(${reason}). Run /login ${providerId} to reauthorize.`,
 		);
 		this.name = "OAuthCredentialUnusableError";
 		this.providerId = providerId;

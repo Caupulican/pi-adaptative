@@ -7,10 +7,13 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { safeRealpathSync } from "../../kernel/storage/realpath.ts";
 import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 
 /** A linked worktree has a marker file. An ordinary checkout must have a HEAD. */
-export function findCandidateRepository(root: string): string | undefined {
+export function findCandidateRepository(directory: string): string | undefined {
+	// Walk the parents of the physical directory, including when a link lands below a different checkout's root.
+	let root = safeRealpathSync(directory);
 	while (true) {
 		const git = join(root, ".git");
 		if (existsSync(git) && (statSync(git).isFile() || existsSync(join(git, "HEAD")))) return root;

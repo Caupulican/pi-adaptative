@@ -8,8 +8,33 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
 import type { AdvisorSettings } from "../../core/settings/settings-schema.ts";
+import { modelsForDisplay } from "../../presentation/model-catalog.ts";
 
 type Registry = AgentSession["modelRegistry"];
+
+/** Preserve leading actions and only rebuild the ordered catalog when a saved model is missing. */
+export function modelOptionsWithSaved(
+	options: readonly SelectItem[],
+	current: string | undefined,
+	description: string,
+	manual?: SelectItem,
+): SelectItem[] {
+	const seen = new Set<string>(manual ? [manual.value] : []);
+	const items = options.filter(({ value }) => {
+		if (seen.has(value)) return false;
+		seen.add(value);
+		return true;
+	});
+	if (current && !seen.has(current)) {
+		// Only catalog choices carry provider/model references.
+		const first = items.findIndex((item) => item.value.includes("/"));
+		const models = first < 0 ? [] : items.splice(first);
+		models.push({ value: current, label: current, description });
+		items.push(...modelsForDisplay(models, (item) => item.value));
+	}
+	if (manual) items.push(manual);
+	return items;
+}
 
 function settingsAuth(registry: Registry, model: Model<Api>): [number, string] {
 	const { auth } = interfaceText().autoLearn;
@@ -99,7 +124,9 @@ export function modelPickerOptions(
 			item: { value: ref, label: ref, description: parts.join(" · ") },
 		};
 	});
-	rows.sort(
+	const ordered = modelsForDisplay(
+		rows,
+		(row) => row.id,
 		(a, b) =>
 			Number(a.excluded) - Number(b.excluded) ||
 			Number(b.active) - Number(a.active) ||
@@ -107,5 +134,5 @@ export function modelPickerOptions(
 			a.provider.localeCompare(b.provider) ||
 			a.id.localeCompare(b.id),
 	);
-	return { items: rows.map((row) => row.item), modelsByRef };
+	return { items: ordered.map((row) => row.item), modelsByRef };
 }

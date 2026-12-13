@@ -1,8 +1,9 @@
 import type { Api, Model } from "@caupulican/pi-ai";
-import { getKeybindings, Key, matchesKey, Spacer, Text } from "@caupulican/pi-tui";
+import { fuzzyFilter, getKeybindings, Key, matchesKey, Spacer, Text } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { formatModelRef } from "../../../core/models/model-identity.ts";
 import { keyText } from "../../../presentation/keybinding-hints.ts";
+import { modelOrder } from "../../../presentation/model-catalog.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import {
@@ -12,48 +13,13 @@ import {
 	SelectorListState,
 } from "./selector-list.ts";
 
-// EnabledIds: null = all enabled (no filter), string[] = explicit ordered list
-type EnabledIds = string[] | null;
-
-function isEnabled(enabledIds: EnabledIds, id: string): boolean {
-	return enabledIds === null || enabledIds.includes(id);
-}
-
-function toggle(enabledIds: EnabledIds, id: string): EnabledIds {
-	if (enabledIds === null) return [id]; // First toggle: start with only this one
-	const index = enabledIds.indexOf(id);
-	if (index >= 0) return [...enabledIds.slice(0, index), ...enabledIds.slice(index + 1)];
-	return [...enabledIds, id];
-}
-
-function enableAll(enabledIds: EnabledIds, allIds: string[], targetIds?: string[]): EnabledIds {
-	if (enabledIds === null) return null; // Already all enabled
-	const targets = targetIds ?? allIds;
-	const result = [...enabledIds];
-	for (const id of targets) {
-		if (!result.includes(id)) result.push(id);
-	}
-	return result.length === allIds.length && result.every((id) => allIds.includes(id)) ? null : result;
-}
-
-function clearAll(enabledIds: EnabledIds, allIds: string[], targetIds?: string[]): EnabledIds {
-	if (enabledIds === null) {
-		return targetIds ? allIds.filter((id) => !targetIds.includes(id)) : [];
-	}
-	const targets = new Set(targetIds ?? enabledIds);
-	return enabledIds.filter((id) => !targets.has(id));
-}
-
-function getSortedIds(enabledIds: EnabledIds, allIds: string[]): string[] {
-	if (enabledIds === null) return allIds;
-	const enabledSet = new Set(enabledIds);
-	return [...enabledIds, ...allIds.filter((id) => !enabledSet.has(id))];
-}
+/** A set retains the explicit cycling order. Null means the entire registry is enabled. */
+type EnabledIds = ReadonlySet<string> | null;
 
 interface ModelItem {
 	fullId: string;
 	model: Model<Api> | undefined;
-	enabled: boolean;
+	searchText: string;
 }
 
 export interface ModelsConfig {
@@ -74,9 +40,11 @@ export interface ModelsCallbacks {
  * Changes are session-only until explicitly persisted with Ctrl+S.
  */
 export class ScopedModelsSelectorComponent extends SearchableListSurface {
-	private modelsById: Map<string, Model<Api>> = new Map();
-	private allIds: string[] = [];
+	private readonly modelsById = new Map<string, ModelItem>();
+	private readonly catalog: ModelItem[];
+	private readonly order = modelOrder<ModelItem>((item) => item.fullId);
 	private enabledIds: EnabledIds = null;
+	private items: ModelItem[] = [];
 	private readonly listState = new SelectorListState<ModelItem>(() => this.updateList());
 
 	private footerText: Text;
@@ -88,13 +56,12 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		super();
 		this.callbacks = callbacks;
 
+		// Bulk edits use the registry's order. Only the visible catalog follows version order.
 		for (const model of config.allModels) {
 			const fullId = formatModelRef(model);
-			this.modelsById.set(fullId, model);
-			this.allIds.push(fullId);
+			this.modelsById.set(fullId, { fullId, model, searchText: `${model.id} ${model.provider} ${model.name}` });
 		}
-
-		this.enabledIds = config.enabledModelIds === null ? null : [...config.enabledModelIds];
+		this.catalog = [...this.modelsById.values()].sort(this.order);
 
 		// Header
 		const text = interfaceText().selectors.scopedModels;
@@ -104,25 +71,30 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		this.addChild(new Text(theme.fg("muted", text.sessionOnly(keyText("app.models.save"))), 0, 0));
 		this.mountSearch();
 		this.footerText = mountSelectorStatusFooter(this);
-		this.refresh();
+		this.setSelection(config.enabledModelIds && new Set(config.enabledModelIds));
 	}
 
-	private buildItems(): ModelItem[] {
-		return getSortedIds(this.enabledIds, this.allIds).map((id) => ({
-			fullId: id,
-			model: this.modelsById.get(id),
-			enabled: isEnabled(this.enabledIds, id),
-		}));
+	private setSelection(enabled: EnabledIds, keepId?: string): void {
+		this.enabledIds = enabled;
+		this.items = enabled
+			? [
+					...Array.from(
+						enabled,
+						(fullId) => this.modelsById.get(fullId) ?? { fullId, model: undefined, searchText: fullId },
+					),
+					...this.catalog.filter((item) => !enabled.has(item.fullId)),
+				]
+			: this.catalog;
+		this.refresh(keepId);
+		this.footerText.setText(this.getFooterText());
 	}
 
 	private getFooterText(): string {
 		const text = interfaceText().selectors.scopedModels;
-		const enabledCount = this.enabledIds?.filter((id) => this.modelsById.has(id)).length ?? this.allIds.length;
-		const unavailableCount = this.enabledIds ? this.enabledIds.length - enabledCount : 0;
-		const allEnabled = this.enabledIds === null;
-		const countText = allEnabled
-			? text.allEnabled
-			: text.enabledCount(enabledCount, this.allIds.length, unavailableCount);
+		const unavailableCount = this.items.length - this.catalog.length;
+		const countText = this.enabledIds
+			? text.enabledCount(this.enabledIds.size - unavailableCount, this.catalog.length, unavailableCount)
+			: text.allEnabled;
 		const parts = [
 			`${keyText("tui.select.confirm")} ${text.toggleHint}`,
 			`${keyText("app.models.enableAll")} ${text.allHint}`,
@@ -136,18 +108,33 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 	}
 
 	private refresh(keepId?: string): void {
-		const items = this.filterItems(this.buildItems(), (item) =>
-			item.model ? `${item.model.id} ${item.model.provider} ${item.model.name}` : item.fullId,
-		);
-		this.listState.refresh(items, keepId === undefined ? undefined : (row) => row.fullId === keepId);
-		this.footerText.setText(this.getFooterText());
+		const query = this.searchInput.getValue();
+		const visible = query ? fuzzyFilter(this.items, query, (item) => item.searchText, this.order) : this.items;
+		this.listState.refresh(visible, keepId === undefined ? undefined : (row) => row.fullId === keepId);
 	}
 
 	private change(enabledIds: EnabledIds, keepId?: string): void {
-		this.enabledIds = enabledIds;
 		this.isDirty = true;
-		this.refresh(keepId);
-		this.callbacks.onChange(this.enabledIds === null ? null : [...this.enabledIds]);
+		this.setSelection(enabledIds, keepId);
+		this.callbacks.onChange(enabledIds && [...enabledIds]);
+	}
+
+	private changeMany(enable: boolean, targets?: ReadonlySet<string>): void {
+		if (!enable) {
+			const next = new Set(targets ? (this.enabledIds ?? this.modelsById.keys()) : []);
+			if (targets) for (const id of targets) next.delete(id);
+			this.change(next);
+			return;
+		}
+		if (!this.enabledIds) {
+			this.change(null);
+			return;
+		}
+		const next = new Set(this.enabledIds);
+		for (const id of this.modelsById.keys()) if (!targets || targets.has(id)) next.add(id);
+		this.change(
+			next.size === this.catalog.length && this.catalog.every((item) => next.has(item.fullId)) ? null : next,
+		);
 	}
 
 	private updateList(): void {
@@ -160,8 +147,6 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			return;
 		}
 
-		const allEnabled = this.enabledIds === null;
-
 		const range = this.listState.visitVisible(this.maxVisible, (item, _index, isSelected) => {
 			const id = item.model?.id ?? item.fullId;
 			const modelText = isSelected ? theme.fg("accent", id) : id;
@@ -169,7 +154,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			this.appendToggleRow(
 				isSelected,
 				modelText + providerBadge,
-				!item.model ? false : allEnabled ? undefined : item.enabled,
+				!item.model ? false : this.enabledIds?.has(item.fullId),
 			);
 		});
 
@@ -188,42 +173,47 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		const item = this.listState.selected;
 		const reorderUp = kb.matches(data, "app.models.reorderUp");
 		if (reorderUp || kb.matches(data, "app.models.reorderDown")) {
-			if (!this.enabledIds || !item?.enabled) return;
-			const index = this.enabledIds.indexOf(item.fullId);
-			const target = index + (reorderUp ? -1 : 1);
-			if (target < 0 || target >= this.enabledIds.length) return;
+			if (!item || !this.enabledIds?.has(item.fullId)) return;
 			const next = [...this.enabledIds];
+			const index = next.indexOf(item.fullId);
+			const target = index + (reorderUp ? -1 : 1);
+			if (target < 0 || target >= next.length) return;
 			[next[index], next[target]] = [next[target], next[index]];
-			// The visible list may be filtered or ordered by fuzzy score.
-			this.change(next, item.fullId);
+			// The visible list may hide the neighboring model.
+			this.change(new Set(next), item.fullId);
 			return;
 		}
 
 		if (kb.matches(data, "tui.select.confirm")) {
-			if (item) this.change(toggle(this.enabledIds, item.fullId));
+			if (!item) return;
+			const next = new Set(this.enabledIds);
+			if (!next.delete(item.fullId)) next.add(item.fullId);
+			this.change(next);
 			return;
 		}
 
 		const enable = kb.matches(data, "app.models.enableAll");
 		if (enable || kb.matches(data, "app.models.clearAll")) {
-			const targets = this.searchInput.getValue() ? this.listState.items.map((row) => row.fullId) : undefined;
-			this.change((enable ? enableAll : clearAll)(this.enabledIds, this.allIds, targets));
+			const targets = this.searchInput.getValue()
+				? new Set(this.listState.items.map((row) => row.fullId))
+				: undefined;
+			this.changeMany(enable, targets);
 			return;
 		}
 
 		if (kb.matches(data, "app.models.toggleProvider")) {
 			if (item?.model) {
 				const provider = item.model.provider;
-				const ids = this.allIds.filter((id) => this.modelsById.get(id)?.provider === provider);
-				const apply = ids.every((id) => isEnabled(this.enabledIds, id)) ? clearAll : enableAll;
-				this.change(apply(this.enabledIds, this.allIds, ids));
+				const ids = this.catalog.filter((row) => row.model?.provider === provider).map((row) => row.fullId);
+				const enabled = this.enabledIds;
+				this.changeMany(!!enabled && ids.some((id) => !enabled.has(id)), new Set(ids));
 			}
 			return;
 		}
 
 		// Save/persist to settings
 		if (kb.matches(data, "app.models.save")) {
-			this.callbacks.onPersist(this.enabledIds === null ? null : [...this.enabledIds]);
+			this.callbacks.onPersist(this.enabledIds && [...this.enabledIds]);
 			this.isDirty = false;
 			this.footerText.setText(this.getFooterText());
 			return;
@@ -238,7 +228,10 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		}
 
 		// Pass everything else to search input
+		const previous = this.searchInput.getValue();
 		this.searchInput.handleInput(data);
+		if (this.searchInput.getValue() === previous) return;
+		this.listState.selectedIndex = 0;
 		this.refresh();
 	}
 }

@@ -19,8 +19,17 @@ import { ProviderRequestContextController } from "../src/core/provider-request-c
 import { ProviderRequestRuntimeController } from "../src/core/provider-request-runtime-controller.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import {
+	estimateCharacterTokens,
+	estimateContextTokens,
+	MessageTokenTotals,
+} from "../src/kernel/compaction/message-tokens.ts";
 import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
-import { createVersionedMessageHistory, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
+import {
+	advanceMessageContentRevision,
+	createVersionedMessageHistory,
+	immutableHistoryMessage,
+} from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -64,6 +73,49 @@ function fixturePipeline(
 		},
 	});
 }
+
+it("extends a raw token count only for appended messages and invalidates it on rewrite", () => {
+	const totals = new MessageTokenTotals();
+	const reads = vi.spyOn(totals, "tokensFor");
+	const start = { role: "user" as const, content: "open", timestamp: 1 };
+	const messages = createVersionedMessageHistory([immutableHistoryMessage(start)!]);
+	expect(totals.measure(messages)).toEqual({ tokens: estimateCharacterTokens(messages), requests: 0 });
+	reads.mockClear();
+	totals.measure(messages);
+	expect(reads).not.toHaveBeenCalled();
+	messages.push(
+		immutableHistoryMessage({
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "text", text: "ok" }],
+			stopReason: "stop",
+			timestamp: 2,
+			usage: { ...createEmptyUsage(), input: 1000, totalTokens: 1000 },
+		})!,
+	);
+	expect(totals.measure(messages)).toEqual({ tokens: estimateCharacterTokens(messages), requests: 1 });
+	expect(reads).toHaveBeenCalledExactlyOnceWith(messages[1]);
+	expect(totals.estimateContext(messages).tokens).toBe(1000);
+	const tail = { ...start, content: "an extended follow-up", timestamp: 3 };
+	messages.push(immutableHistoryMessage(tail)!);
+	expect(totals.estimateContext(messages)).toEqual(estimateContextTokens(messages));
+	const alternate = [messages[0]!, tail];
+	for (const history of [messages, alternate, messages, messages.slice(0, 1)]) {
+		expect(totals.measure(history).tokens).toBe(estimateCharacterTokens(history));
+		expect(totals.estimateContext(history)).toEqual(estimateContextTokens(history));
+	}
+	messages[1] = immutableHistoryMessage({ ...start, timestamp: 4 })!;
+	expect(totals.measure(messages)).toEqual({ tokens: estimateCharacterTokens(messages), requests: 0 });
+	expect(totals.estimateContext(messages).lastUsageIndex).toBeNull();
+	const mutable = [start];
+	const before = totals.measure(mutable).tokens;
+	advanceMessageContentRevision(start);
+	start.content = "the same message with different contents";
+	expect(totals.measure(mutable).tokens).toBeGreaterThan(before);
+	expect(totals.measure(mutable).tokens).toBe(estimateCharacterTokens(mutable));
+});
 
 it("keeps storage previews unleased and resolves inherited readers from one lineage snapshot", () => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-context-storage-"));

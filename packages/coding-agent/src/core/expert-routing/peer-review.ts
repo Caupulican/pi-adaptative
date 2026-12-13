@@ -21,6 +21,7 @@ import { sameReviewModel } from "./independence.ts";
 import { groundPeerFindings, resolvePeerReviewOperationCwd } from "./peer-review-context.ts";
 import {
 	buildPeerEvidenceGaps,
+	PEER_DISPOSITION_GUIDANCE,
 	peerFindingsSchema,
 	peerReportId,
 	peerReportObligationGroups,
@@ -63,8 +64,16 @@ export const peerReviewRequestSchema = Type.Object(
 			description:
 				"The text the reviewer must be able to quote verbatim: paste the relevant source, diff, check output, adverse findings and limitations. The reviewer has no file access, so a file:line reference alone is not evidence and its findings cannot be grounded.",
 		}),
-		newlyModifiedFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 512 }), { maxItems: 64 })),
-		cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+		newlyModifiedFiles: Type.Optional(
+			Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
+				maxItems: 64,
+				description:
+					"Changed paths relative to the session directory or absolute. Use one checkout per delivery review.",
+			}),
+		),
+		cwd: Type.Optional(
+			Type.String({ minLength: 1, maxLength: 1000, description: "Working directory of the reviewed checkout." }),
+		),
 		scope: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 	},
 	{ additionalProperties: false },
@@ -665,7 +674,7 @@ export class PeerReviewController {
 					))
 		)
 			return refused(
-				"Resolve current peer findings in the root: peer resolve with System One, or an evidenced peer acknowledge when System One is off.",
+				`Resolve open findings with same-lane receipts through peer resolve when System One is enabled. ${PEER_DISPOSITION_GUIDANCE}`,
 			);
 		const journalIdentity = sha256Json(runtime.journal.read());
 		await context.assertCurrent();
@@ -701,11 +710,19 @@ export class PeerReviewController {
 			return { status: "unavailable", reason: "Peer reviews are root-only; workers report to their parent." };
 		if (!Value.Check(peerReviewRequestSchema, request))
 			return { status: "unavailable", reason: "Invalid or oversized peer review request" };
-		const requested = { ...request };
+		const requested = structuredClone(request);
 		const settings = { ...this.deps.getAdvisorSettings() };
 		const admission = this.bindRequest(requested, settings);
 		if (!admission.ok) return { status: "unavailable", reason: admission.reason };
-		const operationCwd = resolvePeerReviewOperationCwd(requested, runtime.getCwd?.());
+		let operationCwd: string | undefined;
+		try {
+			operationCwd = resolvePeerReviewOperationCwd(requested, runtime.getCwd?.());
+		} catch (error) {
+			return {
+				status: "unavailable",
+				reason: error instanceof Error ? error.message : "Cannot identify the reviewed checkout.",
+			};
+		}
 		const captureOpts = {
 			...(requested.stage === "plan" ? { skipDeliveryFingerprint: true } : {}),
 			...(operationCwd !== undefined ? { operationCwd } : {}),

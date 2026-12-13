@@ -11,6 +11,7 @@ import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { antigravityGeminiEffortFamily } from "./antigravity-effort.ts";
 
 export type LatestModelTier = "default" | "workhorse";
+export type ModelVersion = readonly [number, number, number];
 
 export interface LatestModelSelectionOptions {
 	/** `"default"` prefers the primary coding/flagship model; `"workhorse"` prefers the fast/flash-class worker model. */
@@ -74,7 +75,7 @@ interface ParsedModelFeatures<T extends LatestModelCandidate = LatestModelCandid
 	readonly model: T;
 	readonly lineage: string;
 	readonly hasVersion: boolean;
-	readonly version: readonly [number, number, number];
+	readonly version: ModelVersion;
 	readonly isPreview: boolean;
 	readonly isAlias: boolean;
 	readonly isLatestAlias: boolean;
@@ -168,7 +169,7 @@ function modelLineageOf(leaf: string): string {
  */
 export function parseModelVersionTuple(modelId: string): {
 	readonly hasVersion: boolean;
-	readonly version: readonly [number, number, number];
+	readonly version: ModelVersion;
 } {
 	const { withoutDate } = canonicalModelLeaf(modelId);
 	// Normalize Bedrock `-v1` wrapper suffix only when another version precedes it (e.g. `claude-opus-4-6-v1`).
@@ -210,7 +211,7 @@ export function parseModelVersionTuple(modelId: string): {
 	return { hasVersion: false, version: [0, 0, 0] };
 }
 
-function compareVersionsDesc(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+export function compareVersionsDesc(a: ModelVersion, b: ModelVersion): number {
 	if (b[0] !== a[0]) return b[0] - a[0];
 	if (b[1] !== a[1]) return b[1] - a[1];
 	return b[2] - a[2];

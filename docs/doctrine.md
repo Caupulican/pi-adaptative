@@ -31,8 +31,11 @@ Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/c
 
 **Sent bytes are never rewritten.** Deduplication and erasure act only on history the provider has
 not seen (`sentPrefixCount`); host records are opaque to path aliasing so their bytes are the same
-on the request that introduces them and every request after.
-Enforced by: packages/coding-agent/src/core/context/path-alias-table.ts; packages/coding-agent/src/core/context/prefix-stability.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts
+on the request that introduces them and every request after. When a tool call consumes a harness
+notice, follow-up requests in that submission retain the marker and body beside the admitted owner.
+This placement creates no new delivery or consumption record. It ends when that owner leaves the
+request window or the submission ends.
+Enforced by: packages/coding-agent/src/core/context/path-alias-table.ts; packages/coding-agent/src/core/context/prefix-stability.ts; packages/coding-agent/src/core/parent-input-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/parent-note-request-loop.test.ts
 
 **Query visibility preserves prefix custody and reports its signed cost.** A relevance verdict is
 scoped to the exact query and bounded evidence revision it judged. An unsent stale result may become
@@ -76,11 +79,15 @@ stays packed while frozen (already-accepted packed bytes remain compacted across
 epoch bumps while `retrievalAvailable` refreshes from current store availability). Rewrites therefore happen at most once per stride, never per turn and never
 because a run started; the long-session gate counts them against the number of crossings instead of a
 flat append share. Compaction summarizes the packed projection, and a deterministic checkpoint is
-recorded as `fallback` with its cause, never `success`.
-Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
+recorded as `fallback` with its cause, never `success`. If an auxiliary summarizer cannot resolve
+auth or readiness, the compaction loop tries the session tier once. If that tier was already
+selected or also fails, the next step is a deterministic checkpoint.
+Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts; packages/coding-agent/test/deterministic-compaction.test.ts
 
 **Each run uses its own settings and messages.** Changes to provider hooks apply to the
-next run. An isolated peer request captures its input before callbacks can change it.
+next run. An isolated peer request captures its input before callbacks can change it. One delivery
+review can bind only one checkout. Declared changes in multiple checkouts need separate reviews,
+including when the session starts in their common parent directory.
 Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
@@ -138,7 +145,12 @@ a lane keeps the level it last sent against a host adjustment (host-turn and boo
 while its cache is warm; the owner's own level, a return to it, and the owner's cost ceiling always
 pass. Why: measured on the owner's sessions a reasoning-only change made a cold cache five times as
 likely (47% against a 9% baseline).
-Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
+Both foreground and worker lanes use the same learned compaction costs. Each supplies its own
+history and request overhead. Idle work owns one wake or one admitted job. Cancelling a job
+keeps its runtime reader until cleanup finishes. A prepared summary can be applied only to
+the branch, model, scope and settings it describes. A provider reading supplies an absolute
+context budget only for its matching checkpoint, timestamp and token count.
+Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts; packages/coding-agent/test/idle-compaction.test.ts; packages/coding-agent/test/context-audit-history.test.ts
 
 **A live knowledge replacement authorizes only its own proved wire interval.** The request planner
 marks the exact final provider-message range occupied by request-only projections. A replacement may
@@ -670,8 +682,11 @@ including after compaction. A retained row already covered by the checkpoint con
 Loss of individual failure identities requires a separate acknowledgment of that loss.
 Command failures and semantic findings have separate recovery paths, even with identical IDs.
 A configured controller retained after a live disable still permits reasoned waivers. A waiver
-creates no passing receipt.
-Enforced by: packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts
+creates no passing receipt. Each verified invocation owns its outcome. Dispatch checks the
+receiving branch and active findings after asynchronous work. A judged checkout must still
+match the candidate used for admission. Losing proof after execution leaves the finding open
+and preserves the tool's actual result.
+Enforced by: packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts; packages/coding-agent/test/verification-cross-repo-and-storage.test.ts
 
 **Delivery uses the proven candidate.** Commit proof is local. A no-push binding covers branch and
 tag pushes. A dependent action waits for the preceding receipt, and the branch push names the
@@ -743,8 +758,10 @@ Enforced by: prose only
 **A degenerate output loop ends before the cap.** The stream guard ends a response whose trailing
 window repeats the tier's number of times, classified as a runaway, never retried unchanged. The
 comparison collapses ordered-list markers, so an enumerated loop whose only change is its number
-is still a loop, while rows that differ only in their numbers are still output.
-Enforced by: packages/coding-agent/src/kernel/reliability/watchdogs.ts (outputRepetition ends the stream as an output runaway before the cap); packages/coding-agent/src/kernel/reliability/classifier.ts (runaway_output is never retried)
+is still a loop, while rows that differ only in their numbers are still output. The guard samples
+raw argument deltas separately for each tool call even when partial JSON parsing stalls. A delta
+containing only JSON padding leaves the idle deadline unchanged.
+Enforced by: packages/coding-agent/src/kernel/reliability/watchdogs.ts (outputRepetition ends the stream as an output runaway before the cap); packages/coding-agent/src/kernel/reliability/classifier.ts (runaway_output is never retried); packages/coding-agent/test/provider-stream-watchdog.test.ts
 
 **Caller cancellation owns outer-stream settlement.** Before provider setup completes, cancellation
 settles immediately. After setup, the provider has a bounded grace period to publish its own abort
@@ -1425,6 +1442,11 @@ prompt resets both allowances: it resumes any system-blocked goal (`resume_goal`
 `source: "system"`) and clears the streak and the collection; automatic resumes never impersonate
 owner intent. Explicit owner pause, block, stop and `autoContinueGoal: false` are untouched.
 Enforced by: packages/coding-agent/src/core/goals/goal-session-controller.ts; packages/coding-agent/src/core/goals/goal-state.ts; packages/coding-agent/test/goal-check-retention.test.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts
+
+**Model searches show newer versions first.** One display policy compares numeric versions
+across providers for browsing and search. Favorites and active selections keep their identity.
+Display order leaves saved cycling order, routing eligibility and calibration execution intact.
+Enforced by: packages/coding-agent/src/presentation/model-catalog.ts; packages/coding-agent/test/editor-submit-router.test.ts; packages/coding-agent/test/settings-router-selector.test.ts
 
 **Settings follow the selected scope.** Changing the destination of an edit leaves every saved
 value intact. The next edit writes only the chosen field to that destination. Reopening the menu

@@ -5,6 +5,7 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { CompactionCacheFacts } from "../context/cache-knowledge.ts";
 
 /**
  * The comparison behind an early compaction: keep the prefix and resume, or compact now and continue on
@@ -106,7 +107,13 @@ export function compactionVerdictDecision(
 	};
 }
 
-export function priceCompaction(input: CompactionEconomicsInput): CompactionEconomicsVerdict {
+export function priceCompaction(input: CompactionEconomicsInput | undefined): CompactionEconomicsVerdict {
+	if (!input)
+		return {
+			proceed: false,
+			reason: "insufficient_evidence",
+			detail: "no compaction on record to learn a compaction's size and cost from",
+		};
 	const costs = compactionCosts(input);
 	if (!costs) {
 		return { proceed: false, reason: "insufficient_evidence", detail: "prices unknown; no fabricated savings" };
@@ -196,26 +203,37 @@ export function planIdlePreparation(
 	input: IdlePreparationInput,
 ): { prepareAtMs: number; valueUsd: number } | undefined {
 	const costs = compactionCosts(input);
-	const gaps = input.returnGapsMs.filter((gap) => Number.isFinite(gap) && gap >= 0);
-	if (!costs || gaps.length === 0) return undefined;
+	if (!costs) return undefined;
+	const times = [...new Set(input.candidateTimesMs)].filter((time) => time > 0).sort((a, b) => a - b);
+	if (!times.length) return undefined;
 	const share = (gapMs: number, bound: -1 | 1) => {
 		const estimate = input.retainedAt(gapMs);
 		if (!estimate) return bound > 0 ? 1 : 0;
 		return Math.min(1, Math.max(0, estimate.retained + bound * estimate.standardError));
 	};
-	const benefit = (gap: number) => {
+	// Only the preparation cost varies with t. Price each return once, preserving observation order
+	// for the floating-point sum and counting even the early returns in the denominator.
+	let samples = 0;
+	let last = 0;
+	const returns: { gap: number; benefit: number }[] = [];
+	for (const gap of input.returnGapsMs) {
+		if (!Number.isFinite(gap) || gap < 0) continue;
+		samples++;
+		if (gap <= times[0]!) continue;
+		last = Math.max(last, gap);
 		const warm = share(gap, 1);
 		const resume = costs.resume(warm);
-		return (
-			Math.min(resume, costs.summarize(warm) + costs.continueCompacted) - Math.min(resume, costs.continueCompacted)
-		);
-	};
+		const benefit =
+			Math.min(resume, costs.summarize(warm) + costs.continueCompacted) - Math.min(resume, costs.continueCompacted);
+		returns.push({ gap, benefit });
+	}
 	let best: { prepareAtMs: number; valueUsd: number } | undefined;
-	for (const t of [...new Set(input.candidateTimesMs)].filter((time) => time > 0).sort((a, b) => a - b)) {
-		const later = gaps.filter((gap) => gap > t);
-		if (later.length === 0) break;
+	for (const t of times) {
+		if (t >= last) break;
 		const preparation = costs.summarize(share(t, -1));
-		const value = later.reduce((sum, gap) => sum + benefit(gap) - preparation, 0) / gaps.length;
+		let sum = 0;
+		for (const { gap, benefit } of returns) if (gap > t) sum = sum + benefit - preparation;
+		const value = sum / samples;
 		// Among equally valuable moments the latest wins: a later preparation wastes less on a return the
 		// learned gaps did not show.
 		if (value > 0 && (!best || value >= best.valueUsd)) best = { prepareAtMs: t, valueUsd: value };
@@ -263,17 +281,16 @@ export function priceExecutor(input: {
 			reason: "no learned request count, worker prefix, valid fan-out count or prices; the talker keeps the work",
 		};
 	}
-	const coldOf = (pricing: EffectiveModelPricing) => (pricing.cacheWrite > 0 ? pricing.cacheWrite : pricing.input);
 	const talkerUsd = requests * usd(input.talkerPrefixTokens, talker.cacheRead);
 	// Every independent worker pays its own prefix and brief cold once, reads them on later requests,
 	// and generates its own bounded report. Only the final combined evidence is appended to the talker.
 	const workerStart = input.workerPrefixTokens + input.briefTokens;
 	const workerUsd =
 		workers *
-			(usd(workerStart, coldOf(worker)) +
+			(usd(workerStart, coldInputPrice(worker)) +
 				Math.max(0, requests - 1) * usd(workerStart, worker.cacheRead) +
 				usd(input.reportTokens, worker.output)) +
-		usd(input.reportTokens, coldOf(talker));
+		usd(input.reportTokens, coldInputPrice(talker));
 	const workerLabel = `${workers} worker${workers === 1 ? "" : "s"}`;
 	return workerUsd < talkerUsd
 		? {
@@ -300,33 +317,35 @@ export function compactionPricingFor(input: {
 	readonly summarizerSharesLane: boolean;
 	readonly prefixTokens: number;
 	readonly nonCompactableTokens?: number;
-	readonly outcome: { readonly afterRatio: number; readonly outputRatio: number };
-	readonly remainingRequests: number;
-}): Omit<CompactionEconomicsInput, "retained"> {
+	readonly facts: CompactionCacheFacts;
+}): CompactionEconomicsInput | undefined {
+	const { outcome } = input.facts;
+	if (!outcome) return;
 	const nonCompactableTokens = Math.max(0, Math.min(input.prefixTokens, Math.round(input.nonCompactableTokens ?? 0)));
 	const compactableTokens = Math.max(0, input.prefixTokens - nonCompactableTokens);
 	const compactedTokens = Math.max(
 		nonCompactableTokens,
-		Math.min(input.prefixTokens, nonCompactableTokens + Math.round(compactableTokens * input.outcome.afterRatio)),
+		Math.min(input.prefixTokens, nonCompactableTokens + Math.round(compactableTokens * outcome.afterRatio)),
 	);
 	const pre = resolveEffectiveModelPricing(input.model, input.prefixTokens);
-	const post = resolveEffectiveModelPricing(input.model, compactedTokens);
-	const summarizerPricing = resolveEffectiveModelPricing(input.summarizer, input.prefixTokens);
-	const coldOf = (pricing: EffectiveModelPricing | undefined) =>
-		pricing ? (pricing.cacheWrite > 0 ? pricing.cacheWrite : pricing.input) : undefined;
+	const post =
+		compactedTokens === input.prefixTokens ? pre : resolveEffectiveModelPricing(input.model, compactedTokens);
+	const summarizerPricing =
+		input.summarizer === input.model ? pre : resolveEffectiveModelPricing(input.summarizer, input.prefixTokens);
 	return {
 		prefixTokens: input.prefixTokens,
 		...(input.nonCompactableTokens !== undefined ? { nonCompactableTokens } : {}),
 		compactedTokens,
-		summaryOutputTokens: Math.round(compactableTokens * input.outcome.outputRatio),
-		remainingRequests: input.remainingRequests,
+		summaryOutputTokens: Math.round(compactableTokens * outcome.outputRatio),
+		remainingRequests: Math.max(1, input.facts.remainingRequests ?? 1),
+		retained: input.facts.retained,
 		summarizerSharesLane: input.summarizerSharesLane,
 		cacheReadUsdPerMillion: pre?.cacheRead,
-		coldUsdPerMillion: coldOf(pre),
-		summarizerColdUsdPerMillion: coldOf(summarizerPricing),
+		coldUsdPerMillion: pre && coldInputPrice(pre),
+		summarizerColdUsdPerMillion: summarizerPricing && coldInputPrice(summarizerPricing),
 		outputUsdPerMillion: summarizerPricing?.output,
 		compactedCacheReadUsdPerMillion: post?.cacheRead,
-		compactedColdUsdPerMillion: coldOf(post),
+		compactedColdUsdPerMillion: post && coldInputPrice(post),
 	};
 }
 
@@ -337,6 +356,10 @@ export interface EffectiveModelPricing {
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
 	readonly tierActive: boolean;
+}
+
+export function coldInputPrice(pricing: EffectiveModelPricing): number {
+	return pricing.cacheWrite > 0 ? pricing.cacheWrite : pricing.input;
 }
 
 export function resolveEffectiveModelPricing(
@@ -359,8 +382,11 @@ export function resolveEffectiveModelPricing(
 	const baseWrite = model.cost?.cacheWrite ?? 0;
 
 	if (model.cost?.tiers && model.cost.tiers.length > 0) {
-		const sorted = [...model.cost.tiers].sort((a, b) => b.inputTokensAbove - a.inputTokensAbove);
-		const matchingTier = sorted.find((tier) => tokens > tier.inputTokensAbove);
+		let matchingTier: (typeof model.cost.tiers)[number] | undefined;
+		for (const tier of model.cost.tiers) {
+			if (tokens > tier.inputTokensAbove && (!matchingTier || tier.inputTokensAbove > matchingTier.inputTokensAbove))
+				matchingTier = tier;
+		}
 		if (matchingTier) {
 			return {
 				input: matchingTier.input ?? baseInput,

@@ -312,6 +312,14 @@ describe("differential terminal rendering, editor stacks, and fuzzy search prope
 		);
 	});
 
+	it("uses the requested order before fuzzy score without mutating the input", () => {
+		const items = ["match", "other match", "match here", "absent"];
+		const prioritized = (a: string, b: string) => Number(a === "match") - Number(b === "match");
+		expect(fuzzyFilter(items, "match", String, prioritized)).toEqual(["match here", "other match", "match"]);
+		expect(fuzzyFilter(items, "  ", String, prioritized)).toEqual(["other match", "match here", "absent", "match"]);
+		expect(items).toEqual(["match", "other match", "match here", "absent"]);
+	});
+
 	it("preserves all items on empty fuzzyFilter queries and matches exact substrings", () => {
 		fc.assert(
 			fc.property(

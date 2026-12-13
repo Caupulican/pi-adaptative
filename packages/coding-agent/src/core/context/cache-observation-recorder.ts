@@ -45,11 +45,16 @@ export function addIdleHolderRole(holder: CacheIdleHolder, role: string): CacheI
 	return holder;
 }
 
-export function idleHolder(sincePreviousReply: readonly { role: string }[]): CacheIdleHolder {
-	return sincePreviousReply.reduce<CacheIdleHolder>(
-		(holder, message) => addIdleHolderRole(holder, message.role),
-		"host",
-	);
+export function idleHolder(messages: readonly { role: string }[], reply: AssistantMessage): CacheIdleHolder {
+	const end = messages.lastIndexOf(reply);
+	let holder: CacheIdleHolder = "host";
+	for (let index = (end < 0 ? messages.length : end) - 1; index >= 0; index--) {
+		const role = messages[index]!.role;
+		if (role === "assistant") break;
+		holder = addIdleHolderRole(holder, role);
+		if (holder === "owner") break;
+	}
+	return holder;
 }
 
 /**

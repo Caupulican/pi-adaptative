@@ -1,6 +1,6 @@
 /**
  * Compaction support: summarizer model selection (#30 cost guard), request-auth resolution
- * with session-model fallback, and window-adapted compaction settings.
+ * for one tier at a time, and window-adapted compaction settings.
  *
  * This is the policy half of compaction. CompactionController owns detection, execution, retry,
  * persistence, notification, and cancellation; AgentSession keeps compatibility delegations at
@@ -19,6 +19,7 @@ import {
 	type StructuredCompactionRequest,
 	summarizerCanIngest,
 } from "../kernel/compaction/compaction.ts";
+import type { ModelAndAuth } from "../kernel/compaction/loop.ts";
 import type { AgentLoopConfig, ResolvedProviderRequestAuth } from "../kernel/index.ts";
 import { sanitizeLegacyPathAliasLegends } from "../kernel/legacy-path-alias-legend.ts";
 import type { ProviderRequestSnapshotContext, StreamFn } from "../kernel/loop-config.ts";
@@ -359,56 +360,36 @@ export class CompactionSupport {
 		}
 	}
 
-	/**
-	 * Resolve the summarizer model AND its request auth for auto-compaction. The cheap auxiliary
-	 * model (#30) can be nominally available yet fail key resolution at request time (expired
-	 * OAuth, revoked key) — or, for a managed-local model, fail the readiness/residency gate (
-	 * server down, model not installed, residency refused). Falling back to the session model keeps
-	 * auto-compaction working in exactly the situations where manual /compact works; only when
-	 * neither resolves do we fail — and then with a concrete message instead of a silent no-op or a
-	 * bypass of the readiness gate.
-	 */
-	async resolveModelAndAuth(
-		compactionModel: Model<Api>,
-		sessionModel: Model<Api>,
-	): Promise<{ model: Model<Api>; failure?: string } & ResolvedProviderRequestAuth> {
-		if (this.deps.isRawStream()) {
-			const registry = this.deps.getModelRegistry();
-			let auth = await registry.getApiKeyAndHeaders(compactionModel);
-			let readiness: string | undefined;
-			if (registry.canUseResolvedRequestAuth(compactionModel, auth)) {
-				readiness = await this.readinessFailure(auth.model);
-				if (!readiness) return { ...this.freezeRequestAuth(auth.model, auth), model: auth.model };
-			}
-			const isSameModel = modelsAreEqual(compactionModel, sessionModel);
-			if (!isSameModel) {
-				auth = await registry.getApiKeyAndHeaders(sessionModel);
-				if (registry.canUseResolvedRequestAuth(sessionModel, auth)) {
-					readiness = await this.readinessFailure(auth.model);
-					if (!readiness) return { ...this.freezeRequestAuth(auth.model, auth), model: auth.model };
+	/** Resolve exactly one tier. Report when the selected auxiliary is already the session model. */
+	async resolveModelAndAuth(compactionModel: Model<Api>, sessionModel: Model<Api>): Promise<ModelAndAuth> {
+		let modelTier: ModelAndAuth["modelTier"] = modelsAreEqual(compactionModel, sessionModel) ? "session" : "cheap";
+		let model = compactionModel;
+		try {
+			let auth: ResolvedProviderRequestAuth;
+			if (this.deps.isRawStream()) {
+				const registry = this.deps.getModelRegistry();
+				const result = await registry.getApiKeyAndHeaders(model);
+				if (!registry.canUseResolvedRequestAuth(model, result)) {
+					return {
+						model,
+						modelTier,
+						failure: `no usable request authentication for the summarizer (${model.id})`,
+					};
 				}
+				auth = this.freezeRequestAuth(result.model, result);
+			} else {
+				// A custom stream can inject its own auth. A configured host resolver remains authoritative.
+				auth = this.freezeRequestAuth(model, await this.getRequestAuth(model));
 			}
-			return {
-				model: sessionModel,
-				failure: readiness
-					? `summarizer ${isSameModel ? compactionModel.id : sessionModel.id} not ready: ${readiness}`
-					: `no usable request authentication for the summarizer (tried ${compactionModel.id}${isSameModel ? "" : ` and ${sessionModel.id}`})`,
-			};
+			model = auth.model ?? compactionModel;
+			if (modelsAreEqual(model, sessionModel)) modelTier = "session";
+			const readiness = await this.readinessFailure(model);
+			if (readiness) return { model, modelTier, failure: `summarizer ${model.id} not ready: ${readiness}` };
+			return { ...auth, model, modelTier };
+		} catch {
+			// A throwing resolver is also a failed lookup. Its exception may contain provider-specific auth data.
+			return { model, modelTier, failure: `could not resolve request authentication for summarizer ${model.id}` };
 		}
-
-		// A host resolver owns snapshot failures. Only a custom stream without that resolver owns
-		// its own auth injection; every managed-local summarizer still passes the readiness gate.
-		const requestAuth = this.freezeRequestAuth(compactionModel, await this.getRequestAuth(compactionModel));
-		const requestModel = requestAuth.model ?? compactionModel;
-		const readiness = await this.readinessFailure(requestModel);
-		if (readiness) {
-			return {
-				...requestAuth,
-				model: requestModel,
-				failure: `summarizer ${compactionModel.id} not ready: ${readiness}`,
-			};
-		}
-		return { ...requestAuth, model: requestModel };
 	}
 
 	private getExplicitCompactionModelSetting(): string | undefined {

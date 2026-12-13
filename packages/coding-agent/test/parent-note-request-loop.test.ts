@@ -105,7 +105,7 @@ it("counts only local turn inputs as owed when a bot reopens a fork", () => {
 });
 
 describe("next-owner-turn parent_note_request dedupe and toolUse consumption", () => {
-	it("consumes harness-notice on the first toolUse response without looping parent_note_request", async () => {
+	it("consumes a notice on the first toolUse and appends to the same provider prefix without a second binding", async () => {
 		const { manager, appendSnapshot, assistantMsg } = createFixture();
 		appendInput(manager, "notice-1", "next-owner-turn", HARNESS_NOTICE_CUSTOM_TYPE, "Harness notice: hold active.");
 		const ownerMsg = { role: "user" as const, content: "Run check", timestamp: 1 };
@@ -114,12 +114,14 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 		const ownerEntryId = manager.appendMessage(ownerMsg);
 		manager.authorizeParentNoteOwner(ownerInputId, 1);
 
+		let epoch = 1;
 		const planFn = projectParentInputs(
 			async (req) => ({ messages: req.messages }),
 			manager,
-			() => 1,
+			() => epoch,
 		);
-		const plan1 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		const opening = manager.buildSessionContext().messages;
+		const plan1 = await planFn({ messages: opening, attempt: 0, sentPrefixCount: 0 });
 		appendSnapshot("req-1", [ownerEntryId]);
 		expect(manager.recordParentNoteRequest("req-1", plan1.messages, convertToLlm(plan1.messages))).toEqual([
 			"notice-1",
@@ -127,11 +129,30 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 
 		const answer1Id = manager.appendMessage(assistantMsg("toolUse", 2));
 		manager.appendProviderRequestTerminal("req-1", "completed", answer1Id);
+		manager.appendForegroundToolStart("req-1", answer1Id, "tc-2", "self_compact");
+		const resultId = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-2",
+			toolName: "self_compact",
+			content: [{ type: "text", text: "No changes." }],
+			isError: false,
+			timestamp: 3,
+		});
+		manager.appendForegroundToolTerminal("req-1", answer1Id, "tc-2", "self_compact", "success", {
+			resultMessageEntryId: resultId,
+		});
 
 		// Harness notice was consumed on the completed toolUse turn: no pending note remains for req-2.
 		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(0);
-		const plan2 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
-		appendSnapshot("req-2", [ownerEntryId, answer1Id]);
+		const messages = manager.buildSessionContext().messages;
+		const followup = { messages, attempt: 0, sentPrefixCount: opening.length };
+		const plan2 = await planFn(followup);
+		expect(convertToLlm(plan2.messages)).toEqual([
+			...convertToLlm(plan1.messages),
+			...convertToLlm(messages.slice(-2)),
+		]);
+		expect(plan2.isCurrent?.()).toBe(true);
+		appendSnapshot("req-2", [ownerEntryId, answer1Id, resultId]);
 		expect(manager.recordParentNoteRequest("req-2", plan2.messages, convertToLlm(plan2.messages))).toEqual([]);
 
 		const noteRequests = manager
@@ -147,6 +168,16 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 		await expect(
 			resolveParentInputConsumption(consumedEntries[0]!, manager.getParentInputConsumptionSource()),
 		).resolves.toHaveLength(1);
+
+		// A replaced owner cannot inherit the projection, even in the same slot of this submission.
+		const replaced = messages.map((message) =>
+			message.role === "user" ? { ...message, content: "A different prompt" } : message,
+		);
+		expect((await planFn({ ...followup, messages: replaced })).messages).toEqual(replaced);
+		epoch++;
+		expect(plan2.isCurrent?.()).toBe(false);
+		expect(plan2.isDispatchCurrent?.()).toBe(false);
+		expect((await planFn(followup)).messages).toEqual(messages);
 	});
 
 	it("keeps proactive-note pending across toolUse, dedupes parent_note_request across steps, and settles on stop", async () => {

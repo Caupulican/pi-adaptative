@@ -83,8 +83,7 @@ export interface WorkbenchOptions {
 	nativeStatus?: Component;
 	brand: string;
 	title?: () => string;
-	conversationTitle?: () => string;
-	switchChatChip?: () => string | undefined;
+	conversationHeader?: () => { title: string; switchLabel?: string };
 	chatRoster?: () => WorkbenchChatRosterSnapshot | undefined;
 	autoFoldEmptyChats?: boolean;
 	branch?: () => string | null;
@@ -686,14 +685,15 @@ export class WorkbenchComponent extends Container {
 		const following = this.conversation.following;
 		// Following the latest is the default and needs no word; only a reader scrolled away is told.
 		const stateText = following ? "" : ` · ${text.reading}`;
-		const convTitle = this.options.conversationTitle?.() || text.conversation;
+		const header = this.options.conversationHeader?.();
+		const convTitle = header?.title || text.conversation;
 		const heading = theme.bold(theme.fg("text", convTitle)) + theme.fg("muted", stateText);
 		const headingWidth = visibleWidth(convTitle) + visibleWidth(stateText);
 		// The way back to a pane the operator hid, offered while the left pane draws nothing; it names what a click opens at this width.
 		const mayOpen = (this.leftPaneHidden || this.graphHidden) && !this.leftPaneKind;
 		const opens = mayOpen ? this.leftPaneToOpen(this.zoneWidth) : undefined;
 		// The roster's own rows select every chat while it is drawn, so its chip is offered only without it.
-		const switchChatLabel = this.leftPaneKind === "chats" ? undefined : this.options.switchChatChip?.();
+		const switchChatLabel = this.leftPaneKind === "chats" ? undefined : header?.switchLabel;
 		// Chips drop from the end on a narrow header; the only way back to a hidden left pane comes first.
 		const buttons: { action: WorkbenchHeaderButtonAction; label: string }[] = [
 			...(opens

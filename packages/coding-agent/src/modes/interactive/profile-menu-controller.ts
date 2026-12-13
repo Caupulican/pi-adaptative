@@ -35,6 +35,7 @@ import {
 	type TextInputSelectionHost,
 } from "./interactive-selection-prompts.ts";
 import type { LiveSessionServices } from "./live-session.ts";
+import { modelOptionsWithSaved } from "./model-picker-options.ts";
 import { profileResourceKinds } from "./profile-resource-kinds.ts";
 
 type EditableProfile = NormalizedProfile | (Omit<NormalizedProfile, "source"> & { source?: undefined });
@@ -802,21 +803,13 @@ export class ProfileMenuController {
 		const text = interfaceText().profilesScreen.menu;
 		// The value the code keeps for "no model pinned"; only its label comes from the catalogue.
 		const inheritValue = text.inheritValue;
-		const availableModelOptions = [...this.ui.getAutoLearnModelOptions()];
-		if (profileModel && !availableModelOptions.some((option) => option.value === profileModel)) {
-			availableModelOptions.unshift({
-				value: profileModel,
-				label: profileModel,
-				description: text.unavailableModelDescription,
-			});
-		}
 		const modelOptions = [
 			{
 				value: inheritValue,
 				label: text.inherit.label,
 				description: text.inherit.description,
 			},
-			...availableModelOptions,
+			...modelOptionsWithSaved(this.ui.getAutoLearnModelOptions(), profileModel, text.unavailableModelDescription),
 		];
 
 		return await new Promise<string | null | undefined>((resolve) => {

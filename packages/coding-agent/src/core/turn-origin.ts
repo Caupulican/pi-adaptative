@@ -18,8 +18,12 @@ import {
 	PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE,
 	PARENT_NOTE_REQUEST_CUSTOM_TYPE,
 } from "../kernel/session/parent-input-ledger.ts";
-import type { SessionEntry } from "../kernel/session/session-entries.ts";
-import { GOAL_OWNER_CORRECTION_CUSTOM_TYPE, QUEUED_INPUT_CUSTOM_TYPE } from "../kernel/session/session-entries.ts";
+import {
+	COMPACTION_PREPARED_CUSTOM_TYPE,
+	GOAL_OWNER_CORRECTION_CUSTOM_TYPE,
+	QUEUED_INPUT_CUSTOM_TYPE,
+	type SessionEntry,
+} from "../kernel/session/session-entries.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { visitSessionAncestry } from "../kernel/session/session-tree.ts";
 import { WORKER_PROJECT_ENROLLMENT_CUSTOM_TYPE } from "../kernel/session/worker-project-enrollment.ts";
@@ -61,7 +65,6 @@ import {
 	SELF_COMPACTION_RELEASED_CUSTOM_TYPE,
 	SELF_COMPACTION_REQUEST_CUSTOM_TYPE,
 } from "./compaction/self-compaction.ts";
-import { COMPACTION_PREPARED_CUSTOM_TYPE } from "./compaction-controller.ts";
 import { CONTEXT_VISIBILITY_PROJECTION_CUSTOM_TYPE } from "./context/context-prompt-enforcement.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "./context/path-alias-table.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE } from "./cost/usage-receipt.ts";

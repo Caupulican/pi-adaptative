@@ -23,6 +23,7 @@ import { CacheLaneGuard } from "../src/core/context/cache-lane-guard.ts";
 import {
 	CacheObservationRecorder,
 	cacheLaneKey,
+	idleHolder,
 	messageCachePolicy,
 	readCacheExpiryPolicy,
 } from "../src/core/context/cache-observation-recorder.ts";
@@ -72,6 +73,18 @@ function policy(overrides: Partial<CacheExpiryPolicy> = {}): CacheExpiryPolicy {
 		...overrides,
 	};
 }
+it("identifies the wake only between the previous assistant and the reply being recorded", () => {
+	const reply = createAssistantMessage(model);
+	const owner = { role: "user" };
+	const tool = { role: "toolResult" };
+	const host = { role: "custom" };
+	const prior = { role: "assistant" };
+	expect(idleHolder([owner, prior, tool, host, reply, owner], reply)).toBe("tool");
+	expect(idleHolder([prior, owner, host, tool, reply], reply)).toBe("owner");
+	expect(idleHolder([owner, prior, host, reply], reply)).toBe("host");
+	expect(idleHolder([prior, tool], reply)).toBe("tool");
+});
+
 function message(ttl = "1h", at = 1000): AssistantMessage {
 	vi.spyOn(Date, "now").mockReturnValue(at);
 	const output = createAssistantMessage(model);

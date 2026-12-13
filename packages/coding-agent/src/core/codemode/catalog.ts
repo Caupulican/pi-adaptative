@@ -245,6 +245,16 @@ function isEmptyObjectParameters(schema: unknown): boolean {
 	return schema.type === "object" && isPlainRecord(schema.properties) && Object.keys(schema.properties).length === 0;
 }
 
+/** Nested calls always use the foreground form. Only hide the optional session-task switch on handoff tools. */
+function nestedParameters(tool: CodeModeSourceTool): unknown {
+	const schema: unknown = tool.parameters;
+	if (!tool.backgroundArguments || !isPlainRecord(schema) || !isPlainRecord(schema.properties)) return schema;
+	const { background, ...properties } = schema.properties;
+	if (!isPlainRecord(background) || background.type !== "boolean") return schema;
+	if (Array.isArray(schema.required) && schema.required.includes("background")) return schema;
+	return { ...schema, properties };
+}
+
 function isDeferredTool(tool: CodeModeSourceTool): boolean {
 	const explicit = Reflect.get(tool, "deferred");
 	if (typeof explicit === "boolean") return explicit;
@@ -356,9 +366,8 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 			}
 		}
 
-		const paramType = isEmptyObjectParameters(tool.parameters)
-			? "args?: {}"
-			: `args: ${renderTsType(tool.parameters, 0)}`;
+		const parameters = nestedParameters(tool);
+		const paramType = isEmptyObjectParameters(parameters) ? "args?: {}" : `args: ${renderTsType(parameters, 0)}`;
 		const result = hasStructuredToolData(tool.name)
 			? "string & { readonly text: string; readonly data: Record<string, unknown> }"
 			: "string";
@@ -379,7 +388,7 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 				summary,
 				signature,
 				readOnly,
-				parameters: tool.parameters,
+				parameters,
 				mutation,
 				deferred,
 			},

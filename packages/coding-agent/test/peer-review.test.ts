@@ -9,10 +9,15 @@ import {
 	type Model,
 } from "@caupulican/pi-ai";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import { advisorBadge } from "../src/core/codemode/wiring.ts";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
 import { capturePeerReviewContext } from "../src/core/expert-routing/peer-review-context.ts";
-import { peerFindingReason, peerReportId } from "../src/core/expert-routing/peer-review-contract.ts";
+import {
+	peerFindingReason,
+	peerReportFindingGroups,
+	peerReportId,
+} from "../src/core/expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model-resolver.ts";
@@ -112,6 +117,26 @@ function reviewHarness(raw = JSON.stringify(report)) {
 		runCompletion,
 		completion,
 	};
+}
+
+function verificationHost() {
+	let stored: SemanticVerificationSnapshot | undefined;
+	const getCandidate = () => ({ id: "candidate", scope: "work", kind: "repository" as const });
+	const host = {
+		getReceiverId: () => "receiver",
+		getCandidate,
+		getCandidateScope: () => getCandidate().scope,
+		captureCandidate: async () => getCandidate(),
+		captureFence: () => () => true,
+		storage: {
+			getBranchKey: () => "branch",
+			readRecords: () => stored,
+			appendRecord: (_key: string, value: SemanticVerificationSnapshot) => {
+				stored = structuredClone(value);
+			},
+		},
+	};
+	return { host, read: () => stored };
 }
 
 beforeAll(() => {
@@ -363,21 +388,7 @@ describe("independent peer review", () => {
 	});
 
 	it("closes exactly the receiving review's registered obligations after reloading the durable record", () => {
-		let stored: SemanticVerificationSnapshot | undefined;
-		const getCandidate = () => ({ id: "candidate", scope: "work", kind: "repository" as const });
-		const host = {
-			getReceiverId: () => "receiver",
-			getCandidate,
-			captureCandidate: async () => getCandidate(),
-			captureFence: () => () => true,
-			storage: {
-				getBranchKey: () => "branch",
-				readRecords: () => stored,
-				appendRecord: (_key: string, value: SemanticVerificationSnapshot) => {
-					stored = structuredClone(value);
-				},
-			},
-		};
+		const { host, read } = verificationHost();
 		const coordinator = () => new VerificationCoordinator(host, vi.fn());
 		const v = coordinator();
 		const group = [{ source: "peer_review", reasons: ["A shared reason containing alpha"] }];
@@ -391,11 +402,109 @@ describe("independent peer review", () => {
 			coordinator().acknowledgePeerFindings("alpha", "Checked its evidence:\nverified durable reload"),
 		).toHaveLength(1);
 		expect(
-			stored?.obligations
-				.filter((item) => item.status === "active")
+			read()
+				?.obligations.filter((item) => item.status === "active")
 				.map((item) => item.source)
 				.sort(),
 		).toEqual(["completion", "peer_review"]);
+	});
+
+	it("names missing proof and stops same-candidate retry advice across a reload without settling the report", async () => {
+		const { host } = verificationHost();
+		const judge = vi.fn(async () => ({
+			id: "denied",
+			answers: {
+				verification_resolution_valid: { noul: 0.2 },
+				reproduction_addresses_finding: { choice: "addresses", probabilities: { addresses: 0.99 } },
+				reproduction_refutes_finding: { choice: "does_not_refute", probabilities: { does_not_refute: 0.99 } },
+			},
+		}));
+		let verification = new VerificationCoordinator(host, judge);
+		const { controller, deps, journal } = reviewHarness();
+		deps.runtime!.isSystemOneEnabled = () => true;
+		deps.requestVerification = (key, findings, gaps) =>
+			verification.requireReport(key, peerReportFindingGroups(findings, gaps));
+		deps.releaseVerification = (key) => verification.releaseReport(key);
+		const review = await controller.review({ ...request, stage: "delivery" });
+		const tool = createPeerReviewToolDefinition(controller, () => verification);
+		const discovery = searchCodeModeCatalog([tool], { detail: "full" }).matches[0]!;
+		expect(discovery.summary).toContain("one checkout");
+		expect(discovery.parameters).toMatchObject({
+			properties: { acknowledgement: { description: expect.stringContaining("root_decision_only") } },
+		});
+		const context = {} as Parameters<typeof tool.execute>[4];
+		const id = verification.status().obligations[0]!.id;
+		const check = async (path: string) => {
+			await verification.executeOperation({ tool: "read", args: { path }, cwd: "work" }, async () => ({
+				content: [{ type: "text", text: "persist(record)" }],
+				details: {},
+			}));
+			return verification.status().receipts.at(-1)!.id;
+		};
+		const resolve = (receiptId: string) =>
+			tool.execute(
+				"resolve",
+				{
+					action: "resolve",
+					resolution: { id, disposition: "rejected", evidence: [{ receiptId, role: "reproduction" }] },
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const first = await check("write.ts");
+		expect(await resolve(first)).toMatchObject({
+			isError: true,
+			content: [{ text: expect.stringMatching(/reproduction_refutes_finding.*materially different/) }],
+		});
+		verification = new VerificationCoordinator(host, judge);
+		expect(await resolve(first)).toMatchObject({ details: { reason: "evidence_already_judged" } });
+		expect(judge).toHaveBeenCalledTimes(1);
+		expect(await resolve(await check("reload.ts"))).toMatchObject({
+			isError: true,
+			content: [{ text: expect.stringMatching(/Stop retrying.*acknowledge.*root_decision_only/) }],
+		});
+		expect(judge).toHaveBeenCalledTimes(2);
+		expect(verification.status().obligations).toHaveLength(1);
+		expect(journal.read()[0]?.acknowledgement).toBeUndefined();
+		expect(
+			await tool.execute(
+				"ack",
+				{
+					action: "acknowledge",
+					acknowledgement: {
+						reviewKey: review.reviewKey!,
+						evidence: "Inspected both paths. Reload remains unverified.",
+					},
+				},
+				undefined,
+				undefined,
+				context,
+			),
+		).toMatchObject({
+			isError: false,
+			details: { validation: "root_decision_only", closedObligationIds: [id] },
+		});
+	});
+
+	it("discards a queued resolution if the branch changed before its first lookup", async () => {
+		const { host } = verificationHost();
+		let branch = 1;
+		host.captureFence = () => {
+			const start = branch;
+			return () => branch === start;
+		};
+		const lookup = vi.spyOn(host, "captureCandidate");
+		const judge = vi.fn();
+		const verification = new VerificationCoordinator(host, judge);
+		const pending = verification.resolve({ id: "old", disposition: "rejected", evidence: [] });
+		branch++;
+		await expect(pending).resolves.toMatchObject({
+			status: "unresolved",
+			reason: expect.stringContaining("branch changed"),
+		});
+		expect(lookup).not.toHaveBeenCalled();
+		expect(judge).not.toHaveBeenCalled();
 	});
 
 	it("recovers ownership for historical reportId-less peer obligations and rejects ambiguous matches before ack", () => {
@@ -425,6 +534,7 @@ describe("independent peer review", () => {
 			{
 				getReceiverId: () => "receiver",
 				getCandidate,
+				getCandidateScope: () => getCandidate().scope,
 				captureCandidate: async () => getCandidate(),
 				captureFence: () => () => true,
 				storage: {

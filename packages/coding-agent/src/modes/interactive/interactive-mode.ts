@@ -666,20 +666,13 @@ export class InteractiveMode {
 			getEditor: () => this.editor,
 			getSettings: () => this.settingsManager,
 			getStreamingMessage: () => this.events.getStreamingMessage(),
-			getConversationTitle: () => this.botTeamChat.getConversationTitleLabel(),
-			getSwitchChatChip: () => this.botTeamChat.getSwitchChipLabel(),
-			getChatRoster: () => {
-				const activeTarget = this.botTeamChat.getActiveTarget();
-				return {
-					activeTarget,
-					rootModelLabel: this.session.getRootModelLabel(),
-					rootRunning: this.session.isStreaming,
-					bots: this.chatBots(),
-					lanes: this.session.listManagedLanes(),
-					teams: this.session.listPersistentTeams(),
-				};
-			},
-			getPersistentBots: () => this.chatBots(),
+			getConversationHeader: () => this.botTeamChat.getConversationHeader(),
+			getChatRoster: () => ({
+				...this.botTeamChat.getChatRoster(),
+				rootRunning: this.session.isStreaming,
+				lanes: this.session.listManagedLanes(),
+			}),
+			getPersistentBots: () => this.botTeamChat.getChatBots(),
 			onSelectChatTarget: (target) => this.botTeamChat.selectTargetFromUi(target),
 			onSwitchChat: () => this.showBotTeamSelector(),
 		});
@@ -2286,10 +2279,7 @@ export class InteractiveMode {
 	private updateThinkingBlockVisibility(hidden: boolean): void {
 		this.settingsManager.setHideThinkingBlock(hidden);
 		const effective = this.settingsManager.getHideThinkingBlock();
-		const streamingComponent = this.events.getStreamingComponent();
-		if (streamingComponent && !this.chatContainer.children.includes(streamingComponent)) {
-			streamingComponent.setHideThinkingBlock(effective);
-		}
+		this.events.refreshThinkingVisibility(effective);
 		this.syncTranscriptDisplay({ hideThinkingBlock: effective });
 	}
 
@@ -2348,24 +2338,11 @@ export class InteractiveMode {
 	// Selectors
 	// =========================================================================
 
-	/** The bots a chat list shows: a retired bot or worker is history, not a chat to resume; the open chat stays listed. */
-	private chatBots() {
-		const activeTarget = this.botTeamChat.getActiveTarget();
-		return this.session
-			.listPersistentBots()
-			.filter(
-				(bot) => bot.state !== "retired" || (activeTarget.kind === "bot" && activeTarget.agentId === bot.agentId),
-			);
-	}
-
 	private showBotTeamSelector(): void {
 		this.showSelector((done) => {
 			const selector = new BotTeamSelectorComponent({
-				activeTarget: this.botTeamChat.getActiveTarget(),
-				rootModelLabel: this.session.getRootModelLabel(),
+				...this.botTeamChat.getChatRoster(),
 				rootStatusLabel: this.session.getRootStatusLabel(),
-				bots: this.chatBots(),
-				teams: this.session.listPersistentTeams(),
 				onSelectTarget: (target) => {
 					done();
 					this.botTeamChat.selectTargetFromUi(target);
@@ -2703,7 +2680,7 @@ export class InteractiveMode {
 		};
 		this.subscriptionGeneration++;
 		attempt(() => this.stopStartupTools());
-		attempt(() => this.events.discardToolProgress());
+		attempt(() => this.events.dispose());
 		attempt(() => this.unsubscribeHumanInputActivity?.());
 		this.unsubscribeHumanInputActivity = undefined;
 		attempt(() => this.unsubscribePersistenceFence?.());

@@ -37,6 +37,7 @@ import {
 	registerTransformersModel,
 	unregisterLocalModel,
 } from "../../core/models/local-registration.ts";
+import { formatModelRef } from "../../core/models/model-identity.ts";
 import { matchesInstalledLocalModel, normalizeModelSource } from "../../core/models/model-ref.ts";
 import { NEEDLE_SMOKE_TOOLS, NeedleRuntime } from "../../core/models/needle-runtime.ts";
 import { installOllamaModel } from "../../core/models/ollama-model-installation.ts";
@@ -61,6 +62,7 @@ import type {
 import type { ToolProbeResult } from "../../core/tool-protocol-controller.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
+import { modelsForDisplay } from "../../presentation/model-catalog.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { FitnessRoleSelectorComponent } from "./components/fitness-role-selector.ts";
 import {
@@ -289,7 +291,7 @@ async function listLocalModels(host: LocalModelHost): Promise<void> {
 	const runtime = host.session.getLocalRuntime();
 	const status = await runtime.detect();
 	if (status.serverModelsError) throw new Error(status.serverModelsError);
-	const models = status.serverModels;
+	const models = modelsForDisplay(status.serverModels, (model) => model.name);
 	const ollamaLines = status.serverUp
 		? [
 				words.listHeader(
@@ -306,32 +308,31 @@ async function listLocalModels(host: LocalModelHost): Promise<void> {
 					: runtime.installGuide().map((line) => `  ${line}`)),
 			];
 	const fitness = FitnessStore.forAgentDir(getAgentDir()).getForHost();
+	const probeFor = (model: Pick<Model<Api>, "provider" | "id">) => {
+		const ref = formatModelRef(model);
+		const report = fitness.find((entry) => entry.model === ref);
+		return report ? words.probed(probeReport(report)) : words.unprobed(ref);
+	};
 	const transformersModels = host.modelRegistry
 		.getAll()
 		.filter((model) => model.provider === HF_TRANSFORMERS_PROVIDER);
 	const transformersLines = await Promise.all(
-		transformersModels.map(async (model) => {
+		modelsForDisplay(transformersModels, (model) => model.id).map(async (model) => {
 			const runtime = host.session.getTransformersRuntime(model.id, model.baseUrl);
 			const runtimeStatus = await runtime.detect();
-			const report = fitness.find((entry) => entry.model === `${HF_TRANSFORMERS_PROVIDER}/${model.id}`);
 			const readiness = runtimeStatus.serverUp
 				? words.readinessRunning
 				: runtimeStatus.runtimeInstalled
 					? words.readinessInstalled
 					: words.readinessMissing;
-			const probe = report
-				? words.probed(probeReport(report))
-				: words.unprobed(`${HF_TRANSFORMERS_PROVIDER}/${model.id}`);
-			return words.transformersRow(model.id, readiness, runtimeStatus.cacheDir, probe);
+			return words.transformersRow(model.id, readiness, runtimeStatus.cacheDir, probeFor(model));
 		}),
 	);
 	const lines = [
 		...ollamaLines,
 		...models.map((model) => {
-			const report = fitness.find((entry) => entry.model === `ollama/${model.name}`);
 			const gb = (model.sizeBytes / 1e9).toFixed(2);
-			const probe = report ? words.probed(probeReport(report)) : words.unprobed(`ollama/${model.name}`);
-			return words.ollamaRow(model.name, gb, probe);
+			return words.ollamaRow(model.name, gb, probeFor({ provider: OLLAMA_PROVIDER, id: model.name }));
 		}),
 		...(transformersLines.length > 0 ? [words.transformersHeader, ...transformersLines] : []),
 		words.listCommands,
@@ -822,7 +823,7 @@ async function addModel(host: LocalModelHost, ref: string, suggestion?: ModelSug
 export function showModelSuggestionSelector(host: LocalModelHost): void {
 	host.showSelector((done) => {
 		const selector = new ModelSuggestionSelectorComponent(
-			DEFAULT_MODEL_SUGGESTIONS,
+			modelsForDisplay(DEFAULT_MODEL_SUGGESTIONS, (suggestion) => suggestion.pullRef),
 			async (suggestion) => {
 				done();
 				await addModel(host, suggestion.pullRef, suggestion);

@@ -119,6 +119,77 @@ it("counts completion-only tool output once", async () => {
 	expect(await stream.result()).toMatchObject({ stopReason: "error" });
 });
 
+const streamingCall = { type: "toolCall" as const, id: "call_1", name: "execute", arguments: {} };
+
+it.each([
+	['{"input":{"value":"', "abcd"],
+	['{"code":', "????"],
+	['{"code":"done"}', "????"],
+])(
+	"stops runaway raw tool arguments following %s while the parsed snapshot stays unchanged",
+	async (prefix, fragment) => {
+		const { provider, stream, onAbort, onStall } = await watchedProvider({
+			outputRepetitionRepeats: 3,
+			outputRepetitionWindowChars: 4,
+		});
+		const partial = message([streamingCall, { ...streamingCall, id: "call_2" }]);
+		for (const delta of [prefix, ...Array<string>(6).fill(fragment)]) {
+			provider.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+			provider.push({ type: "toolcall_delta", contentIndex: 1, delta: "x", partial });
+		}
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await stream.result()).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringMatching(/^output runaway:/),
+		});
+		expect(onAbort).toHaveBeenCalledOnce();
+		expect(onStall).not.toHaveBeenCalled();
+	},
+);
+
+it.each([false, true])("accepts JSON padding before the idle deadline (coalesced: %s)", async (coalesced) => {
+	const { provider, stream, onAbort } = await watchedProvider({
+		outputRepetitionRepeats: 3,
+		outputRepetitionWindowChars: 4,
+	});
+	const toolCall = { ...streamingCall, arguments: { code: "done" } };
+	const partial = message([toolCall]);
+	const chunks = ['{"code":"done"}', ...Array<string>(8).fill("    ")];
+	for (const delta of coalesced ? [chunks.join("")] : chunks) {
+		provider.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+	}
+	provider.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+	provider.push({ type: "done", reason: "toolUse", message: partial });
+	expect(await stream.result()).toBe(partial);
+	expect(onAbort).not.toHaveBeenCalled();
+});
+
+it("does not extend a tool deadline with sparse JSON padding", async () => {
+	const { provider, stream, onStall } = await watchedProvider();
+	const partial = message([streamingCall]);
+	provider.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"code":"done"}', partial });
+	await vi.advanceTimersByTimeAsync(90);
+	provider.push({ type: "toolcall_delta", contentIndex: 0, delta: " \n", partial });
+	await vi.advanceTimersByTimeAsync(10);
+	expect(onStall).toHaveBeenCalledExactlyOnceWith({ phase: "active", elapsedMs: 100 });
+	expect(await stream.result()).toMatchObject({ stopReason: "error" });
+});
+
+it.each([0, 3])("keeps distinct calls separate with a repetition threshold of %i", async (repeats) => {
+	const { provider, stream, onAbort } = await watchedProvider({
+		outputRepetitionRepeats: repeats,
+		outputRepetitionWindowChars: 4,
+	});
+	const partial = message([streamingCall, { ...streamingCall, id: "call_2" }]);
+	for (const contentIndex of [0, 1, 0, 1]) {
+		provider.push({ type: "toolcall_delta", contentIndex, delta: repeats ? "abcd" : "abcd".repeat(4), partial });
+		await vi.advanceTimersByTimeAsync(75);
+	}
+	provider.push({ type: "done", reason: "stop", message: partial });
+	expect(await stream.result()).toBe(partial);
+	expect(onAbort).not.toHaveBeenCalled();
+});
+
 it("settles and aborts the request even if its stall observer throws", async () => {
 	const onStall = vi.fn(() => {
 		throw new Error("stall observer failed");

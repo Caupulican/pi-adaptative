@@ -137,8 +137,8 @@ export type StreamIdleOptionsResolver = (...args: Parameters<StreamFn>) => Parti
 
 /**
  * How many times the trailing window of generated text occurs in the recent output, when that
- * count reaches the guard's threshold; undefined otherwise. Text, thinking, and the string values
- * of a streaming tool call's arguments all count.
+ * count reaches the guard's threshold; undefined otherwise. Text, thinking, and raw streaming
+ * tool arguments all count, even when partial JSON parsing has stopped making progress.
  */
 export const DEFAULT_OUTPUT_REPETITION_REPEATS = 6;
 export const DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS = 200;
@@ -147,26 +147,10 @@ export const DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS = 200;
 const ORDERED_LIST_MARKER_RE = /(?<![\w.])\d+[.)](?=\s)/g;
 const CALLER_ABORT_TERMINAL_GRACE_MS = 1_000;
 
-function outputRepetition(message: AssistantMessage, opts: StreamIdleOptions): number | undefined {
+function outputRepetition(text: string, opts: StreamIdleOptions): number | undefined {
 	const repeatsNeeded = opts.outputRepetitionRepeats ?? DEFAULT_OUTPUT_REPETITION_REPEATS;
 	const window = opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS;
 	if (!(repeatsNeeded > 0) || !(window > 0)) return undefined;
-	const lastBlock = message.content[message.content.length - 1];
-	if (!lastBlock) return undefined;
-	// A loop can also live inside a tool call's arguments (measured live: a step selector of
-	// "s1-1-1-1..." hundreds of characters long), so the string values of the streamed arguments
-	// count as output too.
-	const text =
-		lastBlock.type === "text"
-			? lastBlock.text
-			: lastBlock.type === "thinking"
-				? lastBlock.thinking
-				: lastBlock.type === "toolCall"
-					? Object.values(lastBlock.arguments ?? {})
-							.filter((value): value is string => typeof value === "string")
-							.join("\n")
-					: undefined;
-	if (text === undefined) return undefined;
 	if (text.length < window * repeatsNeeded) return undefined;
 	// Compare with ordered-list markers collapsed: an enumerated loop ("2. retry the step",
 	// "3. retry the step", ... "513. retry the step") changes only its marker per repetition and
@@ -189,34 +173,51 @@ function outputRepetition(message: AssistantMessage, opts: StreamIdleOptions): n
 
 /** Sample hot deltas, and always check the threshold crossing and the end of a block. */
 function repetitionProbe(opts: StreamIdleOptions) {
-	const threshold =
-		(opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS) *
-		(opts.outputRepetitionRepeats ?? DEFAULT_OUTPUT_REPETITION_REPEATS);
-	let block = -1;
-	let chars = 0;
-	let deltas = 0;
-	let checked = false;
+	const window = opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS;
+	const repeatsNeeded = opts.outputRepetitionRepeats ?? DEFAULT_OUTPUT_REPETITION_REPEATS;
+	const threshold = window * repeatsNeeded;
+	const retainedChars = threshold * 2;
+	const sampleChars = Math.min(256, threshold);
+	const blocks = new Map<number, { chars: number; deltas: number; checked: boolean; rawToolText?: string }>();
 	return (message: AssistantMessage, event: AssistantMessageEvent): number | undefined => {
-		if (threshold <= 0) return undefined;
-		if ("contentIndex" in event && event.contentIndex !== block) {
-			block = event.contentIndex;
-			chars = 0;
-			deltas = 0;
-			checked = false;
+		if (!(window > 0) || !(repeatsNeeded > 0) || !Number.isFinite(retainedChars) || !("contentIndex" in event))
+			return undefined;
+		const block = message.content[event.contentIndex];
+		if (!block) return undefined;
+		let state = blocks.get(event.contentIndex);
+		if (!state) {
+			state = { chars: 0, deltas: 0, checked: false };
+			blocks.set(event.contentIndex, state);
 		}
+		if (event.type === "toolcall_delta") {
+			state.rawToolText =
+				event.delta.length >= retainedChars
+					? event.delta.slice(-retainedChars)
+					: ((state.rawToolText ?? "") + event.delta).slice(-retainedChars);
+		}
+		const text =
+			block.type === "text" ? block.text : block.type === "thinking" ? block.thinking : (state.rawToolText ?? "");
 		if ("delta" in event) {
-			chars += event.delta.length;
-			deltas++;
-			const tail = message.content.at(-1);
-			const length =
-				tail?.type === "text" ? tail.text.length : tail?.type === "thinking" ? tail.thinking.length : chars;
-			if (!checked && length < threshold && tail?.type !== "toolCall") return undefined;
-			if ((checked || tail?.type === "toolCall") && chars < 256 && deltas < 16) return undefined;
+			state.chars += event.delta.length;
+			state.deltas++;
+			if (!state.checked && text.length < threshold) return undefined;
+			if (state.checked && state.chars < sampleChars && state.deltas < 16) return undefined;
+		} else {
+			blocks.delete(event.contentIndex);
 		}
-		const repeats = outputRepetition(message, opts);
-		checked = true;
-		chars = 0;
-		deltas = 0;
+		// The provider may coalesce the last JSON token and its padding into a single delta.
+		let repeats = outputRepetition(block.type === "toolCall" ? text.trimEnd() : text, opts);
+		if (repeats === undefined && block.type === "toolCall") {
+			repeats = outputRepetition(
+				Object.values(block.arguments ?? {})
+					.filter((value): value is string => typeof value === "string")
+					.join("\n"),
+				opts,
+			);
+		}
+		state.checked = true;
+		state.chars = 0;
+		state.deltas = 0;
 		return repeats;
 	};
 }
@@ -543,6 +544,9 @@ function eventProgressPhase(
 		case "toolcall_delta":
 		case "thinking_delta":
 			if (event.delta.length === 0 || completedBlocks.has(event.contentIndex)) return undefined;
+			// A provider can keep sending JSON padding after its last useful argument. Padding alone neither
+			// renews the deadline nor proves a runaway, even when a valid JSON value has a long whitespace suffix.
+			if (event.type === "toolcall_delta" && !/\S/u.test(event.delta)) return undefined;
 			return event.type === "thinking_delta" ? "quiet" : "active";
 		case "text_end":
 		case "thinking_end":

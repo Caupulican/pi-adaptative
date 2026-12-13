@@ -6,7 +6,7 @@
  */
 
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
-import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
+import { MessageTokenTotals } from "../../kernel/compaction/message-tokens.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
@@ -44,15 +44,6 @@ function rememberBoundedValue<T>(map: Map<string, T>, key: string, value: T, max
 	if (map.size > maxSize) map.delete(map.keys().next().value!);
 }
 
-/** The messages a reply's request carried since the previous reply (see `idleHolder`). */
-export function sincePreviousReply(messages: readonly AgentMessage[], reply: AgentMessage): readonly AgentMessage[] {
-	const end = messages.lastIndexOf(reply);
-	const before = end >= 0 ? messages.slice(0, end) : messages;
-	let start = before.length;
-	while (start > 0 && before[start - 1]?.role !== "assistant") start--;
-	return before.slice(start);
-}
-
 export interface CacheLaneGuardDeps {
 	getSessionId(): string;
 	getCwd(): string;
@@ -72,6 +63,7 @@ export class CacheLaneGuard {
 	readonly custody = new CacheCustody();
 	readonly knowledge: CacheKnowledge;
 	private readonly observations: CacheObservationRecorder;
+	private readonly workerTokens = new MessageTokenTotals();
 	private readonly workerEarlyVerdicts = new Map<string, string>();
 	private readonly workerEnvelopeTokens = new Map<string, number>();
 	private readonly sanctionedBreakKindByRequestId = new Map<string, string>();
@@ -119,7 +111,7 @@ export class CacheLaneGuard {
 				...(matched?.prefixIntact !== undefined ? { prefixIntact: matched.prefixIntact } : {}),
 				...(divergenceKind ? { divergenceKind } : {}),
 				lineage: request.lineage,
-				holder: "holder" in request ? request.holder : idleHolder(sincePreviousReply(request.history, message)),
+				holder: "holder" in request ? request.holder : idleHolder(request.history, message),
 			});
 			if (row) {
 				const policy = row.measuredCachePolicy;
@@ -258,40 +250,33 @@ export class CacheLaneGuard {
 		const now = Date.now();
 		const conversation = `${this.deps.getSessionId()}/worker:${agentId}`;
 		const lane = cacheLaneKey(model.api, model.provider, model.id);
-		const outcome = this.knowledge.compactionOutcome(lane, now);
-		const compactableTokens = estimateCharacterTokens(messages);
-		const observedOverhead = Math.max(0, contextTokens - compactableTokens);
-		const nonCompactableTokens =
-			observedOverhead > 0
-				? observedOverhead
-				: (this.workerEnvelopeTokens.get(conversation) ?? this.knowledge.medianWorkerPrefixTokens(now));
-		let verdict: CompactionEconomicsVerdict;
-		let remainingRequests = 1;
-		let pricing: ReturnType<typeof compactionPricingFor> | undefined;
-		if (!outcome || nonCompactableTokens === undefined) {
-			verdict = {
-				proceed: false,
-				reason: "insufficient_evidence",
-				detail:
-					nonCompactableTokens === undefined
-						? "worker request envelope has not been measured yet"
-						: "no compaction on record to learn a compaction's size and cost from",
-			};
-		} else {
-			const { retained } = this.knowledge.currentRetention(conversation, lane, now);
-			const lineage = this.knowledge.lineage(conversation, historyLineage(messages), now);
-			remainingRequests = Math.max(1, lineage ? (lineage.remaining ?? lineage.elapsed) : 1);
-			pricing = compactionPricingFor({
-				model,
-				summarizer: model,
-				summarizerSharesLane: true,
-				prefixTokens: compactableTokens + nonCompactableTokens,
-				nonCompactableTokens,
-				outcome,
-				remainingRequests,
-			});
-			verdict = priceCompaction({ ...pricing, ...(retained ? { retained } : {}) });
+		const facts = this.knowledge.compactionFacts(conversation, lane, now, () => historyLineage(messages));
+		let pricing: ReturnType<typeof compactionPricingFor>;
+		if (facts.outcome) {
+			const compactableTokens = this.workerTokens.measure(messages).tokens;
+			const overhead = contextTokens - compactableTokens;
+			const nonCompactableTokens =
+				overhead > 0
+					? overhead
+					: (this.workerEnvelopeTokens.get(conversation) ?? this.knowledge.medianWorkerPrefixTokens(now));
+			if (nonCompactableTokens !== undefined)
+				pricing = compactionPricingFor({
+					model,
+					summarizer: model,
+					summarizerSharesLane: true,
+					prefixTokens: compactableTokens + nonCompactableTokens,
+					nonCompactableTokens,
+					facts,
+				});
 		}
+		const verdict: CompactionEconomicsVerdict =
+			facts.outcome && !pricing
+				? {
+						proceed: false,
+						reason: "insufficient_evidence",
+						detail: "worker request envelope has not been measured yet",
+					}
+				: priceCompaction(pricing);
 		const key = !verdict.proceed && verdict.reason === "insufficient_evidence" ? verdict.detail : verdict.reason;
 		if (verdict.proceed || this.workerEarlyVerdicts.get(conversation) !== key) {
 			rememberBoundedValue(this.workerEarlyVerdicts, conversation, key, MAX_TRACKED_WORKER_CONVERSATIONS);
@@ -300,7 +285,7 @@ export class CacheLaneGuard {
 					conversation,
 					prefixTokens: pricing?.prefixTokens ?? contextTokens,
 					...(pricing ? { compactedTokens: pricing.compactedTokens } : {}),
-					remainingRequests,
+					remainingRequests: pricing?.remainingRequests ?? 1,
 				}),
 			);
 		}

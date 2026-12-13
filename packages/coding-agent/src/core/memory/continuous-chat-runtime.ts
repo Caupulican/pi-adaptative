@@ -61,6 +61,10 @@ export const CONTINUOUS_CHAT_FOREGROUND_QUIET_MS = 2_000;
 /** The earliest a hold's wake fires, so a hold that still reports itself at its own wake cannot spin dispatch. */
 const CONTINUOUS_CHAT_HOLD_MIN_WAKE_MS = 1_000;
 
+function waitingForSummary(hold: ContinuousChatDispatchHold | undefined): boolean {
+	return hold?.reasons.length === 1 && hold.reasons[0] === "in-flight";
+}
+
 /**
  * The foreground turn phase as the runtime sees it, the pair the knowledge collector takes too. A turn pins its view
  * when it starts and excludes its own messages, so a summary of them cannot reach that turn; claiming one while it runs
@@ -580,7 +584,9 @@ export class ContinuousChatRuntime {
 					this.activeHold = hold;
 					this.armHoldAlarm(hold.retryInMs);
 					const noticed = hold.reasons.includes("configuration") ? hold.message : hold.reasons.join(",");
-					if (this.holdNoticed !== noticed) {
+					if (waitingForSummary(hold) && this.jobs.size > 0) {
+						this.holdNoticed = undefined;
+					} else if (this.holdNoticed !== noticed) {
 						this.holdNoticed = noticed;
 						harnessLog.warn("memory", "model-backed chat summaries are held", {
 							reasons: hold.reasons,
@@ -624,6 +630,8 @@ export class ContinuousChatRuntime {
 		// `finally` runs after the job is registered, so the map entry is always present when it is removed.
 		const job = this.runJob(item, localOnly).finally(() => {
 			this.jobs.delete(key);
+			// Recheck the durable slot immediately. A late physical response keeps its own fallback alarm.
+			if (!localOnly && waitingForSummary(this.activeHold)) this.clearHoldAlarm();
 			this.requestPump();
 		});
 		this.jobs.set(key, job);

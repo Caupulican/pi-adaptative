@@ -40,6 +40,7 @@ import { wrapToolWithVerification } from "../src/core/system-one/session-verific
 import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
 import type { SemanticVerificationSnapshot } from "../src/core/system-one/verification-obligations.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
+import { bashBackgroundArguments } from "../src/core/tools/bash-background.ts";
 import { createCodeModeExecuteTool, createCodeModeSearchTool } from "../src/core/tools/codemode.ts";
 import { createEditTool } from "../src/core/tools/edit.ts";
 import { FileMutationIntentController } from "../src/core/tools/file-mutation-intent.ts";
@@ -47,6 +48,7 @@ import { withFileMutationQueue } from "../src/core/tools/file-mutation-queue.ts"
 import { createGrepTool } from "../src/core/tools/grep.ts";
 import { type NestedCallHost, startNestedCall } from "../src/core/tools/nested-tool-call.ts";
 import { createReadTool } from "../src/core/tools/read.ts";
+import { bashSchema } from "../src/core/tools/schemas/bash.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
 import type { AgentContext, AgentTool, AgentToolCall } from "../src/kernel/index.ts";
 import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.ts";
@@ -117,6 +119,7 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 		{
 			getReceiverId: () => "receiver",
 			getCandidate,
+			getCandidateScope: () => getCandidate().scope,
 			captureCandidate: async () => getCandidate(),
 			captureFence: () => () => true,
 			storage: {
@@ -200,7 +203,7 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 	).toEqual(["bash", "bash", "bash", "edit", "read"]);
 	expect(coordinator.status().obligations).toHaveLength(1);
 	await expect(
-		coordinator.checkOperation({ tool: "goal", args: { action: "complete" }, cwd: "/work" }),
+		coordinator.executeOperation({ tool: "goal", args: { action: "complete" }, cwd: "/work" }, vi.fn()),
 	).rejects.toThrow("same_lane_verification_required");
 	expect(judge).toHaveBeenCalledTimes(3);
 
@@ -382,6 +385,33 @@ it("returns the complete JSON schema even when its description exceeds a compact
 	expect(result.content[0]).toMatchObject({ text: expect.stringContaining(`schema=${JSON.stringify(schema)}`) });
 });
 
+it("advertises only the foreground form inside execute and keeps standalone handoff intact", async () => {
+	const started = vi.fn();
+	const bash: AgentTool<typeof bashSchema> = {
+		name: "bash",
+		label: "bash",
+		description: "Run a shell command.",
+		parameters: bashSchema,
+		backgroundArguments: bashBackgroundArguments,
+		async execute(_id, args) {
+			started(args);
+			return { content: [{ type: "text", text: "done" }], details: {} };
+		},
+	};
+	const { execute, search } = surface([bash]);
+	const nested = searchCodeModeCatalog([bash], { detail: "full" }).matches[0]!;
+	expect(nested.signature).not.toContain("background");
+	expect(nested.parameters).toHaveProperty("properties.command");
+	expect(nested.parameters).not.toHaveProperty("properties.background");
+	expect(projectToolsForProvider([bash])[0]!.parameters).toHaveProperty("properties.background");
+	expect(projectToolsForProvider([bash, search, execute])[1]!.description).toMatch(/foreground.*nohup.*disown/);
+	const other = { ...bash, name: "other", backgroundArguments: undefined };
+	expect(searchCodeModeCatalog([other]).matches[0]!.signature).toContain("background?: boolean");
+
+	await execute.execute("legacy", { code: 'await tools.bash({command:"echo bounded",background:true});' });
+	expect(started).toHaveBeenCalledExactlyOnceWith({ command: "echo bounded" });
+});
+
 it.each(["await", "drain"])("reports the parent deadline with a started child during %s", async (mode) => {
 	vi.useFakeTimers();
 	try {
@@ -402,17 +432,24 @@ it.each(["await", "drain"])("reports the parent deadline with a started child du
 					started.resolve();
 				}),
 		);
-		const result = surface([wait]).execute.execute("drain", {
-			code: mode === "await" ? 'return await tools.wait({path:"f"});' : 'tools.wait({path:"f"}); return "queued";',
+		const call =
+			mode === "await" ? 'return await tools.wait({path:"f"});' : 'tools.wait({path:"f"}); return "queued";';
+		const result = surface([fixtureTool("write", () => "written"), wait]).execute.execute("drain", {
+			code: `await tools.write({path:"kept"}); ${call}`,
 			timeout: 1,
 		});
-		const rejection = expect(result).rejects.toMatchObject({
-			failureCode: "codemode_limit",
-			message: expect.stringContaining("exceeded its 1s deadline"),
-		});
+		const rejection = result.catch((error: unknown) => error);
 		await started.promise;
 		await vi.advanceTimersByTimeAsync(1000);
-		await rejection;
+		const error = await rejection;
+		expect(error).toMatchObject({
+			failureCode: "codemode_limit",
+			receipt: { codeMode: { changedPaths: ["kept"], settledMutations: 1 } },
+		});
+		const message = error instanceof Error ? error.message : String(error);
+		expect(assessToolFailure(message, "failed", "AgentToolExecutionError").diagnostic).toMatch(
+			/exceeded its 1s deadline.*foreground.*service manager.*1\/2 calls succeeded.*unknown/,
+		);
 		expect(cancelled).toHaveBeenCalledOnce();
 		expect(vi.getTimerCount()).toBe(0);
 	} finally {

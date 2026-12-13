@@ -5,6 +5,7 @@ import type { TUI } from "@caupulican/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { interfaceText } from "../src/core/language/interface-text.ts";
 import {
 	BotTeamChatController,
 	type BotTeamChatHost,
@@ -46,6 +47,7 @@ function setupHarness(
 		ui: tui,
 		getSessionPort: () =>
 			({
+				getRootModelLabel: () => "test-model",
 				listPersistentBots: () =>
 					store.listBots().map((bot) => ({
 						...bot,
@@ -82,6 +84,29 @@ function setupHarness(
 }
 
 describe("BotTeamChatController per-target draft preservation (M7)", () => {
+	it("reads the title and switch count together and keeps only the open retired chat selectable", async () => {
+		const { controller, store } = setupHarness();
+		const bots = vi.spyOn(store, "listBots");
+		const teams = vi.spyOn(store, "listTeams");
+		const text = interfaceText().chat;
+		expect(controller.getConversationHeader()).toEqual({
+			title: text.conversationRoot,
+			switchLabel: text.switchCount(2),
+		});
+		expect(bots).toHaveBeenCalledOnce();
+		expect(teams).toHaveBeenCalledOnce();
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		bots.mockReturnValue(store.listBots().map((bot) => ({ ...bot, retired: true })));
+		expect(controller.getChatRoster()).toMatchObject({
+			activeTarget: { kind: "bot", agentId: "bot-a" },
+			rootModelLabel: "test-model",
+			bots: [{ agentId: "bot-a" }],
+		});
+		expect(controller.getConversationHeader().switchLabel).toBe(text.switchBack);
+		await controller.switchTarget({ kind: "root" });
+		expect(controller.getChatBots()).toEqual([]);
+	});
+
 	it("uses the active bot for an unqualified team inbox and honors an explicit team", async () => {
 		const { store, controller } = setupHarness();
 		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });

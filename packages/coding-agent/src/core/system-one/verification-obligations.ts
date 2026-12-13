@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { deepFreeze } from "../util/deep-freeze.ts";
 import { isNonNegativeSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 
 export const VERIFICATION_OBLIGATIONS_CUSTOM_TYPE = "pi_semantic_verification_obligations";
@@ -118,14 +119,14 @@ export interface VerificationObligationsOptions {
 	now?: () => string;
 }
 
-export interface VerificationReceiptInput {
+interface VerificationReceiptInput {
 	callId: string;
 	receiverId: string;
 	candidateBefore: string;
 	candidateAfter: string;
 	succeeded: boolean;
 	tool: string;
-	args: unknown;
+	args: ReturnType<typeof captureVerificationArguments>;
 	output: unknown;
 }
 
@@ -195,6 +196,7 @@ export type PreparedVerificationResolution =
 			ready: true;
 			obligation: SemanticVerificationObligationView;
 			receipts: readonly PreparedVerificationReceipt[];
+			priorRejections: number;
 			token: string;
 	  }
 	| { ready: false; reason: string; remediation: VerificationResolutionRemediation };
@@ -244,6 +246,9 @@ function isBoundedReason(value: unknown): value is string {
 	);
 }
 
+// Only this decoder's own detached, immutable results can cross the storage boundary again without parsing.
+const validatedSnapshots = new WeakSet<object>();
+
 export function normalizeSnapshot(candidate: unknown, branchKey: string): SemanticVerificationSnapshot {
 	if (candidate === undefined) {
 		return {
@@ -256,6 +261,8 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 			judgedTokens: [],
 		};
 	}
+	if (isRecordObject(candidate) && validatedSnapshots.has(candidate) && candidate.branchKey === branchKey)
+		return candidate as SemanticVerificationSnapshot;
 	if (
 		!isRecordObject(candidate) ||
 		candidate.version !== SNAPSHOT_VERSION ||
@@ -311,7 +318,7 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 	) {
 		throw new Error("Malformed semantic verification obligation records; refusing to replace durable state.");
 	}
-	return {
+	const snapshot: SemanticVerificationSnapshot = {
 		version: SNAPSHOT_VERSION,
 		branchKey,
 		sequence,
@@ -325,6 +332,8 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 			digest: item.digest,
 		})),
 	};
+	validatedSnapshots.add(deepFreeze(snapshot));
+	return snapshot;
 }
 
 function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefined {
@@ -456,6 +465,11 @@ function safeBoundedJson(value: unknown, maxLength: number): { text: string; tru
 	return { text: `${serialized.slice(0, maxLength - 1)}…`, truncated: true };
 }
 
+/** Bound the authorized argument snapshot before handing its execution copy to the tool. */
+export function captureVerificationArguments(args: unknown) {
+	return safeBoundedJson(args, MAX_RECEIPT_ARGUMENTS_LENGTH);
+}
+
 function compactReceiptOutput(output: unknown): unknown {
 	if (!isRecordObject(output) || !Array.isArray(output.content)) return output;
 	const textParts: string[] = [];
@@ -550,17 +564,19 @@ function resolutionRemediation(
 	});
 	const repaired = input.disposition === "repaired";
 	const nextAction =
-		reason === "evidence_receipt_truncated"
-			? "Rerun a focused check with bounded output in this receiving lane, then select its new untruncated receipt ID."
-			: reason === "unexpected_repair_receipts"
-				? "For rejected, keep only the single reproduction receipt; remove repair and recheck selections."
-				: reason === "one_reproduction_receipt_required"
-					? "Select exactly one reproduction receipt from this receiving lane."
-					: reason === "repair_chain_and_one_recheck_required"
-						? "For repaired, select one reproduction, each ordered repair, and one recheck after the final repair."
-						: reason === "evidence_receipt_missing"
-							? "Read peer obligations for current receipt IDs, then select evidence recorded in this receiving lane."
-							: "Correct the listed evidence selection or collect fresh same-lane evidence, then retry resolution.";
+		reason === "evidence_already_judged"
+			? "Stop retrying this proof. Use materially different evidence or report the remaining blocker and continue unrelated work."
+			: reason === "evidence_receipt_truncated"
+				? "Rerun a focused check with bounded output in this receiving lane, then select its new untruncated receipt ID."
+				: reason === "unexpected_repair_receipts"
+					? "For rejected, keep only the single reproduction receipt; remove repair and recheck selections."
+					: reason === "one_reproduction_receipt_required"
+						? "Select exactly one reproduction receipt from this receiving lane."
+						: reason === "repair_chain_and_one_recheck_required"
+							? "For repaired, select one reproduction, each ordered repair, and one recheck after the final repair."
+							: reason === "evidence_receipt_missing"
+								? "Read peer obligations for current receipt IDs, then select evidence recorded in this receiving lane."
+								: "Correct the listed evidence selection or collect fresh same-lane evidence, then retry resolution.";
 	return {
 		requiredEvidence: {
 			reproduction: "exactly one",
@@ -638,15 +654,14 @@ export class SemanticVerificationObligationTracker {
 	): SemanticVerificationSnapshot {
 		if (this.storage.getBranchKey() !== branchKey)
 			throw new Error("Verification obligation branch changed during write.");
-		const next: SemanticVerificationSnapshot = {
-			...snapshot,
-			sequence: snapshot.sequence + 1,
-			evidenceRevision: snapshot.evidenceRevision + (evidenceChanged ? 1 : 0),
-			obligations: snapshot.obligations.map(cloneObligation),
-			receipts: snapshot.receipts.map((item) => ({ ...item })),
-			judgedTokens: snapshot.judgedTokens.map((item) => ({ ...item })),
-			reportRegistrations: snapshot.reportRegistrations?.map((item) => ({ ...item })),
-		};
+		const next = normalizeSnapshot(
+			{
+				...snapshot,
+				sequence: snapshot.sequence + 1,
+				evidenceRevision: snapshot.evidenceRevision + (evidenceChanged ? 1 : 0),
+			},
+			branchKey,
+		);
 		this.storage.appendRecord(branchKey, next);
 		return next;
 	}
@@ -844,10 +859,17 @@ export class SemanticVerificationObligationTracker {
 		});
 	}
 
-	active(): readonly SemanticVerificationObligationView[] {
-		return this.load()
-			.snapshot.obligations.filter((item) => item.status === "active")
-			.map(cloneObligation);
+	status(): {
+		status: "obligations";
+		obligations: readonly SemanticVerificationObligationView[];
+		receipts: readonly Readonly<SemanticVerificationReceipt>[];
+	} {
+		const { snapshot } = this.load();
+		return {
+			status: "obligations",
+			obligations: snapshot.obligations.filter((item) => item.status === "active"),
+			receipts: snapshot.receipts,
+		};
 	}
 
 	peek(id?: string): SemanticVerificationObligationView | undefined {
@@ -857,10 +879,6 @@ export class SemanticVerificationObligationTracker {
 				? obligations.find((item) => item.status === "active")
 				: obligations.find((item) => item.id === id);
 		return obligation ? cloneObligation(obligation) : undefined;
-	}
-
-	readReceipts(): readonly SemanticVerificationReceipt[] {
-		return this.load().snapshot.receipts.map((item) => ({ ...item }));
 	}
 
 	recordReceipt(input: VerificationReceiptInput): string {
@@ -877,7 +895,7 @@ export class SemanticVerificationObligationTracker {
 		const { branchKey, snapshot } = this.load();
 		if (snapshot.receipts.some((item) => item.callId === input.callId))
 			throw new Error("Duplicate verification receipt call id.");
-		const args = safeBoundedJson(input.args, MAX_RECEIPT_ARGUMENTS_LENGTH);
+		const { args } = input;
 		const outputLimit = READ_INSPECTION_TOOLS.has(input.tool.toLowerCase())
 			? MAX_READ_INSPECTION_OUTPUT_LENGTH
 			: MAX_RECEIPT_OUTPUT_LENGTH;
@@ -888,20 +906,18 @@ export class SemanticVerificationObligationTracker {
 			for (const item of snapshot.obligations) {
 				if (item.status === "active" && item.sequence > maxActiveSequence) maxActiveSequence = item.sequence;
 			}
-			const duplicate = [...snapshot.receipts]
-				.reverse()
-				.find(
-					(item) =>
-						item.sequence > maxActiveSequence &&
-						item.receiverId === input.receiverId &&
-						item.candidateBefore === input.candidateBefore &&
-						item.candidateAfter === input.candidateAfter &&
-						item.succeeded === input.succeeded &&
-						item.tool === input.tool &&
-						item.args === args.text &&
-						item.output === output.text &&
-						item.truncated === truncated,
-				);
+			const duplicate = snapshot.receipts.findLast(
+				(item) =>
+					item.sequence > maxActiveSequence &&
+					item.receiverId === input.receiverId &&
+					item.candidateBefore === input.candidateBefore &&
+					item.candidateAfter === input.candidateAfter &&
+					item.succeeded === input.succeeded &&
+					item.tool === input.tool &&
+					item.args === args.text &&
+					item.output === output.text &&
+					item.truncated === truncated,
+			);
 			if (duplicate && (snapshot.judgedTokens.length === 0 || duplicate.sequence === snapshot.sequence)) {
 				return duplicate.id;
 			}
@@ -1071,20 +1087,22 @@ export class SemanticVerificationObligationTracker {
 		}
 		const proofFingerprint = resolutionProofFingerprint(branchKey, snapshot, input, selected);
 		// Legacy fingerprints already include candidate identity and so retain their replay protection.
-		if (
-			snapshot.judgedTokens.some(
-				(item) =>
-					item.obligationId === input.id &&
-					(item.candidateId === undefined || item.candidateId === input.candidateId) &&
-					item.fingerprint === proofFingerprint,
+		let priorRejections = 0;
+		for (const item of snapshot.judgedTokens) {
+			if (
+				item.obligationId !== input.id ||
+				(item.candidateId !== undefined && item.candidateId !== input.candidateId)
 			)
-		)
-			return unresolved("evidence_already_judged", roles);
+				continue;
+			if (item.fingerprint === proofFingerprint) return unresolved("evidence_already_judged", roles);
+			if (item.candidateId === input.candidateId) priorRejections++;
+		}
 		const token = resolutionToken(branchKey, snapshot, proofFingerprint);
 		return {
 			ready: true,
 			obligation: cloneObligation(obligation),
 			receipts: selected,
+			priorRejections,
 			token: `${this.branchGeneration}.${token}`,
 		};
 	}

@@ -275,13 +275,8 @@ function routerModelOptions(configured: SelectItem[], pool?: ModelRouterPoolView
 	if (!pool) return configured;
 	const favorites = new Set(pool.favoriteRefs);
 	const inPool = new Set(pool.refs);
-	// Favorites come first. Models outside the eligible pool stay selectable and marked.
-	const ordered = [
-		...configured.filter((option) => favorites.has(option.value)),
-		...configured.filter((option) => !favorites.has(option.value) && inPool.has(option.value)),
-		...configured.filter((option) => !favorites.has(option.value) && !inPool.has(option.value)),
-	];
-	return ordered.map((option) => {
+	// Keep the catalog order while marking favorites and models outside the eligible pool.
+	return configured.map((option) => {
 		const marks = [
 			...(favorites.has(option.value) ? [screenText().modelPicker.favoriteMark] : []),
 			...(!inPool.has(option.value) ? [screenText().modelPicker.outsidePoolMark] : []),

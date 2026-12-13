@@ -98,8 +98,10 @@ import type { SemanticDoubtDecision, SemanticUncertaintyPort } from "./semantic-
 import {
 	consequenceForImpact,
 	doubtReason,
+	probabilityText,
 	type SemanticEvaluationObserver,
 	type SemanticQuestionState,
+	verificationEvaluationReasons,
 } from "./semantic-evaluation-ledger.ts";
 import type { ExecutionState, ToolImpact, ValidationDecision, ValidationStage } from "./types.ts";
 import { CONSULT_GROUNDING_QUESTIONS, RESERVED_DECISION_KINDS, unsettledQuestionId } from "./unsettled-ladder.ts";
@@ -253,13 +255,15 @@ export class SystemOneController {
 					},
 				},
 				getReceiverId: () => this.store.runId,
+				getCandidateScope: () => this.controllerCandidate().scope,
 				getCandidate: () => this.controllerCandidate(),
 				captureCandidate: async () => this.controllerCandidate(),
 				captureFence: () => () => true,
 			},
 			async (state, questions, signal) => {
 				const result = await this.runStageValidation("evidence_check", state, "read_only", [], questions, signal);
-				this.sealDecision(result.decision, "verification_evaluated", result.evaluationId);
+				const reasons = verificationEvaluationReasons(questions, result.answers);
+				this.sealDecision(result.decision, "verification_evaluated", result.evaluationId, reasons);
 				return { id: result.decision.id, answers: result.answers };
 			},
 		);
@@ -1611,10 +1615,11 @@ export class SystemOneController {
 			}
 		}
 
-		if (finalVerdict.verdict === "complete" && this.verification.status().obligations.length) {
+		const unresolved = finalVerdict.verdict === "complete" ? this.verification.status().obligations : [];
+		if (unresolved.length) {
 			finalVerdict.verdict = "verify_more";
 			finalVerdict.failed_gates.push(
-				...this.verification.status().obligations.map((finding) => ({
+				...unresolved.map((finding) => ({
 					id: finding.id,
 					reason: finding.reason,
 					required_next_proof: "Resolve receiving-lane verification.",
@@ -1679,9 +1684,4 @@ function requirementCheckRuns(state: ExecutionState): Map<string, string> {
 			.filter((observation) => observation.source.kind === "test" && checked.has(observation.source.locator))
 			.map((observation) => [observation.id, observation.source.locator]),
 	);
-}
-
-function probabilityText(answer: unknown): string {
-	const noul = (answer as { noul?: unknown } | undefined)?.noul;
-	return typeof noul === "number" ? noul.toFixed(2) : "none";
 }

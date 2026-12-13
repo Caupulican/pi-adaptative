@@ -27,11 +27,7 @@ import {
 	SelfCompactionController,
 	type SelfCompactionControllerDeps,
 } from "../src/core/compaction/self-compaction-controller.ts";
-import {
-	COMPACTION_PREPARED_CUSTOM_TYPE,
-	CompactionController,
-	type CompactionControllerDeps,
-} from "../src/core/compaction-controller.ts";
+import { CompactionController, type CompactionControllerDeps } from "../src/core/compaction-controller.ts";
 import { CacheLaneGuard } from "../src/core/context/cache-lane-guard.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
 import { sessionSemanticUsageOf } from "../src/core/cost/semantic-usage-delivery.ts";
@@ -81,14 +77,14 @@ import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import { estimateCharacterTokens, estimateContextTokens } from "../src/kernel/compaction/compaction.ts";
 import type { AgentContextPlanFn, AgentMessage } from "../src/kernel/index.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
-import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
+import { type OwnerInputId, ownerInputIdOf, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { parentNoteMarker } from "../src/kernel/session/parent-input-ledger.ts";
 import { SessionMutationBusyError } from "../src/kernel/session/session-append-order.ts";
 import {
 	captureSessionAppendIdentity,
 	SessionAppendCommittedError,
 } from "../src/kernel/session/session-append-receipt.ts";
-import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { COMPACTION_PREPARED_CUSTOM_TYPE, type SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { adaptHostTransients } from "../src/kernel/transient-records.ts";
 import { handleMemoryCommand } from "../src/modes/interactive/memory-commands.ts";
@@ -586,6 +582,8 @@ describe("harness long-run stall and failure regressions", () => {
 			basePlan,
 			{
 				captureParentNotes: () => selection,
+				getBoundParentNotes: () => [],
+				getParentNoteOwnerId: ownerInputIdOf,
 				getPendingParentInputs: () => [],
 				getActiveParentInputWake: () => undefined,
 				getSkippedParentInputIds: () => new Set(),
@@ -720,6 +718,42 @@ describe("harness long-run stall and failure regressions", () => {
 		expect(reported).toEqual([
 			"pi: Runtime generation did not become ready before its startup deadline. (the runtime process was terminated by SIGTERM (exit status 143) and left no message.)",
 		]);
+	});
+
+	it("skips transcript and lineage reads when idle compaction lacks usage or a learned outcome", () => {
+		const history = vi.fn(() => []);
+		const cache = new SessionCacheController({
+			getDecisionLedger: () => undefined,
+			getSessionId: () => "idle",
+			getForegroundLineage: () => "root",
+		} as unknown as SessionCacheControllerDeps);
+		const outcome = vi.spyOn(cache.knowledge, "compactionOutcome");
+		const lineage = vi.spyOn(cache.knowledge, "lineage");
+		const retention = vi.spyOn(cache.knowledge, "currentRetention");
+		const controller = new CompactionController({
+			agent: {
+				state: {
+					get messages() {
+						return history();
+					},
+				},
+			},
+			sessionManager: { getActiveParentInputWake: () => undefined },
+			getModel: () => handoffModel,
+			getExtensionRunner: () => ({ hasHandlers: () => false }),
+			getAdaptedSettings: () => ({ enabled: true, keepRecentTokens: 50 }),
+			getCacheEconomics: cache.compactionEconomics.bind(cache),
+		} as unknown as CompactionControllerDeps);
+		const answer = assistantAnswer("done", 10);
+		controller.onLaneIdle(answer);
+		expect(outcome).not.toHaveBeenCalled();
+		answer.usage.input = 100;
+		controller.onLaneIdle(answer);
+		expect(outcome).toHaveBeenCalledTimes(1);
+		expect(retention).not.toHaveBeenCalled();
+		expect(history).not.toHaveBeenCalled();
+		expect(lineage).not.toHaveBeenCalled();
+		expect(controller.getIdlePreparationView()).toBeUndefined();
 	});
 
 	it("replays a legacy self-compaction request and sanctions release without a live floor", async () => {
@@ -860,8 +894,7 @@ describe("harness long-run stall and failure regressions", () => {
 							summarizerSharesLane: true,
 							prefixTokens: 70_000,
 							nonCompactableTokens: 4_000,
-							remainingRequests: 1,
-							outcome: learned,
+							facts: { remainingRequests: 1, outcome: learned },
 						}),
 					).toMatchObject({ compactedTokens: 4_000 + noteTokens, summaryOutputTokens: noteTokens });
 				}
@@ -1677,6 +1710,41 @@ describe("harness long-run stall and failure regressions", () => {
 		}
 
 		const missingEnvelope = "insufficient_evidence: worker request envelope has not been measured yet";
+
+		it("does not read worker messages, retention or lineage until there is compaction evidence", () => {
+			const guard = new CacheLaneGuard({
+				getSessionId: () => "owner",
+				getCwd: () => tmpdir(),
+				getDecisionLedger: () => undefined,
+			});
+			const history = vi.fn(() => "history");
+			const messages: AgentMessage[] = [
+				{
+					role: "user",
+					get content() {
+						return history();
+					},
+					timestamp: 1,
+				},
+			];
+			const retention = vi.spyOn(guard.knowledge, "currentRetention");
+			const lineage = vi.spyOn(guard.knowledge, "lineage");
+			expect(guard.admitWorkerEarlyCompaction("worker", handoffModel, 70_000, messages)).toBe(false);
+			expect(history).not.toHaveBeenCalled();
+			expect(retention).not.toHaveBeenCalled();
+			expect(lineage).not.toHaveBeenCalled();
+			vi.spyOn(guard.knowledge, "compactionOutcome").mockReturnValue({
+				afterRatio: 0.5,
+				outputRatio: 0.1,
+				laneEffectiveN: 1,
+			});
+			guard.admitWorkerEarlyCompaction("worker", handoffModel, 70_000, messages);
+			expect(history).toHaveBeenCalledOnce();
+			guard.admitWorkerEarlyCompaction("worker", handoffModel, 70_000, messages);
+			expect(history).toHaveBeenCalledOnce();
+			expect(retention).toHaveBeenCalledTimes(2);
+			expect(lineage).toHaveBeenCalledTimes(2);
+		});
 
 		it("defers without envelope evidence and gives current request overhead precedence", () => {
 			const { record, admit, observe } = pricingFixture();

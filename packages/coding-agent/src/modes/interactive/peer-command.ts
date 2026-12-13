@@ -24,13 +24,7 @@ import type { ThinkingLevel } from "../../kernel/index.ts";
 import { formatAdvisorSummary } from "./components/advisor-settings-submenu.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { createSelectorList, handleSelectorFilterInput } from "./components/selector-list.ts";
-import {
-	mountModelSearch,
-	mountSettingsControl,
-	SelectSubmenu,
-	scopeLabel,
-	screenText,
-} from "./components/settings-submenu-primitives.ts";
+import { mountModelSearch, SelectSubmenu, scopeLabel, screenText } from "./components/settings-submenu-primitives.ts";
 import { modelPickerOptions } from "./model-picker-options.ts";
 import { thinkingLevelOption } from "./thinking-level-descriptions.ts";
 
@@ -375,8 +369,6 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		];
 
 		this.addChild(new DynamicBorder());
-		this.searchInput = mountModelSearch(this, "Peer / Advisor Model", summaryParts.join(" · "));
-
 		this.modelList = createSelectorList({
 			items,
 			maxVisible: Math.min(Math.max(items.length, 4), 12),
@@ -384,7 +376,7 @@ class PeerModelPickerComponent extends Container implements Focusable {
 			onSelect: (value) => this.handleModelSelect(value),
 			onCancel: () => this.cancel(),
 		});
-		mountSettingsControl(this, this.modelList, screenText().hints.filterAndSelect);
+		this.searchInput = mountModelSearch(this, "Peer / Advisor Model", summaryParts.join(" · "), this.modelList);
 		this.addChild(new DynamicBorder());
 	}
 

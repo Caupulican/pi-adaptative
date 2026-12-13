@@ -43,6 +43,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/compaction/extraction.ts` | (no header comment) |
 | `kernel/compaction/index.ts` | Compaction and summarization utilities. |
 | `kernel/compaction/loop.ts` | (no header comment) |
+| `kernel/compaction/message-tokens.ts` | Per-message estimates, provider usage anchors and incremental totals for a live transcript. |
 | `kernel/compaction/owner-history.ts` | Bounded exact historical owner-input records and their host-rendered checkpoint suffix; never active tasks or grants. |
 | `kernel/compaction/token-budget.ts` | Plan by character count until measured provider usage can calibrate the live context window. |
 | `kernel/compaction/utils.ts` | Shared utilities for compaction and branch summarization. |
@@ -186,7 +187,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-152 kernel modules, 95 with a header comment.
+153 kernel modules, 96 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

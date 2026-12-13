@@ -14,6 +14,7 @@ import { choiceProbability, choiceRunnerUp, YES_NO_BANDS, type YesNoFamily } fro
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { findPackForCheckpoint } from "../steering/programs.ts";
 import type { SteeringCertificate } from "../steering/types.ts";
+import type { QuestionPack } from "./catalog.ts";
 import { isAdverseAnswer } from "./policy.ts";
 import { redactSecrets } from "./projector.ts";
 import type { ToolImpact, ValidationStage } from "./types.ts";
@@ -146,6 +147,23 @@ function traceText(value: string): string {
 
 function traceProbability(value: number | undefined): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
+}
+
+export function probabilityText(answer: unknown): string {
+	const noul = (answer as { noul?: unknown } | undefined)?.noul;
+	return typeof noul === "number" ? noul.toFixed(2) : "none";
+}
+
+/** Keep the host's verification question names and readings, never receipts or arbitrary evaluator text. */
+export function verificationEvaluationReasons(questions: QuestionPack, answers: Record<string, unknown>): string[] {
+	return Object.entries(questions).map(([id, question]) => {
+		const answer = answers[id] as { choice?: unknown; noul?: number } | undefined;
+		if (question.type === "boolean") return `${id} P=${traceProbability(answer?.noul) ?? "none"}`;
+		const choice = answer?.choice;
+		if (typeof choice !== "string" || !question.criteria || !Object.hasOwn(question.criteria, choice))
+			return `${id} missing or invalid choice`;
+		return `${id} choice=${choice} P=${choiceProbability(answer) ?? "none"}`;
+	});
 }
 
 /**

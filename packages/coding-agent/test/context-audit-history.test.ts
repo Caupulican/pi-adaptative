@@ -54,6 +54,26 @@ it("uses one uncalibrated estimate across context, compaction and the first requ
 	expect(estimateTokensFromChars(-4)).toBe(0);
 });
 
+it("anchors only a valid provider reading and never learns twice from a replay", () => {
+	const budget = new TokenBudget();
+	const first = { checkpointId: "first", timestamp: 10 };
+	const next = { checkpointId: "second", timestamp: 11 };
+	budget.anchor(Number.POSITIVE_INFINITY, 40, first);
+	expect(budget.covers("first", 10, Number.POSITIVE_INFINITY)).toBe(false);
+	budget.anchor(10, 30, first);
+	expect(budget.covers("first", 10, 10)).toBe(true);
+	budget.anchor(10, 50, next);
+	expect(budget.ratio).toBe(4);
+	const total = budget.current(100, 100);
+	budget.anchor(10, 50, next);
+	expect(budget.ratio).toBe(4);
+	expect(budget.current(100, 100)).toBe(total);
+	expect(budget.covers("second", 11, 10)).toBe(true);
+	expect(budget.covers("first", 11, 10)).toBe(false);
+	expect(budget.covers("second", 12, 10)).toBe(false);
+	expect(budget.covers("second", 11, 20)).toBe(false);
+});
+
 it("measures exactly the newline-joined tool text across Unicode, empty and non-text blocks", () => {
 	const source = tool("joined", "λ");
 	source.content.push(

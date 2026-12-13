@@ -6,7 +6,12 @@ import { isRecord } from "../value-guards.ts";
 import { getCallbackHost, HTML_HEADERS, sendHtml } from "./loopback-callback.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
 import { generatePKCE } from "./pkce.ts";
-import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
+import {
+	OAUTH_NO_EXPIRY,
+	type OAuthCredentials,
+	type OAuthLoginCallbacks,
+	type OAuthProviderInterface,
+} from "./types.ts";
 
 const AUTHORIZE_URL = "https://openrouter.ai/auth";
 const TOKEN_URL = "https://openrouter.ai/api/v1/auth/keys";
@@ -77,7 +82,7 @@ async function exchangeAuthorizationCode(
 	if (typeof body.key !== "string" || body.key.length === 0) {
 		throw new Error('OpenRouter OAuth response carries no "key"');
 	}
-	return { access: body.key, refresh: "", expires: Number.MAX_SAFE_INTEGER };
+	return { access: body.key, refresh: "", expires: OAUTH_NO_EXPIRY };
 }
 
 async function startCallbackServer(

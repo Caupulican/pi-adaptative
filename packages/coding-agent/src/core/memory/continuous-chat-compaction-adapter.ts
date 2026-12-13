@@ -54,6 +54,7 @@ import {
 	ContinuousChatAccountingClaimWriteError,
 	type ContinuousChatAccountingRepairResult,
 	ContinuousChatAccountingUnresolved,
+	type ContinuousChatAccountingWait,
 	type ContinuousChatSpendMeter,
 } from "./continuous-chat-spend.ts";
 import type { ContinuousChatNodeCoordinate } from "./continuous-chat-tree.ts";
@@ -263,7 +264,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		}
 	}
 
-	private accountingHold(key: string): number {
+	private accountingHold(key: string): ContinuousChatAccountingWait {
 		this.flushSettlements();
 		try {
 			return this.deps.spend.accountingWait(key);
@@ -361,16 +362,17 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			};
 		}
 		const providerWaitMs = this.providerHoldUntil - this.timers.now();
-		const accountingWaitMs = this.accountingHold(
+		const accountingWait = this.accountingHold(
 			this.accountingKey(summary.model, this.deps.usage().captureOrigin().sessionId),
 		);
-		if (spend === undefined && providerWaitMs <= 0 && accountingWaitMs <= 0) {
+		if (spend === undefined && providerWaitMs <= 0 && accountingWait === 0) {
 			if (this.lastObservedAccountingHoldKey !== undefined) this.checkAccountingHealth();
 			return undefined;
 		}
 		// The hold lifts when its earliest reason may have: the next UTC day for the limit, the reset for the provider.
 		const wakes: number[] = [];
 		const reasons: ContinuousChatDispatchHold["reasons"][number][] = [];
+		let message = spend;
 		if (spend !== undefined) {
 			wakes.push(meter.resetsInMs());
 			reasons.push("spend");
@@ -378,17 +380,20 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		if (providerWaitMs > 0) {
 			wakes.push(providerWaitMs);
 			reasons.push("provider");
+			message ??= "Memory summaries wait for the model provider's limit to reset.";
 		}
-		if (accountingWaitMs > 0) {
-			wakes.push(accountingWaitMs);
-			reasons.push("accounting");
+		if (accountingWait !== 0) {
+			wakes.push(accountingWait === "in-flight" ? DEFAULT_RETRY_POLICY.baseDelayMs : accountingWait);
+			// A failed settlement also leaves a live slot on disk. Keep its recovery warning visible.
+			if (accountingWait === "in-flight" && this.pendingSettlements.size === 0) {
+				reasons.push("in-flight");
+				message ??= "Memory summaries wait for an earlier summary request to finish.";
+			} else {
+				reasons.push("accounting");
+			}
 		}
 		return {
-			message:
-				spend ??
-				(providerWaitMs > 0
-					? "Memory summaries wait for the model provider's limit to reset."
-					: "Memory summaries wait for response usage accounting to recover."),
+			message: message ?? "Memory summaries wait for response usage accounting to recover.",
 			reasons,
 			retryInMs: Math.min(...wakes),
 		};
@@ -494,7 +499,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		return {
 			send: async ({ task, correction }, signal) => {
 				signal?.throwIfAborted();
-				if (this.accountingHold(accountingKey) > 0) throw new ContinuousChatAccountingHold();
+				if (this.accountingHold(accountingKey) !== 0) throw new ContinuousChatAccountingHold();
 				let reservedToken: string | undefined = this.accountingAdmission(
 					accountingKey,
 					accountingIdentity,
@@ -538,7 +543,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 								} else {
 									if (
 										this.providerHoldUntil > this.timers.now() ||
-										(reservedToken === undefined && this.accountingHold(accountingKey) > 0)
+										(reservedToken === undefined && this.accountingHold(accountingKey) !== 0)
 									)
 										throw new ContinuousChatAccountingHold();
 									usage.assertAvailable();

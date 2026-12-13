@@ -93,7 +93,7 @@ describe("durable continuous-chat accounting", () => {
 		const first = h.meter();
 		const other = h.meter();
 		const old = first.claim(key, h.identity);
-		expect(other.accountingWait(key)).toBeGreaterThan(0);
+		expect(other.accountingWait(key)).toBe("in-flight");
 		expect(() => other.claim(key, h.identity)).toThrow(ContinuousChatAccountingBusy);
 		h.standing("unknown");
 		expect(() => other.accountingWait(key)).toThrow(ContinuousChatAccountingUnresolved);

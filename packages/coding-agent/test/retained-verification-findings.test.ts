@@ -97,9 +97,9 @@ it("lets the owner waive retained findings after disabling System One without ev
 		expect(session.listVerificationFindings()).toEqual([second]);
 		const journal = new SemanticVerificationObligationTracker(createSessionVerificationStorage(() => sessionManager));
 		expect(journal.peek(first.id)?.resolution).toMatchObject({ disposition: "waived", note: "Reviewed manually" });
-		expect(journal.readReceipts()).toEqual([]);
+		expect(journal.status().receipts).toEqual([]);
 		await handleVerificationCommand(host, "/verification waive all Accepted remaining risk");
-		expect(journal.active()).toEqual([]);
+		expect(journal.status().obligations).toEqual([]);
 		expect(evaluate).not.toHaveBeenCalled();
 	});
 });

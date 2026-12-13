@@ -288,25 +288,37 @@ export class BotTeamChatController {
 		return formatActiveChatTargetBadge(this.activeTarget, port.listPersistentBots(), port.listPersistentTeams());
 	}
 
-	getConversationTitleLabel(): string {
+	/** The title and switch button describe the same peers in this frame. */
+	getConversationHeader() {
 		const text = interfaceText().chat;
-		const target = this.activeTarget;
-		if (target.kind === "root") {
-			const port = this.host.getSessionPort();
-			const hasPeers = port.listPersistentBots().length > 0 || port.listPersistentTeams().length > 0;
-			return hasPeers ? text.conversationRoot : text.conversation;
-		}
-		return text.conversationOf(this.getActiveTargetBadge());
+		if (!this.isRootChatActive())
+			return { title: text.conversationOf(this.getActiveTargetBadge()), switchLabel: text.switchBack };
+		const port = this.host.getSessionPort();
+		const count = port.listPersistentBots().length + port.listPersistentTeams().length;
+		return {
+			title: count ? text.conversationRoot : text.conversation,
+			switchLabel: count ? text.switchCount(count) : text.switchChip,
+		};
 	}
 
-	getSwitchChipLabel(): string | undefined {
-		const text = interfaceText().chat;
+	/** Only a retired bot whose chat is still open belongs in the switcher. */
+	getChatBots(active = this.activeTarget, defaultModelRef?: string) {
+		return this.host
+			.getSessionPort()
+			.listPersistentBots(defaultModelRef)
+			.filter((bot) => bot.state !== "retired" || (active.kind === "bot" && active.agentId === bot.agentId));
+	}
+
+	getChatRoster() {
 		const port = this.host.getSessionPort();
-		const bots = port.listPersistentBots();
-		const teams = port.listPersistentTeams();
-		if (!this.isRootChatActive()) return text.switchBack;
-		if (bots.length > 0 || teams.length > 0) return text.switchCount(bots.length + teams.length);
-		return text.switchChip;
+		const activeTarget = this.activeTarget;
+		const rootModelLabel = port.getRootModelLabel();
+		return {
+			activeTarget,
+			rootModelLabel,
+			bots: this.getChatBots(activeTarget, rootModelLabel),
+			teams: port.listPersistentTeams(),
+		};
 	}
 
 	async switchTarget(target: ActiveChatTarget, options?: { preserveDraft?: boolean }): Promise<void> {

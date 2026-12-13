@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Api, Model } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
 import { listModels } from "../src/cli/list-models.ts";
@@ -60,6 +61,40 @@ async function captureListModelsOutput(
 	}
 	return lines.join("\n");
 }
+
+it.each([undefined, "gpt"])(
+	"lists versions newest first across providers without mutating the catalog (query %s)",
+	async (query) => {
+		const models = [
+			["z", "gpt-6.4"],
+			["a", "gpt-5.6"],
+			["a", "gpt-6.3"],
+			["a", "gpt-6.10"],
+			["a", "gpt-oss-120b"],
+			["a", "gpt-3.5"],
+			["a", "gpt-4o-2024-11-20"],
+		].map(
+			([provider, id]) => ({ provider, id, contextWindow: 32000, maxTokens: 1024, input: ["text"] }) as Model<Api>,
+		);
+		const original = [...models];
+		const output = await captureListModelsOutput({ getAvailable: () => models, getError: () => undefined }, query);
+		expect(
+			output
+				.split("\n")
+				.slice(1)
+				.map((line) => line.split(/\s+/).slice(0, 2)),
+		).toEqual([
+			["a", "gpt-6.10"],
+			["z", "gpt-6.4"],
+			["a", "gpt-6.3"],
+			["a", "gpt-5.6"],
+			["a", "gpt-4o-2024-11-20"],
+			["a", "gpt-3.5"],
+			["a", "gpt-oss-120b"],
+		]);
+		expect(models).toEqual(original);
+	},
+);
 
 it("gates fast --list-models shortcut off when explicit -e paths or factories are provided", () => {
 	expect(canUseFastListModelsPath(parseArgs(["--list-models", "--no-extensions"]), [])).toBe(true);

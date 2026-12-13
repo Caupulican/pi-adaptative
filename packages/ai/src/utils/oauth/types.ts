@@ -1,5 +1,8 @@
 import type { Api, Model } from "../../types.ts";
 
+/** Stored by sign-ins that return a permanent key. This is not a JavaScript date. */
+export const OAUTH_NO_EXPIRY = Number.MAX_SAFE_INTEGER;
+
 export type OAuthCredentials = {
 	refresh: string;
 	access: string;

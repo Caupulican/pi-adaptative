@@ -2,12 +2,13 @@ import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-
 import type { AgentContextPlanFn, AgentMessage } from "../kernel/index.ts";
 import { messageHistoryVersion } from "../kernel/message-revision.ts";
 import { createCustomMessage } from "../kernel/messages.ts";
-import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
 import { VersionedMessageFilter } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
 import {
 	hiddenParentInputIds,
+	type ParentNoteSelection,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
+	parentEntryAdmitted,
 	parentInputMetadataOfMessage,
 	parentNoteMarker,
 	proactiveAngleWakeEntryIds,
@@ -15,8 +16,7 @@ import {
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 
 /**
- * Pending and skipped note bodies stay out of ordinary history; consumed notes retain their canonical history
- * position.
+ * A note body appears once. Hide its saved copy while held or projected beside this submission’s owner.
  */
 function savedInputId(message: AgentMessage): string | false {
 	return message.role === "custom" ? (parentInputMetadataOfMessage(message)?.deliveryId ?? false) : false;
@@ -31,22 +31,62 @@ function hiddenParentInput(message: AgentMessage, hiddenIds: ReadonlySet<string>
 	return id !== false && hiddenIds.has(id);
 }
 
-/** One wrapper around the existing ICM/base plan: authorizes before filtering, projects only the selected batch. */
+/** Only a pending selection can follow a checkpoint when the original owner has left the wire. */
+function placeParentNotes(
+	messages: AgentMessage[],
+	batches: readonly ParentNoteSelection[],
+	selection: ParentNoteSelection | undefined,
+	ownerOf: (message: AgentMessage) => string | undefined,
+): AgentMessage[] {
+	const byOwner = new Map(batches.map((note) => [note.ownerInputId, note]));
+	const rows = (note: ParentNoteSelection): AgentMessage[] => [
+		createCustomMessage(
+			"parent-note-selection",
+			// Held notes may wait days for the owner: the saved time lets the model weigh their age.
+			`${parentNoteMarker(note.selectionId)}\nHeld since ${new Date(Math.min(...note.messages.map((message) => message.timestamp))).toISOString()}; check current state before acting on any of them.`,
+			false,
+			undefined,
+			new Date(note.messages[0]!.timestamp).toISOString(),
+		),
+		...note.messages,
+	];
+	const result: AgentMessage[] = [];
+	for (const message of messages) {
+		result.push(message);
+		if (!byOwner.size) continue;
+		const id = ownerOf(message);
+		const note = id && byOwner.get(id);
+		if (!note) continue;
+		result.push(...rows(note));
+		byOwner.delete(note.ownerInputId);
+	}
+	if (selection && byOwner.has(selection.ownerInputId)) {
+		const checkpoint = result.findLastIndex((message) => message.role === "compactionSummary");
+		result.splice(checkpoint < 0 ? result.length : checkpoint + 1, 0, ...rows(selection));
+	}
+	return result;
+}
+
+export type ParentInputProjectionSource = Pick<
+	SessionManager,
+	| "captureParentNotes"
+	| "getBoundParentNotes"
+	| "getParentNoteOwnerId"
+	| "getPendingParentInputs"
+	| "getActiveParentInputWake"
+	| "getSkippedParentInputIds"
+	| "getMessageEntryId"
+> & {
+	getEntry?: SessionManager["getEntry"];
+	getBranch?: SessionManager["getBranch"];
+	getSessionId?: SessionManager["getSessionId"];
+	getProactiveAngleWakeEntryIds?: SessionManager["getProactiveAngleWakeEntryIds"];
+};
+
+/** One wrapper around the existing ICM/base plan: authorizes before filtering, keeps delivered notices anchored to their owner. */
 export function projectParentInputs(
 	base: AgentContextPlanFn,
-	manager: Pick<
-		SessionManager,
-		| "captureParentNotes"
-		| "getPendingParentInputs"
-		| "getActiveParentInputWake"
-		| "getSkippedParentInputIds"
-		| "getMessageEntryId"
-	> & {
-		getEntry?: SessionManager["getEntry"];
-		getBranch?: SessionManager["getBranch"];
-		getSessionId?: SessionManager["getSessionId"];
-		getProactiveAngleWakeEntryIds?: SessionManager["getProactiveAngleWakeEntryIds"];
-	},
+	manager: ParentInputProjectionSource,
 	getSubmissionEpoch: () => number | undefined,
 ): AgentContextPlanFn {
 	let hidden: ReadonlySet<string> = new Set();
@@ -54,12 +94,39 @@ export function projectParentInputs(
 		new VersionedMessageFilter((message) => hiddenParentInput(message, hiddenIds));
 	let inputFilter = createFilter(hidden);
 	let outputFilter = createFilter(hidden);
+	// A compacted history can move or remove an owner. Always recheck the stamp at the cached position.
+	const ownerPositions = new WeakMap<ParentNoteSelection, number>();
 	return async (request, signal) => {
 		const epoch = getSubmissionEpoch();
 		const wake = manager.getActiveParentInputWake();
 		const pending = new Set(manager.getPendingParentInputs().map((input) => input.metadata.deliveryId));
 		const skipped = new Set(manager.getSkippedParentInputIds());
-		const hiddenIds = hiddenParentInputIds(pending, skipped, wake);
+		const window = wake?.window;
+		const sourceOf = (message: AgentMessage) => request.sourceMessage?.(message) ?? message;
+		const admitted = (message: AgentMessage): boolean =>
+			!window || parentEntryAdmitted(window, manager.getMessageEntryId(sourceOf(message)));
+		const ownerOf = (message: AgentMessage) =>
+			message.role === "user" ? manager.getParentNoteOwnerId(sourceOf(message)) : undefined;
+		// A settled batch keeps its place in the sent prefix only while it has an admitted owner
+		// in this request. Pending and skipped bodies have their own visibility rules.
+		const retained = manager.getBoundParentNotes(epoch).filter((note) => {
+			if (note.inputs.some(({ deliveryId }) => pending.has(deliveryId) || skipped.has(deliveryId))) return false;
+			const matches = (message: AgentMessage) => ownerOf(message) === note.ownerInputId && admitted(message);
+			const position = ownerPositions.get(note);
+			if (position !== undefined && request.messages[position] && matches(request.messages[position])) return true;
+			const index = request.messages.findIndex(matches);
+			if (index < 0) return false;
+			ownerPositions.set(note, index);
+			return true;
+		});
+		const projectedIds = retained.length ? new Set(pending) : pending;
+		for (const note of retained) for (const input of note.inputs) projectedIds.add(input.deliveryId);
+		const hiddenIds = hiddenParentInputIds(projectedIds, skipped, wake);
+		const notesCurrent = (): boolean => {
+			if (!retained.length) return true;
+			const bound = new Set(manager.getBoundParentNotes(epoch));
+			return retained.every((note) => bound.has(note));
+		};
 		if (!matchesIds(hidden, hiddenIds)) {
 			hidden = hiddenIds;
 			inputFilter = createFilter(hidden);
@@ -76,17 +143,12 @@ export function projectParentInputs(
 				currentPending.every((input) => pending.has(input.metadata.deliveryId)) &&
 				wake?.wakeId === manager.getActiveParentInputWake()?.wakeId &&
 				matchesIds(skipped, manager.getSkippedParentInputIds()) &&
+				notesCurrent() &&
 				(!selection || selection.isCurrent())
 			);
 		};
 		const keep = (message: AgentMessage) => !hiddenParentInput(message, hiddenIds);
-		const window = wake?.window;
-		const keepInput = window
-			? (message: AgentMessage): boolean => {
-					const entryId = manager.getMessageEntryId(request.sourceMessage?.(message) ?? message);
-					return (entryId === undefined || window.admitsPriorEntry(entryId)) && keep(message);
-				}
-			: keep;
+		const keepInput = window ? (message: AgentMessage): boolean => admitted(message) && keep(message) : keep;
 		const filter = (messages: AgentMessage[], projection: VersionedMessageFilter): AgentMessage[] =>
 			hiddenIds.size === 0 && messageHistoryVersion(messages) ? messages : projection.filter(messages);
 		const ordinarilyVisible = filter(request.messages, inputs);
@@ -134,43 +196,17 @@ export function projectParentInputs(
 		// A saved assistant exchange can end the detached window. Reopen the same manifest for the request only.
 		const tail = wake && projected.findLast((row) => row.role !== "bashExecution" || !row.excludeFromContext);
 		const resumeWake = wake && tail?.role === "assistant";
-		let requestMessages: AgentMessage[];
-		if (selection) {
-			const noteMessages: AgentMessage[] = [
-				createCustomMessage(
-					"parent-note-selection",
-					// Held notes may wait days for the owner: the saved time lets the model weigh their age.
-					`${parentNoteMarker(selection.selectionId)}\nHeld since ${new Date(Math.min(...selection.messages.map((message) => message.timestamp))).toISOString()}; check current state before acting on any of them.`,
-					false,
-					undefined,
-					new Date(selection.messages[0]!.timestamp).toISOString(),
-				),
-				...selection.messages,
-			];
-			let insertAt = projected.findIndex((message) => {
-				if (message.role !== "user") return false;
-				const source = request.sourceMessage?.(message) ?? message;
-				if (ownerInputIdOf(source) === selection.ownerInputId) return true;
-				const entryId = manager.getMessageEntryId(source);
-				const entry = entryId ? manager.getEntry?.(entryId) : undefined;
-				return entry?.type === "message" && entry.ownerInputId === selection.ownerInputId;
-			});
-			if (insertAt < 0) insertAt = projected.findLastIndex((message) => message.role === "compactionSummary");
-			requestMessages =
-				insertAt >= 0
-					? [...projected.slice(0, insertAt + 1), ...noteMessages, ...projected.slice(insertAt + 1)]
-					: [...projected, ...noteMessages];
-		} else if (resumeWake) {
+		const batches = selection ? [...retained, selection] : retained;
+		let requestMessages = batches.length ? placeParentNotes(projected, batches, selection, ownerOf) : projected;
+		if (resumeWake && !selection) {
 			requestMessages = [
-				...projected,
+				...requestMessages,
 				{
 					role: "user" as const,
 					content: wake.content,
 					timestamp: tail.timestamp,
 				},
 			];
-		} else {
-			requestMessages = projected;
 		}
 		const excludedEntryIds =
 			manager.getProactiveAngleWakeEntryIds?.() ??
@@ -189,15 +225,14 @@ export function projectParentInputs(
 			...((excludedEntryIds && excludedEntryIds.size > 0) || activeAngleWake
 				? {
 						excludeToolActivation: (message: AgentMessage) => {
-							const source = request.sourceMessage?.(message) ?? message;
-							const entryId = manager.getMessageEntryId(source);
+							const entryId = manager.getMessageEntryId(sourceOf(message));
 							if (entryId !== undefined) return excludedEntryIds?.has(entryId) === true;
 							return activeAngleWake;
 						},
 					}
 				: {}),
 			// A mid-history selection or a restricted window requires its own history. A tail wake can extend it.
-			...((selection || windowNarrowsHistory || (wake && !resumeWake)) && history
+			...((batches.length || windowNarrowsHistory || (wake && !resumeWake)) && history
 				? {
 						providerHistory: {
 							...history,
@@ -209,10 +244,11 @@ export function projectParentInputs(
 				: {}),
 			messages: requestMessages,
 			isCurrent: () => isCurrent() && plan.isCurrent?.() !== false,
-			...(wake && {
+			...((wake || retained.length > 0) && {
 				isDispatchCurrent: () =>
 					getSubmissionEpoch() === epoch &&
-					manager.getActiveParentInputWake()?.wakeId === wake.wakeId &&
+					manager.getActiveParentInputWake()?.wakeId === wake?.wakeId &&
+					notesCurrent() &&
 					(!selection || selection.isCurrent()) &&
 					isContextPlanDispatchCurrent(plan),
 			}),

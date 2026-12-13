@@ -75,6 +75,8 @@ it("preserves a digest-bound wake when a later event uses the same custom type",
 		async ({ messages }) => applyContextGc(messages, { preserveRecentMessages: 0, writePayloads: false }),
 		{
 			captureParentNotes: () => undefined,
+			getBoundParentNotes: () => [],
+			getParentNoteOwnerId: () => undefined,
 			getPendingParentInputs: () => [{ entryId: "input", metadata }],
 			getActiveParentInputWake: () => wake,
 			getSkippedParentInputIds: () => new Set(),
@@ -479,6 +481,8 @@ it.each([false, true])(
 			async ({ messages }) => ({ messages, providerHistory }),
 			{
 				captureParentNotes: () => undefined,
+				getBoundParentNotes: () => [],
+				getParentNoteOwnerId: () => undefined,
 				getPendingParentInputs: () => [],
 				getActiveParentInputWake: () => wake,
 				getSkippedParentInputIds: () => new Set(),

@@ -5,9 +5,11 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import type { ExtensionRunner } from "../../core/extensions/index.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
+import { formatModelRef } from "../../core/models/model-identity.ts";
 import { BUILTIN_SLASH_COMMANDS, BUILTIN_SLASH_COMMANDS_BY_NAME } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { createModelSearch } from "../../presentation/model-catalog.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -70,6 +72,7 @@ export function createBaseAutocompleteProvider(host: AutocompleteProviderHost): 
 
 	const modelCommand = slashCommands.find((command) => command.name === "model");
 	if (modelCommand) {
+		const searchModels = createModelSearch();
 		modelCommand.getArgumentCompletions = (prefix: string): AutocompleteItem[] | null => {
 			// Get available models (scoped or from registry)
 			const models =
@@ -77,22 +80,11 @@ export function createBaseAutocompleteProvider(host: AutocompleteProviderHost): 
 					? host.session.scopedModels.map((s) => s.model)
 					: host.modelRegistry.getAvailable();
 
-			if (models.length === 0) return null;
-
-			// Create items with provider/id format
-			const items = models.map((m) => ({
-				id: m.id,
-				provider: m.provider,
-				label: `${m.provider}/${m.id}`,
-			}));
-
-			// Fuzzy filter by model ID + provider (allows "opus anthropic" to match)
-			const filtered = fuzzyFilter(items, prefix, (item) => `${item.id} ${item.provider}`);
-
+			const filtered = searchModels(models, prefix);
 			if (filtered.length === 0) return null;
 
 			return filtered.map((item) => ({
-				value: item.label,
+				value: formatModelRef(item),
 				label: item.id,
 				description: item.provider,
 			}));

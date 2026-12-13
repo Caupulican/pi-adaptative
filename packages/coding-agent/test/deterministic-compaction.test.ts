@@ -8,7 +8,7 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 } from "../src/kernel/compaction/compaction.ts";
 import { type CompactionFacts, getMessageFromEntryForCompaction } from "../src/kernel/compaction/extraction.ts";
-import { runCompactionLoop } from "../src/kernel/compaction/loop.ts";
+import { type CompactionLoopDeps, runCompactionLoop } from "../src/kernel/compaction/loop.ts";
 import { COMPACTION_WORKED_EXAMPLE_SENTINEL, createFileOps } from "../src/kernel/compaction/utils.ts";
 import { deterministicallyFillSummaryGaps, verifySummary } from "../src/kernel/compaction/verification.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
@@ -164,6 +164,109 @@ it("does not invent exhausted retries when a checkpoint is built without any sum
 	expect(result.summary).toContain("no accepted LLM summary");
 	expect(result.summary).not.toMatch(/repeated|exhausted|retries/);
 	expect(result.summary).not.toContain("verification demands:");
+});
+
+function authRetryLoop(resolveModelAndAuth: CompactionLoopDeps["resolveModelAndAuth"], signal?: AbortSignal) {
+	return {
+		measureLiveTokens: () => 10000,
+		shouldCompact: () => true,
+		getPostApplyMargin: () => 0,
+		getBaseKeepRecentTokens: () => 6000,
+		getBranch: () => [],
+		resolveModelAndAuth: vi.fn(resolveModelAndAuth),
+		summarizeAndVerify: vi.fn(async () => ({
+			result: { summary: "Session summary", firstKeptEntryId: "kept", tokensBefore: 10000 },
+		})),
+		buildDeterministicCheckpoint: vi.fn(() => ({ result: createDeterministicCompaction(preparation(facts())) })),
+		apply: vi.fn(),
+		verifyPostApplyEffect: () => false,
+		onTransition: vi.fn(),
+		signal,
+	} satisfies CompactionLoopDeps;
+}
+
+it.each(["throws", "refuses"])("tries the session tier when the auxiliary resolver %s", async (failure) => {
+	const loop = authRetryLoop(async (tier) => {
+		if (tier === "session") return { model, apiKey: "offline" };
+		if (failure === "throws") throw Error("Auxiliary unavailable");
+		return { model, failure: "Auxiliary unavailable" };
+	});
+	expect(await runCompactionLoop(loop)).toMatchObject({
+		kind: "success",
+		cycles: 2,
+		result: { summary: "Session summary" },
+	});
+	expect(loop.resolveModelAndAuth.mock.calls).toEqual([["cheap"], ["session"]]);
+	expect(loop.summarizeAndVerify).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ modelTier: "session", keepRecentTokens: 6000 }),
+		model,
+		{ model, apiKey: "offline" },
+		[],
+	);
+	expect(loop.buildDeterministicCheckpoint).not.toHaveBeenCalled();
+	expect(loop.apply).toHaveBeenCalledTimes(1);
+});
+
+it("retains a strict facts checkpoint once both auth tiers fail, without repeating the session lookup", async () => {
+	const loop = authRetryLoop(async (tier) => {
+		if (tier === "cheap") throw Error("Auxiliary unavailable");
+		return { model, failure: "Session unavailable" };
+	});
+	const outcome = await runCompactionLoop(loop);
+	expect(outcome).toMatchObject({ kind: "success", cycles: 3, result: { deterministic: { cause: "auth-failed" } } });
+	expect(loop.resolveModelAndAuth.mock.calls).toEqual([["cheap"], ["session"]]);
+	expect(loop.onTransition.mock.calls).toEqual([
+		[{ cycle: 2, from: "step0", cause: "auth-failed", failedTier: "cheap" }],
+		[{ cycle: 3, from: "step0", cause: "auth-failed", failedTier: "session" }],
+	]);
+	expect(loop.summarizeAndVerify).not.toHaveBeenCalled();
+	expect(loop.buildDeterministicCheckpoint).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ deterministicOnly: true, chunked: true, keepRecentTokens: 3000 }),
+	);
+	expect(loop.apply).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ summary: expect.stringContaining(facts().activeTaskSource) }),
+	);
+});
+
+it("does not repeat session auth when the first tier selected the session model", async () => {
+	const loop = authRetryLoop(async () => ({ model, modelTier: "session", failure: "Unavailable" }));
+	expect(await runCompactionLoop(loop)).toMatchObject({
+		kind: "success",
+		cycles: 2,
+		result: { deterministic: { cause: "auth-failed" } },
+	});
+	expect(loop.resolveModelAndAuth).toHaveBeenCalledOnce();
+	expect(loop.onTransition).toHaveBeenCalledExactlyOnceWith({
+		cycle: 2,
+		from: "step0",
+		cause: "auth-failed",
+		failedTier: "session",
+	});
+	expect(loop.summarizeAndVerify).not.toHaveBeenCalled();
+	expect(loop.apply).toHaveBeenCalledOnce();
+});
+
+it("stops at an aborted auth lookup without retrying, summarizing, or applying a checkpoint", async () => {
+	const abort = new AbortController();
+	const loop = authRetryLoop(async () => {
+		abort.abort();
+		return { model };
+	}, abort.signal);
+	expect(await runCompactionLoop(loop)).toEqual({ kind: "failed", reason: "aborted", cycles: 1 });
+	expect(loop.onTransition).not.toHaveBeenCalled();
+	expect(loop.summarizeAndVerify).not.toHaveBeenCalled();
+	expect(loop.apply).not.toHaveBeenCalled();
+});
+
+it("discards a facts checkpoint cancelled during preparation after auth failed", async () => {
+	const abort = new AbortController();
+	const loop = authRetryLoop(async () => ({ model, failure: "Unavailable" }), abort.signal);
+	loop.buildDeterministicCheckpoint.mockImplementationOnce(() => {
+		abort.abort();
+		return { result: createDeterministicCompaction(preparation(facts())) };
+	});
+	expect(await runCompactionLoop(loop)).toEqual({ kind: "failed", reason: "aborted", cycles: 3 });
+	expect(loop.apply).not.toHaveBeenCalled();
 });
 
 it("keeps the actual immediate budget fallback cause without claiming a retry history", async () => {

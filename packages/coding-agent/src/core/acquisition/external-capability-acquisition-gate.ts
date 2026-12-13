@@ -498,19 +498,40 @@ function classifyCompoundNodes(
 	dialect: ShellCommandDialect,
 	depth: number,
 	baseOffline: boolean,
+	loop?: Extract<ShellCompoundNode, { kind: "loop" }>,
 ): ShellAcquisitionAssessment {
 	let result: ShellAcquisitionAssessment = { kind: "none" };
 	for (const node of nodes) {
 		if (node.kind === "simple") {
-			result = mergeAssessments(
-				result,
-				classifySimpleCommand(
-					node.words.map((word) => word.value),
-					dialect,
-					depth,
-					baseOffline,
-				),
-			);
+			// shortcut: resolve a quoted version query only at loop entry or immediately after echoing the name.
+			// Support longer prefixes only when the shell parser can prove they preserve the loop binding.
+			const words = node.words.map((word) => word.value);
+			const first = loop?.body[0];
+			const variable = loop?.variable && `$${loop.variable.value}`;
+			const labeled =
+				first?.kind === "simple" &&
+				first.words.length === 2 &&
+				first.words[0]?.value === "echo" &&
+				first.words[1]?.value === variable &&
+				!first.redirections.length;
+			if (
+				loop &&
+				variable &&
+				(node === first || (labeled && node === loop.body[1])) &&
+				words.length === 2 &&
+				node.words[0]?.quoted &&
+				words[0] === variable &&
+				words[1] === "--version" &&
+				loop.words.length &&
+				loop.words.every((word) => /^[a-zA-Z0-9_.+-]+$/u.test(word.value))
+			) {
+				for (const { value } of loop.words) {
+					const query = classifySimpleCommand([value, "--version"], dialect, depth, baseOffline);
+					result = mergeAssessments(result, query);
+				}
+			} else {
+				result = mergeAssessments(result, classifySimpleCommand(words, dialect, depth, baseOffline));
+			}
 		} else if (node.kind === "group") {
 			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline));
 		} else if (node.kind === "if" || node.kind === "case") {
@@ -521,7 +542,7 @@ function classifyCompoundNodes(
 		} else if (node.kind === "loop") {
 			result = mergeAssessments(result, classifyCompoundNodes(node.condition, dialect, depth, baseOffline));
 			if (result.kind === "package_install") return result;
-			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline));
+			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline, node));
 		}
 		if (result.kind === "package_install") return result;
 	}
@@ -615,10 +636,6 @@ export function classifyPackageInstall(
 		return { kind: "package_install" };
 	}
 	return result;
-}
-
-export function isPackageInstall(request: AcquisitionRequest, dialect: ShellCommandDialect = "posix"): boolean {
-	return classifyPackageInstall(request, dialect).kind === "package_install";
 }
 
 /** Closed-world authority: every permission absent from the charter is denied. */

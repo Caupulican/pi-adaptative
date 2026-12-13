@@ -54,9 +54,11 @@ import {
 	type PersistedParentInput,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	parentCompactionInputs,
+	parentEntryAdmitted,
 	parentInputMetadataOfMessage,
 	parentNoteMarker,
 	parentWakeContent,
+	parentWakeInput,
 	parentWakeMarker,
 	parentWakeRequestWindow,
 	parentWakeSettlementEntries,
@@ -2038,6 +2040,17 @@ export class SessionManager {
 		owners.set(inputId, { used: false });
 	}
 
+	/** Only batches proved visible at transport may keep their placement in this submission's history. */
+	getBoundParentNotes(epoch: number | undefined): readonly ParentNoteSelection[] {
+		const admission = this.parentNoteAdmission;
+		if (!admission || admission.epoch !== epoch) return [];
+		admission.assertCurrent();
+		const bound: ParentNoteSelection[] = [];
+		for (const { ownerEntryId: id, selection } of admission.owners.values())
+			if (id && selection && parentEntryAdmitted(this.activeParentWake?.window, id)) bound.push(selection);
+		return bound;
+	}
+
 	/** A request projection borrows canonical note bodies; it never appends them a second time. */
 	captureParentNotes(messages: readonly AgentMessage[], epoch: number | undefined): ParentNoteSelection | undefined {
 		this.plannedParentNotes = undefined;
@@ -2053,19 +2066,19 @@ export class SessionManager {
 				this.plannedParentNotes = owner.selection;
 				return owner.selection;
 			}
-			maySelect ||= !owner.used || owner.selection !== undefined;
+			maySelect ||= !owner.used || (!owner.ownerEntryId && owner.selection !== undefined);
 		}
 		if (!maySelect) return undefined;
 
 		const present = new Set<string>();
 		const newest = messages.at(-1);
-		const appendedOwner = admission.owners.size === 1 && newest ? this._parentNoteOwnerId(newest) : undefined;
+		const appendedOwner = admission.owners.size === 1 && newest ? this.getParentNoteOwnerId(newest) : undefined;
 		if (appendedOwner && admission.owners.has(appendedOwner)) {
 			present.add(appendedOwner);
 		} else {
 			// Preserve the first occurrence of each coalesced owner. Stop once every authorized owner is present.
 			for (const message of messages) {
-				const id = this._parentNoteOwnerId(message);
+				const id = this.getParentNoteOwnerId(message);
 				if (id && admission.owners.has(id)) present.add(id);
 				if (present.size === admission.owners.size) break;
 			}
@@ -2082,22 +2095,14 @@ export class SessionManager {
 			if (owner.used) continue;
 			// Owner inputs coalesced in this request share one bounded batch, not one batch apiece.
 			for (const presentId of present) admission.owners.get(presentId)!.used = true;
-			const inputs: ParentNoteSelection["inputs"][number][] = [];
-			const notes: CustomMessage<unknown>[] = [];
-			for (const input of this._pendingParentBatch("next-owner-turn")) {
+			const inputs = this._pendingParentBatch("next-owner-turn").map(parentWakeInput);
+			if (!inputs.length) return undefined;
+			const notes = inputs.map((input) => {
 				const entry = this.getEntry(input.entryId);
 				if (entry?.type !== "custom_message" || typeof entry.content !== "string")
 					throw new Error("Parent note requires canonical text.");
-				inputs.push({
-					entryId: input.entryId,
-					deliveryId: input.metadata.deliveryId,
-					payloadDigest: input.metadata.payloadDigest,
-				});
-				notes.push(
-					createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp),
-				);
-			}
-			if (!inputs.length) return undefined;
+				return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
+			});
 			const selectionId = sha256Json({ ownerInputId: id, inputs });
 			const selection: ParentNoteSelection = {
 				ownerInputId: id,
@@ -2106,8 +2111,7 @@ export class SessionManager {
 				selectionId,
 				isCurrent: () => {
 					admission.assertCurrent();
-					if (owner.ownerEntryId && this.activeParentWake?.window.admitsPriorEntry(owner.ownerEntryId) === false)
-						return false;
+					if (!parentEntryAdmitted(this.activeParentWake?.window, owner.ownerEntryId)) return false;
 					const pending = new Set(this.getPendingParentInputs("next-owner-turn").map((input) => input.entryId));
 					return this.parentNoteAdmission === admission && inputs.every((input) => pending.has(input.entryId));
 				},
@@ -2119,7 +2123,7 @@ export class SessionManager {
 		return undefined;
 	}
 
-	private _parentNoteOwnerId(message: AgentMessage): string | undefined {
+	getParentNoteOwnerId(message: AgentMessage): string | undefined {
 		if (message.role !== "user") return undefined;
 		const stamped = ownerInputIdOf(message);
 		if (stamped) return stamped;
@@ -2139,7 +2143,7 @@ export class SessionManager {
 		if (!selection) return [];
 		if (!selection.isCurrent()) throw new Error("Parent note selection changed before transport.");
 		const owner = this.parentNoteAdmission?.owners.get(selection.ownerInputId);
-		const ownerMessage = source.find((message) => this._parentNoteOwnerId(message) === selection.ownerInputId);
+		const ownerMessage = source.find((message) => this.getParentNoteOwnerId(message) === selection.ownerInputId);
 		const ownerEntryId =
 			(ownerMessage && this.getMessageEntryId(messageSourceOf(ownerMessage))) ?? owner?.ownerEntryId;
 		const ownerEntry = ownerEntryId ? this.getEntry(ownerEntryId) : undefined;
@@ -2259,11 +2263,7 @@ export class SessionManager {
 		const pending = this._pendingParentBatch("turn");
 		if (!pending.length) return undefined;
 		return this._withParentInputMutation(pending[0]!.metadata.origin, () => {
-			const inputs = pending.map((input) => ({
-				entryId: input.entryId,
-				deliveryId: input.metadata.deliveryId,
-				payloadDigest: input.metadata.payloadDigest,
-			}));
+			const inputs = pending.map(parentWakeInput);
 			const wakeId = sha256Json(inputs);
 			const details = { version: 2, wakeId, inputs, detached: true };
 			const now = new Date().toISOString();

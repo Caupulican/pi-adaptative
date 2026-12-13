@@ -21,6 +21,22 @@ import {
 } from "./cache-survival.ts";
 import { CACHE_SURVIVAL_CALIBRATION } from "./cache-survival-calibration.ts";
 
+/** Learned facts behind an early-compaction price (see `priceCompaction`). */
+export interface CompactionCacheFacts {
+	/** The share of the prefix the next request finds cached after the lane's real idle gap. */
+	readonly retained?: { readonly retained: number; readonly standardError: number };
+	/** Requests expected on this history, the next one included. */
+	readonly remainingRequests?: number;
+	/** What a compaction on this lane leaves and generates, as shares of the context before it. */
+	readonly outcome?: { readonly afterRatio: number; readonly outputRatio: number };
+	/** The lane's survival curve at any idle gap, for deciding over idle time. */
+	retainedAt?(gapMs: number): { readonly retained: number; readonly standardError: number } | undefined;
+	/** Learned idle gaps that ended with `holder` waking a lane. */
+	returnGapsMs?(holder: "owner" | "tool" | "host"): readonly number[];
+	/** The curve's measurement resolution: the moments a decision over idle time can act at. */
+	readonly gapResolutionMs?: readonly number[];
+}
+
 /** What a compaction on a lane is expected to leave and to generate, as shares of the context before it. */
 export interface CompactionOutcomeEstimate {
 	/** Context after the compaction over the context before it. */
@@ -68,8 +84,7 @@ export class CacheKnowledge {
 		now: number,
 		previous?: CacheResponsePolicy,
 	): { retained: number; standardError: number } | undefined {
-		const curve = this.curve(lane, now, previous);
-		return curve ? predictRetainedWithError(curve, gapMs, this.settings.binsPerDecade) : undefined;
+		return this.forecast(lane, now, previous)?.at(gapMs);
 	}
 
 	/** Learned idle gaps that ended with `holder` waking a lane (every lane: the wait is the holder's). */
@@ -77,16 +92,46 @@ export class CacheKnowledge {
 		return this.getLedger()?.returnGaps(holder, now - negligibleAgeMs(this.settings.halfLifeMs)) ?? [];
 	}
 
-	/** The curve's measurement resolution for `lane`: the moments a decision over idle time can act at. */
-	gapResolution(lane: string, now: number, previous?: CacheResponsePolicy): number[] {
-		return this.curve(lane, now, previous)?.bins.map((bin) => bin.fromMs) ?? [];
+	/** One decision reads one response policy and resolves its curve once, across every candidate gap. */
+	private forecast(lane: string, now: number, previous?: CacheResponsePolicy) {
+		const curve = this.curve(lane, now, previous);
+		return (
+			curve && { curve, at: (gapMs: number) => predictRetainedWithError(curve, gapMs, this.settings.binsPerDecade) }
+		);
 	}
 
 	/** Price the current idle gap with the policy on that same response. */
 	currentRetention(sessionId: string, lane: string, now: number) {
 		const previous = this.getLedger()?.latestCacheObservation(sessionId, lane);
-		const retained = previous && this.retainedAfter(lane, Math.max(0, now - previous.observedAt), now, previous);
-		return { previous, retained };
+		const forecast = this.forecast(lane, now, previous);
+		const retained = previous && forecast?.at(Math.max(0, now - previous.observedAt));
+		return { previous, retained, forecast };
+	}
+
+	/** One decision on one lane. Only priceable histories need the retention curve or lineage ledger. */
+	compactionFacts(sessionId: string, lane: string, now: number, lineage: () => string): CompactionCacheFacts {
+		const outcome = this.compactionOutcome(lane, now);
+		if (!outcome) return {};
+		let learned: ReturnType<CacheKnowledge["currentRetention"]> | undefined;
+		const retention = () => (learned ??= this.currentRetention(sessionId, lane, now));
+		const knowledge = this;
+		return {
+			outcome,
+			get retained() {
+				return retention().retained;
+			},
+			get retainedAt() {
+				return retention().forecast?.at;
+			},
+			returnGapsMs: (holder) => this.returnGaps(holder, now),
+			get gapResolutionMs() {
+				return retention().forecast?.curve.bins.map((bin) => bin.fromMs);
+			},
+			get remainingRequests() {
+				const requests = knowledge.lineage(sessionId, lineage(), now);
+				return requests?.remaining ?? requests?.elapsed;
+			},
+		};
 	}
 
 	medianWorkerPrefixTokens(now: number): number | undefined {

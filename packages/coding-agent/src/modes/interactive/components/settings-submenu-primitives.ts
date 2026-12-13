@@ -17,7 +17,9 @@ import {
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS } from "../../../core/learning/auto-learn-settings.ts";
 import type { SettingsScope } from "../../../core/settings/settings-schema.ts";
+import { modelOrder } from "../../../presentation/model-catalog.ts";
 import { getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
+import { modelOptionsWithSaved } from "../model-picker-options.ts";
 import { createSelectorList, handleSelectorFilterInput, SelectorHeading } from "./selector-list.ts";
 import { normalizeOptionalString } from "./settings-value-text.ts";
 
@@ -36,12 +38,14 @@ export function scopeLabel(scope: SettingsScope | undefined): string {
 	return screenText().scopes[scope ?? "global"];
 }
 
-export function mountModelSearch(parent: Container, title: string, description: string): Input {
+export function mountModelSearch(parent: Container, title: string, description: string, list: SelectList): Input {
 	parent.addChild(new SelectorHeading(title, description));
 	const search = new Input();
 	search.focused = true;
 	parent.addChild(search);
 	parent.addChild(new Spacer(1));
+	list.compareMatches = modelOrder((item) => item.value);
+	mountSettingsControl(parent, list, screenText().hints.filterAndSelect);
 	return search;
 }
 
@@ -104,22 +108,8 @@ export class ModelSelectionSubmenu extends Container {
 	) {
 		super();
 
-		this.searchInput = mountModelSearch(this, labels.title, labels.description);
-
-		// Scope defaults and ranked candidates keep their first position. A missing saved
-		// model must remain selected, even after the catalogue changes or the picker reopens.
-		const items: SelectItem[] = [];
-		const seen = new Set([AUTO_LEARN_CUSTOM_MODEL_VALUE]);
-		for (const option of options) {
-			if (seen.has(option.value)) continue;
-			seen.add(option.value);
-			items.push(option);
-		}
 		const text = screenText().modelPicker;
-		if (currentValue && !seen.has(currentValue)) {
-			items.push({ value: currentValue, label: currentValue, description: text.customSetting });
-		}
-		items.push({
+		const items = modelOptionsWithSaved(options, currentValue, text.customSetting, {
 			value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
 			label: text.manualOption,
 			description: labels.manualDescription ?? text.manualOptionDescription,
@@ -147,7 +137,7 @@ export class ModelSelectionSubmenu extends Container {
 				onSelect(value);
 			},
 		});
-		mountSettingsControl(this, this.selectList, screenText().hints.filterAndSelect);
+		this.searchInput = mountModelSearch(this, labels.title, labels.description, this.selectList);
 	}
 
 	handleInput(data: string): void {

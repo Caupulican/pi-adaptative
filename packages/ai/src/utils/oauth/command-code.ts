@@ -17,7 +17,12 @@ import {
 	LOOPBACK_HOST,
 	startCommandCodeCallback,
 } from "./command-code-callback.ts";
-import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
+import {
+	OAUTH_NO_EXPIRY,
+	type OAuthCredentials,
+	type OAuthLoginCallbacks,
+	type OAuthProviderInterface,
+} from "./types.ts";
 
 const SIGN_IN_URL = "https://commandcode.ai/studio/auth/cli";
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
@@ -85,7 +90,7 @@ function toCredentials(config: CommandCodeAuthConfig): OAuthCredentials {
 	return {
 		access: config.apiKey,
 		refresh: "",
-		expires: Number.MAX_SAFE_INTEGER,
+		expires: OAUTH_NO_EXPIRY,
 		userId: config.userId,
 		userName: config.userName,
 		keyName: config.keyName,

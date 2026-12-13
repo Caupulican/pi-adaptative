@@ -111,13 +111,18 @@ export function fuzzyMatch(query: string, text: string): FuzzyMatch {
 }
 
 /**
- * Filter and sort items by fuzzy match quality (best matches first).
+ * Filter and sort items by fuzzy match quality, optionally prioritizing a caller's order before score.
  * Supports space-separated tokens: all tokens must match.
  */
-export function fuzzyFilter<T>(items: T[], query: string, getText: (item: T) => string): T[] {
+export function fuzzyFilter<T>(
+	items: T[],
+	query: string,
+	getText: (item: T) => string,
+	compare?: (a: T, b: T) => number,
+): T[] {
 	const trimmed = query.trim();
 	if (!trimmed) {
-		return items;
+		return compare ? items.toSorted(compare) : items;
 	}
 
 	const rawTokens = trimmed.split(/\s+/);
@@ -127,10 +132,6 @@ export function fuzzyFilter<T>(items: T[], query: string, getText: (item: T) => 
 			const lower = token.toLowerCase();
 			tokens.push({ lower, swapped: getSwappedQuery(lower) });
 		}
-	}
-
-	if (tokens.length === 0) {
-		return items;
 	}
 
 	const results: { item: T; totalScore: number }[] = [];
@@ -155,6 +156,6 @@ export function fuzzyFilter<T>(items: T[], query: string, getText: (item: T) => 
 		}
 	}
 
-	results.sort((a, b) => a.totalScore - b.totalScore);
+	results.sort((a, b) => compare?.(a.item, b.item) || a.totalScore - b.totalScore);
 	return results.map((r) => r.item);
 }

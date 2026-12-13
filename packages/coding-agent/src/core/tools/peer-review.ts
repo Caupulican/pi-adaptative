@@ -1,6 +1,7 @@
 import { type Static, Type } from "typebox";
 import type { PeerReviewController } from "../expert-routing/peer-review.ts";
 import { peerReviewRequestSchema } from "../expert-routing/peer-review.ts";
+import { PEER_DISPOSITION_GUIDANCE } from "../expert-routing/peer-review-contract.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { VerificationCoordinator } from "../system-one/verification-coordinator.ts";
 
@@ -55,7 +56,7 @@ const schema = Type.Object(
 					reviewKey: Type.String({ minLength: 1, maxLength: 256 }),
 					evidence: Type.String({ minLength: 1, maxLength: 4000 }),
 				},
-				{ additionalProperties: false },
+				{ additionalProperties: false, description: PEER_DISPOSITION_GUIDANCE },
 			),
 		),
 	},
@@ -71,8 +72,7 @@ export function createPeerReviewToolDefinition(
 		label: "Peer review",
 		readOnly: true,
 		neverDefer: true,
-		description:
-			"Review of a materially uncertain plan, or of the final delivery, by a distinct host-admitted peer; the owner's /settings > Peer selection is authoritative, so omit peer and thinkingLevel to use it. Without a configured model, pick a peer from options (equal effort is allowed); selection stronger needs a listed strongerThinkingLevel. Review works without System One; stronger selection needs its task-strength judgment. status shows durable receipts (including each reviewKey and any retainedReview whose paid result could not be saved); after fixing storage, recover_result {reviewKey, reason} saves it in its owning branch without another model call, even with the peer disabled. dispose_attempt {reviewKey, reason} releases a non-running pending or unavailable receipt after you inspect its failure (never reviewed findings, never counts as a review). Choose acknowledge vs resolve by mode and evidence: acknowledge {reviewKey, evidence} (keyed by reviewKey from peer status) records a root_decision_only disposition of a report's findings (the primary path when System One is off, or when closing a peer report as a root lead decision without receipt-chain proof; not semantic validation). resolve {id, disposition, evidence} (keyed by obligation id and same-lane host receiptIds from peer obligations) closes one mandatory obligation through System One validation when System One is on (rejected with reproduction receipt, or repaired with reproduction+repair+recheck receipts). Unavailable or incomplete review grants no validation. Root only: workers report findings to their parent; never chain peers. Identical requests reuse their stored result. Keep executing: reproduce every candidate in your own lane, fix confirmed failures, recheck, and report rejected ones with evidence. no_findings is not an approval gate; outages and insufficient evidence stay unresolved, and an unchanged request is never rerolled. Completion requiring a reviewer consumes a current delivery review; a missing, stale, incomplete or unresolved one cannot satisfy it.",
+		description: `Get an independent review of a materially uncertain plan or a complex delivery in one checkout. Omit peer and thinkingLevel to use the owner's configured selection. Otherwise use options, which lists eligible models and effort. Equal effort is allowed. Stronger selection requires a listed strongerThinkingLevel and System One task-strength judgment. Plans are advisory. Investigate each finding, repair confirmed defects and recheck them. With System One enabled, inspect obligations and use resolve with a resolution object and same-lane receipt IDs for one finding. Use materially different evidence after a refusal. ${PEER_DISPOSITION_GUIDANCE} Keep unresolved limitations explicit. A later clean review cannot clear prior findings. A required delivery review must cover the current candidate. Root only. Workers report to their parent. An identical request reuses the stored result. Check status for reviews and retainedReviews. After fixing storage use recover_result with attempt {reviewKey, reason} on the owning branch to save a retained result without another model call, even when peer is disabled. Use dispose_attempt with attempt {reviewKey, reason} only for an inspected, inactive pending or unavailable attempt without findings. An unavailable, incomplete or disposed review grants no validation.`,
 		promptSnippet: "Peer plan and delivery review",
 		promptGuidelines: [
 			"Use peer to consult an independent reviewer before committing to hard or materially uncertain plans, or before delivering complex or risky work, especially when the owner configured an advisor.",

@@ -12,7 +12,10 @@ import {
 	type SelfCompactionControllerDeps,
 } from "../src/core/compaction/self-compaction-controller.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
-import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
+import {
+	ForegroundRecoveryController,
+	type ForegroundRecoveryControllerDeps,
+} from "../src/core/foreground-recovery-controller.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
@@ -21,6 +24,64 @@ import { Agent } from "../src/kernel/agent.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentTool } from "../src/kernel/types.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
+
+function foregroundHarness(
+	agent: Agent,
+	directory: string,
+	options: Pick<ForegroundRecoveryControllerDeps, "hasPendingCompactionHandoff" | "settleRuntimeUpdate">,
+) {
+	const holdUndeliveredQueue = vi.fn();
+	const foreground = new ForegroundRecoveryController({
+		agent,
+		runtimeAdmission: new RuntimeGenerationAdmission(),
+		settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
+		modelRegistry: ModelRegistry.inMemory(AuthStorage.inMemory()),
+		failureCorpus: new FailureCorpusRecorder({ filePath: join(directory, "failures.jsonl") }),
+		getContextWindow: () => agent.state.model.contextWindow,
+		getInheritedOrigin: () => undefined,
+		emit: () => {},
+		checkCompaction: async () => false,
+		onSuccessfulAssistant: () => {},
+		applyFailoverModel: () => undefined,
+		prepareRun: async () => {},
+		afterRun: async () => {},
+		holdUndeliveredQueue,
+		...options,
+	});
+	return { foreground, holdUndeliveredQueue };
+}
+
+it.each(["handoff", "stalled"] as const)("stops before another provider round on %s delivery", async (scenario) => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-queue-delivery-"));
+	const agent = new Agent({ initialState: { model: new ScriptedProvider().model("delivery") } });
+	let pending = false;
+	const { foreground, holdUndeliveredQueue } = foregroundHarness(agent, directory, {
+		hasPendingCompactionHandoff: () => pending,
+		settleRuntimeUpdate: async () => {
+			if (scenario === "handoff") {
+				pending = true;
+				return "continue";
+			}
+			return undefined;
+		},
+	});
+	vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
+	const resume = vi.spyOn(agent, "continue").mockImplementation(async () => {
+		// A rewritten history can change the user count while the queue has made no progress.
+		agent.state.messages = [{ role: "user", content: "restored", timestamp: 1 }];
+	});
+	try {
+		agent.followUp({ role: "user", content: "queued", timestamp: 2 });
+		await foreground.runAgentPrompt({ role: "user", content: "opening", timestamp: 3 });
+		expect(resume).toHaveBeenCalledTimes(scenario === "handoff" ? 0 : 1);
+		expect(holdUndeliveredQueue).toHaveBeenCalledTimes(scenario === "handoff" ? 0 : 1);
+		expect(agent.queuedInputProgress).toBe(0);
+		expect(agent.hasQueuedMessages()).toBe(true);
+	} finally {
+		foreground.shutdown();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
 
 it("keeps input queued during self-compaction for the run that receives the saved note", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-compaction-handoff-"));
@@ -45,22 +106,7 @@ it("keeps input queued during self-compaction for the run that receives the save
 		},
 	};
 	const agent = new Agent({ initialState: { model, tools: [note] }, getApiKey: () => "fixture" });
-	const holdUndeliveredQueue = vi.fn();
-	const foreground = new ForegroundRecoveryController({
-		agent,
-		runtimeAdmission: new RuntimeGenerationAdmission(),
-		settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
-		modelRegistry: ModelRegistry.inMemory(AuthStorage.inMemory()),
-		failureCorpus: new FailureCorpusRecorder({ filePath: join(directory, "failures.jsonl") }),
-		getContextWindow: () => model.contextWindow,
-		getInheritedOrigin: () => undefined,
-		emit: () => {},
-		checkCompaction: async () => false,
-		onSuccessfulAssistant: () => {},
-		applyFailoverModel: () => undefined,
-		prepareRun: async () => {},
-		afterRun: async () => {},
-		holdUndeliveredQueue,
+	const { foreground, holdUndeliveredQueue } = foregroundHarness(agent, directory, {
 		hasPendingCompactionHandoff: () => pending,
 	});
 	const unsubscribe = agent.subscribe((event) => {
@@ -79,6 +125,7 @@ it("keeps input queued during self-compaction for the run that receives the save
 		await foreground.runAgentPrompt({ role: "user", content: "Prepare to compact.", timestamp: 1 });
 		expect(provider.requests).toHaveLength(1);
 		expect(agent.hasQueuedMessages()).toBe(true);
+		expect(agent.queuedInputProgress).toBe(0);
 		expect(holdUndeliveredQueue).not.toHaveBeenCalled();
 
 		pending = false;
@@ -87,6 +134,7 @@ it("keeps input queued during self-compaction for the run that receives the save
 		expect(provider.requests).toHaveLength(2);
 		expect(agent.state.messages.filter((message) => message === work)).toHaveLength(1);
 		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(agent.queuedInputProgress).toBe(1);
 		provider.assertDrained();
 		const cancellation = new AbortController();
 		const stop = foreground.subscribeActivity(() => cancellation.abort());

@@ -1,8 +1,14 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { isPathWithinScope, matchesReviewScope, resolveReviewPath, safeRealpathSync } from "../autonomy/path-scope.ts";
+import {
+	canonicalPathScopeIdentity,
+	isPathWithinScope,
+	matchesReviewScope,
+	resolveReviewPath,
+	safeRealpathSync,
+} from "../autonomy/path-scope.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { captureRepoDeliveryFingerprint } from "../objective-execution/repo-delivery-fingerprint.ts";
 import { findCandidateRepository } from "../system-one/candidate-snapshot.ts";
@@ -19,10 +25,15 @@ interface ContextOwner {
 	isSystemOneEnabled(): boolean;
 }
 
-function locateCandidateRoot(targetPath: string): { kind: "repository" | "outcome"; root: string } {
+function locateCandidateRoot(
+	targetPath: string,
+	subject: "reference" | "change" = "reference",
+): { kind: "repository" | "outcome"; root: string } {
 	let current = targetPath;
 	try {
-		if (existsSync(current) && !statSync(current).isDirectory()) current = dirname(current);
+		// A changed symlink belongs to its containing checkout. A cwd may itself be a link to a directory.
+		const entry = (subject === "change" ? lstatSync : statSync)(current, { throwIfNoEntry: false });
+		if (entry && !entry.isDirectory()) current = dirname(current);
 	} catch {
 		current = dirname(current);
 	}
@@ -120,10 +131,11 @@ function isDisallowedCandidateRoot(candidate: { kind: "repository" | "outcome"; 
 /**
  * Resolves the target candidate repository/directory for a peer review from explicit `cwd`/`scope`,
  * `newlyModifiedFiles`, or file paths cited in `evidence`. Returns `undefined` when the review
- * belongs to the session's own repository/directory.
+ * belongs to the session's own repository/directory. A delivery cannot bind one fingerprint to two checkouts.
  */
 export function resolvePeerReviewOperationCwd(
 	request: {
+		stage?: "plan" | "delivery";
 		cwd?: string;
 		scope?: string;
 		newlyModifiedFiles?: readonly string[];
@@ -133,13 +145,30 @@ export function resolvePeerReviewOperationCwd(
 ): string | undefined {
 	const baseCwd = sessionCwd ?? process.cwd();
 	const sessionCandidate = sessionCwd ? locateCandidateRoot(resolve(sessionCwd)) : undefined;
-	const hasModifiedFileInSession =
-		sessionCandidate !== undefined &&
-		(request.newlyModifiedFiles ?? []).some((raw) => {
-			const file = cleanExtractedPath(raw);
-			if (!file) return false;
-			return isWithinSessionScope(locateCandidateRoot(resolveReviewPath(baseCwd, file)), sessionCandidate);
-		});
+	const modified = (request.newlyModifiedFiles ?? [])
+		.map(cleanExtractedPath)
+		.filter(Boolean)
+		.map((file) => locateCandidateRoot(resolveReviewPath(baseCwd, file), "change"));
+	// A delivery receipt has one candidate fingerprint. A workspace above its checkouts has none.
+	if (request.stage === "delivery" && modified.length) {
+		const roots = new Set(
+			modified.filter((item) => item.kind === "repository").map((item) => canonicalPathScopeIdentity(item.root)),
+		);
+		if (roots.size > 1 || (roots.size && modified.some((item) => item.kind !== "repository"))) {
+			throw new Error(
+				"Split evidence and newlyModifiedFiles into one review per checkout. Review files outside checkouts separately.",
+			);
+		}
+		if (roots.size === 1) {
+			const candidate = modified[0]!;
+			if (isDisallowedCandidateRoot(candidate))
+				throw new Error("A filesystem root cannot be the reviewed checkout.");
+			return sessionCandidate?.kind === "repository" && roots.has(canonicalPathScopeIdentity(sessionCandidate.root))
+				? undefined
+				: candidate.root;
+		}
+	}
+	const hasModifiedFileInSession = modified.some((candidate) => isWithinSessionScope(candidate, sessionCandidate));
 	const explicit = request.cwd?.trim() || request.scope?.trim();
 	if (explicit && !hasModifiedFileInSession) {
 		const candidate = locateCandidateRoot(resolveReviewPath(baseCwd, explicit));
@@ -147,12 +176,7 @@ export function resolvePeerReviewOperationCwd(
 		if (!isDisallowedCandidateRoot(candidate)) return candidate.root;
 	}
 	const counts = new Map<string, number>();
-	const recordPath = (rawPath: string, weight: number, fromEvidence: boolean) => {
-		if (!rawPath) return;
-		const resolved = resolveReviewPath(baseCwd, rawPath);
-		const candidate = locateCandidateRoot(resolved);
-		if (fromEvidence && candidate.kind !== "repository" && !existsSync(resolved) && !existsSync(dirname(resolved)))
-			return;
+	const recordPath = (candidate: ReturnType<typeof locateCandidateRoot>, weight: number, fromEvidence: boolean) => {
 		if (isWithinSessionScope(candidate, sessionCandidate)) {
 			counts.set(sessionCandidate!.root, (counts.get(sessionCandidate!.root) ?? 0) + weight);
 			return;
@@ -161,8 +185,13 @@ export function resolvePeerReviewOperationCwd(
 		if (isDisallowedCandidateRoot(candidate)) return;
 		counts.set(candidate.root, (counts.get(candidate.root) ?? 0) + weight);
 	};
-	for (const file of request.newlyModifiedFiles ?? []) recordPath(cleanExtractedPath(file), 4, false);
-	for (const file of extractEvidencePaths(request.evidence)) recordPath(file, 1, true);
+	for (const candidate of modified) recordPath(candidate, 4, false);
+	for (const file of extractEvidencePaths(request.evidence)) {
+		const resolved = resolveReviewPath(baseCwd, file);
+		const candidate = locateCandidateRoot(resolved);
+		if (candidate.kind === "repository" || existsSync(resolved) || existsSync(dirname(resolved)))
+			recordPath(candidate, 1, true);
+	}
 	let bestRoot: string | undefined;
 	let bestScore = 0;
 	for (const [root, score] of counts) {

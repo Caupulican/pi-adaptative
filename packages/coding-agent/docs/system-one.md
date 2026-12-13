@@ -609,22 +609,29 @@ or session branch changes.
 The bounded response contains a snapshot digest, lead and peer settings, selection, findings and
 limitations. Only stronger review includes strength judgment provenance. Each finding must quote
 supplied evidence and specify a reproducible check.
-With System One enabled, findings and stated limitations open durable obligations in the receiving
-lead's own lane: reproduce, revise confirmed
-failures, and recheck before affected work continues. The session branch journal retains the full
+Plan reviews are advisory. With System One enabled, delivery findings and stated limitations open
+durable obligations in the receiving lead's own lane. Investigate the evidence, repair confirmed
+failures and recheck before affected work continues. A delivery review binds to one checkout.
+List changed files in `newlyModifiedFiles` with absolute paths or paths relative to the session
+directory. Pi uses their checkout even when the session starts above it. Split changes across
+checkouts into separate reviews. Review loose workspace files separately from checkout changes.
+Pi refuses a mixed list before calling the peer.
+The session branch journal retains the full
 bounded finding, candidate identity and scope across reopening. A trusted fork carries active
 findings into its receiving lane and discards parent proof receipts.
 `no_findings` never clears an earlier unresolved directive or certifies completion. Missing evidence,
 malformed or truncated output, cancellation and service failures grant no validation. Reported peer
 usage is retained even when its response is unusable. Permissions and approval remain host-owned.
 
-With System One off, the same findings remain root-owned advice. After investigating them, use
-`action: "acknowledge"` with `acknowledgement: {reviewKey, evidence}`. This records the root's concrete
-evidence and decision, with the current candidate identity; it is labeled `root_decision_only`, never
-System One validation. A repair may change the candidate before the root acknowledges the original
-finding. An older unresolved finding does not disappear because a later review is clean. When System One
-is on, `acknowledge` is unavailable: use the canonical receipt-based resolution below. A configured but
-unavailable evaluator is not treated as off. A default, never-configured session with no credentials
+For receipt-based validation with System One enabled, use `resolve` as described below. With System
+One off, findings remain root-owned advice. In either mode, after investigating every item in a
+report, the root can record its own decision with `action: "acknowledge"` and
+`acknowledgement: {reviewKey, evidence}`. Use the matching `reviews[].key` from `peer` status.
+Include concrete evidence and retain any limitations. This supersedes only that report's open
+obligations in the receiving lane. The record includes the current candidate identity and the
+label `root_decision_only`. It provides no System One validation or owner waiver. A repair may
+change the candidate before the root acknowledges the original finding. A configured evaluator
+outage leaves the evaluator enabled. A default, never-configured session with no credentials
 uses deterministic operation without requiring a System One login.
 
 The `mechanical_plus_reviewer` completion profile consumes the root's current delivery-review receipt
@@ -645,13 +652,20 @@ receipts. Resolve one with `action: "resolve"` and a `resolution` object:
 | `disposition` | `rejected` or `repaired`. |
 | `evidence` | Receipt IDs with roles `reproduction`, `repair` or `recheck`. |
 
-A rejection needs a passing reproduction on the current candidate. A repair needs ordered
-reproduction, successful repair steps and a passing final recheck on the repaired candidate.
+A rejection needs a passing check that refutes the finding on the current candidate. A repair
+needs evidence of the original defect before the first repair, successful repair steps in order
+and a passing final recheck on the repaired candidate. A direct source inspection can establish
+a source-level claim. Runtime claims require runtime evidence. A finding never authorizes running tests.
 The host verifies the receiving lane, candidate identities, order and complete receipt payloads.
 System One then judges whether those exact receipts establish the requested disposition and cover
-the finding's required checks, with probability at least 0.93. This action never dispatches another
-peer. Prose, a successful executor return or a later clean review cannot discharge an obligation.
-Denied proof cannot be rerolled by running unrelated tools; fresh relevant evidence is required.
+the finding's required checks, with probability at least 0.93 for defect findings. For a missing
+proof obligation (`peer_review_evidence`), a fresh check can supply the missing evidence or establish
+a justified narrower claim with its limitation retained. This requires at least 0.65 probability
+for `closes_gap` and 0.60 for the overall resolution. This action never dispatches another peer.
+Prose, a successful executor return or a later clean review cannot discharge an obligation.
+After a refusal, inspect the missing conditions. Retry only with materially different evidence.
+After repeated refusals, pause until the missing evidence changes. Disclose any remaining blocker and
+continue independent work. Identical proof stays blocked across reloads.
 
 While findings remain open, the concrete root and worker tool executors gate affected progress,
 including YOLO calls. A same-checkout Git push is refused directly. Other operations require a

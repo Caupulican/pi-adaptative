@@ -9,7 +9,6 @@ import {
 	isContextPlanDispatchCurrent,
 	narrowRequestMaxTokens,
 } from "../kernel/provider-request-planner.ts";
-import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import type { CompactionController } from "./compaction-controller.ts";
@@ -17,7 +16,7 @@ import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import { modelIdentityKey } from "./models/model-identity.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import { assertOrdinaryDispatch, ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
-import { projectParentInputs } from "./parent-input-projection.ts";
+import { type ParentInputProjectionSource, projectParentInputs } from "./parent-input-projection.ts";
 import {
 	composeProviderHistory,
 	type ProviderRequestContextController,
@@ -36,14 +35,7 @@ export interface ProviderRequestRuntimeControllerDeps {
 	agent: Agent;
 	compaction: Pick<CompactionController, "admitProviderRequest" | "measureLiveContextTokens">;
 	context: Pick<ProviderRequestContextController, "plan">;
-	parentInputs: Pick<
-		SessionManager,
-		| "captureParentNotes"
-		| "getPendingParentInputs"
-		| "getActiveParentInputWake"
-		| "getSkippedParentInputIds"
-		| "getMessageEntryId"
-	> & { getEntry?: SessionManager["getEntry"] };
+	parentInputs: ParentInputProjectionSource;
 	getSubmissionEpoch(): number | undefined;
 	admitGoalRequest(reportSignal?: AbortSignal, reportCallId?: string): number | undefined;
 	ordinaryWork?: Pick<OrdinaryWorkController, "enrollCurrentOwner" | "reportingRevision">;
