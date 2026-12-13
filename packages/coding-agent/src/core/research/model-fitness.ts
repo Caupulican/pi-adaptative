@@ -1,5 +1,6 @@
 import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
+import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { runWorker } from "../delegation/worker-runner.ts";
 import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import {
@@ -380,7 +381,8 @@ export async function runModelFitnessProbe(options: ModelFitnessOptions): Promis
 			maxWallClockMs,
 			usageReportId: `fitness:${i}`,
 			signal: options.signal,
-			complete,
+			complete: ({ systemPrompt: rolePrompt, ...args }) =>
+				complete({ ...args, systemPrompt: composeSubagentSystemPrompt({ rolePrompt }) }),
 		});
 		worker.meanMs += now() - started;
 		totalCostUsd += outcome.costUsd;

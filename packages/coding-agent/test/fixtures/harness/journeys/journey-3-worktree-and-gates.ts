@@ -17,6 +17,12 @@ import {
 	type GoalState,
 } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot, getLatestGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
+import {
+	FOLLOW_THROUGH_RULE,
+	LOCAL_TEST_RULE,
+	TASK_OWNERSHIP_RULE,
+	WORKER_ESCALATION_RULE,
+} from "../../../../src/core/provider-prompt-contracts.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import {
 	WIN32_TRANSIENT_RETRY_MAX_MS,
@@ -104,6 +110,13 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		{
 			name: "worker-edit",
 			gate: workerMayEdit.promise,
+			check: ({ context }) => {
+				const prompt = context.systemPrompt ?? "";
+				for (const rule of ["ROLE: worker", FOLLOW_THROUGH_RULE, WORKER_ESCALATION_RULE, LOCAL_TEST_RULE]) {
+					expect(prompt.split(rule)).toHaveLength(2);
+				}
+				expect(prompt).not.toContain(TASK_OWNERSHIP_RULE);
+			},
 			reply: {
 				content: [
 					{

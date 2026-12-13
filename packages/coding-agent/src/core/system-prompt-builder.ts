@@ -35,7 +35,7 @@ import {
 } from "./model-capability.ts";
 import type { ModelAdaptationRule } from "./models/adaptation-store.ts";
 import { buildProjectInstructionIsolationPrompt } from "./project-instruction-isolation.ts";
-import { CHAT_WORK_LIFECYCLE_SYSTEM_RULE } from "./provider-prompt-contracts.ts";
+import { PERSISTENT_MODE_RULE } from "./provider-prompt-contracts.ts";
 import { normalizeProviderPromptGuidelines, normalizeProviderPromptSnippet } from "./provider-tool-text.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
@@ -363,15 +363,6 @@ export class SystemPromptBuilder {
 		});
 	}
 
-	private _buildWorkLifecyclePrompt(): string | undefined {
-		if (!this.deps.standing.ownsWorkLifecycle) return undefined;
-		const capabilityClass = this.deps.getModelCapabilityProfile().class;
-		if (capabilityClass === "chat") return CHAT_WORK_LIFECYCLE_SYSTEM_RULE;
-		if (capabilityClass === "minimal") return `WORK LIFECYCLE\n- ${CHAT_WORK_LIFECYCLE_SYSTEM_RULE}`;
-		// The full class receives the lifecycle and delegation rule from its rule hook (core/rule-hooks).
-		return undefined;
-	}
-
 	private _buildSystemPromptOptionsForToolNames(toolNames: string[]): BuildSystemPromptOptions {
 		this._agentIdentity ??= this.deps.getAgentIdentity?.();
 		const identity = this._agentIdentity;
@@ -410,11 +401,6 @@ export class SystemPromptBuilder {
 			// profile's capabilities/model. Most prominent, so it comes first.
 			this._buildSituationSoulPrompt(),
 			this._buildProjectInstructionIsolationPrompt(modelCapability),
-			modelCapability.class === "full" ? undefined : this._buildSelfModificationPrompt(modelCapability),
-			this._buildWorkLifecyclePrompt(),
-			this.deps.standing.ownsWorkLifecycle && this.deps.isPersistent?.()
-				? "Persistent mode is active. Follow work through to a verified outcome. Track unfinished steps, follow long-running jobs to completion and try another authorized approach after a failure. Respect user deadlines, stop requests and approval boundaries. Report concrete blockers and keep working on independent steps."
-				: undefined,
 			this._buildModelAdaptationPrompt(),
 			this._buildToolSelectionHintPrompt(validToolNames),
 		].filter((part): part is string => Boolean(part));
@@ -475,10 +461,10 @@ export class SystemPromptBuilder {
 					}
 				: {}),
 			agentName: identity?.name,
-			principles:
-				modelCapability.class === "full"
-					? [this._buildSelfModificationPrompt(modelCapability)].filter((text): text is string => Boolean(text))
-					: undefined,
+			principles: [
+				this.deps.standing.ownsWorkLifecycle && this.deps.isPersistent?.() ? PERSISTENT_MODE_RULE : undefined,
+				this._buildSelfModificationPrompt(modelCapability),
+			].filter((text): text is string => Boolean(text)),
 			missingSoulPath: identity?.missingSoulPath,
 			soul: identity?.standalone ? undefined : identity?.soul,
 		};

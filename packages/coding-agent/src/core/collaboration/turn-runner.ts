@@ -46,7 +46,6 @@ export function collaborationPrompt(
 		...(knowledge ? [knowledgeSection(knowledge)] : []),
 		"Work inside the assigned scope. Keep thinking, tool activity, and progress inside this persistent session.",
 		WORKER_EXECUTION_DISCIPLINE_RULE,
-		"If you need a decision or answer, stop work and state the precise question and relevant choices/context. Do not invent approval or widen authority.",
 		`Your current dispatch identity is ${input.turnId}. After completing and verifying your task, or when blocked, submit your bounded final evidence through the authenticated report command as your last tool action. Printed terminal markers are not completion evidence.`,
 		`Immediately before EVERY report, including after an answer or keyboard selection resumes you, run this command and read its returned turnId (answers create a fresh identity; never reuse an older one):\n${input.reportCommand} current`,
 		`Then run: ${input.reportCommand} report <returned-turnId> <done|blocked> <quoted-evidence> [optional-usage-json]`,

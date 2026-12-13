@@ -7,11 +7,19 @@ import {
 	type Model,
 } from "@caupulican/pi-ai";
 import { describe, expect, it } from "vitest";
+import { buildWorkerSystemPrompt } from "../src/core/delegation/worker-system-prompt.ts";
 import {
 	deriveModelCapabilityProfile,
 	enforceModelCapabilitySystemPromptBudget,
 } from "../src/core/model-capability.ts";
-import { buildVerifierSystemPrompt } from "../src/core/provider-prompt-contracts.ts";
+import {
+	buildVerifierSystemPrompt,
+	FOLLOW_THROUGH_RULE,
+	LOCAL_TEST_RULE,
+	OWNER_AUTHORIZATION_RULE,
+	TASK_OWNERSHIP_RULE,
+	WORKER_ESCALATION_RULE,
+} from "../src/core/provider-prompt-contracts.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type {
@@ -128,12 +136,53 @@ it.each(["chat", "minimal", "lean"] as const)("budgets the sealed %s prompt exac
 	const profile = deriveModelCapabilityProfile({ mode });
 	const base = buildSystemPrompt({ cwd: "/project", modelCapability: profile, selectedTools: [] });
 	expect(base).toContain("YOLO");
+	expect(base).not.toContain(TASK_OWNERSHIP_RULE);
+	expect(base).not.toContain(FOLLOW_THROUGH_RULE);
 	const remaining = profile.systemPromptMaxChars! - sealedPrefix().length - base.length;
 	const body = base + "x".repeat(remaining);
 	for (const prompt of [body, sealedPrefix() + body]) {
 		expect(enforceModelCapabilitySystemPromptBudget(prompt, profile)).toBe(prompt);
 		expect(() => enforceModelCapabilitySystemPromptBudget(`${prompt}x`, profile)).toThrow(/capability budget/);
 	}
+});
+
+it.each(["full", "lean", "minimal", "chat"] as const)(
+	"keeps %s work instructions consistent with the active role",
+	(mode) => {
+		const prompt = buildSystemPrompt({
+			cwd: "/project",
+			modelCapability: deriveModelCapabilityProfile({ mode }),
+			customPrompt: "Help with migrations.",
+			selectedTools: mode === "chat" ? [] : mode === "full" ? ["read", "delegate"] : ["read"],
+			directorRole: { root: true, delegationGate: true, writes: false, writesConfigDir: false },
+		});
+		expect(prompt.startsWith("Help with migrations.")).toBe(true);
+		expect(prompt.split(OWNER_AUTHORIZATION_RULE)).toHaveLength(2);
+		for (const rule of [TASK_OWNERSHIP_RULE, FOLLOW_THROUGH_RULE, LOCAL_TEST_RULE]) {
+			expect(prompt.split(rule)).toHaveLength(mode === "chat" ? 1 : 2);
+		}
+		expect(prompt.includes("You orchestrate; you do not execute")).toBe(mode === "full");
+	},
+);
+
+it("keeps semantic assistance visible without assigning execution to chat", () => {
+	const prompt = buildSystemPrompt({
+		cwd: "/project",
+		modelCapability: deriveModelCapabilityProfile({ mode: "chat" }),
+		selectedTools: ["systemone", "edit"],
+		toolSnippets: { systemone: "Assess evidence.", edit: "Change files." },
+	});
+	expect(prompt).toContain("systemone: Assess evidence.");
+	expect(prompt).not.toContain("Change files.");
+	expect(prompt).not.toContain(TASK_OWNERSHIP_RULE);
+});
+
+it("keeps the worker's decision boundary when a custom assignment replaces the role", () => {
+	const prompt = buildWorkerSystemPrompt({ rolePrompt: "Default task", override: "Inspect this report." });
+	expect(prompt).toContain("Inspect this report.");
+	expect(prompt).not.toContain("Default task");
+	expect(prompt.split(WORKER_ESCALATION_RULE)).toHaveLength(2);
+	expect(prompt).not.toContain(TASK_OWNERSHIP_RULE);
 });
 
 it("restores the same composition standard once for custom provider and compaction prompts", async () => {

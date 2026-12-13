@@ -1,6 +1,11 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/ordinary-work-policy.ts";
+import {
+	FOLLOW_THROUGH_RULE,
+	PERSISTENT_MODE_RULE,
+	TASK_OWNERSHIP_RULE,
+} from "../../../../src/core/provider-prompt-contracts.ts";
 import { createBarrier, HARNESS_PROVIDER, phasedReply, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 
@@ -136,6 +141,14 @@ export async function runOrdinaryStopPhase(world: HarnessWorld): Promise<void> {
 		expect(requests.filter((entry) => entry.model.id === "root")).toHaveLength(enabled ? 2 : 1);
 		expect(requests.filter((entry) => entry.model.id === "worker-c")).toHaveLength(enabled ? 1 : 0);
 		expect(requests).toHaveLength(enabled ? 3 : 1);
+		for (const { model, context } of requests) {
+			// The first turn and any continuation own the task. The independent judge only evaluates it.
+			const prompt = context.systemPrompt ?? "";
+			for (const rule of [TASK_OWNERSHIP_RULE, FOLLOW_THROUGH_RULE]) {
+				expect(prompt.split(rule)).toHaveLength(model.id === "root" ? 2 : 1);
+			}
+			expect(prompt).not.toContain(PERSISTENT_MODE_RULE);
+		}
 		expect(rows()).toHaveLength(1);
 		expect(rows()[0]).toMatchObject({
 			status: enabled ? "fulfilled" : "unverified",

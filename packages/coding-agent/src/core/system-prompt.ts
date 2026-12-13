@@ -9,13 +9,15 @@ import { codeModePrompt } from "./codemode/wiring.ts";
 import { LEAD_REVIEW_RULE } from "./delegation/review-loop.ts";
 import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
-import { enforceModelCapabilitySystemPromptBudget } from "./model-capability.ts";
+import { enforceModelCapabilitySystemPromptBudget, MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS } from "./model-capability.ts";
 import {
 	directorRolePrompt,
+	FOLLOW_THROUGH_RULE,
+	LOCAL_TEST_RULE,
 	normalizeSteStrictness,
-	ORIENTATION_SURVEY_RULE,
 	OWNER_AUTHORIZATION_RULE,
 	renderExplanationStyleRule,
+	TASK_OWNERSHIP_RULE,
 } from "./provider-prompt-contracts.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import { PLAN_TOOL_NAME } from "./tools/plan-tool-name.ts";
@@ -23,54 +25,45 @@ import { workspaceSnapshotLine } from "./workspace-snapshot.ts";
 
 export { OWNER_AUTHORIZATION_RULE };
 
+const LONG_ANSWER_LABELS =
+	"For long assessments label D decisions, O options, F findings, R risks, Q questions and A actions.";
+
 const OUTPUT_POLICY = `
 
 OUTPUT
-- Lead with the result in the user's language. Give brief progress updates for long work. State each fact once.
-- Keep conditions, negations, identifiers, commands, errors and numbers exact. Spell out irreversible steps and security risks.
-- Omit filler, emoji, tool narration and internal protocol. Label long assessments D decisions, O options, F findings, R risks, Q questions and A actions. Use HTML for complex diagrams and comparisons.
-- Follow the user's requested format.`;
+- Lead with the result in the user's language and format. Give brief progress updates on long tasks. State each fact once, without filler, emoji, tool narration or internal protocol.
+- Preserve conditions, negations, identifiers, commands, errors and numbers. Explain irreversible steps and security risks. Name material assumptions, blockers and unverified work.
+- ${LONG_ANSWER_LABELS} Use HTML for complex diagrams and comparisons.`;
 
-const piAdaptativeCoreSection = (extraPrinciples: readonly string[]): string => `
+function operatingRules(full: boolean, extraPrinciples: readonly string[]): string {
+	const rules = [
+		TASK_OWNERSHIP_RULE,
+		OWNER_AUTHORIZATION_RULE,
+		"Apply corrections as you go. Answer status questions and resume open work unless the user pauses, stops or replaces it. Follow jobs you start through their results.",
+		FOLLOW_THROUGH_RULE,
+		LOCAL_TEST_RULE,
+		...(full
+			? [
+					"Check inputs, callers and fixtures. Measure before optimizing. Fix the cause in its owner. Prefer deletion and standard tools. Preserve validation, data protection and a focused regression for non-trivial logic.",
+					"Scope and denials follow work across tools and handoffs. If blocked, say what you tried and exactly what would unblock you.",
+					LEAD_REVIEW_RULE,
+					"Separate evidence from guesses. Mark deliberate limits with `shortcut: <limit>, <when to upgrade>`.",
+				]
+			: [
+					"Inspect before editing. Skip unsolicited audits and teams. Batch independent calls and order dependent or mutating calls.",
+					TOOL_FAILURE_RETRY_MODEL_RULE,
+				]),
+		...extraPrinciples,
+	];
+	return `\n\nWORK\n- ${rules.join("\n- ")}`;
+}
 
-PRINCIPLES
-- Understand the outcome the user needs. Check the actual inputs, callers and fixtures. Measure before optimizing.
-- Fix the cause in its existing owner. Prefer deletion and standard tools. Keep checks, validation, data protection and a focused regression for non-trivial logic. Run local tests only when the owner explicitly requests them for this task.
-- Recover within granted authority. Denials and scope limits follow the work across tools and handoffs.
-- ${LEAD_REVIEW_RULE}
-- ${OWNER_AUTHORIZATION_RULE}
-- Distinguish observations from guesses. Report remaining risks and what you could not verify. Mark deliberate limits with \`shortcut: <limit>, <when to upgrade>\`.${extraPrinciples.map((principle) => `\n- ${principle}`).join("")}`;
-
-const PI_ADAPTATIVE_LEAN_CORE_SECTION = `
-
-OPERATING CONTRACT
-
-- Complete current goal within scope, granted authority; keep progress, evidence concise.
-- Inspect relevant files and instructions before editing; make minimal coherent change, use permitted checks.
-- Use active tools/schemas. On failure, follow error guidance. ${TOOL_FAILURE_RETRY_MODEL_RULE}
-- Emit independent calls in one message; order dependent/mutating/stateful calls; report real output, unresolved failures.
-- ${OWNER_AUTHORIZATION_RULE}`;
-
-const PI_ADAPTATIVE_MINIMAL_CORE_SECTION = `
-
-EXECUTION RULES
-
-- One scoped task: inspect before small coherent edits; use a permitted check.
-- Listed tools/schemas only; follow failure guidance. ${TOOL_FAILURE_RETRY_MODEL_RULE}
-- Batch independent calls in one message; order dependent/mutating/stateful calls. Report actual results; never claim incomplete actions as done.
-- ${OWNER_AUTHORIZATION_RULE}`;
-
-const PI_ADAPTATIVE_CHAT_CORE_SECTION = `
+const CHAT_RULES = `
 
 CHAT RULES
-
-- Answer concisely from conversation; state uncertainty.
 - ${OWNER_AUTHORIZATION_RULE}
-- No execution tools are active. Do not claim to read files, run commands, or make changes.
-- Say when the request requires a tool-capable model or additional user-provided context.
-
-REFERENCE POINTS
-D decisions. O options. F findings. R risks. Q questions. A actions. Invent letters only for missing sections; keep codes; do not code short answers.`;
+- Answer from the conversation and state uncertainty. No execution tools are active. Never claim actions. Identify any missing context or tools needed for the request.
+- ${LONG_ANSWER_LABELS} Keep codes consistent.`;
 
 const LOOKUP_BATCH_RULE = `Batch independent reads, searches or listings with \`${LOOKUP_TOOL_NAME}\`. Reuse current results. Once they settle the decision, act or report. Read more only for a specific unresolved question.`;
 const DEFERRED_CONTEXT_PATH_BUDGET_CHARS = 512;
@@ -213,33 +206,29 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const fullPrompt = capabilityClass === "full";
 	const leanPrompt = capabilityClass === "lean";
 
-	const activeTools = selectedTools || ["search", "execute", "read", "bash", "python", "edit", "write"];
+	const activeTools =
+		capabilityClass === "chat"
+			? (selectedTools ?? []).filter((name) => MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS.includes(name))
+			: (selectedTools ?? ["search", "execute", "read", "bash", "python", "edit", "write"]);
 	const visibleTools = activeTools.filter((name) => !!toolSnippets?.[name]);
 	const hasRead = activeTools.includes("read");
-	const coreSection = fullPrompt
-		? piAdaptativeCoreSection(options.principles ?? [])
-		: leanPrompt
-			? PI_ADAPTATIVE_LEAN_CORE_SECTION
-			: capabilityClass === "minimal"
-				? PI_ADAPTATIVE_MINIMAL_CORE_SECTION
-				: PI_ADAPTATIVE_CHAT_CORE_SECTION;
+	const canAct = activeTools.some((name) => !MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS.includes(name));
+	const coreSection = canAct ? operatingRules(fullPrompt, options.principles ?? []) : CHAT_RULES;
+	// Custom instructions replace the introduction, but the active role still determines who may act.
+	const directorRole =
+		fullPrompt && activeTools.includes("delegate") && options.directorRole
+			? `\n\n${directorRolePrompt({ ...options.directorRole, plan: activeTools.includes(PLAN_TOOL_NAME), configDir: CONFIG_DIR_NAME })}`
+			: "";
 	const explanationStyle = renderExplanationStyleRule(normalizeSteStrictness(options.steStrictness));
-	const styleContract =
-		capabilityClass === "chat"
-			? explanationStyle
-				? `\n\n${explanationStyle}`
-				: ""
-			: `${OUTPUT_POLICY}${explanationStyle ? `\n- ${explanationStyle}` : ""}`;
-	const scopeContract = capabilityClass === "chat" || fullPrompt ? "" : `\n- ${ORIENTATION_SURVEY_RULE}`;
+	const styleContract = canAct ? OUTPUT_POLICY : "";
 	// Told only where the tool is active: the host rejects a call to a tool that is not.
 	const lookupRule =
-		capabilityClass !== "chat" && activeTools.includes(LOOKUP_TOOL_NAME) ? `\n- ${LOOKUP_BATCH_RULE}` : "";
-	const nativeTools =
-		capabilityClass === "chat" ? "" : (options.nativeToolGuidance ?? codeModePrompt(activeTools, []));
+		activeTools.includes(LOOKUP_TOOL_NAME) && !activeTools.includes("execute") ? `\n- ${LOOKUP_BATCH_RULE}` : "";
+	const nativeTools = canAct ? (options.nativeToolGuidance ?? codeModePrompt(activeTools, [])) : "";
 	const operatingContract = [
-		coreSection + (activeTools.includes("execute") ? "" : lookupRule),
+		coreSection + lookupRule + directorRole,
 		nativeTools,
-		scopeContract + styleContract,
+		styleContract + (explanationStyle ? `\n- ${explanationStyle}` : ""),
 	]
 		.filter(Boolean)
 		.join("\n");
@@ -273,26 +262,13 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 
 	const introduction = fullPrompt
 		? `You are "${options.agentName ?? "Pi-Adaptative"}", a creative, self-evolving agent.${options.soul ? `\n${options.soul}` : ""}${options.missingSoulPath ? `\n- No soul exists at ${options.missingSoulPath}: when memory and sessions show who you are, write it.\n- Format: front matter name:, then plain prose on who you are and how you work; never tasks or secrets.` : ""}`
-		: leanPrompt
-			? "Pi-Adaptative bounded coding agent. Complete current goal with active surface; preserve handoff evidence."
-			: capabilityClass === "minimal"
-				? "Pi-Adaptative focused coding executor. Complete one scoped task; report verified results."
-				: "Pi-Adaptative concise chat assistant. No execution tools active.";
-	// The plan lines are told only where the tool is active, like the lookup rule.
-	const directorRole =
-		fullPrompt && options.directorRole !== undefined
-			? `\n\n${directorRolePrompt({ ...options.directorRole, plan: activeTools.includes(PLAN_TOOL_NAME), configDir: CONFIG_DIR_NAME })}`
-			: "";
-	// The host rejects calls to tools that are not active, so only the constrained classes are told.
-	const toolSurfaceRule = fullPrompt
-		? ""
-		: leanPrompt
-			? "Use active tool surface only; unlisted capabilities may exist."
-			: "Use only the active tool surface.";
-	const prompt = `${introduction}${directorRole}
+		: canAct
+			? "Pi-Adaptative coding agent. Use only active tools."
+			: "Pi-Adaptative chat assistant.";
+	const prompt = `${introduction}${operatingContract}
 
 Available tools:
-${toolsList}${toolSurfaceRule ? `\n\n${toolSurfaceRule}` : ""}${operatingContract}${toolGuidelinesSection}`;
+${toolsList}${toolGuidelinesSection}`;
 
 	return finish(prompt);
 }

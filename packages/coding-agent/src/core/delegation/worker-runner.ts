@@ -22,13 +22,7 @@ import type { LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
 import { CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { WorkerBudgetRefusalContract, WorkerRole } from "../orchestration/contracts.ts";
 import { isVerdictReasonCodeList, REASON_CODE_LIST_CORRECTION } from "../orchestration/verification-verdict.ts";
-import {
-	buildVerifierSystemPrompt,
-	buildWorkerSystemPrompt,
-	WORKER_LANE_SYSTEM_PROMPT,
-	WORKER_OPERATOR_LANE_SYSTEM_PROMPT,
-	WORKER_WRITE_LANE_SYSTEM_PROMPT,
-} from "../provider-prompt-contracts.ts";
+import { buildVerifierSystemPrompt, buildWorkerRolePrompt } from "../provider-prompt-contracts.ts";
 import { createEvidenceBundle } from "../research/evidence-bundle.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isRecordObject } from "../util/value-guards.ts";
@@ -68,14 +62,6 @@ export function workerCompletionCallbackFailure(error: unknown): Error {
 		"Worker completion callback failed before its authority and durable transcript were verified.",
 	);
 }
-
-export {
-	buildVerifierSystemPrompt,
-	buildWorkerSystemPrompt,
-	WORKER_LANE_SYSTEM_PROMPT,
-	WORKER_OPERATOR_LANE_SYSTEM_PROMPT,
-	WORKER_WRITE_LANE_SYSTEM_PROMPT,
-};
 
 /**
  * Pure execution for one bounded specialist delegation: bounded isolated completion ->
@@ -123,6 +109,7 @@ export interface WorkerRunnerOptions {
 	 */
 	usageReportId: string;
 	complete: (args: {
+		/** Capability and report role layer. The provider boundary adds the shared subagent core. */
 		systemPrompt: string;
 		userPrompt: string;
 		/** Where the task text sits inside `userPrompt`; the transcript records it with the prompt. */
@@ -530,7 +517,7 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 					.complete({
 						systemPrompt: options.verificationSubjectTaskId
 							? buildVerifierSystemPrompt(options.systemOneCapable === true, options.reportTool === true)
-							: buildWorkerSystemPrompt({
+							: buildWorkerRolePrompt({
 									write: writeCapable,
 									process: options.processCapable === true,
 									systemOne: options.systemOneCapable === true,

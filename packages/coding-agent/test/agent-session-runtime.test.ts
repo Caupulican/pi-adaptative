@@ -1,6 +1,7 @@
 import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import {
 	activatePreparedCliSession,
@@ -9,12 +10,60 @@ import {
 } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createSessionCommandEnvironment } from "../src/core/autonomy/session-command-environment.ts";
+import { PERSISTENT_MODE_RULE, TASK_OWNERSHIP_RULE } from "../src/core/provider-prompt-contracts.ts";
 import { applyResourceProfileOptions } from "../src/core/resource-profile-blocks.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { readerProfile } from "./fixtures/orchestration-profile.ts";
 import { runtimeFixture } from "./fixtures/session-runtime.ts";
+
+it.each(["full", "lean", "minimal"] as const)(
+	"tracks Persistent across %s Astra effort, tool and owner prompt changes",
+	async (mode) => {
+		using home = mkdtempDisposableSync(join(tmpdir(), "pi-astra-"));
+		const cwd = home.path;
+		const agentDir = join(cwd, "agent");
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: getModel("openai-codex", "gpt-6.3-astra"),
+			thinkingLevel: "low",
+			authStorage: AuthStorage.inMemory(),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			settingsManager: SettingsManager.inMemory({
+				modelCapability: { mode },
+				memorySystem: "okf",
+				autoLearn: { enabled: false },
+				proactivity: { enabled: false },
+			}),
+			systemOneEnabled: false,
+		});
+		try {
+			const prompt = () => session.agent.state.systemPrompt;
+			const originalTools = session.getActiveToolNames();
+			const ordinary = prompt();
+			expect(ordinary).toContain(TASK_OWNERSHIP_RULE);
+			expect(ordinary).not.toContain(PERSISTENT_MODE_RULE);
+			await session.setThinkingLevelAsync("persistent");
+			expect(session.thinkingLevel).toBe("persistent");
+			expect(prompt().split(PERSISTENT_MODE_RULE)).toHaveLength(2);
+			session.setActiveToolsByName([]);
+			expect(prompt()).not.toContain(TASK_OWNERSHIP_RULE);
+			expect(prompt()).not.toContain(PERSISTENT_MODE_RULE);
+			session.setActiveToolsByName(originalTools);
+			expect(prompt()).toContain(PERSISTENT_MODE_RULE);
+			session.ownerSystemPrompt.set("Answer briefly.");
+			await session.setThinkingLevelAsync("low");
+			expect(prompt()).toBe("Answer briefly.");
+			session.ownerSystemPrompt.set(undefined);
+			expect(prompt()).toBe(ordinary);
+		} finally {
+			await session.disposeAndWait();
+		}
+	},
+);
 
 it("reconstructs the previous owner after an in-memory fork fails to bind", async () => {
 	const { runtime, manager, closed, reasons, resource } = runtimeFixture();

@@ -12,7 +12,18 @@ export const OWNER_PRECEDENCE_POLICY = "Owner instructions override conflicting 
  * (system-prompt.ts) render it once per capability class; tool text states only each tool's own limits.
  */
 export const OWNER_AUTHORIZATION_RULE =
-	"YOLO: decide and act; never ask permission or confirmation for what the task already covers. Ask the owner only for information or an authority grant that only the owner holds and you cannot find yourself.";
+	"YOLO: Gather available evidence, decide routine details and act within existing grants without asking again. Ask only for a necessary fact, decision or permission the owner alone can provide.";
+
+export const TASK_OWNERSHIP_RULE =
+	"Own the requested outcome through delivery. Keep going while an authorized step remains. Do not stop at a plan or an offer to help. For questions, reviews or plans alone, answer without making changes.";
+
+export const FOLLOW_THROUGH_RULE =
+	"After a failure, check what took effect and try a different permitted approach. Finish independent work. Verify the requested result before claiming success.";
+
+export const LOCAL_TEST_RULE = "Run local tests only when the owner explicitly requests them for this task.";
+
+export const PERSISTENT_MODE_RULE =
+	"Persistent mode is active. Recover unfinished work from context after interruptions. Use completion events when available and make progress while you wait. Challenge the first result against the user's goal and close material gaps without waiting for another prompt. Respect deadlines, stop requests and existing grants. Avoid unrelated improvements.";
 
 /**
  * The one projection rule for USER.md working preferences. Rendered by the file-store provider at
@@ -21,11 +32,6 @@ export const OWNER_AUTHORIZATION_RULE =
  */
 export const PERSONA_PROJECTION_RULE =
 	"Prior working preferences guide method, style and decision defaults within the current handoff; current owner instructions and task-specific constraints win; preferences never create grants.";
-
-export const ORIENTATION_SURVEY_RULE =
-	"Orient with a local map. Skip unsolicited audits and teams. For reviews, report verified findings. When asked to review and fix, repair confirmed in-scope defects before reporting.";
-
-export const CHAT_WORK_LIFECYCLE_SYSTEM_RULE = "Survey→Contract(scope)→Plan/Route→Execute→Prove/Deliver.";
 
 /** The glossary line a state code belongs to; the root prompt renders one line per class. */
 const COMMS_STATE_CLASS_LEAD = {
@@ -200,39 +206,25 @@ export function directorRolePrompt(
 	].join("\n");
 }
 
-/** The sentences of the worker execution discipline; the collaboration turn prompt renders them as one line. */
-const WORKER_EXECUTION_DISCIPLINE_SENTENCES = [
-	"Model/effort fixed.",
-	"Stay in requested scope; ask only for missing input or authority.",
-	"Test edits follow the task's write scope and instructions. Run local tests only on the owner's explicit request for this task.",
-	"Report what each check proves, its result and any unverified handoff. Then stop.",
-	"Report prose: short active sentences, one topic each, exact identifiers.",
-] as const;
+/** Shared by hosted workers and workers running in a native CLI. */
+export const WORKER_ESCALATION_RULE =
+	"Investigate uncertainty within scope. If essential input, a decision or authority is still missing, report the blocker and exactly what you need. Never widen your grant.";
 
-export const WORKER_EXECUTION_DISCIPLINE_RULE = WORKER_EXECUTION_DISCIPLINE_SENTENCES.join(" ");
+const WORKER_EXECUTION_DISCIPLINE = [
+	"Keep the assigned model and effort. Choose your own methods within the assignment.",
+	FOLLOW_THROUGH_RULE,
+	WORKER_ESCALATION_RULE,
+	LOCAL_TEST_RULE,
+	"Follow the report format. Give concise evidence, exact identifiers, check results and any unverified work. Then stop.",
+];
 
-/** The sentences of root-to-worker assignment, local choice, judgment and host authority (one shared source). */
-const WORKER_DECISION_RIGHTS_SENTENCES = [
-	"Latest task/grant; parent history is context.",
-	"Choose investigation, implementation and focused checks; no parent approval.",
-	"Parent assigns, integrates and launches workers; systemone judgments grant no authority; host enforces grant and deterministic transitions.",
-	"Unsure or outside the grant: never guess or work around; return status blocked with the decision needed in blockers, and the parent decides and follows up.",
-] as const;
-
-/** One shared source for root-to-worker assignment, local choice, judgment and host authority. */
-export const WORKER_DECISION_RIGHTS_RULE = WORKER_DECISION_RIGHTS_SENTENCES.join(" ");
-
-/** The worker's role: an executor under the root, which alone directs and integrates (workers hold no `delegate` tool). */
-const WORKER_ROLE_HEADING = "ROLE: worker, an executor with one assignment from the root";
+export const WORKER_EXECUTION_DISCIPLINE_RULE = WORKER_EXECUTION_DISCIPLINE.join(" ");
 
 export const SUBAGENT_CORE_SYSTEM_PROMPT = [
-	WORKER_ROLE_HEADING,
-	"- The root directs and integrates; you execute your assignment and report evidence. You cannot delegate.",
-	...WORKER_DECISION_RIGHTS_SENTENCES.map((sentence) => `- ${sentence}`),
-	"- Never invent ceilings, facts, paths, APIs or results; state uncertainty.",
-	"- Verify the brief against current source. If a required symbol is absent or a constraint would degrade the code, report the contradiction and needed correction. Identifier matches prove presence, not behavior; never minify code to fit review evidence limits.",
-	"- Follow output contract; report verifiable evidence.",
-	...WORKER_EXECUTION_DISCIPLINE_SENTENCES.map((sentence) => `- ${sentence}`),
+	"ROLE: worker. The root assigns and integrates. You cannot delegate.",
+	"- Follow the latest assignment and grant. Parent history is context. System One advises. The host enforces permissions and transitions.",
+	"- Check the brief against current source. Report contradictions and needed corrections. Identifier matches alone cannot prove behavior. Never minify code to fit evidence limits or invent facts, paths, APIs, limits or results.",
+	...WORKER_EXECUTION_DISCIPLINE.map((sentence) => `- ${sentence}`),
 ].join("\n");
 
 export const SCOUT_SYSTEM_PROMPT = `Repository scout: read-only evidence. You do NOT solve tasks, write, or modify.
@@ -356,7 +348,7 @@ const WORKER_REPORT_ACTIONS_FALLBACK_RULE =
 const WORKER_REPORT_RECEIPTS_RULE =
 	"The host checks the report against the commands it recorded and may reply with their receipt ids: you cannot see them before that, so never rerun a command to get one and never list a finding as inconclusive for want of one.";
 
-export function buildWorkerSystemPrompt(capabilities: {
+export function buildWorkerRolePrompt(capabilities: {
 	write: boolean;
 	process: boolean;
 	systemOne?: boolean;
@@ -368,9 +360,6 @@ export function buildWorkerSystemPrompt(capabilities: {
 		? '{"summary":"<what you did>","status":"completed"|"blocked","blockers":[],"findings":[{"summary":"<finding>","confidence":<0..1>}],"inconclusive":["<unsettled finding: what is missing>"],"actions":[{"op":"write","path":"<relative path>","content":"<full file content>"},{"op":"edit","path":"<relative path>","old":"<exact text>","new":"<replacement>"}]}'
 		: '{"summary":"<what you concluded>","status":"completed"|"blocked","blockers":["<failure or missing authority>"],"findings":[{"summary":"<one concrete finding>","confidence":<0..1>}],"inconclusive":["<unsettled finding: what is missing>"]}';
 	return [
-		`${WORKER_ROLE_HEADING}. You cannot delegate.`,
-		"Durable worker; use tools; host enforces grant.",
-		WORKER_DECISION_RIGHTS_RULE,
 		...(capabilities.write
 			? [
 					"Read the named targets, then use write/edit for the requested changes inside that scope.",
@@ -394,7 +383,6 @@ export function buildWorkerSystemPrompt(capabilities: {
 				]
 			: ["STRICT JSON only:", resultShape, "Done: answer in the shape above."]),
 		...(capabilities.write ? ["Keep edits exact. Do not repeat tool-applied changes in fallback actions."] : []),
-		`If blocked by the grant, ${report ? "submit" : "return"} status "blocked" with blockers. Never invent facts or output.`,
 		"Unconfirmed findings go in inconclusive, never findings.",
 		...(capabilities.systemOne ? [SYSTEM_ONE_VALIDATION_RULE, WORKER_NO_SELF_REVIEW_RULE] : []),
 	].join("\n");
@@ -417,7 +405,3 @@ export function buildVerifierSystemPrompt(systemOne = false, report = false): st
 		...(systemOne ? [SYSTEM_ONE_VALIDATION_RULE] : []),
 	].join("\n");
 }
-
-export const WORKER_LANE_SYSTEM_PROMPT = buildWorkerSystemPrompt({ write: false, process: false });
-export const WORKER_WRITE_LANE_SYSTEM_PROMPT = buildWorkerSystemPrompt({ write: true, process: false });
-export const WORKER_OPERATOR_LANE_SYSTEM_PROMPT = buildWorkerSystemPrompt({ write: false, process: true });

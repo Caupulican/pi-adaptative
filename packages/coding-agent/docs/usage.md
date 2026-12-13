@@ -176,7 +176,9 @@ Delegated workers receive the same final, profile-filtered context snapshot and 
 
 ### System Prompt Files
 
-Replace the default system prompt with:
+On a change request, Pi should carry the work through permitted checks, recover from failures, and resume after a status question. Ask for a review or a plan alone to get advice without edits. On supported models, `--thinking persistent` adds a check for unfinished work after interruptions and for gaps in the first result. It grants no additional permissions.
+
+`/sysprompt` replaces the generated instructions for the session branch. Use `/sysprompt reset` to restore them. To replace just the introduction and keep the active role and working rules, use `--system-prompt` or one of these files.
 
 - `.pi/SYSTEM.md` for a project
 - `~/.pi/agent/SYSTEM.md` globally
@@ -312,7 +314,7 @@ pi --no-extensions -e ./my-extension.ts
 
 | Option | Description |
 |--------|-------------|
-| `--system-prompt <text>` | Replace default prompt; context file contents and lazy-loadable skill locations are still appended |
+| `--system-prompt <text>` | Supply a custom introduction and keep the active role, working rules and project context |
 | `--append-system-prompt <text>` | Append to system prompt |
 | `--verbose` | Force verbose startup |
 | `-h`, `--help` | Show help |
