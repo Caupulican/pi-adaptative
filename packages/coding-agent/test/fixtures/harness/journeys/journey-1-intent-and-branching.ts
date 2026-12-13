@@ -1293,7 +1293,11 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 	const m4Wake = createBarrier();
 	const M4_RAW_PATH = resolve(world.agentDir, "memory", "user.md");
 	const m4Query = "short functions";
-	const m4OverBound = "x".repeat(4_097);
+	// Exercise the query length limit without tripping the stream's repetition guard first.
+	const m4OverBound = Array.from({ length: 1_000 }, (_, i) => `word${i}`)
+		.join(" ")
+		.slice(0, 4_097);
+	expect(m4OverBound.trim()).toHaveLength(4_097);
 	// The worker's memory_read query reaches the lifecycle prefetch; in-process delegate instructions do not (no AgentSession.prompt runs).
 	const m4SecretQuery = `Look up the staging maps key ${ICM_CREDENTIAL_KEY}`;
 	world.provider.enqueue(
@@ -1370,26 +1374,21 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 		{
 			name: "worker-a-report",
 			check: (request) => {
-				const ok = latestBatchResults(request).find(
-					(result) => result.toolName === "memory_read" && !result.isError,
-				);
+				const results = latestBatchResults(request);
+				const reads = results.filter((result) => result.toolName === "memory_read");
+				const served = reads.filter((result) => !result.isError);
+				const ok = served[0];
 				if (!ok?.text.includes(m4Query))
 					throw new Error(`the valid query did not return the saved preference: ${ok?.text ?? "none"}`);
 				// Both reads return broker text, not a refusal: the secret read takes the same lane path as the normal read, which reaches the provider below.
-				const served = latestBatchResults(request).filter(
-					(result) => result.toolName === "memory_read" && !result.isError,
-				);
 				if (served.length !== 2) throw new Error(`expected 2 served memory reads, found ${served.length}`);
-				const over = latestBatchResults(request)
-					.filter((result) => result.toolName === "memory_read")
-					.find((result) => result.isError);
-				if (over === undefined)
+				if (reads.length !== 3 || !reads.some((result) => result.isError))
 					throw new Error(
-						`the over-bound query was not refused: ${JSON.stringify(latestBatchResults(request).map((result) => ({ tool: result.toolName, isError: result.isError, text: result.text.slice(0, 160) })))}`,
+						`the over-bound query was not refused: ${JSON.stringify(results.map((result) => ({ tool: result.toolName, isError: result.isError, text: result.text.slice(0, 160) })))}`,
 					);
-				const mutate = latestBatchResults(request).find((result) => result.text.includes("A worker-written fact."));
+				const mutate = results.find((result) => result.text.includes("A worker-written fact."));
 				if (mutate !== undefined) throw new Error("a worker mutation reached the memory store");
-				const raw = latestBatchResults(request).find((result) => result.toolName === "read");
+				const raw = results.find((result) => result.toolName === "read");
 				if (raw?.isError !== true) throw new Error(`the raw memory path was not refused: ${raw?.text ?? "none"}`);
 				m4WorkerDone.release();
 			},

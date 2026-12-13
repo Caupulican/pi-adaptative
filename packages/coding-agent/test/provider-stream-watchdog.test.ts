@@ -121,6 +121,19 @@ it("counts completion-only tool output once", async () => {
 
 const streamingCall = { type: "toolCall" as const, id: "call_1", name: "execute", arguments: {} };
 
+it("checks the parsed arguments of the active call even when a later call is already in the snapshot", async () => {
+	const { provider, stream, onAbort } = await watchedProvider({});
+	const call = { ...streamingCall, arguments: { query: "x".repeat(4_097) } };
+	const partial = message([call, { ...streamingCall, id: "call_2" }]);
+	provider.push({ type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify(call.arguments), partial });
+	provider.push({ type: "done", reason: "toolUse", message: partial });
+	expect(await stream.result()).toMatchObject({
+		stopReason: "error",
+		errorMessage: expect.stringMatching(/^output runaway:/),
+	});
+	expect(onAbort).toHaveBeenCalledOnce();
+});
+
 it.each([
 	['{"input":{"value":"', "abcd"],
 	['{"code":', "????"],
