@@ -9,7 +9,11 @@ const archive = mode === "--archive";
 const binary = archive || mode === "--binary";
 const source = join(root, archive ? "dist" : "src");
 const output = archive ? process.argv[3] : join(root, "dist");
-const tree = { recursive: true, verbatimSymlinks: true };
+const tree = {
+	recursive: true,
+	verbatimSymlinks: true,
+	filter: (path) => basename(path) !== "__pycache__" && !path.endsWith(".pyc"),
+};
 if (!output) throw new Error("Expected an archive output directory");
 
 function copy(pattern, binaryDirectory, options = { dereference: true }) {

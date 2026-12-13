@@ -111,7 +111,19 @@ jobs:
       # and this run (drift fails the artifact verification and aborts the release). Live
       # refresh only happens when PI_FETCH_MODELS=1 is explicitly set, which this job never does.
       - name: Build
-        run: npm run build
+        shell: bash
+        run: |
+          # Exercise an incremental build. Retired instructions and local caches must not reach Pi.
+          source_assets=packages/coding-agent/src/bundled-resources
+          assets=packages/coding-agent/dist/bundled-resources
+          mkdir -p "$assets/skills/retired-fixture" "$source_assets/runtimes/__pycache__"
+          touch "$assets/skills/retired-fixture/SKILL.md" "$source_assets/runtimes/__pycache__/fixture.pyc" "$source_assets/runtimes/fixture.pyc"
+          npm run build
+          test ! -e "$assets/skills/retired-fixture"
+          test ! -e "$assets/runtimes/__pycache__"
+          test ! -e "$assets/runtimes/fixture.pyc"
+          test -s "$assets/extensions/pi-chat/index.js"
+          cmp "$source_assets/extensions/pi-chat/index.ts" "$assets/extensions/pi-chat/index.ts"
 
       - name: Provider regressions
         if: inputs.release_verification == true
