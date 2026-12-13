@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executeBashWithOperations } from "../src/core/bash-executor.ts";
+import { installedPythonCandidates } from "../src/core/python-installed.ts";
 import { createBashTool } from "../src/core/tools/bash.ts";
 import { classifyGitCommand, executeFilteredGit } from "../src/core/tools/git-filter.ts";
 import { prepareFilteredGitDisplay } from "../src/core/tools/git-filter-display.ts";
@@ -32,18 +33,13 @@ describe("filtered Git output for Bash and recorded commands", () => {
 			sessionKey: directory,
 			forceCwd: true,
 			outputDirectory: directory,
-			// Full output uses the real Windows shell. Use the runner's interpreter without acquiring one.
+			// Discover from the isolated fixture and PATH. Only the real shell starts the interpreter.
 			windowsShellEngineOptions: {
-				resolveRuntime: async () => ({
-					status: "ready",
-					uvPath: "",
-					pythonPath: execFileSync("python", ["-I", "-c", "import sys;print(sys.executable)"], {
-						encoding: "utf8",
-						windowsHide: true,
-						timeout: 5000,
-					}).trim(),
-					pythonInstalled: false,
-				}),
+				resolveRuntime: async () => {
+					const pythonPath = installedPythonCandidates(directory, () => undefined)[0];
+					if (!pythonPath) throw new Error("The Windows Git shell fixture requires Python on PATH");
+					return { status: "ready", uvPath: "", pythonPath, pythonInstalled: false };
+				},
 			},
 		});
 
@@ -118,9 +114,16 @@ describe("filtered Git output for Bash and recorded commands", () => {
 
 	it("keeps full Git output on the live shell without adding a filter summary", async () => {
 		execFileSync("git", ["init", "--quiet"], { cwd: directory });
-		const rawStatus = await gitTool().execute("raw-git-status", { command: "git status --short", fullOutput: true });
+		const tool = gitTool();
+		const status = (id: string) => tool.execute(id, { command: "git status --short", fullOutput: true });
+		const rawStatus = await status("raw-git-status");
 		expect(rawStatus.details?.displayTruncated).toBeUndefined();
 		expect(rawStatus.content).toEqual([{ type: "text", text: "(no output)" }]);
+		await writeFile(join(directory, "live-file"), "here");
+		execFileSync("git", ["add", "--force", "live-file"], { cwd: directory });
+		const changed = await status("raw-git-staged");
+		expect(changed.details?.displayTruncated).toBeUndefined();
+		expect(changed.content).toEqual([{ type: "text", text: expect.stringMatching(/^A {2}live-file\s*$/u) }]);
 	});
 
 	it("bounds filtered output at both model entry points and reports Git failures", async () => {

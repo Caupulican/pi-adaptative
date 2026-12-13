@@ -508,7 +508,9 @@ export history. Windows starts only the selected backend. Startup joins the firs
 command can reuse it and shutdown can close it. A closed session cannot start another process.
 Warm-up applies the session's restrictions without loading project credentials. Direct and model
 commands use the same shell policy. A filtered Git command inherits the live directory and resolves
-eligibility before executing any directory change.
+eligibility before executing any directory change. Full Git output goes through the live shell
+and preserves both empty output and Git's own status lines. The Windows fixture locates the
+installed interpreter through filesystem metadata so only the actual shell starts Python.
 
 Foreground commands share the pool's three initial lanes. It grows to eight lanes and retires
 idle extras after a minute. Commands and file mutations each run in groups. The groups never overlap,
