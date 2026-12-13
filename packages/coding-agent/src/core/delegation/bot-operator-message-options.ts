@@ -1,6 +1,8 @@
 /** The options one operator-to-bot message carries: its turn kind, who asked, the delegation it is filed under and its replay identity. */
 
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";
+import type { SessionRootWorkerAgentMessageOptions } from "./worker-agent-message-options.ts";
 
 /** How the orchestrator's or a leader's words reach a bot: the kind of turn, who asked, and the delegation it is filed under. */
 export interface BotOperatorMessageOptions {
@@ -30,6 +32,8 @@ export interface BotOperatorMessageOptions {
 	idempotencyKey?: string;
 	/** The alias of the leader whose words these are (a nested goal's outcome or question, a parent's update); absent for the orchestrator. */
 	fromLeader?: string;
+	/** Host-owned: this message carries a linked leader's words, which remain third-party when the local session delivers them. */
+	thirdParty?: true;
 	/**
 	 * The sender shows the owner why the message waits (the result's `waitsFor`): that counts as telling them. Without it
 	 * the bot's host tells the owner itself.
@@ -39,6 +43,15 @@ export interface BotOperatorMessageOptions {
 
 /** What the bot's own session host reads of a send: the kind of turn, and whether the sender shows why it waits. */
 export type BotDeliveryOptions = Pick<BotOperatorMessageOptions, "mode" | "showsWaits">;
+
+/** Linked words enter an existing worker as third-party input. Only local leaders have a native sender. */
+export function leaderMessageSource(
+	options: BotOperatorMessageOptions | undefined,
+	runtime: (alias: string) => string,
+): Pick<SessionRootWorkerAgentMessageOptions, "fromLeader" | "agentWords"> {
+	if (options?.thirdParty) return { agentWords: { turnOrigin: LINKED_WORKER_RESULT_ORIGIN } };
+	return options?.fromLeader ? { fromLeader: runtime(options.fromLeader) } : {};
+}
 
 /**
  * Whose words a bot's own session is given: the owner's (`owner`), or words whose origin the host records itself (an

@@ -11,12 +11,15 @@
 
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { type UsageReceipt, validUsageReceipt } from "../cost/usage-receipt.ts";
 import {
 	BLOCKER_CODES,
 	type BlockerCode,
 	OUTCOME_STATUSES,
 	type OutcomeStatus,
 } from "../delegation/worker-outcome-contract.ts";
+import { type LeaderAction, parseLeaderAction } from "../orchestration/leader-action.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
 import {
 	isNonNegativeFinite,
@@ -91,6 +94,10 @@ export const MAX_JOB_HOPS = 2;
 export const MAX_RESUME_ENTRIES = 256;
 export const MIN_JOB_DEADLINE_MS = 60_000;
 export const MAX_JOB_DEADLINE_MS = 24 * 60 * 60_000;
+/** A linked leadership turn must fit the goal's remaining time, including its last minute. */
+export function minimumJobDeadlineMs(kind: JobOffer["kind"]): number {
+	return kind === "leader" ? 1 : MIN_JOB_DEADLINE_MS;
+}
 const MAX_SEQ = 1_000_000;
 
 export const JOB_REFUSALS = [
@@ -112,6 +119,12 @@ export const JOB_REFUSALS = [
 	"offer_failed",
 ] as const;
 export type JobRefusal = (typeof JOB_REFUSALS)[number];
+
+/** Only a proven never-started leader turn can settle its reserved dollars without a worker invoice. */
+export function neverStartedJobUsage(offer: JobOffer, refusal?: JobRefusal): UsageReceipt | undefined {
+	if (offer.kind !== "leader" || refusal === "bad_offer" || refusal === "duplicate_conflict") return undefined;
+	return { costUsd: 0, meteredCostUsd: 0 };
+}
 
 /**
  * Why a placed job is cancelled. The plan reasons are the fleet's own scope and step ends (`plan-executor.ts`: a plan's close,
@@ -135,15 +148,44 @@ export type JobCancelReason = (typeof JOB_CANCEL_REASONS)[number];
 export const JOB_PHASES = ["queued", "preparing", "running", "finishing"] as const;
 export type JobPhase = (typeof JOB_PHASES)[number];
 
+/** One read-only turn of a goal the placing hub owns, or a helper working inside that goal. */
+export interface LeaderTurn {
+	readonly objectiveId: string;
+	readonly role: "leader" | "helper";
+	readonly budgetUsd?: number;
+}
+
+export function parseLeaderTurn(value: unknown): LeaderTurn | undefined {
+	if (!isPlainRecord(value) || Object.keys(value).some((key) => !["objectiveId", "role", "budgetUsd"].includes(key)))
+		return undefined;
+	if (
+		typeof value.objectiveId !== "string" ||
+		value.objectiveId.length === 0 ||
+		value.objectiveId.length > 256 ||
+		value.objectiveId.trim() !== value.objectiveId ||
+		/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value.objectiveId) ||
+		!isOneOf(["leader", "helper"] as const, value.role)
+	)
+		return undefined;
+	if (value.budgetUsd !== undefined && (!isNonNegativeFinite(value.budgetUsd) || value.budgetUsd === 0))
+		return undefined;
+	return {
+		objectiveId: value.objectiveId,
+		role: value.role,
+		...(typeof value.budgetUsd === "number" ? { budgetUsd: value.budgetUsd } : {}),
+	};
+}
+
 export interface JobOffer {
 	readonly jobId: string;
 	readonly v: 1;
 	/**
-	 * `leader` is reserved for a remote leader; this build refuses it (`leader_unsupported`). `ask` is a conversation
-	 * turn with a machine's own session: it travels as an ordinary chat message under the job's id, never as an offer,
-	 * so an executor refuses an offer of this kind (`bad_offer`).
+	 * `leader` runs one read-only turn under a hub-owned goal. `ask` is a conversation turn with a machine's own session,
+	 * sent as a chat message under the job id, so an executor refuses an offer of that kind (`bad_offer`).
 	 */
 	readonly kind: "task" | "leader" | "ask";
+	/** Required for a current leader offer. An older reserved leader offer is refused at admission. */
+	readonly leader?: LeaderTurn;
 	readonly label: string;
 	readonly instructions: string;
 	/** What the job may do there. `writes: false` is a read-only job: the worker reads the checkout and answers. */
@@ -163,7 +205,43 @@ export interface JobOutcome {
 	/** The executor's own classification, from the closed taxonomy; absent on a success. */
 	readonly blockerCode?: BlockerCode;
 	readonly summary: string;
-	readonly usage?: { readonly costUsd?: number; readonly totalTokens?: number };
+	readonly usage?: UsageReceipt;
+	/** A clean leader report may request a bounded action on the hub. The hub rechecks its remaining authority. */
+	readonly leaderAction?: LeaderAction;
+}
+
+/** Apply the action boundary to wire, stored and worker outcomes without dropping their usage receipt. */
+export function bindJobOutcomeToOffer(outcome: JobOutcome, offer: JobOffer): JobOutcome {
+	if (
+		offer.kind === "leader" &&
+		offer.leader?.budgetUsd !== undefined &&
+		outcome.status === "succeeded" &&
+		outcome.usage?.meteredCostUsd === undefined &&
+		outcome.usage?.costUsd === undefined
+	)
+		return {
+			status: "blocked",
+			blockerCode: "model_unavailable",
+			summary: "The bounded linked turn reported no usable cost evidence. Its spending cannot be verified.",
+			...(outcome.usage ? { usage: outcome.usage } : {}),
+		};
+	if (outcome.leaderAction === undefined) return outcome;
+	const action = parseLeaderAction(outcome.leaderAction);
+	if (
+		action &&
+		outcome.status === "succeeded" &&
+		!outcome.blockerCode &&
+		offer.kind === "leader" &&
+		offer.leader?.role === "leader" &&
+		redactKnownSecrets(JSON.stringify(action)) === JSON.stringify(action)
+	)
+		return { ...outcome, leaderAction: action };
+	return {
+		status: "blocked",
+		blockerCode: "preflight_failed",
+		summary: "The remote turn requested an action outside its accepted leader report capability.",
+		...(outcome.usage ? { usage: outcome.usage } : {}),
+	};
 }
 
 export interface JobResumeEntry {
@@ -247,9 +325,11 @@ export function parseJobOffer(value: unknown): JobOffer | undefined {
 	if (!validJobLine(value.label, MAX_JOB_LABEL_CHARS)) return undefined;
 	if (!utf8Within(value.instructions, MAX_JOB_INSTRUCTIONS_BYTES)) return undefined;
 	if (!isPlainRecord(value.envelope) || typeof value.envelope.writes !== "boolean") return undefined;
+	const leader = value.leader === undefined ? undefined : parseLeaderTurn(value.leader);
+	if (value.leader !== undefined && (!leader || value.kind !== "leader")) return undefined;
 	if (
 		!isPositiveSafeInteger(value.deadlineMs) ||
-		value.deadlineMs < MIN_JOB_DEADLINE_MS ||
+		value.deadlineMs < minimumJobDeadlineMs(value.kind) ||
 		value.deadlineMs > MAX_JOB_DEADLINE_MS
 	)
 		return undefined;
@@ -284,6 +364,7 @@ export function parseJobOffer(value: unknown): JobOffer | undefined {
 		jobId: value.jobId,
 		v: 1,
 		kind: value.kind,
+		...(leader ? { leader } : {}),
 		label: value.label,
 		instructions: value.instructions,
 		envelope: { writes: value.envelope.writes },
@@ -298,22 +379,24 @@ export function parseJobOutcome(value: unknown): JobOutcome | undefined {
 	if (!isPlainRecord(value) || !isOneOf(OUTCOME_STATUSES, value.status)) return undefined;
 	if (!utf8Within(value.summary, MAX_JOB_SUMMARY_BYTES, true)) return undefined;
 	if (value.blockerCode !== undefined && !isOneOf(BLOCKER_CODES, value.blockerCode)) return undefined;
+	const leaderAction = value.leaderAction === undefined ? undefined : parseLeaderAction(value.leaderAction);
+	if (value.leaderAction !== undefined && (!leaderAction || value.status !== "succeeded" || value.blockerCode))
+		return undefined;
 	let usage: JobOutcome["usage"];
 	if (value.usage !== undefined) {
 		if (!isPlainRecord(value.usage)) return undefined;
-		const { costUsd, totalTokens } = value.usage;
-		if (costUsd !== undefined && !isNonNegativeFinite(costUsd)) return undefined;
-		if (totalTokens !== undefined && !isNonNegativeSafeInteger(totalTokens)) return undefined;
-		usage = {
-			...(typeof costUsd === "number" ? { costUsd } : {}),
-			...(typeof totalTokens === "number" ? { totalTokens } : {}),
-		};
+		try {
+			usage = validUsageReceipt(value.usage);
+		} catch {
+			return undefined;
+		}
 	}
 	return {
 		status: value.status,
 		...(typeof value.blockerCode === "string" ? { blockerCode: value.blockerCode as BlockerCode } : {}),
 		summary: value.summary,
 		...(usage ? { usage } : {}),
+		...(leaderAction ? { leaderAction } : {}),
 	};
 }
 

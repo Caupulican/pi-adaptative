@@ -77,6 +77,11 @@ export const FLEET_RECHECK_MAX_MS = 5 * 60_000;
 /** Idempotent admit decisions kept per session. */
 const ADMIT_DECISION_LIMIT = 1024;
 
+/** A plan takes the named bot's profile into a separate local lane. Chat and leader appointments stay outside the plan. */
+function localStart(dispatch: FleetDispatch, placement: Placement): boolean {
+	return placement.kind === "local_worker" || (placement.kind === "bot" && dispatch.plan !== undefined);
+}
+
 const NO_LOCAL_STARTS: FleetRefusal = {
 	kind: "refused",
 	reason: "placement",
@@ -158,6 +163,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 		query: RoomQuery;
 		onChange: (snapshot: RoomSnapshot) => void;
 		last: number;
+		windowOpen: boolean;
 	}>();
 	private readonly accountReadings = new Map<string, AllowanceReading>();
 	private readonly lastWait = new Map<string, { key: string; reason: FleetWaitReason; retryAt?: number }>();
@@ -454,7 +460,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 	async prepare(dispatch: FleetDispatch, placement: Placement, signal?: AbortSignal): Promise<PrepareDecision> {
 		if (this.decisions.has(dispatch.idempotencyKey)) return { kind: "prepared" };
 		if (placement.kind === "remote_machine") return this.prepareRemote(dispatch, placement.machineId, signal);
-		if (placement.kind !== "local_worker") return { kind: "prepared" };
+		if (!localStart(dispatch, placement)) return { kind: "prepared" };
 		const port = this.startPort;
 		if (!port) return NO_LOCAL_STARTS;
 		// A node's newer version supersedes the older prepared one: the older allocation is returned, never held until disposal.
@@ -479,7 +485,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 				)
 					this.releasePrepared(key);
 		}
-		const prepared = await port.prepare(dispatch, signal);
+		const prepared = await port.prepare(dispatch, signal, placement.kind === "bot" ? placement.botId : undefined);
 		// The await may have let a newer version of this node start preparing: this older one is released, not held.
 		if (
 			prepared.ok &&
@@ -638,7 +644,8 @@ export class SessionFleetScheduler implements FleetScheduler {
 	}
 
 	subscribeRoom(query: RoomQuery, onChange: (snapshot: RoomSnapshot) => void): () => void {
-		const subscriber = { query, onChange, last: this.room(query).runnableNow };
+		const snapshot = this.room(query);
+		const subscriber = { query, onChange, last: snapshot.runnableNow, windowOpen: snapshot.readyWindowFree > 0 };
 		this.roomSubscribers.add(subscriber);
 		return () => {
 			this.roomSubscribers.delete(subscriber);
@@ -772,7 +779,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 	}
 
 	private decideAdmit(dispatch: FleetDispatch, placement: Placement): AdmitDecision {
-		if (placement.kind === "local_worker") return this.admitLocal(dispatch);
+		if (localStart(dispatch, placement)) return this.admitLocal(dispatch);
 		if (placement.kind === "remote_machine") {
 			const decision = decideRemoteAdmit({
 				port: this.remote,
@@ -1104,9 +1111,14 @@ export class SessionFleetScheduler implements FleetScheduler {
 				const snapshot = this.room(subscriber.query);
 				const now = snapshot.runnableNow;
 				const last = subscriber.last;
-				const crossed = (last === 0) !== (now === 0) || (last > 0 && (now >= 2 * last || now <= last / 2));
+				const windowOpen = snapshot.readyWindowFree > 0;
+				const crossed =
+					subscriber.windowOpen !== windowOpen ||
+					(last === 0) !== (now === 0) ||
+					(last > 0 && (now >= 2 * last || now <= last / 2));
 				if (!crossed) continue;
 				subscriber.last = now;
+				subscriber.windowOpen = windowOpen;
 				try {
 					subscriber.onChange(snapshot);
 				} catch {

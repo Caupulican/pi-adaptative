@@ -122,6 +122,8 @@ export function parseCapabilityFacts(value: unknown): CapabilityFacts | undefine
 export interface RunnerAdvert {
 	readonly models: readonly ModelFact[];
 	readonly room: number;
+	/** Written only by a runner that understands the leader report capability and its immutable budget. */
+	readonly supportsLeaderTurns?: true;
 }
 
 /** The runner's advert when its session is alive; undefined when no session runs placed jobs here. */
@@ -133,7 +135,7 @@ export function liveRunnerAdvert(stored: unknown): RunnerAdvert | undefined {
 		typeof stored.room === "number" && Number.isSafeInteger(stored.room)
 			? Math.max(0, Math.min(MAX_ROOM, stored.room))
 			: 0;
-	return { models, room };
+	return { models, room, ...(stored.supportsLeaderTurns === true ? { supportsLeaderTurns: true as const } : {}) };
 }
 
 let toolCache: { at: number; tools: CapabilityTool[] } | undefined;
@@ -208,6 +210,6 @@ export function localFacts(input: {
 		tools: toolsOnPath(input.now ?? Date.now()),
 		models: input.runner?.models ?? [],
 		room: runs && input.runner ? Math.max(0, input.runner.room - input.activeJobs) : 0,
-		accepts: { jobs: runs, writes: false, leader: false },
+		accepts: { jobs: runs, writes: false, leader: runs && input.runner?.supportsLeaderTurns === true },
 	};
 }

@@ -15,6 +15,7 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import { WORK_TREE_CAPACITY_EXHAUSTED } from "../orchestration/work-tree-capacity.ts";
 import type {
 	AdmitDecision,
 	FleetDispatch,
@@ -43,7 +44,11 @@ export type FleetLocalStart =
 /** What the fleet asks of the worker controller's start phases (`delegation/worker-start-phases.ts`). */
 export interface FleetLocalStartPort {
 	/** The asynchronous preparation; idempotent on the dispatch's key while prepared. */
-	prepare(dispatch: FleetDispatch, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; skipReason: string }>;
+	prepare(
+		dispatch: FleetDispatch,
+		signal?: AbortSignal,
+		botId?: string,
+	): Promise<{ ok: true } | { ok: false; skipReason: string }>;
 	/** The model a prepared fresh start will run on; undefined for a replay, a reuse, or nothing prepared. */
 	preparedModel(idempotencyKey: string): Model<Api> | undefined;
 	/** The synchronous materialization of a prepared dispatch; undefined when nothing is prepared under its key. */
@@ -73,7 +78,7 @@ export function refusalForSkip(skipReason: string): FleetRefusal {
 			blocker: "owner_authority_required",
 			detail: "the escalation's admitted authority differs from the authority its outcome was recorded under",
 		};
-	return CEILING_SKIP_REASONS.test(skipReason)
+	return skipReason === WORK_TREE_CAPACITY_EXHAUSTED || CEILING_SKIP_REASONS.test(skipReason)
 		? { kind: "refused", reason: "ceiling", blocker: "capacity_unavailable", detail: skipReason }
 		: { kind: "refused", reason: "preflight", blocker: "preflight_failed", detail: skipReason };
 }

@@ -12,7 +12,7 @@ import { botDaemonCommandArgs } from "../src/core/delegation/bot-daemon-command.
 import { claimBotDaemonLease } from "../src/core/delegation/bot-daemon-launch.ts";
 import { DAEMON_STALE_MS } from "../src/core/delegation/bot-team-routine-helpers.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
-import { remoteJobLaneId } from "../src/core/remote/abandoned-placements.ts";
+import { remoteJobLaneId } from "../src/core/orchestration/linked-placement.ts";
 import { linkHostOwner } from "../src/core/remote/host-lock.ts";
 import { RemoteHubController } from "../src/core/remote/hub-controller.ts";
 import {

@@ -4,9 +4,9 @@ A plan is a directing session's whole breakdown of one goal (the root's, or a bo
 
 ## How the root uses `plan`
 
-`plan` is held by a session that directs workers: the root, and a bot in its own session ([Bots and groups](bots-and-groups.md)). Workers never receive it. A bot's plan runs its steps on workers of the bot's, held to the bot's reach and kept in its home, here in its process (a bot's session links no machines), and its results wake the bot as they wake the root.
+`plan` is held by the root and a bot in its own session ([Bots and groups](bots-and-groups.md)). A bot's plan runs workers within that bot's authority and keeps their records in its home. Independent read-only steps can use the owner's configured linked machines through the session's fleet. Saved remote results are recovered when the bot reopens, even when it starts no new work. Plan results wake the directing bot as they wake the root.
 
-- `start`: a `title` and every step. Each step has an `id`, `do` (the task in plain words), and optionally `files` (what it may change; none means read-only), `uses` (steps whose results it needs and receives), `after` (steps that must finish first, without results), `req` (goal requirement ids it proves), `deep` (a hard step that needs more thinking), `join` with `question`, `need` (a collect join: how many of the steps in `uses` must succeed), `by` (a bot, leader or machine to prefer), `doneWhen` (the one line that says the step is done) and `outOfScope` (what the step must not touch). The worker reads the last two as `Done when:` and `Out of scope:` lines, and the step's proof sheet repeats them. `final` names the step whose result finishes the plan.
+- `start`: a `title` and every step. Each step has an `id`, `do` (the task in plain words), and optionally `files` (what it may change; none means read-only), `uses` (steps whose results it needs and receives), `after` (steps that must finish first, without results), `req` (goal requirement ids it proves), `deep` (a hard step that needs more thinking), `join` with `question`, `need` (a collect join: how many of the steps in `uses` must succeed), `by` (an existing bot or linked machine to prefer), `doneWhen` (the one line that says the step is done) and `outOfScope` (what the step must not touch). The worker reads the last two as `Done when:` and `Out of scope:` lines, and the step's proof sheet repeats them. `final` names the step whose result finishes the plan.
 - `revise`: steps to add or replace (the same id replaces) and `remove`; an unchanged running step keeps running, a changed one starts afresh.
 - `cancel`: ends the plan with a `reason`.
 
@@ -17,6 +17,25 @@ A plan survives its session being closed. Closing the session interrupts the pla
 A plan started under a goal holds that goal's automatic continuation while any of its steps is running, starting or ready: the root is not prompted to go on in the meantime, whether or not the goal has an open requirement, and is woken by the plan itself, with each combined result and when a step needs it. The wait ends by itself when the plan shows no movement for an hour (no step released, finished or held, no join combined): the goal then continues once, so the root can go on with what is known and re-plan what is stuck. A goal that stops (its budget is spent, the owner pauses it) does not stop the plan's running steps: they finish and report, steps that had not started wait until the goal goes on, and what the plan has to tell still reaches the root.
 
 When a plan closes, however it ends, the workers it started for its steps are retired: a plan starts a worker of its own for every step, and none has work left once the plan is closed. A worker whose turn is still being stopped is retired as soon as that turn has ended. A retired worker that worked in its own worktree lane has the lane released when it holds nothing main lacks, so the lanes a `merge` landed are gone without the root or the owner asking; a lane that still holds work is kept and the root is told where it is.
+
+## Step placement
+
+A root plan can name an existing local bot with `by`. The step runs in a fresh plan worker with that bot's admitted
+profile, model policy, soul and memory. Its own file scope still applies. A no-files step remains read-only even when
+the selected bot can write. The worker has its own plan identity and does not take over the bot's chat.
+
+Naming a linked bot selects its current machine for a standalone read-only step. Such a step must have no input
+results or brief references. `machine:<installation-id>` selects a machine directly. The machine must accept jobs and
+have room. A preference that cannot run falls back through the fleet's normal placement rules. Naming a leader here
+does not appoint a new goal leader.
+
+A bot directing its own plan cannot borrow another bot's profile, memory or chat identity through `by`. Its ordinary
+workers retain that directing bot's authority. An owner-required bot that cannot run holds the step for revision.
+
+Ready steps share `fleet.ceiling.tree` with the session's other outstanding native and linked work. A full tree waits
+for a terminal result or a ceiling change. Lowering the ceiling preserves work already admitted. A prepared step that
+is revised or canceled releases its unused allocation, and recovery adopts its recorded receipt before starting more
+work.
 
 ## Joins
 

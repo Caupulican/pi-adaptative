@@ -11,7 +11,7 @@
  *    accept settles; verify_in_lane, host_check, rerun_uncovered, retry_after and wait_capacity wait (the worker
  *    ladder acts); verify_independently settles a step a verify step already checks and wraps any other in a verify
  *    step (host revision); replace restates a remotely released step
- *    on this machine (host revision), or holds it for the owner when its must-pin names that machine;
+ *    on this machine (host revision), or holds it for the owner when a required target cannot take it;
  *    fix_request and abandon(dependency) hold for a revise (a vote's own check that rejects settles instead: its verdict
  *    answers the vote); ask_owner holds on the owner; ask_root holds on
  *    the root; abandon(cancelled/superseded/stopped) settles without acceptance. A reduce or verify worker's outcome settles
@@ -176,10 +176,10 @@ function outcomeAction(
 				? settle
 				: { ...ref, kind: "verify_wrap", requirementIds: next.requirementIds, outcome, settled: false };
 		case "replace":
-			return node.pin?.mode === "must" && typeof node.pin.target === "object" && "machineId" in node.pin.target
+			return node.pin?.mode === "must" && typeof node.pin.target === "object"
 				? hold(
 						"owner",
-						`step ${node.id} must run on its named machine, which could not take it; release the machine or change the step`,
+						`Step ${node.id} requires a named ${"machineId" in node.pin.target ? "machine" : "bot"} that could not take it. Release the pin or change the step.`,
 					)
 				: { ...ref, kind: "replace", excludePlacement: next.excludePlacement, outcome };
 		case "fix_request":

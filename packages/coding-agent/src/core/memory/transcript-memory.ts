@@ -19,6 +19,7 @@
 
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
+import { RetryBackoff } from "../retry-backoff.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { semanticFailureReceipts } from "../review/system-one-review-port.ts";
 import { assertMemoryReadActive, type MemoryReadContext, type MemoryReadEvidence } from "./memory-read-context.ts";
@@ -100,12 +101,7 @@ import {
 	retentionCutoffAt,
 	sessionTimestampOf,
 } from "./transcript-retention-policy.ts";
-import {
-	type DeferredStoreWork,
-	ReceiptRetryState,
-	RetryBackoff,
-	StoreRetryState,
-} from "./transcript-retry-backoff.ts";
+import { type DeferredStoreWork, ReceiptRetryState, StoreRetryState } from "./transcript-retry-backoff.ts";
 import { TranscriptRunState } from "./transcript-run-lifecycle.ts";
 import {
 	reconcileAllSessions,

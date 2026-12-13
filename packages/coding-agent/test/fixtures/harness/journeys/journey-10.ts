@@ -42,6 +42,7 @@ import { calls, createBarrier } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { awayScheduledJob } from "./journey-10-away-scheduled-job.ts";
 import { scheduledBotJob } from "./journey-10-bot-scheduled-job.ts";
+import { linkedLeaderGoal } from "./journey-10-leaders.ts";
 import { passivePhoneSendRetry } from "./journey-10-phone-retry.ts";
 import {
 	batchResultById,
@@ -463,7 +464,7 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 			online: true,
 			facts: {
 				room: 2,
-				accepts: { jobs: true, writes: false, leader: false },
+				accepts: { jobs: true, writes: false, leader: true },
 				checkouts: [{ repoKey: repoIdentity?.repoKey, ready: true }],
 			},
 		});
@@ -719,7 +720,7 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 		};
 		const baseChoice = { placement: { kind: "local_worker" as const }, exit: "local_default" };
 		expect(
-			placementFor(closedGateSpec, baseChoice, {
+			placementFor(closedGateSpec, {
 				localRunnable: 1,
 				candidates: [{ machineId: joinerMachine.machineId, slots: 2 }],
 				remoteBackend: true,
@@ -732,7 +733,7 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 			exit: "bound_machine",
 		});
 		expect(
-			placementFor(closedGateSpec, baseChoice, {
+			placementFor(closedGateSpec, {
 				localRunnable: 1,
 				candidates: [],
 				remoteBackend: true,
@@ -840,7 +841,7 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 					steps: [
 						{
 							id: "cancel-remote-step",
-							by: `machine:${joinerMachine.machineId}`,
+							by: JOINER_MACHINE_NAME,
 							do: "[j10-job:plan-cancel] Hold while inspecting docs/service.md. Change no file.",
 						},
 					],
@@ -864,6 +865,10 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 			);
 			expect(joinerHub.jobs!.runningHere(), "Joiner actively holds 1 running remote job").toBe(1);
 			const runningPlan = planTitled(sessionHub, cancelPlanTitle);
+			expect(runningPlan.nodes["cancel-remote-step"]?.release).toMatchObject({
+				placement: { kind: "remote_machine", machineId: joinerMachine.machineId },
+				exit: "pin_bot_remote",
+			});
 			const remoteTaskId = runningPlan.nodes["cancel-remote-step"]?.release?.taskId;
 			expect(remoteTaskId?.startsWith("remote-")).toBe(true);
 			const remoteJobId = remoteTaskId?.replace(/^remote-/, "").replace(/:turn:\d+$/, "") ?? "";
@@ -935,6 +940,7 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 		}
 		trace.mark("root", "j10.leg3-plan-placement-p28-and-cancel");
 		await scheduledBotJob(world, sessionHub, hub, port, joinerMachine.machineId);
+		await linkedLeaderGoal(world, sessionHub, hub, joinerMachine.machineId);
 
 		// ---- Leg 4: ask Lane over RemoteHubController + Clean Teardown ----
 		world.systemOne.enterPhase("j10-leg4-ask-and-offline", {});

@@ -5,8 +5,9 @@
  * facts; nothing here judges.
  */
 
-import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
+import { projectAttemptUsage, recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
+import { linkedTurnRole } from "../orchestration/linked-placement.ts";
 import {
 	type AttemptRuntimeState,
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
@@ -42,12 +43,11 @@ export function delegationBudgetTreeKey(objectiveId: string): string {
  * parent, at a repeated record, or after `MAX_ANCESTRY_RECORDS` records.
  */
 export function delegationAncestry<R extends DelegationSpendRecord>(records: readonly R[], objectiveId: string): R[] {
-	const byId = new Map(records.map((record) => [record.objectiveId, record]));
 	const chain: R[] = [];
 	const visited = new Set<string>();
 	let next: string | undefined = objectiveId;
 	while (next !== undefined && chain.length < MAX_ANCESTRY_RECORDS && !visited.has(next)) {
-		const record = byId.get(next);
+		const record = records.find((candidate) => candidate.objectiveId === next);
 		if (!record) break;
 		visited.add(next);
 		chain.push(record);
@@ -56,13 +56,47 @@ export function delegationAncestry<R extends DelegationSpendRecord>(records: rea
 	return chain;
 }
 
-/** The objective and every record whose parent chain reaches it. */
+interface SubtreeIndex {
+	readonly objectives: Set<string>;
+	readonly children: Map<string, string[]>;
+	readonly subtrees: Map<string, ReadonlySet<string>>;
+}
+const subtreeIndexes = new WeakMap<readonly DelegationSpendRecord[], SubtreeIndex>();
+
+/** The objective and descendants within the same bounded ancestry depth, indexed in one pass. */
 export function delegationSubtree(records: readonly DelegationSpendRecord[], objectiveId: string): ReadonlySet<string> {
-	const subtree = new Set<string>([objectiveId]);
-	for (const record of records) {
-		if (delegationAncestry(records, record.objectiveId).some((entry) => entry.objectiveId === objectiveId))
-			subtree.add(record.objectiveId);
+	let index = subtreeIndexes.get(records);
+	if (!index) {
+		const objectives = new Set<string>();
+		const children = new Map<string, string[]>();
+		for (const record of records) {
+			objectives.add(record.objectiveId);
+			const parent = record.charter.parentObjectiveId;
+			if (parent === undefined) continue;
+			const siblings = children.get(parent);
+			if (siblings) siblings.push(record.objectiveId);
+			else children.set(parent, [record.objectiveId]);
+		}
+		index = { objectives, children, subtrees: new Map() };
+		// Frozen arrays are an explicit immutable revision. Mutable callers always build from current facts.
+		if (Object.isFrozen(records)) subtreeIndexes.set(records, index);
 	}
+	const known = index.subtrees.get(objectiveId);
+	if (known) return known;
+	const subtree = new Set<string>([objectiveId]);
+	if (!index.objectives.has(objectiveId)) return subtree;
+	let frontier = [objectiveId];
+	for (let level = 1; level < MAX_ANCESTRY_RECORDS && frontier.length; level++) {
+		const next: string[] = [];
+		for (const parent of frontier)
+			for (const child of index.children.get(parent) ?? []) {
+				if (subtree.has(child)) continue;
+				subtree.add(child);
+				next.push(child);
+			}
+		frontier = next;
+	}
+	index.subtrees.set(objectiveId, subtree);
 	return subtree;
 }
 
@@ -90,30 +124,64 @@ export function delegationBudgetLeftUsd(
 }
 
 /** The cost an attempt recorded: its usage accounting, else its result's usage. A figure that is not a positive number counts nothing. */
-function attemptCostUsd(attempt: AttemptRuntimeState): number {
-	const usd = recordedAttemptCostUsd(attempt) ?? 0;
+export function attemptCostUsd(
+	attempt: AttemptRuntimeState,
+	checkpoints?: TaskRuntimeProjection["checkpoints"],
+): number {
+	const invoice = linkedTurnRole(attempt.dispatch)
+		? (attempt.usageAccounting?.total ?? (checkpoints ? projectAttemptUsage(attempt, checkpoints) : undefined))
+				?.meteredCostUsd
+		: undefined;
+	const usd = invoice ?? recordedAttemptCostUsd(attempt, checkpoints) ?? 0;
 	return Number.isFinite(usd) && usd > 0 ? usd : 0;
+}
+
+/** Linked billing is the executor's invoice. Native billing remains the host's credential policy. */
+export function meteredAttemptCostUsd(
+	attempt: AttemptRuntimeState,
+	isMetered: (attempt: AttemptRuntimeState) => boolean,
+	checkpoints?: TaskRuntimeProjection["checkpoints"],
+): number {
+	return linkedTurnRole(attempt.dispatch) || isMetered(attempt) ? attemptCostUsd(attempt, checkpoints) : 0;
 }
 
 /** The recorded cost of the attempts that are metered. Subscription turns are not money and count nothing. */
 export function sumMeteredSpendUsd(
 	attempts: readonly AttemptRuntimeState[],
 	isMetered: (attempt: AttemptRuntimeState) => boolean,
+	checkpoints?: TaskRuntimeProjection["checkpoints"],
 ): number {
-	return attempts.reduce((sum, attempt) => (isMetered(attempt) ? sum + attemptCostUsd(attempt) : sum), 0);
+	return attempts.reduce((sum, attempt) => sum + meteredAttemptCostUsd(attempt, isMetered, checkpoints), 0);
 }
 
-/** Every turn (an attempt with an agent) filed under a delegation of the subtree rooted at `objectiveId`. */
+/** Every native or linked turn filed under a delegation of the subtree rooted at `objectiveId`. */
+const attemptsByDelegation = new WeakMap<TaskRuntimeProjection, ReadonlyMap<string, readonly AttemptRuntimeState[]>>();
+
 export function delegationAttempts(
 	snapshot: TaskRuntimeProjection,
 	records: readonly DelegationSpendRecord[],
 	objectiveId: string,
+	subtree = delegationSubtree(records, objectiveId),
 ): AttemptRuntimeState[] {
-	const subtree = delegationSubtree(records, objectiveId);
-	return Object.values(snapshot.attempts).filter((attempt) => {
-		const filed = attemptDelegationObjectiveId(attempt, snapshot);
-		return attempt.agentId !== undefined && filed !== undefined && subtree.has(filed);
-	});
+	let index = attemptsByDelegation.get(snapshot);
+	if (!index) {
+		const grouped = new Map<string, AttemptRuntimeState[]>();
+		for (const id in snapshot.attempts) {
+			if (!Object.hasOwn(snapshot.attempts, id)) continue;
+			const attempt = snapshot.attempts[id]!;
+			const filed = attemptDelegationObjectiveId(attempt, snapshot);
+			if (filed === undefined || (attempt.agentId === undefined && linkedTurnRole(attempt.dispatch) === undefined))
+				continue;
+			const turns = grouped.get(filed);
+			if (turns) turns.push(attempt);
+			else grouped.set(filed, [attempt]);
+		}
+		index = grouped;
+		if (Object.isFrozen(snapshot)) attemptsByDelegation.set(snapshot, index);
+	}
+	const attempts: AttemptRuntimeState[] = [];
+	for (const id of subtree) for (const attempt of index.get(id) ?? []) attempts.push(attempt);
+	return attempts;
 }
 
 /**
@@ -125,9 +193,10 @@ export function delegationMailSpentUsd(
 	records: readonly DelegationSpendRecord[],
 	objectiveId: string,
 	mailSpent: GoalMailSpend,
+	subtree = delegationSubtree(records, objectiveId),
 ): number {
 	let sum = 0;
-	for (const id of delegationSubtree(records, objectiveId)) sum += mailSpent(id);
+	for (const id of subtree) sum += mailSpent(id);
 	return sum;
 }
 
@@ -139,9 +208,10 @@ export function delegationSpentUsd(
 	isMetered: (attempt: AttemptRuntimeState) => boolean,
 	mailSpent: GoalMailSpend,
 ): number {
+	const subtree = delegationSubtree(records, objectiveId);
 	return (
-		sumMeteredSpendUsd(delegationAttempts(snapshot, records, objectiveId), isMetered) +
-		delegationMailSpentUsd(records, objectiveId, mailSpent)
+		sumMeteredSpendUsd(delegationAttempts(snapshot, records, objectiveId, subtree), isMetered, snapshot.checkpoints) +
+		delegationMailSpentUsd(records, objectiveId, mailSpent, subtree)
 	);
 }
 
@@ -179,15 +249,20 @@ export function delegationBudgetStop(
 	mailSpent: GoalMailSpend,
 ): "exhausted" | "unpriced" | undefined {
 	const budget = record.charter.envelope.budgetUsd;
-	const spent = record.filedByObjective
-		? delegationSpentUsd(snapshot, records, record.objectiveId, isMetered, mailSpent)
-		: sumMeteredSpendUsd(attributed, isMetered) + mailSpent(record.objectiveId);
-	if (budget !== undefined && spent >= budget) return "exhausted";
-	const ownTreeKey = delegationBudgetTreeKey(record.objectiveId);
 	const turns = record.filedByObjective ? delegationAttempts(snapshot, records, record.objectiveId) : attributed;
-	const refusal = turns.map((turn) => delegationRefusalCode(turn, ownTreeKey)).find((code) => code !== undefined);
-	if (refusal === undefined) return undefined;
-	return refusal === DELEGATION_BUDGET_REFUSAL_REASONS.unpriced ? "unpriced" : "exhausted";
+	if (budget !== undefined) {
+		const mail = record.filedByObjective
+			? delegationMailSpentUsd(records, record.objectiveId, mailSpent)
+			: mailSpent(record.objectiveId);
+		if (sumMeteredSpendUsd(turns, isMetered, snapshot.checkpoints) + mail >= budget) return "exhausted";
+	}
+	const ownTreeKey = delegationBudgetTreeKey(record.objectiveId);
+	for (const turn of turns) {
+		const refusal = delegationRefusalCode(turn, ownTreeKey);
+		if (refusal !== undefined)
+			return refusal === DELEGATION_BUDGET_REFUSAL_REASONS.unpriced ? "unpriced" : "exhausted";
+	}
+	return undefined;
 }
 
 /**

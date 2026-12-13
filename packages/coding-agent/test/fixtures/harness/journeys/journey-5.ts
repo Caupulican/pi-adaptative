@@ -20,6 +20,7 @@ import {
 	TIMEOUTS_PATH,
 } from "./journey-5-plan-verify-rejected.ts";
 import { runJourney5PlanVotePhase } from "./journey-5-plan-vote.ts";
+import { PLAN_PROFILE_SETTINGS } from "./plan-bot-target.ts";
 import { LIMITS_PATH, runJourney } from "./shared.ts";
 
 /**
@@ -32,7 +33,7 @@ export async function runJourney5(): Promise<void> {
 		{
 			name: "journey-5",
 			journey: 5,
-			settings: { codeMode: { surface: "hybrid" } },
+			settings: { codeMode: { surface: "hybrid" }, ...PLAN_PROFILE_SETTINGS },
 			files: { [LIMITS_PATH]: "export const MAX_RETRIES = 3;\n", [TIMEOUTS_PATH]: ORIGINAL_TIMEOUTS },
 			warningAllowances: [
 				// Plan steps and their verify steps intentionally share the scripted `harness-script/root` track (`enqueueStepWorker`).
@@ -42,7 +43,9 @@ export async function runJourney5(): Promise<void> {
 		async (world) => {
 			const fleet = world.settingsManager.getGlobalSettings().fleet ?? {};
 			world.settingsManager.setFleetSettings({ ...fleet, ceiling: { ...fleet.ceiling, running: 4 } });
-			const { session } = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
+			const { session } = await world.createRootSession("root", {
+				sessionManager: world.createSessionManager(),
+			});
 			await runJourney5PlanCollectPhase(world, session);
 			await runJourney5PlanRacePhase(world, session);
 			await runJourney5PlanReducePhase(world, session);

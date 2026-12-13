@@ -8,7 +8,6 @@ import type { JsonObject } from "../autonomy/contracts.ts";
 import { taskOutcomeId } from "../delegation/worker-outcome-codec.ts";
 import type { Outcome, StoredOutcome } from "../delegation/worker-outcome-contract.ts";
 import { HostEventRuntime, type HostEventRuntimeTransaction } from "../events/host-event-runtime.ts";
-import { HOST_EVENT_RECORD_FIELDS } from "../events/host-event-state.ts";
 import { carriedPlansFold } from "../plan/plan-carry.ts";
 import type {
 	PlanClosedPayload,
@@ -40,7 +39,6 @@ import {
 	type EvidenceContract,
 	type ExecutionGrant,
 	MAX_ORCHESTRATION_AGENT_BINDINGS,
-	MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE,
 	MAX_ORCHESTRATION_OBJECTIVES,
 	type ManagedLaneLifetime,
 	type ObjectiveContract,
@@ -57,12 +55,12 @@ import { assertObjectiveRouteOwner } from "./dispatch-request-fields.ts";
 import type { OrchestrationEventStore } from "./event-store.ts";
 import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { type GoalObjectiveSource, goalObjectiveReconciliationEvent } from "./goal-objective-reconciliation.ts";
+import { linkedTurnRole } from "./linked-placement.ts";
 import { ModelTransferRuntime } from "./model-transfer-runtime.ts";
 import { approvalNotificationId } from "./notification-eviction.ts";
 import { assertEvidenceCriteriaRetained } from "./objective-criteria.ts";
 import { objectiveEvidenceRecordEvent } from "./objective-evidence.ts";
-import { objectiveEvidenceCounts } from "./objective-evidence-capacity.ts";
-import { assertLifetimeHeadroom, describeObjectiveLimit } from "./retention.ts";
+import { assertObjectiveEvidenceHeadroom, assertProjectionHeadroom, describeObjectiveLimit } from "./retention.ts";
 import { assertRetentionPruneAllowed } from "./retention-eligibility.ts";
 import { RetentionPlanStaleError, type RetentionPrunedPayload, retentionPruneEventInput } from "./retention-event.ts";
 import { parseInputRiskBudget } from "./risk-budget.ts";
@@ -82,12 +80,7 @@ import {
 	usageGenerationIdentityFromValue,
 	validateTaskContractForState,
 } from "./task-runtime-codecs.ts";
-import {
-	assertBoundedIdentifierList,
-	assertRecordHasCapacity,
-	projectionCapacity,
-	requestedProjectionSlots,
-} from "./task-runtime-projection.ts";
+import { assertRecordHasCapacity, projectionCapacity } from "./task-runtime-projection.ts";
 import { readTaskRuntimeProjection } from "./task-runtime-reader.ts";
 import {
 	agentForResumeRequest,
@@ -141,6 +134,7 @@ import {
 	terminalTaskStatus,
 } from "./task-runtime-state.ts";
 import { assertVerificationDependenciesReady, taskAwaitsVerification } from "./verification-identity.ts";
+import { assertWorkTreeCapacity, workTreeHeadroom } from "./work-tree-capacity.ts";
 import { assertWorkerReceiptAdmission } from "./worker-receipt-origin.ts";
 import { type WorkerReceiptAcknowledgement, workerReceiptAcknowledgementFor } from "./worker-receipt-publication.ts";
 
@@ -174,6 +168,8 @@ export interface DurableTaskRuntimeOptions {
 	store: OrchestrationEventStore;
 	now?: () => number;
 	createId?: () => string;
+	/** Dynamic outstanding-work ceiling, supplied by the owning host. */
+	treeCeiling?: () => number;
 }
 
 type AttemptUsageHandle = Pick<AttemptLease, "attemptId" | "leaseId" | "fencingToken">;
@@ -193,6 +189,7 @@ export class DurableTaskRuntime {
 	private readonly store: OrchestrationEventStore;
 	private readonly now: () => number;
 	private readonly createId: () => string;
+	private readonly treeCeiling: (() => number) | undefined;
 	/** Immutable once adopted: every assignment deep-freezes it, so getSnapshot() shares it. */
 	private state: TaskRuntimeProjection;
 	private hostTransactionActive = false;
@@ -201,6 +198,7 @@ export class DurableTaskRuntime {
 		this.store = options.store;
 		this.now = options.now ?? (() => Date.now());
 		this.createId = options.createId ?? randomUUID;
+		this.treeCeiling = options.treeCeiling;
 		this.state = deepFreeze(readTaskRuntimeProjection(this.store));
 		this.compactCurrentProjection();
 		this.modelTransfers = new ModelTransferRuntime({
@@ -225,6 +223,14 @@ export class DurableTaskRuntime {
 		return this.state;
 	}
 
+	/** Remaining outstanding-work slots from the owner's current policy and durable projection. */
+	workTreeHeadroom(): number {
+		const ceiling = this.treeCeiling?.();
+		if (ceiling === undefined) return Infinity;
+		this.refresh();
+		return workTreeHeadroom(this.state, ceiling);
+	}
+
 	/** Read-only retained-record counts and remaining lifetime slots for orchestration admission. */
 	getProjectionCapacity(): OrchestrationProjectionCapacity {
 		this.refresh();
@@ -237,14 +243,7 @@ export class DurableTaskRuntime {
 	 */
 	assertProjectionHeadroom(required: OrchestrationProjectionHeadroomRequest): OrchestrationProjectionCapacity {
 		this.refresh();
-		const capacity = projectionCapacity(this.state);
-		for (const field of HOST_EVENT_RECORD_FIELDS) {
-			const slots = requestedProjectionSlots(required[field], field);
-			if (slots > capacity.headroom[field])
-				throw new DurableTaskRuntimeError(`Orchestration ${field} lacks ${slots} required slots.`);
-		}
-		assertLifetimeHeadroom(this.state, capacity, required);
-		return capacity;
+		return assertProjectionHeadroom(this.state, required);
 	}
 
 	/**
@@ -253,28 +252,7 @@ export class DurableTaskRuntime {
 	 */
 	assertObjectiveEvidenceHeadroom(objectiveId: string, evidenceIds: readonly string[]): number {
 		this.refresh();
-		assertBoundedIdentifierList(evidenceIds, MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE, "Objective evidence ids");
-		const objective = this.state.objectives[objectiveId];
-		const existingIds = new Set(objective?.evidence.map((evidence) => evidence.evidenceId) ?? []);
-		let required = 0;
-		for (const evidenceId of evidenceIds) {
-			if (!existingIds.has(evidenceId)) required += 1;
-		}
-		if (
-			(objective ? objectiveEvidenceCounts(objectiveId, objective.evidence).independent : 0) + required >
-			MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE
-		) {
-			throw new DurableTaskRuntimeError(
-				`Orchestration objective evidence limit (${MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE}) lacks ${required} required slots.`,
-			);
-		}
-		const capacity = projectionCapacity(this.state);
-		if (required > capacity.headroom.evidence) {
-			throw new DurableTaskRuntimeError(
-				`Orchestration evidence limit (${capacity.limits.evidence}) lacks ${required} required slots.`,
-			);
-		}
-		return required;
+		return assertObjectiveEvidenceHeadroom(this.state, objectiveId, evidenceIds);
 	}
 
 	registerAgent(input: RegisterAgentInput): AgentBindingContract {
@@ -718,7 +696,10 @@ export class DurableTaskRuntime {
 		if (!attempt.usageAccounting) throw new DurableTaskRuntimeError("Usage generation is not registered.");
 		const identity = usageGenerationIdentity(handle);
 		const reported = usageFromPayload(usage, "usage report");
-		const event = attemptUsageRecordedEvent(attempt.usageAccounting, handle.attemptId, identity, reported, options);
+		const event = attemptUsageRecordedEvent(attempt.usageAccounting, handle.attemptId, identity, reported, {
+			...options,
+			...(linkedTurnRole(attempt.dispatch) ? { receiptOwner: "managed-worker" as const } : {}),
+		});
 		if (event) this.commit(event, lockOptions);
 		return structuredClone(this.state.attempts[handle.attemptId]!.usageAccounting!.total);
 	}
@@ -1362,6 +1343,7 @@ export class DurableTaskRuntime {
 				if (candidate.ordinal > this.state.lastOrdinal) {
 					assertAdmission?.(candidate.occurredAt);
 					admittedProjection = applyOrchestrationEvent(this.state, candidate, "admission");
+					assertWorkTreeCapacity(this.state, admittedProjection, this.treeCeiling, candidate);
 				}
 			},
 			...(lockOptions ? { lockOptions } : {}),
@@ -1399,6 +1381,7 @@ export class DurableTaskRuntime {
 							expectedLastOrdinal: this.state.lastOrdinal,
 							validateBeforeCommit: (candidate) => {
 								next = applyOrchestrationEvent(this.state, candidate, "admission");
+								assertWorkTreeCapacity(this.state, next, this.treeCeiling, candidate);
 							},
 						});
 						if (next) this.state = deepFreeze(next);

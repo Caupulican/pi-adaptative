@@ -6,7 +6,12 @@
 import type { Placement } from "../placement/placement-types.ts";
 import type { PlanNodeSpec } from "./plan-graph.ts";
 
+export type PlanBotTarget =
+	| { readonly kind: "local"; readonly botId: string; readonly canWrite: boolean }
+	| { readonly kind: "remote"; readonly machineId: string };
+
 export interface PlacementFacts {
+	readonly namedBot?: PlanBotTarget;
 	readonly localRunnable: number;
 	readonly candidates: readonly { readonly machineId: string; readonly slots: number }[];
 	readonly refused: ReadonlySet<string>;
@@ -31,33 +36,46 @@ export function pinnedMachineOf(node: PlanNodeSpec): string | undefined {
 	return typeof target === "object" && "machineId" in target ? target.machineId : undefined;
 }
 
-/**
- * The placement a released step takes. P1 a non-local base is kept; P2 a must-pin to a machine is honoured when a remote
- * backend is registered, and otherwise the step runs here with exit `pin_machine_must_local`; P3-P7 a step that is not a
- * read-only plain step, has inputs or refs, or is pinned here keeps the base; a release whose placed job already exists on a
- * machine returns to that machine (its job holds the room, so no candidate is picked and local room does not divert it);
- * P8 a prefer-pin to a free candidate; P9 local room keeps the base; P10 the first candidate not refused; P11 the base.
- */
-export function placementFor(node: PlanNodeSpec, base: Chosen, facts: PlacementFacts): Chosen {
-	if (base.placement.kind !== "local_worker") return base;
+/** A bot name chooses an existing profile. It can never appoint a leader or create a new bot. */
+export function pinnedBotOf(node: PlanNodeSpec): string | undefined {
 	const target = node.pin?.target;
-	const pinnedMachine = pinnedMachineOf(node);
-	if (node.pin?.mode === "must" && pinnedMachine !== undefined)
-		return facts.remoteBackend
-			? remote(pinnedMachine, "pin_machine_must")
-			: { placement: base.placement, exit: PIN_MUST_LOCAL };
-	if (node.kind !== "work") return base;
-	if (node.writeScope.length > 0) return base;
-	if (node.inputs.length > 0) return base;
-	if ((node.brief?.refs?.length ?? 0) > 0) return base;
-	if (target === "here") return base;
-	const open = (machineId: string): boolean =>
-		facts.candidates.some((candidate) => candidate.machineId === machineId) && !facts.refused.has(machineId);
-	// A machine that is not an open candidate (offline, full, or permanently refused) is not returned to; the step then takes the ordinary exits below.
-	if (facts.boundMachine !== undefined && facts.remoteBackend && open(facts.boundMachine))
+	return typeof target === "object" && "botId" in target ? target.botId : undefined;
+}
+
+/** Existing offers keep their machine while eligible. A new remote step must be a standalone read. */
+export function placementFor(node: PlanNodeSpec, facts: PlacementFacts): Chosen | { readonly hold: string } {
+	const base: Chosen = { placement: { kind: "local_worker" }, exit: node.pin ? "pin_kept_local" : "local_default" };
+	const machine = pinnedMachineOf(node);
+	const must = node.pin?.mode === "must";
+	if (must && machine !== undefined)
+		return facts.remoteBackend ? remote(machine, "pin_machine_must") : { ...base, exit: PIN_MUST_LOCAL };
+	const portable =
+		node.kind === "work" &&
+		node.writeScope.length === 0 &&
+		node.inputs.length === 0 &&
+		!node.brief?.refs?.length &&
+		node.pin?.target !== "here";
+	const open = (id: string): boolean =>
+		facts.remoteBackend &&
+		facts.candidates.some((candidate) => candidate.machineId === id && candidate.slots > 0) &&
+		!facts.refused.has(id);
+	if (portable && facts.boundMachine !== undefined && open(facts.boundMachine))
 		return remote(facts.boundMachine, "bound_machine");
-	if (pinnedMachine !== undefined && open(pinnedMachine)) return remote(pinnedMachine, "pin_machine_remote");
+	const alias = pinnedBotOf(node);
+	if (alias !== undefined) {
+		const target = facts.namedBot;
+		if (target?.kind === "local" && node.kind === "work" && (node.writeScope.length === 0 || target.canWrite))
+			return { placement: { kind: "bot", botId: target.botId }, exit: "pin_bot_local" };
+		if (target?.kind === "remote" && portable && facts.remoteBackend && (must || open(target.machineId)))
+			return remote(target.machineId, must ? "pin_machine_must" : "pin_bot_remote");
+		if (must)
+			return {
+				hold: `The required bot ${alias} is unavailable or cannot take this step. Revise the target or the scope.`,
+			};
+	}
+	if (!portable) return base;
+	if (machine !== undefined && open(machine)) return remote(machine, "pin_machine_remote");
 	if (facts.localRunnable >= 1) return base;
-	const first = facts.candidates.find((candidate) => !facts.refused.has(candidate.machineId));
-	return first ? remote(first.machineId, "remote_room") : base;
+	const first = facts.candidates.find((candidate) => candidate.slots > 0 && !facts.refused.has(candidate.machineId));
+	return first && facts.remoteBackend ? remote(first.machineId, "remote_room") : base;
 }

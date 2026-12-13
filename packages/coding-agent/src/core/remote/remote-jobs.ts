@@ -16,7 +16,7 @@ import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type WallAlarm } from "../.
 import type { ManagedLaneView } from "../delegation/managed-lane-views.ts";
 import type { PersistentBotLiveState } from "../delegation/persistent-bot-team-store.ts";
 import { OWNER_STOPPED_REASON } from "../delegation/worker-fleet-stop.ts";
-import type { RemoteBackendPort } from "../fleet/remote-admit.ts";
+import type { RemoteBackendPort, RemoteMachineStatus } from "../fleet/remote-admit.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
@@ -55,6 +55,7 @@ export interface RemoteJobPorts {
 	/** The models this session can run, for the advert's provider classes (never an account or a key). */
 	readonly models: () => readonly Model<Api>[];
 	readonly usesSubscription: (model: Model<Api>) => boolean;
+	readonly isMeteredAttempt?: (attemptId: string) => boolean | undefined;
 	readonly timers?: TimerPort;
 }
 
@@ -238,6 +239,7 @@ export class RemoteJobs {
 			this.runner = new JobRunner({
 				agentDir: this.agentDir,
 				session: this.ports.session,
+				isMeteredAttempt: this.ports.isMeteredAttempt,
 				models: () => modelFacts(this.ports.models(), this.ports.usesSubscription),
 				room: () => loadLinkSettings(this.agentDir).jobRoom,
 				timers: this.timers,
@@ -283,6 +285,28 @@ export class RemoteJobs {
 		return identity && offered ? cwd : undefined;
 	}
 
+	/** The current link and owner hold that every placement must honor. */
+	status(machineId: string): RemoteMachineStatus {
+		const machine = this.machines.get(machineId);
+		const settings = loadLinkSettings(this.agentDir);
+		return {
+			linked: machine !== undefined,
+			held: settings.peers[machineId]?.hold === true,
+			online: machine?.online === true,
+			offlineHoldMs: settings.offlineHoldMs,
+		};
+	}
+
+	/** Pending offers already consume advertised room before the executor receives them. */
+	room(machineId: string): ReturnType<PlacementCapacitySource["room"]> {
+		const current = this.machines.get(machineId);
+		if (!current?.online) return { slots: 0, reason: "placement_offline" };
+		const slots = current.facts?.accepts.jobs
+			? Math.max(0, current.facts.room - this.client.pendingCount(machineId))
+			: 0;
+		return slots > 0 ? { slots } : { slots: 0, reason: "placement_room" };
+	}
+
 	/** Jobs other machines placed here that have not finished. */
 	runningHere(): number {
 		return activeExecutorJobs(this.store, this.timers.now(), loadLinkSettings(this.agentDir).offlineHoldMs);
@@ -325,16 +349,7 @@ export class RemoteJobs {
 	 */
 	private backendPort(): RemoteBackendPort {
 		return {
-			status: (machineId) => {
-				const machine = this.machines.get(machineId);
-				const settings = loadLinkSettings(this.agentDir);
-				return {
-					linked: machine !== undefined,
-					held: settings.peers[machineId]?.hold === true,
-					online: machine?.online === true,
-					offlineHoldMs: settings.offlineHoldMs,
-				};
-			},
+			status: (machineId) => this.status(machineId),
 			prepare: async (dispatch, machineId, signal) => {
 				const prepared = await this.client.prepareOffer(
 					dispatch,
@@ -396,15 +411,7 @@ export class RemoteJobs {
 					machineId,
 					fleet.registerCapacitySource({
 						key: `machine:${machineId}`,
-						room: () => {
-							const current = this.machines.get(machineId);
-							if (!current?.online) return { slots: 0, reason: "placement_offline" };
-							// Jobs placed here and not sent yet will take that room, so they are not offered twice.
-							const slots = current.facts?.accepts.jobs
-								? Math.max(0, current.facts.room - this.client.pendingCount(machineId))
-								: 0;
-							return slots > 0 ? { slots } : { slots: 0, reason: "placement_room" };
-						},
+						room: () => this.room(machineId),
 						subscribe: (onChange) => this.machines.subscribe(onChange),
 					}),
 				);

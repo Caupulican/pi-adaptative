@@ -51,6 +51,7 @@ import { isMissingPathError } from "../util/filesystem-errors.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import { liveRunnerAdvert, type ModelFact, type RunnerAdvert } from "./capabilities.ts";
 import {
+	bindJobOutcomeToOffer,
 	digestOutcome,
 	JOB_CANCEL_REASONS,
 	JOB_REFUSALS,
@@ -240,7 +241,8 @@ function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): Plac
 	)
 		return undefined;
 	const progress = parseJobProgress(value.progress, job.jobId);
-	const outcome = parseJobOutcome(value.outcome);
+	const parsedOutcome = parseJobOutcome(value.outcome);
+	const outcome = parsedOutcome ? bindJobOutcomeToOffer(parsedOutcome, job.offer) : undefined;
 	const refusal = pickOne(JOB_REFUSALS, value.refusal);
 	const ending = pickOne(PLACER_ENDINGS, value.ending);
 	const placement = placementOf(value.placement);
@@ -284,7 +286,11 @@ function parseExecutorRecord(value: Record<string, unknown>, job: StoredJob): Ex
 		if (!isPlainRecord(entry) || !isNonNegativeSafeInteger(entry.seq)) return undefined;
 		const frame = parseJobFrame(entry.frame);
 		if (frame?.t !== "job.progress" && frame?.t !== "job.outcome") return undefined;
-		outbox.push({ seq: entry.seq, frame });
+		outbox.push({
+			seq: entry.seq,
+			frame:
+				frame.t === "job.outcome" ? { ...frame, outcome: bindJobOutcomeToOffer(frame.outcome, job.offer) } : frame,
+		});
 	}
 	return {
 		...job,
@@ -861,7 +867,17 @@ export class JobStore {
 		return this.updateExecuted(placerId, jobId, (current) => {
 			if (current.state === "terminal") return undefined;
 			const seq = current.seq + 1;
-			let outbox = [...current.outbox, { seq, frame: frame(seq) }];
+			const next = frame(seq);
+			let outbox = [
+				...current.outbox,
+				{
+					seq,
+					frame:
+						next.t === "job.outcome"
+							? { ...next, outcome: bindJobOutcomeToOffer(next.outcome, current.offer) }
+							: next,
+				},
+			];
 			while (outbox.length > MAX_OUTBOX) {
 				const progress = outbox.findIndex((entry) => entry.frame.t === "job.progress");
 				if (progress < 0) break;
@@ -924,10 +940,15 @@ export function journalJob(
 const runnerPath = (agentDir: string): string => join(jobsDir(agentDir), "runner.json");
 
 /** Publishes the session that runs placed jobs here; a peer's advert reads it while that session is alive. */
-export function publishRunner(agentDir: string, models: readonly ModelFact[], room: number): void {
+export function publishRunner(
+	agentDir: string,
+	models: readonly ModelFact[],
+	room: number,
+	supportsLeaderTurns = false,
+): void {
 	writeFileAtomicSync(
 		runnerPath(agentDir),
-		`${JSON.stringify({ owner: ownProcessOwner(), models, room, updatedAt: new Date().toISOString() })}\n`,
+		`${JSON.stringify({ owner: ownProcessOwner(), models, room, ...(supportsLeaderTurns ? { supportsLeaderTurns: true } : {}), updatedAt: new Date().toISOString() })}\n`,
 		{ mode: 0o600 },
 	);
 }

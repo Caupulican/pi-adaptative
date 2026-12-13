@@ -109,6 +109,7 @@ const pendingVerifierSubjectsByRevision = new WeakMap<object, ReadonlySet<string
 export function pendingVerifierSlots(
 	snapshot: Pick<TaskRuntimeProjection, "agents" | "tasks" | "attempts">,
 	admitted: readonly { verificationOfTaskId?: string; verificationOfAttemptId?: string }[] = [],
+	mode: "all" | "terminal_subjects" = "all",
 ): number {
 	let pending = pendingVerifierSubjectsByRevision.get(snapshot);
 	if (!pending) {
@@ -116,14 +117,24 @@ export function pendingVerifierSlots(
 		if (Object.isFrozen(snapshot)) pendingVerifierSubjectsByRevision.set(snapshot, pending);
 	}
 	if (!pending.size) return 0;
+	// A live subject already holds the tree slot its sequential verifier will use after it ends.
+	const reserves = (taskId: string) =>
+		pending.has(taskId) &&
+		(mode === "all" || !NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(selectedTaskAttempt(snapshot, taskId)?.status ?? ""));
+	let reserved = pending.size;
+	if (mode === "terminal_subjects") {
+		reserved = 0;
+		for (const taskId of pending) if (reserves(taskId)) reserved++;
+	}
+	if (!reserved) return 0;
 	let claimed: Set<string> | undefined;
 	for (const { verificationOfTaskId: taskId, verificationOfAttemptId: attemptId } of admitted) {
-		if (!taskId || !pending.has(taskId) || !isCurrentVerificationSubject(snapshot, taskId, attemptId)) continue;
-		if (admitted.length === 1) return pending.size - 1;
+		if (!taskId || !reserves(taskId) || !isCurrentVerificationSubject(snapshot, taskId, attemptId)) continue;
+		if (admitted.length === 1) return reserved - 1;
 		claimed ??= new Set();
 		claimed.add(taskId);
 	}
-	return pending.size - (claimed?.size ?? 0);
+	return reserved - (claimed?.size ?? 0);
 }
 
 function scanPendingVerifierSubjects(

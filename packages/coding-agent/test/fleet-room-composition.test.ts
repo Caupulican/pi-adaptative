@@ -5,6 +5,7 @@ import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { SessionFleetScheduler } from "../src/core/fleet/fleet-scheduler.ts";
 import { FleetSharedState } from "../src/core/fleet/fleet-shared-state.ts";
+import type { RoomSnapshot } from "../src/core/fleet/fleet-types.ts";
 import { resolveFleetSettings } from "../src/core/settings/fleet-capacity-settings.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SYSTEM_TIMER_PORT } from "../src/kernel/timer-port.ts";
@@ -40,6 +41,62 @@ it("prices each estimate and updates both budgets on reservation and release in 
 		expect(fleet.localRoom({ ...request, objectiveId: "other" })).toEqual({ ok: true, room: 1 });
 		fleet.noteReleased("attempt");
 		expect(fleet.localRoom(request)).toEqual({ ok: true, room: 2 });
+	} finally {
+		fleet.dispose();
+		await Promise.resolve();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("wakes ready-window subscribers when queued room reopens while execution room stays zero", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-fleet-window-"));
+	const settings = resolveFleetSettings({ fleet: { ceiling: { running: 1 } } });
+	const fleet = new SessionFleetScheduler({
+		...ownerSessionStorageRoots(dir),
+		sessionId: "window",
+		timers: SYSTEM_TIMER_PORT,
+		settings: () => settings,
+		readMachine: () => ({ availableMemory: 8e9, totalMemory: 10e9, rss: 1e8, usedHeap: 1e8, heapLimit: undefined }),
+	});
+	try {
+		const queue = fleet.createQueue<undefined>();
+		const put = (index: number) =>
+			queue.push({
+				id: `waiting-${index}`,
+				payload: undefined,
+				objectiveId: "goal",
+				subtreeId: "root",
+				priority: 1,
+				weight: "read",
+			});
+		for (let index = 0; index < fleet.readyWindow() - 1; index++) put(index);
+		fleet.stop();
+		const query = { objectiveId: "goal", weight: "read" as const };
+		expect(fleet.room(query)).toMatchObject({ runnableNow: 0, readyWindowFree: 0 });
+		const changed = vi.fn<(snapshot: RoomSnapshot) => void>();
+		const unsubscribe = fleet.subscribeRoom(query, changed);
+		queue.delete("waiting-0");
+		queue.delete("waiting-1");
+		await Promise.resolve();
+		expect(changed).toHaveBeenCalledTimes(1);
+		expect(changed.mock.calls[0]?.[0]).toMatchObject({ runnableNow: 0, readyWindowFree: 2 });
+		queue.delete("waiting-2");
+		await Promise.resolve();
+		expect(changed).toHaveBeenCalledTimes(1);
+		put(0);
+		put(1);
+		put(2);
+		await Promise.resolve();
+		expect(changed).toHaveBeenCalledTimes(2);
+		expect(changed.mock.calls[1]?.[0]).toMatchObject({ runnableNow: 0, readyWindowFree: 0 });
+		queue.delete("waiting-0");
+		put(0);
+		await Promise.resolve();
+		expect(changed).toHaveBeenCalledTimes(2);
+		unsubscribe();
+		queue.delete("waiting-0");
+		await Promise.resolve();
+		expect(changed).toHaveBeenCalledTimes(2);
 	} finally {
 		fleet.dispose();
 		await Promise.resolve();

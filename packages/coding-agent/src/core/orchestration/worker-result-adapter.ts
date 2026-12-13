@@ -17,6 +17,7 @@ import {
 	type WorkerResultContract,
 } from "./contracts.ts";
 import type { StartedDelegationAttempt } from "./delegation-ledger.ts";
+import { type LeaderAction, parseLeaderAction } from "./leader-action.ts";
 import { decodeWorkerResultReceipts, type WorkerResultReceipts } from "./worker-result-receipts.ts";
 
 /** Matches the default text-read ceiling while keeping synchronous result capture bounded. */
@@ -196,6 +197,10 @@ export interface CreateWorkerResultContractInput {
 	handle: StartedDelegationAttempt;
 	claim: WorkerClaim;
 	accepted: boolean;
+	/** Immutable host capability for a native placed worker's report. */
+	reportsLeaderActions?: true;
+	/** Validated action received by the host's managed remote leader adapter. */
+	leaderAction?: LeaderAction;
 	costUsd?: number;
 	cwd: string;
 	inputTokens?: number;
@@ -224,6 +229,13 @@ export function createWorkerResultContract(args: CreateWorkerResultContractInput
 	const claim = normalizeWorkerClaimForHost(args.claim);
 	const receipts = args.receipts === undefined ? undefined : decodeWorkerResultReceipts(args.receipts);
 	if (args.receipts !== undefined && !receipts) throw new TypeError("Worker result receipts are invalid.");
+	const reportedAction = claim.report?.leaderAction;
+	const leaderAction = args.leaderAction === undefined ? reportedAction : parseLeaderAction(args.leaderAction);
+	if (args.leaderAction !== undefined && !leaderAction) throw new TypeError("Host leader action is invalid.");
+	if (reportedAction && args.leaderAction && JSON.stringify(reportedAction) !== JSON.stringify(leaderAction))
+		throw new TypeError("Host and reported leader actions conflict.");
+	if (reportedAction && args.leaderAction === undefined && args.reportsLeaderActions !== true)
+		throw new TypeError("The worker contract does not permit leader action reports.");
 	const summary = durableWorkerResultSummary(claim.summary, args.outputArtifact);
 	const status: WorkerResultContract["status"] =
 		claim.status === "completed"
@@ -243,12 +255,17 @@ export function createWorkerResultContract(args: CreateWorkerResultContractInput
 		...(args.outputArtifact ? [args.outputArtifact] : []),
 	];
 	const blockers = claim.blockers ?? [];
-	const cleanAccepted =
+	const cleanCompleted =
 		status === "completed" &&
 		blockers.length === 0 &&
 		!claim.inconclusive?.length &&
-		claim.parentReviewRequired !== true &&
-		claim.hostVerdict?.verdict === "accepted";
+		claim.parentReviewRequired !== true;
+	const cleanAccepted = cleanCompleted && claim.hostVerdict?.verdict === "accepted";
+	// A sealed result already accepted by the trusted placer has no native worker verdict to repeat.
+	const acceptedLeaderAction =
+		cleanCompleted &&
+		(claim.hostVerdict?.verdict === "accepted" ||
+			(args.leaderAction !== undefined && claim.hostVerdict === undefined));
 	const hostEvidence: EvidenceContract[] = [
 		...(claim.hostFindings ?? [])
 			.filter((finding) => finding.code === "mutation_uncertain")
@@ -338,6 +355,7 @@ export function createWorkerResultContract(args: CreateWorkerResultContractInput
 		// host-accepted completion; only the routine result path reads them.
 		...(cleanAccepted && claim.report?.ownerUpdate === "none" ? { ownerUpdate: "none" as const } : {}),
 		...(cleanAccepted && claim.report?.conditionMet === true ? { conditionMet: true as const } : {}),
+		...(acceptedLeaderAction && leaderAction ? { leaderAction: structuredClone(leaderAction) } : {}),
 		// Where the task stands counts on every outcome: a failed or blocked run's position is what the next run needs most.
 		...(claim.report?.progress ? { progress: structuredClone(claim.report.progress) } : {}),
 	};

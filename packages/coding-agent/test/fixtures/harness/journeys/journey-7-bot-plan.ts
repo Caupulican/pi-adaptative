@@ -1,3 +1,11 @@
+import {
+	installPlanBot,
+	PLAN_BOT_ID,
+	PLAN_BOT_MEMORY,
+	PLAN_BOT_PROFILE,
+	PLAN_BOT_SOUL,
+	PLAN_PROFILE_SETTINGS,
+} from "./plan-bot-target.ts";
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
@@ -95,14 +103,16 @@ function planStart(steps: readonly Record<string, unknown>[]): Record<string, un
 /**
  * Leg: a bot plans. A read-only bot's own session holds `plan`, and its director role asks for every step and what it
  * uses with no files. Its plan with a step that names files is refused with fact F11 (its workers would run read-only
- * under a plan that treats the step as a writer), and nothing is recorded. Its plan of two read-only steps and a collect
+ * under a plan that treats the step as a writer), and nothing is recorded. Although its read-only session names a second
+ * write-capable bot, it cannot borrow that bot's profile, model, soul, memory or runtime identity; both leaves remain
+ * ordinary workers with the plan's own model and read-only authority. Its plan of two read-only steps and a collect
  * join is reviewed by System One when it is on (the request's coverage, the one unordered pair, each short step) and
  * recorded on code facts alone, with the note that says so, when it is off. Each step runs a read-only worker of the
  * bot's, recorded in the bot's bundle; the join settles in code, the plan closes settled, and its one result opens the
  * bot's answering turn.
  */
 export async function runJourney7BotPlanPhase(world: HarnessWorld): Promise<void> {
-	const { session } = await createChargedRoot(world, "bot-plan");
+	const { session } = await createChargedRoot(world, "bot-plan", PLAN_PROFILE_SETTINGS);
 	try {
 		await runLeg(world, session);
 	} finally {
@@ -114,6 +124,7 @@ export async function runJourney7BotPlanPhase(world: HarnessWorld): Promise<void
 async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void> {
 	const { trace } = world;
 	createOwnerBot(session, PLANNER, MODEL_ID.planner, PLANNER_SOUL);
+	installPlanBot(world, session);
 	const done = createBarrier();
 	const seen = { offered: [] as string[], systemPrompt: "", refusal: undefined as string | undefined, started: "" };
 	const [planCall, planResult] = planCallSteps(
@@ -122,6 +133,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 			{
 				id: SIZE_STEP,
 				do: "Read the pool settings and report how many connections the pool holds. Change no file.",
+				by: PLAN_BOT_ID,
 			},
 			{
 				id: IDLE_STEP,
@@ -214,6 +226,17 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 	const join = plan?.nodes[JOIN_STEP]?.join;
 	const joined = join && "status" in join.outcome ? join.outcome : undefined;
 	const judged = world.systemOne.enabled;
+	const sizeTask = plan?.nodes[SIZE_STEP]?.release?.taskId;
+	const sizeAttemptId = sizeTask === undefined ? undefined : projection.tasks[sizeTask]?.attemptIds.at(-1);
+	const sizeAttempt = sizeAttemptId === undefined ? undefined : projection.attempts[sizeAttemptId];
+	const sizeDispatch = sizeAttempt?.dispatch;
+	const sizeWorker = sizeDispatch?.executionContract?.worker;
+	const idleTask = plan?.nodes[IDLE_STEP]?.release?.taskId;
+	const idleAttemptId = idleTask === undefined ? undefined : projection.tasks[idleTask]?.attemptIds.at(-1);
+	const idleAttempt = idleAttemptId === undefined ? undefined : projection.attempts[idleAttemptId];
+	const idleDispatch = idleAttempt?.dispatch;
+	const idleWorker = idleDispatch?.executionContract?.worker;
+	const sizeRuntime = sizeAttempt?.agentId ?? sizeDispatch?.logicalLaneId;
 	expect(
 		{
 			sent: sent.mode,
@@ -227,6 +250,23 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 			workers: [SIZE_STEP, IDLE_STEP].map((nodeId) =>
 				writeAuthorityIn(projection, plan?.nodes[nodeId]?.release?.taskId),
 			),
+			namedBot: sizeDispatch?.placement,
+			foreignBot: session.getBotTeamStore().getBot(PLAN_BOT_ID),
+			foreignMemorySeeded: session
+				.getBotTeamStore()
+				.composeBotUnifiedMemoryContext(PLAN_BOT_ID)
+				.promptBlock.includes(PLAN_BOT_MEMORY),
+			foreignProfileSelected: sizeWorker?.profile.resourceProfileNames.includes(PLAN_BOT_PROFILE),
+			namedBotSoul: sizeWorker?.botSoul,
+			profileSoul: sizeWorker?.soul,
+			selectedModel: sizeWorker?.modelBinding.modelId,
+			profileMemory: sizeDispatch?.instructions.includes(PLAN_BOT_MEMORY),
+			idleModel: idleWorker?.modelBinding.modelId,
+			idleBotProfile: idleWorker?.profile.resourceProfileNames,
+			idleMemory: idleDispatch?.instructions.includes(PLAN_BOT_MEMORY),
+			isolatedChat: sizeRuntime !== undefined && session.backgroundLanes.botOfRuntime(sizeRuntime) === undefined,
+			workerStatus: sizeAttempt?.status,
+			workerReceipt: sizeAttempt?.result?.summary,
 			join: joined?.status,
 			closed: plan?.closed?.status,
 		},
@@ -247,14 +287,34 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 			{ readOnly: true, writePaths: [], editTools: [] },
 			{ readOnly: true, writePaths: [], editTools: [] },
 		],
+		namedBot: {
+			idempotencyKey: `plan:${plan?.record.planId}:${SIZE_STEP}:v${plan?.nodes[SIZE_STEP]?.since}`,
+			plan: { planId: plan?.record.planId, nodeId: SIZE_STEP, version: plan?.nodes[SIZE_STEP]?.since },
+		},
+		foreignBot: expect.objectContaining({
+			agentId: PLAN_BOT_ID,
+			profileId: PLAN_BOT_PROFILE,
+			canWrite: true,
+			soul: PLAN_BOT_SOUL,
+		}),
+		foreignMemorySeeded: true,
+		foreignProfileSelected: false,
+		namedBotSoul: undefined,
+		profileSoul: undefined,
+		selectedModel: MODEL_ID.planner,
+		profileMemory: false,
+		idleModel: MODEL_ID.planner,
+		idleBotProfile: [],
+		idleMemory: false,
+		isolatedChat: true,
+		workerStatus: "completed",
+		workerReceipt: SIZE_REPORT,
 		join: "succeeded",
 		closed: "settled",
 	});
 	// Each update of the plan names the input its steps serve, the leaf the plan call stated them at, so the bot's spend
 	// window of the owner's question holds the turn the update opens; no third party's words reached its workers.
-	const sizeTask = plan?.nodes[SIZE_STEP]?.release?.taskId;
-	const sizeAttempt = sizeTask === undefined ? undefined : projection.tasks[sizeTask]?.attemptIds.at(-1);
-	const stated = sizeAttempt === undefined ? undefined : projection.attempts[sizeAttempt]?.dispatch.receiptOrigin;
+	const stated = sizeAttempt === undefined ? undefined : sizeAttempt.dispatch.receiptOrigin;
 	const updates = savedPlanUpdates(world);
 	expect(
 		{

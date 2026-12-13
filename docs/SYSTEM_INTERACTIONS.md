@@ -2526,3 +2526,18 @@ The controls now interrupt each wait. A post-execution checkout read is still ne
 establish what changed. Display batching leaves extension event delivery intact. The early
 compaction decision includes the price of producing a summary, whereas a prepared summary
 has already incurred that cost.
+
+
+## Plans, linked leaders and shared capacity
+
+The following controls cover the implemented handoffs. The linked regression files describe the intended executable
+coverage. This register does not claim an execution result.
+
+| Handoff | Failure to prevent | Owner and regression coverage |
+| --- | --- | --- |
+| Plan preparation to durable release | A revision, cancellation or alias change can arrive while preparation waits. A committed worker can also outlive the release write. | `core/plan/plan-releases.ts` owns preparation, waits and cleanup. Release checks the current step and target, and recovery checks the recorded identity before admitting new work. [Plan release lifecycle](../packages/coding-agent/test/plan-releases.test.ts) |
+| Named bot to plan worker | Selecting a write-capable bot could widen a read-only step, replace a live chat, or expose private memory to a bot director. | `core/delegation/bot-plan-target.ts` narrows the existing worker request and rechecks the target before admission. Only the session that manages bots can select another bot's profile or memory. [Named target](../packages/coding-agent/test/bot-plan-target.test.ts) |
+| Outstanding work to new admission | Parallel plan or leader starts could each see the final free slot, or a lower setting could terminate already admitted work. | `core/orchestration/work-tree-capacity.ts` checks increasing durable transitions. Headroom guides preparation, and settings or terminal changes wake waiting work. [Capacity](../packages/coding-agent/test/work-tree-capacity.test.ts) and [adapters](../packages/coding-agent/test/work-tree-adapters.test.ts) |
+| Linked leader report to hub action | A report could direct another machine, exceed helper limits, replay after cancellation or treat remote text as owner authorization. | The typed leader action, durable delegation and installation binding own the transition. Only successful authorized reports can request same-machine read-only helpers or an answer from the root. [Linked goal sequence](../packages/coding-agent/test/linked-leader.test.ts) and [executor boundary](../packages/coding-agent/test/remote-leader-executor.test.ts) |
+| Linked execution to budget settlement | Siblings could reserve the same parent dollars. Cancellation could release money before a remote invoice, or a subscription estimate could consume a metered budget. | `core/delegation/request-cost-bounds.ts` shares reservations with native requests. `core/remote/leader-liabilities.ts` retains unknown liabilities, and managed receipt accounting preserves authoritative zero and metered shares. [Shared allowances](../packages/coding-agent/test/linked-turn-budget.test.ts), [late receipts](../packages/coding-agent/test/remote-leader-lane.test.ts) and [unused refusals](../packages/coding-agent/test/remote-leader-refusal.test.ts) |
+| Reopened bot to remote terminal | A bot with no new step to prepare could leave its placement listener stopped and wait forever for a saved result. | Session input recovery starts the placement client independently of plan resource subscriptions. The linked-machine journey covers daemon restart, remote acknowledgment and final plan delivery. [Linked-machine journey](../packages/coding-agent/test/fixtures/harness/journeys/journey-10-away-scheduled-job.ts) |

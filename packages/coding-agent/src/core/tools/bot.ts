@@ -103,10 +103,10 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		name: BOT_TOOL_NAME,
 		label: "Bots",
 		description:
-			"Create an idle persistent bot on the fly for a purpose (action create: agentId, soul, optional model; read-only unless canWrite; forLeader makes it a leader's own bot; follow with ask to send its first task), list the bots (action list), message a bot (action ask: agentId, message; its answer arrives as an event), retire a bot (action retire: agentId; as the owner's /bot retire does, its workers and session end and it stays retired; a bot that leads an open goal or still works is refused), or hand a whole goal to a leader (action lead: goal, optional requirements, constraints, files, budgetUsd, minutes, context, and agentId of a leader; without agentId a goal leader is appointed for this goal). A leader splits the goal among the bots it owns and you hear back once, with one outcome, when the goal ends, or earlier only when it needs your answer (answer with ask). Only the owner makes a standing leader. Only you create bots: a leader asks you for a bot of its own with a question (create it with forLeader naming that leader, then tell the leader its id with ask), and every other bot asks its leader or you.",
+			"Use list to find existing bots. Create makes an idle persistent bot from a purpose, agentId, soul and optional model. It is read-only unless canWrite. Only the owner appoints standing leaders. Only you create bots. When a local leader requests a bot, create it with forLeader and tell the leader its id with ask. Ask sends agentId a message or answers an open leader question. Replies arrive as events. Retire ends an idle bot's workers and session permanently. A working bot or one leading an open goal must finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
 		promptSnippet: "Create, list, message or retire bots, or hand a goal to a leader",
 		parameters: schema,
-		async execute(_toolCallId, input, signal) {
+		async execute(toolCallId, input, signal) {
 			if (signal?.aborted) throw signal.reason;
 			refuseLeadFieldsOutsideLead(input);
 			let result: object;
@@ -123,7 +123,7 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 					agentId: input.agentId,
 					chars: input.message.length,
 				});
-				await port.ask(input.agentId, input.message).catch((error: unknown) => {
+				await port.ask(input.agentId, input.message, toolCallId).catch((error: unknown) => {
 					// An ask that reached no bot names the orchestrator's next step: it makes bots, but a retired one keeps its id.
 					if (error instanceof BotUnreachableError)
 						throw new Error(

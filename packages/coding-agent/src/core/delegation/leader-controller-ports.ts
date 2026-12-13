@@ -11,10 +11,37 @@ import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import type { BotCreationRequest, CreatedBotView } from "./bot-creation.ts";
 import type { LeaderBotView } from "./leader-delegation.ts";
 import type { LeaderLedgerRuntime } from "./leader-delegation-ledger.ts";
+import type { RequestCostBounds } from "./request-cost-bounds.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
 import type { WorkerMailLedger } from "./worker-mail-ledger.ts";
 
+/** Linked turns stay under the hub's objective owner and the existing managed-job lifecycle. */
+export interface LinkedLeaderPort {
+	machine(alias: string): string | undefined;
+	place(input: {
+		readonly alias: string;
+		readonly machineId: string;
+		readonly objectiveId: string;
+		readonly role: "leader" | "helper";
+		readonly instructions: string;
+		readonly idempotencyKey: string;
+		readonly origin: WorkerReceiptOrigin;
+		readonly budgetUsd?: number;
+		readonly deadlineAt?: string;
+		readonly isCurrent: () => boolean;
+	}): Promise<"placed" | "busy" | "stale" | { readonly refused: string }>;
+	/** Attempt ids whose stop is durable or whose executor already reported its terminal. */
+	stop(
+		machineId: string,
+		attempts: readonly AttemptRuntimeState[],
+		reason: "owner" | "deadline" | "revoked" | "superseded",
+	): readonly string[];
+}
+
 export interface LeaderControllerDeps {
+	readonly linked?: LinkedLeaderPort;
+	readonly reserveLinkedTurn: RequestCostBounds["reserveLinkedTurn"];
+	refreshLinkedTurnBudgets(): void;
 	/** The root session's durable task runtime: the one store the delegation record lives in. */
 	runtime(): LeaderLedgerRuntime;
 	snapshot(): TaskRuntimeProjection;
@@ -38,7 +65,7 @@ export interface LeaderControllerDeps {
 		alias: string,
 		text: string,
 		delegationObjectiveId: string,
-		options?: { readonly idempotencyKey?: string; readonly fromLeader?: string },
+		options?: { readonly idempotencyKey?: string; readonly fromLeader?: string; readonly thirdParty?: true },
 	): Promise<void>;
 	/** Stops a bot's running turn and those of the bots it owns. */
 	stop(alias: string): void;

@@ -25,6 +25,7 @@ import type {
 	WorkerSubmittedReport,
 } from "../autonomy/contracts.ts";
 import type { OrchestrationDelegationLimits } from "../orchestration/contracts.ts";
+import { leaderActionSchema, parseLeaderAction } from "../orchestration/leader-action.ts";
 import { isVerdictReasonCodeList, REASON_CODE_LIST_CORRECTION } from "../orchestration/verification-verdict.ts";
 import { boundedText, quotedSpan } from "../util/bounded-line.ts";
 import {
@@ -238,15 +239,25 @@ function submitReportSchemaWithProgress(blockerCodes: readonly WorkerDeclarableB
 export interface WorkerReportCapabilities {
 	readonly rootAnswer: boolean;
 	readonly progress: boolean;
+	readonly leaderActions?: boolean;
 }
 
 /** The report capabilities of a compiled worker contract, as the nested-start rule and the routine progress rule read them. */
 export function reportCapabilitiesOf(
-	worker: { profile: { delegationLimits?: OrchestrationDelegationLimits; reportsProgress?: boolean } } | undefined,
+	worker:
+		| {
+				profile: {
+					delegationLimits?: OrchestrationDelegationLimits;
+					reportsProgress?: boolean;
+					reportsLeaderActions?: true;
+				};
+		  }
+		| undefined,
 ): WorkerReportCapabilities {
 	return {
 		rootAnswer: delegationLimitsGrantChildren(worker?.profile.delegationLimits),
 		progress: worker?.profile.reportsProgress === true,
+		...(worker?.profile.reportsLeaderActions === true ? { leaderActions: true } : {}),
 	};
 }
 
@@ -254,14 +265,28 @@ const LEAF_SUBMIT_REPORT_PARAMETERS = submitReportSchema(LEAF_WORKER_DECLARABLE_
 const LEAF_PROGRESS_SUBMIT_REPORT_PARAMETERS = submitReportSchemaWithProgress(LEAF_WORKER_DECLARABLE_BLOCKERS);
 const RUNTIME_SUBMIT_REPORT_PARAMETERS = submitReportSchema(WORKER_DECLARABLE_BLOCKERS);
 const RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS = submitReportSchemaWithProgress(WORKER_DECLARABLE_BLOCKERS);
+const LEADER_SUBMIT_REPORT_PARAMETERS = [
+	LEAF_SUBMIT_REPORT_PARAMETERS,
+	LEAF_PROGRESS_SUBMIT_REPORT_PARAMETERS,
+	RUNTIME_SUBMIT_REPORT_PARAMETERS,
+	RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS,
+].map((base) =>
+	Type.Object(
+		{ ...base.properties, leaderAction: Type.Optional(leaderActionSchema) },
+		{ additionalProperties: false },
+	),
+);
 export type SubmitReportParameters =
 	| typeof LEAF_SUBMIT_REPORT_PARAMETERS
 	| typeof LEAF_PROGRESS_SUBMIT_REPORT_PARAMETERS
 	| typeof RUNTIME_SUBMIT_REPORT_PARAMETERS
-	| typeof RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS;
+	| typeof RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS
+	| (typeof LEADER_SUBMIT_REPORT_PARAMETERS)[number];
 
 /** The submit_report schema a worker with these capabilities may send. */
 export function submitReportParametersFor(capabilities: WorkerReportCapabilities): SubmitReportParameters {
+	if (capabilities.leaderActions)
+		return LEADER_SUBMIT_REPORT_PARAMETERS[(capabilities.rootAnswer ? 2 : 0) + (capabilities.progress ? 1 : 0)]!;
 	if (capabilities.rootAnswer) {
 		return capabilities.progress ? RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS : RUNTIME_SUBMIT_REPORT_PARAMETERS;
 	}
@@ -269,7 +294,9 @@ export function submitReportParametersFor(capabilities: WorkerReportCapabilities
 }
 
 /** The widest argument shape: every variant's arguments are assignable to it, and `progress` is read as optional. */
-export type SubmitReportArguments = Static<typeof RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS>;
+export type SubmitReportArguments = Static<typeof RUNTIME_PROGRESS_SUBMIT_REPORT_PARAMETERS> & {
+	leaderAction?: Static<typeof leaderActionSchema>;
+};
 
 /** The report as the host keeps it: the envelope every claim carries plus the structured sections. */
 export interface SubmittedWorkerReport {
@@ -332,6 +359,9 @@ export function submittedReportFromArguments(
 	// compiled contract does not grant `progress` is refused here, whatever schema the call was checked against.
 	if (args.progress !== undefined && !capabilities.progress)
 		throw new Error("submit_report.progress is not granted to this worker; send the report without it.");
+	const leaderAction = args.leaderAction === undefined ? undefined : parseLeaderAction(args.leaderAction);
+	if (args.leaderAction !== undefined && (!capabilities.leaderActions || !leaderAction || args.status !== "completed"))
+		throw new Error("submit_report.leaderAction requires a completed authorized leader report and a valid action.");
 	const reasonCodeRefusal = reasonCodesRefusal(args.reasonCodes);
 	if (reasonCodeRefusal) throw new Error(reasonCodeRefusal);
 	if ((args.checks?.length ?? 0) > MAX_WORKER_REPORT_ENTRIES)
@@ -428,6 +458,7 @@ export function submittedReportFromArguments(
 			...(args.conditionMet === true ? { conditionMet: true as const } : {}),
 			...(args.blockerCode ? { blockerCode: args.blockerCode } : {}),
 			...(progress ? { progress } : {}),
+			...(leaderAction ? { leaderAction } : {}),
 		},
 	};
 }

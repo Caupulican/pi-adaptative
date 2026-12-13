@@ -11,13 +11,14 @@ import {
 } from "./objective-criteria.ts";
 import { objectiveEvidenceCounts } from "./objective-evidence-capacity.ts";
 
+export { usageGenerationIdentityFromValue } from "./attempt-usage-generations.ts";
 export { assertAcceptanceCriteria, assertReferencedAcceptanceCriteriaRetained } from "./objective-criteria.ts";
 
 import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { JsonObject, WorkerReportProgress } from "../autonomy/contracts.ts";
+import type { JsonObject } from "../autonomy/contracts.ts";
 import { parseTaskBrief } from "../comms/comms-records.ts";
 import { storedOutcomeFromValue, taskEscalationsFromValue } from "../delegation/worker-outcome-codec.ts";
-import { parseWorkerReportProgress } from "../delegation/worker-report-progress.ts";
+import { optionalWorkerReportProgress } from "../delegation/worker-report-progress.ts";
 import { parseHostEventProjection, validateHostEventGraph } from "../events/host-event-codecs.ts";
 import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { emptyHostEventProjection, HOST_EVENT_RECORD_FIELDS } from "../events/host-event-state.ts";
@@ -38,9 +39,9 @@ import {
 import {
 	type AttemptUsageAccounting,
 	type AttemptUsageGeneration,
-	type AttemptUsageGenerationIdentity,
 	sameAttemptUsage,
 	totalAttemptGenerationUsage,
+	usageGenerationIdentityFromValue,
 } from "./attempt-usage-generations.ts";
 import { parseBoundedStringArray } from "./bounded-string-array.ts";
 import {
@@ -110,6 +111,7 @@ import {
 	reviewScopeDispatchField,
 } from "./dispatch-request-fields.ts";
 import { dispatchForStorage } from "./dispatch-storage.ts";
+import { parseLeaderAction } from "./leader-action.ts";
 import { assertModelTransferSnapshotBinding, modelTransferAttemptFieldsFromValue } from "./model-transfer.ts";
 import { approvalNotificationId } from "./notification-eviction.ts";
 import { orchestrationModelBindingFromValue } from "./profile-registry.ts";
@@ -955,12 +957,6 @@ export function usageFromPayload(value: unknown, label: string): AttemptUsageSna
 	}
 }
 
-export function usageGenerationIdentityFromValue(value: unknown, label: string): AttemptUsageGenerationIdentity {
-	const identity = exactRecord(value, label, ["leaseId", "fencingToken"]);
-	const fencingToken = positiveSafeInteger(identity.fencingToken, `${label}.fencingToken`);
-	return { leaseId: dispatchIdentifier(identity.leaseId, `${label}.leaseId`), fencingToken };
-}
-
 function parentWriteJson(value: unknown, label: string): JsonObject {
 	try {
 		return toJsonObject(value);
@@ -1094,6 +1090,7 @@ export function resultFromValue(value: unknown, label: string): WorkerResultCont
 		"budgetRefusal",
 		"ownerUpdate",
 		"conditionMet",
+		"leaderAction",
 		"progress",
 		"createdAt",
 	]);
@@ -1179,17 +1176,17 @@ export function resultFromValue(value: unknown, label: string): WorkerResultCont
 	if (result.ownerUpdate !== undefined && (result.ownerUpdate !== "none" || status !== "completed")) {
 		throw new DurableTaskRuntimeError(`${label}.ownerUpdate is invalid.`);
 	}
+	const leaderAction = result.leaderAction === undefined ? undefined : parseLeaderAction(result.leaderAction);
+	if (result.leaderAction !== undefined && (!leaderAction || status !== "completed"))
+		throw new DurableTaskRuntimeError(`${label}.leaderAction is invalid.`);
 	if (result.conditionMet !== undefined && (result.conditionMet !== true || status !== "completed")) {
 		throw new DurableTaskRuntimeError(`${label}.conditionMet is invalid.`);
 	}
-	let progress: WorkerReportProgress | undefined;
-	if (result.progress !== undefined) {
-		try {
-			progress = parseWorkerReportProgress(result.progress, `${label}.progress`);
-		} catch (error) {
-			throw new DurableTaskRuntimeError(error instanceof Error ? error.message : String(error));
-		}
-	}
+	const progress = optionalWorkerReportProgress(
+		result.progress,
+		`${label}.progress`,
+		(message) => new DurableTaskRuntimeError(message),
+	);
 	return {
 		schemaVersion,
 		resultId: dispatchIdentifier(result.resultId, `${label}.resultId`),
@@ -1222,6 +1219,7 @@ export function resultFromValue(value: unknown, label: string): WorkerResultCont
 			: { budgetRefusal: budgetRefusalFromValue(result.budgetRefusal, `${label}.budgetRefusal`) }),
 		...(result.ownerUpdate === "none" ? { ownerUpdate: "none" as const } : {}),
 		...(result.conditionMet === true ? { conditionMet: true as const } : {}),
+		...(leaderAction ? { leaderAction } : {}),
 		...(progress === undefined ? {} : { progress }),
 	};
 }

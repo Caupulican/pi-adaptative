@@ -5,6 +5,7 @@
  * goal leader for one goal (`bot lead` without agentId).
  */
 
+import type { OrchestrationDelegationLimits } from "../orchestration/contracts.ts";
 import type { LeadRequest, LeadResult } from "./leader-delegation.ts";
 import type { PersistentBotRecord } from "./persistent-bot-team-store.ts";
 
@@ -13,6 +14,15 @@ export const BOT_TOOL_NAME = "bot";
 
 /** How many live bots one leader may keep; the orchestrator's own are bounded by the owner's attention, not a count. */
 export const MAX_BOTS_PER_LEADER = 12;
+
+/** The maximum number of owned helpers at each level of a standing leader's tree. */
+export function leaderDelegationLimits(maxDepth: number): OrchestrationDelegationLimits {
+	return {
+		maxDepth,
+		maxChildrenPerAgent: MAX_BOTS_PER_LEADER,
+		maxNestedAgentsPerSession: MAX_BOTS_PER_LEADER * maxDepth,
+	};
+}
 
 export interface BotCreationRequest {
 	/** The bot's id; when left out the harness names the bot from its purpose and the answer says which id it chose. */
@@ -59,6 +69,7 @@ export type BotToolListEntry = {
 	displayName?: string;
 	modelRef: string;
 	leader: boolean;
+	remote?: true;
 	retired: boolean;
 	createdBy?: string;
 };
@@ -69,6 +80,7 @@ export function botToolListEntry(bot: PersistentBotRecord): BotToolListEntry {
 		...(bot.displayName ? { displayName: bot.displayName } : {}),
 		modelRef: `${bot.provider}/${bot.modelId}`,
 		leader: bot.leader === true,
+		...(bot.remote ? { remote: true as const } : {}),
 		retired: bot.retired === true,
 		...(bot.createdBy ? { createdBy: bot.createdBy } : {}),
 	};
@@ -76,7 +88,7 @@ export function botToolListEntry(bot: PersistentBotRecord): BotToolListEntry {
 
 export interface BotToolPort {
 	/** Sends a message to a bot and returns at once; the bot's answer reaches the orchestrator as an event. */
-	ask(agentId: string, message: string): Promise<void>;
+	ask(agentId: string, message: string, idempotencyKey?: string): Promise<void>;
 	/** Creates a bot: the orchestrator's own, or with `forLeader` that leader's own bot (the record names it as creator). */
 	create(request: BotCreationRequest, forLeader: string | undefined): CreatedBotView;
 	/** Hands a goal to a leader; its one Outcome reaches the orchestrator as an event when the goal ends. */

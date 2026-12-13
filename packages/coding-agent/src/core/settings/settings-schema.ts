@@ -522,7 +522,7 @@ export interface FleetSettings {
 	ceiling?: {
 		running?: number; // default: 256; running workers per session
 		writers?: number; // default: 64; running workers with write paths per session
-		tree?: number; // default: 1024; live workers across a root and its leaders (enforced once leaders exist)
+		tree?: number; // default: 1024; outstanding native and managed worker turns under one root, including plans and leaders
 	};
 	reserve?: {
 		memoryPercent?: number; // default: 10; share of total memory kept free (at least 1 GiB)

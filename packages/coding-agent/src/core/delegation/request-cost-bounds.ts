@@ -9,7 +9,7 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { WorkerRequest } from "../autonomy/contracts.ts";
-import { EMPTY_ATTEMPT_USAGE, projectAttemptUsage } from "../orchestration/attempt-usage.ts";
+import { EMPTY_ATTEMPT_USAGE } from "../orchestration/attempt-usage.ts";
 import type { SharedCapabilityBudget } from "../orchestration/capability-gateway.ts";
 import type {
 	AttemptUsageSnapshot,
@@ -22,18 +22,23 @@ import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestratio
 import { attemptModelBinding } from "../orchestration/task-runtime-state.ts";
 import { DELEGATION_BUDGET_REFUSAL_REASONS } from "./budget-reason-codes.ts";
 import {
+	delegationAncestry,
 	delegationAttempts,
+	delegationBudgetTreeKey,
 	delegationCostBounds,
 	delegationMailSpentUsd,
+	delegationSubtree,
 	type GoalMailSpend,
+	meteredAttemptCostUsd,
 } from "./delegation-spend.ts";
-import { readDelegations } from "./leader-delegation-ledger.ts";
+import { type DelegationRecord, readDelegations } from "./leader-delegation-ledger.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
 import {
 	boundedByRunBudget,
 	collectWorkerTreeBudgetSeeds,
 	cumulativeWorkerTreeBudget,
 	WorkerTreeBudgetCoordinator,
+	type WorkerTreeBudgetDefinition,
 	type WorkerTreeBudgetSeed,
 	workerTreeBudgetKey,
 	workerTreeTaskId,
@@ -67,13 +72,31 @@ export interface AttemptBudgetInput {
 	readonly profileBudget: RiskBudget;
 }
 
+/** A linked turn's durable liability survives local cancellation until the executor's charge is settled. */
+export interface LinkedTurnLiability {
+	readonly idempotencyKey: string;
+	readonly objectiveId: string;
+	readonly budgetUsd?: number;
+	/** Amount already included in the owning projection's delegation spend. */
+	readonly spentUsd: number;
+	readonly settled: boolean;
+}
+
+function linkedReservationId(key: string): string {
+	return `linked-turn:${key}`;
+}
+
 export interface RequestCostBoundsDeps {
+	readonly snapshot?: () => TaskRuntimeProjection;
+	readonly linkedLiabilities?: (snapshot: TaskRuntimeProjection) => readonly LinkedTurnLiability[];
 	/** The host's run bound; absent, no run is bounded. */
 	readonly runCostBound?: ParentExecutionPolicy["runCostBound"];
 	readonly isSubscription: (model: Model<Api>) => boolean;
 	readonly findModel: (binding: OrchestrationModelBinding) => Model<Api> | undefined;
 	/** The spend bots answering in sessions of their own made for a goal's mail, kept beside the session's store. */
 	readonly goalMailSpentUsd: GoalMailSpend;
+	/** Cache proof from an owning ledger; absent for another process's live file reader. */
+	readonly goalMailSpendRevision?: () => object | undefined;
 }
 
 /** The request with the attempt's own dollar ceiling (`RequestCostBounds.costCeilingUsd`) on it and on its envelope. */
@@ -97,16 +120,214 @@ export class RequestCostBounds {
 
 	/** The billing kind of a model's credential, as `isMeteredSpend` reads it. */
 	private readonly billing: ModelBilling;
+	private delegationCostsActive = false;
+	private synchronized:
+		| {
+				snapshot: TaskRuntimeProjection;
+				records: readonly DelegationRecord[];
+				bounded: readonly DelegationRecord[];
+				liabilities: readonly LinkedTurnLiability[];
+				mailRevision: object | undefined;
+		  }
+		| undefined;
 
 	constructor(deps: RequestCostBoundsDeps) {
 		this.deps = deps;
 		this.billing = { isUsingSubscription: (model) => deps.isSubscription(model) };
 	}
 
-	/** Whether an attempt's spend is metered (`isMeteredAttemptSpend`). */
-	isMeteredAttempt(attempt: AttemptRuntimeState): boolean {
-		return isMeteredAttemptSpend(attempt, this.deps.findModel, this.billing);
+	/** Refresh both settled usage and still-live linked liabilities before any waiting native request resumes. */
+	refreshLinkedTurnBudgets(): void {
+		if (!this.delegationCostsActive) return;
+		const snapshot = this.deps.snapshot?.();
+		if (snapshot) this.synchronizeDelegations(snapshot);
 	}
+
+	/** Reserve one immutable whole-turn allowance through every bounded ancestor's shared request pool. */
+	reserveLinkedTurn(input: {
+		objectiveId: string;
+		idempotencyKey: string;
+	}): { budgetUsd: number | undefined; current: () => boolean; release: () => void } | "busy" | "exhausted" {
+		const snapshot = this.deps.snapshot?.();
+		if (!snapshot) return "busy";
+		const { records, liabilities } = this.synchronizeDelegations(snapshot);
+		if (!records.some((goal) => goal.objectiveId === input.objectiveId && goal.state !== "closed")) return "busy";
+		const bounds = delegationAncestry(records, input.objectiveId).filter(
+			(goal) => goal.charter.envelope.budgetUsd !== undefined,
+		);
+		if (!bounds.length) return { budgetUsd: undefined, current: () => true, release: () => undefined };
+		const prior = liabilities.find(
+			(item) =>
+				!item.settled && item.idempotencyKey === input.idempotencyKey && item.objectiveId === input.objectiveId,
+		);
+		if (prior) {
+			if (prior.budgetUsd === undefined || !Number.isFinite(prior.budgetUsd) || prior.budgetUsd <= 0) return "busy";
+			const budgetUsd = prior.budgetUsd;
+			let released = false;
+			return {
+				budgetUsd,
+				release: () => {
+					released = true;
+				},
+				current: () => {
+					if (released) return false;
+					const latest = this.synchronizeDelegations(this.deps.snapshot!());
+					const liability = latest.liabilities.find(
+						(item) =>
+							!item.settled &&
+							item.idempotencyKey === input.idempotencyKey &&
+							item.objectiveId === input.objectiveId,
+					);
+					return (
+						liability?.budgetUsd === budgetUsd &&
+						this.hasCostRoom(
+							bounds,
+							linkedReservationId(input.idempotencyKey),
+							Math.max(0, budgetUsd - liability.spentUsd),
+						)
+					);
+				},
+			};
+		}
+		const reservationId = linkedReservationId(input.idempotencyKey);
+		let budgetUsd = Infinity;
+		for (const bound of bounds) {
+			const room = this.delegationBudgets.costRoom(delegationBudgetTreeKey(bound.objectiveId), reservationId);
+			if (room.unspentUsd <= 0) return "exhausted";
+			budgetUsd = Math.min(budgetUsd, room.availableUsd);
+		}
+		if (budgetUsd <= 0) return "busy";
+		const releases: (() => void)[] = [];
+		try {
+			for (const bound of bounds)
+				releases.push(
+					this.delegationBudgets.reserveCost(delegationBudgetTreeKey(bound.objectiveId), reservationId, budgetUsd),
+				);
+		} catch (error) {
+			for (const release of releases.reverse()) release();
+			throw error;
+		}
+		let released = false;
+		return {
+			budgetUsd,
+			current: () => {
+				if (released) return false;
+				this.refreshLinkedTurnBudgets();
+				return this.hasCostRoom(bounds, reservationId, budgetUsd);
+			},
+			release: () => {
+				if (released) return;
+				// A publication makes the cap durable before this preparation gives its copy up.
+				this.refreshLinkedTurnBudgets();
+				released = true;
+				for (const release of releases.reverse()) release();
+			},
+		};
+	}
+
+	private hasCostRoom(bounds: readonly DelegationRecord[], reservationId: string, usd: number): boolean {
+		return bounds.every(
+			(bound) =>
+				this.delegationBudgets.costRoom(delegationBudgetTreeKey(bound.objectiveId), reservationId).availableUsd >=
+				usd,
+		);
+	}
+
+	/** Only dollars enter the run and delegation pools. The task tree accounts for other counters separately. */
+	private costSeed(attempt: AttemptRuntimeState, snapshot: TaskRuntimeProjection): WorkerTreeBudgetSeed {
+		return {
+			attemptId: attempt.attemptId,
+			usage: {
+				...EMPTY_ATTEMPT_USAGE,
+				costUsd: meteredAttemptCostUsd(attempt, this.isMeteredAttempt, snapshot.checkpoints),
+			},
+		};
+	}
+
+	private mailSeed(
+		records: readonly DelegationRecord[],
+		objectiveId: string,
+		subtree?: ReadonlySet<string>,
+	): WorkerTreeBudgetSeed {
+		return {
+			attemptId: `goal-mail:${objectiveId}`,
+			usage: {
+				...EMPTY_ATTEMPT_USAGE,
+				costUsd: delegationMailSpentUsd(records, objectiveId, this.deps.goalMailSpentUsd, subtree),
+			},
+		};
+	}
+
+	private synchronizeDelegations(snapshot: TaskRuntimeProjection) {
+		if (this.synchronized?.snapshot === snapshot) {
+			if (!this.synchronized.bounded.length) return this.synchronized;
+			const mailRevision = this.deps.goalMailSpendRevision?.();
+			if (mailRevision !== undefined && mailRevision === this.synchronized.mailRevision) return this.synchronized;
+			for (const goal of this.synchronized.bounded)
+				this.delegationBudgets.synchronizeCostBudget({
+					treeKey: delegationBudgetTreeKey(goal.objectiveId),
+					budget: { maxCostUsd: goal.charter.envelope.budgetUsd! },
+					seeds: [this.mailSeed(this.synchronized.records, goal.objectiveId)],
+				});
+			this.synchronized.mailRevision = mailRevision;
+			return this.synchronized;
+		}
+		const records = Object.freeze(readDelegations(snapshot));
+		const bounded = records.filter(
+			(goal) => goal.state !== "closed" && goal.charter.envelope.budgetUsd !== undefined,
+		);
+		this.delegationCostsActive = bounded.length > 0;
+		const mailRevision = bounded.length ? this.deps.goalMailSpendRevision?.() : undefined;
+		const liabilities = bounded.length ? (this.deps.linkedLiabilities?.(snapshot) ?? []) : [];
+		for (const record of bounded)
+			this.delegationBudgets.synchronizeCostBudget(
+				this.delegationDefinition(record, snapshot, records, liabilities),
+			);
+		this.synchronized = { snapshot, records, bounded, liabilities, mailRevision };
+		return this.synchronized;
+	}
+
+	private delegationDefinition(
+		record: DelegationRecord,
+		snapshot: TaskRuntimeProjection,
+		records: readonly DelegationRecord[],
+		liabilities: readonly LinkedTurnLiability[],
+	): WorkerTreeBudgetDefinition {
+		const subtree = delegationSubtree(records, record.objectiveId);
+		const externalReservations = new Map<string, number>();
+		for (const liability of liabilities) {
+			if (liability.settled || !subtree.has(liability.objectiveId)) continue;
+			const cap = liability.budgetUsd;
+			const remaining =
+				cap !== undefined &&
+				Number.isFinite(cap) &&
+				cap >= 0 &&
+				Number.isFinite(liability.spentUsd) &&
+				liability.spentUsd >= 0
+					? Math.max(0, cap - liability.spentUsd)
+					: Infinity;
+			const key = linkedReservationId(liability.idempotencyKey);
+			externalReservations.set(key, Math.max(externalReservations.get(key) ?? 0, remaining));
+		}
+		return {
+			treeKey: delegationBudgetTreeKey(record.objectiveId),
+			budget: { maxCostUsd: record.charter.envelope.budgetUsd! },
+			pricesRequests: true,
+			refusalReasons: DELEGATION_BUDGET_REFUSAL_REASONS,
+			externalReservations,
+			seeds: [
+				...delegationAttempts(snapshot, records, record.objectiveId, subtree).map((candidate) =>
+					this.costSeed(candidate, snapshot),
+				),
+				this.mailSeed(records, record.objectiveId, subtree),
+			],
+		};
+	}
+
+	/** Whether an attempt's spend is metered (`isMeteredAttemptSpend`). */
+	readonly isMeteredAttempt = (attempt: AttemptRuntimeState): boolean => {
+		return isMeteredAttemptSpend(attempt, this.deps.findModel, this.billing);
+	};
 
 	/** Whether spend on `model` is metered (`isMeteredSpend`). */
 	isMeteredModel(model: Model<Api>): boolean {
@@ -158,34 +379,25 @@ export class RequestCostBounds {
 		const meteredTree = metered && this.meteredTreePort(treeKey, costCeilingUsd(treeBudget, true), treeSeeds, input);
 		if (meteredTree) ports.push(meteredTree);
 		if (attempt && metered) {
-			const records = readDelegations(snapshot);
+			const { records, liabilities } = this.synchronizeDelegations(snapshot);
 			for (const bound of delegationCostBounds(attempt, snapshot)) {
-				ports.push(
-					this.delegationBudgets.createPort({
-						treeKey: bound.treeKey,
-						attemptId,
-						budget: { maxCostUsd: bound.maxCostUsd },
-						pricesRequests: true,
-						refusalReasons: DELEGATION_BUDGET_REFUSAL_REASONS,
-						seeds: [
-							...delegationAttempts(snapshot, records, bound.objectiveId)
-								.filter((candidate) => this.isMeteredAttempt(candidate))
-								.map((candidate) => ({
-									attemptId: candidate.attemptId,
-									usage: projectAttemptUsage(candidate, snapshot.checkpoints) ?? EMPTY_ATTEMPT_USAGE,
-								})),
-							// The bots that answered the subtree's mail in sessions of their own spent outside this session's attempts.
-							{
-								attemptId: `goal-mail:${bound.objectiveId}`,
-								usage: {
-									...EMPTY_ATTEMPT_USAGE,
-									costUsd: delegationMailSpentUsd(records, bound.objectiveId, this.deps.goalMailSpentUsd),
-								},
-							},
-						],
-						initialUsage,
-					}),
-				);
+				const record = records.find((goal) => goal.objectiveId === bound.objectiveId)!;
+				const port = this.delegationBudgets.createPort({
+					...this.delegationDefinition(record, snapshot, records, liabilities),
+					attemptId,
+					initialUsage,
+				});
+				ports.push({
+					...port,
+					assertBudgetAvailable: (subject) => {
+						this.refreshLinkedTurnBudgets();
+						port.assertBudgetAvailable(subject);
+					},
+					reserveProviderBudget: (...args) => {
+						this.refreshLinkedTurnBudgets();
+						return port.reserveProviderBudget(...args);
+					},
+				});
 			}
 		}
 		return ports.reduce((folded, port) => boundedByRunBudget(folded, port), tree);
@@ -233,11 +445,8 @@ export class RequestCostBounds {
 		const bound = attempt ? this.deps.runCostBound?.(attempt, snapshot, metered) : undefined;
 		if (!metered || bound?.maxCostUsd === undefined) return [];
 		const seeds = Object.values(snapshot.attempts)
-			.filter((candidate) => bound.includes(candidate) && this.isMeteredAttempt(candidate))
-			.map((candidate) => ({
-				attemptId: candidate.attemptId,
-				usage: projectAttemptUsage(candidate, snapshot.checkpoints) ?? EMPTY_ATTEMPT_USAGE,
-			}));
+			.filter((candidate) => bound.includes(candidate))
+			.map((candidate) => this.costSeed(candidate, snapshot));
 		return [
 			this.runBudgets.createPort({
 				treeKey: bound.runId,

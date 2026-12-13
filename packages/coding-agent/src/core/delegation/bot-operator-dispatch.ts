@@ -15,16 +15,18 @@ import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { botMailAddressText, botMailPrompt, botMailRef, rootAskMail } from "../bots/bot-mail.ts";
 import type { BotSessionDelivery } from "../bots/bot-session-host.ts";
 import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orchestration/contracts.ts";
+import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import { agentMailTurnOrigin } from "../turn-origin.ts";
 import { withBotMemoryBlock } from "./bot-chat-text.ts";
 import { groupMailRoomBlock, readGroupRoom } from "./bot-group-room.ts";
-import type {
-	BotDeliveryOrigin,
-	BotOperatorMessageDispatchResult,
-	BotOperatorMessageOptions,
+import {
+	type BotDeliveryOrigin,
+	type BotOperatorMessageDispatchResult,
+	type BotOperatorMessageOptions,
+	leaderMessageSource,
 } from "./bot-operator-message-options.ts";
 import { assertBotId, type BotRuntimeBindings, type BotRuntimeContext } from "./bot-runtime-bindings.ts";
 import { freshBotRuntimeId, keyedBotRuntimeId } from "./bot-runtime-id.ts";
@@ -367,7 +369,7 @@ export class BotOperatorDispatch {
 				...(teamId ? { threadId: `team:${teamId}:${teamIncarnationId}` } : {}),
 				...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
 				...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
-				...(options?.fromLeader ? { fromLeader: this.botBindings.runtime(options.fromLeader) } : {}),
+				...leaderMessageSource(options, (alias) => this.botBindings.runtime(alias)),
 				...(ownerDirect ? { ownerDirect: true as const } : {}),
 			};
 			// The bot received its memory block when it started and edits its blackboards directly; repeating the
@@ -432,6 +434,7 @@ export class BotOperatorDispatch {
 			// A leader's brief to a bot that has no live worker starts it under the delegation, not the foreground goal.
 			...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
 			...(options?.idempotencyKey ? { messageReplayKey: options.idempotencyKey } : {}),
+			...(options?.thirdParty === true ? { turnOrigin: LINKED_WORKER_RESULT_ORIGIN } : {}),
 			...(ownerDirect ? { ownerDirect: true as const } : {}),
 			// A standing leader's runtime is granted the children it may start (`admitNested`); any other bot is a leaf.
 			...(bot.leader === true ? { delegationLimits: this.host.leaderDelegationLimits() } : {}),

@@ -240,7 +240,7 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 		for (let event = 0; event < 3; event++) {
 			runtime.recordPlan({ ...unrelated, version: event + 2 });
 			candidateChange?.();
-			executor.noteGoalChanged();
+			executor.reconsider();
 			await eventTurn();
 		}
 		expect(joins).toBe(1);

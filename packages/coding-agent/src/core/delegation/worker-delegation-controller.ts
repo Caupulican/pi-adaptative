@@ -126,6 +126,7 @@ import { ProviderLimitStore } from "../provider-admission/limit-state.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../provider-display-names.ts";
 import { registerInFlightWork } from "../reload-blockers.ts";
 import { placedJobRef } from "../remote/job-protocol.ts";
+import { linkedTurnLiabilities } from "../remote/leader-liabilities.ts";
 import { TypeSafeEvidenceStore } from "../review/typesafe-evidence-store.ts";
 import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
@@ -141,6 +142,7 @@ import { boundedLine } from "../util/bounded-line.ts";
 import { AsyncRetainedReleases, type ReleaseAttemptResult, RetainedReleases } from "../util/resource-release.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageDirectory } from "./bot-message-contract.ts";
 import { createBotMessageBroker } from "./bot-message-directory.ts";
+import type { PreparePlanBot } from "./bot-plan-target.ts";
 import { type BotSessionCompilation, compileBotSessionContract } from "./bot-session-compile.ts";
 import { importRecordedParentWrites } from "./foreground-parent-writes.ts";
 import { unmetGoalDependencyReason } from "./goal-dependency-gate.ts";
@@ -167,6 +169,7 @@ import {
 	defaultWorkerRole,
 	previewWorkerModel,
 	resolveWorkerAuthority,
+	type WorkerAuthorityRequest,
 	type WorkerAuthorityResolution,
 	type WorkerAuthorityResolutionInput,
 } from "./worker-authority-resolver.ts";
@@ -336,6 +339,7 @@ function describeReapedWorkerProcesses(laneId: string, processes: readonly strin
 }
 
 export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
+	readonly prepareBot?: PreparePlanBot;
 	onBackgroundActivity?(): void;
 	createBotMessageDirectory?(senderAgentId: string, attemptId: string): BotMessageDirectory;
 	isRecoveryReady?(): boolean;
@@ -550,8 +554,11 @@ export class WorkerDelegationController {
 	) {
 		this.deps = deps;
 		this.costBounds = new RequestCostBounds({
+			snapshot: () => lifecycle.getTaskRuntimeSnapshot(),
+			linkedLiabilities: linkedTurnLiabilities,
 			runCostBound: deps.runCostBound,
 			goalMailSpentUsd: (objectiveId) => deps.workerMail.goalSpentUsd(objectiveId),
+			goalMailSpendRevision: () => deps.workerMail.goalSpendRevision?.(),
 			isSubscription: (model) => this.deps.getModelRegistry().isUsingSubscription(model),
 			findModel: (binding) => this.deps.getModelRegistry().find(binding.provider, binding.modelId),
 		});
@@ -658,6 +665,7 @@ export class WorkerDelegationController {
 			},
 		});
 		this.startPhases = new WorkerStartPhases<FreshWorkerAdmission>({
+			prepareBot: this.deps.prepareBot,
 			closed: this.workerAbort.signal,
 			capture: (request) => this.captureWorkerRequest(request),
 			admitted: (run, aborted, signal) => this.runAdmittedWorker(run, aborted, signal),
@@ -1483,22 +1491,7 @@ export class WorkerDelegationController {
 		return this.taskProfileWriter;
 	}
 
-	private resolveWorkerAuthority(
-		input: Pick<
-			WorkerAuthorityResolutionInput,
-			| "authority"
-			| "planStep"
-			| "foregroundModel"
-			| "base"
-			| "modelPin"
-			| "routeChoice"
-			| "excludeLeadModels"
-			| "executionCwd"
-			| "thirdParty"
-			| "delegationLimits"
-			| "reportsProgress"
-		>,
-	): WorkerAuthorityResolution {
+	private resolveWorkerAuthority(input: WorkerAuthorityRequest): WorkerAuthorityResolution {
 		return resolveWorkerAuthority({
 			...input,
 			foregroundModel: input.foregroundModel ?? this.deps.getModel(),
@@ -1898,6 +1891,7 @@ export class WorkerDelegationController {
 					...(excludeLeadModels.length > 0 ? { excludeLeadModels } : {}),
 					...(request.delegationLimits ? { delegationLimits: request.delegationLimits } : {}),
 					...(request.reportsProgress ? { reportsProgress: true } : {}),
+					...(request.reportsLeaderActions ? { reportsLeaderActions: true } : {}),
 				});
 		if (!adaptive.ok)
 			return { ok: false, skipReason: pinnedModelSkipReason(modelPin, effectiveRole, adaptive.reason) };
@@ -2175,6 +2169,10 @@ export class WorkerDelegationController {
 	/** Whether this host runs the attempt: every one, unless it runs only part of its parent's work. */
 	private runsParentAttempt(attempt: AttemptRuntimeState): boolean {
 		return this.deps.runsAttempt?.(attempt, this.lifecycle.getTaskRuntimeSnapshot()) ?? true;
+	}
+
+	get linkedTurnBudgets(): Pick<RequestCostBounds, "reserveLinkedTurn" | "refreshLinkedTurnBudgets"> {
+		return this.costBounds;
 	}
 
 	/** Whether the attempt's spend is metered, the spend the delegation budgets bound (a subscription turn is not money). */
@@ -3041,6 +3039,7 @@ export class WorkerDelegationController {
 					modelRouteSource: admission.modelRouteSource,
 					...(admission.modelPinSource ? { modelPinSource: admission.modelPinSource } : {}),
 					...(request.reviewOf ? { reviewScope: reviewScopeFromRequest(request.reviewOf) } : {}),
+					...(request.planStep ? { planPlacement: request.planStep } : {}),
 					requiredCapabilities: admission.executionPlan.requiredCapabilities,
 					...(request.verificationOfTaskId
 						? {
@@ -4159,6 +4158,7 @@ export class WorkerDelegationController {
 	fanoutHeadroomSkipReason(members: readonly WorkerFanoutAdmissionMember[]): string | undefined {
 		return workerBatchHeadroom(members, {
 			snapshot: this.lifecycle.getTaskRuntimeSnapshot(),
+			treeHeadroom: () => this.lifecycle.ledger.runtime.workTreeHeadroom(),
 			willReplay: ({ messageReplayKey }) => this.replayedWorkerAttempt(messageReplayKey) !== undefined,
 			resolve: (request) => this.resolveWorkerAdmission(request),
 			identitySkipReason: (request, slots) => this.newWorkerFleetSkipReason(request, slots),

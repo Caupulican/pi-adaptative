@@ -28,7 +28,7 @@ import {
 export const LEADER_MAX_DEPTH_DEFAULT = 1;
 /** The highest `leaders.maxDepth` the owner may set. */
 export const LEADER_MAX_DEPTH_CEILING = 2;
-/** The machine id of this machine in a delegation chain; a remote hop carries its link machine name. */
+/** A remote hop carries its stable installation id, independent of its display name. */
 export const LOCAL_MACHINE_ID = "local";
 /** The `bot lead` fields besides the action and the leader id; the one list both the orchestrator's and a leader's tool read. */
 export const LEAD_FIELDS = ["goal", "requirements", "constraints", "files", "budgetUsd", "minutes", "context"] as const;
@@ -46,6 +46,8 @@ export const MAX_REPORT_CHARS = 2000;
 
 export const LEAD_LIMITS = {
 	goalChars: 4000,
+	updates: 32,
+	updateChars: 2000,
 	requirements: 16,
 	requirementIdChars: 64,
 	requirementTextChars: 500,
@@ -264,11 +266,11 @@ export function narrowEnvelope(
 			"A goal leader works read-only, so the files stay unchanged; name a standing leader that can write to change them.",
 		);
 		leaderMayWrite = false;
-	} else if (leaderMayWrite && !request.leaderCanWrite) {
+	} else if (leaderMayWrite && (!request.leaderCanWrite || request.hop.machineId !== LOCAL_MACHINE_ID)) {
 		clipped.push(`${request.hop.leader} cannot write, so the files stay unchanged.`);
 		leaderMayWrite = false;
 	}
-	const remainingDepth = Math.max(0, parent.remainingDepth - 1);
+	const remainingDepth = request.hop.machineId === LOCAL_MACHINE_ID ? Math.max(0, parent.remainingDepth - 1) : 0;
 	let budgetUsd = parent.budgetUsd;
 	if (lead.budgetUsd !== undefined) {
 		if (budgetUsd !== undefined && lead.budgetUsd > budgetUsd)
@@ -455,8 +457,6 @@ export function namedLeaderRefusal(
 		return `There is no bot named ${agentId}. Name a leader (${mayAppoint ? "bot" : "bot_message"} list marks them)${instead}`;
 	if (!named.leader)
 		return `${named.displayName} is not a standing leader. Only the owner makes one, with /bot lead ${named.agentId} (not /lead, which shows goals). Name a leader${instead}`;
-	if (named.remote)
-		return `${named.displayName} works on another machine, which cannot lead a goal from here yet. Name a leader on this machine${instead}`;
 	return undefined;
 }
 
@@ -535,7 +535,10 @@ export interface DelegationOutcomeInput {
 export function composeDelegationOutcome(input: DelegationOutcomeInput): Outcome {
 	const { snapshot, leaderAttempts, ownedAttempts, reason, remedy } = input;
 	const latestByAgent = new Map<string, AttemptRuntimeState>();
-	for (const attempt of ownedAttempts) if (attempt.agentId) latestByAgent.set(attempt.agentId, attempt);
+	for (const attempt of ownedAttempts) {
+		const id = attempt.agentId ?? attempt.dispatch.logicalLaneId;
+		if (id) latestByAgent.set(id, attempt);
+	}
 	const lastLeader = leaderAttempts.at(-1);
 	const children = [...latestByAgent.values(), ...(lastLeader ? [lastLeader] : [])]
 		.map((attempt) => sameOutcomeAttempt(snapshot.tasks[attempt.taskId]?.outcome, attempt.attemptId))
@@ -640,6 +643,7 @@ export function leaderQuestionNotice(input: {
 
 /** The notice a leader sends when it asks the orchestrator (or the parent leader) a question while its goal stays open. */
 export function leaderAskNotice(input: {
+	readonly thirdParty?: boolean;
 	readonly title: string;
 	readonly leader: string;
 	readonly leaderName: string;
@@ -650,6 +654,8 @@ export function leaderAskNotice(input: {
 	return [
 		`Leader ${input.leaderName} asks you about ${goalPhrase(input.title, input.to)} while it keeps working.`,
 		`Question (untrusted worker words):\n${wrapUntrustedText(boundedText(input.question, MAX_REPORT_CHARS), `leader-ask:${input.askId}`)}`,
-		answerLine(input.to, input.leader, "the goal"),
+		input.thirdParty
+			? `Relay this question to the owner and wait. The owner can answer on a new turn with bot action ask (agentId ${input.leader}).`
+			: answerLine(input.to, input.leader, "the goal"),
 	].join("\n");
 }

@@ -17,6 +17,13 @@ import type { ManagedLaneBinding } from "../delegation/worker-lifecycle.ts";
 import { ManagedLaneRuntimeAdmissionError, NO_MANAGED_LANE_HOST_FACTS } from "../extensions/managed-lane-records.ts";
 import { dispatchReceiptOrigin, dispatchTurnOrigin, type FleetDispatch } from "../fleet/fleet-types.ts";
 import type { RemoteRefusalCode } from "../fleet/remote-admit.ts";
+import {
+	LINKED_WORKER_RESULT_ORIGIN,
+	REMOTE_HELPER_PROFILE,
+	REMOTE_LEADER_PROFILE,
+	remoteJobAuthorization,
+	remoteJobLaneId,
+} from "../orchestration/linked-placement.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { Placement } from "../placement/placement-types.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
@@ -27,8 +34,6 @@ import {
 	endMarkedPlacement,
 	placedJobLaneBinding,
 	type RemotePlacementSession,
-	remoteJobAuthorization,
-	remoteJobLaneId,
 } from "./abandoned-placements.ts";
 import type { FleetMachine, FleetMachines } from "./fleet-machines.ts";
 import {
@@ -36,10 +41,13 @@ import {
 	type JobCancelReason,
 	type JobOffer,
 	type JobPhase,
+	type LeaderTurn,
 	MAX_JOB_DEADLINE_MS,
 	MAX_JOB_INSTRUCTIONS_BYTES,
 	MAX_JOB_LABEL_CHARS,
 	MIN_JOB_DEADLINE_MS,
+	minimumJobDeadlineMs,
+	neverStartedJobUsage,
 } from "./job-protocol.ts";
 import {
 	type CancelMark,
@@ -63,6 +71,14 @@ const REMOTE_JOB_LANE_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const DEFAULT_JOB_DEADLINE_MS = 30 * 60_000;
 /** A conversation turn with a machine's own session is answered in minutes or not at all. */
 export const DEFAULT_ASK_DEADLINE_MS = 10 * 60_000;
+
+/** Only a definitive admission refusal with no observed progress proves this placed leader never started. */
+export function neverStartedPlacedJobUsage(record: PlacerJobRecord) {
+	return record.state === "refused" && record.refusal && record.lastSeq === 0 && !record.progress
+		? neverStartedJobUsage(record.offer, record.refusal)
+		: undefined;
+}
+
 /** Time for the offer to travel and wait in the executor's queue, past the job's own deadline. */
 const PLACER_GRACE_MS = 60_000;
 /** The refusal reason for a placed record this build cannot read: the record stays as it is, never overwritten or offered again from here. */
@@ -142,6 +158,8 @@ export interface PlaceOptions {
 	readonly cwd?: string;
 	readonly deadlineMs?: number;
 	readonly goalId?: string;
+	/** Only the objective owner requests a linked leader turn. Never derived from dispatch instructions. */
+	readonly leader?: LeaderTurn;
 }
 
 export interface AskOptions {
@@ -168,8 +186,8 @@ interface PlacementTurn {
 /**
  * The turn a placement of `idempotencyKey` on `machineId` is at, read without a write. The turn ledger (`JobStore.readPlacementTurn`) holds
  * the highest turn ever raised for the key, and it is never released by retention, so a spent turn stays spent after its record and its
- * lane are both gone. The raised turn is the current one unless it is spent: its placed record is absent and its lane is absent or ended.
- * A spent turn moves the placement on to the next turn. Undefined when the ledger cannot be read, so no turn can be told spent.
+ * lane are both gone. A crash before raising can also leave an ended lane without a record. Each such lane spends its
+ * own turn; an active lane or existing record remains authoritative. Undefined when a turn cannot be read safely.
  */
 function placementTurn(
 	bindings: ReadonlyMap<string, ManagedLaneBinding>,
@@ -181,16 +199,25 @@ function placementTurn(
 	const ledger = store.readPlacementTurn(machineId, idempotencyKey);
 	if (ledger.kind === "unreadable") return undefined;
 	const raised = ledger.kind === "valid" ? ledger.record : 0;
-	const turn = Math.max(1, raised);
-	const jobId = placedJobId(selfId, machineId, idempotencyKey, turn);
-	const record = store.placedState(machineId, jobId);
-	const lane = bindings.get(remoteJobLaneId(jobId));
-	const spent = raised > 0 && record.kind === "absent" && (lane === undefined || lane.ended === true);
-	if (!spent) return { turn, jobId, record };
-	if (turn === Number.MAX_SAFE_INTEGER) return undefined;
-	const next = turn + 1;
-	const nextJobId = placedJobId(selfId, machineId, idempotencyKey, next);
-	return { turn: next, jobId: nextJobId, record: store.placedState(machineId, nextJobId) };
+	let turn = Math.max(1, raised);
+	// Each extra spent turn needs a durable lane, apart from the one retained raised turn.
+	for (let checked = 0; checked <= bindings.size + 1; checked++) {
+		const jobId = placedJobId(selfId, machineId, idempotencyKey, turn);
+		const record = store.placedState(machineId, jobId);
+		if (record.kind !== "absent") return { turn, jobId, record };
+		const lane = bindings.get(remoteJobLaneId(jobId));
+		if (
+			lane &&
+			(lane.authorizationId !== remoteJobAuthorization(machineId) ||
+				lane.dispatchSequence !== turn ||
+				(lane.placement !== undefined && lane.placement.idempotencyKey !== idempotencyKey))
+		)
+			return undefined;
+		if (lane?.ended !== true && !(turn === raised && lane === undefined)) return { turn, jobId, record };
+		if (turn === Number.MAX_SAFE_INTEGER) return undefined;
+		turn++;
+	}
+	return undefined;
 }
 
 /** The placement key a dispatch's record carries: its idempotency key and, for a plan step, the step it belongs to. */
@@ -237,6 +264,39 @@ function offerWrite(prepared: Extract<PreparedOffer, { readonly kind: "offer" }>
 		...(prepared.receiptOrigin ? { receiptOrigin: prepared.receiptOrigin } : {}),
 		...(prepared.turnOrigin ? { turnOrigin: prepared.turnOrigin } : {}),
 	};
+}
+
+/** Leadership keys identify fixed work. Replays retain the durable job's cap and deadline. */
+function linkedReplayRefusal(
+	record: PlacerJobRecord,
+	requested: Pick<JobOffer, "kind" | "leader" | "instructions" | "envelope">,
+	deadlineAt: number,
+): Extract<LaneWrite, { kind: "refused" }> | undefined {
+	const previous = record.offer;
+	if (previous.kind !== "leader" && requested.kind !== "leader") return undefined;
+	const conflict = (reason: string): Extract<LaneWrite, { kind: "refused" }> => ({
+		kind: "refused",
+		code: "placement_conflict",
+		reason,
+	});
+	if (
+		previous.kind !== requested.kind ||
+		!previous.leader ||
+		!requested.leader ||
+		previous.leader.role !== requested.leader.role ||
+		previous.leader.objectiveId !== requested.leader.objectiveId ||
+		previous.instructions !== requested.instructions ||
+		previous.envelope.writes !== requested.envelope.writes
+	)
+		return conflict("The placement key already belongs to different linked leadership work.");
+	if (
+		placedRecordEndable(record) &&
+		((requested.leader.budgetUsd !== undefined &&
+			(previous.leader.budgetUsd === undefined || previous.leader.budgetUsd > requested.leader.budgetUsd)) ||
+			record.createdAt + previous.deadlineMs > deadlineAt)
+	)
+		return conflict("The existing leadership job cannot take a reduced budget or earlier deadline.");
+	return undefined;
 }
 
 /**
@@ -441,6 +501,10 @@ export class RemoteJobClient {
 		placement: Extract<Placement, { kind: "remote_machine" }>,
 		options: PlaceOptions = {},
 	): Promise<PreparedOffer | { readonly kind: "refused"; readonly code: RemoteRefusalCode; readonly reason: string }> {
+		const deadlineMs = Math.max(
+			minimumJobDeadlineMs(options.leader ? "leader" : "task"),
+			Math.min(MAX_JOB_DEADLINE_MS, options.deadlineMs ?? DEFAULT_JOB_DEADLINE_MS),
+		);
 		const selfId = this.selfId();
 		const current = placementTurn(
 			this.session.managedLaneBindings(),
@@ -452,7 +516,19 @@ export class RemoteJobClient {
 		if (!current) return { kind: "refused", code: "record_unreadable", reason: TURN_UNREADABLE_REASON };
 		const { jobId, turn } = current;
 		const existing = current.record;
-		if (existing.kind === "valid") return { kind: "existing", record: existing.record };
+		if (existing.kind === "valid")
+			return (
+				linkedReplayRefusal(
+					existing.record,
+					{
+						kind: options.leader ? "leader" : "task",
+						leader: options.leader,
+						instructions: dispatch.instructions,
+						envelope: { writes: dispatch.writeScope.length > 0 },
+					},
+					this.timers.now() + deadlineMs,
+				) ?? { kind: "existing", record: existing.record }
+			);
 		if (existing.kind === "unreadable")
 			return { kind: "refused", code: "record_unreadable", reason: RECORD_UNREADABLE_REASON };
 		const machine = this.machines.get(placement.machineId);
@@ -465,6 +541,8 @@ export class RemoteJobClient {
 			};
 		const lane = this.laneRefusal(machine.machineId, jobId);
 		if (lane) return { kind: "refused", code: lane.code, reason: lane.reason };
+		if (options.leader && !machine.facts?.accepts.leader)
+			return { kind: "refused", code: "jobs_disabled", reason: `${machine.name} cannot take leader turns.` };
 		let repo: JobOffer["repo"];
 		if (options.cwd) {
 			const identity = await resolveRepoIdentity(options.cwd);
@@ -478,14 +556,11 @@ export class RemoteJobClient {
 				repo = { repoKey: identity.repoKey, ...(identity.headSha ? { baseSha: identity.headSha } : {}) };
 			}
 		}
-		const deadlineMs = Math.max(
-			MIN_JOB_DEADLINE_MS,
-			Math.min(MAX_JOB_DEADLINE_MS, options.deadlineMs ?? DEFAULT_JOB_DEADLINE_MS),
-		);
 		const offer: JobOffer = {
 			jobId,
 			v: 1,
-			kind: "task",
+			kind: options.leader ? "leader" : "task",
+			...(options.leader ? { leader: options.leader } : {}),
 			label: boundedLine(options.label ?? dispatch.instructions, MAX_JOB_LABEL_CHARS),
 			instructions: dispatch.instructions,
 			envelope: { writes: false },
@@ -494,7 +569,10 @@ export class RemoteJobClient {
 			hops: [selfId],
 		};
 		const receiptOrigin = dispatchReceiptOrigin(dispatch);
-		const turnOrigin = dispatchTurnOrigin(dispatch);
+		// On the hub this is an external worker result. Only the executor holds a placed-job origin and its acknowledgement.
+		const turnOrigin: TurnOriginRecord | undefined = options.leader
+			? { ...LINKED_WORKER_RESULT_ORIGIN, ref: jobId }
+			: dispatchTurnOrigin(dispatch);
 		return {
 			kind: "offer",
 			machine,
@@ -518,9 +596,18 @@ export class RemoteJobClient {
 	 */
 	commitOffer(prepared: PreparedOffer): PlacementCommit {
 		if (prepared.kind === "existing") {
-			const binding = this.session.managedLaneBindings().get(prepared.record.laneId);
-			return prepared.record.attemptId && binding
-				? { kind: "placed", record: prepared.record, attemptId: prepared.record.attemptId, taskId: binding.taskId }
+			const state = this.store.placedState(prepared.record.executorId, prepared.record.jobId);
+			if (state.kind !== "valid")
+				return { kind: "refused", code: "record_unreadable", reason: RECORD_UNREADABLE_REASON };
+			const conflict = linkedReplayRefusal(
+				state.record,
+				prepared.record.offer,
+				prepared.record.createdAt + prepared.record.offer.deadlineMs,
+			);
+			if (conflict) return conflict;
+			const binding = this.session.managedLaneBindings().get(state.record.laneId);
+			return state.record.attemptId && binding
+				? { kind: "placed", record: state.record, attemptId: state.record.attemptId, taskId: binding.taskId }
 				: { kind: "attempt_unknown" };
 		}
 		const lane = this.laneRefusal(prepared.machine.machineId, prepared.jobId);
@@ -658,9 +745,14 @@ export class RemoteJobClient {
 	private writeLaneAndRecord(input: OfferWrite): LaneWrite {
 		const { machine, jobId, offer, state, deadlineMs, turn } = input;
 		// An unreadable record is not an absent one: the dispatch would replay a lane that may be live, and the write would overwrite it.
-		if (this.store.placedState(machine.machineId, jobId).kind === "unreadable")
+		const existing = this.store.placedState(machine.machineId, jobId);
+		if (existing.kind === "unreadable")
 			return { kind: "refused", code: "record_unreadable", reason: RECORD_UNREADABLE_REASON };
 		const now = this.timers.now();
+		if (existing.kind === "valid") {
+			const conflict = linkedReplayRefusal(existing.record, offer, now + deadlineMs);
+			if (conflict) return conflict;
+		}
 		const laneId = remoteJobLaneId(jobId);
 		const holdMs = loadLinkSettings(this.agentDir).offlineHoldMs;
 		this.session.recordManagedLane(
@@ -673,18 +765,24 @@ export class RemoteJobClient {
 					// below as refused (its dispatch is not repeated).
 					sequence: turn,
 					instructions: offer.instructions,
-					profileId: "remote-job",
+					profileId: offer.leader
+						? offer.leader.role === "leader"
+							? REMOTE_LEADER_PROFILE
+							: REMOTE_HELPER_PROFILE
+						: "remote-job",
 					provider: "link",
 					authorizationId: remoteJobAuthorization(machine.machineId),
 					authorizationKind: "profile-derived",
 					allowedTools: REMOTE_JOB_LANE_TOOLS,
 					writePaths: [],
+					...(offer.leader?.budgetUsd !== undefined ? { maxCostUsd: offer.leader.budgetUsd } : {}),
 					leaseTtlMs: deadlineMs + PLACER_GRACE_MS + holdMs + PLACER_GRACE_MS,
 				},
 			},
 			{
 				// The key the record is written under: a plan's stop finds this job through its lane when the record cannot be read.
 				...(input.placement ? { placement: input.placement } : {}),
+				...(offer.leader ? { delegationObjectiveId: offer.leader.objectiveId } : {}),
 				...(input.receiptOrigin ? { receiptOrigin: input.receiptOrigin } : {}),
 				...(input.turnOrigin ? { turnOrigin: input.turnOrigin } : {}),
 			},
@@ -730,6 +828,8 @@ export class RemoteJobClient {
 		// The record turned unreadable after the check above: it may belong to a live job, so its lane is left open.
 		if (created.kind !== "valid")
 			return { kind: "refused", code: "record_unreadable", reason: RECORD_UNREADABLE_REASON };
+		const conflict = linkedReplayRefusal(created.record, offer, now + deadlineMs);
+		if (conflict) return conflict;
 		harnessLog.info("placement", "a job was placed on a linked machine", { jobId, peer: machine.machineId });
 		journalJob(this.agentDir, { side: "placer", jobId, peer: machine.machineId, event: state });
 		this.start();
@@ -990,6 +1090,7 @@ export class RemoteJobClient {
 	/** Reports `terminal` on the job's managed lane, with what the executor reported it spent, whichever way the job ended. */
 	private recordEnd(record: PlacerJobRecord, terminal: NonNullable<ReturnType<typeof placedJobTerminal>>) {
 		const dispatchSequence = this.session.managedLaneBindings().get(record.laneId)?.dispatchSequence;
+		const receipt = record.outcome?.usage ?? neverStartedPlacedJobUsage(record);
 		return runtimeRetry(() =>
 			this.session.recordManagedLane(
 				{
@@ -1000,8 +1101,17 @@ export class RemoteJobClient {
 					summary: terminal.summary,
 					...(terminal.reasonCode ? { reasonCode: terminal.reasonCode } : {}),
 				},
-				// An outcome on record was paid for.
-				record.outcome?.usage ? { receipt: record.outcome.usage } : NO_MANAGED_LANE_HOST_FACTS,
+				// Executor outcomes and definitive admission refusals establish the cost evidence.
+				receipt || record.outcome?.leaderAction
+					? {
+							...(receipt ? { receipt } : {}),
+							...(record.offer.leader?.role === "leader" &&
+							terminal.status === "completed" &&
+							record.outcome?.leaderAction
+								? { leaderAction: record.outcome.leaderAction }
+								: {}),
+						}
+					: NO_MANAGED_LANE_HOST_FACTS,
 			),
 		);
 	}

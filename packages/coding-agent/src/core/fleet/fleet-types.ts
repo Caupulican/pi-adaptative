@@ -18,6 +18,10 @@ import type { PlanNodeDemand } from "../plan/plan-graph.ts";
 import type { RemoteBackendPort } from "./remote-admit.ts";
 
 export type WeightClass = "probe" | "read" | "write" | "heavy";
+/** The session scopes this key through the same worker command identity as direct starts. */
+export function fleetWorkerReplayKey(idempotencyKey: string): string {
+	return `fleet:${idempotencyKey}`;
+}
 export type ExecutionBackend = "in_process_lane" | "child_process" | "remote";
 export type FleetWaitReason =
 	| "provider_room"
@@ -279,7 +283,7 @@ export interface FleetScheduler {
 	stop(): void;
 	resume(): void;
 	room(query: RoomQuery): RoomSnapshot;
-	/** Fires when `runnableNow` crosses zero, doubles or halves; coalesced per microtask. */
+	/** Fires when execution room crosses zero, doubles or halves, or the ready window crosses zero, coalesced per microtask. */
 	subscribeRoom(query: RoomQuery, onChange: (snapshot: RoomSnapshot) => void): () => void;
 	/** A DRR subtree flow. */
 	openShare(spec: ShareSpec): void;

@@ -89,6 +89,8 @@ export interface WorkerMailTurn {
 export interface WorkerMailPort {
 	/** The metered spend bots answering in sessions of their own made for a goal's mail. */
 	goalSpentUsd(objectiveId: string): number;
+	/** Owning ledger only. Stable immutable identity until its goal spend changes; never persisted as a revision. */
+	goalSpendRevision?(): object;
 	/**
 	 * Told, before the messages can be marked delivered, when a worker's attempt reads mailbox messages into its turn.
 	 * Absent on a host that runs only part of its parent's work: such a host reads no message another turn would read.
@@ -205,6 +207,7 @@ export interface WorkerMailLedgerDeps {
 export class WorkerMailLedger implements WorkerMailPort {
 	private readonly deps: WorkerMailLedgerDeps;
 	private loaded: { readonly sessionId: string; writable: boolean; state: WorkerMailState } | undefined;
+	private spendIdentity: object | undefined;
 	private readonly listeners = new Set<() => void>();
 	/** The replies being handed on in this process (`replyHanded` to `replyLeft`): kept before the mailbox holds them. */
 	private readonly handing = new Set<string>();
@@ -232,6 +235,13 @@ export class WorkerMailLedger implements WorkerMailPort {
 	/** The metered spend bots answering in sessions of their own made for the goal's mail. */
 	goalSpentUsd(objectiveId: string): number {
 		return this.state().goalSpentUsd[objectiveId] ?? 0;
+	}
+
+	/** The single writer replaces spend maps, so unchanged reads and reply traffic retain this identity. */
+	goalSpendRevision(): object {
+		const spent = this.state().goalSpentUsd;
+		if (this.spendIdentity !== spent) this.spendIdentity = Object.freeze(spent);
+		return this.spendIdentity;
 	}
 
 	/**
@@ -295,13 +305,15 @@ export class WorkerMailLedger implements WorkerMailPort {
 	 * is `known` to the session's store.
 	 */
 	retainGoals(open: ReadonlySet<string>, known: ReadonlySet<string>): void {
-		this.change((state) => ({
-			...state,
-			mails: state.mails.filter((mail) => (mail.end ? known.has(mail.objectiveId) : open.has(mail.objectiveId))),
-			goalSpentUsd: Object.fromEntries(
-				Object.entries(state.goalSpentUsd).filter(([objectiveId]) => known.has(objectiveId)),
-			),
-		}));
+		this.change((state) => {
+			const entries = Object.entries(state.goalSpentUsd);
+			const kept = entries.filter(([objectiveId]) => known.has(objectiveId));
+			return {
+				...state,
+				mails: state.mails.filter((mail) => (mail.end ? known.has(mail.objectiveId) : open.has(mail.objectiveId))),
+				goalSpentUsd: kept.length === entries.length ? state.goalSpentUsd : Object.fromEntries(kept),
+			};
+		});
 	}
 
 	/**

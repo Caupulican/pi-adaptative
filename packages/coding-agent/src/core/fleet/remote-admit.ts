@@ -3,8 +3,10 @@
  * room and the job placement's commit.
  */
 
+import { WORK_TREE_CAPACITY_EXHAUSTED, WorkTreeCapacityError } from "../orchestration/work-tree-capacity.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
 import type { AdmitDecision, FleetDispatch, FleetRefusal, WeightClass } from "./fleet-types.ts";
+import { refusalForSkip } from "./local-admit.ts";
 
 export type RemoteRefusalCode =
 	| "unlinked"
@@ -15,6 +17,8 @@ export type RemoteRefusalCode =
 	| "too_long"
 	| "secret"
 	| "project_missing"
+	/** The placement key already binds different leadership work or a wider active limit. */
+	| "placement_conflict"
 	/** The job's durable lane was dispatched to another machine: this machine cannot take that lane (a guard; the job id names the machine). */
 	| "lane_bound_elsewhere"
 	/** The job's lane ended while its offer was being written: nothing is recorded or sent for it here. */
@@ -80,6 +84,7 @@ export function remoteRefusal(code: RemoteRefusalCode, detail: string, now: numb
 		case "too_long":
 		case "secret":
 		case "record_unreadable":
+		case "placement_conflict":
 			return { kind: "refused", reason: "preflight", blocker: "preflight_failed", detail };
 		case "jobs_disabled":
 		case "no_facts":
@@ -130,7 +135,13 @@ export function decideRemoteAdmit(input: {
 			retryAtBasis: "backoff",
 			detail: `machine:${machineId} has no free slot`,
 		};
-	const commit = port.commit(dispatch, machineId);
+	let commit: RemoteCommit;
+	try {
+		commit = port.commit(dispatch, machineId);
+	} catch (error) {
+		if (error instanceof WorkTreeCapacityError) return refusalForSkip(WORK_TREE_CAPACITY_EXHAUSTED);
+		throw error;
+	}
 	if (commit.kind === "not_prepared")
 		return {
 			kind: "refused",

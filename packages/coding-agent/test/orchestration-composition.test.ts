@@ -392,6 +392,7 @@ it("keeps a verifier reservation after a refused batch member and counts each cu
 			objectiveOf: () => undefined,
 			directStarts: () => 0,
 			freeQueueSlots: 1,
+			treeHeadroom: () => Infinity,
 		},
 	);
 	expect(result).toBe("worker_dispatch_queue_full");

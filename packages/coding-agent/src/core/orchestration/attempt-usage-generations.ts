@@ -10,6 +10,7 @@ import {
 	reconcileAttemptUsage,
 	validateAttemptUsageSnapshot,
 } from "./attempt-usage.ts";
+import { dispatchIdentifier, positiveSafeInteger } from "./codec-primitives.ts";
 import {
 	type AppendOrchestrationEventInput,
 	type AttemptLease,
@@ -17,9 +18,17 @@ import {
 	type OrchestrationEvent,
 	toJsonObject,
 } from "./contracts.ts";
+import { exactRecord } from "./task-runtime-projection.ts";
 import type { AttemptUsageReceipt } from "./task-runtime-state.ts";
 
 export type AttemptUsageGenerationIdentity = Pick<AttemptLease, "leaseId" | "fencingToken">;
+
+/** The durable identity shared by a usage receipt and its worker generation. */
+export function usageGenerationIdentityFromValue(value: unknown, label: string): AttemptUsageGenerationIdentity {
+	const identity = exactRecord(value, label, ["leaseId", "fencingToken"]);
+	const fencingToken = positiveSafeInteger(identity.fencingToken, `${label}.fencingToken`);
+	return { leaseId: dispatchIdentifier(identity.leaseId, `${label}.leaseId`), fencingToken };
+}
 
 export interface AttemptUsageGeneration {
 	readonly fencingToken: number;
@@ -136,7 +145,8 @@ export function recordAttemptGenerationUsage(
 	usage: AttemptUsageSnapshot,
 ): AttemptUsageAccounting {
 	const { generation, reported, delta } = resolveGenerationDelta(accounting, identity, usage);
-	if (Object.values(delta).every((value) => value === 0)) return accounting;
+	if (Object.values(delta).every((value) => value === 0) && sameAttemptUsage(generation.reported, reported))
+		return accounting;
 	const generations = { ...accounting.generations, [identity.leaseId]: { ...generation, reported } };
 	return { total: totalAttemptGenerationUsage(generations), generations };
 }
@@ -163,6 +173,11 @@ export function projectAttemptUsageEvent(
 		accounting = recordAttemptGenerationUsage(previous, identity, decode(event.payload.usage, "usage report"));
 	}
 	const usage = attemptUsageIncrease(accounting.total, previous?.total ?? EMPTY_ATTEMPT_USAGE);
+	if (event.payload.receiptOwner !== undefined && event.payload.receiptOwner !== "managed-worker")
+		throw new Error("Unknown attempt usage receipt owner.");
+	// Managed external receipts keep their existing session report identity. Their charge must not
+	// also enter the native worker outbox, including when historical events are replayed.
+	if (event.payload.receiptOwner === "managed-worker") return { accounting };
 	if (!hasBillableAttemptUsageIncrease(usage)) return { accounting };
 	return { accounting, charge: { kind: previous ? "increase" : "baseline", usage, recordedAt: event.occurredAt } };
 }
@@ -179,21 +194,29 @@ export function attemptUsageRecordedEvent(
 	attemptId: string,
 	identity: AttemptUsageGenerationIdentity,
 	reported: AttemptUsageSnapshot,
-	options?: { final?: boolean },
+	options?: { final?: boolean; receiptOwner?: "managed-worker" },
 ): AppendOrchestrationEventInput | undefined {
-	const { delta } = resolveGenerationDelta(accounting, identity, reported);
+	const { generation, delta } = resolveGenerationDelta(accounting, identity, reported);
 	const metered = isMeteredDelta(delta);
-	if (!metered && !(options?.final && delta.activeWallClockMs > 0)) return undefined;
+	const learnedReceipt =
+		options?.receiptOwner === "managed-worker" && !sameAttemptUsage(generation.reported, reported);
+	if (!metered && !learnedReceipt && !(options?.final && delta.activeWallClockMs > 0)) return undefined;
 	const digest = meteredAttemptUsageDigest(reported);
-	const idempotencyKey = metered
-		? `attempt-usage-recorded:${attemptId}:${identity.fencingToken}:${digest}`
-		: `attempt-usage-recorded:${attemptId}:${identity.fencingToken}:final:${digest}:${Math.trunc(reported.activeWallClockMs)}`;
+	const idempotencyKey =
+		metered || learnedReceipt
+			? `attempt-usage-recorded:${attemptId}:${identity.fencingToken}:${digest}`
+			: `attempt-usage-recorded:${attemptId}:${identity.fencingToken}:final:${digest}:${Math.trunc(reported.activeWallClockMs)}`;
 	return {
 		type: "attempt.usage_recorded",
 		aggregateId: attemptId,
 		actor: "runtime",
 		idempotencyKey,
-		payload: toJsonObject({ attemptId, ...identity, usage: reported }),
+		payload: toJsonObject({
+			attemptId,
+			...identity,
+			usage: reported,
+			...(options?.receiptOwner ? { receiptOwner: options.receiptOwner } : {}),
+		}),
 	};
 }
 

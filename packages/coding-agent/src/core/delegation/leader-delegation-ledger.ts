@@ -12,19 +12,24 @@ import {
 	isLeaderDelegationObjectiveId,
 	LEADER_DELEGATION_OBJECTIVE_PREFIX,
 } from "../orchestration/delegation-ledger.ts";
+import { linkedTurnRole } from "../orchestration/linked-placement.ts";
 import type { AttemptRuntimeState, DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { boundedText } from "../util/bounded-line.ts";
+import { deepFreeze } from "../util/deep-freeze.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type DelegationHop,
+	LEAD_LIMITS,
 	LEADER_CAPABILITIES,
 	LEADER_MAX_DEPTH_CEILING,
 	type LeaderCapability,
 	type LeaderEnvelope,
 	type LeadRequest,
+	LOCAL_MACHINE_ID,
 	leadRequestFrom,
 } from "./leader-delegation.ts";
+import { assertLinkedBrief } from "./linked-leader.ts";
 import { storedOutcomeFromValue } from "./worker-outcome-codec.ts";
 import { isOutcomeFromNewerBuild, type Outcome } from "./worker-outcome-contract.ts";
 
@@ -40,12 +45,10 @@ const UPDATE_EVIDENCE_PREFIX = "delegation-update-";
 /** One per question the leader put in the middle of its goal (`ask_root`); a build that predates it ignores the entry. */
 const ASK_EVIDENCE_PREFIX = "delegation-ask-";
 const ASK_DELIVERED_PREFIX = "delegation-question-delivered-";
-/** The most updates one delegation keeps; a leader needing more is better given a new goal. */
-export const MAX_DELEGATION_UPDATES = 32;
+const RESUME_EVIDENCE_PREFIX = "delegation-resume-";
 /** The most mid-goal questions one delegation keeps; past it the leader asks in its report. */
 const MAX_DELEGATION_ASKS = 32;
-
-export const MAX_DELEGATION_UPDATE_CHARS = 2000;
+export class DelegationQuestionLimitError extends Error {}
 
 function askDeliveredEvidenceId(askId: string): string {
 	return `${ASK_DELIVERED_PREFIX}${strictCanonicalDigest(askId)}`;
@@ -90,6 +93,8 @@ export interface DelegationRecord {
 	 */
 	readonly filedByObjective: boolean;
 	readonly updates: readonly string[];
+	/** A resume starts a fresh linked turn even when the goal's words did not change. */
+	readonly lastResumeId?: string;
 	/** When each mid-goal question (`ask_root`) reached its addressee, oldest first: the goal waits for a later leader turn. */
 	readonly askedAt: readonly string[];
 	readonly outcome?: Outcome;
@@ -103,9 +108,16 @@ export function isOpenDelegation(record: DelegationRecord): boolean {
 	return record.state !== "closed";
 }
 
+/** Only the current hop owns this goal. A child never inherits the parent's placement. */
+export function linkedLeaderMachine(record: Pick<DelegationRecord, "charter">): string | undefined {
+	const machine = record.charter.envelope.chain.at(-1)?.machineId;
+	return machine === LOCAL_MACHINE_ID ? undefined : machine;
+}
+
 /** The runtime calls the ledger makes; the root session's durable task runtime satisfies it. */
 export type LeaderLedgerRuntime = Pick<
 	DurableTaskRuntime,
+	| "workTreeHeadroom"
 	| "getSnapshot"
 	| "createObjective"
 	| "recordObjectiveEvidence"
@@ -204,62 +216,79 @@ function closeReasonFrom(value: unknown): DelegationCloseReason | undefined {
 		: undefined;
 }
 
+const delegationRecords = new WeakMap<TaskRuntimeProjection["objectives"][string], DelegationRecord>();
+/** Single-record lookups on placement and replay do not rebuild or sort the other goals. */
+function readDelegation(snapshot: TaskRuntimeProjection, objectiveId: string): DelegationRecord | undefined {
+	const state = snapshot.objectives[objectiveId];
+	if (!state || !objectiveId.startsWith(DELEGATION_OBJECTIVE_PREFIX)) return undefined;
+	const prior = Object.isFrozen(state) ? delegationRecords.get(state) : undefined;
+	if (prior) return prior;
+	const evidence = new Map(state.evidence.map((entry) => [entry.evidenceId, entry]));
+	const charter = charterFrom(evidence.get(CHARTER_EVIDENCE)?.metadata);
+	if (!charter) return undefined;
+	const dispatch = evidence.get(DISPATCH_EVIDENCE)?.metadata;
+	const closing = evidence.get(OUTCOME_EVIDENCE);
+	let outcome: Outcome | undefined;
+	if (closing?.metadata !== undefined) {
+		try {
+			const stored = storedOutcomeFromValue(closing.metadata.outcome, `${objectiveId}.outcome`);
+			if (!isOutcomeFromNewerBuild(stored)) outcome = stored;
+		} catch {
+			outcome = undefined;
+		}
+	}
+	const updates: string[] = [];
+	const askedAt: string[] = [];
+	let lastResumeId: string | undefined;
+	for (const entry of state.evidence) {
+		if (entry.evidenceId.startsWith(UPDATE_EVIDENCE_PREFIX))
+			updates.push(typeof entry.metadata?.text === "string" ? entry.metadata.text : entry.summary);
+		else if (entry.evidenceId.startsWith(RESUME_EVIDENCE_PREFIX)) lastResumeId = entry.evidenceId;
+		else if (entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX)) {
+			if (entry.metadata?.pending !== true) askedAt.push(entry.createdAt);
+			else if (typeof entry.metadata.askId === "string") {
+				const delivered = evidence.get(askDeliveredEvidenceId(entry.metadata.askId));
+				if (delivered) askedAt.push(delivered.createdAt);
+			}
+		}
+	}
+	askedAt.sort();
+	const status = state.objective.status;
+	const closedObjective = status === "completed" || status === "cancelled";
+	const closeReason = closeReasonFrom(closing?.metadata?.closeReason);
+	const record: DelegationRecord = {
+		objectiveId,
+		title: state.objective.title,
+		objectiveStatus: status,
+		state:
+			closing || closedObjective
+				? "closed"
+				: status === "paused"
+					? "paused"
+					: typeof dispatch?.dispatchedAt === "string"
+						? "running"
+						: "queued",
+		charter,
+		...(typeof dispatch?.dispatchedAt === "string" ? { dispatchedAt: dispatch.dispatchedAt } : {}),
+		filedByObjective: dispatch?.filing === DISPATCH_FILING_BY_OBJECTIVE,
+		updates,
+		...(lastResumeId ? { lastResumeId } : {}),
+		askedAt,
+		...(outcome ? { outcome } : {}),
+		outcomeDeliveredToParent: evidence.has(DELIVERED_TO_PARENT_EVIDENCE),
+		...(closeReason ? { closeReason } : {}),
+		...(closing ? { closedAt: closing.createdAt } : {}),
+	};
+	if (Object.isFrozen(state)) delegationRecords.set(state, deepFreeze(record));
+	return record;
+}
+
 /** Every delegation this build can read, oldest first. */
 export function readDelegations(snapshot: TaskRuntimeProjection): DelegationRecord[] {
 	const records: DelegationRecord[] = [];
-	for (const [objectiveId, state] of Object.entries(snapshot.objectives)) {
-		if (!objectiveId.startsWith(DELEGATION_OBJECTIVE_PREFIX)) continue;
-		const evidence = new Map(state.evidence.map((entry) => [entry.evidenceId, entry]));
-		const charter = charterFrom(evidence.get(CHARTER_EVIDENCE)?.metadata);
-		if (!charter) continue;
-		const dispatch = evidence.get(DISPATCH_EVIDENCE)?.metadata;
-		const closing = evidence.get(OUTCOME_EVIDENCE);
-		let outcome: Outcome | undefined;
-		if (closing?.metadata !== undefined) {
-			try {
-				const stored = storedOutcomeFromValue(closing.metadata.outcome, `${objectiveId}.outcome`);
-				if (!isOutcomeFromNewerBuild(stored)) outcome = stored;
-			} catch {
-				outcome = undefined;
-			}
-		}
-		const updates = state.evidence
-			.filter((entry) => entry.evidenceId.startsWith(UPDATE_EVIDENCE_PREFIX))
-			.map((entry) => (typeof entry.metadata?.text === "string" ? entry.metadata.text : entry.summary));
-		const askedAt = state.evidence
-			.filter((entry) => entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX))
-			.flatMap((entry) => {
-				if (entry.metadata?.pending !== true) return [entry.createdAt];
-				if (typeof entry.metadata.askId !== "string") return [];
-				const delivered = evidence.get(askDeliveredEvidenceId(entry.metadata.askId));
-				return delivered ? [delivered.createdAt] : [];
-			})
-			.sort();
-		const status = state.objective.status;
-		const closedObjective = status === "completed" || status === "cancelled";
-		const closeReason = closeReasonFrom(closing?.metadata?.closeReason);
-		records.push({
-			objectiveId,
-			title: state.objective.title,
-			objectiveStatus: status,
-			state:
-				closing || closedObjective
-					? "closed"
-					: status === "paused"
-						? "paused"
-						: typeof dispatch?.dispatchedAt === "string"
-							? "running"
-							: "queued",
-			charter,
-			...(typeof dispatch?.dispatchedAt === "string" ? { dispatchedAt: dispatch.dispatchedAt } : {}),
-			filedByObjective: dispatch?.filing === DISPATCH_FILING_BY_OBJECTIVE,
-			updates,
-			askedAt,
-			...(outcome ? { outcome } : {}),
-			outcomeDeliveredToParent: evidence.has(DELIVERED_TO_PARENT_EVIDENCE),
-			...(closeReason ? { closeReason } : {}),
-			...(closing ? { closedAt: closing.createdAt } : {}),
-		});
+	for (const objectiveId of Object.keys(snapshot.objectives)) {
+		const record = readDelegation(snapshot, objectiveId);
+		if (record) records.push(record);
 	}
 	return records.sort((left, right) => left.charter.createdAt.localeCompare(right.charter.createdAt));
 }
@@ -308,6 +337,13 @@ export function turnBelongsToDelegation(input: {
 	readonly bots: () => readonly { readonly agentId: string; readonly createdBy?: string }[];
 }): boolean {
 	const { record, attempt } = input;
+	const machineId = linkedLeaderMachine(record);
+	if (machineId !== undefined)
+		return (
+			record.filedByObjective &&
+			filedObjectiveOf(input.snapshot, attempt) === record.objectiveId &&
+			linkedTurnRole(attempt.dispatch, machineId) !== undefined
+		);
 	if (attempt.agentId === undefined) return false;
 	if (record.filedByObjective) return filedObjectiveOf(input.snapshot, attempt) === record.objectiveId;
 	if (!record.dispatchedAt || attempt.createdAt < record.dispatchedAt) return false;
@@ -324,23 +360,27 @@ export function splitTurnsByLeader(
 	aliasOf: (agentId: string) => string | undefined,
 	leader: string,
 ): { readonly leaderTurns: AttemptRuntimeState[]; readonly ownedTurns: AttemptRuntimeState[] } {
-	const aliasOfTurn = (turn: AttemptRuntimeState) => (turn.agentId === undefined ? undefined : aliasOf(turn.agentId));
-	return {
-		leaderTurns: turns.filter((turn) => aliasOfTurn(turn) === leader),
-		ownedTurns: turns.filter((turn) => {
-			const alias = aliasOfTurn(turn);
-			return alias !== undefined && alias !== leader;
-		}),
-	};
+	const leaderTurns: AttemptRuntimeState[] = [];
+	const ownedTurns: AttemptRuntimeState[] = [];
+	for (const turn of turns) {
+		const role = turn.agentId === undefined ? linkedTurnRole(turn.dispatch) : undefined;
+		const alias = turn.agentId === undefined ? undefined : aliasOf(turn.agentId);
+		if (role === "leader" || alias === leader) leaderTurns.push(turn);
+		else if (role === "helper" || alias !== undefined) ownedTurns.push(turn);
+	}
+	return { leaderTurns, ownedTurns };
 }
 
 /** The earliest deadline among the running delegations, in epoch milliseconds; undefined when none has one. */
 export function earliestDeadlineMs(records: readonly DelegationRecord[]): number | undefined {
-	return records
-		.filter((record) => record.state === "running" && record.charter.envelope.deadlineAt !== undefined)
-		.map((record) => Date.parse(record.charter.envelope.deadlineAt as string))
-		.filter((at) => Number.isFinite(at))
-		.sort((left, right) => left - right)[0];
+	let earliest = Infinity;
+	for (const record of records) {
+		const deadline = record.charter.envelope.deadlineAt;
+		if (record.state !== "running" || deadline === undefined) continue;
+		const at = Date.parse(deadline);
+		if (at < earliest) earliest = at;
+	}
+	return Number.isFinite(earliest) ? earliest : undefined;
 }
 
 function goalTitle(goal: string): string {
@@ -362,7 +402,7 @@ export class LeaderDelegationLedger {
 	}
 
 	get(objectiveId: string): DelegationRecord | undefined {
-		return this.list().find((record) => record.objectiveId === objectiveId);
+		return readDelegation(this.runtime().getSnapshot(), objectiveId);
 	}
 
 	/** A new delegation id; the charter's hop needs it before the record exists. */
@@ -375,6 +415,7 @@ export class LeaderDelegationLedger {
 	}
 
 	open(objectiveId: string, charter: LeaderCharter): DelegationRecord {
+		if (linkedLeaderMachine({ charter })) assertLinkedBrief(charter.lead, []);
 		const runtime = this.runtime();
 		runtime.createObjective({
 			objectiveId,
@@ -411,13 +452,23 @@ export class LeaderDelegationLedger {
 	}
 
 	recordUpdate(objectiveId: string, text: string, idempotencyKey?: string): void {
+		const bounded = boundedText(text.trim(), LEAD_LIMITS.updateChars);
 		const evidenceId =
 			idempotencyKey === undefined ? undefined : `${UPDATE_EVIDENCE_PREFIX}${strictCanonicalDigest(idempotencyKey)}`;
-		if (evidenceId && this.hasEvidence(objectiveId, evidenceId)) return;
+		if (evidenceId) {
+			const prior = this.runtime()
+				.getSnapshot()
+				.objectives[objectiveId]?.evidence.find((item) => item.evidenceId === evidenceId);
+			if (prior) {
+				if (prior.metadata?.text !== bounded)
+					throw new Error("That goal update was already recorded with different words.");
+				return;
+			}
+		}
 		const record = this.require(objectiveId);
-		if (record.updates.length >= MAX_DELEGATION_UPDATES)
-			throw new Error(`This goal already has ${MAX_DELEGATION_UPDATES} updates; cancel it and lead a new one.`);
-		const bounded = boundedText(text.trim(), MAX_DELEGATION_UPDATE_CHARS);
+		if (record.updates.length >= LEAD_LIMITS.updates)
+			throw new Error(`This goal already has ${LEAD_LIMITS.updates} updates. Cancel it and lead a new one.`);
+		if (linkedLeaderMachine(record)) assertLinkedBrief(record.charter.lead, record.updates, text);
 		this.runtime().recordObjectiveEvidence(objectiveId, {
 			evidenceId: evidenceId ?? `${UPDATE_EVIDENCE_PREFIX}${record.updates.length + 1}`,
 			kind: "observation",
@@ -466,7 +517,7 @@ export class LeaderDelegationLedger {
 				.objectives[objectiveId]?.evidence.filter((entry) => entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX))
 				.length ?? 0;
 		if (count >= MAX_DELEGATION_ASKS)
-			throw new Error(
+			throw new DelegationQuestionLimitError(
 				`This goal already asked ${MAX_DELEGATION_ASKS} questions; end your turn with the question in your report instead.`,
 			);
 		return count;
@@ -489,6 +540,10 @@ export class LeaderDelegationLedger {
 					this.markAskDelivered(objectiveId, askId);
 			}
 		}
+	}
+
+	askDelivered(objectiveId: string, askId: string): boolean {
+		return this.hasEvidence(objectiveId, askDeliveredEvidenceId(askId));
 	}
 
 	markAskDelivered(objectiveId: string, askId: string): void {
@@ -514,13 +569,13 @@ export class LeaderDelegationLedger {
 	}
 
 	hasResume(objectiveId: string, idempotencyKey: string): boolean {
-		return this.hasEvidence(objectiveId, `delegation-resume-${strictCanonicalDigest(idempotencyKey)}`);
+		return this.hasEvidence(objectiveId, `${RESUME_EVIDENCE_PREFIX}${strictCanonicalDigest(idempotencyKey)}`);
 	}
 
 	resume(objectiveId: string, idempotencyKey?: string): void {
 		if (idempotencyKey !== undefined && !this.hasResume(objectiveId, idempotencyKey)) {
 			this.runtime().recordObjectiveEvidence(objectiveId, {
-				evidenceId: `delegation-resume-${strictCanonicalDigest(idempotencyKey)}`,
+				evidenceId: `${RESUME_EVIDENCE_PREFIX}${strictCanonicalDigest(idempotencyKey)}`,
 				kind: "observation",
 				summary: "The orchestrator requested resuming the goal.",
 				artifactIds: [],

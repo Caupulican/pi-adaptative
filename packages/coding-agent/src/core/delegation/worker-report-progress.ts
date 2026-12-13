@@ -134,3 +134,17 @@ export function parseWorkerReportProgress(value: unknown, label: string): Worker
 		...(snag === undefined ? {} : { snag }),
 	};
 }
+
+/** Both claim and durable-result readers preserve their boundary's error type for optional progress. */
+export function optionalWorkerReportProgress(
+	value: unknown,
+	label: string,
+	invalid: (message: string) => Error,
+): WorkerReportProgress | undefined {
+	if (value === undefined) return undefined;
+	try {
+		return parseWorkerReportProgress(value, label);
+	} catch (error) {
+		throw invalid(error instanceof Error ? error.message : String(error));
+	}
+}

@@ -23,8 +23,12 @@ import {
 } from "../extensions/managed-lane-records.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { parseKnowledgeGrantReferences } from "../memory/knowledge-grant.ts";
-import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
-import type { ExecutionGrant } from "../orchestration/contracts.ts";
+import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
+import { EMPTY_ATTEMPT_USAGE, validateProviderUsage } from "../orchestration/attempt-usage.ts";
+import { type ExecutionGrant, objectiveTakesNewWork } from "../orchestration/contracts.ts";
+import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
+import { type LeaderAction, parseLeaderAction } from "../orchestration/leader-action.ts";
+import { linkedMachineId, linkedTurnRole, remoteLeaderRole } from "../orchestration/linked-placement.ts";
 import {
 	type AttemptRuntimeState,
 	attemptAwaitingLease,
@@ -270,6 +274,21 @@ export class ManagedLaneController {
 			let runtimeLease: RuntimeWorkLease | undefined;
 			// The delegated lanes' grant parser: a malformed or oversized claim is refused before any durable state.
 			const knowledgeReferences = parseKnowledgeGrantReferences(event.dispatch.knowledgeReferences ?? []);
+			const delegationObjectiveId = host.delegationObjectiveId;
+			if (
+				delegationObjectiveId !== undefined &&
+				(remoteLeaderRole(event.dispatch.profileId) === undefined ||
+					event.dispatch.provider !== "link" ||
+					!linkedMachineId(event.dispatch.authorizationId) ||
+					event.dispatch.writePaths.length !== 0 ||
+					knowledgeReferences.length !== 0 ||
+					host.placement === undefined ||
+					host.turnOrigin?.thirdParty !== true ||
+					event.goalId !== undefined)
+			)
+				throw new Error("Managed leader dispatch requires a read-only placed turn with third-party origin.");
+			if (delegationObjectiveId === undefined && remoteLeaderRole(event.dispatch.profileId) !== undefined)
+				throw new Error("Managed leader dispatch requires its host-owned delegation objective.");
 			// A placed job's lane carries its dispatch's origin (a runtime start, not the run in progress); any other lane the run's.
 			const runOrigin = host.placement ? host.turnOrigin : this.deps.getRunTurnOrigin?.();
 			try {
@@ -285,6 +304,7 @@ export class ManagedLaneController {
 						compileGrant: (target) => this.compileGrant(target, event.laneId, event.dispatch),
 						role: "implementer",
 						riskBudget: { maxAttempts: 1, maxWallClockMs: event.dispatch.leaseTtlMs },
+						...(delegationObjectiveId !== undefined ? { delegationObjectiveId } : {}),
 						...(event.goalId ? { goalId: event.goalId } : {}),
 						...(event.worktreeLaneKey ? { worktreeLaneKey: event.worktreeLaneKey } : {}),
 						...(event.worktreeLaneKey && event.worktreeLanePath
@@ -321,12 +341,20 @@ export class ManagedLaneController {
 							});
 						}
 						runtimeLease.assertCurrent();
+						if (delegationObjectiveId !== undefined) return {};
 						const goal = this.deps.getGoalStateSnapshot();
 						return goal && Array.isArray(goal.requirements) && (!event.goalId || goal.goalId === event.goalId)
 							? { goal }
 							: {};
 					},
 				);
+				// Register the actual execution fence while live so a paid receipt can still reach this
+				// objective after cancellation. A replay preserves the existing generation and its counters.
+				if (linkedTurnRole(prepared.attempt.dispatch) && isLeasedOrRunningAttemptStatus(prepared.attempt.status))
+					this.lifecycle.ledger.runtime.beginAttemptUsage(
+						prepared.handle,
+						prepared.attempt.usageAccounting ? undefined : EMPTY_ATTEMPT_USAGE,
+					);
 				if (!prepared.created) return undefined;
 				this.watchProtectedPaths(event.laneId, event.worktreeLanePath);
 				this.ensureRegistration(event.laneId);
@@ -388,7 +416,7 @@ export class ManagedLaneController {
 		// executor delivered after the placer ended the lane at its deadline or offline hold, or after its lease ran out) is still
 		// what the job spent: it is charged once, under the report id the lane's own terminal would have used.
 		if (!NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) {
-			if (host.receipt) this.chargeReceipt(`managed-worker:${attempt.attemptId}`, validUsageReceipt(host.receipt));
+			if (host.receipt) this.chargeAttemptReceipt(attempt, validUsageReceipt(host.receipt));
 			return undefined;
 		}
 		if (!handle && attemptAwaitingLease(attempt) && resolveManagedLaneTerminalStatus(event.status) === "canceled")
@@ -398,9 +426,27 @@ export class ManagedLaneController {
 		let usage: Usage | undefined;
 		let receipt: UsageReceipt | undefined;
 		const resolvedStatus = resolveManagedLaneTerminalStatus(event.status);
+		let leaderAction: LeaderAction | undefined;
 		let usageReportId: string | undefined;
 		let claim: WorkerClaim;
 		try {
+			if (host.leaderAction !== undefined) {
+				const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
+				const objectiveId = snapshot.tasks[attempt.taskId]?.task.objectiveId;
+				const parsed = parseLeaderAction(host.leaderAction);
+				if (
+					!parsed ||
+					resolvedStatus !== "succeeded" ||
+					linkedTurnRole(attempt.dispatch) !== "leader" ||
+					attempt.grant?.writePaths.length !== 0 ||
+					objectiveId === undefined ||
+					!isLeaderDelegationObjectiveId(objectiveId) ||
+					conversationTurnOrigin(snapshot, attempt)?.thirdParty !== true
+				)
+					throw new Error("Managed leader action requires a successful, authorized remote leader turn.");
+				// Usage from work already done still belongs to this turn. A paused or closed goal admits no new action.
+				if (objectiveTakesNewWork(snapshot.objectives[objectiveId]?.objective)) leaderAction = parsed;
+			}
 			usage = event.usage ? validateProviderUsage(event.usage, "managed lane usage") : undefined;
 			// A lane's own usage claim and its placer's receipt are two accounts of one spend: both at once is a broken report.
 			if (usage && host.receipt)
@@ -470,12 +516,13 @@ export class ManagedLaneController {
 			if (usage && usageReportId) {
 				this.deps.addSpawnedUsage?.(usage, { label: "managed-worker", reportId: usageReportId });
 			}
-			if (receipt && usageReportId) this.chargeReceipt(usageReportId, receipt);
+			if (receipt && usageReportId) receipt = this.chargeAttemptReceipt(attempt, receipt);
 			if (!this.hasPersistedClaimForAttempt(claim)) this.deps.saveWorkerClaimSnapshot(claim);
 			const terminal = finalizeWorkerClaim(this.lifecycle, {
 				handle,
 				claim,
 				accepted: resolvedStatus === "succeeded" && claim.parentReviewRequired !== true,
+				...(leaderAction !== undefined ? { leaderAction } : {}),
 				cwd: this.deps.getCwd(),
 				// The receipt's fields are charged as received: an unknown one stays unknown.
 				...(usage
@@ -540,16 +587,44 @@ export class ManagedLaneController {
 			this.lifecycle.getManagedAttempt(charge.laneId)?.attemptId;
 		if (attemptId === undefined) return "unattributed";
 		const attempt = attempts[attemptId];
-		if (attempt && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return "running";
-		this.chargeReceipt(`managed-worker:${attemptId}`, validUsageReceipt(charge.receipt));
+		if (
+			!attempt ||
+			attempt.dispatch.logicalLaneId !== charge.laneId ||
+			(charge.placement && attempt.dispatch.placement?.idempotencyKey !== charge.placement.idempotencyKey)
+		)
+			return "unattributed";
+		if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return "running";
+		this.chargeAttemptReceipt(attempt, validUsageReceipt(charge.receipt));
 		return "charged";
 	}
 
-	/** Records a terminal's usage receipt once under its report id, and tells the session its usage grew when this recorded it. */
-	private chargeReceipt(reportId: string, receipt: UsageReceipt): void {
-		const session = this.deps.getSessionManager();
-		if (recordUsageReceipt(session, { reportId, label: "managed-worker", ...receipt }))
-			this.deps.emit?.({ type: "usage_updated" });
+	/** The session receipt and the objective share the admitted attempt's accounting identity. */
+	private chargeAttemptReceipt(attempt: AttemptRuntimeState, receipt: UsageReceipt): UsageReceipt {
+		const { recorded, receipt: received } = recordUsageReceipt(this.deps.getSessionManager(), {
+			reportId: `managed-worker:${attempt.attemptId}`,
+			label: "managed-worker",
+			...receipt,
+		});
+		if (recorded) this.deps.emit?.({ type: "usage_updated" });
+		if (linkedTurnRole(attempt.dispatch) && attempt.lease && attempt.usageAccounting) {
+			// An invoiced zero settles a hold even when the executor did not split its billing.
+			// An omitted amount, or a synthetic local terminal with no receipt, establishes nothing.
+			const meteredCostUsd = received.meteredCostUsd ?? (received.costUsd === 0 ? 0 : undefined);
+			const { leaseId, fencingToken } = attempt.lease;
+			const generation = attempt.usageAccounting.generations[leaseId];
+			if (!generation || generation.fencingToken !== fencingToken)
+				throw new Error("Linked receipt lost its admitted usage generation.");
+			this.lifecycle.ledger.runtime.recordAttemptUsage(
+				{ attemptId: attempt.attemptId, leaseId, fencingToken },
+				{
+					...generation.reported,
+					...(received.costUsd !== undefined ? { costUsd: received.costUsd } : {}),
+					...(meteredCostUsd !== undefined ? { meteredCostUsd } : {}),
+					...(received.totalTokens !== undefined ? { totalTokens: received.totalTokens } : {}),
+				},
+			);
+		}
+		return received;
 	}
 
 	/**
@@ -675,6 +750,8 @@ export class ManagedLaneController {
 		if (!compiled.ok) {
 			throw new Error(`Managed worker '${laneId}' execution grant was denied: ${compiled.reasonCodes.join(", ")}`);
 		}
+		if (remoteLeaderRole(dispatch.profileId) !== undefined && compiled.grant.writePaths.length !== 0)
+			throw new Error("Managed remote leaders and helpers require a read-only execution grant.");
 		return compiled.grant;
 	}
 }

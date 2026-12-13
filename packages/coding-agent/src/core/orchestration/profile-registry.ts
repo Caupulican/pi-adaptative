@@ -258,6 +258,11 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): voi
 	) {
 		throw new OrchestrationProfileError(`Profile '${profile.profileId}' delegationLimits are invalid.`);
 	}
+	if (
+		profile.reportsLeaderActions !== undefined &&
+		(profile.reportsLeaderActions !== true || profile.readOnly !== true)
+	)
+		throw new OrchestrationProfileError(`Profile '${profile.profileId}' leader reports require read-only authority.`);
 	if (profile.reportsProgress !== undefined && typeof profile.reportsProgress !== "boolean") {
 		throw new OrchestrationProfileError(`Profile '${profile.profileId}' reportsProgress is invalid.`);
 	}
@@ -356,6 +361,7 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 			"executionPolicy",
 			"delegationLimits",
 			"reportsProgress",
+			"reportsLeaderActions",
 			"budget",
 			"maxConcurrent",
 			"leaseTtlMs",
@@ -430,6 +436,7 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 		!isStringArray(value.toolNames) ||
 		(value.readOnly !== undefined && typeof value.readOnly !== "boolean") ||
 		(value.reportsProgress !== undefined && typeof value.reportsProgress !== "boolean") ||
+		(value.reportsLeaderActions !== undefined && (value.reportsLeaderActions !== true || value.readOnly !== true)) ||
 		(value.shellReadOnly !== undefined && typeof value.shellReadOnly !== "boolean") ||
 		(value.workspacePath !== undefined && typeof value.workspacePath !== "string") ||
 		(value.writePaths !== undefined && !isStringArray(value.writePaths, MAX_WORKER_AUTHORITY_PATH_LENGTH)) ||
@@ -490,6 +497,7 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 			: {}),
 		budget,
 		...(value.reportsProgress === true ? { reportsProgress: true } : {}),
+		...(value.reportsLeaderActions === true ? { reportsLeaderActions: true } : {}),
 		maxConcurrent: Number(value.maxConcurrent),
 		leaseTtlMs: Number(value.leaseTtlMs),
 		requireIndependentVerification: value.requireIndependentVerification,

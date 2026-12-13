@@ -1,4 +1,5 @@
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import { verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
 import {
@@ -35,11 +36,20 @@ export function finalizeWorkerClaim(lifecycle: WorkerLifecycle, input: FinalizeW
 	// Direct abort/error paths also pass here, so this boundary cannot rely on worker-runner
 	// normalization. Reject before lifecycle mutation, filesystem observation, or notification.
 	const snapshot = lifecycle.getTaskRuntimeSnapshot();
+	const attempt = snapshot.attempts[input.handle.attemptId];
+	const worker = attempt?.dispatch.executionContract?.worker;
+	const reportsLeaderActions =
+		attempt !== undefined &&
+		worker?.profile.reportsLeaderActions === true &&
+		worker.authority.writePaths.length === 0 &&
+		attempt.grant?.writePaths.length === 0 &&
+		conversationTurnOrigin(snapshot, attempt)?.thirdParty === true;
 	const task = snapshot.tasks[input.handle.taskId]?.task;
 	const subject = (task ? verificationSubjectAttempt(snapshot, task) : undefined) ?? reviewOf;
 	const claim = normalizeWorkerClaimForHost(resultInput.claim);
 	const result = createWorkerResultContract({
 		...resultInput,
+		...(reportsLeaderActions ? { reportsLeaderActions: true } : { reportsLeaderActions: undefined }),
 		verificationSubject: subject ? { taskId: subject.taskId, attemptId: subject.attemptId } : undefined,
 		...(reviewOf?.reviewedFiles ? { reviewedSubjectFiles: reviewOf.reviewedFiles } : {}),
 		...(reviewOf?.reviewedSubjectTaskIds ? { reviewedSubjectTaskIds: reviewOf.reviewedSubjectTaskIds } : {}),

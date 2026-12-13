@@ -21,7 +21,6 @@ import {
 	type TaskRuntimeState,
 } from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
-import type { Placement } from "../placement/placement-types.ts";
 import {
 	clipBytes,
 	type FindingPair,
@@ -68,15 +67,6 @@ export interface PlanDispatchEvidence {
 /** The host header every plan step's task starts with, so lanes and ledgers name plan members without the plan. */
 export function planDispatchHeader(planId: string, version: number, nodeId: string): string {
 	return `[plan ${planId} v${version} | node ${nodeId} | attempt 1]`;
-}
-
-/**
- * The base placement of a released step (X-18): local by default. `placementFor` (`plan-placement.ts`) chooses a linked
- * machine for a read-only step (a must-pin, a pin to a free candidate, or local room at zero) and replaces this base with
- * its own exit. A pinned step that stays local is recorded as `pin_kept_local`, so the trace shows the pin was considered.
- */
-export function decidePlacement(node: PlanNodeSpec): { readonly placement: Placement; readonly exit: string } {
-	return { placement: { kind: "local_worker" }, exit: node.pin ? "pin_kept_local" : "local_default" };
 }
 
 /** The most changed-file references one predecessor's input line names. */

@@ -235,7 +235,15 @@ export async function awayScheduledJob(world: HarnessWorld): Promise<void> {
 			);
 			expect(hubJobs.out.list()).toMatchObject([{ jobId, state: "terminal", outcome: { summary } }]);
 			world.timers.advance("bot-sessions", OWED_INBOX_SWEEP_MS);
-			await wait("the scheduled bot receives the remote result", completed.promise);
+			try {
+				await wait("the scheduled bot receives the remote result", completed.promise);
+			} catch (error) {
+				const job = hubJobs.out.list().find((item) => item.jobId === jobId);
+				throw new Error(
+					`Away job delivery failed. State ${job?.state}, applied ${job?.appliedAt ?? "no"}, lane ${job?.laneId}, warnings ${JSON.stringify(world.warnings.slice(-4))}`,
+					{ cause: error },
+				);
+			}
 			expect(hubJobs.out.list()[0]?.appliedAt).toEqual(expect.any(Number));
 			const status = await phone(3, "status");
 			expect(status).toContain(summary);

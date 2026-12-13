@@ -4,6 +4,7 @@ import type { AttemptUsageSnapshot } from "./contracts.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "./task-runtime-state.ts";
 
 export const ATTEMPT_USAGE_COST_FIELDS = [
+	"meteredCostUsd",
 	"inputCostUsd",
 	"outputCostUsd",
 	"cacheReadCostUsd",

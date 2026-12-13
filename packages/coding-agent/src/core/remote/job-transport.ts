@@ -24,6 +24,7 @@ import { type CapabilityFacts, localFacts, offeredCheckouts } from "./capabiliti
 import { recordPeerDown, recordPeerFacts, recordPeerUp } from "./fleet-machines.ts";
 import { acceptsJobsFrom, JobHost, permitsCheckoutReads } from "./job-host.ts";
 import {
+	bindJobOutcomeToOffer,
 	boundedJobSummary,
 	CAP_FEATURE,
 	digestOutcome,
@@ -201,13 +202,14 @@ export class JobTransport implements LinkPeerListener {
 				return;
 			}
 			case "job.outcome": {
-				const digest = digestOutcome(frame.outcome);
 				const placed = this.placerFrame(peer, frame.jobId, (record) => {
+					const outcome = bindJobOutcomeToOffer(frame.outcome, record.offer);
+					const digest = digestOutcome(outcome);
 					if (!record.outcome)
 						return {
 							...record,
 							state: record.state === "ended" ? record.state : "terminal",
-							outcome: frame.outcome,
+							outcome,
 							outcomeDigest: digest,
 							lastSeq: Math.max(record.lastSeq, frame.seq),
 						};

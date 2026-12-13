@@ -15,6 +15,8 @@ export const USAGE_RECEIPT_CUSTOM_TYPE = "usage_receipt";
 /** What a process reported it spent; a field it did not know is absent, never zero. */
 export interface UsageReceipt {
 	readonly costUsd?: number;
+	/** The metered share, classified on the executor. A known subscription reports zero. */
+	readonly meteredCostUsd?: number;
 	readonly totalTokens?: number;
 }
 
@@ -30,8 +32,15 @@ export function validUsageReceipt(receipt: UsageReceipt): UsageReceipt {
 		throw new Error("A usage receipt's cost must be a finite non-negative number.");
 	if (receipt.totalTokens !== undefined && !isNonNegativeSafeInteger(receipt.totalTokens))
 		throw new Error("A usage receipt's token total must be a non-negative safe integer.");
+	if (
+		receipt.meteredCostUsd !== undefined &&
+		(!isNonNegativeFinite(receipt.meteredCostUsd) ||
+			(receipt.costUsd !== undefined && receipt.meteredCostUsd > receipt.costUsd))
+	)
+		throw new Error("A usage receipt's metered share must be non-negative and no greater than its total cost.");
 	return {
 		...(receipt.costUsd !== undefined ? { costUsd: receipt.costUsd } : {}),
+		...(receipt.meteredCostUsd !== undefined ? { meteredCostUsd: receipt.meteredCostUsd } : {}),
 		...(receipt.totalTokens !== undefined ? { totalTokens: receipt.totalTokens } : {}),
 	};
 }
@@ -40,19 +49,13 @@ export function validUsageReceipt(receipt: UsageReceipt): UsageReceipt {
 export function usageReceiptOf(entry: SessionEntry): UsageReceiptReport | undefined {
 	if (entry.type !== "custom" || entry.customType !== USAGE_RECEIPT_CUSTOM_TYPE || !isPlainRecord(entry.data))
 		return undefined;
-	const { reportId, label, costUsd, totalTokens } = entry.data;
+	const { reportId, label } = entry.data;
 	if (typeof reportId !== "string" || reportId.length === 0 || typeof label !== "string") return undefined;
-	if (
-		(costUsd !== undefined && !isNonNegativeFinite(costUsd)) ||
-		(totalTokens !== undefined && !isNonNegativeSafeInteger(totalTokens))
-	)
+	try {
+		return { reportId, label, ...validUsageReceipt(entry.data as UsageReceipt) };
+	} catch {
 		return undefined;
-	return {
-		reportId,
-		label,
-		...(costUsd !== undefined ? { costUsd } : {}),
-		...(totalTokens !== undefined ? { totalTokens } : {}),
-	};
+	}
 }
 
 /**
@@ -68,17 +71,21 @@ export function usageOfReceipt(receipt: UsageReceipt): Usage {
 
 /**
  * Records `report` in the session once: a report id the session already holds a receipt for (a terminal applied again after a
- * failure) records nothing more. True when this call recorded it, so the caller tells the session its usage grew.
+ * failure) records nothing more. Return the durable amount so a retry can finish projecting exactly that receipt.
  */
 export function recordUsageReceipt(
 	session: Pick<SessionManager, "getEntries" | "appendCustomEntry">,
 	report: UsageReceiptReport,
-): boolean {
-	if (session.getEntries().some((entry) => usageReceiptOf(entry)?.reportId === report.reportId)) return false;
+): { recorded: boolean; receipt: UsageReceipt } {
+	for (const entry of session.getEntries()) {
+		const prior = usageReceiptOf(entry);
+		if (prior?.reportId === report.reportId) return { recorded: false, receipt: validUsageReceipt(prior) };
+	}
+	const receipt = validUsageReceipt(report);
 	session.appendCustomEntry(USAGE_RECEIPT_CUSTOM_TYPE, {
 		reportId: report.reportId,
 		label: report.label,
-		...validUsageReceipt(report),
+		...receipt,
 	});
-	return true;
+	return { recorded: true, receipt };
 }

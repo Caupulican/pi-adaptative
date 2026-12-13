@@ -303,7 +303,12 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 		);
 
 		const { store, lifecycle, now } = openSessionOrchestrationCore(
-			openSessionTaskStore({ orchestrationHome, sessionId: parentSessionId, timers: input.timers }),
+			openSessionTaskStore({
+				orchestrationHome,
+				sessionId: parentSessionId,
+				timers: input.timers,
+				settings,
+			}),
 		);
 		const writes = createAwayParentWrites({
 			getRuntime: () => lifecycle.ledger.runtime,

@@ -2,17 +2,23 @@
 
 ### Added
 
+- Joined machines can lead read-only goals and request bounded helpers on the same machine. Promote an existing linked bot with `/bot lead`, then hand it a goal with the `bot` tool. Questions, answers and outcomes survive restart.
+- Root plans can select an existing local bot's profile and memory for a scoped worker, or select a linked bot for an independent read-only step. Bot sessions keep their own authority when they plan.
 - Native Windows sessions can use Pi Chat to find local peers, exchange messages and collect held mail after a restart. Windows and WSL have separate meshes.
 - Manual Auto Learn can locate owner corrections in the selected transcript using counts and timestamps. It checks the transcript before proposing a lesson.
 
 ### Changed
 
+- `fleet.ceiling.tree` now bounds outstanding native and linked worker attempts across the owning session's plans and leader goals. Lowering the ceiling preserves admitted work and holds new starts until room opens.
+- Plan preparation, resource waits and release cleanup share one lifecycle. Reopened bots recover saved linked results without preparing another worker.
+- Linked leader allowances share bounded parent budgets with native requests. Actual executor invoices refund unused room. Unsettled cancellation keeps its hold, and subscription estimates consume no metered dollars.
 - The machine chat view reads back to its most recent 200 valid entries. Follow-up questions check the editable history in chunks and share a lock across sessions.
 - Pi reuses the stream timer during steady output and skips repeated scans when estimating how much conversation history to keep. Cache estimates stay scoped to the provider and account.
 - Chat switching reuses the current bot roster. Adding multiple teammates resolves their default model once.
 
 ### Fixed
 
+- Native Windows private storage verifies the current process token's security identifier through inbox Windows PowerShell. It refuses private state when the access rules cannot be verified.
 - The RPC client keeps late responses out of the event stream, shares one shutdown across callers and isolates a restarted process from its predecessor.
 - Peer review excludes Windows system folders while allowing projects inside temporary directories. Review paths follow the session’s drive.
 - `pi auth check` no longer crashes on Command Code or OpenRouter sign-ins. It omits expiry fields for permanent keys and reports invalid dates per provider.

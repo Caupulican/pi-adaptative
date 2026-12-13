@@ -422,8 +422,24 @@ it makes a bot a standing leader (only you do that), and `/lead` never does.
 
 The goal's turns are filed under its delegation in the orchestration store (`delegation-<id>`), and the store records which
 bot's message started each turn. Those are the facts the leader's outcome and the orchestrator's wake-ups are read from.
-Leaders on another machine are not available yet: `bot lead` refuses a machine that is joined over the link and says why.
-The remote job protocol reserves a `leader` job kind for that work; no executor exists for it yet.
+A joined machine can lead a read-only goal. Make its existing bot a standing leader with `/bot lead <name>`, then
+name it in the orchestrator's `bot` call with `action lead`. The executor must advertise support for leader turns and
+accept jobs. The goal stays bound to that installation's id throughout preparation, execution and recovery.
+
+A linked leader can report a result, ask the orchestrator a question, or request up to four independent read-only
+helpers per report. Helpers run on the same approved machine, with at most twelve helpers over the goal. They do not
+create persistent bots or gain authority to direct other machines. Project reads use a checkout that machine offers.
+The job remains answer-only when no checkout is offered. File writes remain outside the linked leader's grant.
+
+Answer its question through `bot` with `action ask` and the leader's name. An answer to a paused or queued goal is saved
+until that goal can continue. An answer received from the linked machine cannot authorize another owner action.
+Pausing or canceling stops outstanding linked turns. The goal and its recorded turns survive a restart.
+
+A finite dollar budget reserves each linked turn's allowance against every bounded parent goal, alongside native
+workers. Linked turns under that budget run one at a time. The executor's invoice releases unused allowance and
+identifies the metered share, including zero for subscription work. A local cancellation alone cannot prove the
+executor stopped or spent nothing, so an unsettled turn keeps its hold until authoritative settlement arrives.
+Changing a leader's model, profile, soul or grant while it leads an open goal is refused.
 
 ## Machines as bots
 

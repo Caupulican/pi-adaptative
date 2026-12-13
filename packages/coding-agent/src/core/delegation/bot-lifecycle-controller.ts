@@ -244,6 +244,7 @@ export class BotLifecycleController {
 		this.host.assertBotDispatchIdle(agentId);
 		store.reload();
 		const existing = store.getBot(agentId);
+		if (existing?.remote && input.canWrite) throw new Error("A linked bot works read-only on its own machine.");
 		const bindingFields = [
 			"provider",
 			"modelId",
@@ -262,6 +263,13 @@ export class BotLifecycleController {
 				const next = typeof value === "string" ? value.trim() || undefined : value;
 				return next !== (typeof previous === "string" ? previous.trim() || undefined : previous);
 			});
+		if (
+			bindingChanged &&
+			existing.leader &&
+			this.host.hasWorkerState() &&
+			this.host.getLeaders().leadsOpenDelegation(agentId)
+		)
+			throw new Error(interfaceText().botTeam.botLeadsOpenGoal(agentId));
 		if (
 			bindingChanged &&
 			this.host.hasWorkerState() &&
@@ -303,6 +311,10 @@ export class BotLifecycleController {
 		store.reload();
 		if (forLeader === undefined) return this.saveNewBot(store, request, { createdBy: "root", mayWrite: true }, false);
 		const leader = store.getBot(normalizeBotOrTeamId(forLeader, "forLeader"));
+		if (leader?.remote)
+			throw new Error(
+				"Linked leaders request read-only helpers on their own machine. They cannot own bots on this machine.",
+			);
 		if (leader?.leader !== true || leader.retired === true)
 			throw new Error(
 				`${forLeader} is not a leader, so no bot is made for it: name a leader (bot list marks them), or leave forLeader out.`,

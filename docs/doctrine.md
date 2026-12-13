@@ -1094,6 +1094,32 @@ open in the live candidate set, falling back locally when job acceptance closes,
 over fenced `channel:link` turns, and expires offline holds on the orchestration timer port.
 Enforced by: packages/coding-agent/src/core/remote/remote-jobs.ts (places and runs fenced read-only jobs and expires offline holds on TimerPort); packages/coding-agent/src/core/remote/placed-job-terminal-acks.ts (keeps joiner foregrounds silent); packages/coding-agent/src/core/plan/plan-placement.ts (requires bound machines to be open in live candidates); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-10.ts
 
+**A linked leader stays on its appointed installation.** The owner can promote a linked bot. A goal pins
+the installation id and permits read-only turns there. Only an accepted leader report may request
+a bounded group of helpers or an answer from the root. Helpers never acquire those powers. A pause,
+cancellation, changed link, superseding answer or elapsed deadline fences late decisions. A parent
+receiving linked words inherits their third-party origin, including after a restart.
+Enforced by: packages/coding-agent/test/linked-leader.test.ts, packages/coding-agent/test/leader-parent-origin.test.ts, packages/coding-agent/test/remote-leader-placement.test.ts, packages/coding-agent/test/remote-leader-controller.test.ts, packages/coding-agent/test/remote-leader-report.test.ts, packages/coding-agent/test/leader-reconciliation.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-10-leaders.ts
+
+**A bounded leader pays for its entire subtree once.** Native model requests and linked turns reserve
+their metered allowance from every bounded ancestor. An executor invoice can settle a canceled turn,
+including an explicitly reported zero. A local cancellation alone gives no evidence of the bill.
+A duplicate receipt cannot replace the original. A known subscription estimate consumes no dollar allowance.
+Enforced by: packages/coding-agent/test/linked-turn-budget.test.ts, packages/coding-agent/test/remote-leader-lane.test.ts, packages/coding-agent/test/remote-leader-liabilities.test.ts, packages/coding-agent/test/remote-leader-executor.test.ts, packages/coding-agent/test/remote-leader-refusal.test.ts
+
+**One durable admission owns each plan step.** A named local bot lends a root-directed step its
+admitted profile and memory within the step's write scope. It keeps its chat runtime. A bot directing
+its own plan cannot borrow another bot's authority or memory. An existing admission binds its exact
+step version even at a full tree. Preparation releases its resources on revision or disposal. A
+reopened session resumes outstanding linked results even if it has no new work to dispatch.
+Enforced by: packages/coding-agent/test/plan-releases.test.ts, packages/coding-agent/test/bot-plan-target.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-collect.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-bot-plan.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-10-away-scheduled-job.ts
+
+**The session tree ceiling governs outstanding work.** Count each queued or active native or managed
+attempt once at durable admission. A smaller ceiling preserves existing work, allows exact replays
+and non-growing replacements, and holds new starts until a terminal or settings change provides room.
+Whole-batch admission accounts for reuse and existing attempts before starting any member.
+Enforced by: packages/coding-agent/test/work-tree-capacity.test.ts, packages/coding-agent/test/work-tree-adapters.test.ts, packages/coding-agent/test/worker-batch-tree.test.ts
+
 ## System One
 
 **Route judgments run only while the choice is open.** Reconcile live facts before skipping the

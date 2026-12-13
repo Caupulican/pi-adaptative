@@ -51,6 +51,8 @@ interface ReservationState {
 	maxTokens: number;
 	/** The worst case of the granted tokens not yet settled as usage; zero unless the aggregate prices requests. */
 	reservedUsd: number;
+	/** Fixed whole-turn reservations can be retained by repeated preparations. */
+	references?: number;
 }
 
 /** A waiter's grant: its output tokens, and the dollar ceiling they reserve (zero when unpriced). */
@@ -70,6 +72,8 @@ interface TreeBudgetState {
 	generationUsage: Map<string, AttemptUsageAccounting>;
 	/** One reservation per attempt: the attempt's request in flight. */
 	reservations: Map<string, ReservationState>;
+	/** Durable liabilities of linked turns, refreshed from the owning hub projection. */
+	externalReservations: Map<string, number>;
 	waiters: ProviderBudgetWaiter[];
 }
 
@@ -227,6 +231,16 @@ function serializesReservations(state: TreeBudgetState): boolean {
 	return state.budget.maxWallClockMs !== undefined || (state.budget.maxCostUsd !== undefined && !state.pricesRequests);
 }
 
+export interface WorkerTreeBudgetDefinition {
+	treeKey: string;
+	budget: RiskBudget;
+	seeds: readonly WorkerTreeBudgetSeed[];
+	pricesRequests?: boolean;
+	refusalReasons?: BudgetRefusalReasons;
+	/** Remaining liabilities, keyed by the same stable identity as a prepared whole-turn reservation. */
+	externalReservations?: ReadonlyMap<string, number>;
+}
+
 /** One in-memory aggregate reconstructed from durable checkpoints whenever a tree is first used. */
 export class WorkerTreeBudgetCoordinator {
 	private readonly trees = new Map<string, TreeBudgetState>();
@@ -243,16 +257,7 @@ export class WorkerTreeBudgetCoordinator {
 	 *
 	 * `refusalReasons`: the codes a pricing refusal reports; absent, the run's codes.
 	 */
-	createPort(args: {
-		/** Identity of the aggregate: `workerTreeBudgetKey(task)` for a task's tree, a run id for a run's. */
-		treeKey: string;
-		attemptId: string;
-		budget: RiskBudget;
-		seeds: readonly WorkerTreeBudgetSeed[];
-		initialUsage: AttemptUsageSnapshot;
-		pricesRequests?: boolean;
-		refusalReasons?: BudgetRefusalReasons;
-	}): SharedCapabilityBudget {
+	private updateTree(args: WorkerTreeBudgetDefinition): TreeBudgetState {
 		let state = this.trees.get(args.treeKey);
 		if (!state) {
 			state = {
@@ -263,6 +268,7 @@ export class WorkerTreeBudgetCoordinator {
 				attempts: new Map(),
 				generationUsage: new Map(),
 				reservations: new Map(),
+				externalReservations: new Map(),
 				waiters: [],
 			};
 			this.trees.set(args.treeKey, state);
@@ -275,6 +281,61 @@ export class WorkerTreeBudgetCoordinator {
 				reconcileAttemptUsage(state.attempts.get(seed.attemptId) ?? EMPTY_ATTEMPT_USAGE, seed.usage),
 			);
 		}
+		if (args.externalReservations !== undefined) state.externalReservations = new Map(args.externalReservations);
+		return state;
+	}
+
+	/** Refresh durable usage and linked liabilities together before releasing any waiting requests. */
+	synchronizeCostBudget(args: WorkerTreeBudgetDefinition): void {
+		this.drainWaiters(this.updateTree(args));
+	}
+
+	/** Remaining spend and reservation room of an initialized shared budget. */
+	costRoom(treeKey: string, reservationId: string): { unspentUsd: number; availableUsd: number } {
+		const state = this.trees.get(treeKey);
+		if (!state || state.budget.maxCostUsd === undefined) throw new Error("Cost budget is unavailable.");
+		let spent = 0;
+		for (const usage of state.attempts.values()) spent += usage.costUsd;
+		const unspentUsd = Math.max(0, state.budget.maxCostUsd - spent);
+		return { unspentUsd, availableUsd: Math.max(0, unspentUsd - this.reservedCostUsd(state, reservationId)) };
+	}
+
+	/** A fixed linked-turn cap shares the same dollar pool as native provider requests. */
+	reserveCost(treeKey: string, reservationId: string, usd: number): () => void {
+		if (!Number.isFinite(usd) || usd <= 0) throw new Error("A linked cost reservation must be positive and finite.");
+		const state = this.trees.get(treeKey);
+		if (!state) throw new Error("Cost budget is unavailable.");
+		let reservation = state.reservations.get(reservationId);
+		if (reservation) {
+			if (reservation.references === undefined || reservation.reservedUsd !== usd)
+				throw new Error("The cost reservation already names different work.");
+			reservation.references++;
+		} else {
+			if (this.costRoom(treeKey, reservationId).availableUsd < usd)
+				throw new Error("The linked cost reservation no longer fits its budget.");
+			reservation = { maxTokens: 0, reservedUsd: usd, references: 1 };
+			state.reservations.set(reservationId, reservation);
+		}
+		const held = reservation;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (state.reservations.get(reservationId) === held) {
+				held.references = (held.references ?? 1) - 1;
+				if (held.references === 0) state.reservations.delete(reservationId);
+			}
+			this.drainWaiters(state);
+		};
+	}
+
+	createPort(
+		args: WorkerTreeBudgetDefinition & {
+			attemptId: string;
+			initialUsage: AttemptUsageSnapshot;
+		},
+	): SharedCapabilityBudget {
+		const state = this.updateTree(args);
 		state.attempts.set(
 			args.attemptId,
 			reconcileAttemptUsage(state.attempts.get(args.attemptId) ?? EMPTY_ATTEMPT_USAGE, args.initialUsage),
@@ -459,7 +520,7 @@ export class WorkerTreeBudgetCoordinator {
 			remainingUsd,
 		});
 		if (affordable < 1) {
-			if (state.reservations.size > 0) return undefined;
+			if (this.reservedCostUsd(state) > 0) return undefined;
 			throw new WorkerRunCostRefusal(
 				state.treeKey,
 				reasons.exhausted,
@@ -488,8 +549,14 @@ export class WorkerTreeBudgetCoordinator {
 		return Math.max(0, maximum - this.budgetedTokens(state) - reserved);
 	}
 
-	private reservedCostUsd(state: TreeBudgetState): number {
-		return [...state.reservations.values()].reduce((total, reservation) => total + reservation.reservedUsd, 0);
+	private reservedCostUsd(state: TreeBudgetState, exceptId?: string): number {
+		let reserved = 0;
+		for (const [id, reservation] of state.reservations) {
+			if (id !== exceptId) reserved += Math.max(reservation.reservedUsd, state.externalReservations.get(id) ?? 0);
+		}
+		for (const [id, usd] of state.externalReservations)
+			if (id !== exceptId && !state.reservations.has(id)) reserved += usd;
+		return reserved;
 	}
 
 	private assertAvailable(state: TreeBudgetState, subject: string): void {

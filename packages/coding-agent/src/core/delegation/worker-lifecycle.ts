@@ -11,7 +11,6 @@ import { type OrchestrationHome, orchestrationEventStoreDir } from "../agent-pat
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { laneSubtreeId } from "../fleet/fleet-types.ts";
-import type { GoalSourcePosition } from "../goals/goal-correction-contract.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { sameAgentResumeIdentity } from "../orchestration/agent-resume.ts";
 import { type AgentTurnBasis, agentTurnBasis, agentTurnDispatch } from "../orchestration/agent-turn-basis.ts";
@@ -30,13 +29,15 @@ import type {
 	WorkerRole,
 } from "../orchestration/contracts.ts";
 import {
+	assertManagedDelegationObjective,
+	type DelegationLedgerOptions,
 	DelegationOrchestrationLedger,
+	isLeaderDelegationObjectiveId,
 	type PrepareAgentTurnInput,
 	type PrepareDelegationInput,
 	type PrepareManagedDelegationInput,
 	type StartedDelegationAttempt,
 } from "../orchestration/delegation-ledger.ts";
-import type { OrchestrationEventStore } from "../orchestration/event-store.ts";
 import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
 import { sessionRetentionArchives } from "../orchestration/retention-archive.ts";
 import { reviewEvidenceVerdict } from "../orchestration/review-verdict.ts";
@@ -153,21 +154,7 @@ export class WorkerLifecycle {
 	private nextLaneNumber: number;
 	private readonly isProcessAlive: (pid: number) => boolean;
 
-	constructor(options: {
-		orchestrationHome: OrchestrationHome;
-		sessionId: string;
-		isProcessAlive?: (pid: number) => boolean;
-		now?: () => number;
-		assertGoalIdentity?: (goal: GoalState | string) => void;
-		goalSourcePosition?: (goal: GoalState) => GoalSourcePosition | undefined;
-		/**
-		 * Pre-built durable event store, forwarded to `DelegationOrchestrationLedger`. Defaults to
-		 * `undefined`, which the ledger resolves to its own real `OrchestrationEventStore` — a
-		 * zero-behavior-change no-op for every existing caller. Only the destructive-testing harness
-		 * passes a store constructed over a fault-injecting `fs`.
-		 */
-		store?: OrchestrationEventStore;
-	}) {
+	constructor(options: DelegationLedgerOptions & { isProcessAlive?: (pid: number) => boolean }) {
 		this.orchestrationHome = options.orchestrationHome;
 		this.sessionId = options.sessionId;
 		this.ledger = new DelegationOrchestrationLedger(options);
@@ -323,6 +310,13 @@ export class WorkerLifecycle {
 	} {
 		const before = selectedManagedWorkerAttempt(this.ledger.runtime.getSnapshot(), input.laneId);
 		if (before?.dispatch.dispatchSequence === input.dispatchSequence) {
+			const objectiveId = this.ledger.runtime.getSnapshot().tasks[before.taskId]?.task.objectiveId;
+			if (
+				(input.delegationObjectiveId !== undefined ||
+					(objectiveId !== undefined && isLeaderDelegationObjectiveId(objectiveId))) &&
+				objectiveId !== input.delegationObjectiveId
+			)
+				throw new Error(`Managed worker '${input.laneId}' replay names another delegation objective.`);
 			// The placement key is not compared: a placed job's key is hashed into its job id, so a replay of that job carries the same
 			// key, and a lane an earlier build wrote has none. The replay keeps the key the lane was first dispatched with.
 			if (
@@ -340,6 +334,7 @@ export class WorkerLifecycle {
 			}
 			if (before.status === "queued") {
 				beforePreparation?.();
+				assertManagedDelegationObjective(this.ledger.runtime.getSnapshot(), input.delegationObjectiveId);
 				const handle = this.startPreparedManagedAttempt(before, input.leaseTtlMs, input.compileGrant);
 				const record = this.getManagedRecord(input.laneId);
 				if (!record) throw new Error(`Managed worker '${input.laneId}' was not projected.`);

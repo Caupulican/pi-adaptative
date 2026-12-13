@@ -168,7 +168,26 @@ export interface WorkerAuthorityResolutionInput {
 	 * present flag enters the descriptor, so every other worker keeps its profile id.
 	 */
 	reportsProgress?: boolean;
+	/** Host-only report capability for read-only work placed by another machine. */
+	reportsLeaderActions?: true;
 }
+
+/** Caller-owned choices supplied to the resolver, before session infrastructure is attached. */
+export type WorkerAuthorityRequest = Pick<
+	WorkerAuthorityResolutionInput,
+	| "authority"
+	| "planStep"
+	| "foregroundModel"
+	| "base"
+	| "modelPin"
+	| "routeChoice"
+	| "excludeLeadModels"
+	| "executionCwd"
+	| "thirdParty"
+	| "delegationLimits"
+	| "reportsProgress"
+	| "reportsLeaderActions"
+>;
 
 function resolveReadScopeEntries(base: string, entries: readonly string[]): string[] {
 	return [
@@ -1079,6 +1098,9 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		? workerDelegationLimitsOf(input.delegationLimits)
 		: structuredClone(LEAF_WORKER_DELEGATION_LIMITS);
 	const reportsProgress = input.reportsProgress === true;
+	const reportsLeaderActions = input.reportsLeaderActions === true;
+	if (reportsLeaderActions && (!readOnly || input.thirdParty !== true))
+		return { ok: false, reason: "Leader action reports require a read-only placed worker with third-party origin." };
 	const requestedWorkspacePath = input.authority?.path ?? input.base?.profile.workspacePath;
 	const workspacePath = requestedWorkspacePath
 		? resolveWorkerWorkspacePath(authorityPathBase, requestedWorkspacePath)
@@ -1104,6 +1126,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		budget,
 		delegationLimits: delegationLimits ?? null,
 		...(reportsProgress ? { reportsProgress } : {}),
+		...(reportsLeaderActions ? { reportsLeaderActions: true as const } : {}),
 		workspacePath: workspacePath ?? null,
 		...(writePaths.length > 0 ? { writePaths } : {}),
 		...(readPaths !== undefined ? { readPaths } : {}),
@@ -1137,6 +1160,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		...(input.base?.profile.executionPolicy ? { executionPolicy: input.base.profile.executionPolicy } : {}),
 		delegationLimits,
 		...(reportsProgress ? { reportsProgress } : {}),
+		...(reportsLeaderActions ? { reportsLeaderActions: true as const } : {}),
 		budget,
 		maxConcurrent: input.base?.profile.maxConcurrent ?? Number.MAX_SAFE_INTEGER,
 		leaseTtlMs: Math.max(input.base?.profile.leaseTtlMs ?? 0, wallClockLeaseTtlMs, 90_000),

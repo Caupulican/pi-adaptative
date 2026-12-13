@@ -7,6 +7,7 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
 import { type OfferedCheckout, offeredCheckouts } from "./capabilities.ts";
 import {
 	digestOffer,
@@ -17,6 +18,7 @@ import {
 	type LinkPeer,
 	MAX_JOB_HOPS,
 	MAX_RESUME_ENTRIES,
+	parseLeaderTurn,
 } from "./job-protocol.ts";
 import { activeExecutorJobs, type JobStore, journalJob, readRunner, remoteRecordName } from "./job-store.ts";
 import { type LinkSettings, loadLinkSettings } from "./registry.ts";
@@ -61,7 +63,7 @@ export class JobHost {
 		offer: JobOffer,
 		settings: LinkSettings,
 	): Promise<{ refusal: JobRefusal } | { checkout?: OfferedCheckout }> {
-		if (offer.kind === "leader") return { refusal: "leader_unsupported" };
+		if (offer.kind === "leader" && !parseLeaderTurn(offer.leader)) return { refusal: "leader_unsupported" };
 		// A conversation turn travels as a chat message; an offer of this kind is not one a placer sends.
 		if (offer.kind === "ask") return { refusal: "bad_offer" };
 		if (offer.hops.length > MAX_JOB_HOPS) return { refusal: "too_deep" };
@@ -69,9 +71,12 @@ export class JobHost {
 		if (offer.hops.at(-1) !== peer.machineId) return { refusal: "bad_offer" };
 		if (!acceptsJobsFrom(peer, settings)) return { refusal: "jobs_disabled" };
 		if (offer.envelope.writes) return { refusal: "writes_disabled" };
+		const encodedOffer = JSON.stringify(offer);
+		if (redactKnownSecrets(encodedOffer) !== encodedOffer) return { refusal: "bad_offer" };
 		if (offer.repo && !permitsCheckoutReads(peer, settings)) return { refusal: "envelope_exceeds_ceiling" };
 		const runner = readRunner(this.store.agentDir);
 		if (!runner) return { refusal: "no_room" };
+		if (offer.kind === "leader" && !runner.supportsLeaderTurns) return { refusal: "leader_unsupported" };
 		if (runner.models.length === 0) return { refusal: "no_model" };
 		let checkout: OfferedCheckout | undefined;
 		if (offer.repo) {
@@ -106,6 +111,8 @@ export class JobHost {
 		if ("refusal" in decision) return this.refuse(peer, offer.jobId, decision.refusal);
 		// The room is read and the job admitted in one synchronous step: no offer from any peer is admitted between the two.
 		const runner = readRunner(this.store.agentDir);
+		if (offer.kind === "leader" && !runner?.supportsLeaderTurns)
+			return this.refuse(peer, offer.jobId, "leader_unsupported");
 		if (
 			!runner ||
 			activeExecutorJobs(this.store, now, settings.offlineHoldMs) >= Math.min(runner.room, settings.jobRoom)

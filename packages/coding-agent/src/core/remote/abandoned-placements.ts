@@ -22,23 +22,18 @@ import {
 	NO_MANAGED_LANE_HOST_FACTS,
 } from "../extensions/managed-lane-records.ts";
 import type { ManagedLanePlacement } from "../orchestration/contracts.ts";
+import {
+	PLACEMENT_ABANDONED,
+	placedJobOfLane,
+	remoteJobAuthorization,
+	remoteJobLaneId,
+} from "../orchestration/linked-placement.ts";
 import type { JobCancelReason } from "./job-protocol.ts";
 import { endingOfCancel, type JobStore, remoteRecordName } from "./job-store.ts";
 
-/** The prefix of a placed job's lane id: `remote-<jobId>`. */
-export const REMOTE_LANE_PREFIX = "remote-";
-/** The prefix of a placed job's authorization: `remote-job:<machineId>`, naming the machine that runs the job. */
-export const REMOTE_JOB_AUTHORIZATION_PREFIX = "remote-job:";
-/** The end a lane takes when its placement was never recorded: the job was never offered to its machine. */
-export const PLACEMENT_ABANDONED = "placement_abandoned";
 /** The summary of a lane ended from a cancel marker: this build holds no words of the job, since its record cannot be read. */
 const MARKED_SUMMARY =
 	"The placed job was stopped. This build cannot read its record, so the stop was recorded without it.";
-
-/** The lane id of the placed job `jobId`: the one derivation every reader of a placed job's lane uses. */
-export const remoteJobLaneId = (jobId: string): string => `${REMOTE_LANE_PREFIX}${jobId}`;
-/** The authorization a placed job's managed lane is dispatched under: the machine that runs it (a lane is bound to one). */
-export const remoteJobAuthorization = (machineId: string): string => `${REMOTE_JOB_AUTHORIZATION_PREFIX}${machineId}`;
 
 /** A placed job's usage that reached its lane after the lane took its end, with the identities its record names the attempt by. */
 export interface PlacedLateReceipt {
@@ -67,23 +62,6 @@ export interface PlacedLaneBook {
 export interface RemotePlacementSession extends PlacedLaneBook {
 	/** Charges a placed job's late usage to the attempt it ran as (`ManagedLaneController.chargeLateReceipt`). */
 	chargeLateReceipt(charge: PlacedLateReceipt): PlacedLateCharge;
-}
-
-/**
- * The placed job a lane names: its machine (the lane's authorization names it) and its job id (the lane id holds it). Undefined for a
- * lane that is not a placed job's.
- */
-export function placedJobOfLane(
-	laneId: string,
-	binding: Pick<ManagedLaneBinding, "authorizationId">,
-): { readonly machineId: string; readonly jobId: string } | undefined {
-	const authorization = binding.authorizationId;
-	if (!laneId.startsWith(REMOTE_LANE_PREFIX)) return undefined;
-	if (authorization === undefined || !authorization.startsWith(REMOTE_JOB_AUTHORIZATION_PREFIX)) return undefined;
-	return {
-		machineId: authorization.slice(REMOTE_JOB_AUTHORIZATION_PREFIX.length),
-		jobId: laneId.slice(REMOTE_LANE_PREFIX.length),
-	};
 }
 
 /**

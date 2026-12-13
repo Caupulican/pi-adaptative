@@ -334,12 +334,14 @@ A waiting worker starts when the resource it waits on changes (a worker ends, an
 |---------|------|---------|-------------|
 | `fleet.ceiling.running` | number | `256` | Blast-radius ceiling on workers running at once; computed room decides below it |
 | `fleet.ceiling.writers` | number | `64` | Ceiling on running workers that hold write authority |
-| `fleet.ceiling.tree` | number | `1024` | Ceiling on the nodes of one work tree; read by plan and leader owners, which do not exist yet, so nothing enforces it today |
+| `fleet.ceiling.tree` | number | `1024` | Ceiling on outstanding native and managed worker attempts in the owning session, including plans and leader descendants. Queued and suspended attempts count. Completed history and unused bot bindings do not. A lower ceiling preserves admitted work and holds new work until room opens |
 | `fleet.reserve.memoryPercent` | number | `10` | Percent of total memory kept free for the rest of the machine (at least 1 GiB); clamped to 0-90 |
 | `fleet.budgets.meteredUsdPerDay` | number | `0` | Paid (API-key) worker spend allowed per local calendar day, in dollars, across every pi process on the agent directory; `0` means unbounded |
 | `fleet.budgets.meteredUsdPerGoal` | number | `0` | Paid (API-key) worker spend allowed per goal, in dollars; `0` means unbounded |
 | `fleet.brake.minUsd` | number | `1` | The spend-rate brake never engages below this 15-minute paid spend, in dollars |
 | `fleet.queueHorizonMs` | number | `900000` | A planned dispatch waits queued for a known reopen up to this far ahead; a later one is refused with its reopen time |
+
+A linked attempt counts in its placing session's tree. The linked machine's own unrelated work and the foreground conversation do not consume that session's worker ceiling. Plans and linked leader turns wait for room, and fan-out admission checks the entire batch before committing new workers.
 
 ### Orchestrator
 

@@ -23,17 +23,18 @@
 
 import { randomUUID } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { PLACEMENT_ABANDONED } from "../orchestration/linked-placement.ts";
 import {
 	type AttemptRuntimeState,
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 	type TaskRuntimeProjection,
 } from "../orchestration/task-runtime-state.ts";
+import { WorkTreeCapacityError } from "../orchestration/work-tree-capacity.ts";
 import { owesParentItsResult } from "../orchestration/worker-terminal-notification.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import type { BotAskRootResult } from "./bot-message-contract.ts";
-import { BotUnreachableError } from "./bot-unreachable.ts";
-import { delegationBudgetLeftUsd, delegationBudgetStop } from "./delegation-spend.ts";
+import { delegationAttempts, delegationBudgetLeftUsd, delegationBudgetStop } from "./delegation-spend.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import {
 	admitChain,
@@ -60,16 +61,21 @@ import {
 } from "./leader-delegation.ts";
 import {
 	type DelegationCloseReason,
+	DelegationQuestionLimitError,
 	type DelegationRecord,
 	earliestDeadlineMs,
 	isOpenDelegation,
 	LeaderDelegationLedger,
+	linkedLeaderMachine,
 	openDescendantsDeepestFirst,
 	readDelegations,
 	splitTurnsByLeader,
 	turnBelongsToDelegation,
 } from "./leader-delegation-ledger.ts";
+import { LeaderReconciliation } from "./leader-reconciliation.ts";
 import { currentDelegationFor } from "./leader-view.ts";
+import { nextLinkedStep, sameLinkedGoal } from "./linked-leader.ts";
+import { LinkedLeaderStops } from "./linked-leader-stops.ts";
 import type { GoalMail, GoalMailEnd } from "./worker-mail-ledger.ts";
 import type { WorkerTerminalHandoffRecord } from "./worker-notification-coordinator.ts";
 import { type Outcome, sameOutcomeAttempt } from "./worker-outcome.ts";
@@ -77,24 +83,12 @@ import { type Outcome, sameOutcomeAttempt } from "./worker-outcome.ts";
 export const LEADER_OUTCOME_CUSTOM_TYPE = "leader-outcome";
 export const LEADER_QUESTION_CUSTOM_TYPE = "leader-question";
 
-/** The longest single timer the platform keeps; a later deadline re-arms when this one fires. */
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
-
 /**
  * How long after a pass that kept a goal open for a bot's answer the next pass reads again whether the bot still holds
  * the mail: a mail its host dropped without a reply (one it could not write, a record that did not read) changes nothing
  * in this session's store, so no other pass may come to release it.
  */
 export const MAIL_HOLD_RECHECK_MS = 60_000;
-
-const LEADER_RETRY_INITIAL_MS = 1_000;
-const LEADER_RETRY_MAX_MS = 60_000;
-
-interface LeaderRetry {
-	at: number;
-	delay: number;
-	visited: boolean;
-}
 
 function iso(ms: number): string {
 	return new Date(ms).toISOString();
@@ -104,17 +98,13 @@ export class LeaderController {
 	private readonly deps: LeaderControllerDeps;
 	private readonly ledger: LeaderDelegationLedger;
 	private unsubscribe: (() => void)[] | undefined;
-	private timer: { handle: unknown; at: number } | undefined;
+	private readonly passes: LeaderReconciliation;
 	/** When the next pass reads again the mail a goal waits for (`MAIL_HOLD_RECHECK_MS`); undefined when none waits. */
 	private mailRecheckAt: number | undefined;
-	private passRetry: LeaderRetry | undefined;
-	private readonly effectRetries = new Map<string, LeaderRetry>();
 	/** The mail of this process's workers being sent now: recorded on its goal, not yet in the bot's inbox. */
 	private readonly mailsInFlight = new Set<string>();
-	/** A reconcile pass runs: set before its first step, which may change the store or the mail synchronously. */
-	private running = false;
 	private closing = false;
-	private again = false;
+	private readonly linkedStops: LinkedLeaderStops;
 	/** Deliveries this process saw land; the session's parent-input ledger is the durable answer. */
 	private readonly delivered = new Set<string>();
 	/** Closed delegations whose delivery and goal-leader retirement are settled in this process. */
@@ -124,10 +114,15 @@ export class LeaderController {
 	/** Serializes `deps.send` per leader so concurrent goal dispatches, updates, resumes and child notices never race. */
 	private readonly sendChains = new Map<string, Promise<unknown>>();
 	private readonly listeners = new Set<() => void>();
-	private disposed = false;
 
 	constructor(deps: LeaderControllerDeps) {
 		this.deps = deps;
+		this.linkedStops = new LinkedLeaderStops((...args) => deps.linked?.stop(...args) ?? []);
+		this.passes = new LeaderReconciliation(
+			deps,
+			() => this.reconcile(),
+			() => Math.min(earliestDeadlineMs(this.ledger.list()) ?? Infinity, this.mailRecheckAt ?? Infinity),
+		);
 		this.ledger = new LeaderDelegationLedger(
 			() => deps.runtime(),
 			() => deps.now(),
@@ -136,19 +131,15 @@ export class LeaderController {
 
 	/** Follows the store and reconciles what the last process left: a restart adopts every open delegation. */
 	start(): void {
-		if (this.unsubscribe || this.disposed) return;
+		if (this.unsubscribe || this.passes.disposed) return;
 		this.unsubscribe = [this.deps.subscribe(() => this.trigger()), this.deps.mail.subscribe(() => this.trigger())];
 		this.trigger();
 	}
 
 	dispose(): void {
-		this.disposed = true;
+		this.passes.dispose();
 		for (const unsubscribe of this.unsubscribe ?? []) unsubscribe();
 		this.unsubscribe = undefined;
-		if (this.timer) this.deps.timers.clearTimeout(this.timer.handle);
-		this.timer = undefined;
-		this.effectRetries.clear();
-		this.passRetry = undefined;
 		this.listeners.clear();
 	}
 
@@ -175,9 +166,21 @@ export class LeaderController {
 
 	/** Every turn that belongs to a delegation, oldest first. */
 	private turnsOf(snapshot: TaskRuntimeProjection, record: DelegationRecord): AttemptRuntimeState[] {
-		return Object.values(snapshot.attempts)
-			.filter((attempt) => this.belongs(snapshot, record, attempt))
-			.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+		const linked = linkedLeaderMachine(record);
+		return (
+			(
+				linked
+					? delegationAttempts(snapshot, [], record.objectiveId, new Set([record.objectiveId]))
+					: Object.values(snapshot.attempts)
+			)
+				// The controller claims abandoned terminal notices too, but these turns never reached an executor.
+				.filter(
+					(attempt) =>
+						this.belongs(snapshot, record, attempt) &&
+						(!linked || (attempt.result?.reasonCode ?? attempt.reasonCode) !== PLACEMENT_ABANDONED),
+				)
+				.sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+		);
 	}
 
 	/** Opens a leader's fleet subtree once; a goal still running keeps it open. */
@@ -308,7 +311,12 @@ export class LeaderController {
 			appointedBy = "root";
 			goalLeader = true;
 		}
-		const hop = { machineId: LOCAL_MACHINE_ID, objectiveId, leader: leader.agentId };
+		const machineId = leader.remote ? this.deps.linked?.machine(leader.agentId) : LOCAL_MACHINE_ID;
+		if (!machineId || (leader.remote && machineId === LOCAL_MACHINE_ID))
+			throw new Error(
+				`${leader.displayName} is unavailable or does not accept linked leader turns. Check its link and update both machines.`,
+			);
+		const hop = { machineId, objectiveId, leader: leader.agentId };
 		const maxDepth = this.deps.maxDepth();
 		const admission = admitChain(parent.envelope.chain, hop, maxDepth);
 		if (admission !== "ok") {
@@ -369,6 +377,7 @@ export class LeaderController {
 	async update(leader: string, text: string, fromLeader?: string, idempotencyKey?: string): Promise<void> {
 		const record = this.requireCurrent(leader);
 		this.ledger.recordUpdate(record.objectiveId, text, idempotencyKey);
+		if (linkedLeaderMachine(record)) return this.trigger();
 		if (record.state === "running") {
 			const source = fromLeader === undefined ? "the orchestrator" : this.displayName(fromLeader);
 			const content = `Update from ${source} for your goal:\n${text}`;
@@ -409,6 +418,7 @@ export class LeaderController {
 		const askId = `${record.objectiveId}:ask:${idempotencyKey === undefined ? randomUUID().replace(/-/g, "").slice(0, 16) : strictCanonicalDigest(idempotencyKey)}`;
 		const deliveryId = `leader-ask:${askId}`;
 		if (
+			this.ledger.askDelivered(record.objectiveId, askId) ||
 			this.deps.hasAcceptedParentNotice(deliveryId) ||
 			this.deps.hasDelivered(deliveryId) ||
 			this.delivered.has(deliveryId)
@@ -418,12 +428,19 @@ export class LeaderController {
 		}
 		if (idempotencyKey === undefined) this.ledger.assertAskCapacity(record.objectiveId);
 		else this.ledger.recordAsk(record.objectiveId, askId, true);
-		const notice = { title: record.title, leader, leaderName: this.displayName(leader), askId, question };
+		const notice = {
+			title: record.title,
+			leader,
+			leaderName: this.displayName(leader),
+			askId,
+			question,
+			thirdParty: linkedLeaderMachine(record) !== undefined,
+		};
 		const parent = this.parentOf(record);
 		if (parent) {
 			if (parent.state !== "running")
 				throw new Error("The leader that handed this goal on is paused; ask again later.");
-			await this.sendToParent(parent, leaderAskNotice({ ...notice, to: "parent_leader" }), deliveryId, leader).catch(
+			await this.sendToParent(parent, leaderAskNotice({ ...notice, to: "parent_leader" }), deliveryId, record).catch(
 				(error) => {
 					throw new Error("The leader that handed this goal on did not receive the question yet; ask again.", {
 						cause: error,
@@ -437,7 +454,12 @@ export class LeaderController {
 			customType: LEADER_QUESTION_CUSTOM_TYPE,
 			display: true,
 			content: leaderAskNotice({ ...notice, to: "orchestrator" }),
-			details: { objectiveId: record.objectiveId, leader, askId },
+			details: {
+				objectiveId: record.objectiveId,
+				leader,
+				askId,
+				...(notice.thirdParty ? { thirdParty: true } : {}),
+			},
 		});
 		if (!delivered) throw new Error("The orchestrator did not receive the question yet; ask again.");
 		this.ledger.markAskDelivered(record.objectiveId, askId);
@@ -449,7 +471,7 @@ export class LeaderController {
 		if (record.state === "paused") return record;
 		if (record.state !== "running") throw new Error(`${leader}'s goal has not started; cancel it instead.`);
 		this.ledger.pause(record.objectiveId);
-		this.deps.stop(leader);
+		this.stopTurns(record, "paused");
 		return this.ledger.get(record.objectiveId) ?? record;
 	}
 
@@ -462,7 +484,13 @@ export class LeaderController {
 		if (deliveryKey !== undefined && this.deps.hasAcceptedParentNotice(deliveryKey)) return record;
 		const replay = idempotencyKey !== undefined && this.ledger.hasResume(record.objectiveId, idempotencyKey);
 		if (record.state !== "paused" && !replay) throw new Error(`${leader}'s goal is not paused.`);
-		if (record.state === "paused") this.ledger.resume(record.objectiveId, idempotencyKey);
+		const linked = linkedLeaderMachine(record);
+		if (record.state === "paused")
+			this.ledger.resume(record.objectiveId, idempotencyKey ?? (linked ? randomUUID() : undefined));
+		if (linked) {
+			this.trigger();
+			return this.ledger.get(record.objectiveId) ?? record;
+		}
 		// The goal's messages held while it was paused start first, in the order they were filed.
 		this.deps.reconcileDelegatedMessages(record.objectiveId);
 		await this.sendToLeader(leader, "Continue your goal from where you stopped.", record.objectiveId, {
@@ -527,46 +555,106 @@ export class LeaderController {
 	// -------------------------------------------------------------------------------------------------------------
 
 	private trigger(): void {
-		if (this.disposed || this.closing || (this.passRetry && this.deps.timers.now() < this.passRetry.at)) return;
-		if (this.running) {
-			this.again = true;
-			return;
-		}
-		// Taken before the pass starts: its synchronous first steps (the mail kept for the goals, the notices acknowledged in
-		// the store) tell this controller's own listeners at once, whose trigger then asks for one more pass, not a second.
-		this.running = true;
-		void this.reconcileUntilSettled();
+		if (!this.closing) this.passes.trigger();
 	}
 
-	/** Runs passes while one more is asked for. Each complete pass drops retries for effects that no longer apply. */
-	private async reconcileUntilSettled(): Promise<void> {
-		try {
-			do {
-				this.again = false;
-				for (const retry of this.effectRetries.values()) retry.visited = false;
-				await this.reconcile();
-				for (const [key, retry] of this.effectRetries) {
-					if (!retry.visited) this.effectRetries.delete(key);
-				}
-				if (this.disposed) return;
-				const deadline = earliestDeadlineMs(this.ledger.list());
-				this.passRetry = undefined;
-				this.armAlarm(deadline);
-			} while (this.again && !this.disposed);
-		} catch (error) {
-			if (this.disposed) return;
-			this.passRetry = this.nextRetry(this.passRetry);
-			// The failing pass may not have been able to read deadlines. Retry without reading the store again here.
-			this.armAlarm();
-			harnessLog.warn("leaders", "a leader reconcile pass failed", () => ({
-				error: error instanceof Error ? error.message : String(error),
-			}));
-		} finally {
-			this.running = false;
+	private stopTurns(
+		record: DelegationRecord,
+		reason: DelegationCloseReason | "paused" | undefined,
+		snapshot = this.deps.snapshot(),
+	): boolean {
+		const machine = linkedLeaderMachine(record);
+		if (machine) {
+			const cause =
+				reason === "deadline" ? "deadline" : reason === "cancelled" || reason === "paused" ? "owner" : "revoked";
+			return this.linkedStops.confirm(record, machine, this.turnsOf(snapshot, record), cause);
 		}
+		this.deps.stop(record.charter.leader);
+		return true;
+	}
+
+	/** Only a final linked report can enter ordinary outcome settlement. Each other step owns its own replay key. */
+	private async advanceLinked(
+		record: DelegationRecord,
+		machineId: string,
+		turns: readonly AttemptRuntimeState[],
+	): Promise<boolean> {
+		const linked = this.deps.linked;
+		if (!linked) return false;
+		const { objectiveId, charter } = record;
+		const {
+			leader: alias,
+			envelope: { deadlineAt },
+		} = charter;
+		const previous = turns[0]?.dispatch.receiptOrigin;
+		const identity = previous ?? this.deps.origin();
+		const step = nextLinkedStep(record, turns, identity.sessionId);
+		if (step.kind === "wait" || step.kind === "settle") return step.kind === "settle";
+		if (step.kind === "refuse") {
+			this.forceClose(record, "leader_unavailable", step.reason);
+			return false;
+		}
+		const current = () => !this.passes.disposed && sameLinkedGoal(record, this.ledger.get(objectiveId));
+		await this.passes.retryEffect(`linked-${step.kind}:${step.key}`, async () => {
+			if (!current()) return true;
+			if (step.kind === "ask") {
+				try {
+					await this.askRoot(alias, step.question, step.key);
+				} catch (error) {
+					if (!(error instanceof DelegationQuestionLimitError)) throw error;
+					this.forceClose(
+						record,
+						"leader_unavailable",
+						"The linked leader used all its questions. Start a new goal.",
+					);
+				}
+				return true;
+			}
+			if (this.deps.runtime().workTreeHeadroom() < 1) return true;
+			const receipt = previous ? this.deps.origin() : identity;
+			if (identity.sessionId !== receipt.sessionId) {
+				this.forceClose(record, "leader_unavailable", "Only the session that started this goal can continue it.");
+				return true;
+			}
+			const reservation = this.deps.reserveLinkedTurn({ objectiveId, idempotencyKey: step.key });
+			if (reservation === "busy") return false;
+			if (reservation === "exhausted") {
+				this.forceClose(record, "budget");
+				return true;
+			}
+			try {
+				const result = await linked.place({
+					alias,
+					machineId,
+					objectiveId,
+					role: step.role,
+					instructions: step.instructions,
+					idempotencyKey: step.key,
+					origin: receipt,
+					deadlineAt,
+					budgetUsd: reservation.budgetUsd,
+					isCurrent: () =>
+						current() &&
+						(deadlineAt === undefined || Date.parse(deadlineAt) > this.deps.now()) &&
+						reservation.current(),
+				});
+				if (!current()) return true;
+				if (result === "busy") return false;
+				if (result === "stale") this.trigger();
+				else if (typeof result === "object") this.forceClose(record, "leader_unavailable", result.refused);
+				return true;
+			} catch (error) {
+				if (error instanceof WorkTreeCapacityError) return true;
+				throw error;
+			} finally {
+				reservation.release();
+			}
+		});
+		return false;
 	}
 
 	private async reconcile(): Promise<void> {
+		this.deps.refreshLinkedTurnBudgets();
 		this.mailRecheckAt = undefined;
 		this.ledger.reconcileAskDeliveries(
 			(deliveryId) =>
@@ -576,10 +664,12 @@ export class LeaderController {
 		);
 		const snapshot = this.deps.snapshot();
 		const records = readDelegations(snapshot);
+		const retained = new Set(records.map((record) => record.objectiveId));
+		this.linkedStops.retain(retained);
 		// The mail kept for goals the store no longer holds open (or at all) is released.
 		this.deps.mail.retainGoals(
 			new Set(records.filter(isOpenDelegation).map((record) => record.objectiveId)),
-			new Set(records.map((record) => record.objectiveId)),
+			retained,
 		);
 		if (records.length === 0) return;
 		const aliases = new Map<string, string | undefined>();
@@ -592,21 +682,30 @@ export class LeaderController {
 		const nowMs = this.deps.now();
 		let changed = false;
 		for (const listed of records) {
-			if (this.disposed) return;
+			if (this.passes.disposed) return;
 			// A nested goal that an earlier cascade of this pass closed is read from the store, not from the snapshot taken before it.
 			const record = this.ledger.get(listed.objectiveId) ?? listed;
+			const machine = linkedLeaderMachine(record);
+			if (machine && (record.state === "paused" || (!isOpenDelegation(record) && record.closeReason !== "settled")))
+				await this.passes.retryEffect(`leader-stop:${record.objectiveId}`, async () =>
+					this.stopTurns(record, record.state === "paused" ? "paused" : record.closeReason, snapshot),
+				);
 			if (!isOpenDelegation(record)) {
 				if (!this.settled.has(record.objectiveId)) await this.settleClosed(record, snapshot, bots, aliasOf);
 				continue;
 			}
 			if (record.state !== "running") continue;
 			const leader = bots.get(record.charter.leader);
-			if (!leader || leader.retired) {
+			if (
+				!leader ||
+				leader.retired ||
+				(machine && (!leader.remote || !leader.leader || this.deps.linked?.machine(leader.agentId) !== machine))
+			) {
 				this.forceClose(record, "leader_unavailable");
 				changed = true;
 				continue;
 			}
-			this.ensureSubtree(leader.agentId, this.parentOf(record, records)?.charter.leader);
+			if (!machine) this.ensureSubtree(leader.agentId, this.parentOf(record, records)?.charter.leader);
 			const deadline = record.charter.envelope.deadlineAt;
 			if (deadline !== undefined && Date.parse(deadline) <= nowMs) {
 				this.forceClose(record, "deadline");
@@ -615,7 +714,6 @@ export class LeaderController {
 			}
 			// Every turn filed under this delegation: the leader's own and those its work started, nothing else.
 			const delegated = this.turnsOf(snapshot, record);
-			const { leaderTurns, ownedTurns } = splitTurnsByLeader(delegated, aliasOf, leader.agentId);
 			const stop = delegationBudgetStop(
 				record,
 				snapshot,
@@ -629,20 +727,22 @@ export class LeaderController {
 				changed = true;
 				continue;
 			}
-			const ranAliases = [
-				...new Set([
-					leader.agentId,
-					...delegated.flatMap((turn) => {
-						const alias = turn.agentId === undefined ? undefined : aliasOf(turn.agentId);
-						return alias === undefined ? [] : [alias];
-					}),
-				]),
-			];
-			if (this.deps.subscriptionExhausted(ranAliases)) {
-				this.forceClose(record, "allowance");
-				changed = true;
+			if (machine && !(await this.advanceLinked(record, machine, delegated))) continue;
+			if (this.passes.disposed || (machine && !sameLinkedGoal(record, this.ledger.get(record.objectiveId))))
 				continue;
+			if (!machine) {
+				const ranAliases = new Set([leader.agentId]);
+				for (const turn of delegated) {
+					const alias = turn.agentId === undefined ? undefined : aliasOf(turn.agentId);
+					if (alias !== undefined) ranAliases.add(alias);
+				}
+				if (this.deps.subscriptionExhausted([...ranAliases])) {
+					this.forceClose(record, "allowance");
+					changed = true;
+					continue;
+				}
 			}
+			const { leaderTurns, ownedTurns } = splitTurnsByLeader(delegated, aliasOf, leader.agentId);
 			const last = leaderTurns.at(-1);
 			if (!last || NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(last.status)) continue;
 			// A bot's result that has not reached the agent that started it is the goal's unfinished work: its handoff files
@@ -659,7 +759,7 @@ export class LeaderController {
 			if (this.awaitsMail(record, bots)) continue;
 			// A question the leader asked in the middle of its goal waits for its answer: a leader turn that started after it.
 			const lastAsk = record.askedAt.at(-1);
-			if (lastAsk !== undefined && last.createdAt <= lastAsk) continue;
+			if (!machine && lastAsk !== undefined && last.createdAt <= lastAsk) continue;
 			const lastOutcome = sameOutcomeAttempt(snapshot.tasks[last.taskId]?.outcome, last.attemptId);
 			if (
 				lastOutcome &&
@@ -671,17 +771,11 @@ export class LeaderController {
 			// A goal this leader handed on settles first: each one is open, or its Outcome has not reached this leader yet.
 			const handedOn = records.filter((child) => child.charter.parentObjectiveId === record.objectiveId);
 			if (handedOn.some((child) => isOpenDelegation(child) || !child.outcomeDeliveredToParent)) continue;
-			const outcome = this.composeOutcome(record, snapshot, leaderTurns, ownedTurns, "settled");
-			const closed = this.ledger.close(record.objectiveId, outcome, "settled");
-			harnessLog.info("leaders", "a delegated goal ended", () => ({
-				leader: leader.agentId,
-				status: outcome.status,
-				blocker: outcome.blocker,
-			}));
+			const closed = this.recordOutcome(record, snapshot, leaderTurns, ownedTurns, "settled");
 			await this.settleClosed(closed, this.deps.snapshot(), bots, aliasOf);
 			changed = true;
 		}
-		if (this.disposed) return;
+		if (this.passes.disposed) return;
 		changed = (await this.dispatchQueued(bots)) || changed;
 		if (changed) this.notifyListeners();
 	}
@@ -738,11 +832,11 @@ export class LeaderController {
 		leader: string,
 		content: string,
 		objectiveId: string,
-		options?: { readonly idempotencyKey?: string; readonly fromLeader?: string },
+		options?: Parameters<LeaderControllerDeps["send"]>[3],
 	): Promise<void> {
 		const prior = this.sendChains.get(leader) ?? Promise.resolve();
 		const run = prior.then(() => {
-			if (this.disposed) throw new Error("Leader controller is disposed.");
+			if (this.passes.disposed) throw new Error("Leader controller is disposed.");
 			return this.deps.send(leader, content, objectiveId, options);
 		});
 		const settled = run.then(
@@ -765,9 +859,13 @@ export class LeaderController {
 		parent: DelegationRecord,
 		content: string,
 		idempotencyKey: string,
-		fromLeader: string,
+		child: DelegationRecord,
 	): Promise<void> {
-		return this.sendToLeader(parent.charter.leader, content, parent.objectiveId, { idempotencyKey, fromLeader });
+		return this.sendToLeader(parent.charter.leader, content, parent.objectiveId, {
+			idempotencyKey,
+			fromLeader: child.charter.leader,
+			...(linkedLeaderMachine(child) ? { thirdParty: true } : {}),
+		});
 	}
 
 	/** Every pending terminal notice of a delegation's leader turn is consumed here; the store already says what it means. */
@@ -797,7 +895,7 @@ export class LeaderController {
 		);
 		let changed = false;
 		for (const record of records) {
-			if (this.disposed) return changed;
+			if (this.passes.disposed) return changed;
 			if (record.state !== "queued" || busy.has(record.charter.leader)) continue;
 			busy.add(record.charter.leader);
 			const leader = bots.get(record.charter.leader);
@@ -806,7 +904,13 @@ export class LeaderController {
 				changed = true;
 				continue;
 			}
-			if (!this.leaderIdle(leader.agentId)) continue;
+			if (linkedLeaderMachine(record)) {
+				this.ledger.markDispatched(record.objectiveId);
+				changed = true;
+				this.trigger();
+				continue;
+			}
+			if (!this.leaderIdle(leader.agentId) || this.deps.runtime().workTreeHeadroom() < 1) continue;
 			// A standing leader's idle runtime from before it could lead bots is restarted, so the goal's start is granted its children.
 			this.deps.restartLeaderRuntimeIfLeaf(leader.agentId);
 			const brief = renderLeaderBrief({
@@ -822,7 +926,7 @@ export class LeaderController {
 					idempotencyKey: `leader-dispatch:${record.objectiveId}`,
 				});
 			} catch (error) {
-				if (this.disposed) return changed;
+				if (this.passes.disposed) return changed;
 				harnessLog.warn("leaders", "a leader could not be started for its goal", () => ({
 					leader: leader.agentId,
 					error: error instanceof Error ? error.message : String(error),
@@ -847,32 +951,26 @@ export class LeaderController {
 
 	/** Stops one delegation's leader and records its Outcome as the close: the settle (delivery) follows the whole cascade. */
 	private closeRecord(record: DelegationRecord, reason: DelegationCloseReason, remedy?: string): DelegationRecord {
-		if (record.state === "running" || record.state === "paused") this.deps.stop(record.charter.leader);
+		if (record.state === "running" || record.state === "paused") this.stopTurns(record, reason);
 		const snapshot = this.deps.snapshot();
 		const { leaderTurns, ownedTurns } = splitTurnsByLeader(
 			this.turnsOf(snapshot, record),
 			(agentId) => this.deps.directBotOf(agentId),
 			record.charter.leader,
 		);
-		const outcome = this.composeOutcome(record, snapshot, leaderTurns, ownedTurns, reason, remedy);
-		const closed = this.ledger.close(record.objectiveId, outcome, reason);
-		harnessLog.info("leaders", "a delegated goal was closed early", () => ({
-			leader: record.charter.leader,
-			reason,
-		}));
-		return closed;
+		return this.recordOutcome(record, snapshot, leaderTurns, ownedTurns, reason, remedy);
 	}
 
-	/** The delegation's Outcome at this moment; see `composeDelegationOutcome`. */
-	private composeOutcome(
+	/** Commit the outcome before any delivery, including recovery of an externally closed objective. */
+	private recordOutcome(
 		record: DelegationRecord,
 		snapshot: TaskRuntimeProjection,
 		leaderTurns: readonly AttemptRuntimeState[],
 		ownedTurns: readonly AttemptRuntimeState[],
 		reason: DelegationCloseReason,
 		remedy?: string,
-	): Outcome {
-		return composeDelegationOutcome({
+	): DelegationRecord {
+		const outcome = composeDelegationOutcome({
 			objectiveId: record.objectiveId,
 			snapshot,
 			leaderAttempts: leaderTurns,
@@ -881,6 +979,14 @@ export class LeaderController {
 			remedy,
 			recordedAt: iso(this.deps.now()),
 		});
+		const closed = this.ledger.close(record.objectiveId, outcome, reason);
+		harnessLog.info("leaders", "a delegated goal ended", () => ({
+			leader: record.charter.leader,
+			reason: closed.closeReason,
+			status: closed.outcome?.status,
+			blocker: closed.outcome?.blocker,
+		}));
+		return closed;
 	}
 
 	/** After a close: wake the orchestrator (or the parent leader) once with the Outcome, then retire a goal leader whose only goal this was. */
@@ -893,22 +999,22 @@ export class LeaderController {
 		this.releaseSubtree(record.charter.leader, `delegation_${record.closeReason ?? "settled"}`);
 		// Every close releases what the goal's messages held while it was paused, including a close from paused (a cancel).
 		this.deps.reconcileDelegatedMessages(record.objectiveId);
-		if (!record.outcome) {
-			// The objective was settled outside this controller; the Outcome still has to be recorded and told.
-			if (record.objectiveStatus === "completed" || record.objectiveStatus === "cancelled") {
-				const outcome = this.composeOutcome(record, snapshot, [], [], "cancelled");
-				const closed = this.ledger.close(record.objectiveId, outcome, "cancelled");
-				if (closed.outcome) await this.settleClosed(closed, snapshot, bots, aliasOf);
-			}
-			return;
-		}
+		if (!record.outcome && (record.objectiveStatus === "completed" || record.objectiveStatus === "cancelled"))
+			record = this.recordOutcome(record, snapshot, [], [], "cancelled");
+		if (!record.outcome) return;
 		// A crash between recording the Outcome and settling the objective left it open; the record says how it ends.
 		if (record.objectiveStatus === "active" || record.objectiveStatus === "paused")
 			record = this.ledger.settle(record.objectiveId);
-		if (!(await this.deliverOutcome(record, snapshot, aliasOf)) || this.disposed) return;
+		if (!(await this.deliverOutcome(record, snapshot, aliasOf)) || this.passes.disposed) return;
 		const leader = bots.get(record.charter.leader);
 		// A standing leader whose goal has ended restarts an idle runtime that predates leading bots (see the restart below).
-		if (leader && !leader.retired && record.charter.appointedBy === "owner" && this.leaderIdle(leader.agentId))
+		if (
+			leader &&
+			!leader.remote &&
+			!leader.retired &&
+			record.charter.appointedBy === "owner" &&
+			this.leaderIdle(leader.agentId)
+		)
 			this.deps.restartLeaderRuntimeIfLeaf(leader.agentId);
 		const retireDue =
 			record.charter.appointedBy === "root" &&
@@ -916,7 +1022,7 @@ export class LeaderController {
 			!leader.retired &&
 			!this.leadsOpenDelegation(leader.agentId);
 		if (retireDue) {
-			const retired = await this.retryEffect(`leader-retire:${record.objectiveId}`, async () => {
+			const retired = await this.passes.retryEffect(`leader-retire:${record.objectiveId}`, async () => {
 				if (!this.leaderIdle(leader.agentId)) return false;
 				const result = this.deps.retire(leader.agentId);
 				if (!result.retired) throw new Error(result.detail);
@@ -956,18 +1062,18 @@ export class LeaderController {
 		if (parent || parentAlreadyReceived) {
 			// A paused parent takes the Outcome when it resumes. A receipt can be recorded even after a pause or close.
 			if (!parentAlreadyReceived && parent?.state !== "running") return false;
-			return this.retryEffect(deliveryId, async () => {
+			return this.passes.retryEffect(deliveryId, async () => {
 				if (parent && !parentAlreadyReceived) {
 					const content = leaderOutcomeNotice({ ...notice, to: "parent_leader" });
-					await this.sendToParent(parent, content, deliveryId, record.charter.leader);
-					if (this.disposed) return false;
+					await this.sendToParent(parent, content, deliveryId, record);
+					if (this.passes.disposed) return false;
 				}
 				this.ledger.recordChildOutcomeDelivered(record.objectiveId);
 				return true;
 			});
 		}
 		if (this.deps.hasDelivered(deliveryId)) return true;
-		return this.retryEffect(deliveryId, () =>
+		return this.passes.retryEffect(deliveryId, () =>
 			this.deliverOnce(deliveryId, {
 				customType: LEADER_OUTCOME_CUSTOM_TYPE,
 				display: true,
@@ -1017,15 +1123,15 @@ export class LeaderController {
 			if (parent.state !== "running") return;
 			const content = leaderQuestionNotice({ ...notice, to: "parent_leader" });
 			if (
-				await this.retryEffect(deliveryId, async () => {
-					await this.sendToParent(parent, content, deliveryId, leader.agentId);
+				await this.passes.retryEffect(deliveryId, async () => {
+					await this.sendToParent(parent, content, deliveryId, record);
 					return true;
 				})
 			)
 				this.delivered.add(deliveryId);
 			return;
 		}
-		await this.retryEffect(deliveryId, () =>
+		await this.passes.retryEffect(deliveryId, () =>
 			this.deliverOnce(deliveryId, {
 				customType: LEADER_QUESTION_CUSTOM_TYPE,
 				display: true,
@@ -1061,61 +1167,6 @@ export class LeaderController {
 
 	private displayName(alias: string): string {
 		return this.deps.bots().find((bot) => bot.agentId === alias)?.displayName ?? alias;
-	}
-
-	private nextRetry(previous?: LeaderRetry): LeaderRetry {
-		const delay = previous ? Math.min(previous.delay * 2, LEADER_RETRY_MAX_MS) : LEADER_RETRY_INITIAL_MS;
-		return { at: this.deps.timers.now() + delay, delay, visited: true };
-	}
-
-	private async retryEffect(key: string, effect: () => Promise<boolean>): Promise<boolean> {
-		if (this.disposed) return false;
-		const retry = this.effectRetries.get(key);
-		if (retry && this.deps.timers.now() < retry.at) {
-			retry.visited = true;
-			return false;
-		}
-		try {
-			if (await effect()) {
-				this.effectRetries.delete(key);
-				return true;
-			}
-		} catch (error) {
-			harnessLog.warn("leaders", "a leader effect could not complete", () => ({
-				key,
-				error: error instanceof Error ? error.message : String(error),
-			}));
-			if (error instanceof BotUnreachableError) {
-				this.effectRetries.delete(key);
-				return false;
-			}
-		}
-		if (!this.disposed) this.effectRetries.set(key, this.nextRetry(retry));
-		return false;
-	}
-
-	/** One alarm for deadlines, held mail, and the next eligible retry. */
-	private armAlarm(deadline?: number): void {
-		if (this.disposed) return;
-		const now = this.deps.timers.now();
-		let next = this.passRetry?.at ?? Infinity;
-		if (!this.passRetry) {
-			const orchestrationNow = this.deps.now();
-			next = now + Math.min(deadline ?? Infinity, this.mailRecheckAt ?? Infinity) - orchestrationNow;
-			for (const retry of this.effectRetries.values()) next = Math.min(next, retry.at);
-		}
-		if (this.timer?.at === next) return;
-		if (this.timer) this.deps.timers.clearTimeout(this.timer.handle);
-		this.timer = undefined;
-		if (!Number.isFinite(next)) return;
-		const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, next - now));
-		this.timer = {
-			at: next,
-			handle: this.deps.timers.setTimeout(() => {
-				this.timer = undefined;
-				this.trigger();
-			}, delay),
-		};
 	}
 
 	private notifyListeners(): void {

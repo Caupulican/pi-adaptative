@@ -18,9 +18,11 @@
  * logged v1 prune keeps its v1 meaning and digest while new prunes emit v2.
  */
 
+import { HOST_EVENT_RECORD_FIELDS } from "../events/host-event-state.ts";
 import { englishText, type InterfaceText } from "../language/interface-text.ts";
-import type { OrchestrationEvent } from "./contracts.ts";
+import { MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE, type OrchestrationEvent } from "./contracts.ts";
 import { projectionForStorage } from "./dispatch-storage.ts";
+import { objectiveEvidenceCounts } from "./objective-evidence-capacity.ts";
 import {
 	assertRetentionPruneWellFormed,
 	closedObjectiveHolds,
@@ -33,7 +35,11 @@ import {
 } from "./retention-eligibility.ts";
 import { RETENTION_AGGREGATE_ID, retentionPrunedPayloadFromValue } from "./retention-event.ts";
 import { projectionFromSnapshot } from "./task-runtime-codecs.ts";
-import { requestedProjectionSlots } from "./task-runtime-projection.ts";
+import {
+	assertBoundedIdentifierList,
+	projectionCapacity,
+	requestedProjectionSlots,
+} from "./task-runtime-projection.ts";
 import {
 	DurableTaskRuntimeError,
 	type OrchestrationProjectionCapacity,
@@ -220,6 +226,51 @@ export function assertLifetimeHeadroom(
 		if (slots <= capacity.headroom[record.field]) continue;
 		throw new DurableTaskRuntimeError(describeRecordShortfall(state, record, slots, capacity, external));
 	}
+}
+
+/** Preflight every record a compound admission needs before its first append. */
+export function assertProjectionHeadroom(
+	state: TaskRuntimeProjection,
+	required: OrchestrationProjectionHeadroomRequest,
+): OrchestrationProjectionCapacity {
+	const capacity = projectionCapacity(state);
+	for (const field of HOST_EVENT_RECORD_FIELDS) {
+		const slots = requestedProjectionSlots(required[field], field);
+		if (slots > capacity.headroom[field])
+			throw new DurableTaskRuntimeError(`Orchestration ${field} lacks ${slots} required slots.`);
+	}
+	assertLifetimeHeadroom(state, capacity, required);
+	return capacity;
+}
+
+/** Count an idempotent objective evidence batch against both objective and projection capacity. */
+export function assertObjectiveEvidenceHeadroom(
+	state: TaskRuntimeProjection,
+	objectiveId: string,
+	evidenceIds: readonly string[],
+): number {
+	assertBoundedIdentifierList(evidenceIds, MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE, "Objective evidence ids");
+	const objective = state.objectives[objectiveId];
+	const existingIds = new Set(objective?.evidence.map((evidence) => evidence.evidenceId) ?? []);
+	let required = 0;
+	for (const evidenceId of evidenceIds) {
+		if (!existingIds.has(evidenceId)) required += 1;
+	}
+	if (
+		(objective ? objectiveEvidenceCounts(objectiveId, objective.evidence).independent : 0) + required >
+		MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE
+	) {
+		throw new DurableTaskRuntimeError(
+			`Orchestration objective evidence limit (${MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE}) lacks ${required} required slots.`,
+		);
+	}
+	const capacity = projectionCapacity(state);
+	if (required > capacity.headroom.evidence) {
+		throw new DurableTaskRuntimeError(
+			`Orchestration evidence limit (${capacity.limits.evidence}) lacks ${required} required slots.`,
+		);
+	}
+	return required;
 }
 
 /**

@@ -29,7 +29,7 @@ import {
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	objectiveTakesNewWork,
 } from "./contracts.ts";
-import { assertObjectiveRouteOwner, objectiveRouteOriginFields } from "./dispatch-request-fields.ts";
+import { assertObjectiveRouteOwner, dispatchPlacement, objectiveRouteOriginFields } from "./dispatch-request-fields.ts";
 import { OrchestrationEventStore } from "./event-store.ts";
 import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { sourceGoalId } from "./goal-objective-id.ts";
@@ -90,6 +90,7 @@ export function ledgerSkip(error: unknown): string {
 export interface DelegationLedgerOptions {
 	orchestrationHome: OrchestrationHome;
 	sessionId: string;
+	treeCeiling?: () => number;
 	now?: () => number;
 	store?: OrchestrationEventStore;
 	assertGoalIdentity?: (goal: GoalState | string) => void;
@@ -128,6 +129,8 @@ export interface PrepareDelegationInput {
 	/** Provenance of the admitted model; recorded on the dispatch, never compared as identity. */
 	modelRouteSource?: WorkerModelRouteSource;
 	modelPinSource?: string;
+	/** Native plan target placement identity captured before this worker attempt is accepted. */
+	planPlacement?: ManagedLanePlacement;
 }
 
 export interface PrepareManagedDelegationInput {
@@ -141,10 +144,12 @@ export interface PrepareManagedDelegationInput {
 	riskBudget: RiskBudget;
 	goal?: GoalState;
 	goalId?: string;
+	/** An existing active leader objective selected by the host placer. */
+	delegationObjectiveId?: string;
 	worktreeLaneKey?: string;
 	worktreeLanePath?: string;
 	/** The placed job's placement key, when a placer placed this lane's job. */
-	placement?: ManagedLanePlacement;
+	placement?: Omit<ManagedLanePlacement, "botId">;
 	/** The input the placed job's work serves, when its placer's dispatch names one. */
 	receiptOrigin?: OrchestrationDispatchRequest["receiptOrigin"];
 	/** Exact granted knowledge versions of this turn's task; never their values. */
@@ -257,6 +262,19 @@ export function isLeaderDelegationObjectiveId(objectiveId: string): boolean {
 	return objectiveId.startsWith(LEADER_DELEGATION_OBJECTIVE_PREFIX);
 }
 
+/** A managed turn may join an existing leader objective, never create or reactivate one. */
+export function assertManagedDelegationObjective(
+	snapshot: TaskRuntimeProjection,
+	objectiveId: string | undefined,
+): void {
+	if (objectiveId === undefined) return;
+	if (
+		!isLeaderDelegationObjectiveId(objectiveId) ||
+		!objectiveTakesNewWork(snapshot.objectives[objectiveId]?.objective)
+	)
+		throw new DurableTaskRuntimeError("Managed leader work requires its existing active delegation objective.");
+}
+
 function attemptForControlMessage(snapshot: TaskRuntimeProjection, controlMessageId: string | undefined) {
 	return controlMessageId?.trim()
 		? Object.values(snapshot.attempts).find((attempt) => attempt.dispatch.controlMessageId === controlMessageId)
@@ -325,6 +343,7 @@ export class DelegationOrchestrationLedger {
 		this.assertGoalIdentity = options.assertGoalIdentity;
 		this.goalSourcePosition = options.goalSourcePosition;
 		this.runtime = new DurableTaskRuntime({
+			treeCeiling: options.treeCeiling,
 			store:
 				options.store ??
 				new OrchestrationEventStore({
@@ -355,6 +374,12 @@ export class DelegationOrchestrationLedger {
 	}
 
 	prepare(input: PrepareDelegationInput): AttemptRuntimeState {
+		const placement =
+			input.planPlacement === undefined ? undefined : dispatchPlacement(input.planPlacement, "planPlacement");
+		if (input.planPlacement !== undefined && !placement?.plan)
+			throw new DurableTaskRuntimeError("A native plan placement must identify its plan step.");
+		if (input.modelTransfer && placement)
+			throw new DurableTaskRuntimeError("A model transfer cannot carry a plan placement.");
 		if (input.modelTransfer) return this.prepareModelTransfer(input, input.modelTransfer);
 		const profile = input.executionContract.worker.profile;
 		const evidence = dispatchEvidence(input);
@@ -387,6 +412,7 @@ export class DelegationOrchestrationLedger {
 				...(input.modelRouteSource ? { modelRouteSource: input.modelRouteSource } : {}),
 				...(input.modelPinSource ? { modelPinSource: input.modelPinSource } : {}),
 				...(input.reviewScope ? { reviewScope: input.reviewScope } : {}),
+				...(placement ? { placement } : {}),
 			},
 		}).attempt;
 	}
@@ -432,6 +458,11 @@ export class DelegationOrchestrationLedger {
 	}
 
 	prepareManaged(input: PrepareManagedDelegationInput): AttemptRuntimeState {
+		if ("botId" in (input.placement ?? {}))
+			throw new DurableTaskRuntimeError("A remote managed placement cannot name a local bot.");
+		assertManagedDelegationObjective(this.runtime.getSnapshot(), input.delegationObjectiveId);
+		if (input.delegationObjectiveId !== undefined && (input.goal !== undefined || input.goalId !== undefined))
+			throw new DurableTaskRuntimeError("Managed leader work cannot also bind to a foreground goal.");
 		if (!Number.isSafeInteger(input.dispatchSequence) || input.dispatchSequence < 1) {
 			throw new DurableTaskRuntimeError("Managed dispatch sequence must be a positive integer.");
 		}
@@ -450,6 +481,7 @@ export class DelegationOrchestrationLedger {
 				)?.dispatch.turnOrigin;
 		return this.prepareNormalized({
 			laneId: taskId,
+			...(input.delegationObjectiveId !== undefined ? { delegationObjectiveId: input.delegationObjectiveId } : {}),
 			instructions: input.instructions,
 			profileId: input.profileId,
 			role: input.role,
@@ -674,6 +706,8 @@ export class DelegationOrchestrationLedger {
 		}
 		let snapshot = this.runtime.getSnapshot();
 		const identitySnapshotOrdinal = snapshot.lastOrdinal;
+		if (input.dispatchMetadata?.executionKind === "managed-process")
+			assertManagedDelegationObjective(snapshot, input.delegationObjectiveId);
 		const controlMessageId = input.dispatchMetadata?.controlMessageId;
 		const replayedAttempt = attemptForControlMessage(snapshot, controlMessageId);
 		// Reuse the durable owner even when a retry allocated a different candidate lane. The identity checks below

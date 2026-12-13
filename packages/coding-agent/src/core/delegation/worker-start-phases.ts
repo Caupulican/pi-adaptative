@@ -21,7 +21,12 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import { dispatchReceiptOrigin, dispatchTurnOrigin, type FleetDispatch } from "../fleet/fleet-types.ts";
+import {
+	dispatchReceiptOrigin,
+	dispatchTurnOrigin,
+	type FleetDispatch,
+	fleetWorkerReplayKey,
+} from "../fleet/fleet-types.ts";
 import {
 	ESCALATION_AUTHORITY_MISMATCH,
 	type FleetLocalStart,
@@ -30,6 +35,8 @@ import {
 } from "../fleet/local-admit.ts";
 import type { WorkerExecutionAuthorityContract, WorkerRole } from "../orchestration/contracts.ts";
 import { type AttemptRuntimeState, isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-state.ts";
+import { WORK_TREE_CAPACITY_EXHAUSTED, WorkTreeCapacityError } from "../orchestration/work-tree-capacity.ts";
+import type { PreparePlanBot } from "./bot-plan-target.ts";
 import { awaitWorkerStartSettlement, type WorkerModelMove } from "./worker-credential-health.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { workerPreflightSignal } from "./worker-directory-admission.ts";
@@ -78,6 +85,7 @@ export type QueuedWorkerAttemptOutcome =
 
 /** What the phases read from, and ask of, the worker controller. `A` is the controller's fresh admission. */
 export interface WorkerStartPhasePort<A> {
+	readonly prepareBot?: PreparePlanBot;
 	/** Aborted when the controller is disposed. */
 	readonly closed: AbortSignal;
 	/** The request as the controller keeps it: cloned, with its knowledge grant and receipt origin captured. */
@@ -113,6 +121,7 @@ export interface WorkerStartPhasePort<A> {
 }
 
 interface PreparedDispatch<A> {
+	readonly bot?: { readonly id: string; readonly current: () => boolean };
 	readonly request: WorkerDelegationRequest;
 	readonly selected: Exclude<WorkerStartAdmission<A>, { kind: "refused" }>;
 }
@@ -223,8 +232,8 @@ export function workerRequestForDispatch(
 		...(dispatch.plan
 			? {
 					planStep: {
-						planId: dispatch.plan.planId,
-						nodeId: dispatch.plan.nodeId,
+						idempotencyKey: dispatch.idempotencyKey,
+						plan: dispatch.plan,
 						...(deep ? { deep: true as const } : {}),
 					},
 				}
@@ -252,7 +261,7 @@ export function workerRequestForDispatch(
 		...(dispatch.escalation?.attemptOfTaskId ? { attemptOf: { taskId: dispatch.escalation.attemptOfTaskId } } : {}),
 		...(dispatch.escalation?.supersedesTaskId ? { supersedesTaskId: dispatch.escalation.supersedesTaskId } : {}),
 		...(dispatch.escalation ? { escalationOutcomeId: dispatch.escalation.outcomeId } : {}),
-		messageReplayKey: `fleet:${dispatch.idempotencyKey}`,
+		messageReplayKey: fleetWorkerReplayKey(dispatch.idempotencyKey),
 		...(Object.keys(authority).length > 0 ? { authority } : {}),
 		taskContext: {
 			requirementIds: [...(dispatch.escalation?.requirementIds ?? dispatch.requirementIds)],
@@ -296,9 +305,18 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 
 	// ---- the fleet half (FleetLocalStartPort) ----
 
-	prepare(dispatch: FleetDispatch, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; skipReason: string }> {
+	prepare(
+		dispatch: FleetDispatch,
+		signal?: AbortSignal,
+		botId?: string,
+	): Promise<{ ok: true } | { ok: false; skipReason: string }> {
 		const key = dispatch.idempotencyKey;
-		if (this.prepared.has(key)) return Promise.resolve({ ok: true });
+		const previous = this.prepared.get(key);
+		if (previous) {
+			if (previous.bot?.id === botId && (!previous.bot || previous.bot.current()))
+				return Promise.resolve({ ok: true });
+			this.release(key);
+		}
 		const running = this.preparing.get(key);
 		if (running) return running;
 		if (this.port.closed.aborted) return Promise.resolve({ ok: false, skipReason: "session_disposed" });
@@ -306,9 +324,14 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			return Promise.resolve({ ok: false, skipReason: "worker_dispatch_queue_full" });
 		const verifier = dispatch.verification ? this.port.planVerifierPreset(dispatch.verification) : undefined;
 		if (verifier && !verifier.ok) return Promise.resolve({ ok: false, skipReason: verifier.reason });
-		const captured = this.port.capture(
-			workerRequestForDispatch(dispatch, this.port.sessionCwd(), verifier?.ok ? verifier.resolved : undefined),
+		const request = workerRequestForDispatch(
+			dispatch,
+			this.port.sessionCwd(),
+			verifier?.ok ? verifier.resolved : undefined,
 		);
+		const named = botId === undefined ? undefined : this.port.prepareBot?.(botId, request);
+		if (botId !== undefined && !named) return Promise.resolve({ ok: false, skipReason: "plan_bot_unavailable" });
+		const captured = this.port.capture(named?.request ?? request);
 		const preparation = this.port
 			.admitted(
 				async (): Promise<{ ok: true } | { ok: false; skipReason: string }> => {
@@ -330,7 +353,11 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 							)
 								return { ok: false, skipReason: ESCALATION_AUTHORITY_MISMATCH };
 						}
-						this.prepared.set(key, { request: captured, selected });
+						this.prepared.set(key, {
+							request: captured,
+							selected,
+							...(named && botId !== undefined ? { bot: { id: botId, current: named.current } } : {}),
+						});
 						return { ok: true };
 					} finally {
 						if (!this.prepared.has(key) && selected.kind === "fresh") await selected.release();
@@ -364,9 +391,12 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			this.prepared.delete(key);
 			let result: WorkerStartMaterialized | undefined;
 			try {
+				if (entry.bot && !entry.bot.current()) return { started: false, skipReason: "plan_bot_unavailable" };
 				result = this.port.materialize(entry.request, selected.admission);
 				return result;
 			} catch (error) {
+				if (error instanceof WorkTreeCapacityError)
+					return { started: false, skipReason: WORK_TREE_CAPACITY_EXHAUSTED };
 				return {
 					started: false,
 					skipReason: `worker_start_error:${error instanceof Error ? error.message : String(error)}`,

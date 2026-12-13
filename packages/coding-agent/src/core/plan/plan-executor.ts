@@ -22,17 +22,13 @@ import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { renderCommsStateLine } from "../comms/comms-records.ts";
 import type { WorkerLaneIsolationDeps } from "../delegation/worker-lane-isolation.ts";
 import type { Outcome } from "../delegation/worker-outcome-contract.ts";
-import { PLAN_VERIFIER_UNAVAILABLE } from "../delegation/worker-profile-resolver.ts";
-import type { FleetDispatch, FleetRefusal, FleetScheduler, RoomQuery } from "../fleet/fleet-types.ts";
-import { weightOf } from "../fleet/local-admit.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { HarnessNoticeObservation } from "../harness-notice.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
-import type { DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
-import type { Placement } from "../placement/placement-types.ts";
 import type { ProofStakesLevel } from "../proof/stakes-levels.ts";
 import { workerResultStakes } from "../proof/worker-proof-sheet.ts";
 import type { OperationEffectEngine } from "../system-one/operation-classifier.ts";
@@ -51,7 +47,7 @@ import {
 	workerJoinResult,
 } from "./joins.ts";
 import { acceptPlanCall } from "./plan-acceptance.ts";
-import { decidePlacement, tryBuildPlanDispatch } from "./plan-dispatch.ts";
+import { tryBuildPlanDispatch } from "./plan-dispatch.ts";
 import { planStepTaskId } from "./plan-evidence.ts";
 import type { PlanCallContext, PlanExecutorPort, PlanToolInput, PlanToolResult } from "./plan-executor-port.ts";
 import { PlanFingerprint, sameVisibleView } from "./plan-fingerprint.ts";
@@ -72,18 +68,11 @@ import {
 	planVersionOrigins,
 } from "./plan-graph.ts";
 import { lostPlanNotices } from "./plan-lost-notice.ts";
-import {
-	MergeLandings,
-	type MergeStep,
-	mergeLanes,
-	mergeWorkerNodes,
-	WORKTREE_UNAVAILABLE,
-	worktreeUnavailableWords,
-} from "./plan-merge.ts";
+import { MergeLandings, type MergeStep, mergeLanes, mergeWorkerNodes } from "./plan-merge.ts";
 import { PLAN_NODE_MACHINE } from "./plan-node-machine.ts";
-import { placementFor } from "./plan-placement.ts";
 import { type PlanAction, type PlanUpdateIntent, reconcilePlans } from "./plan-reconcile.ts";
 import { planNodeOfTask } from "./plan-reducer.ts";
+import { type PlanReleasePorts, PlanReleases } from "./plan-releases.ts";
 import { PlanResultGates } from "./plan-result-gates.ts";
 import { placeHereNodes, resolveSince, verifyWrapNodes } from "./plan-revision.ts";
 import { planUpdateDelivery, planUpdateDeliveryId } from "./plan-update.ts";
@@ -99,32 +88,14 @@ import type { WorkerWriteReach } from "./plan-write-facts.ts";
 
 /** Reconcile passes one drain may run before it yields to the next event. */
 const MAX_DRAIN_PASSES = 16;
-const NO_MACHINES: ReadonlySet<string> = new Set();
 
-type PlanFleet = Pick<
-	FleetScheduler,
-	| "prepare"
-	| "admit"
-	| "cancel"
-	| "room"
-	| "subscribeRoom"
-	| "releasePrepared"
-	| "placementCandidates"
-	| "boundMachine"
-	| "hasRemoteBackend"
-	| "subscribeCandidates"
->;
-
-export interface PlanExecutorDeps {
-	readonly runtime: () => DurableTaskRuntime;
+export interface PlanExecutorDeps extends PlanReleasePorts {
 	/** Fires after every orchestration store commit. */
 	readonly subscribeStore: (listener: () => void) => () => void;
-	readonly fleet: () => PlanFleet;
 	/** Where the session's workers may write, read at each plan call (F11). */
 	readonly workerWrites: () => WorkerWriteReach;
 	readonly engine: () => OperationEffectEngine | undefined;
 	readonly goal: () => GoalState | undefined;
-	readonly sessionId: () => string;
 	readonly orchestrationHome: () => OrchestrationHome;
 	/** The root's session branch, root to leaf (the J4 excerpt and the request a plan answers). */
 	readonly rootEntries: () => readonly unknown[];
@@ -154,20 +125,6 @@ function optionalStakes(stakes: ProofStakesLevel | undefined): { stakes?: ProofS
 	return stakes !== undefined ? { stakes } : {};
 }
 
-function queryKey(query: RoomQuery): string {
-	return `${query.objectiveId}|${query.weight}`;
-}
-
-/** The release keys of every step that still waits for its release in an open plan of the snapshot. */
-function waitingReleaseKeys(snapshot: TaskRuntimeProjection): ReadonlySet<string> {
-	const waiting = new Set<string>();
-	for (const [planId, plan] of Object.entries(snapshot.plans))
-		if (!plan.closed)
-			for (const [nodeId, node] of Object.entries(plan.nodes))
-				if (!node.release) waiting.add(planReleaseKey(planId, nodeId, node.since));
-	return waiting;
-}
-
 /** A join result file the executor wrote; anything else, a partial record included, reads as absent. */
 function readJoinResult(path: string): JoinResult | undefined {
 	try {
@@ -178,32 +135,13 @@ function readJoinResult(path: string): JoinResult | undefined {
 	}
 }
 
-/** The skip-reason prefix of a worker start that threw while it was being made (`worker-start-phases.ts`). */
-const WORKER_START_ERROR = "worker_start_error:";
-
 export class PlanExecutor implements PlanExecutorPort {
 	private readonly deps: PlanExecutorDeps;
 	private readonly abort = new AbortController();
-	/** Refused or failed release and action keys, with the room query a release waits on. */
-	private readonly parked = new Map<string, string | undefined>();
-	private readonly releasing = new Map<string, { readonly run: Promise<void>; readonly query: string }>();
+	private readonly parked = new Set<string>();
+	private readonly releases: PlanReleases;
 	private readonly pendingJoins = new Map<string, string>();
 	private readonly delivering = new Set<string>();
-	private readonly roomQueries = new Map<string, RoomQuery>();
-	private readonly roomSubscriptions = new Map<string, () => void>();
-	/** The room queries the last pass found waiting on local room: a machine that becomes a candidate wakes them. */
-	private waitingRoomKeys: ReadonlySet<string> = new Set();
-	private unsubscribeCandidates: (() => void) | undefined;
-	/** Linked machines a release's remote placement was refused by, per release key: never offered again for that release. */
-	private readonly remoteRefused = new Map<string, Set<string>>();
-	/** Release keys a temporary remote refusal parked, with the machine the offer stays prepared for: retried when candidates change. */
-	private readonly remoteParked = new Map<string, string>();
-	/**
-	 * Release keys whose refused or failed start may still hold the offer it prepared (a local allocation or a remote offer).
-	 * `parked` cannot hold them: the drain clears it, so a revision would lose them before the release sweep. Kept until the
-	 * step is released or stops waiting, when `releaseStale` gives the offer back.
-	 */
-	private readonly offerKeys = new Set<string>();
 	/** This executor's shadow of every plan step's state; listed in the session's status view while the executor lives. */
 	private readonly nodeMachine = observeMachine(PLAN_NODE_MACHINE, { entities: true });
 	private readonly unregisterMachine: () => void;
@@ -230,6 +168,12 @@ export class PlanExecutor implements PlanExecutorPort {
 
 	constructor(deps: PlanExecutorDeps) {
 		this.deps = deps;
+		this.releases = new PlanReleases(
+			deps,
+			this.abort.signal,
+			() => this.requestDrain(),
+			(planId, nodeId, version, detail) => this.holdStep(planId, nodeId, version, detail),
+		);
 		this.merges = new MergeLandings(deps, () => this.requestDrain());
 		this.unregisterMachine = registerMachine(this.nodeMachine, deps.sessionId());
 	}
@@ -248,17 +192,15 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.disposed = true;
 		this.abort.abort();
 		this.unsubscribeStore?.();
-		this.unsubscribeCandidates?.();
-		this.unsubscribeCandidates = undefined;
-		for (const unsubscribe of this.roomSubscriptions.values()) unsubscribe();
-		this.roomSubscriptions.clear();
+		this.releases.dispose();
 		this.merges.dispose();
 		this.unregisterMachine();
 	}
 
-	/** The goal changed: parked work may be allowed now, and the goal's requirements are re-read. */
-	noteGoalChanged(): void {
+	/** Re-read requirements and wake parked work after a goal or plan change. */
+	reconsider(): void {
 		this.parked.clear();
+		this.releases.reconsider();
 		this.requestDrain();
 	}
 
@@ -391,10 +333,9 @@ export class PlanExecutor implements PlanExecutorPort {
 
 	/** Runs a drain now (parked work included) and waits for the releases it started. */
 	private async releaseNow(): Promise<void> {
-		this.parked.clear();
-		this.requestDrain();
+		this.reconsider();
 		await Promise.resolve();
-		await Promise.allSettled([...this.releasing.values()].map((entry) => entry.run));
+		await this.releases.settleStarts();
 	}
 
 	private result(
@@ -453,45 +394,26 @@ export class PlanExecutor implements PlanExecutorPort {
 		}
 	}
 
-	/**
-	 * Gives back the prepared offer of each release key that no longer waits: a revised or removed step, a closed plan, or a
-	 * step released since its refusal. A key that stops waiting is forgotten with its offer. `waiting` holds the keys the
-	 * pass's snapshot still waits on; releasing an offer that was already consumed is a no-op.
-	 */
-	private releaseStale(waiting: ReadonlySet<string>): void {
-		const fleet = this.deps.fleet();
-		const held = new Set([...this.offerKeys, ...this.remoteParked.keys(), ...this.remoteRefused.keys()]);
-		for (const key of held) {
-			if (waiting.has(key)) continue;
-			fleet.releasePrepared(key);
-			this.offerKeys.delete(key);
-			this.remoteParked.delete(key);
-			this.remoteRefused.delete(key);
-		}
-	}
-
 	private pass(): void {
 		const runtime = this.deps.runtime();
 		const snapshot = runtime.getSnapshot();
-		if (this.offerKeys.size + this.remoteParked.size + this.remoteRefused.size > 0)
-			this.releaseStale(waitingReleaseKeys(snapshot));
+		this.releases.begin(snapshot);
 		if (Object.keys(snapshot.plans).length === 0) {
+			this.releases.subscribe();
 			// A plan the snapshot dropped must still leave the panel, even when no plan is left to reconcile.
 			this.observe(snapshot);
 			return;
 		}
 		this.resultGates.refresh(snapshot, this.reportOf);
 		const result = reconcilePlans(snapshot, this.deps.goal());
-		const room = new Map<string, number>();
-		const waiting = new Set<string>();
 		for (const action of result.actions) {
 			const key = this.actionKey(action);
 			if (this.parked.has(key)) continue;
 			try {
-				if (action.kind === "release") this.release(action, snapshot, room, waiting);
+				if (action.kind === "release") this.release(action, snapshot);
 				else this.apply(action);
 			} catch (error) {
-				this.parked.set(key, undefined);
+				this.parked.add(key);
 				harnessLog.warn("plan", "a plan action failed and waits for the next change", {
 					action: action.kind,
 					planId: action.planId,
@@ -501,7 +423,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		}
 		if (result.acknowledge.length > 0) this.deps.acknowledge(result.acknowledge);
 		this.deliverUpdates(result.updates);
-		this.syncRoomSubscriptions(waiting);
+		this.releases.subscribe();
 		this.observe(runtime.getSnapshot());
 	}
 
@@ -631,7 +553,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		if (live) {
 			this.deps.fleet().cancel({ kind: "lane", laneId: taskId }, reason);
 			// The lane's terminal arrives as a store commit; until then the same cancel is not repeated.
-			this.parked.set(`cancel:${taskId}`, undefined);
+			this.parked.add(`cancel:${taskId}`);
 		} else this.deps.runtime().cancelTask(taskId, reason);
 		harnessLog.info("plan", "a plan task is stopped", { taskId, reason, live });
 	}
@@ -914,18 +836,13 @@ export class PlanExecutor implements PlanExecutorPort {
 	 * Rule 5: one release through the fleet. A read-only step may go to a linked machine (`plan-placement.ts`); otherwise it
 	 * starts here, within the room's ready window.
 	 */
-	private release(
-		action: Extract<PlanAction, { kind: "release" }>,
-		snapshot: TaskRuntimeProjection,
-		room: Map<string, number>,
-		waiting: Set<string>,
-	): void {
+	private release(action: Extract<PlanAction, { kind: "release" }>, snapshot: TaskRuntimeProjection): void {
 		const plan = snapshot.plans[action.planId];
 		if (!plan || isPlanFromNewerBuild(plan.record)) return;
 		const record = plan.record;
 		const node = this.nodeOf(record, action.nodeId);
-		const key = planReleaseKey(record.planId, node.id, node.since);
-		if (this.releasing.has(key) || this.resultGates.waiting(record.planId, node.id)) return;
+		if (this.resultGates.waiting(record.planId, node.id) || !this.releases.ready(snapshot, record.planId, node))
+			return;
 		const built = tryBuildPlanDispatch(snapshot, plan, record, node, planCriticalPath(record), {
 			reportOf: this.reportOf,
 			conflictingFindings: this.resultGates.findingsRead(record.planId, node.id, "conflict"),
@@ -936,169 +853,7 @@ export class PlanExecutor implements PlanExecutorPort {
 			this.holdStep(record.planId, node.id, node.since, reason);
 			return;
 		}
-		const dispatch = built.dispatch;
-		const query: RoomQuery = {
-			objectiveId: record.objectiveId,
-			weight: weightOf(dispatch.demand, dispatch.writeScope),
-		};
-		const roomKey = queryKey(query);
-		this.roomQueries.set(roomKey, query);
-		const fleet = this.deps.fleet();
-		const candidates = fleet.placementCandidates();
-		const chosen = placementFor(node, decidePlacement(node), {
-			localRunnable: candidates.length > 0 ? fleet.room(query).runnableNow : 0,
-			candidates,
-			refused: this.remoteRefused.get(key) ?? NO_MACHINES,
-			remoteBackend: fleet.hasRemoteBackend(),
-			boundMachine: fleet.boundMachine(dispatch.idempotencyKey),
-		});
-		// An offer a temporary refusal left prepared is kept only for the machine it was prepared for.
-		const parkedOn = this.remoteParked.get(key);
-		if (parkedOn !== undefined) {
-			this.remoteParked.delete(key);
-			if (chosen.placement.kind !== "remote_machine" || chosen.placement.machineId !== parkedOn)
-				fleet.releasePrepared(key);
-		}
-		// A remote placement was checked against the candidates' room; only a local start waits on the ready window.
-		if (chosen.placement.kind !== "remote_machine") {
-			if (!room.has(roomKey)) {
-				const inFlight = [...this.releasing.values()].filter((entry) => entry.query === roomKey).length;
-				room.set(roomKey, fleet.room(query).readyWindowFree - inFlight);
-			}
-			const free = room.get(roomKey) ?? 0;
-			if (free <= 0) {
-				waiting.add(roomKey);
-				return;
-			}
-			room.set(roomKey, free - 1);
-		}
-		const run = this.admit(
-			record.planId,
-			node.id,
-			node.since,
-			dispatch,
-			chosen.placement,
-			chosen.exit,
-			roomKey,
-		).finally(() => {
-			this.releasing.delete(key);
-			this.requestDrain();
-		});
-		this.releasing.set(key, { run, query: roomKey });
-	}
-
-	private async admit(
-		planId: string,
-		nodeId: string,
-		version: number,
-		dispatch: FleetDispatch,
-		placement: Placement,
-		exit: string,
-		roomKey: string,
-	): Promise<void> {
-		const key = dispatch.idempotencyKey;
-		const park = (reason: string, detail: string) => {
-			this.parked.set(key, roomKey);
-			this.offerKeys.add(key);
-			harnessLog.info("plan", "a plan step release waits", { planId, nodeId, reason, detail });
-		};
-		// A retry time parks a remote offer on its machine. A permanent refusal permits another placement.
-		const refused = (refusal: FleetRefusal) => {
-			if (refusal.detail.startsWith(`${PLAN_VERIFIER_UNAVAILABLE}:`))
-				return this.holdStep(planId, nodeId, version, `the verifier cannot run: ${refusal.detail}`);
-			if (refusal.detail.startsWith(WORKTREE_UNAVAILABLE))
-				return this.holdStep(planId, nodeId, version, worktreeUnavailableWords(refusal.detail));
-			// A start that threw is not a wait for room: retrying it changes nothing, so the planner is told what failed.
-			if (refusal.detail.startsWith(WORKER_START_ERROR))
-				return this.holdStep(
-					planId,
-					nodeId,
-					version,
-					`this step could not be started: ${refusal.detail.slice(WORKER_START_ERROR.length)}`,
-				);
-			if (placement.kind !== "remote_machine") {
-				// A change in fleet room cannot repair this step's invalid instructions, scope or authority.
-				if (refusal.reason === "preflight" || refusal.reason === "authority_digest_mismatch") {
-					return this.holdStep(planId, nodeId, version, `this step could not be admitted: ${refusal.detail}`);
-				}
-				return park(refusal.reason, refusal.detail);
-			}
-			const machineId = placement.machineId;
-			// A must-pinned step can only be placed on its machine, so only a candidate change can help it: every refusal parks it.
-			if (exit === "pin_machine_must" || refusal.retryAt !== undefined) {
-				this.remoteParked.set(key, machineId);
-				return park(refusal.reason, refusal.detail);
-			}
-			this.deps.fleet().releasePrepared(key);
-			this.remoteRefused.set(key, new Set([...(this.remoteRefused.get(key) ?? []), machineId]));
-			harnessLog.info("plan", "a plan step's remote placement was refused; it is released here", {
-				planId,
-				nodeId,
-				machineId,
-				reason: refusal.reason,
-			});
-			this.requestDrain();
-		};
-		try {
-			const fleet = this.deps.fleet();
-			const prepared = await fleet.prepare(dispatch, placement, this.abort.signal);
-			if (this.disposed) return;
-			if (prepared.kind === "refused") return refused(prepared);
-			const current = this.deps.runtime().getSnapshot().plans[planId];
-			const runtime = current?.nodes[nodeId];
-			if (!current || current.closed || !runtime || runtime.since !== version || runtime.release) {
-				harnessLog.info("plan", "a prepared plan step changed before it started", { planId, nodeId });
-				fleet.releasePrepared(key);
-				return;
-			}
-			const decision = fleet.admit(dispatch, placement);
-			if (decision.kind === "refused") return refused(decision);
-			this.deps.runtime().releasePlanNode({ planId, version, nodeId, taskId: decision.taskId, placement, exit });
-			this.offerKeys.delete(key);
-			this.remoteRefused.delete(key);
-			harnessLog.info("plan", "a plan step is released", {
-				planId,
-				nodeId,
-				taskId: decision.taskId,
-				admitted: decision.kind,
-				exit,
-			});
-		} catch (error) {
-			if (this.abort.signal.aborted) return;
-			park("error", causeHeadline(error));
-		}
-	}
-
-	/** Room subscriptions follow the queries a release waits on; a room change unparks and drains. */
-	private syncRoomSubscriptions(waiting: ReadonlySet<string>): void {
-		this.waitingRoomKeys = waiting;
-		// A candidate change re-runs the releases waiting on local room, and places again the remote placements a temporary
-		// refusal parked (subscribed once).
-		this.unsubscribeCandidates ??= this.deps.fleet().subscribeCandidates(() => {
-			let unparked = false;
-			for (const key of this.remoteParked.keys()) unparked = this.parked.delete(key) || unparked;
-			if (unparked || this.waitingRoomKeys.size > 0) this.requestDrain();
-		});
-		const wanted = new Set([
-			...waiting,
-			...[...this.parked.values()].filter((key): key is string => key !== undefined),
-		]);
-		for (const [key, unsubscribe] of this.roomSubscriptions) {
-			if (wanted.has(key)) continue;
-			unsubscribe();
-			this.roomSubscriptions.delete(key);
-		}
-		for (const key of wanted) {
-			const query = this.roomQueries.get(key);
-			if (!query || this.roomSubscriptions.has(key)) continue;
-			this.roomSubscriptions.set(
-				key,
-				this.deps.fleet().subscribeRoom(query, () => {
-					this.parked.clear();
-					this.requestDrain();
-				}),
-			);
-		}
+		this.releases.start(node, built.dispatch);
 	}
 
 	// ---- plan-updates and the machine shadow ----

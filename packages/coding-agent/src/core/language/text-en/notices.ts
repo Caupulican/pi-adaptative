@@ -283,6 +283,7 @@ export const NOTICES = {
 	heldActionOrigin: (origin: TurnOriginRecord): string => {
 		if (origin.k === "peer-agent") return `a peer agent on ${origin.channel ?? "the chat mesh"}`;
 		if (origin.k === "host-event") return "an event written by someone else";
+		if (origin.k === "worker-result") return "a worker report carrying third-party words";
 		return origin.channel ? `the ${origin.channel} channel` : "a source whose origin could not be read";
 	},
 	/**

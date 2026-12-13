@@ -3,6 +3,7 @@ import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { UsageReceipt } from "../cost/usage-receipt.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { ManagedLanePlacement } from "../orchestration/contracts.ts";
+import type { LeaderAction } from "../orchestration/leader-action.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 
 /** A report needs new host preparation after replacement settles; its producer must retain the report. */
@@ -66,6 +67,10 @@ export interface ManagedLaneDispatch {
  * `reportManagedLane` carries none (`NO_MANAGED_LANE_HOST_FACTS`), and only the host's own placer of a remote job supplies them.
  */
 export interface ManagedLaneHostFacts {
+	/** The existing hub-owned delegation this remote leader turn or helper serves. Never an extension claim. */
+	readonly delegationObjectiveId?: string;
+	/** A validated action from a successful remote leader report, supplied only by its trusted placer. */
+	readonly leaderAction?: LeaderAction;
 	/**
 	 * On a dispatch, the placement key of the placed job the lane runs for, set by the placer that wrote the job; absent on every
 	 * other lane. It names the plan a stop of that job belongs to.

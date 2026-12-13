@@ -16,7 +16,8 @@ export class WorkerCompletionProtocolError extends Error {
 	}
 }
 
-interface ChargedUsageDelta extends Required<GatewayUsageDelta> {
+// Provider usage supplies cost components, while billing classification belongs to the host.
+interface ChargedUsageDelta extends Required<Omit<GatewayUsageDelta, "meteredCostUsd">> {
 	inputCostUsd: number;
 	outputCostUsd: number;
 	cacheReadCostUsd: number;

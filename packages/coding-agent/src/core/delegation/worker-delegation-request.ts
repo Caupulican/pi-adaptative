@@ -12,6 +12,7 @@ import {
 	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
 	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
 	MAX_WORKER_AUTHORITY_PATH_LENGTH,
+	type ManagedLanePlacement,
 	ORCHESTRATION_THINKING_LEVELS,
 	type OrchestrationDelegationLimits,
 	type OrchestrationThinkingLevel,
@@ -315,6 +316,8 @@ export interface WorkerDelegationRequest {
 	 * (its saved intent is captured with it); absent leaves the report without it. Never set by the model-facing schemas.
 	 */
 	reportsProgress?: boolean;
+	/** Host-only report capability for read-only work placed by another machine. */
+	reportsLeaderActions?: true;
 	/**
 	 * Host-only: `shared` keeps the start in the checkout it runs in, so a fresh writer is not moved into a worktree lane. A
 	 * rerun of a shared original sets it. `worktree` requires a worktree lane: a start that cannot get one is refused, never
@@ -368,7 +371,7 @@ export interface WorkerDelegationRequest {
 		readonly subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
 	};
 	/** Host-only: the plan step this request runs (set from its fleet dispatch). Never model-settable. */
-	planStep?: { readonly planId: string; readonly nodeId: string; readonly deep?: true };
+	planStep?: ManagedLanePlacement & { readonly plan: NonNullable<ManagedLanePlacement["plan"]>; readonly deep?: true };
 	/**
 	 * Host-only: where the lane waits in its flow, as its fleet dispatch demands it; a restart reads it again from the plan
 	 * (`plan-step-rank.ts`). Absent, the lane waits as ordinary work. Never model-settable.

@@ -18,6 +18,7 @@ import type { BotToolPort } from "../delegation/bot-creation.ts";
 import type { BotOperatorMessageOptions } from "../delegation/bot-operator-message-options.ts";
 import { botReplyMessageKey, mailIdOfReply, replyTurnOver } from "../delegation/goal-mail.ts";
 import type { LeaderController } from "../delegation/leader-controller.ts";
+import { linkedLeaderMachine } from "../delegation/leader-delegation-ledger.ts";
 import {
 	type SessionRootWorkerAgentMessageOptions,
 	type WorkerAgentControlPort,
@@ -45,7 +46,7 @@ export interface RootBotsPorts {
 	 * The leader goals: the latest one handed to a leader, whose input an ask to it is while it runs, and the goal a
 	 * worker's mail is held open by until its reply is handed on.
 	 */
-	leaders(): Pick<LeaderController, "currentFor" | "goalOfMail" | "mailEnded" | "recheckMail">;
+	leaders(): Pick<LeaderController, "currentFor" | "goalOfMail" | "mailEnded" | "recheckMail" | "update">;
 	/** The session's orchestration projection: whether the worker turn a reply started, or the attempt that read it, runs. */
 	snapshot(): TaskRuntimeProjection;
 	/** The bot tool's actions other than the ask. */
@@ -112,14 +113,23 @@ export class RootBots {
 
 	/** The orchestrator's `bot` tool. */
 	toolDefinition(): ToolDefinition {
-		return createBotToolDefinition({ ...this.ports.tool(), ask: (agentId, message) => this.ask(agentId, message) });
+		return createBotToolDefinition({
+			...this.ports.tool(),
+			ask: (agentId, message, key) => this.ask(agentId, message, key),
+		});
 	}
 
-	private async ask(agentId: string, message: string): Promise<void> {
+	private async ask(agentId: string, message: string, key?: string): Promise<void> {
 		try {
+			const leaders = this.ports.leaders();
+			const goal = leaders.currentFor(agentId);
+			if (goal && linkedLeaderMachine(goal)) {
+				await leaders.update(agentId, message, undefined, key);
+				return;
+			}
 			await this.ports.send(agentId, message, {
 				fromRoot: true,
-				delegationObjectiveId: this.runningGoalOf(agentId),
+				delegationObjectiveId: goal?.state === "running" ? goal.objectiveId : undefined,
 			});
 		} catch (error) {
 			throw botFailureForModel(error);

@@ -8,7 +8,9 @@ import {
 	MAX_WORKER_AUTHORITY_PATH_LENGTH,
 } from "../../kernel/session/agent-identity.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
+import { isBotId } from "../delegation/bot-runtime-bindings.ts";
 import { modelIdentityKey } from "../models/model-identity.ts";
+import { planReleaseKey } from "../plan/plan-graph.ts";
 import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import { dispatchIdentifier } from "./codec-primitives.ts";
 import {
@@ -161,17 +163,27 @@ export function reviewScopeDispatchField(value: unknown, label: string): { revie
 export function dispatchPlacement(value: unknown, label: string): ManagedLanePlacement {
 	if (!isPlainRecord(value)) throw new DurableTaskRuntimeError(`${label} must be an object.`);
 	const idempotencyKey = dispatchIdentifier(value.idempotencyKey, `${label}.idempotencyKey`);
-	if (value.plan === undefined) return { idempotencyKey };
+	const botId = value.botId === undefined ? undefined : dispatchIdentifier(value.botId, `${label}.botId`);
+	if (botId !== undefined && !isBotId(botId)) throw new DurableTaskRuntimeError(`${label}.botId is invalid.`);
+	if (value.plan === undefined) {
+		if (botId !== undefined) throw new DurableTaskRuntimeError(`${label}.botId requires a plan.`);
+		return { idempotencyKey };
+	}
 	if (!isPlainRecord(value.plan)) throw new DurableTaskRuntimeError(`${label}.plan must be an object.`);
 	if (!isPositiveSafeInteger(value.plan.version))
 		throw new DurableTaskRuntimeError(`${label}.plan.version is invalid.`);
+	const planId = dispatchIdentifier(value.plan.planId, `${label}.plan.planId`);
+	const nodeId = dispatchIdentifier(value.plan.nodeId, `${label}.plan.nodeId`);
+	if (idempotencyKey !== planReleaseKey(planId, nodeId, value.plan.version))
+		throw new DurableTaskRuntimeError(`${label}.idempotencyKey does not match its plan step.`);
 	return {
 		idempotencyKey,
 		plan: {
-			planId: dispatchIdentifier(value.plan.planId, `${label}.plan.planId`),
-			nodeId: dispatchIdentifier(value.plan.nodeId, `${label}.plan.nodeId`),
+			planId,
+			nodeId,
 			version: value.plan.version,
 		},
+		...(botId !== undefined ? { botId } : {}),
 	};
 }
 

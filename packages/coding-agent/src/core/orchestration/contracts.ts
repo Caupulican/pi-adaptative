@@ -2,6 +2,7 @@ import type { AgentIdentityContract, ResourcePointer } from "../../kernel/sessio
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { ObjectiveRouteOrigin } from "./dispatch-request-fields.ts";
+import type { LeaderAction } from "./leader-action.ts";
 import type { WorkerReceiptOrigin } from "./worker-receipt-origin.ts";
 import type { WorkerResultReceipts } from "./worker-result-receipts.ts";
 
@@ -324,6 +325,8 @@ export interface OrchestrationProfile {
 	delegationLimits?: OrchestrationDelegationLimits;
 	/** The compiled worker's report carries the routine `progress` section. Absent for every other worker. */
 	reportsProgress?: boolean;
+	/** Host-only report capability for read-only work placed by another machine. */
+	reportsLeaderActions?: true;
 	budget: RiskBudget;
 	/** Authored scheduling hint retained in the snapshot; the global scheduler owns actual concurrency. */
 	maxConcurrent: number;
@@ -386,12 +389,13 @@ export const WORKER_MODEL_ROUTE_SOURCES = ["contract", "inherited", "model_pin",
 export type WorkerModelRouteSource = (typeof WORKER_MODEL_ROUTE_SOURCES)[number];
 
 /**
- * The key a placed job's managed lane was placed under: the placement's idempotency key and, for a plan step, the step it names.
- * It is the placer's own fact, carried on the lane so a plan's stop can find the job even when its record cannot be read.
+ * A managed lane's placement identity, or a native plan attempt’s host-captured step and target. It is host-owned durable correlation.
  */
 export interface ManagedLanePlacement {
 	readonly idempotencyKey: string;
 	readonly plan?: { readonly planId: string; readonly nodeId: string; readonly version: number };
+	/** A named local bot that admitted a native plan attempt; never set by a remote placer. */
+	readonly botId?: string;
 }
 
 /** Frozen host-captured review scope persisted at admission, immutable across retries and recovery. */
@@ -535,6 +539,8 @@ export interface AttemptUsageSnapshot {
 	/** Provider-authoritative total; detail categories are not assumed to be additive. */
 	totalTokens: number;
 	costUsd: number;
+	/** Executor-classified metered share, absent when the billing evidence is unknown. */
+	meteredCostUsd?: number;
 	inputCostUsd?: number;
 	outputCostUsd?: number;
 	cacheReadCostUsd?: number;
@@ -622,6 +628,8 @@ export interface WorkerResultContract {
 	ownerUpdate?: "none";
 	/** Host-stamped under the same rule: the report states the end its routine brief named was reached. Routine results only read it. */
 	conditionMet?: true;
+	/** A restricted leader request, acted on only by the goal owner after acceptance. */
+	leaderAction?: LeaderAction;
 	/** The report's own account of where its routine's task stands, on any outcome; only the routine progress record reads it. */
 	progress?: WorkerReportProgress;
 	createdAt: string;
