@@ -1,12 +1,20 @@
 ## [Unreleased]
 
+### Added
+
+- Native Windows sessions can use Pi Chat to find local peers, exchange messages and collect held mail after a restart. Windows and WSL have separate meshes.
+- Manual Auto Learn can locate owner corrections in the selected transcript using counts and timestamps. It checks the transcript before proposing a lesson.
+
 ### Changed
 
+- The machine chat view reads back to its most recent 200 valid entries. Follow-up questions check the editable history in chunks and share a lock across sessions.
 - Pi reuses the stream timer during steady output and skips repeated scans when estimating how much conversation history to keep. Cache estimates stay scoped to the provider and account.
 - Chat switching reuses the current bot roster. Adding multiple teammates resolves their default model once.
 
 ### Fixed
 
+- The RPC client keeps late responses out of the event stream, shares one shutdown across callers and isolates a restarted process from its predecessor.
+- Peer review excludes Windows system folders while allowing projects inside temporary directories. Review paths follow the session’s drive.
 - `pi auth check` no longer crashes on Command Code or OpenRouter sign-ins. It omits expiry fields for permanent keys and reports invalid dates per provider.
 - `OAuthCredentialUnusableError` now directs you to `/login` in interactive Pi when an expired credential cannot be refreshed.
 - Delivery reviews started above a checkout now follow the changed files. Pi asks for separate reviews before calling the peer if the changes span checkouts or include loose workspace files alongside a checkout.

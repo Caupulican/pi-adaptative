@@ -690,11 +690,25 @@ async function removeTemporaryPath(tmpPath: string): Promise<void> {
 export function writeFileAtomicSync(
 	filePath: string,
 	content: string,
-	options?: AtomicFileWriteOptions & { flush?: boolean },
+	options?: AtomicFileWriteOptions & {
+		flush?: boolean;
+		/** Existing private child of the destination directory. Its temporary inherits that directory's ACL. */
+		stagingDirectory?: string;
+	},
 ): void {
 	const fs = options?.fs ?? nodeFs;
 	fs.mkdirSync(dirname(filePath), { recursive: true });
-	const tmpPath = temporaryPath(filePath);
+	let stagingTarget = filePath;
+	if (options?.stagingDirectory !== undefined) {
+		const directory = resolve(options.stagingDirectory);
+		const info = lstatSync(directory);
+		if (dirname(directory) !== resolve(dirname(filePath)) || !info.isDirectory() || info.isSymbolicLink())
+			throw new Error("Atomic staging must be a directory directly inside the destination directory.");
+		if (statSync(dirname(filePath)).dev !== info.dev)
+			throw new Error("Atomic staging must share the destination filesystem.");
+		stagingTarget = join(directory, basename(filePath));
+	}
+	const tmpPath = temporaryPath(stagingTarget);
 	let renamed = false;
 	try {
 		// `wx` makes a nonce collision harmless: never truncate another writer's temporary file.

@@ -17,6 +17,8 @@ Common options:
 - `--no-session`: Disable session persistence
 - `--session-dir <path>`: Custom session storage directory
 
+Send the first turn through the [prompt command](#prompt) once the client is listening for events. Include file contents in the message or use the prompt’s `images` array. RPC mode rejects `@file` startup arguments.
+
 ## Protocol Overview
 
 - **Commands**: JSON objects sent to stdin, one per line

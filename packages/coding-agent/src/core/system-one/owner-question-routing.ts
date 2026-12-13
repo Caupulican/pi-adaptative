@@ -7,14 +7,15 @@
  * the run continues with the rest of its work instead of waiting on a human who handed it off.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { ownerFollowUpsDir } from "../agent-paths.ts";
 import { isDecisivelyFalse, isDecisivelyTrue } from "../decision/noul.ts";
 import { untrustedContentForOwner, withoutUntrustedContent } from "../security/owner-paste-boundary.ts";
-import { ignoreMissing, statIfPresentSync } from "../util/atomic-file.ts";
-import { readFileTailSync } from "../util/bounded-file.ts";
+import { ignoreMissing, statIfPresentSync, withFileLockSync } from "../util/atomic-file.ts";
+import { FileSnapshotChangedError, readFileTailSync, withStableFileDescriptorSync } from "../util/bounded-file.ts";
 import { quotedIn, RESERVED_DECISION_KINDS, type UnsettledItemJudge } from "./unsettled-ladder.ts";
 
 /**
@@ -257,6 +258,82 @@ function requestMarker(request: string): string {
 	return `<!-- request:${sha256Hex(request).slice(0, 16)} -->`;
 }
 
+/** Search once for every candidate, then keep matching the bytes appended by this batch. */
+function inspectFollowUpHistory(path: string, questionLines: readonly string[], markerLength: number) {
+	const pendingQuestions = new Set(questionLines);
+	const overlap = questionLines.reduce((length, line) => Math.max(length, line.length), markerLength) - 1;
+	let tail = "";
+	const history = {
+		pendingQuestions,
+		nonempty: false,
+		lastMarker: undefined as string | undefined,
+		inspect(part: string): void {
+			const text = tail + part;
+			for (const question of pendingQuestions) if (text.includes(question)) pendingQuestions.delete(question);
+			for (const match of text.matchAll(/<!-- request:[0-9a-f]{16} -->/g)) history.lastMarker = match[0];
+			tail = text.slice(-overlap);
+		},
+	};
+	let acquired = false;
+	try {
+		return withStableFileDescriptorSync(path, "Owner follow-ups", (fd, version) => {
+			acquired = true;
+			history.nonempty = version.size > 0;
+			const buffer = Buffer.allocUnsafe(64 * 1024);
+			const decoder = new StringDecoder("utf8");
+			for (let position = 0; position < version.size; ) {
+				const count = readSync(fd, buffer, 0, Math.min(buffer.length, version.size - position), position);
+				if (!count) throw new FileSnapshotChangedError("Owner follow-ups ended while being read.");
+				history.inspect(decoder.write(buffer.subarray(0, count)));
+				if (pendingQuestions.size === 0) return history;
+				position += count;
+			}
+			history.inspect(decoder.end());
+			return history;
+		});
+	} catch (error) {
+		if (acquired) throw error;
+		ignoreMissing(error);
+		return history;
+	}
+}
+
+function appendFollowUps(
+	path: string,
+	questions: readonly string[],
+	reason: string,
+	request: string,
+	at: string,
+): string {
+	if (questions.length === 0) return path;
+	mkdirSync(dirname(path), { recursive: true });
+	return withFileLockSync(path, () => {
+		const questionLines = questions.map((question) => `${FOLLOW_UP_QUESTION}${question}\n`);
+		const marker = requestMarker(request);
+		const history = inspectFollowUpHistory(path, questionLines, marker.length);
+		const additions: string[] = [];
+		for (const questionLine of questionLines) {
+			if (!history.pendingQuestions.has(questionLine)) continue;
+			const header = history.nonempty
+				? ""
+				: "# Owner follow-ups\n\nDecisions the agents were not given a green light to make during a handed-off run. Answer them to start the next round of work.\n";
+			const section =
+				history.lastMarker === marker
+					? ""
+					: `\n## Request (${at})\n${marker}\n\n${(untrustedContentForOwner(request) || "(not recorded)")
+							.split("\n")
+							.map((line) => `> ${line}`)
+							.join("\n")}\n`;
+			const addition = `${header}${section}\n${questionLine}\n${FOLLOW_UP_WHY}${reason}\n`;
+			additions.push(addition);
+			history.nonempty = true;
+			history.inspect(Buffer.from(addition, "utf8").toString("utf8"));
+		}
+		if (additions.length > 0) appendFileSync(path, additions.join(""));
+		return path;
+	});
+}
+
 /**
  * Append one decision the owner must make to the follow-up document and return its path. Entries
  * are grouped under one heading per request, and a question the document already holds is not
@@ -266,24 +343,7 @@ export function appendOwnerFollowUp(
 	path: string,
 	entry: { readonly question: string; readonly reason: string; readonly request: string; readonly at: string },
 ): string {
-	mkdirSync(dirname(path), { recursive: true });
-	const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
-	const questionLine = `**Question:** ${entry.question}\n`;
-	if (existing.includes(questionLine)) return path;
-	const marker = requestMarker(entry.request);
-	const lastMarker = existing.match(/<!-- request:[0-9a-f]{16} -->/g)?.at(-1);
-	const header = existing
-		? ""
-		: "# Owner follow-ups\n\nDecisions the agents were not given a green light to make during a handed-off run. Answer them to start the next round of work.\n";
-	const section =
-		lastMarker === marker
-			? ""
-			: `\n## Request (${entry.at})\n${marker}\n\n${(untrustedContentForOwner(entry.request) || "(not recorded)")
-					.split("\n")
-					.map((line) => `> ${line}`)
-					.join("\n")}\n`;
-	appendFileSync(path, `${header}${section}\n${questionLine}\n**Why it needs you:** ${entry.reason}\n`);
-	return path;
+	return appendFollowUps(path, [entry.question], entry.reason, entry.request, entry.at);
 }
 
 /** Worker findings nothing could settle, written for an owner who is not in the loop; returns the document path. */
@@ -293,12 +353,11 @@ export function appendUnsettledWorkerFollowUps(
 	request: string,
 	at: string,
 ): string {
-	for (const item of items)
-		appendOwnerFollowUp(path, {
-			question: `A worker could not settle: ${item}`,
-			reason: "Neither System One nor a stronger model could settle it from the work's evidence.",
-			request,
-			at,
-		});
-	return path;
+	return appendFollowUps(
+		path,
+		items.map((item) => `A worker could not settle: ${item}`),
+		"Neither System One nor a stronger model could settle it from the work's evidence.",
+		request,
+		at,
+	);
 }

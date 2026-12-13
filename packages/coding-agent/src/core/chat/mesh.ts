@@ -1,7 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, statSync, unlinkSync } from "node:fs";
-import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
+import { createConnection, type Server, type Socket } from "node:net";
 import type {
 	InboxEnqueueResult,
 	InboxEntry,
@@ -9,9 +7,8 @@ import type {
 	InboxFate,
 	MessageInbox,
 } from "../messaging/inbox.ts";
-import { isNonNullObject, isRecordObject } from "../util/value-guards.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import {
-	BROKER_PROBE_TIMEOUT_MS,
 	CHAT_CREDENTIAL_ENV,
 	CHAT_SESSION_ID_ENV,
 	COLLECT_RETRY_MS,
@@ -32,14 +29,20 @@ import type { RuntimeIdentity } from "./identity.ts";
 import { openMail, sealMail } from "./mail.ts";
 import { IncomingChatReceipts, type IncomingOutcome } from "./mesh-idempotency.ts";
 import { isPeerRecord } from "./peer.ts";
-import { getChatPlatformInfo } from "./platform.ts";
+import {
+	getChatPlatformInfo,
+	openChatChannel,
+	socketIdentity,
+	startChatBroker,
+	unlinkIfSameSocket,
+} from "./platform.ts";
 import {
 	appendChatAudit,
+	chatBroadcastEnabled,
 	ensureChatStateDirs,
 	loadSessionCredential,
 	openChatInbox,
 	type PeerRecord,
-	readChatConfig,
 	readChatPeers,
 	readChatSessionSecret,
 } from "./state.ts";
@@ -283,24 +286,6 @@ function writeWire(socket: Socket, message: WireMessage): void {
 	if (!accepted && socket.writableLength > MAX_SOCKET_BUFFER_BYTES) socket.destroy();
 }
 
-function socketIdentity(socketPath: string): string | undefined {
-	try {
-		const stat = statSync(socketPath);
-		return `${stat.dev}:${stat.ino}`;
-	} catch {
-		return undefined;
-	}
-}
-
-function unlinkIfSameSocket(socketPath: string, identity?: string): void {
-	if (!identity || socketIdentity(socketPath) !== identity) return;
-	try {
-		unlinkSync(socketPath);
-	} catch (error) {
-		if (!isMissingFileError(error)) throw error;
-	}
-}
-
 type SelfIdentity = Pick<RuntimeIdentity, "id" | "name">;
 
 function matchesSelf(target: string, self: SelfIdentity): boolean {
@@ -319,13 +304,16 @@ function resolveTargets(
 	to: string | string[],
 	self: SelfIdentity,
 	peers: PeerRecord[],
-	broadcastEnabled: boolean,
+	broadcastEnabled: () => boolean,
 ): { targets: PeerRecord[]; broadcast: boolean } {
 	const requested = Array.isArray(to) ? to : [to];
 	if (requested.length === 0) throw new Error("agent_send.to must include at least one target.");
 	if (requested.includes("*")) {
 		if (requested.length > 1) throw new Error("Broadcast target '*' cannot be mixed with explicit targets.");
-		if (!broadcastEnabled) throw new Error("Broadcast is disabled; set broadcastEnabled in the pi-chat config.");
+		if (!broadcastEnabled())
+			throw new Error(
+				"Broadcast is disabled. Enable broadcastEnabled in the pi-chat config and confirm /pi-chat setup.",
+			);
 		return { targets: peers.filter((peer) => !matchesSelf(peer.id, self)), broadcast: true };
 	}
 	const resolved: PeerRecord[] = [];
@@ -395,7 +383,7 @@ function heldTarget(target: string, held: InboxEnqueueResult): DeliveryTarget {
 }
 
 /**
- * Newline-JSON peer mesh over one Unix socket. The first process to find no broker becomes it; every
+ * Newline-JSON peer mesh over one local IPC endpoint. The first process to find no broker becomes it; every
  * other process is a client of that broker. The wire protocol matches the user-level pi-chat
  * extension, so agents that already speak it can join the same socket.
  */
@@ -538,8 +526,9 @@ export class ChatMesh {
 		this.credential ??= loadSessionCredential(this.stateRoot, this.self.id);
 		let connected = await this.connectClient();
 		if (this.stopping) return;
-		if (!connected) {
-			await this.startBroker();
+		if (!connected && !this.server?.listening) {
+			this.server = await startChatBroker(this.socketPath, (socket) => this.handleServerConnection(socket));
+			this.serverSocketIdentity = this.server ? socketIdentity(this.socketPath) : undefined;
 			if (this.stopping) return;
 			connected = await this.connectClient();
 		}
@@ -671,11 +660,8 @@ export class ChatMesh {
 		const generation = this.generation;
 		await this.start();
 		if (this.stopping || generation !== this.generation) throw new Error("pi-chat session stopped before delivery.");
-		const { targets, broadcast } = resolveTargets(
-			input.to,
-			this.self,
-			this.knownPeers(),
-			readChatConfig(this.stateRoot)?.broadcastEnabled === true,
+		const { targets, broadcast } = resolveTargets(input.to, this.self, this.knownPeers(), () =>
+			chatBroadcastEnabled(this.stateRoot),
 		);
 		const now = Date.now();
 		let hops = 1;
@@ -967,69 +953,6 @@ export class ChatMesh {
 		this.credential = undefined;
 	}
 
-	/** True when something on the socket path answers (or is too slow to rule out): its path is never taken. */
-	private brokerResponds(socketPath: string): Promise<boolean> {
-		return new Promise<boolean>((resolve) => {
-			const probe = createConnection(socketPath);
-			const done = (live: boolean) => {
-				clearTimeout(timer);
-				probe.destroy();
-				resolve(live);
-			};
-			const timer = setTimeout(() => done(true), BROKER_PROBE_TIMEOUT_MS);
-			timer.unref?.();
-			probe.once("connect", () => done(true));
-			probe.once("error", (error: NodeJS.ErrnoException) =>
-				done(error.code !== "ECONNREFUSED" && error.code !== "ENOENT"),
-			);
-		});
-	}
-
-	/** False when a live broker already owns the path: this process then joins it as a client. */
-	private async startBroker(): Promise<boolean> {
-		const socketPath = this.socketPath;
-		if (!socketPath) return false;
-		// Only a socket proven dead is removed, and only the exact file that was probed: a broker that
-		// bound the path in the meantime is a different file and is left alone.
-		const observed = socketIdentity(socketPath);
-		if (observed !== undefined) {
-			if (await this.brokerResponds(socketPath)) return false;
-			unlinkIfSameSocket(socketPath, observed);
-		}
-		const server = createServer((socket) => this.handleServerConnection(socket));
-		this.server = server;
-		try {
-			await new Promise<void>((resolve, reject) => {
-				const onError = (error: Error) => {
-					server.off("listening", onListening);
-					reject(error);
-				};
-				const onListening = () => {
-					server.off("error", onError);
-					this.serverSocketIdentity = socketIdentity(socketPath);
-					// The state directory is 0700, which is the boundary; the socket itself is owner-only too.
-					try {
-						chmodSync(socketPath, 0o600);
-					} catch {
-						// Some filesystems have no socket modes.
-					}
-					resolve();
-				};
-				server.once("error", onError);
-				server.once("listening", onListening);
-				server.listen(socketPath);
-			});
-		} catch (error) {
-			// Another process bound the path first: it is the broker, and this one joins it.
-			if (isNonNullObject(error) && "code" in error && error.code === "EADDRINUSE") {
-				this.server = undefined;
-				return false;
-			}
-			throw error;
-		}
-		return true;
-	}
-
 	private async connectClient(): Promise<boolean> {
 		if (this.client && !this.client.destroyed) return true;
 		if (this.connectPromise) return this.connectPromise;
@@ -1056,10 +979,12 @@ export class ChatMesh {
 			};
 			timeout = setTimeout(fail, 500);
 			timeout.unref?.();
-			socket.once("connect", () => {
+			const connected = () => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timeout);
+				socket.off("close", fail);
+				socket.off("error", fail);
 				if (this.stopping || generation !== this.generation) {
 					socket.destroy();
 					resolve(false);
@@ -1087,20 +1012,28 @@ export class ChatMesh {
 				socket.on("error", dropped);
 				writeWire(socket, this.helloMessage());
 				resolve(true);
+			};
+			socket.once("connect", () => {
+				if (settled) return;
+				clearTimeout(timeout);
+				openChatChannel(socket, "client", this.sessionSecret, connected);
 			});
 			socket.once("error", fail);
+			socket.once("close", fail);
 		});
 	}
 
 	private handleServerConnection(socket: Socket): void {
 		this.serverConnections.set(socket, { socket, seq: this.serverSeq++ });
-		readWire(socket, (message) => this.handleServerMessage(socket, message));
 		const gone = () => {
-			this.serverConnections.delete(socket);
-			this.broadcastPeerList();
+			const connection = this.serverConnections.get(socket);
+			if (this.serverConnections.delete(socket) && connection?.peer) this.broadcastPeerList();
 		};
 		socket.on("close", gone);
 		socket.on("error", gone);
+		openChatChannel(socket, "broker", this.sessionSecret, () => {
+			readWire(socket, (message) => this.handleServerMessage(socket, message));
+		});
 	}
 
 	private refuse(socket: Socket, message: string, code?: RefusalCode): void {

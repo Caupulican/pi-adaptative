@@ -44,6 +44,7 @@ import {
 	captureAutoLearnSkillHistory,
 } from "../../core/learning/auto-learn-skill-evidence.ts";
 import { isProcessAlive } from "../../core/process-liveness.ts";
+import { LessonCandidateStore, ownerLessonAnchors } from "../../core/proof/lesson-candidates.ts";
 import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/reload-blockers.ts";
 import { describeInFlightWorkUnit } from "../../core/runtime-generation-admission.ts";
 import { isWorkerSession, PI_SESSION_ROLE_ENV } from "../../core/session-role.ts";
@@ -801,9 +802,20 @@ export class AutoLearnController {
 			this.deps.getSettingsManager(),
 			this.deps.resolveSelfModificationSource,
 		);
+		let ownerCorrectionIndex = "";
+		if (sourceSessionFile && sourceSessionFile === owner.sessionFile) {
+			try {
+				ownerCorrectionIndex = ownerLessonAnchors(new LessonCandidateStore(getAgentDir()), owner.sessionId);
+			} catch (error) {
+				harnessLog.debug("proof", "owner correction index unavailable", {
+					error: error instanceof Error ? error.name : "unknown",
+				});
+			}
+		}
 		const prompt = renderAutoLearnPrompt(authority, settings, {
 			sourceSessionFile,
 			skillHistory: history,
+			ownerCorrectionIndex,
 		});
 		const args = buildAutoLearnSpawnArgs(spawnTarget, {
 			name: `Auto Learn ${runId}`,

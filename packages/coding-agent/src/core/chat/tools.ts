@@ -21,7 +21,8 @@ export function currentChatIdentity(runtime: ChatRuntime): RuntimeIdentity {
 
 export function meshLabel(status: ChatMeshStatus): string {
 	if (!status.supported) return "unsupported";
-	return status.brokerActive ? "unix broker" : status.connected ? "unix client" : "not connected";
+	const transport = process.platform === "win32" ? "named pipe" : "unix";
+	return status.brokerActive ? `${transport} broker` : status.connected ? `${transport} client` : "not connected";
 }
 
 function formatSendResult(targets: readonly DeliveryTarget[]): string {

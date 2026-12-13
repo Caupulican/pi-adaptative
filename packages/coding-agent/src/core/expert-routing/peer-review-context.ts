@@ -1,10 +1,10 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	canonicalPathScopeIdentity,
-	isPathWithinScope,
 	matchesReviewScope,
 	resolveReviewPath,
 	safeRealpathSync,
@@ -68,27 +68,44 @@ function extractEvidencePaths(evidence: string): string[] {
 	return results;
 }
 
-const OS_SYSTEM_ROOTS = new Set([
-	"/bin",
-	"/boot",
-	"/dev",
-	"/etc",
-	"/lib",
-	"/lib64",
-	"/opt",
-	"/proc",
-	"/root",
-	"/run",
-	"/sbin",
-	"/srv",
-	"/sys",
-	"/tmp",
-	"/usr",
-	"/var",
-	"/private/etc",
-	"/private/tmp",
-	"/private/var",
-]);
+// Resolve native roots once. A drive-relative Unix spelling on Windows would otherwise
+// depend on the worktree drive even when the session lives on another drive.
+const SYSTEM_TREES = new Set(
+	(process.platform === "win32"
+		? [
+				process.env.SystemRoot || "C:\\Windows",
+				process.env.ProgramFiles,
+				process.env["ProgramFiles(x86)"],
+				process.env.ProgramW6432,
+			]
+		: [
+				"/bin",
+				"/boot",
+				"/dev",
+				"/etc",
+				"/lib",
+				"/lib64",
+				"/opt",
+				"/proc",
+				"/root",
+				"/run",
+				"/sbin",
+				"/srv",
+				"/sys",
+				"/usr",
+				"/private/etc",
+			]
+	)
+		.filter((path): path is string => !!path)
+		.map(canonicalPathScopeIdentity),
+);
+// Projects beneath these directories are valid. The directory itself is too broad.
+const SHARED_ROOTS = new Set(
+	(process.platform === "win32"
+		? [tmpdir(), process.env.ProgramData || "C:\\ProgramData"]
+		: ["/tmp", "/var", "/private/tmp", "/private/var"]
+	).map(canonicalPathScopeIdentity),
+);
 
 function safeRealpath(targetPath: string): string {
 	try {
@@ -107,25 +124,24 @@ function isWithinSessionScope(
 	return matchesReviewScope(candidate.root, sessionCandidate.root, safeRealpath);
 }
 
-function isFilesystemRoot(targetPath: string): boolean {
-	const resolved = resolve(targetPath);
-	return dirname(resolved) === resolved;
-}
-
-function isDisallowedCandidateRoot(candidate: { kind: "repository" | "outcome"; root: string }): boolean {
-	const resolved = resolve(candidate.root);
-	const real = safeRealpath(resolved);
-	if (isFilesystemRoot(resolved) || isFilesystemRoot(real)) return true;
-	if (candidate.kind === "repository") return false;
-	for (const candidatePath of [resolved, real]) {
-		if (OS_SYSTEM_ROOTS.has(candidatePath)) return true;
-		for (const sysRoot of OS_SYSTEM_ROOTS) {
-			if (sysRoot !== "/tmp" && sysRoot !== "/private/tmp" && sysRoot !== "/var" && sysRoot !== "/private/var") {
-				if (isPathWithinScope(candidatePath, sysRoot)) return true;
-			}
-		}
+function disallowedReviewPath(path: string, kind: "repository" | "outcome"): boolean {
+	let parent = dirname(path);
+	if (parent === path) return true;
+	if (kind === "repository") return false;
+	if (SHARED_ROOTS.has(path)) return true;
+	while (parent !== path) {
+		if (SYSTEM_TREES.has(path)) return true;
+		path = parent;
+		parent = dirname(path);
 	}
 	return false;
+}
+
+function isDisallowedCandidateRoot({ root, kind }: { kind: "repository" | "outcome"; root: string }): boolean {
+	const resolved = canonicalPathScopeIdentity(resolve(root));
+	if (disallowedReviewPath(resolved, kind)) return true;
+	const real = canonicalPathScopeIdentity(safeRealpath(root));
+	return real !== resolved && disallowedReviewPath(real, kind);
 }
 
 /**

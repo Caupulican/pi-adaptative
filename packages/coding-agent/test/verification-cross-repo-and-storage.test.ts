@@ -771,7 +771,13 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 
 			// Explicit "/" and OS system roots are rejected; explicit cwd cannot override newlyModifiedFiles inside sessionRepo.
 			expect(resolvePeerReviewOperationCwd({ cwd: "/", evidence: "ok" }, sessionRepo)).toBeUndefined();
-			expect(resolvePeerReviewOperationCwd({ scope: "/etc", evidence: "ok" }, sessionRepo)).toBeUndefined();
+			const system = process.platform === "win32" ? (process.env.SystemRoot ?? "C:\\Windows").toUpperCase() : "/etc";
+			for (const scope of [system, join(system, "nested"), process.platform === "win32" ? tmpdir() : "/tmp"]) {
+				expect(resolvePeerReviewOperationCwd({ scope, evidence: "ok" }, sessionRepo)).toBeUndefined();
+			}
+			const scratch = join(root, "regular-project");
+			mkdirSync(scratch);
+			expect(resolvePeerReviewOperationCwd({ scope: scratch, evidence: "ok" }, sessionRepo)).toBe(scratch);
 			expect(
 				resolvePeerReviewOperationCwd(
 					{ cwd: "../BinaryAnalysis", newlyModifiedFiles: ["app.ts"], evidence: "ok" },

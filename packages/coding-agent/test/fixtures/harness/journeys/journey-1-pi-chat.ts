@@ -6,8 +6,10 @@ import { OUTWARD_DRAFT_CUSTOM_TYPE, type OutwardDraftRecord } from "../../../../
 import { piChatExtension } from "../../../../src/core/chat/extension.ts";
 import { sessionMeshId } from "../../../../src/core/chat/identity.ts";
 import type { AgentSendResult } from "../../../../src/core/chat/mesh.ts";
+import { getChatPlatformInfo } from "../../../../src/core/chat/platform.ts";
 import {
 	createDefaultChatConfig,
+	getChatStatePaths,
 	openChatInbox,
 	readChatConfig,
 	writeChatState,
@@ -20,6 +22,7 @@ import { ORCHESTRATION_SCHEMA_VERSION } from "../../../../src/core/orchestration
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
 import { entryTurnOrigin } from "../../../../src/core/turn-origin.ts";
+import { assertWindowsCurrentUserOnly } from "../../../../src/core/util/windows-user-acl.ts";
 import { parentInputOriginalDetails } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { calls, createBarrier } from "../scripted-provider.ts";
@@ -66,7 +69,11 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	config.broadcastEnabled = true;
 	writeChatState(configRoot, "config", config);
 	expect(readChatConfig(configRoot)).toEqual(config);
-	expect(Number(world.io.statSync(join(configRoot, "config.json")).mode) & 0o777).toBe(0o600);
+	const expectPrivate = (file: string) => {
+		if (process.platform === "win32") assertWindowsCurrentUserOnly(file);
+		else expect(Number(world.io.statSync(file).mode) & 0o777, "chat state belongs to this user").toBe(0o600);
+	};
+	expectPrivate(getChatStatePaths(configRoot).config);
 	const agentDirA = `${world.agentDir}-pi-chat-a`;
 	const agentDirB = `${world.agentDir}-pi-chat-b`;
 	const managerA = world.createSessionManager(agentDirA);
@@ -117,14 +124,10 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		expect(await world.disposeSessionInBody(session), label).toBeUndefined();
 	};
 
-	if (process.platform === "win32") {
-		// The local mesh has no transport on native Windows: the extension registers /pi-chat only, and no tool.
-		const only = await open(managerA, agentDirA);
-		expect(only.getToolDefinition("agent_send"), "win32: no agent_send").toBeUndefined();
-		expect(only.getToolDefinition("list_peers"), "win32: no list_peers").toBeUndefined();
-		await dispose(only, "win32 session disposal");
-		return;
-	}
+	const paths = getChatStatePaths(stateRoot);
+	const endpoint = getChatPlatformInfo(stateRoot).socketPath;
+	if (process.platform === "win32") expect(endpoint?.startsWith("\\\\.\\pipe\\pi-chat-")).toBe(true);
+	else expect(endpoint).toBe(paths.socket);
 
 	// The packaged resource directory the extension points the loader at: the world has a virtual tree, so it holds the skill too.
 	world.io.seed(
@@ -133,7 +136,7 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	);
 	const meshIdA = sessionMeshId(managerA.getSessionId());
 	const meshIdB = sessionMeshId(managerB.getSessionId());
-	const inboxDir = `${stateRoot}/inbox`;
+	const inboxDir = paths.inbox;
 	const taken: string[] = [];
 	const expectTurn = (name: string, reply: string) => {
 		const reached = createBarrier();
@@ -179,14 +182,10 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	);
 
 	// B keeps a private credential for its id, so a resumed session can re-claim it.
-	const credentialDir = `${stateRoot}/sessions/local/credentials`;
+	const credentialDir = paths.credentials;
 	const credentials = world.io.readdirSync(credentialDir).map(String);
 	expect(credentials.length, "one credential file per session on the mesh").toBe(2);
-	for (const name of credentials) {
-		expect(Number(world.io.statSync(`${credentialDir}/${name}`).mode) & 0o777, "a credential file is private").toBe(
-			0o600,
-		);
-	}
+	for (const name of credentials) expectPrivate(join(credentialDir, name));
 
 	// B's session ends; the mesh loses its broker and A takes the role on its next send.
 	await dispose(sessionB, "B's first disposal");
@@ -225,8 +224,8 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		.map(String)
 		.filter((name) => name.endsWith(".json"));
 	expect(heldFiles.length, "one inbox file holds the message").toBe(1);
-	const heldPath = `${inboxDir}/${heldFiles[0]}`;
-	expect(Number(world.io.statSync(heldPath).mode) & 0o777, "the inbox file is private").toBe(0o600);
+	const heldPath = join(inboxDir, heldFiles[0]!);
+	expectPrivate(heldPath);
 	expect(String(world.io.readFileSync(heldPath)), "the body waits in the inbox").toContain("held for you");
 
 	// B's session is resumed under the same session id: it re-claims its id and takes the held message once.
@@ -641,7 +640,7 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	trace.mark("root", "pi-chat.push-granted");
 
 	// No body outside a held message's inbox file; the audit log keeps metadata only.
-	const audit = String(world.io.readFileSync(`${stateRoot}/sessions/local/audit.jsonl`));
+	const audit = String(world.io.readFileSync(paths.audit));
 	for (const body of ["live hello from A", "held for you", "forged mail"]) {
 		expect(audit, `the audit log never holds a body (${body})`).not.toContain(body);
 	}

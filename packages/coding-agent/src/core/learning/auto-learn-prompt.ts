@@ -16,6 +16,7 @@ export function renderAutoLearnPrompt(
 	options: {
 		sourceSessionFile?: string;
 		skillHistory?: string;
+		ownerCorrectionIndex?: string;
 	} = {},
 ): string {
 	const evidenceBlock = options.sourceSessionFile
@@ -27,7 +28,7 @@ export function renderAutoLearnPrompt(
 Propose the smallest change that would improve a future task. A supported decision to change nothing is useful.
 Trigger: manual.
 
-${authorityBlock}${evidenceBlock}${options.skillHistory ?? ""}
+${authorityBlock}${evidenceBlock}${options.skillHistory ?? ""}${options.sourceSessionFile ? (options.ownerCorrectionIndex ?? "") : ""}
 
 Read the evidence and relevant SKILL.md files. Look for repeated steering, a user correction, a nontrivial fix, a tool or workflow defect, or friction on complex tasks (${settings.complexTaskToolCalls}+ tool calls). Check the original request against the delivered result. A recent digest, transient setup failure or one-off task story alone does not justify a durable rule. If required evidence is missing, return BLOCKED, say what is missing and leave proposals empty.
 

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -10,13 +11,20 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isMissingFileError, readTextIfPresent, writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
+import {
+	isMissingFileError,
+	readTextIfPresent,
+	withFileLockSync,
+	writeFileAtomicSync,
+} from "../../kernel/storage/atomic-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { MessageInbox } from "../messaging/inbox.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { appendBoundedJsonLineSync } from "../util/bounded-jsonl.ts";
+import { assertPrivateWindowsPath, ensurePrivateWindowsDirectory } from "../util/private-windows-state.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
 import { CHAT_CONFIG_VERSION } from "./constants.ts";
+import { isPeerRecord } from "./peer.ts";
 
 export type ChatConfig = {
 	version: number;
@@ -63,7 +71,8 @@ export type ChatStatePaths = {
 };
 
 export function getChatStatePaths(root: string): ChatStatePaths {
-	const localSessions = join(root, "sessions", "local");
+	const unixSessions = join(root, "sessions", "local");
+	const localSessions = process.platform === "win32" ? join(unixSessions, "windows") : unixSessions;
 	return {
 		root,
 		config: join(root, "config.json"),
@@ -71,15 +80,26 @@ export function getChatStatePaths(root: string): ChatStatePaths {
 		peers: join(root, "peers.json"),
 		audit: join(localSessions, "audit.jsonl"),
 		localSessions,
-		socket: join(localSessions, "broker.sock"),
-		inbox: join(root, "inbox"),
+		socket: join(unixSessions, "broker.sock"),
+		inbox: join(process.platform === "win32" ? localSessions : root, "inbox"),
 		credentials: join(localSessions, "credentials"),
 	};
 }
 
 /** The durable inbox that holds pi-chat messages for sessions not listening yet (`ChatStatePaths.inbox`). */
 export function openChatInbox(root: string): MessageInbox {
-	return new MessageInbox({ dir: getChatStatePaths(root).inbox, label: "pi-chat inbox" });
+	const paths = process.platform === "win32" ? ensureChatStateDirs(root) : getChatStatePaths(root);
+	if (process.platform === "win32") ensurePrivateWindowsDirectory(paths.inbox);
+	return new MessageInbox({ dir: paths.inbox, label: "pi-chat inbox" });
+}
+
+const MAX_CHECKED_WINDOWS_PATHS = 256;
+const initializedWindowsAuditDirectories = new Map<string, string>();
+
+function directoryIdentity(path: string): string {
+	const info = lstatSync(path);
+	if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Pi Chat state is not a regular directory.");
+	return `${info.dev}:${info.ino}:${info.birthtimeMs}`;
 }
 
 function chmodBestEffort(targetPath: string, mode: number): void {
@@ -93,6 +113,15 @@ function chmodBestEffort(targetPath: string, mode: number): void {
 
 export function ensureChatStateDirs(root: string): ChatStatePaths {
 	const paths = getChatStatePaths(root);
+	if (process.platform === "win32") {
+		mkdirSync(dirname(paths.localSessions), { recursive: true });
+		ensurePrivateWindowsDirectory(paths.localSessions);
+		if (existsSync(paths.audit)) assertPrivateWindowsPath(paths.audit, false, true);
+		initializedWindowsAuditDirectories.set(paths.localSessions, directoryIdentity(paths.localSessions));
+		if (initializedWindowsAuditDirectories.size > MAX_CHECKED_WINDOWS_PATHS)
+			initializedWindowsAuditDirectories.delete(initializedWindowsAuditDirectories.keys().next().value!);
+		return paths;
+	}
 	mkdirSync(paths.localSessions, { recursive: true, mode: 0o700 });
 	chmodBestEffort(paths.root, 0o700);
 	chmodBestEffort(dirname(paths.localSessions), 0o700);
@@ -100,7 +129,13 @@ export function ensureChatStateDirs(root: string): ChatStatePaths {
 	return paths;
 }
 
-export function readJsonFile<T>(filePath: string): T | undefined {
+/** Legacy Windows setup left non-secret metadata with inherited permissions. It can still be re-saved by setup. */
+function readJsonFile<T>(filePath: string): T | undefined {
+	if (process.platform === "win32") {
+		const info = lstatSync(filePath, { throwIfNoEntry: false });
+		if (!info) return undefined;
+		if (!info.isFile() || info.isSymbolicLink()) throw new Error("Pi Chat metadata requires a regular file.");
+	}
 	const text = readTextIfPresent(filePath);
 	return text === undefined ? undefined : JSON.parse(text);
 }
@@ -110,7 +145,10 @@ export function writeChatState(
 	...[name, value]: ["config", ChatConfig] | ["identity", ChatIdentity] | ["peers", { peers: PeerRecord[] }]
 ): void {
 	const file = ensureChatStateDirs(root)[name];
-	writeFileAtomicSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flush: true });
+	const stagingDirectory = process.platform === "win32" ? join(root, ".pi-chat-staging") : undefined;
+	if (stagingDirectory) ensurePrivateWindowsDirectory(stagingDirectory);
+	writeFileAtomicSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flush: true, stagingDirectory });
+	if (process.platform === "win32") assertPrivateWindowsPath(file, false);
 	chmodBestEffort(file, 0o600);
 }
 
@@ -130,24 +168,36 @@ export function createDefaultChatConfig(now = new Date()): ChatConfig {
  */
 function readOrCreateSecretFile(file: string, beforeCreate?: () => void): string | undefined {
 	const readSecret = (): string | undefined => {
-		if ((statSync(file).mode & 0o077) !== 0) return undefined;
+		if (process.platform === "win32") {
+			assertPrivateWindowsPath(dirname(file), true, true);
+			assertPrivateWindowsPath(file, false, true);
+		} else if ((statSync(file).mode & 0o077) !== 0) return undefined;
 		const secret = readFileSync(file, "utf8").trim();
 		return /^[0-9a-f]{64}$/.test(secret) ? secret : undefined;
 	};
-	try {
-		return readSecret();
-	} catch (error: unknown) {
-		if (!isMissingFileError(error)) throw error;
-	}
-	beforeCreate?.();
-	const created = randomBytes(32).toString("hex");
-	try {
-		writeFileSync(file, `${created}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
-		return created;
-	} catch (error: unknown) {
-		if (!isNonNullObject(error) || !("code" in error) || error.code !== "EEXIST") throw error;
-		return readSecret();
-	}
+	// A concurrent first reader must wait for the exclusive creator to finish writing its key.
+	const result = withFileLockSync(file, () => {
+		try {
+			return readSecret();
+		} catch (error: unknown) {
+			if (!isMissingFileError(error)) throw error;
+		}
+		beforeCreate?.();
+		const created = randomBytes(32).toString("hex");
+		try {
+			writeFileSync(file, `${created}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+			if (process.platform === "win32") assertPrivateWindowsPath(file, false);
+			return created;
+		} catch (error: unknown) {
+			if (!isNonNullObject(error) || !("code" in error) || error.code !== "EEXIST") throw error;
+			return readSecret();
+		}
+	});
+	if (process.platform === "win32" && !result)
+		throw new Error(
+			`Pi Chat found an incomplete or invalid private key at ${file}. Restore it before starting the mesh.`,
+		);
+	return result;
 }
 
 /**
@@ -157,8 +207,8 @@ function readOrCreateSecretFile(file: string, beforeCreate?: () => void): string
  */
 export function readChatSessionSecret(root: string): string | undefined {
 	if (isWorkerSession()) return undefined;
-	ensureChatStateDirs(root);
-	return readOrCreateSecretFile(join(root, "session.key"));
+	const paths = ensureChatStateDirs(root);
+	return readOrCreateSecretFile(join(process.platform === "win32" ? paths.localSessions : root, "session.key"));
 }
 
 /** Credential files kept at most this many; past it, files unused for {@link CREDENTIAL_MAX_AGE_MS} are removed. */
@@ -187,8 +237,11 @@ function pruneCredentialFiles(dir: string, now: number): void {
 export function loadSessionCredential(root: string, peerId: string): string | undefined {
 	if (isWorkerSession()) return undefined;
 	const dir = ensureChatStateDirs(root).credentials;
-	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	chmodBestEffort(dir, 0o700);
+	if (process.platform === "win32") ensurePrivateWindowsDirectory(dir);
+	else {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		chmodBestEffort(dir, 0o700);
+	}
 	const digest = sha256Hex(`pi-chat-credential-v1\0${peerId}`).slice(0, 40);
 	const file = join(dir, `${digest}.key`);
 	return readOrCreateSecretFile(file, () => pruneCredentialFiles(dir, Date.now()));
@@ -198,13 +251,39 @@ export function readChatConfig(root: string): ChatConfig | undefined {
 	return readJsonFile<ChatConfig>(getChatStatePaths(root).config);
 }
 
+/** Only a privately published configuration may authorize a Windows broadcast. */
+export function chatBroadcastEnabled(root: string): boolean {
+	if (process.platform === "win32") {
+		try {
+			assertPrivateWindowsPath(getChatStatePaths(root).config, false, true);
+		} catch {
+			return false;
+		}
+	}
+	return readChatConfig(root)?.broadcastEnabled === true;
+}
+
 export function readChatIdentity(root: string): ChatIdentity | undefined {
 	return readJsonFile<ChatIdentity>(getChatStatePaths(root).identity);
 }
 
+/** Confirmed setup preserves existing names and all peer metadata, including fields from other clients. */
+export function saveChatSetup(root: string, config: ChatConfig, createIdentity: () => ChatIdentity): ChatIdentity {
+	const identity = readChatIdentity(root);
+	const directory = readJsonFile<{ peers: PeerRecord[] }>(getChatStatePaths(root).peers);
+	const stored = identity ?? createIdentity();
+	if (!identity || process.platform === "win32") writeChatState(root, "identity", stored);
+	if (!directory || process.platform === "win32") writeChatState(root, "peers", directory ?? { peers: [] });
+	writeChatState(root, "config", config);
+	return stored;
+}
+
 export function readChatPeers(root: string): PeerRecord[] {
 	const value = readJsonFile<{ peers?: PeerRecord[] }>(getChatStatePaths(root).peers);
-	return Array.isArray(value?.peers) ? value.peers : [];
+	// Only the broker can attest to an active peer. The saved directory supplies addresses.
+	return Array.isArray(value?.peers)
+		? value.peers.filter(isPeerRecord).map(({ verified: _verified, ...peer }) => peer)
+		: [];
 }
 
 const CHAT_AUDIT_LIMITS = {
@@ -218,11 +297,14 @@ const CHAT_AUDIT_LIMITS = {
 /** Records peer delivery metadata without letting an audit failure change the delivery result. */
 export function appendChatAudit(root: string, event: { [key: string]: JsonValue }): void {
 	try {
-		appendBoundedJsonLineSync(
-			ensureChatStateDirs(root).audit,
-			{ ...event, at: new Date().toISOString() },
-			CHAT_AUDIT_LIMITS,
-		);
+		let paths = getChatStatePaths(root);
+		if (
+			process.platform !== "win32" ||
+			!initializedWindowsAuditDirectories.has(paths.localSessions) ||
+			initializedWindowsAuditDirectories.get(paths.localSessions) !== directoryIdentity(paths.localSessions)
+		)
+			paths = ensureChatStateDirs(root);
+		appendBoundedJsonLineSync(paths.audit, { ...event, at: new Date().toISOString() }, CHAT_AUDIT_LIMITS);
 	} catch {
 		// Message delivery owns its outcome independently of this diagnostic.
 	}

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { PassThrough, type Readable, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { getAgentDir, getBundledResourcesDir } from "../../../src/config.ts";
@@ -765,16 +765,15 @@ export class ScriptedWindowsShellProcesses {
 	readonly floorRequests: Array<{ pid: number; command: string; outcome: string }> = [];
 	/** Declared real-shaped answers for the lookups the native owners issue (Git discovery, taskkill, icacls, reg). */
 	readonly lookups: Array<{ readonly command: string; readonly arguments: readonly string[] }> = [];
-	private readonly io: Pick<VirtualFileSystem, "seed" | "existsSync" | "unlinkSync">;
+	private readonly io: Pick<
+		VirtualFileSystem,
+		"seed" | "existsSync" | "unlinkSync" | "readWindowsAcl" | "setWindowsAcl"
+	>;
 	private readonly shell: Pick<VirtualShell, "execProtocol">;
 	private readonly processTable: VirtualProcessTable;
 	private readonly ledger: WindowsShellRequestRecord[] = [];
 	private readonly children = new Set<ScriptedChild>();
 	private readonly failures: Array<{ readonly cause: unknown }> = [];
-	private readonly acls = new Map<
-		string,
-		{ readonly principal: string; readonly flags: string; readonly perm: string }
-	>();
 	private readonly pythonToolHandlers: Array<{
 		readonly label: string;
 		readonly handler: ScriptedPythonToolHandler;
@@ -785,7 +784,7 @@ export class ScriptedWindowsShellProcesses {
 	private disposed = false;
 
 	constructor(
-		io: Pick<VirtualFileSystem, "seed" | "existsSync" | "unlinkSync">,
+		io: Pick<VirtualFileSystem, "seed" | "existsSync" | "unlinkSync" | "readWindowsAcl" | "setWindowsAcl">,
 		shell: Pick<VirtualShell, "execProtocol">,
 		processTable: VirtualProcessTable,
 	) {
@@ -1112,14 +1111,10 @@ export class ScriptedWindowsShellProcesses {
 
 	/**
 	 * Windows private-path ACL operations (`windows-user-acl.ts`) over the world's virtual filesystem: `/inheritance:r /grant:r`
-	 * records an explicit current-user grant on an existing virtual path, and `icacls <path>` prints that grant (or an ancestor
-	 * directory's `(OI)`/`(CI)` inherited grant, or `BUILTIN\Users:(I)(RX)` when unnarrowed).
+	 * records an explicit current-user grant on the virtual file node. Inherited grants follow the same node through
+	 * an atomic staging rename, and an unrelated replacement never receives the old destination's grant.
 	 */
 	private icacls(argv: readonly unknown[]): WindowsShellProcessResult {
-		const aclKey = (target: string): string => {
-			const normalized = resolve(target);
-			return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-		};
 		const notFound = (target: string): WindowsShellProcessResult => {
 			const stderr = `${target}: The system cannot find the file specified.\r\n`;
 			return {
@@ -1140,7 +1135,7 @@ export class ScriptedWindowsShellProcesses {
 			this.lookups.push({ command: "icacls", arguments: argv.map(String) });
 			if (!this.io.existsSync(targetPath)) return notFound(targetPath);
 			const perm = parsed[3]!.startsWith("(") ? parsed[3]! : `(${parsed[3]!})`;
-			this.acls.set(aclKey(targetPath), { principal: parsed[1]!, flags: parsed[2]!, perm });
+			this.io.setWindowsAcl(targetPath, { principal: parsed[1]!, flags: parsed[2]!, perm });
 			const stdout = `processed file: ${targetPath}\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
 			return {
 				handled: true,
@@ -1151,22 +1146,8 @@ export class ScriptedWindowsShellProcesses {
 			const targetPath = argv[0];
 			this.lookups.push({ command: "icacls", arguments: [targetPath] });
 			if (!this.io.existsSync(targetPath)) return notFound(targetPath);
-			const direct = this.acls.get(aclKey(targetPath));
-			let entry = direct ? `${direct.principal}:${direct.flags}${direct.perm}` : undefined;
-			if (!entry) {
-				let current = resolve(targetPath);
-				for (;;) {
-					const parent = dirname(current);
-					if (parent === current) break;
-					const inherited = this.acls.get(aclKey(parent));
-					if (inherited && (inherited.flags.includes("(OI)") || inherited.flags.includes("(CI)"))) {
-						entry = `${inherited.principal}:(I)${inherited.perm}`;
-						break;
-					}
-					current = parent;
-				}
-			}
-			const aclEntry = entry ?? "BUILTIN\\Users:(I)(RX)";
+			const acl = this.io.readWindowsAcl(targetPath);
+			const aclEntry = `${acl.principal}:${acl.inherited ? "(I)" : ""}${acl.flags}${acl.perm}`;
 			const stdout = `${targetPath} ${aclEntry}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
 			return {
 				handled: true,

@@ -54,7 +54,6 @@
     "packages/coding-agent/src/core/chat/incoming.ts",
     "packages/coding-agent/src/core/chat/mesh.ts",
     "packages/coding-agent/src/core/chat/peer.ts",
-    "packages/coding-agent/src/core/chat/platform.ts",
     "packages/coding-agent/src/core/chat/schemas.ts",
     "packages/coding-agent/src/core/chat/state.ts",
     "packages/coding-agent/src/core/chat/tools.ts",

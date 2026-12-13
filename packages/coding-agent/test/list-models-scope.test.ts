@@ -106,6 +106,11 @@ it.each([
 	["command-r-01-2026", "command-r-12-2025"],
 	["codestral-2601", "codestral-2512"],
 	["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-0731"],
+	["deepseek-v4p1-flash-1017-us-spot", "deepseek-v4p1-flash-0731-fast"],
+	["command-a-plus", "CohereLabs/command-a-plus-05-2026-bf16"],
+	["command-a-plus-01-2027-bf16", "command-a-plus-05-2026-bf16"],
+	["mistral.pixtral-large-2502-v1:0", "mistral.pixtral-large-2412-v1:0"],
+	["nvidia.nemotron-nano-9b-v2", "nvidia.nemotron-nano-9b-v1"],
 	["gpt-6.3-2025-01-01", "gpt-5.6-2026-09-09"],
 ])("orders %s ahead of %s in the catalog and repeated searches", (newer, older) => {
 	const models = [older, newer].map((id) => ({ provider: "fixture", id }));

@@ -20,7 +20,6 @@ import { bindSessionIdentity, createRuntimeIdentity, resolveIdentity } from "./i
 import { incomingPeerRecord, incomingPrompt, incomingSummary, lineCount } from "./incoming.ts";
 import { ChatMesh, type IncomingPeerMessage } from "./mesh.ts";
 import { incomingChatTurnRef } from "./mesh-idempotency.ts";
-import { getChatPlatformInfo } from "./platform.ts";
 import { appendChatAudit, type ChatIdentity, readChatIdentity } from "./state.ts";
 import { type ChatRuntime, currentChatIdentity, registerChatTools } from "./tools.ts";
 
@@ -50,7 +49,6 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	// parent only, so a worker session registers nothing and opens no socket.
 	if (isWorkerSession()) return;
 	const stateRoot = options.stateRoot ?? defaultChatStateRoot();
-	const platform = getChatPlatformInfo(stateRoot);
 	const identity = resolveIdentity(createRuntimeIdentity(), readStoredIdentity(stateRoot));
 	const pendingCards: VisibleCard[] = [];
 	const inFlightByManager = new WeakMap<ReadonlySessionManager, Map<string, Promise<boolean>>>();
@@ -199,7 +197,7 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	};
 
 	registerChatCommand(pi, runtime);
-	if (platform.localMeshSupported) registerChatTools(pi, runtime);
+	if (runtime.mesh.supported) registerChatTools(pi, runtime);
 
 	pi.on("resources_discover", () => ({
 		skillPaths: [join(getBundledResourcesDir(), "extensions", CHAT_EXTENSION_NAME, "skills", CHAT_EXTENSION_NAME)],

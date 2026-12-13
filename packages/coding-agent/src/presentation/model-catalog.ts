@@ -28,11 +28,13 @@ export function modelOrder<T>(id: (item: T) => string, tie?: Compare<T>): Compar
 	function getVersion(key: string): DisplayVersion {
 		const cached = versions.get(key);
 		if (cached) return cached;
-		// Keep GPT-4o with generation 4. Strip Bedrock transport tags and fractional sizes like Qwen3-1.7B.
+		// Serving tiers and precision suffixes can hide a snapshot. Model sizes can also
+		// make a real version (Nemotron-Nano-9B-v2) look like a Bedrock wrapper.
 		const generation = key
-			.replace(/(\d{8})-v\d+(?=:\d+$)/i, "$1")
+			.replace(/(?:-(?:bf16|fp(?:4|8|16)|fast|ultrafast|flex|spot|us))+(?=:|$)/i, "")
+			.replace(/(\d{4})-v\d+(?=:\d+$)/i, "$1")
 			.replace(/\b(gpt-\d+)o(?=$|[-_:])/i, "$1")
-			.replace(/(^|[-_/])\d+\.\d+[bkt](?=$|[-_:])/gi, "$1");
+			.replace(/(^|[-_/])\d+(?:\.\d+)?[bkt](?=$|[-_:])/gi, "$1");
 		const { version, snapshot } = parseModelVersionTuple(generation);
 		const parsed = { generation: version, snapshot: snapshotRank(snapshot) };
 		versions.set(key, parsed);

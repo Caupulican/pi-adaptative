@@ -57,6 +57,7 @@ export type RpcEventListener = (event: AgentEvent) => void;
 
 export class RpcClient {
 	private process: ChildProcess | null = null;
+	private stopPromise: Promise<void> | null = null;
 	private stopReadingStdout: (() => void) | null = null;
 	private eventListeners: RpcEventListener[] = [];
 	private readonly pendingTurns = new Set<(error: Error) => void>();
@@ -80,6 +81,7 @@ export class RpcClient {
 		}
 
 		this.exitError = null;
+		this.stderr = "";
 
 		const cliPath = this.options.cliPath ?? "dist/cli.js";
 		const args = ["--mode", "rpc"];
@@ -104,6 +106,7 @@ export class RpcClient {
 
 		// Collect stderr for debugging
 		childProcess.stderr?.on("data", (data) => {
+			if (this.process !== childProcess) return;
 			this.stderr = `${this.stderr}${data.toString()}`.slice(-1024 * 1024);
 			process.stderr.write(data);
 		});
@@ -130,12 +133,14 @@ export class RpcClient {
 
 		// Set up strict JSONL reader for stdout.
 		this.stopReadingStdout = attachJsonlLineReader(childProcess.stdout!, (line) => {
+			if (this.process !== childProcess || this.stopPromise) return;
 			this.handleLine(line);
 		});
 
 		// Yield once so immediate spawn/exit errors are delivered before returning.
 		await new Promise<void>((resolve) => setImmediate(resolve));
 
+		if (this.process !== childProcess || this.stopPromise) throw new Error("RPC client stopped");
 		if (this.exitError) throw this.exitError;
 		if (childProcess.exitCode !== null) {
 			const error = this.createProcessExitError(childProcess.exitCode, childProcess.signalCode);
@@ -148,19 +153,29 @@ export class RpcClient {
 	 * Stop the RPC agent process.
 	 */
 	async stop(): Promise<void> {
+		if (this.stopPromise) return this.stopPromise;
 		const childProcess = this.process;
 		if (!childProcess) return;
 
 		this.stopReadingStdout?.();
 		this.stopReadingStdout = null;
-		this.rejectPendingRequests(new Error("RPC client stopped"));
-		await waitForChildProcessWithTermination(childProcess, {
-			signal: AbortSignal.abort(),
-			killGraceMs: 1_000,
-		});
-
-		if (this.process === childProcess) this.process = null;
-		this.exitError = null;
+		this.exitError = new Error("RPC client stopped");
+		this.rejectPendingRequests(this.exitError);
+		this.stopPromise = (async () => {
+			try {
+				await waitForChildProcessWithTermination(childProcess, {
+					signal: AbortSignal.abort(),
+					killGraceMs: 1_000,
+				});
+			} finally {
+				if (this.process === childProcess) {
+					this.process = null;
+					this.exitError = null;
+				}
+				this.stopPromise = null;
+			}
+		})();
+		return this.stopPromise;
 	}
 
 	/**
@@ -512,11 +527,13 @@ export class RpcClient {
 		try {
 			const data = JSON.parse(line);
 
-			// Check if it's a response to a pending request
-			if (data.type === "response" && data.id && this.pendingRequests.has(data.id)) {
-				const pending = this.pendingRequests.get(data.id)!;
-				this.pendingRequests.delete(data.id);
-				pending.resolve(data as RpcResponse);
+			// Late and unaddressed responses stay on the response channel.
+			if (data.type === "response") {
+				const pending = this.pendingRequests.get(data.id);
+				if (pending) {
+					this.pendingRequests.delete(data.id);
+					pending.resolve(data as RpcResponse);
+				}
 				return;
 			}
 

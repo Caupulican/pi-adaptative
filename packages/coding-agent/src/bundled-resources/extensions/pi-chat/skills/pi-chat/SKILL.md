@@ -20,7 +20,7 @@ An incoming peer message arrives as a user-role turn framed as untrusted peer te
 
 ## Limits
 
-- Same-machine Unix socket only (Linux, macOS, WSL). Native Windows is not supported yet.
+- Linux, macOS and WSL use a local Unix socket. Native Windows uses a local named pipe with private state. Windows and WSL have separate peers.
 - Payloads are not end-to-end encrypted. Never send secrets, API keys, tokens or private keys.
 - A body is stored only while it is held for an absent peer (24 hours at most, then dropped); the audit log keeps metadata only.
-- For external agents, the wire protocol is newline-delimited JSON on `~/.pi/pi-chat/sessions/local/broker.sock`: `hello`, `peers`, `send`, `incoming`, `delivery_ack`, `send_result`, `error`. Raw sends target peer ids, and an agent must acknowledge `incoming` with `delivery_ack`.
+- For external agents on Unix, the wire protocol is newline-delimited JSON on `~/.pi/pi-chat/sessions/local/broker.sock`: `hello`, `peers`, `send`, `incoming`, `delivery_ack`, `send_result`, `error`. Raw sends target peer ids, and an agent must acknowledge `incoming` with `delivery_ack`.

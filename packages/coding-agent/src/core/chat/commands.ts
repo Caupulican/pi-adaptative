@@ -7,9 +7,7 @@ import {
 	createDefaultChatConfig,
 	getChatStatePaths,
 	readChatConfig,
-	readChatIdentity,
-	readChatPeers,
-	writeChatState,
+	saveChatSetup,
 } from "./state.ts";
 import { type ChatRuntime, currentChatIdentity, meshLabel } from "./tools.ts";
 
@@ -67,7 +65,10 @@ async function setup(
 		"Create pi-chat user-global transport state and a persistent identity?",
 		`State root: ${runtime.stateRoot}`,
 		"This writes config.json, identity.json and peers.json with best-effort private permissions.",
-		"It does not send secrets or run commands; message bodies are held only for a peer that is away, up to 24 hours.",
+		"Message bodies are held only for a peer that is away, up to 24 hours.",
+		existing?.broadcastEnabled === true
+			? "This keeps broadcasting enabled for all local peers."
+			: "Broadcasting stays disabled.",
 		existing ? "Existing pi-chat config is updated in place." : "No existing pi-chat config was found.",
 	].join("\n");
 	if (!ctx.hasUI) {
@@ -85,21 +86,11 @@ async function setup(
 	const now = new Date();
 	const config = existing ?? createDefaultChatConfig(now);
 	config.updatedAt = now.toISOString();
-	writeChatState(runtime.stateRoot, "config", config);
-	if (!readChatIdentity(runtime.stateRoot)) {
-		writeChatState(
-			runtime.stateRoot,
-			"identity",
-			createFilesystemIdentity(requestedName || runtime.identity.name, now),
-		);
-	}
-	const stored = readChatIdentity(runtime.stateRoot);
-	if (stored) {
-		const resolved = resolveIdentity(runtime.identity, stored);
-		runtime.identity = resolved;
-		runtime.mesh.updateSelf(runtime.identity);
-	}
-	if (readChatPeers(runtime.stateRoot).length === 0) writeChatState(runtime.stateRoot, "peers", { peers: [] });
+	const stored = saveChatSetup(runtime.stateRoot, config, () =>
+		createFilesystemIdentity(requestedName || runtime.identity.name, now),
+	);
+	runtime.identity = resolveIdentity(runtime.identity, stored);
+	runtime.mesh.updateSelf(runtime.identity);
 	ctx.ui.setStatus(CHAT_EXTENSION_NAME, "pi-chat: ready");
 	sendCommandMessage(pi, `pi-chat setup complete. State root: ${runtime.stateRoot}`, {
 		command: "setup",

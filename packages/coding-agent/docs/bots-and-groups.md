@@ -411,8 +411,8 @@ goal with the bots it owns; it is never a second orchestrator, and its authority
 - A paused goal holds the messages it filed to its bots, in order, and starts them again when it resumes. The goal closes
   only once none of its messages is still waiting.
 - The goal lives in this session's orchestration store, so a restart resumes every open goal where it stood.
-- `leaders.maxDepth` (default 1, at most 2) bounds how deep leaders may nest. Today only the orchestrator hands goals to
-  leaders; a leader handing part of its goal to another leader is not available yet.
+- `leaders.maxDepth` defaults to 1. At 2, a leader with delegation authority can hand part of its goal to a named
+  standing leader within the remaining budget. The parent waits for the child’s outcome before it can finish.
 
 The Orchestration panel lists the goals under **Leaders**: the leader's name, the goal, and where it stands (Waiting to
 start, Working, Paused, or how it ended). In the Chats roster a leader's bots sit under it. `/lead` is for looking and

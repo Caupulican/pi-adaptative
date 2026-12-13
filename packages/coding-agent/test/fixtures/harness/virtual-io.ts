@@ -37,6 +37,15 @@ interface VirtualNode {
 	links: number;
 	/** Permission bits a creator or `chmod` gave a file; absent means the default, 0644. */
 	mode?: number;
+	/** The security descriptor follows the file node through moves and hard links. */
+	windowsAcl?: VirtualWindowsAcl;
+}
+
+export interface VirtualWindowsAcl {
+	readonly principal: string;
+	readonly flags: string;
+	readonly perm: string;
+	readonly inherited?: boolean;
 }
 
 export interface IoOperation {
@@ -620,6 +629,7 @@ export class VirtualFileSystem {
 	private bindPath(path: string, node: VirtualNode): void {
 		const previous = this.nodes.get(path);
 		if (previous === node) return;
+		if (!node.windowsAcl) node.windowsAcl = this.inheritedWindowsAcl(path, node.kind);
 		if (previous) previous.links--;
 		node.links++;
 		this.nodes.set(path, node);
@@ -631,6 +641,45 @@ export class VirtualFileSystem {
 			this.children.set(parent, entries);
 		}
 		entries.add(path);
+	}
+
+	private inheritedWindowsAcl(path: string, kind: VirtualNode["kind"]): VirtualWindowsAcl {
+		const parent = this.nodes.get(dirname(path))?.windowsAcl;
+		if (parent) {
+			if (!parent.flags.includes(kind === "directory" ? "(CI)" : "(OI)"))
+				return { principal: "", flags: "", perm: "", inherited: true };
+			return { ...parent, flags: kind === "directory" ? parent.flags : "", inherited: true };
+		}
+		return {
+			principal: "BUILTIN\\Users",
+			flags: kind === "directory" ? "(OI)(CI)" : "",
+			perm: "(RX)",
+			inherited: true,
+		};
+	}
+
+	/** One effective ACL entry, shared by every name of a node. */
+	readWindowsAcl(value: string): VirtualWindowsAcl {
+		const path = this.realpathSync(value);
+		return { ...this.nodes.get(path)!.windowsAcl! };
+	}
+
+	/** Replaces a path's explicit grant and propagates it to children that still inherit. */
+	setWindowsAcl(value: string, acl: VirtualWindowsAcl): void {
+		const path = this.realpathSync(value);
+		const node = this.nodes.get(path)!;
+		node.windowsAcl = { ...acl, inherited: false };
+		node.changed = this.stamp();
+		const inherit = (parent: string): void => {
+			for (const child of this.children.get(parent) ?? []) {
+				const node = this.nodes.get(child)!;
+				if (!node.windowsAcl?.inherited) continue;
+				node.windowsAcl = this.inheritedWindowsAcl(child, node.kind);
+				node.changed = this.stamp();
+				if (node.kind === "directory") inherit(child);
+			}
+		};
+		inherit(path);
 	}
 
 	private dropPath(path: string): void {

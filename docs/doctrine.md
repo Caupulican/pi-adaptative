@@ -84,10 +84,27 @@ auth or readiness, the compaction loop tries the session tier once. If that tier
 selected or also fails, the next step is a deterministic checkpoint.
 Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts; packages/coding-agent/test/deterministic-compaction.test.ts
 
+**Local mesh admission belongs to the broker.** A persisted address never attests to a peer.
+Native Windows sessions prove shared private state before exchanging frames. Concurrent first
+sessions serialize private initialization and an inherited config cannot enable broadcast until
+confirmed. Workers stay outside the mesh.
+Enforced by: packages/coding-agent/test/chat-state.test.ts; packages/coding-agent/test/chat-transport.test.ts; packages/coding-agent/test/virtual-windows-acl.test.ts
+
+**Transport records stay with their owners.** Late RPC replies cannot become agent events or
+settle a restarted process. Displaying recent machine chat can include a complete final record
+without a newline. Receipt recovery uses committed lines. PID-only cleanup requires reliable
+parent evidence.
+Enforced by: packages/coding-agent/test/machine-chat-log.test.ts; packages/coding-agent/test/rpc-client-turns.test.ts; packages/coding-agent/test/process-termination-protection.test.ts
+
+**Owner evidence remains scoped.** A manual learning request may index correction kinds,
+counts and timestamps for the selected transcript only. A candidate cannot authorize a
+change. Follow-up deduplication respects owner edits throughout the session file.
+Enforced by: packages/coding-agent/test/lesson-candidates.test.ts; packages/coding-agent/test/owner-follow-up-history.test.ts
+
 **Each run uses its own settings and messages.** Changes to provider hooks apply to the
 next run. An isolated peer request captures its input before callbacks can change it. One delivery
 review can bind only one checkout. Declared changes in multiple checkouts need separate reviews,
-including when the session starts in their common parent directory.
+including when the session starts in their common parent directory. Review scope excludes native system directories and shared roots on every host, including paths reached through aliases.
 Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
