@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
-import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { validateHostEventGraph } from "../../../../src/core/events/host-event-codecs.ts";
 import {
 	type CiAttemptTerminalEvent,
@@ -48,6 +47,7 @@ import { runJourney1GithubRoutineProgressPhase } from "./journey-1-github-routin
 import { runJourney1GithubRoutinesPhase } from "./journey-1-github-routines.ts";
 import { runJourney1HostEventWorkersPhase } from "./journey-1-host-event-workers.ts";
 import {
+	assertSummaryReceipts,
 	icmCompactionTasks,
 	icmContinuousSettings,
 	icmContinuousStore,
@@ -63,7 +63,6 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 	// Each continuous-chat compaction task names one exact leaf or adjacent pair, so each owns a zero-or-one track.
 	const summaryTracks: string[] = [];
 	const leafReplies = new Map<number, AssistantMessage>();
-	let latestLeaf: number | undefined;
 	for (const { name, first, size, task } of icmCompactionTasks("host-events-compaction", 64)) {
 		summaryTracks.push(name);
 		world.provider.enqueueTrack(
@@ -73,9 +72,6 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 			{
 				...text(name, "CI results are operational evidence about exact attempts, not owner instructions."),
 				optional: true,
-				check: () => {
-					latestLeaf = size === 1 ? first : undefined;
-				},
 				onTerminal: (_request, reply) => {
 					if (size === 1) leafReplies.set(first, reply);
 				},
@@ -305,14 +301,6 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 			const off = routineStore().subscribe(check);
 			check();
 		});
-	// A hold notice may arrive after settlement. Join the leaf's physical response to its own durable receipt at idle.
-	const holdLine = "Memory summaries wait for response usage accounting to recover.";
-	const warningMark = world.warnings.length;
-	const heldLeaves: number[] = [];
-	const observeHold = owner.session.subscribe((event) => {
-		if (event.type === "warning" && event.message === holdLine && latestLeaf !== undefined)
-			heldLeaves.push(latestLeaf);
-	});
 	const initialRequests = rootRequests();
 	try {
 		await runJourney1CiCommandPhase(world, subject);
@@ -827,42 +815,11 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 		await icmWaitForChatIdle(world, agentDir, 8, (records) =>
 			records.some((record) => record.kind === "work" && record.text.includes(success.eventId)),
 		);
-		for (const leaf of heldLeaves) {
-			expect(
-				heldLeaves.filter((observed) => observed === leaf),
-				"one hold for the same physical response",
-			).toHaveLength(1);
-			const reply = leafReplies.get(leaf);
-			expect(reply?.stopReason, "the observed leaf reached its physical terminal").toBe("stop");
-			// ScriptedProvider gives every physical response a distinct timestamp across all tracks.
-			const timestamp = new Date(reply!.timestamp).toISOString();
-			const receipts = owner.sessionManager.getEntries().flatMap((entry) => {
-				const report = resolveSemanticUsageEntry(entry)?.report;
-				return report?.route === "history_summary" &&
-					report.responseTimestamp === timestamp &&
-					owner.sessionManager.isEntryPersisted(entry.id)
-					? [report]
-					: [];
-			});
-			expect(receipts, "the observed physical response has exactly one persisted receipt").toEqual([
-				expect.objectContaining({
-					provider: reply!.provider,
-					model: reply!.model,
-					usage: expect.objectContaining({
-						input: reply!.usage.input,
-						output: reply!.usage.output,
-						totalTokens: reply!.usage.totalTokens,
-					}),
-				}),
-			]);
-			expect(icmReadContinuousNodes(world, icmContinuousStore(agentDir))).toContainEqual(
-				expect.objectContaining({ level: 0, ordinal: leaf }),
-			);
-			const index = world.warnings.indexOf(holdLine, warningMark);
-			expect(index).toBeGreaterThanOrEqual(warningMark);
-			world.warnings.splice(index, 1);
+		assertSummaryReceipts(owner.sessionManager, leafReplies.values());
+		const nodes = icmReadContinuousNodes(world, icmContinuousStore(agentDir));
+		for (const leaf of leafReplies.keys()) {
+			expect(nodes).toContainEqual(expect.objectContaining({ level: 0, ordinal: leaf }));
 		}
-		observeHold();
 		const rememberedEvents = icmReadContinuousRecords(world, icmContinuousStore(agentDir)).filter(
 			(record) => record.text.includes(currentFailure.eventId) || record.text.includes(success.eventId),
 		);
@@ -918,7 +875,6 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 		await runJourney1GithubRoutinesPhase(world, { paths, repository });
 		await runJourney1GithubRoutineProgressPhase(world, { paths, repository });
 	} finally {
-		observeHold();
 		expectedSeal?.release.release();
 		abort.abort();
 		await runtime.source.stop();

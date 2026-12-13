@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { writeHeapSnapshot } from "node:v8";
-import { createEmptyUsage } from "@caupulican/pi-ai";
+import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import type { CheckOptions, LockOptions, UnlockOptions } from "proper-lockfile";
 import { expect, vi } from "vitest";
 import {
@@ -14,6 +14,7 @@ import {
 	workerProjectSpecializationFile,
 } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession, AgentSessionEvent } from "../../../../src/core/agent-session.ts";
+import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { CONTINUOUS_CHAT_FOREGROUND_QUIET_MS } from "../../../../src/core/memory/continuous-chat-runtime.ts";
 import { KNOWLEDGE_JUDGMENT_TOOL_NAME } from "../../../../src/core/memory/knowledge-judgment-runner.ts";
@@ -1714,6 +1715,32 @@ export async function icmEndForegroundQuiet(world: HarnessWorld): Promise<void> 
 		"exactly the quiet window falls due",
 	).toBe(1);
 	expect(world.timers.armedSnapshot("continuous-chat").some((timer) => timer.handle === quiet.handle)).toBe(false);
+}
+
+/** The scripted provider stamps every physical reply uniquely, even across concurrent tracks. */
+export function assertSummaryReceipts(sessionManager: SessionManager, replies: Iterable<AssistantMessage>): void {
+	const receipts = Map.groupBy(
+		sessionManager.getEntries().flatMap((entry) => {
+			const report = resolveSemanticUsageEntry(entry)?.report;
+			return report?.route === "history_summary" && sessionManager.isEntryPersisted(entry.id) ? [report] : [];
+		}),
+		(report) => report.responseTimestamp,
+	);
+	for (const reply of replies) {
+		expect(reply.stopReason, "the observed summary reached its physical terminal").toBe("stop");
+		const timestamp = new Date(reply.timestamp).toISOString();
+		expect(receipts.get(timestamp), "a physical summary has exactly one persisted receipt").toEqual([
+			expect.objectContaining({
+				provider: reply.provider,
+				model: reply.model,
+				usage: expect.objectContaining({
+					input: reply.usage.input,
+					output: reply.usage.output,
+					totalTokens: reply.usage.totalTokens,
+				}),
+			}),
+		]);
+	}
 }
 
 /**

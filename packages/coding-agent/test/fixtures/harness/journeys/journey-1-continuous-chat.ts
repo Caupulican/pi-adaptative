@@ -3,7 +3,6 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import { OAuthRefreshRejectedError, registerOAuthProvider, unregisterOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { expect } from "vitest";
 import { AuthStorage } from "../../../../src/core/auth-storage.ts";
-import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import type { ContinuousChatCacheTextContent } from "../../../../src/core/memory/continuous-chat-cache.ts";
 import { CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES } from "../../../../src/core/memory/continuous-chat-index.ts";
 import { CONTINUOUS_CHAT_SYSTEM_PROMPT } from "../../../../src/core/memory/continuous-chat-prompt.ts";
@@ -14,6 +13,7 @@ import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture
 
 import { verifyRangeJourney } from "./journey-1-range-navigation.ts";
 import {
+	assertSummaryReceipts,
 	ICM_INTAKE_JUDGMENTS,
 	icmContinuousSettings,
 	icmContinuousStore,
@@ -708,43 +708,15 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 			);
 			world.faultMatrix.witness("R10", { control: false });
 			observeIcmHold();
-			if (icmOverlapHolds > 0) {
-				expect(
-					icmOverlapHolds,
-					"same-session overlap holds stay bounded by completed summary calls",
-				).toBeLessThanOrEqual(icmSummaryReplies.length);
-				expect(
-					icmSummaryReplies.length,
-					"observed overlap holds require completed physical summaries",
-				).toBeGreaterThan(0);
-				for (const reply of icmSummaryReplies) {
-					expect(reply.stopReason, "each ICM summary reached its physical terminal").toBe("stop");
-					const timestamp = new Date(reply.timestamp).toISOString();
-					const receipts = icmRoot.sessionManager.getEntries().flatMap((entry) => {
-						const report = resolveSemanticUsageEntry(entry)?.report;
-						return report?.route === "history_summary" &&
-							report.responseTimestamp === timestamp &&
-							icmRoot.sessionManager.isEntryPersisted(entry.id)
-							? [report]
-							: [];
-					});
-					expect(receipts, "the observed physical response has exactly one persisted receipt").toEqual([
-						expect.objectContaining({
-							provider: reply.provider,
-							model: reply.model,
-							usage: expect.objectContaining({
-								input: reply.usage.input,
-								output: reply.usage.output,
-								totalTokens: reply.usage.totalTokens,
-							}),
-						}),
-					]);
-				}
-				for (let i = 0; i < icmOverlapHolds; i++) {
-					const index = world.warnings.indexOf(icmHoldLine, icmWarningMark);
-					expect(index).toBeGreaterThanOrEqual(icmWarningMark);
-					world.warnings.splice(index, 1);
-				}
+			expect(
+				icmOverlapHolds,
+				"same-session overlap holds stay bounded by completed summary calls",
+			).toBeLessThanOrEqual(icmSummaryReplies.length);
+			assertSummaryReceipts(icmRoot.sessionManager, icmSummaryReplies);
+			for (let i = 0; i < icmOverlapHolds; i++) {
+				const index = world.warnings.indexOf(icmHoldLine, icmWarningMark);
+				expect(index).toBeGreaterThanOrEqual(icmWarningMark);
+				world.warnings.splice(index, 1);
 			}
 		} finally {
 			observeIcmHold();
@@ -1166,7 +1138,7 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 	const trace = world.trace;
 	const label = "r10s";
 	const failedLine = `Continuous-chat compaction 1+1 failed: ${R10S_STOPPED}`;
-	const accountingHoldLine = "Memory summaries wait for response usage accounting to recover.";
+	const inFlightAccountingHoldLine = "Memory summaries wait for response usage accounting to recover.";
 	const longReply = `R10S-SPACING-${"s".repeat(600)}`;
 	const leafTask = (request: ScriptedRequest): void => {
 		if (!JSON.stringify(request.context.messages).includes("R10S-SPACING-")) {
@@ -1345,13 +1317,8 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 			"R10s retry request reached and held",
 			world.provider.whenReached(`worker-c:${label}-arrival-a`, turnMark),
 		);
-		// The request is deliberately held after dispatch. Its per-key accounting slot makes concurrent summary
-		// admission wait once; that 2s poll is separate from the transport backoff after this request is released.
-		await withDeadline(
-			trace,
-			"R10s in-flight summary accounting hold",
-			world.whenWarnings(warningMark, (seen) => seen.includes(accountingHoldLine)),
-		);
+		// The request is deliberately held after dispatch. Its real flight and bounded poll are positive evidence
+		// of the per-key admission fence; a live summary is not an accounting failure and must not warn.
 		expect(
 			await withDeadline(trace, "R10s in-flight accounting poll armed", world.timers.whenArmed("continuous-chat")),
 			"the same-key in-flight accounting poll has its bounded 2s delay",
@@ -1371,6 +1338,14 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 			"an accounting poll cannot dispatch a second provider request while arrival-a owns the slot",
 		).toEqual([`worker-c:${label}-arrival-a`]);
 		expect(
+			icmReadScheduler(world, store),
+			"the gated provider request still owns its claimed work after the accounting poll",
+		).toMatchObject({ running: 1 });
+		expect(
+			world.warnings.slice(warningMark),
+			"a real in-flight summary does not produce an accounting recovery diagnostic",
+		).toEqual([failedLine]);
+		expect(
 			{
 				waits,
 				armed: world.timers.armedDelays("continuous-chat"),
@@ -1382,7 +1357,7 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 			waits: [],
 			armed: [2000],
 			steps: [`worker-c:${label}-arrival-a`],
-			warnings: [failedLine, accountingHoldLine],
+			warnings: [failedLine],
 		});
 		const generationBeforeFailure = generation();
 		const priorHandles = world.timers.armedSnapshot("continuous-chat").map((entry) => entry.handle);
@@ -1427,7 +1402,7 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 		).toEqual({
 			armed: [],
 			steps: [`worker-c:${label}-arrival-a`, `worker-c:${label}-arrival-b`, `worker-c:${label}-arrival-c`],
-			warnings: [failedLine, accountingHoldLine, failedLine],
+			warnings: [failedLine, failedLine],
 			row: expect.objectContaining({ status: "blocked", attempts: 2, reason: R10S_STOPPED, last_action: "fail" }),
 			dueForRetry: false,
 			generationUnchanged: true,
@@ -1512,13 +1487,13 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 	).toEqual({
 		armed: [],
 		steps: [`worker-c:${label}-recovered`],
-		warnings: [failedLine, accountingHoldLine, failedLine],
+		warnings: [failedLine, failedLine],
 		row: undefined,
 	});
-	// This exact warning was asserted in this scenario; leave unrelated warnings for the world-level gate.
-	const holdWarningIndex = world.warnings.indexOf(accountingHoldLine, warningMark);
-	expect(holdWarningIndex).toBeGreaterThanOrEqual(warningMark);
-	world.warnings.splice(holdWarningIndex, 1);
+	expect(
+		world.warnings.slice(warningMark).filter((line) => line === inFlightAccountingHoldLine),
+		"the in-flight accounting diagnostic stays absent after the gated summary settles",
+	).toEqual([]);
 	world.faultMatrix.witness("R10s", { control: false });
 	expect(await world.disposeSessionInBody(root.session), "the R10s root disposes cleanly").toBeUndefined();
 	trace.mark("root", "icm.r10s-turn-retry-spacing");

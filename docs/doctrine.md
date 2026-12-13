@@ -171,14 +171,16 @@ Enforced by: packages/coding-agent/src/kernel/provider-request-planner.ts (isCon
 records a fenced physical claim before transport, rechecks the daily limit under that same lock, and
 atomically records available measured cost before releasing the claim. Each exact session and model
 identity has one physical request at a time. A proven-dead reservation is cancelled as undispatched
-before cooldown; an attempted request without recoverable usage remains globally held. Foreign or
+before cooldown. A live local reservation or request blocks competing summaries silently. Its
+completion wakes dispatch immediately, and a pending settlement or unrecovered receipt still
+requires a warning. An attempted request without recoverable usage remains globally held. Foreign or
 uncertain ownership also fences new spending. Known receipts across all keys replay before the
 shared cap decision. Semantic receipt retention and the meter token remain pinned until canonical
 persistence and exact-token spend acknowledgement both succeed. Holds survive day rollover, and
 unreadable state refuses new paid work. Models require declared prices, including explicit zeros;
 recovery requires explicit price proof. Measured cost from an unhealthy or late response still
 counts once on its physical observation's UTC day; expired-day measured amounts remain archived.
-Enforced by: packages/coding-agent/src/core/memory/continuous-chat-spend.ts; packages/coding-agent/src/core/cost/semantic-usage-journal.ts; packages/coding-agent/test/continuous-chat-restart-cost-witness.test.ts; packages/coding-agent/test/semantic-summary-recovery-races.test.ts
+Enforced by: packages/coding-agent/src/core/memory/continuous-chat-spend.ts; packages/coding-agent/src/core/memory/continuous-chat-runtime.ts; packages/coding-agent/src/core/cost/semantic-usage-journal.ts; packages/coding-agent/test/continuous-chat-restart-cost-witness.test.ts; packages/coding-agent/test/semantic-summary-recovery-races.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-summary-accounting.ts
 
 **Summary retries count failed dispositions, not cancelled claims.** Claiming reserves one attempt;
 release or interrupted-claim recovery refunds that reservation exactly once under its claim fence.

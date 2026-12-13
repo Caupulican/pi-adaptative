@@ -35,6 +35,15 @@ function consumeWarning(world: HarnessWorld, mark: number, message: string, coun
 	for (let i = 0; i < count; i++) world.warnings.splice(world.warnings.indexOf(message, mark), 1);
 }
 
+/** Both projects must observe the shared unknown before either session starts closing. */
+async function waitForSharedHold(world: HarnessWorld, mark: number): Promise<void> {
+	await withDeadline(
+		world.trace,
+		"both summary schedulers report the unknown receipt",
+		world.whenWarnings(mark, (seen) => seen.filter((line) => line === ACCOUNTING_STORAGE).length >= 2),
+	);
+}
+
 type AccountingTimerSnapshot = ReturnType<HarnessWorld["timers"]["armedSnapshot"]>;
 /** Each case proves the resulting dispatch, receipt, or scheduler boundary. Timer allocation is shared by all owners. */
 function enterAccountingPhase(world: HarnessWorld, name: string): void {
@@ -909,6 +918,7 @@ async function runReservedInterveningHold(world: HarnessWorld): Promise<void> {
 		await withDeadline(world.trace, "reserved summary waits in auth", authReached.promise);
 		const reservation = Object.values(read()?.circuits ?? {}).find((circuit) => circuit.status === "reserved");
 		expect(reservation, "the first project has reserved before its physical provider call").toBeDefined();
+		expect(world.warnings.slice(warningMark), "a live reservation needs no recovery").toEqual([]);
 		world.provider.enqueue("root", text("accounting-reservation-peer-owner", "Recorded."));
 		world.provider.enqueue("worker-c", {
 			name: "accounting-peer-unknown",
@@ -941,6 +951,7 @@ async function runReservedInterveningHold(world: HarnessWorld): Promise<void> {
 			world.provider.reached.slice(requestMark).filter((step) => step.startsWith("worker-c:")),
 			"only the peer crosses the physical provider boundary",
 		).toEqual(["worker-c:accounting-peer-unknown"]);
+		await waitForSharedHold(world, warningMark);
 	} finally {
 		authGate.release();
 		world.modelRegistry.getApiKeyAndHeaders = originalAuth;
@@ -948,8 +959,8 @@ async function runReservedInterveningHold(world: HarnessWorld): Promise<void> {
 	expect(await world.disposeSessionInBody(first.session)).toBeUndefined();
 	expect(await world.disposeSessionInBody(peer.session)).toBeUndefined();
 	consumeWarning(world, warningMark, MISSING_USAGE, 1);
-	consumeWarning(world, warningMark, ACCOUNTING_HOLD, 1);
-	consumeWarning(world, warningMark, ACCOUNTING_STORAGE, 1);
+	consumeWarning(world, warningMark, ACCOUNTING_HOLD, 0);
+	consumeWarning(world, warningMark, ACCOUNTING_STORAGE, 2);
 	consumeWarning(world, warningMark, UNKNOWN_HANDOFF, 1);
 }
 
@@ -1115,13 +1126,10 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 			"known physical request held",
 			world.provider.whenReached("worker-c:accounting-peer-known-flight", requestMark),
 		);
-		await withDeadline(
-			world.trace,
-			"known flight holds its own backlog",
-			world.whenWarnings(warningMark, (seen) => seen.includes(ACCOUNTING_HOLD)),
-		);
+		await withDeadline(world.trace, "known flight arms its wake", world.timers.whenArmed("continuous-chat"));
 		const known = Object.values(state()?.circuits ?? {}).find((circuit) => circuit.status === "flight");
 		if (!known) throw new Error("The known peer has no physical flight token.");
+		expect(world.warnings.slice(warningMark), "a live summary needs no recovery").toEqual([]);
 		world.provider.enqueue("root", text("accounting-peer-unknown-owner", "Recorded."));
 		enterAccountingPhase(world, "icm-accounting-peer-unknown");
 		await withDeadline(world.trace, "unknown peer owner turn", peer.session.prompt(`Remember ${"o".repeat(600)}`));
@@ -1152,6 +1160,7 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 				);
 			}),
 		);
+		await waitForSharedHold(world, warningMark);
 		const entries = firstManager
 			.getEntries()
 			.filter(
@@ -1205,8 +1214,8 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 		world.timers.armedSnapshot("continuous-chat"),
 		"settled known token and unknown peer retain no local settlement alarms",
 	).toEqual([]);
-	consumeWarning(world, warningMark, ACCOUNTING_HOLD, 1);
-	consumeWarning(world, warningMark, ACCOUNTING_STORAGE, 1);
+	consumeWarning(world, warningMark, ACCOUNTING_HOLD, 0);
+	consumeWarning(world, warningMark, ACCOUNTING_STORAGE, 2);
 	consumeWarning(world, warningMark, MISSING_USAGE, 1);
 	consumeWarning(world, warningMark, UNKNOWN_HANDOFF, 1);
 }
