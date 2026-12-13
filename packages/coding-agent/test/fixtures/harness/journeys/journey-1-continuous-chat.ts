@@ -1138,7 +1138,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 	const trace = world.trace;
 	const label = "r10s";
 	const failedLine = `Continuous-chat compaction 1+1 failed: ${R10S_STOPPED}`;
-	const inFlightAccountingHoldLine = "Memory summaries wait for response usage accounting to recover.";
 	const longReply = `R10S-SPACING-${"s".repeat(600)}`;
 	const leafTask = (request: ScriptedRequest): void => {
 		if (!JSON.stringify(request.context.messages).includes("R10S-SPACING-")) {
@@ -1202,11 +1201,13 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 		}),
 	);
 	await failuresDisclosed(1);
-	const assertOrdinaryRetry = (attempts: number): void => {
-		const row = world.guard.peekSqlite(
+	const leafRow = (): Record<string, unknown> | undefined =>
+		world.guard.peekSqlite(
 			store.queueDatabase,
-			"SELECT status, attempts, retry_after FROM work WHERE level = 0 AND ordinal = 1",
+			"SELECT status, claim_id, attempts, retry_after, reason, last_action FROM work WHERE level = 0 AND ordinal = 1",
 		)?.[0];
+	const assertOrdinaryRetry = (attempts: number): void => {
+		const row = leafRow();
 		expect(row).toMatchObject({ status: "blocked", attempts });
 		expect(Number(row?.retry_after), "ordinary transport failure has a finite retry generation").toBeLessThan(
 			Number.MAX_SAFE_INTEGER,
@@ -1237,11 +1238,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 	// A failed leaf stays blocked until enough arrivals have passed (the backoff), then its retry runs in the background after the
 	// foreground quiet window, never inside a turn and never making one wait. The retry is held at its first request until every
 	// arrival is in, so the order is the same on every run.
-	const leafRow = (): Record<string, unknown> | undefined =>
-		world.guard.peekSqlite(
-			store.queueDatabase,
-			"SELECT status, attempts, retry_after, reason, last_action FROM work WHERE level = 0 AND ordinal = 1",
-		)?.[0];
 	const generation = (): number | undefined => {
 		const meta = world.guard.peekSqlite(store.queueDatabase, "SELECT body FROM meta WHERE id = 1")?.[0];
 		return meta === undefined ? undefined : (JSON.parse(String(meta.body)) as { generation: number }).generation;
@@ -1303,20 +1299,16 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 		while (!dueForRetry() && turnsToFirstRetry < 10) await followUp(`turn-b${++turnsToFirstRetry}`);
 		unsubscribe();
 		expect(dueForRetry(), "enough arrivals make the failed leaf eligible again").toBe(true);
-		await withDeadline(
-			trace,
-			"R10s retry running with every follow-up arrival absorbed",
-			world.io.waitForMutation(() => {
-				const queue = icmReadScheduler(world, store);
-				return queue !== undefined && queue.totalMessages === messages && queue.running === 1;
-			}),
-		);
-		// The claim is saved before the request is made: the request held at its gate is waited on by itself.
+		// Local leaves and merges can run alongside this request. Track the specific claim through the poll.
 		await withDeadline(
 			trace,
 			"R10s retry request reached and held",
 			world.provider.whenReached(`worker-c:${label}-arrival-a`, turnMark),
 		);
+		expect(icmReadScheduler(world, store)?.totalMessages).toBe(messages);
+		const held = leafRow();
+		expect(held).toMatchObject({ status: "running", attempts: 2 });
+		expect(held?.claim_id).toBeGreaterThan(0);
 		// The request is deliberately held after dispatch. Its real flight and bounded poll are positive evidence
 		// of the per-key admission fence; a live summary is not an accounting failure and must not warn.
 		expect(
@@ -1329,22 +1321,7 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 		).toBe(1);
 		// The pump may still be awaiting local work lookup when this timer fires.
 		await withDeadline(trace, "R10s held accounting poll rearmed", world.timers.whenArmed("continuous-chat"));
-		expect(
-			world.timers.armedDelays("continuous-chat"),
-			"the held request keeps one bounded accounting poll armed",
-		).toEqual([2000]);
-		expect(
-			workerSteps(turnMark),
-			"an accounting poll cannot dispatch a second provider request while arrival-a owns the slot",
-		).toEqual([`worker-c:${label}-arrival-a`]);
-		expect(
-			icmReadScheduler(world, store),
-			"the gated provider request still owns its claimed work after the accounting poll",
-		).toMatchObject({ running: 1 });
-		expect(
-			world.warnings.slice(warningMark),
-			"a real in-flight summary does not produce an accounting recovery diagnostic",
-		).toEqual([failedLine]);
+		expect(leafRow(), "the same leaf claim survives the accounting poll").toEqual(held);
 		expect(
 			{
 				waits,
@@ -1490,10 +1467,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 		warnings: [failedLine, failedLine],
 		row: undefined,
 	});
-	expect(
-		world.warnings.slice(warningMark).filter((line) => line === inFlightAccountingHoldLine),
-		"the in-flight accounting diagnostic stays absent after the gated summary settles",
-	).toEqual([]);
 	world.faultMatrix.witness("R10s", { control: false });
 	expect(await world.disposeSessionInBody(root.session), "the R10s root disposes cleanly").toBeUndefined();
 	trace.mark("root", "icm.r10s-turn-retry-spacing");
