@@ -381,7 +381,7 @@ export async function runModelFitnessProbe(options: ModelFitnessOptions): Promis
 			maxWallClockMs,
 			usageReportId: `fitness:${i}`,
 			signal: options.signal,
-			complete: ({ systemPrompt: rolePrompt, ...args }) =>
+			complete: ({ rolePrompt, ...args }) =>
 				complete({ ...args, systemPrompt: composeSubagentSystemPrompt({ rolePrompt }) }),
 		});
 		worker.meanMs += now() - started;

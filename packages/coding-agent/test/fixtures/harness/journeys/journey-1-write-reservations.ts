@@ -14,6 +14,7 @@ import {
 	type OrchestrationProfile,
 } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
+import { LOCAL_TEST_RULE } from "../../../../src/core/provider-prompt-contracts.ts";
 import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
 import { createAskQuestionToolDefinition } from "../../../../src/core/tools/ask-question.ts";
 import { createBashToolDefinition } from "../../../../src/core/tools/bash.ts";
@@ -2320,6 +2321,10 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	world.provider.enqueue("worker-b", {
 		name: "vu-verifier-check",
 		check: (request) => {
+			const prompt = request.context.systemPrompt ?? "";
+			expect(prompt).toContain("Act as the independent verifier.");
+			expect(prompt).toContain("Inspect only. Never modify files.");
+			expect(prompt.split(LOCAL_TEST_RULE)).toHaveLength(2);
 			if (!(request.context.tools ?? []).some((tool) => tool.name === "bash")) {
 				throw new Error("the automatic verifier is not offered bash");
 			}

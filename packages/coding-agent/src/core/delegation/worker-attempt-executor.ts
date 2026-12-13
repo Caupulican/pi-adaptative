@@ -850,7 +850,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							}
 						: {}),
 					complete: trackPhysicalCompletion(async (input: WorkerCompletionInput) => {
-						const { systemPrompt: rolePrompt, userPrompt, signal } = input;
+						const { rolePrompt, userPrompt, signal } = input;
 						observeUsageSignal(signal);
 						if (options.recoveredTerminal) {
 							if (options.recoveredTerminal.attemptId !== options.durableHandle.attemptId)

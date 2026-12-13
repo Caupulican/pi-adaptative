@@ -22,7 +22,7 @@ import type { LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
 import { CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { WorkerBudgetRefusalContract, WorkerRole } from "../orchestration/contracts.ts";
 import { isVerdictReasonCodeList, REASON_CODE_LIST_CORRECTION } from "../orchestration/verification-verdict.ts";
-import { buildVerifierSystemPrompt, buildWorkerRolePrompt } from "../provider-prompt-contracts.ts";
+import { buildVerifierRolePrompt, buildWorkerRolePrompt } from "../provider-prompt-contracts.ts";
 import { createEvidenceBundle } from "../research/evidence-bundle.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isRecordObject } from "../util/value-guards.ts";
@@ -110,7 +110,7 @@ export interface WorkerRunnerOptions {
 	usageReportId: string;
 	complete: (args: {
 		/** Capability and report role layer. The provider boundary adds the shared subagent core. */
-		systemPrompt: string;
+		rolePrompt: string;
 		userPrompt: string;
 		/** Where the task text sits inside `userPrompt`; the transcript records it with the prompt. */
 		userPromptBody?: WorkerControlBody;
@@ -515,8 +515,8 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 			execute: (signal) =>
 				options
 					.complete({
-						systemPrompt: options.verificationSubjectTaskId
-							? buildVerifierSystemPrompt(options.systemOneCapable === true, options.reportTool === true)
+						rolePrompt: options.verificationSubjectTaskId
+							? buildVerifierRolePrompt(options.systemOneCapable === true, options.reportTool === true)
 							: buildWorkerRolePrompt({
 									write: writeCapable,
 									process: options.processCapable === true,

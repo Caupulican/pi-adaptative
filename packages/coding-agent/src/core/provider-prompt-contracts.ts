@@ -388,9 +388,9 @@ export function buildWorkerRolePrompt(capabilities: {
 	].join("\n");
 }
 
-export function buildVerifierSystemPrompt(systemOne = false, report = false): string {
+export function buildVerifierRolePrompt(systemOne = false, report = false): string {
 	return [
-		"Act as the independent verifier. The root integrates. Inspect only. Never modify files. Run tests only if the owner explicitly requested them for this task.",
+		"Act as the independent verifier. Inspect only. Never modify files.",
 		"Verify the subject in the handoff. Trace the interaction from input to observable result using permitted evidence. Check claims against the source.",
 		...(report
 			? [

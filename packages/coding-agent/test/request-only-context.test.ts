@@ -13,7 +13,7 @@ import {
 	enforceModelCapabilitySystemPromptBudget,
 } from "../src/core/model-capability.ts";
 import {
-	buildVerifierSystemPrompt,
+	buildVerifierRolePrompt,
 	FOLLOW_THROUGH_RULE,
 	LOCAL_TEST_RULE,
 	OWNER_AUTHORIZATION_RULE,
@@ -241,11 +241,16 @@ it("preserves intersecting enums and uses only a required field to describe tool
 });
 
 it("gives both verifier report formats the same interaction and execution rules", () => {
-	const text = buildVerifierSystemPrompt(false, false);
-	const tool = buildVerifierSystemPrompt(false, true);
+	const text = buildVerifierRolePrompt(false, false);
+	const tool = buildVerifierRolePrompt(false, true);
 	expect(tool.split("\n").slice(0, 2)).toEqual(text.split("\n").slice(0, 2));
 	expect(tool).toContain("Trace the interaction from input to observable result");
-	expect(tool).toContain("Run tests only if the owner explicitly requested them for this task.");
+	for (const rolePrompt of [text, tool]) {
+		const prompt = buildWorkerSystemPrompt({ rolePrompt });
+		expect(prompt).toContain("Inspect only. Never modify files.");
+		expect(prompt.match(/Run (?:local )?tests only/g)).toHaveLength(1);
+		expect(prompt).toContain("Run local tests only when the owner explicitly requests them for this task.");
+	}
 	expect(tool).toContain("Finish by calling submit_report");
 	expect(tool).not.toContain("STRICT JSON only:");
 	expect(text).toContain("STRICT JSON only:");
