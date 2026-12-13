@@ -795,7 +795,9 @@ open. A request for advice alone authorizes no edits. Persistent adds follow-thr
 work without expanding authority. Workers receive the shared execution rules once, within their
 assignment. Verifiers inherit the same local-test restriction and add read-only inspection.
 Tool-free answers and independent judges receive no instruction to execute the task.
-Enforced by: packages/coding-agent/src/core/provider-prompt-contracts.ts; packages/coding-agent/src/core/system-prompt.ts; packages/coding-agent/src/core/system-prompt-builder.ts; packages/coding-agent/test/agent-session-runtime.test.ts; packages/coding-agent/test/request-only-context.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-ordinary-stop.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-write-reservations.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-3-worktree-and-gates.ts
+The sealed rule lets an authorized editor make necessary reversible refactors. A change to
+agreed scope, product behavior or authority pauses only the affected step.
+Enforced by: packages/coding-agent/src/kernel/sealed-directives.ts; scripts/check-sealed-directives.mjs; packages/coding-agent/src/core/provider-prompt-contracts.ts; packages/coding-agent/src/core/system-prompt.ts; packages/coding-agent/src/core/system-prompt-builder.ts; packages/coding-agent/test/agent-session-runtime.test.ts; packages/coding-agent/test/request-only-context.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-ordinary-stop.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-write-reservations.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-3-worktree-and-gates.ts
 
 **Verification covers the behavior the evidence actually describes.** The sealed craft rule asks
 each role to trace the shared decision, handoff and observable result. Admission budgets the

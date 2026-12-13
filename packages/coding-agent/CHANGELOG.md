@@ -2,7 +2,7 @@
 
 ### Changed
 
-- Pi now gets follow-through instructions on the first tool-enabled turn. Persistent adds a check for unfinished work after interruptions. Workers investigate uncertainty within their assignment before asking the parent for help.
+- Pi follows change requests through permitted checks from the first turn. Authorized agents can make necessary reversible refactors within scope without pausing for approval. Persistent adds a check for unfinished work after interruptions.
 - Auto Learn can compare alternative edits to a project skill and use per-task results to propose a combined revision. It needs its own reviewed comparison. Savings on the safety check alone no longer qualify.
 
 ### Fixed

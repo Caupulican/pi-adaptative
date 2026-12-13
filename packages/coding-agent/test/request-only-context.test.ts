@@ -187,12 +187,17 @@ it("keeps the worker's decision boundary when a custom assignment replaces the r
 
 it("restores the same composition standard once for custom provider and compaction prompts", async () => {
 	const fixture = setup();
-	const stale = '<sealed-directive id="craft-law">old rule</sealed-directive>';
+	const stale = '<sealed-directive id="craft-law">stop before building</sealed-directive>';
 	const body = "Custom agent";
 	const prompt = `${stale}${body}${stale}`;
 	fixture.source.systemPrompt = prompt;
 	await fixture.send();
 	const expected = sealedPrefix() + body;
+	expect(expected).toContain(
+		"When authorized to edit, make necessary reversible refactors within scope without asking again.",
+	);
+	expect(expected).toContain("agreed scope, product behavior or authority, pause only that step");
+	expect(expected).not.toContain("stop before building");
 	expect(expected).toContain("Reuse one owner and delete proven duplicates.");
 	expect(expected).toContain("Isolated successes cannot prove the combined outcome.");
 	expect(fixture.dispatched[0]!.systemPrompt).toBe(expected);

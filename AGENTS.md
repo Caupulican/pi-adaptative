@@ -1,6 +1,6 @@
 Build every change cleanly: modular, with sound architecture and clear separation of concerns. Never bolt a feature on just because it was requested.
 
-Before writing code, check that the feature fits the existing structure naturally. If it does not, and a refactor would make the whole thing cleaner, stop before building: name the refactor, say why it is needed, and wait for a decision.
+Check how the work fits before editing. Make the smallest necessary reversible refactor within the assignment and existing permissions. If it would change the agreed scope, product behavior or authority, pause only that step and ask whoever assigned the work. Continue independent work.
 
 Where things live: docs/architecture.md is the generated map of every controller and module with its responsibility; read it before searching the repo.
 
