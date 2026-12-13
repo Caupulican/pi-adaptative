@@ -244,7 +244,7 @@ it("awaits required cleanup past the producer deadline when inputs settle in tim
 		const input = Promise.withResolvers<void>();
 		const cleanup = Promise.withResolvers<void>();
 		const finish = vi.fn(() => cleanup.promise);
-		const closing = controller.finishClose([input.promise], finish);
+		const closing = controller.finishClose({ input: input.promise }, finish);
 		const failure = new Error("required cleanup failed");
 		const expected = expect(closing).rejects.toMatchObject({ errors: [failure] });
 		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS - 1);
@@ -270,7 +270,7 @@ it("keeps the bundle until deferred input, mutation and any newly enrolled clean
 		const mutation = Promise.withResolvers<void>();
 		const cleanup = Promise.withResolvers<void>();
 		const finish = vi.fn(async () => controller.holdBundleUntil(cleanup.promise));
-		const closing = controller.finishClose([input.promise, mutation.promise], finish);
+		const closing = controller.finishClose({ input: input.promise, mutation: mutation.promise }, finish);
 		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS);
 		await closing;
 		controller.releaseBundle();
@@ -289,6 +289,55 @@ it("keeps the bundle until deferred input, mutation and any newly enrolled clean
 		vi.useRealTimers();
 	}
 });
+
+it.each([false, true])(
+	"names only pending shutdown consumers and preserves late cleanup, rejection=%s",
+	async (reject) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		try {
+			const release = vi.fn();
+			const controller = new SessionRuntimeAdmissionController(new RuntimeGenerationAdmission(), () => {}, {
+				release,
+			});
+			const tools = Promise.withResolvers<void>();
+			const lanes = Promise.withResolvers<void>();
+			const failure = new Error("lane cleanup failed");
+			const finish = vi.fn();
+			const closing = controller.finishClose(
+				{
+					"agent run": Promise.resolve(),
+					compaction: Promise.resolve(),
+					"background tools": tools.promise,
+					"worker lanes": lanes.promise,
+				},
+				finish,
+				"context storage consumers",
+			);
+			if (reject) lanes.reject(failure);
+			else lanes.resolve();
+			await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS - 1);
+			expect(warning).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			await closing;
+			expect(warning).toHaveBeenCalledExactlyOnceWith(
+				"context storage consumers is still settling after session shutdown (background tools)",
+			);
+			controller.releaseBundle();
+			expect(finish).not.toHaveBeenCalled();
+			expect(release).not.toHaveBeenCalled();
+			tools.resolve();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(finish).toHaveBeenCalledOnce();
+			expect(release).toHaveBeenCalledOnce();
+			if (reject) expect(warning).toHaveBeenLastCalledWith(expect.objectContaining({ errors: [failure] }));
+			else expect(warning).toHaveBeenCalledOnce();
+		} finally {
+			warning.mockRestore();
+			vi.useRealTimers();
+		}
+	},
+);
 
 it("reports a late cleanup failure and still releases the bundle after physical settlement", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

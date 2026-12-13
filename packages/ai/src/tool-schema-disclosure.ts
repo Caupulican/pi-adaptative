@@ -1,3 +1,4 @@
+import { freezeOwnedJson } from "./history-work.ts";
 import type { Context, Message, NativeToolSearchCompat, Tool, ToolResultMessage } from "./types.ts";
 import { isRecord, sameElements } from "./utils/value-guards.ts";
 
@@ -113,18 +114,30 @@ function supportsToolReferences(modelId: string): boolean {
 	return family === "haiku" && minor >= 5;
 }
 
-/** Characters of a tool as a provider renders it: name, description and parameters. Memoized by tool identity. */
-const schemaCharactersByTool = new WeakMap<Tool, number>();
+/** Only isolated, immutable wire definitions may retain derived facts across requests. */
+const snapshotFacts = new WeakMap<Tool, { characters?: number; searchText?: string }>();
+
+/** Capture the wire fields without freezing caller-owned definitions or copying an existing snapshot. */
+export function snapshotToolSchema(source: Tool): Tool {
+	if (snapshotFacts.has(source)) return source;
+	const parameters = structuredClone(source.parameters);
+	freezeOwnedJson(parameters);
+	const snapshot = Object.freeze({
+		name: source.name,
+		description: source.description,
+		parameters,
+		...(source.neverDefer === true ? { neverDefer: true } : {}),
+	});
+	snapshotFacts.set(snapshot, {});
+	return snapshot;
+}
 
 function schemaCharacters(tool: Tool): number {
-	const cached = schemaCharactersByTool.get(tool);
-	if (cached !== undefined) return cached;
-	const characters = JSON.stringify({
-		name: tool.name,
-		description: tool.description,
-		parameters: tool.parameters,
-	}).length;
-	schemaCharactersByTool.set(tool, characters);
+	const cached = snapshotFacts.get(tool);
+	if (cached?.characters !== undefined) return cached.characters;
+	const { name, description, parameters } = tool;
+	const characters = JSON.stringify({ name, description, parameters }).length;
+	if (cached) cached.characters = characters;
 	return characters;
 }
 
@@ -134,29 +147,6 @@ function estimatedTokens(characters: number): number {
 
 export function estimatedToolSchemaTokens(tool: Tool): number {
 	return estimatedTokens(schemaCharacters(tool));
-}
-
-function disclosureMetrics(
-	tools: readonly Tool[],
-	eagerToolNames: ReadonlySet<string>,
-	deferredToolNames: ReadonlySet<string>,
-): ToolSchemaDisclosureMetrics {
-	let eagerSchemaCharacters = 0;
-	let deferredSchemaCharacters = 0;
-	for (const tool of tools) {
-		const characters = schemaCharacters(tool);
-		if (deferredToolNames.has(tool.name)) deferredSchemaCharacters += characters;
-		else eagerSchemaCharacters += characters;
-	}
-	return {
-		totalToolCount: tools.length,
-		eagerToolCount: eagerToolNames.size,
-		deferredToolCount: deferredToolNames.size,
-		eagerSchemaCharacters,
-		deferredSchemaCharacters,
-		estimatedEagerSchemaTokens: estimatedTokens(eagerSchemaCharacters),
-		estimatedDeferredSchemaTokens: estimatedTokens(deferredSchemaCharacters),
-	};
 }
 
 /**
@@ -190,70 +180,67 @@ export function harnessDeferredToolNames(tool: Tool): ReadonlySet<string> | unde
 	return harnessSearchToolCatalogs.get(tool);
 }
 
-function eagerPlan(tools: readonly Tool[], mode: "disclosed" | "eager"): ToolSchemaDisclosurePlan {
-	const eagerToolNames = new Set(tools.map((tool) => tool.name));
-	const deferredToolNames = new Set<string>();
-	return {
-		mode,
-		enabled: false,
-		tools,
-		eagerToolNames,
-		deferredToolNames,
-		metrics: disclosureMetrics(tools, eagerToolNames, deferredToolNames),
-	};
-}
-
 /**
- * Resident tools: every tool that declares `neverDefer`, then the others in list order while the estimated schema
- * tokens of all residents stay within the budget. The search tool is not part of the list and spends no budget.
- */
-function residentToolNames(searchableTools: readonly Tool[]): Set<string> {
-	const resident = new Set<string>();
-	let tokens = 0;
-	for (const tool of searchableTools) {
-		if (tool.neverDefer !== true) continue;
-		resident.add(tool.name);
-		tokens += estimatedToolSchemaTokens(tool);
-	}
-	for (const tool of searchableTools) {
-		if (resident.has(tool.name)) continue;
-		const cost = estimatedToolSchemaTokens(tool);
-		if (tokens + cost > DEFAULT_RESIDENT_TOOL_SCHEMA_TOKENS) continue;
-		resident.add(tool.name);
-		tokens += cost;
-	}
-	return resident;
-}
-
-/**
- * Stable eager/deferred split of one tool list. Disclosure needs the search tool and at least
- * {@link MIN_TOOL_SCHEMA_DISCLOSURE_SEARCHABLE_TOOLS} other tools, and leaves something deferred; otherwise every schema
- * is eager. The mode names who serves the deferred schemas: the provider when it searches natively, else the harness.
+ * Reserve pinned tools before spending the remaining resident budget in declaration order.
+ * The search tool costs no resident budget. Measure each schema once, including for mutable SDK inputs.
  */
 export function planToolSchemaDisclosure(
 	model: ToolSchemaDisclosureModel,
 	tools: readonly Tool[],
 ): ToolSchemaDisclosurePlan {
-	const searchTool = tools.find((tool) => tool.name === TOOL_SCHEMA_SEARCH_NAME);
-	if (!searchTool || harnessSearchToolCatalogs.has(searchTool))
-		return eagerPlan(tools, searchTool ? "disclosed" : "eager");
-	const searchableTools = tools.filter((tool) => tool !== searchTool);
-	if (searchableTools.length < MIN_TOOL_SCHEMA_DISCLOSURE_SEARCHABLE_TOOLS) {
-		return eagerPlan(tools, "eager");
+	const search = tools.find((tool) => tool.name === TOOL_SCHEMA_SEARCH_NAME);
+	const disclosed = search !== undefined && harnessSearchToolCatalogs.has(search);
+	const canDefer = !!search && !disclosed && tools.length > MIN_TOOL_SCHEMA_DISCLOSURE_SEARCHABLE_TOOLS;
+	const eagerToolNames = new Set<string>();
+	const deferredToolNames = new Set<string>();
+	let eagerSchemaCharacters = 0;
+	let deferredSchemaCharacters = 0;
+	let residentTokens = 0;
+	if (canDefer) {
+		for (const tool of tools) {
+			if (tool === search || !tool.neverDefer) continue;
+			const characters = schemaCharacters(tool);
+			eagerToolNames.add(tool.name);
+			eagerSchemaCharacters += characters;
+			residentTokens += estimatedTokens(characters);
+		}
 	}
-	const eagerToolNames = residentToolNames(searchableTools);
-	const deferredToolNames = new Set(
-		searchableTools.filter((tool) => !eagerToolNames.has(tool.name)).map((tool) => tool.name),
-	);
-	if (deferredToolNames.size === 0) return eagerPlan(tools, "eager");
-	eagerToolNames.add(TOOL_SCHEMA_SEARCH_NAME);
+	for (const tool of tools) {
+		if (canDefer && tool !== search && tool.neverDefer) continue;
+		const characters = schemaCharacters(tool);
+		const cost = tool === search ? 0 : estimatedTokens(characters);
+		if (canDefer && tool !== search && residentTokens + cost > DEFAULT_RESIDENT_TOOL_SCHEMA_TOKENS) {
+			deferredToolNames.add(tool.name);
+			deferredSchemaCharacters += characters;
+		} else {
+			eagerToolNames.add(tool.name);
+			eagerSchemaCharacters += characters;
+			residentTokens += cost;
+		}
+	}
+	const enabled = deferredToolNames.size > 0;
+	const mode = enabled
+		? supportsToolSchemaDisclosure(model)
+			? "native"
+			: "harness"
+		: disclosed
+			? "disclosed"
+			: "eager";
 	return {
-		mode: supportsToolSchemaDisclosure(model) ? "native" : "harness",
-		enabled: true,
+		mode,
+		enabled,
 		tools,
 		eagerToolNames,
 		deferredToolNames,
-		metrics: disclosureMetrics(tools, eagerToolNames, deferredToolNames),
+		metrics: {
+			totalToolCount: tools.length,
+			eagerToolCount: eagerToolNames.size,
+			deferredToolCount: deferredToolNames.size,
+			eagerSchemaCharacters,
+			deferredSchemaCharacters,
+			estimatedEagerSchemaTokens: estimatedTokens(eagerSchemaCharacters),
+			estimatedDeferredSchemaTokens: estimatedTokens(deferredSchemaCharacters),
+		},
 	};
 }
 
@@ -297,17 +284,15 @@ function schemaSearchText(value: unknown, seen: Set<object>, parts: string[], ch
 	}
 }
 
-const searchableTextByTool = new WeakMap<Tool, string>();
-
 function searchableText(tool: Tool): string {
-	const cached = searchableTextByTool.get(tool);
-	if (cached !== undefined) return cached;
+	const facts = snapshotFacts.get(tool);
+	if (facts?.searchText !== undefined) return facts.searchText;
 	const name = tool.name.slice(0, MAX_SEARCHABLE_SCHEMA_CHARS);
 	const description = tool.description.slice(0, Math.max(0, MAX_SEARCHABLE_SCHEMA_CHARS - name.length));
 	const schemaParts: string[] = [];
 	schemaSearchText(tool.parameters, new Set(), schemaParts, { value: name.length + description.length });
 	const text = `${name} ${description} ${schemaParts.join(" ")}`.slice(0, MAX_SEARCHABLE_SCHEMA_CHARS).toLowerCase();
-	searchableTextByTool.set(tool, text);
+	if (facts) facts.searchText = text;
 	return text;
 }
 
@@ -434,7 +419,7 @@ export function measureToolSchemaDisclosureRequest(
 }
 
 /** The first line and sentence of a description, cut at a word within {@link CATALOG_LINE_CHARS}. */
-function catalogLine(tool: Tool): string {
+function catalogLine(tool: Pick<Tool, "description">): string {
 	const firstLine = tool.description.split("\n", 1)[0]?.trim() ?? "";
 	const sentenceEnd = firstLine.search(/[.!?](?:\s|$)/u);
 	const sentence = sentenceEnd >= 0 ? firstLine.slice(0, sentenceEnd) : firstLine;
@@ -444,22 +429,43 @@ function catalogLine(tool: Tool): string {
 	return `${wordEnd > 0 ? cut.slice(0, wordEnd) : cut}...`;
 }
 
-/** Harness search tools by source search tool, keyed by their catalog text, so an unchanged plan reuses one object. */
-const harnessSearchTools = new WeakMap<Tool, { catalog: string; tool: Tool }>();
+/** One catalog per source search tool, with ordered source text so unchanged requests skip formatting. */
+const harnessSearchTools = new WeakMap<
+	Tool,
+	{ description: string; entries: readonly { name: string; description: string }[]; tool: Tool }
+>();
 
 /** The search tool a harness-disclosed request sends: its own description, then the plan's deferred catalog. */
 function harnessSearchTool(plan: ToolSchemaDisclosurePlan, searchTool: Tool): Tool {
-	const catalog = plan.tools
-		.filter((tool) => plan.deferredToolNames.has(tool.name))
-		.map((tool) => `${tool.name}: ${catalogLine(tool)}`)
-		.join("; ");
 	const cached = harnessSearchTools.get(searchTool);
-	if (cached?.catalog === catalog) return cached.tool;
+	if (
+		cached &&
+		cached.description === searchTool.description &&
+		cached.tool.parameters === searchTool.parameters &&
+		cached.tool.neverDefer === searchTool.neverDefer
+	) {
+		let index = 0;
+		let unchanged = true;
+		for (const tool of plan.tools) {
+			if (!plan.deferredToolNames.has(tool.name)) continue;
+			const entry = cached.entries[index];
+			if (entry?.name !== tool.name || entry.description !== tool.description) {
+				unchanged = false;
+				break;
+			}
+			index++;
+		}
+		if (unchanged && index === cached.entries.length) return cached.tool;
+	}
+	const entries = plan.tools
+		.filter((tool) => plan.deferredToolNames.has(tool.name))
+		.map(({ name, description }) => ({ name, description }));
+	const catalog = entries.map((tool) => `${tool.name}: ${catalogLine(tool)}`).join("; ");
 	const tool: Tool = {
 		...searchTool,
 		description: `${searchTool.description}\nDeferred tools (load them with select:name1,name2 before calling): ${catalog}.`,
 	};
-	harnessSearchTools.set(searchTool, { catalog, tool });
+	harnessSearchTools.set(searchTool, { description: searchTool.description, entries, tool });
 	harnessSearchToolCatalogs.set(tool, plan.deferredToolNames);
 	return tool;
 }
@@ -570,13 +576,13 @@ export function discloseToolSchemas(
 	}
 	for (let index = suffixStart; index < context.messages.length; index++) rewrite(index);
 	if (!closing && options.forcedToolName !== undefined) activate(options.forcedToolName);
-	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	const sentTools: Tool[] = [];
 	for (const tool of tools) {
 		if (!plan.eagerToolNames.has(tool.name)) continue;
 		sentTools.push(tool.name === TOOL_SCHEMA_SEARCH_NAME ? harnessSearchTool(plan, tool) : tool);
 	}
-	if (options.appendActivated) {
+	if (options.appendActivated && activated.size) {
+		const byName = new Map(tools.map((tool) => [tool.name, tool]));
 		for (const name of activated) {
 			const tool = byName.get(name);
 			if (tool) sentTools.push(tool);

@@ -85,7 +85,7 @@ export function createKnowledgeTool(
 		label: "Knowledge",
 		description: readOnly
 			? "Read accepted owner knowledge. Search or browse a kind, then read its evidence or revision history. Current accepted facts supersede older assertions but grant no permissions. This tool cannot change knowledge."
-			: "Read or change accepted owner knowledge: profile, standing preferences, procedures for recurring tasks, taste in how code and other work products are written, workstream decisions, related people/places/organizations, and dated journal facts. Search or browse a kind, then read its evidence or revision history. Use evidence to page original owner sources. Use change with a remember or forget command and exact owner citations; corrections and forgetting also name the existing id and expectedRevision. Meaning and canonical identity are checked before storage. Held changes are not saved. Current accepted facts supersede older assertions but grant no permissions. Use zoom for conversation context.",
+			: "Read or change accepted owner facts, preferences, procedures, taste, workstream decisions, related entities and journal facts. Search or browse a kind, then read evidence or revision history. evidence pages original owner sources. change needs a remember or forget command with exact owner citations. Corrections and forgetting also need the existing id and expectedRevision. Storage checks meaning and canonical identity. Held changes are unsaved. Accepted facts supersede older assertions and grant no permissions. Use zoom for conversation context.",
 		parameters: schema,
 		readOnly,
 		// The memory prompt sends the model here for owner facts before it answers, so its schema stays resident.

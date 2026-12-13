@@ -13,8 +13,15 @@ import {
 	SelectorListState,
 } from "./selector-list.ts";
 
-/** A set retains the explicit cycling order. Null means the entire registry is enabled. */
-type EnabledIds = ReadonlySet<string> | null;
+/** Null follows the registry automatically. An explicit map retains the configured cycle and its positions. */
+type EnabledOrder = Map<string, number> | null;
+
+function modelCycleOrder(ids: Iterable<string> | null): EnabledOrder {
+	if (ids === null) return null;
+	const order = new Map<string, number>();
+	for (const id of ids) if (!order.has(id)) order.set(id, order.size + 1);
+	return order;
+}
 
 interface ModelItem {
 	fullId: string;
@@ -43,7 +50,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 	private readonly modelsById = new Map<string, ModelItem>();
 	private readonly catalog: ModelItem[];
 	private readonly order = modelOrder<ModelItem>((item) => item.fullId);
-	private enabledIds: EnabledIds = null;
+	private enabledOrder: EnabledOrder = null;
 	private items: ModelItem[] = [];
 	private readonly listState = new SelectorListState<ModelItem>(() => this.updateList());
 
@@ -61,7 +68,17 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			const fullId = formatModelRef(model);
 			this.modelsById.set(fullId, { fullId, model, searchText: `${model.id} ${model.provider} ${model.name}` });
 		}
-		this.catalog = [...this.modelsById.values()].sort(this.order);
+		const enabled = modelCycleOrder(config.enabledModelIds);
+		this.catalog = [
+			...this.modelsById.values(),
+			...[...(enabled?.keys() ?? [])]
+				.filter((id) => !this.modelsById.has(id))
+				.map((fullId) => ({
+					fullId,
+					model: undefined,
+					searchText: fullId,
+				})),
+		].sort(this.order);
 
 		// Header
 		const text = interfaceText().selectors.scopedModels;
@@ -69,31 +86,24 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		this.addChild(new Spacer(1));
 		this.addChild(new Text(theme.fg("accent", theme.bold(text.title)), 0, 0));
 		this.addChild(new Text(theme.fg("muted", text.sessionOnly(keyText("app.models.save"))), 0, 0));
+		this.addChild(new Text(theme.fg("muted", text.orderHint), 0, 0));
 		this.mountSearch();
 		this.footerText = mountSelectorStatusFooter(this);
-		this.setSelection(config.enabledModelIds && new Set(config.enabledModelIds));
+		this.setSelection(enabled);
 	}
 
-	private setSelection(enabled: EnabledIds, keepId?: string): void {
-		this.enabledIds = enabled;
-		this.items = enabled
-			? [
-					...Array.from(
-						enabled,
-						(fullId) => this.modelsById.get(fullId) ?? { fullId, model: undefined, searchText: fullId },
-					),
-					...this.catalog.filter((item) => !enabled.has(item.fullId)),
-				]
-			: this.catalog;
+	private setSelection(enabled: EnabledOrder, keepId?: string): void {
+		this.enabledOrder = enabled;
+		this.items = this.catalog.filter((item) => item.model !== undefined || enabled?.has(item.fullId));
 		this.refresh(keepId);
 		this.footerText.setText(this.getFooterText());
 	}
 
 	private getFooterText(): string {
 		const text = interfaceText().selectors.scopedModels;
-		const unavailableCount = this.items.length - this.catalog.length;
-		const countText = this.enabledIds
-			? text.enabledCount(this.enabledIds.size - unavailableCount, this.catalog.length, unavailableCount)
+		const unavailableCount = this.items.length - this.modelsById.size;
+		const countText = this.enabledOrder
+			? text.enabledCount(this.enabledOrder.size - unavailableCount, this.modelsById.size, unavailableCount)
 			: text.allEnabled;
 		const parts = [
 			`${keyText("tui.select.confirm")} ${text.toggleHint}`,
@@ -113,28 +123,28 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		this.listState.refresh(visible, keepId === undefined ? undefined : (row) => row.fullId === keepId);
 	}
 
-	private change(enabledIds: EnabledIds, keepId?: string): void {
+	private change(enabledIds: Iterable<string> | null, keepId?: string): void {
 		this.isDirty = true;
-		this.setSelection(enabledIds, keepId);
-		this.callbacks.onChange(enabledIds && [...enabledIds]);
+		this.setSelection(modelCycleOrder(enabledIds), keepId);
+		this.callbacks.onChange(this.enabledOrder && [...this.enabledOrder.keys()]);
 	}
 
 	private changeMany(enable: boolean, targets?: ReadonlySet<string>): void {
 		if (!enable) {
-			const next = new Set(targets ? (this.enabledIds ?? this.modelsById.keys()) : []);
+			const next = new Set(targets ? (this.enabledOrder?.keys() ?? this.modelsById.keys()) : []);
 			if (targets) for (const id of targets) next.delete(id);
 			this.change(next);
 			return;
 		}
-		if (!this.enabledIds) {
+		// Unfiltered Enable All opts back into future catalog additions. Preserve offline rows
+		// until the operator removes them, and keep filtered edits explicit.
+		if (!this.enabledOrder || (!targets && this.items.length === this.modelsById.size)) {
 			this.change(null);
 			return;
 		}
-		const next = new Set(this.enabledIds);
+		const next = new Set(this.enabledOrder.keys());
 		for (const id of this.modelsById.keys()) if (!targets || targets.has(id)) next.add(id);
-		this.change(
-			next.size === this.catalog.length && this.catalog.every((item) => next.has(item.fullId)) ? null : next,
-		);
+		this.change(next);
 	}
 
 	private updateList(): void {
@@ -151,10 +161,12 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			const id = item.model?.id ?? item.fullId;
 			const modelText = isSelected ? theme.fg("accent", id) : id;
 			const providerBadge = theme.fg("muted", item.model ? ` [${item.model.provider}]` : text.unavailableBadge);
+			const position = this.enabledOrder?.get(item.fullId);
+			const cycleBadge = position === undefined ? "" : theme.fg("muted", ` · ${text.cyclePosition(position)}`);
 			this.appendToggleRow(
 				isSelected,
-				modelText + providerBadge,
-				!item.model ? false : this.enabledIds?.has(item.fullId),
+				modelText + providerBadge + cycleBadge,
+				!item.model ? false : this.enabledOrder?.has(item.fullId),
 			);
 		});
 
@@ -173,20 +185,21 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		const item = this.listState.selected;
 		const reorderUp = kb.matches(data, "app.models.reorderUp");
 		if (reorderUp || kb.matches(data, "app.models.reorderDown")) {
-			if (!item || !this.enabledIds?.has(item.fullId)) return;
-			const next = [...this.enabledIds];
-			const index = next.indexOf(item.fullId);
+			const position = item && this.enabledOrder?.get(item.fullId);
+			if (!item || position === undefined || !this.enabledOrder) return;
+			const next = [...this.enabledOrder.keys()];
+			const index = position - 1;
 			const target = index + (reorderUp ? -1 : 1);
 			if (target < 0 || target >= next.length) return;
 			[next[index], next[target]] = [next[target], next[index]];
 			// The visible list may hide the neighboring model.
-			this.change(new Set(next), item.fullId);
+			this.change(next, item.fullId);
 			return;
 		}
 
 		if (kb.matches(data, "tui.select.confirm")) {
 			if (!item) return;
-			const next = new Set(this.enabledIds);
+			const next = new Set(this.enabledOrder?.keys());
 			if (!next.delete(item.fullId)) next.add(item.fullId);
 			this.change(next);
 			return;
@@ -205,7 +218,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			if (item?.model) {
 				const provider = item.model.provider;
 				const ids = this.catalog.filter((row) => row.model?.provider === provider).map((row) => row.fullId);
-				const enabled = this.enabledIds;
+				const enabled = this.enabledOrder;
 				this.changeMany(!!enabled && ids.some((id) => !enabled.has(id)), new Set(ids));
 			}
 			return;
@@ -213,7 +226,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 
 		// Save/persist to settings
 		if (kb.matches(data, "app.models.save")) {
-			this.callbacks.onPersist(this.enabledIds && [...this.enabledIds]);
+			this.callbacks.onPersist(this.enabledOrder && [...this.enabledOrder.keys()]);
 			this.isDirty = false;
 			this.footerText.setText(this.getFooterText());
 			return;

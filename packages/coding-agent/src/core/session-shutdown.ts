@@ -109,10 +109,10 @@ export interface SessionShutdownTracker {
 
 /** Join every initiated shutdown before running the final lifecycle close, preserving failures from both boundaries. */
 export async function joinShutdownOperations(
-	shutdowns: readonly Promise<unknown>[],
+	outcomes: Promise<readonly PromiseSettledResult<unknown>[]>,
 	finalize: () => void | Promise<void>,
 ): Promise<void> {
-	const settled = await Promise.allSettled(shutdowns);
+	const settled = await outcomes;
 	const failures = settled.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 	try {
 		await finalize();

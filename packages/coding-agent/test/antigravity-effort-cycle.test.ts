@@ -31,12 +31,13 @@ const catalog = parseAntigravityModels(
 	),
 );
 
-function next(current: string, scoped: string[] = [], excluded?: string) {
+function next(current: string, scoped?: string[], excluded?: string) {
 	const model = catalog.find((candidate) => candidate.id === current)!;
 	const selection = new ModelSelectionController({
 		getModel: () => model,
 		getThinkingLevel: () => model.defaultThinkingLevel,
-		getScopedModels: () => catalog.filter((candidate) => scoped.includes(candidate.id)).map((model) => ({ model })),
+		getScopedModels: () =>
+			scoped && catalog.filter((candidate) => scoped.includes(candidate.id)).map((model) => ({ model })),
 		getModelRegistry: () => ({
 			getAvailable: () => catalog,
 			hasConfiguredAuth: (candidate: typeof model) => candidate.id !== excluded,

@@ -113,6 +113,13 @@ it("allows the session model without resolving the worker pool and reads the liv
 	expect(allowed(alternate)).toBe(true);
 	models.length = 0;
 	expect(allowed(other)).toBe(true);
+	const restricted = workerModelAllocator({
+		getSessionModel: () => session,
+		isRouterEnabled: () => true,
+		getPool: () => ({ customized: true, source: "models_selector", models }),
+	});
+	expect(restricted(other)).toBe(false);
+	expect(restricted(session)).toBe(true);
 });
 
 it("keeps permanent keys and later providers in the report after an invalid expiry, including on replay", async () => {

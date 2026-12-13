@@ -220,6 +220,7 @@ import type { StoredFitnessReport } from "./models/fitness-store.ts";
 import type { PrismLlamaCppRuntime } from "./models/llamacpp-runtime.ts";
 import type { OllamaRuntime, TransformersRuntime } from "./models/local-runtime.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import { SessionModelScope } from "./models/session-model-scope.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import { ObjectiveMutationLedger } from "./objective-execution/objective-mutation-ledger.ts";
 import { type TrustedDeployAdapter, TrustedDeployAdapterRegistry } from "./objective-execution/release-delivery.ts";
@@ -395,9 +396,7 @@ export class AgentSession {
 	private readonly _edgeIntent: SessionEdgeIntentController;
 	private readonly _promptSubmission: PromptSubmissionController;
 
-	private _scopedModels: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
-	/** The router's configured scope; undefined leaves available favorites unrestricted by a scope. */
-	private _routerPool: RouterPoolState | undefined;
+	private readonly _modelScope: SessionModelScope;
 
 	private _unsubscribeAgent?: () => void;
 	private _unsubscribeSettingsChanges?: () => void;
@@ -993,16 +992,12 @@ export class AgentSession {
 			this.agent.state.thinkingLevel = resolved.binding.thinkingLevel as ThinkingLevel;
 			this.settingsManager.setRuntimeResourceProfiles([...config.orchestrationProfile.resourceProfileNames]);
 		}
-		this._scopedModels = config.orchestrationProfile
-			? [{ model: this.agent.state.model, thinkingLevel: this.agent.state.thinkingLevel }]
-			: (config.scopedModels ?? []);
-		// The router pool is separate from the cycling list: an orchestration profile pins the root model for cycling but
-		// never narrows the pool. An SDK caller that passes a scope without an explicit pool means that scope as the pool.
-		this._routerPool = config.routerPool
-			? { source: config.routerPool.source, models: config.routerPool.models.map((scoped) => scoped.model) }
-			: !config.orchestrationProfile && config.scopedModels
-				? { source: "sdk_models", models: config.scopedModels.map((scoped) => scoped.model) }
-				: undefined;
+		this._modelScope = new SessionModelScope(
+			config,
+			config.orchestrationProfile
+				? { model: this.agent.state.model, thinkingLevel: this.agent.state.thinkingLevel }
+				: undefined,
+		);
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
 		this._cwd = config.cwd;
@@ -2329,7 +2324,7 @@ export class AgentSession {
 			...sessionManagers,
 			getExtensionRunner,
 			getAgentDir,
-			getScopedModels: () => this._scopedModels,
+			getScopedModels: () => this._modelScope.cycling,
 			getRequestedActiveToolNames: () => this._requestedActiveToolNames,
 			getActiveToolNames,
 			setActiveToolsByName: (names, assertCurrent) => this._toolActivation.applyActiveTools(names, assertCurrent),
@@ -2678,9 +2673,9 @@ export class AgentSession {
 		return this._modelRouter.getForegroundRouteSnapshot();
 	}
 
-	/** The router's candidate pool as the operator configured it, with its provenance. */
+	/** The configured scope intersected with live router eligibility. */
 	getRouterCandidatePool(selectedAdvisorRef?: string, options?: AdvisorPoolOptions): RouterCandidatePool {
-		return resolveRouterCandidatePool(this._routerPool, this._modelRegistry, {
+		return resolveRouterCandidatePool(this._modelScope.router, this._modelRegistry, {
 			favorites: this.settingsManager.getModelFavorites(),
 			...options,
 			selectedAdvisorRef,
@@ -3529,12 +3524,12 @@ export class AgentSession {
 		trackRequired(async () => this._pipeline.clearWorkerContextPolicyLanes());
 		trackRequired(() =>
 			this._runtimeAdmission.finishClose(
-				[
-					this.agent.waitForIdle(),
-					this._compaction.settled(),
-					this._backgroundToolTasks.settleExecutions(),
-					lanesEnded.catch(() => undefined),
-				],
+				{
+					"agent run": this.agent.waitForIdle(),
+					compaction: this._compaction.settled(),
+					"background tools": this._backgroundToolTasks.settleExecutions(),
+					"worker lanes": lanesEnded.catch(() => undefined),
+				},
 				() => this._pipeline.releaseContextStorageOnDispose(),
 				"context storage consumers",
 			),
@@ -3543,7 +3538,7 @@ export class AgentSession {
 			const inputs = humanInputPreparation.finally(() => this.sessionManager.settleBackgroundAppends());
 			const mutations = this._runtimeBuilder.settleMutations((e) => this._emit(e), this._timers.port("foreground"));
 			const release = () => this._disposeSettledRuntime(processesEnded, lanesEnded);
-			return this._runtimeAdmission.finishClose([inputs, mutations], () =>
+			return this._runtimeAdmission.finishClose({ inputs, mutations }, () =>
 				this._durableCustomMessageTurns.closeParentInputsBefore(release),
 			);
 		});
@@ -3778,17 +3773,22 @@ export class AgentSession {
 
 	/** Scoped models for cycling (from --models flag) */
 	get scopedModels(): ReadonlyArray<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> {
-		return this._scopedModels;
+		return this._modelScope.cycling ?? [];
 	}
 
 	/** Update scoped models for cycling. The router pool is separate state (see setRouterPool). */
 	setScopedModels(scopedModels: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>): void {
-		this._scopedModels = scopedModels;
+		this._modelScope.cycling = scopedModels;
 	}
 
 	/** Replace the router's scope; undefined restores all available favorites. */
 	setRouterPool(pool: RouterPoolState | undefined): void {
-		this._routerPool = pool;
+		this._modelScope.router = pool;
+	}
+
+	/** Edit the configured model order independently of runtime eligibility. */
+	get modelScope(): Pick<SessionModelScope, "selection" | "apply"> {
+		return this._modelScope;
 	}
 
 	/** File-based prompt templates */

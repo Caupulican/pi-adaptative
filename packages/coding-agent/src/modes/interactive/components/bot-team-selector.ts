@@ -25,15 +25,23 @@ export interface BotTeamSelectorOptions {
 	readonly onCancel: () => void;
 }
 
+function namedTargetLabel(label: string, id: string): string {
+	return `${label}: ${id}`;
+}
+
+function descriptionSuffix(description: string): string {
+	return description ? ` · ${description}` : "";
+}
+
 function formatActiveTargetLabel(target: ActiveChatTarget): string {
 	const text = interfaceText().selectors.botTeam;
 	switch (target.kind) {
 		case "root":
 			return text.activeRoot;
 		case "bot":
-			return text.activeBot(target.agentId);
+			return namedTargetLabel(text.bot, target.agentId);
 		case "team":
-			return text.activeTeam(target.teamId);
+			return namedTargetLabel(text.team, target.teamId);
 		default: {
 			const _exhaustive: never = target;
 			return _exhaustive;
@@ -61,37 +69,36 @@ export class BotTeamSelectorComponent extends BorderedSelectListComponent {
 		const activeValue = targetKey(options.activeTarget) ?? "root";
 		const text = interfaceText().selectors.botTeam;
 		const subtitleText = text.subtitle(formatActiveTargetLabel(options.activeTarget));
+		const unread = (count = 0) => (count > 0 ? text.unread(count) : "");
 
 		const isRootCurrent = options.activeTarget.kind === "root";
 		const items: SelectItem[] = [
 			{
 				value: "root",
-				label: text.rootItem(isRootCurrent ? "✓" : "●"),
+				label: `${isRootCurrent ? "✓" : "●"} ${text.activeRoot}`,
 				description: text.rootDescription(options.rootModelLabel, options.rootStatusLabel),
 			},
 			...options.teams.map((team): SelectItem => {
 				const isCurrent = options.activeTarget.kind === "team" && options.activeTarget.teamId === team.teamId;
-				const unread = (team.unreadCount ?? 0) > 0 ? text.unread(team.unreadCount ?? 0) : "";
-				const members = team.memberAgentIds.length > 0 ? text.memberList(team.memberAgentIds) : text.noMembers;
+				const members = team.memberAgentIds.length > 0 ? team.memberAgentIds.join(", ") : text.noMembers;
 				const teamName = botDisplayText(team.name) || team.teamId;
 				const teamDesc = botDisplayText(team.description);
 				return {
 					value: `team:${team.teamId}`,
-					label: text.teamItem(isCurrent ? "✓ " : "◆ ", teamName),
-					description: text.teamDescription(members, unread, teamDesc ? text.descriptionSuffix(teamDesc) : ""),
+					label: `${isCurrent ? "✓ " : "◆ "}${namedTargetLabel(text.team, teamName)}`,
+					description: `[${members}]${unread(team.unreadCount)}${descriptionSuffix(teamDesc)}`,
 				};
 			}),
 			...options.bots.map((bot): SelectItem => {
 				const isCurrent = options.activeTarget.kind === "bot" && options.activeTarget.agentId === bot.agentId;
 				// Plain: the list colours a selected row whole, and a toned glyph would cut that colour.
 				const glyph = botStateMark(bot.state).glyph;
-				const unread = (bot.unreadCount ?? 0) > 0 ? text.unread(bot.unreadCount ?? 0) : "";
 				const summaryOrDescText = botDisplayText(bot.currentSummary) || botDisplayText(bot.description);
-				const summaryOrDesc = summaryOrDescText ? text.descriptionSuffix(summaryOrDescText) : "";
+				const summaryOrDesc = descriptionSuffix(summaryOrDescText);
 				return {
 					value: `bot:${bot.agentId}`,
-					label: text.botItem(isCurrent ? "✓ " : `${glyph} `, bot.agentId),
-					description: `${bot.modelRef}${bot.thinkingLevel ? ` (${bot.thinkingLevel})` : ""} · ${text.state(bot.state)}${unread}${botActivityMarks(bot)}${bot.teamIds.length ? text.botTeams(bot.teamIds.join(",")) : ""}${summaryOrDesc}`,
+					label: `${isCurrent ? "✓ " : `${glyph} `}${namedTargetLabel(text.bot, bot.agentId)}`,
+					description: `${bot.modelRef}${bot.thinkingLevel ? ` (${bot.thinkingLevel})` : ""} · ${text.state(bot.state)}${unread(bot.unreadCount)}${botActivityMarks(bot)}${bot.teamIds.length ? text.botTeams(bot.teamIds.join(",")) : ""}${summaryOrDesc}`,
 				};
 			}),
 		];

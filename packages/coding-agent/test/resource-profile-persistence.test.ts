@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
+import type { AgentSession } from "../src/core/agent-session.ts";
 import { getExtensionDescription } from "../src/core/extension-metadata.ts";
-import { resolveLaunchedChildModel } from "../src/core/model-resolver.ts";
+import { resolveLaunchedChildModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { decodeResourceSelection } from "../src/core/profile-resource-selection.ts";
 import { applyResourceProfileOptions } from "../src/core/resource-profile-blocks.ts";
 import { selectResourcePaths } from "../src/core/settings/settings-rules.ts";
@@ -14,12 +15,11 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { buildSessionOptions } from "../src/main.ts";
-import * as prompts from "../src/modes/interactive/interactive-selection-prompts.ts";
 import {
 	ProfileMenuController,
 	type ProfileMenuControllerUi,
 } from "../src/modes/interactive/profile-menu-controller.ts";
-import * as resourceKinds from "../src/modes/interactive/profile-resource-kinds.ts";
+import { initTheme } from "../src/presentation/theme/theme.ts";
 
 it("distinguishes a missing kind from an explicit filter and applies blocks to every allow form", () => {
 	const ids = ["a", "b", "c"];
@@ -212,8 +212,7 @@ it("uses the canonical empty selection for profile diagnostics as well as grants
 
 it("validates edits to a managed path through the overlay and keeps an external namesake read-only", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-profile-edit-"));
-	const kinds = vi.spyOn(resourceKinds, "profileResourceKinds").mockResolvedValue([]);
-	const input = vi.spyOn(prompts, "promptForTextInput").mockResolvedValueOnce("focus").mockResolvedValue(undefined);
+	initTheme("dark");
 	try {
 		const settings = SettingsManager.create(dir, dir);
 		const local = "./profiles/focus.json";
@@ -224,6 +223,14 @@ it("validates edits to a managed path through the overlay and keeps an external 
 		settings.setRuntimeResourceProfiles([local]);
 		const originalFile = readFileSync(join(dir, local), "utf8");
 		const showSelector = vi.fn();
+		const input = vi.fn((create: Parameters<ProfileMenuControllerUi["showSelector"]>[0], value?: string) => {
+			const { focus } = create(vi.fn());
+			if (value === undefined) focus.handleInput?.("\x1b");
+			else {
+				focus.handleInput?.(value);
+				focus.handleInput?.("\n");
+			}
+		});
 		const showError = vi.fn();
 		let approve = false;
 		const seen: string[][] = [];
@@ -237,7 +244,19 @@ it("validates edits to a managed path through the overlay and keeps an external 
 			getSettingsManager: () => settings,
 			getSessionManager: vi.fn(),
 			getModelRegistry: vi.fn(),
-			getSession: vi.fn(),
+			getSession: () =>
+				({
+					resourceLoader: {
+						getDiscoverableExtensionPaths: async () => [],
+						getSkills: () => ({ skills: [] }),
+						getDiscoverableSkillPaths: () => [],
+						getPrompts: () => ({ prompts: [] }),
+						getDiscoverablePromptPaths: () => [],
+						getAgentsFiles: () => ({ agentsFiles: [] }),
+						getDiscoverableAgentsFilePaths: () => [],
+					},
+					getAllTools: () => [],
+				}) as unknown as AgentSession,
 			ui: {
 				showSelector,
 				showError,
@@ -297,13 +316,14 @@ it("validates edits to a managed path through the overlay and keeps an external 
 		expect(settings.getActiveResourceProfileNames()).toEqual([local, "focus"]);
 		expect(settings.resolveProfileRef("focus")?.model).toBe("inline");
 		expect(reload).toHaveBeenCalledTimes(2);
+		showSelector
+			.mockImplementationOnce((create) => input(create, "focus"))
+			.mockImplementationOnce((create) => input(create));
 		await flows.createProfileFlow(true);
 		expect(showError).toHaveBeenCalledTimes(4);
 		expect(input).toHaveBeenCalledTimes(2);
 		expect(readFileSync(join(dir, local), "utf8")).toBe(before);
 	} finally {
-		input.mockRestore();
-		kinds.mockRestore();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -396,7 +416,7 @@ it("keeps explicit thinking above profiles and shares the saved in-scope model w
 		hasConfiguredAuth: () => true,
 	};
 	const launch = (args: string[]) =>
-		buildSessionOptions(parseArgs(args), [], false, registry, settings, process.cwd()).options;
+		buildSessionOptions(parseArgs(args), undefined, false, registry, settings, process.cwd()).options;
 	const flags = ["--model", "anthropic/claude-opus-4-6:high"];
 	expect(launch(flags)).toMatchObject({ model, thinkingLevel: "high", isExplicitThinking: true });
 	expect(launch([...flags, "--thinking", "off"])).toMatchObject({ thinkingLevel: "off", isExplicitThinking: true });
@@ -409,7 +429,7 @@ it("keeps explicit thinking above profiles and shares the saved in-scope model w
 	settings.setEnabledModels(all.map((m) => m.id));
 	const scoped = buildSessionOptions(
 		parseArgs([]),
-		all.map((model) => ({ model })),
+		await resolveModelScopeWithDiagnostics(settings.getEnabledModels()!, registry),
 		false,
 		registry,
 		settings,

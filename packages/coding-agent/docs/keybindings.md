@@ -156,7 +156,15 @@ These actions apply while the built-in `ask_question` interaction has focus. Eac
 
 ### Scoped Models Selector
 
-Used inside the scoped models selector (opened via `/scoped-models`).
+Open the selector with `/scoped-models`. The list and search results show the newest model
+versions first. The cycle number beside each selected model shows its position in the Ctrl+P
+sequence. Moving a model changes that number while the row stays in version order. Changes
+apply to the current session immediately. Press Ctrl+S to keep them for future sessions.
+
+With the search box empty, Ctrl+A returns to automatic selection so new models join the
+cycle. Saved offline entries stay in the selection until you remove them. To reset everything,
+including offline entries, clear the search and press Ctrl+X followed by Ctrl+A. Ctrl+X alone
+leaves an empty cycle. An orchestration profile keeps its own root model pinned.
 
 | Keybinding id | Default | Description |
 |--------|---------|-------------|

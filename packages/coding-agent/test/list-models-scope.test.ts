@@ -8,6 +8,7 @@ import { listModels } from "../src/cli/list-models.ts";
 import { configFile } from "../src/core/agent-paths.ts";
 import { type AgentSessionServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { canUseFastListModelsPath, prepareFastListModelsRegistry } from "../src/main.ts";
 import { createModelSearch } from "../src/presentation/model-catalog.ts";
@@ -116,6 +117,61 @@ it.each([
 	const models = [older, newer].map((id) => ({ provider: "fixture", id }));
 	const search = createModelSearch();
 	for (const query of ["", "fixture", ""]) expect(search(models, query)).toEqual([models[1], models[0]]);
+});
+
+it("preserves configured scope order and offline entries while overlapping globs keep the first thinking level", async () => {
+	const models = [
+		["z", "gpt-6.3"],
+		["z", "gpt-5.6"],
+		["a", "gpt-6.3"],
+		["z", "claude-sonnet-4-5"],
+	].map(([provider, id]) => ({ provider, id }) as Model<Api>);
+	const result = await resolveModelScopeWithDiagnostics(
+		[
+			"offline/first",
+			"z/gpt-*:high",
+			"offline/*:low",
+			"gpt-*:low",
+			"z/*:medium",
+			"z/gpt-*:off",
+			"z/gpt-6.3:low",
+			"offline/last",
+		],
+		{ getAvailable: () => models },
+	);
+
+	expect(result.scopedModels).toEqual([
+		{ model: models[0], thinkingLevel: "high" },
+		{ model: models[1], thinkingLevel: "high" },
+		{ model: models[2], thinkingLevel: "low" },
+		{ model: models[3], thinkingLevel: "medium" },
+	]);
+	expect([...result.selection.keys()]).toEqual([
+		"offline/first",
+		"z/gpt-6.3",
+		"z/gpt-5.6",
+		"offline/*:low",
+		"a/gpt-6.3",
+		"z/claude-sonnet-4-5",
+		"offline/last",
+	]);
+	expect(result.diagnostics.map(({ code, pattern }) => ({ code, pattern }))).toEqual([
+		{ code: "no-match", pattern: "offline/first" },
+		{ code: "no-match", pattern: "offline/*:low" },
+		{ code: "no-match", pattern: "offline/last" },
+	]);
+});
+
+it("resolves a literal bracketed model id before interpreting it as a glob", async () => {
+	const literal = { provider: "fixture", id: "gpt-[1]" } as Model<Api>;
+	const globMatch = { provider: "fixture", id: "gpt-1" } as Model<Api>;
+	const result = await resolveModelScopeWithDiagnostics(["gpt-[1]:high", "fixture/gpt-[1]:low"], {
+		getAvailable: () => [globMatch, literal],
+	});
+
+	expect(result.scopedModels).toEqual([{ model: literal, thinkingLevel: "high" }]);
+	expect([...result.selection]).toEqual([["fixture/gpt-[1]", "high"]]);
+	expect(result.diagnostics).toEqual([]);
 });
 
 it("gates fast --list-models shortcut off when explicit -e paths or factories are provided", () => {

@@ -3,9 +3,13 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { CURSOR_MARKER, getKeybindings, SettingsList, setKeybindings, type TUI } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { interfaceText } from "../src/core/language/interface-text.ts";
+import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
+import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
+import { SessionModelScope } from "../src/core/models/session-model-scope.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { AskQuestionDialog } from "../src/core/tools/ask-question.ts";
+import { BotTeamSelectorComponent } from "../src/modes/interactive/components/bot-team-selector.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
 import { ProfileResourceEditorComponent } from "../src/modes/interactive/components/profile-resource-editor.ts";
@@ -97,6 +101,64 @@ it("declines a resource change by default and ignores a superseded selector", as
 	await expect(next).resolves.toBe(false);
 	expect(done).toHaveBeenCalledOnce();
 });
+
+it.each(["en", "pt-BR"] as const)(
+	"keeps chat selection independent of %s row labels and unread counts",
+	async (language) => {
+		useModelKeys();
+		const previous = interfaceLanguage();
+		onTestFinished(async () => {
+			await setInterfaceLanguage(previous);
+		});
+		await setInterfaceLanguage(language);
+		const onSelectTarget = vi.fn();
+		const picker = new BotTeamSelectorComponent({
+			activeTarget: { kind: "team", teamId: "dev" },
+			rootModelLabel: "fixture",
+			rootStatusLabel: "ready",
+			onCancel: vi.fn(),
+			onSelectTarget,
+			teams: [
+				{
+					teamId: "dev",
+					name: "Builders",
+					memberAgentIds: ["a", "b"],
+					unreadCount: 2,
+					description: "Day shift",
+					createdAt: "",
+					updatedAt: "",
+				},
+			],
+			bots: [
+				{
+					agentId: "a",
+					displayName: "A",
+					provider: "fixture",
+					modelId: "m",
+					modelRef: "fixture/m",
+					state: "running",
+					teamIds: ["dev"],
+					persistent: true,
+					controllable: true,
+					updatedAt: "",
+					unreadCount: 1,
+				},
+			],
+		});
+		const rows = picker.getSelectList();
+		expect(rows.getSelectedItem()).toMatchObject({
+			value: "team:dev",
+			label: language === "en" ? "✓ Team: Builders" : "✓ Equipe: Builders",
+			description: language === "en" ? "[a, b] · 2 unread · Day shift" : "[a, b] · 2 não lidas · Day shift",
+		});
+		picker.handleInput("\r");
+		expect(onSelectTarget).toHaveBeenCalledExactlyOnceWith({ kind: "team", teamId: "dev" });
+		rows.setSelectedIndex(2);
+		expect(rows.getSelectedItem()?.label).toBe("● Bot: a");
+		picker.handleInput("\r");
+		expect(onSelectTarget).toHaveBeenLastCalledWith({ kind: "bot", agentId: "a" });
+	},
+);
 
 function pickerModel(id: string, provider = "ollama"): Model<Api> {
 	return { provider, id, name: id } as Model<Api>;
@@ -207,7 +269,7 @@ it("merges matching releases across providers without losing the selected model'
 	expect(select).toHaveBeenCalledExactlyOnceWith(models[1]);
 });
 
-it("searches across the saved subset and remaining catalog, then restores the custom order", () => {
+it("keeps newest-first rows after clearing search while preserving the saved cycle order", () => {
 	const allModels = ["gpt-5.6", "gpt-6.3-astra", "gpt-6.10-astra"].map((id) => pickerModel(id));
 	const callbacks = { onChange: vi.fn(), onPersist: vi.fn(), onCancel: vi.fn() };
 	const automatic = new ScopedModelsSelectorComponent({ allModels, enabledModelIds: null }, callbacks);
@@ -216,27 +278,76 @@ it("searches across the saved subset and remaining catalog, then restores the cu
 	expect(callbacks.onChange).toHaveBeenCalledExactlyOnceWith(["ollama/gpt-6.10-astra"]);
 	const enabledModelIds = ["ollama/gpt-5.6", "ollama/gpt-6.3-astra"];
 	const custom = new ScopedModelsSelectorComponent({ allModels, enabledModelIds }, callbacks);
+	const rows = () =>
+		custom
+			.render(180)
+			.map(stripVTControlCharacters)
+			.filter((row) => row.includes("[ollama]"));
+	expect(rows()).toEqual([
+		expect.stringContaining("gpt-6.10-astra [ollama]"),
+		expect.stringContaining("gpt-6.3-astra [ollama] · cycle #2"),
+		expect.stringContaining("gpt-5.6 [ollama] · cycle #1"),
+	]);
 	custom.handleInput("\x1b[B");
 	for (const key of "astra") custom.handleInput(key);
 	custom.handleInput("\r");
 	expect(callbacks.onChange).toHaveBeenLastCalledWith([...enabledModelIds, "ollama/gpt-6.10-astra"]);
 	custom.handleInput("\x03");
+	// Clearing the query retains the catalog order, independently of the enabled models' cycle positions.
+	expect(rows()).toEqual([
+		expect.stringContaining("gpt-6.10-astra [ollama] · cycle #3"),
+		expect.stringContaining("gpt-6.3-astra [ollama] · cycle #2"),
+		expect.stringContaining("gpt-5.6 [ollama] · cycle #1"),
+	]);
 	custom.handleInput("\r");
-	expect(callbacks.onChange).toHaveBeenLastCalledWith(["ollama/gpt-6.3-astra", "ollama/gpt-6.10-astra"]);
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(enabledModelIds);
 });
+
+it("orders unavailable saved models with the catalog and retains their cycle positions until removed", () => {
+	const callbacks = { onChange: vi.fn(), onPersist: vi.fn(), onCancel: vi.fn() };
+	const picker = new ScopedModelsSelectorComponent(
+		{
+			allModels: [pickerModel("gpt-5.6"), pickerModel("gpt-6.3")],
+			enabledModelIds: ["ollama/gpt-5.6", "offline/gpt-7"],
+		},
+		callbacks,
+	);
+	const rows = () =>
+		picker
+			.render(180)
+			.map(stripVTControlCharacters)
+			.filter((row) => /(?:\[ollama\]|\[unavailable\])/.test(row));
+	expect(rows()).toEqual([
+		expect.stringContaining("offline/gpt-7 [unavailable] · cycle #2"),
+		expect.stringContaining("gpt-6.3 [ollama]"),
+		expect.stringContaining("gpt-5.6 [ollama] · cycle #1"),
+	]);
+	picker.handleInput("\r");
+	expect(callbacks.onChange).toHaveBeenCalledExactlyOnceWith(["ollama/gpt-5.6"]);
+	expect(rows()).toHaveLength(2);
+});
+
+function editorSession(scope: SessionModelScope) {
+	return {
+		modelScope: {
+			get selection() {
+				return scope.selection;
+			},
+			apply: vi.fn(scope.apply.bind(scope)),
+		},
+	};
+}
 
 it.each(["keep", "clear", "switch"])(
 	"commits only the current session's latest model subset after %s",
 	async (action) => {
-		const models = ["one", "two"].map((id) => ({ provider: "ollama", id, name: id }));
-		const session = {
-			getRouterCandidatePool: () => ({ customized: false }),
-			setScopedModels: vi.fn(),
-			setRouterPool: vi.fn(),
-		};
-		const replacement = { setScopedModels: vi.fn(), setRouterPool: vi.fn() };
+		useModelKeys();
+		const models = [pickerModel("one"), pickerModel("two")];
+		const scope = new SessionModelScope({});
+		const session = editorSession(scope);
+		const replacement = editorSession(new SessionModelScope({}));
 		const host = {
-			session: session as typeof session | typeof replacement,
+			session,
 			modelRegistry: { refresh: vi.fn(), getAvailable: () => models },
 			settingsManager: { getEnabledModels: () => undefined },
 			updateAvailableProviderCount: vi.fn(),
@@ -250,18 +361,212 @@ it.each(["keep", "clear", "switch"])(
 		};
 		await showModelsSelector(host as unknown as SessionFlowHost);
 		await new Promise<void>((resolve) => setImmediate(resolve));
-		expect(replacement.setScopedModels).not.toHaveBeenCalled();
-		expect(replacement.setRouterPool).not.toHaveBeenCalled();
-		expect(session.setScopedModels.mock.calls).toEqual(
-			action === "switch" ? [] : [[action === "keep" ? [{ model: models[0], thinkingLevel: undefined }] : []]],
-		);
-		expect(session.setRouterPool.mock.calls).toEqual(
-			action === "switch"
-				? []
-				: [[action === "keep" ? { source: "models_selector", models: [models[0]] } : undefined]],
-		);
+		expect(replacement.modelScope.apply).not.toHaveBeenCalled();
+		expect(session.modelScope.apply).toHaveBeenCalledTimes(action === "switch" ? 0 : 1);
+		if (action === "switch") {
+			expect(scope.cycling).toBeUndefined();
+			expect(scope.router).toBeUndefined();
+			return;
+		}
+		// Explicit empty is a real scope. Only an automatic selection leaves favorites unrestricted.
+		const selected = action === "keep" ? [models[0]] : [];
+		expect(scope.cycling).toEqual(selected.map((model) => ({ model, thinkingLevel: undefined })));
+		expect(scope.router).toMatchObject({ source: "models_selector", models: selected });
 	},
 );
+
+it.each(["cli_models", "sdk_models"] as const)(
+	"edits and reopens the full %s order independently of router filtering",
+	async (source) => {
+		useModelKeys(new KeybindingsManager({ "app.models.reorderUp": "x" }));
+		const models = [pickerModel("gpt-5.6"), pickerModel("gpt-6.3")];
+		const pinned = { model: pickerModel("root") };
+		const initial = await resolveModelScopeWithDiagnostics(
+			["ollama/gpt-5.6:high", "offline/saved:low", "ollama/gpt-6.3:medium"],
+			{ getAvailable: () => models },
+		);
+		const scope = new SessionModelScope(
+			{
+				routerPool: {
+					source,
+					models: initial.scopedModels,
+					...(source === "cli_models" ? { selection: initial.selection } : {}),
+				},
+			},
+			source === "cli_models" ? pinned : undefined,
+		);
+		const session = editorSession(scope);
+		const settingsManager = { getEnabledModels: vi.fn(() => ["offline/unrelated"]), setEnabledModels: vi.fn() };
+		let reopen = false;
+		const host = {
+			session,
+			modelRegistry: { refresh: vi.fn(), getAvailable: vi.fn(() => models) },
+			settingsManager,
+			updateAvailableProviderCount: vi.fn(),
+			ui: { requestRender: vi.fn() },
+			showStatus: vi.fn(),
+			showSelector: ((create) => {
+				const { component, focus } = create(vi.fn());
+				const rows = component.render(180).map(stripVTControlCharacters).join("\n");
+				expect(rows).not.toContain("offline/unrelated");
+				expect(rows.indexOf("gpt-6.3 [ollama]")).toBeLessThan(rows.indexOf("gpt-5.6 [ollama]"));
+				if (reopen) {
+					expect(rows).toContain("gpt-6.3 [ollama] · cycle #1");
+					focus.handleInput?.("\x13");
+				} else {
+					focus.handleInput?.("x");
+					if (source === "cli_models") focus.handleInput?.("x");
+				}
+			}) satisfies SessionFlowHost["showSelector"],
+		};
+		const live = () =>
+			resolveRouterCandidatePool(
+				scope.router,
+				{ getAvailable: () => models },
+				{
+					favorites: [{ provider: "ollama", modelId: "gpt-5.6" }],
+				},
+			);
+		expect(live().models).toEqual([models[0]]);
+		await showModelsSelector(host as unknown as SessionFlowHost);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(session.modelScope.apply).toHaveBeenCalledTimes(1);
+		const reordered = [models[1], models[0]];
+		expect(scope.cycling).toEqual(source === "cli_models" ? [pinned] : [...initial.scopedModels].reverse());
+		expect(scope.router).toMatchObject({ source: "models_selector", models: reordered });
+		expect(live().models).toEqual([models[0]]);
+		reopen = true;
+		await showModelsSelector(host as unknown as SessionFlowHost);
+		expect(settingsManager.getEnabledModels).not.toHaveBeenCalled();
+		expect(host.modelRegistry.getAvailable).toHaveBeenCalledTimes(2);
+		expect(settingsManager.setEnabledModels).toHaveBeenCalledExactlyOnceWith([
+			"ollama/gpt-6.3:medium",
+			"ollama/gpt-5.6:high",
+			...(source === "cli_models" ? ["offline/saved:low"] : []),
+		]);
+	},
+);
+
+it("keeps saved unavailable models in their configured positions when reopening and saving", async () => {
+	useModelKeys();
+	const models = [pickerModel("gpt-5.6"), pickerModel("gpt-6.3")];
+	const saved = ["ollama/gpt-5.6:high", "offline/gpt-7", "ollama/gpt-6.3"];
+	const settingsManager = { getEnabledModels: () => saved, setEnabledModels: vi.fn() };
+	const host = {
+		session: editorSession(new SessionModelScope({})),
+		updateAvailableProviderCount: vi.fn(),
+		ui: { requestRender: vi.fn() },
+		modelRegistry: { refresh: vi.fn(), getAvailable: vi.fn(() => models) },
+		settingsManager,
+		showStatus: vi.fn(),
+		showSelector: ((create) => {
+			const { component, focus } = create(vi.fn());
+			const rows = component.render(180).map(stripVTControlCharacters).join("\n");
+			expect(rows).toContain("offline/gpt-7 [unavailable] · cycle #2");
+			expect(rows).toContain("gpt-6.3 [ollama] · cycle #3");
+			focus.handleInput?.("\x13");
+		}) satisfies SessionFlowHost["showSelector"],
+	};
+	await showModelsSelector(host as unknown as SessionFlowHost);
+	expect(host.modelRegistry.getAvailable).toHaveBeenCalledTimes(1);
+	expect(settingsManager.setEnabledModels).toHaveBeenCalledExactlyOnceWith(saved);
+});
+
+it("restores automatic cycling across an unsaved reopen without rereading a stale saved subset", async () => {
+	useModelKeys();
+	const models = [pickerModel("gpt-5.6"), pickerModel("gpt-6.3")];
+	const scope = new SessionModelScope({});
+	const settingsManager = { getEnabledModels: vi.fn(() => ["ollama/gpt-5.6"]), setEnabledModels: vi.fn() };
+	let reopen = false;
+	const host = {
+		session: editorSession(scope),
+		modelRegistry: { refresh: vi.fn(), getAvailable: () => models },
+		settingsManager,
+		updateAvailableProviderCount: vi.fn(),
+		ui: { requestRender: vi.fn() },
+		showStatus: vi.fn(),
+		showSelector: ((create) => {
+			const { component, focus } = create(vi.fn());
+			const rows = component.render(180).map(stripVTControlCharacters).join("\n");
+			if (reopen) {
+				expect(rows).toContain("gpt-6.10 [ollama]");
+				expect(rows).toContain("all enabled");
+				expect(rows).not.toContain(" · cycle #");
+				focus.handleInput?.("\x13");
+			} else {
+				expect(rows).toContain("gpt-5.6 [ollama] · cycle #1");
+				focus.handleInput?.("\x01");
+			}
+		}) satisfies SessionFlowHost["showSelector"],
+	};
+	await showModelsSelector(host as unknown as SessionFlowHost);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(scope.router).toBeUndefined();
+	expect(scope.cycling).toBeUndefined();
+	expect(scope.selection).toBeNull();
+	expect(settingsManager.setEnabledModels).not.toHaveBeenCalled();
+	reopen = true;
+	models.push(pickerModel("gpt-6.10"));
+	await showModelsSelector(host as unknown as SessionFlowHost);
+	expect(settingsManager.getEnabledModels).toHaveBeenCalledTimes(1);
+	expect(settingsManager.setEnabledModels).toHaveBeenCalledExactlyOnceWith(undefined);
+});
+
+it("retries only unresolved scope entries after sign-in without rematching a missing exact identity", async () => {
+	useModelKeys();
+	const missing = pickerModel("gpt-5");
+	const initial = await resolveModelScopeWithDiagnostics(
+		["ollama/gpt-5:low", "remote/gpt-*:high", "remote/gpt-6.3:off", "local/new:medium"],
+		{ getAvailable: () => [missing] },
+	);
+	const scope = new SessionModelScope({
+		scopedModels: initial.scopedModels,
+		routerPool: { source: "cli_models", models: initial.scopedModels, selection: initial.selection },
+	});
+	const remote = pickerModel("gpt-6.3", "remote");
+	const added = pickerModel("new", "local");
+	const models = [pickerModel("ollama/gpt-5-instruct", "proxy"), remote, added];
+	const settingsManager = { setEnabledModels: vi.fn() };
+	const host = {
+		session: editorSession(scope),
+		modelRegistry: { refresh: vi.fn(), getAvailable: () => models },
+		settingsManager,
+		updateAvailableProviderCount: vi.fn(),
+		ui: { requestRender: vi.fn() },
+		showStatus: vi.fn(),
+		showSelector: ((create) => {
+			const { component, focus } = create(vi.fn());
+			const rows = component.render(180).map(stripVTControlCharacters).join("\n");
+			expect(rows).toContain(
+				models.includes(missing) ? "gpt-5 [ollama] · cycle #1" : "ollama/gpt-5 [unavailable] · cycle #1",
+			);
+			expect(rows).toContain("gpt-6.3 [remote] · cycle #2");
+			expect(rows).toContain("new [local] · cycle #3");
+			expect(rows).not.toContain("gpt-*");
+			focus.handleInput?.("\x13");
+		}) satisfies SessionFlowHost["showSelector"],
+	};
+	await showModelsSelector(host as unknown as SessionFlowHost);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(settingsManager.setEnabledModels).toHaveBeenCalledExactlyOnceWith([
+		"ollama/gpt-5:low",
+		"remote/gpt-6.3:high",
+		"local/new:medium",
+	]);
+	expect(scope.cycling).toEqual([
+		{ model: remote, thinkingLevel: "high" },
+		{ model: added, thinkingLevel: "medium" },
+	]);
+	expect(scope.router?.models).toEqual([remote, added]);
+
+	// The first save retained an unavailable exact identity. Restore it without another toggle.
+	models.push(missing);
+	await showModelsSelector(host as unknown as SessionFlowHost);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(scope.router?.models).toEqual([missing, remote, added]);
+	expect(scope.cycling?.[0]).toEqual({ model: missing, thinkingLevel: "low" });
+	expect(settingsManager.setEnabledModels.mock.calls[1]).toEqual(settingsManager.setEnabledModels.mock.calls[0]);
+});
 
 it("applies bulk edits in registry order while keeping unavailable saved models", () => {
 	useModelKeys();

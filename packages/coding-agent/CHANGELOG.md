@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Shorter tool descriptions reduce the amount of text sent with requests. Tool arguments, examples and validation remain available.
 - `fleet.ceiling.tree` now bounds outstanding native and linked worker attempts across the owning session's plans and leader goals. Lowering the ceiling preserves admitted work and holds new starts until room opens.
 - Plan preparation, resource waits and release cleanup share one lifecycle. Reopened bots recover saved linked results without preparing another worker.
 - Linked leader allowances share bounded parent budgets with native requests. Actual executor invoices refund unused room. Unsettled cancellation keeps its hold, and subscription estimates consume no metered dollars.
@@ -29,7 +30,9 @@
 - After a tool call consumes a harness notice, follow-up requests keep it in the same position so the provider can reuse the cached conversation.
 - Compaction now moves on from an unavailable summarizer without repeatedly looking up the same tier. A running memory summary no longer triggers a recovery warning or delays the next summary after it finishes.
 - Code Mode now describes nested calls as foreground work and reports completed calls when the shared deadline expires. Version checks over literal program lists no longer cause a separate local npm inspection to be treated as an install.
-- Model lists, Favorites, and `/model` suggestions now show newer versions first, including search results across providers. For the same version, the rolling name comes first, followed by dated snapshots from newest to oldest. Settings and peer pickers follow the same order. The `/models` editor keeps your custom order when you clear the search.
+- Model lists, Favorites, settings and search results across providers now show newer versions first. For the same version, the rolling name comes first, followed by dated snapshots from newest to oldest. The `/scoped-models` editor shows your custom Ctrl+P order beside each model, even during search.
+- Reopening the cycle editor preserves custom order, offline entries and thinking levels. An empty selection keeps workers inside the configured scope even when no favorites are currently available.
+- If shutdown work takes longer than the grace period, Pi names the tasks still using session storage and keeps their lease until they finish.
 - Multiline answers keep the cursor in view when a long question scrolls.
 - The chat switcher count excludes retired bots. An open retired conversation stays accessible until you leave it.
 - Resuming a conversation cancels obsolete idle work. Foreground and worker sessions skip history sizing when there is no compaction evidence and reuse counts for unchanged messages.

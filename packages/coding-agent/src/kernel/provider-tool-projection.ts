@@ -1,4 +1,4 @@
-import { isRecord, type Tool, type ToolActivationEvidence } from "@caupulican/pi-ai";
+import { isRecord, snapshotToolSchema, type Tool, type ToolActivationEvidence } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
 import { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE } from "./session/parent-input-custom-types.ts";
 import type { AgentMessage } from "./types.ts";
@@ -424,7 +424,7 @@ function flattenRootObjectUnion(projected: Record<string, unknown>): {
  * the same answer. Memoizing by the source object also makes the projected object itself stable
  * across requests, which is what lets everything downstream that keys on it -- the request
  * estimator, the request fingerprint -- memoize per tool instead of re-measuring the surface.
- * Tool definitions are treated as immutable once registered, as they are everywhere else.
+ * A tool reload registers a new definition. The isolated wire schema can be shared by transports.
  */
 const projectedTools = new WeakMap<Tool, Tool>();
 
@@ -444,12 +444,12 @@ function projectToolForProvider(tool: Tool): Tool {
 		.trim();
 	// The argument guidance sits on its own line, so the description's first line stays the tool's own summary (the
 	// line a deferred-schema catalog lists). `neverDefer` is not wire data: the schema-disclosure planner reads it.
-	const projected: Tool = {
+	const projected = snapshotToolSchema({
 		name: tool.name,
 		description: root.guidance ? `${description}\n${root.guidance}` : description,
 		parameters: root.schema as TSchema,
 		...(tool.neverDefer === true ? { neverDefer: true } : {}),
-	};
+	});
 	projectedTools.set(tool, projected);
 	return projected;
 }

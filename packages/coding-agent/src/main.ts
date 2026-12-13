@@ -42,10 +42,10 @@ import type { ModelRegistry } from "./core/model-registry.ts";
 import {
 	findInitialModel,
 	type ModelResolverModelSource,
+	type ModelScope,
 	resolveCliModel,
-	resolveModelScope,
+	resolveModelScopeWithDiagnostics,
 	resolveProfileModelSettings,
-	type ScopedModel,
 } from "./core/model-resolver.ts";
 import { collectModelRouterConfigDiagnostics } from "./core/model-router/config-diagnostics.ts";
 import type { OrchestrationProfile } from "./core/orchestration/contracts.ts";
@@ -310,7 +310,7 @@ async function runListModels(
 /** @internal CLI session construction, exported for boundary regressions. */
 export function buildSessionOptions(
 	parsed: Args,
-	scopedModels: ScopedModel[],
+	scope: ModelScope | undefined,
 	hasExistingSession: boolean,
 	modelRegistry: ModelResolverModelSource,
 	settingsManager: SettingsManager,
@@ -349,6 +349,7 @@ export function buildSessionOptions(
 	options.model = profile.model;
 	options.thinkingLevel = profile.thinkingLevel;
 
+	const scopedModels = scope?.scopedModels ?? [];
 	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
 		const selected = findInitialModel(settingsManager, modelRegistry, scopedModels);
 		options.model = selected.model;
@@ -359,7 +360,7 @@ export function buildSessionOptions(
 	// Scoped models for Ctrl+P cycling
 	// Keep thinking level undefined when not explicitly set in the model pattern.
 	// Undefined means "inherit current session thinking level" during cycling.
-	if (scopedModels.length > 0 || (parsed.models ?? settingsManager.getEnabledModels()) !== undefined) {
+	if (scope) {
 		options.scopedModels = scopedModels;
 		// The same configured scope is the router's candidate pool, recorded with its provenance so a
 		// later orchestration override can pin the cycling list without narrowing the pool. Preserve
@@ -367,6 +368,7 @@ export function buildSessionOptions(
 		options.routerPool = {
 			source: parsed.models !== undefined ? "cli_models" : "enabled_models",
 			models: scopedModels,
+			selection: scope.selection,
 		};
 	}
 
@@ -695,13 +697,16 @@ export async function main(args: string[], options?: MainOptions) {
 			];
 
 			const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
-			const scopedModels =
-				modelPatterns && modelPatterns.length > 0 ? await resolveModelScope(modelPatterns, modelRegistry) : [];
+			const scope =
+				modelPatterns !== undefined
+					? await resolveModelScopeWithDiagnostics(modelPatterns, modelRegistry)
+					: undefined;
+			for (const { message } of scope?.diagnostics ?? []) diagnostics.push({ type: "warning", message });
 			return prepareAgentSessionRuntime({
 				activate: async (freshManager, activationSignal) => {
 					const { options: sessionOptions, diagnostics: sessionOptionDiagnostics } = buildSessionOptions(
 						parsed,
-						scopedModels,
+						scope,
 						freshManager.readSessionContext(({ messages }) => messages.length > 0),
 						modelRegistry,
 						settingsManager,

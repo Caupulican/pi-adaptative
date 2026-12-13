@@ -1021,10 +1021,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		});
 		// Disposal completes only after the routine and intake passes and their deliveries joined, not merely after they
 		// were told to stop: intake awaits every notice it starts, and stopping aborts a notice still waiting to be saved.
-		return joinShutdownOperations(
-			[workerShutdown, routineShutdown, actAheadShutdown, awayServiceShutdown, botSessionsShutdown],
-			() => this._workerLifecycle?.closeSession(),
-		);
+		const shutdowns = [workerShutdown, routineShutdown, actAheadShutdown, awayServiceShutdown, botSessionsShutdown];
+		return joinShutdownOperations(Promise.allSettled(shutdowns), () => this._workerLifecycle?.closeSession());
 	}
 
 	private _runTeardownStep(label: string, step: () => void): void {

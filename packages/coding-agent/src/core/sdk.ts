@@ -54,6 +54,7 @@ import { findInitialModel, resolveProfileModelSettings } from "./model-resolver.
 import { accountModelCatalogOf } from "./model-router/account-models.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
+import type { InitialRouterPool } from "./models/session-model-scope.ts";
 import { observeDeliveryAdmission } from "./objective-execution/delivery-intent.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import { SessionObjectiveRuntime } from "./objective-execution/session-objective-runtime.ts";
@@ -138,10 +139,7 @@ export interface CreateAgentSessionOptions extends SessionHostOptions, ResourceP
 	 * The model-router candidate pool and its provenance. Omit it to let a `scopedModels` scope be
 	 * the pool; an orchestration profile never narrows it.
 	 */
-	routerPool?: {
-		source: "enabled_models" | "cli_models" | "sdk_models";
-		models: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
-	};
+	routerPool?: InitialRouterPool;
 
 	/**
 	 * Optional default tool suppression mode when no explicit allowlist is provided.

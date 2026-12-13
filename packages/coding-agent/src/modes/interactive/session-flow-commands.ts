@@ -41,13 +41,8 @@ import { applyGoalAction } from "../../core/goals/goal-tool-core.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
-import {
-	findExactModelReferenceMatch,
-	resolveModelScope,
-	resolveModelScopeWithDiagnostics,
-} from "../../core/model-resolver.ts";
-import { routerPoolModelRefs } from "../../core/model-router/candidate-pool.ts";
-import { formatModelRef } from "../../core/models/model-identity.ts";
+import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
+import { modelScopeEditor } from "../../core/models/session-model-scope.ts";
 import { refuseHostedSession, SessionHostedError } from "../../core/orchestration/session-bundle-lifecycle.ts";
 import { sessionStorageRootsOfFile } from "../../core/orchestration-homes.ts";
 import { hostedSessionRefusal } from "../../core/session-switch-failures.ts";
@@ -193,72 +188,46 @@ export async function showModelSelector(host: SessionFlowHost, initialSearchInpu
 }
 
 export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
-	// Get all available models
+	const session = host.session;
 	host.modelRegistry.refresh();
 	const allModels = host.modelRegistry.getAvailable();
-	const allModelIds = new Set(allModels.map(formatModelRef));
-	const configuredPatterns = host.settingsManager.getEnabledModels();
-	// The selector edits the router's candidate pool, not the cycling list: an orchestration
-	// profile pins cycling to its root model and must not show up here as a one-model selection.
-	const session = host.session;
-	const routerPool = session.getRouterCandidatePool();
-
-	if (allModels.length === 0 && !configuredPatterns?.length && !routerPool.customized) {
+	const { selection } = session.modelScope;
+	const patterns = selection === undefined ? host.settingsManager.getEnabledModels() : selection;
+	const editor = await modelScopeEditor(allModels, patterns);
+	const { initial } = editor;
+	if (host.session !== session || session.modelScope.selection !== selection) return;
+	if (!allModels.length && !initial?.size) {
 		host.showStatus(interfaceText().sessions.model.noneAvailable);
 		return;
 	}
-	const configuredScope = configuredPatterns?.length
-		? await resolveModelScopeWithDiagnostics(configuredPatterns, host.modelRegistry)
-		: undefined;
-	if (host.session !== session) return;
 
-	// Build enabled model IDs from the live router pool (session-only edits or CLI --models) or settings
-	let currentEnabledIds: string[] | null = null;
-
-	if (routerPool.customized) {
-		currentEnabledIds = routerPoolModelRefs(routerPool);
-	} else if (configuredScope) {
-		currentEnabledIds = configuredScope.scopedModels.map((scoped) => formatModelRef(scoped.model));
-	}
-
-	for (const diagnostic of configuredScope?.diagnostics ?? []) {
-		if (diagnostic.code !== "no-match") continue;
-		currentEnabledIds ??= [];
-		if (!currentEnabledIds.includes(diagnostic.pattern)) currentEnabledIds.push(diagnostic.pattern);
-	}
-
-	// Each edit supplies its own snapshot. A later clear can finish before a subset resolves.
+	let revision = 0;
+	let active = selection;
+	const current = () => host.session === session && session.modelScope.selection === active;
 	const updateSessionModels = async (enabledIds: string[] | null) => {
-		currentEnabledIds = enabledIds;
-		const hasEnabledAvailableModel = enabledIds?.some((id) => allModelIds.has(id)) ?? false;
-		const allAvailableModelsEnabled = enabledIds !== null && [...allModelIds].every((id) => enabledIds.includes(id));
-		const scoped =
-			enabledIds && hasEnabledAvailableModel && !allAvailableModelsEnabled
-				? await resolveModelScope(enabledIds, host.modelRegistry)
-				: undefined;
-		if (currentEnabledIds !== enabledIds || host.session !== session) return;
-		session.setScopedModels(scoped ?? []);
-		session.setRouterPool(scoped ? { source: "models_selector", models: scoped.map((sm) => sm.model) } : undefined);
+		const edit = ++revision;
+		// Coalesce synchronous edits before changing either cycling or routing.
+		await Promise.resolve();
+		if (!current() || edit !== revision) return;
+		session.modelScope.apply(editor.select(enabledIds));
+		active = session.modelScope.selection;
 		await host.updateAvailableProviderCount();
-		if (host.session === session && currentEnabledIds === enabledIds) host.ui.requestRender();
+		if (current() && edit === revision) host.ui.requestRender();
 	};
 
 	host.showSelector((done) => {
 		const selector = new ScopedModelsSelectorComponent(
 			{
 				allModels,
-				enabledModelIds: currentEnabledIds,
+				enabledModelIds: initial ? [...initial.keys()] : null,
 			},
 			{
 				onChange: updateSessionModels,
 				onPersist: (enabledIds) => {
-					// Persist to settings
-					const allEnabled =
-						enabledIds !== null &&
-						enabledIds.length === allModels.length &&
-						enabledIds.every((id) => allModelIds.has(id));
-					const newPatterns = enabledIds === null || allEnabled ? undefined : enabledIds;
-					host.settingsManager.setEnabledModels(newPatterns ? [...newPatterns] : undefined);
+					if (!current()) return;
+					// A refreshed catalog can restore an exact model without changing the ordered IDs.
+					if (revision === 0) void updateSessionModels(enabledIds);
+					host.settingsManager.setEnabledModels(editor.patterns(enabledIds));
 					host.showStatus(interfaceText().sessions.model.selectionSaved);
 				},
 				onCancel: () => {

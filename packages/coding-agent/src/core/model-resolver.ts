@@ -4,12 +4,11 @@
 
 import { getModels, getProviders, modelsAreEqual } from "@caupulican/pi-ai/models";
 import type { Api, KnownProvider, Model } from "@caupulican/pi-ai/types";
-import chalk from "chalk";
-import { minimatch } from "minimatch";
+import { Minimatch } from "minimatch";
 import type { ThinkingLevel } from "../kernel/index.ts";
 import { findRenamedFreeTierModel } from "./model-registry.ts";
 import { selectLatestProviderModel } from "./models/latest-model-selector.ts";
-import { formatModelRef } from "./models/model-identity.ts";
+import { formatModelRef, modelIdentityKey } from "./models/model-identity.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { isValidThinkingLevel } from "./thinking-level.ts";
 
@@ -204,10 +203,9 @@ function tryMatchModel(modelPattern: string, availableModels: Model<Api>[]): Mod
 	}
 
 	// No exact match - fall back to partial matching
+	const query = modelPattern.toLowerCase();
 	const matches = availableModels.filter(
-		(m) =>
-			m.id.toLowerCase().includes(modelPattern.toLowerCase()) ||
-			m.name?.toLowerCase().includes(modelPattern.toLowerCase()),
+		(m) => m.id.toLowerCase().includes(query) || m.name?.toLowerCase().includes(query),
 	);
 
 	if (matches.length === 0) {
@@ -348,9 +346,14 @@ export interface ModelScopeDiagnostic {
 	pattern: string;
 }
 
-export interface ResolveModelScopeResult {
-	scopedModels: ScopedModel[];
+export interface ResolveModelScopeResult extends ModelScope {
 	diagnostics: ModelScopeDiagnostic[];
+}
+
+export interface ModelScope {
+	scopedModels: ScopedModel[];
+	/** Exact IDs inherit effort when undefined. Null marks a raw pattern to retry after a registry refresh. */
+	selection: ReadonlyMap<string, ThinkingLevel | undefined | null>;
 }
 
 interface ModelAvailabilitySource {
@@ -358,14 +361,39 @@ interface ModelAvailabilitySource {
 }
 
 export async function resolveModelScopeWithDiagnostics(
-	patterns: string[],
+	patterns: string[] | ModelScope["selection"],
 	modelSource: ModelAvailabilitySource,
 ): Promise<ResolveModelScopeResult> {
-	const availableModels = [...(await modelSource.getAvailable())];
+	const availableModels = await modelSource.getAvailable();
+	const catalog = Array.isArray(patterns)
+		? undefined
+		: new Map(availableModels.map((model) => [formatModelRef(model), model]));
 	const scopedModels: ScopedModel[] = [];
 	const diagnostics: ModelScopeDiagnostic[] = [];
+	const seen = new Set<string>();
+	const selection = new Map<string, ThinkingLevel | undefined | null>();
+	const include = (model: Model<Api>, thinkingLevel: ThinkingLevel | undefined) => {
+		const key = modelIdentityKey(model.provider, model.id);
+		if (seen.has(key)) return;
+		seen.add(key);
+		scopedModels.push({ model, thinkingLevel });
+		selection.set(formatModelRef(model), thinkingLevel);
+	};
+	const unmatched = (pattern: string) => {
+		diagnostics.push({ type: "warning", code: "no-match", message: `No models match pattern "${pattern}"`, pattern });
+		selection.set(pattern, null);
+	};
 
-	for (const pattern of patterns) {
+	for (const entry of patterns) {
+		// A resolved identity stays exact, even when a similarly named model appears while it is offline.
+		if (typeof entry !== "string" && entry[1] !== null) {
+			const [ref, level] = entry;
+			const model = catalog?.get(ref);
+			if (model) include(model, level);
+			else selection.set(ref, level);
+			continue;
+		}
+		const pattern = typeof entry === "string" ? entry : entry[0];
 		// Check if pattern contains glob characters
 		if (pattern.includes("*") || pattern.includes("?") || pattern.includes("[")) {
 			// Extract optional thinking level suffix (e.g., "provider/*:high")
@@ -383,34 +411,19 @@ export async function resolveModelScopeWithDiagnostics(
 
 			const exactMatch = findExactModelReferenceMatch(globPattern, availableModels);
 			if (exactMatch) {
-				if (!scopedModels.find((sm) => modelsAreEqual(sm.model, exactMatch))) {
-					scopedModels.push({ model: exactMatch, thinkingLevel });
-				}
+				include(exactMatch, thinkingLevel);
 				continue;
 			}
 
-			// Match against "provider/modelId" format OR just model ID
-			// This allows "*sonnet*" to match without requiring "anthropic/*sonnet*"
-			const matchingModels = availableModels.filter((m) => {
-				const fullId = formatModelRef(m);
-				return minimatch(fullId, globPattern, { nocase: true }) || minimatch(m.id, globPattern, { nocase: true });
-			});
-
-			if (matchingModels.length === 0) {
-				diagnostics.push({
-					type: "warning",
-					code: "no-match",
-					message: `No models match pattern "${pattern}"`,
-					pattern,
-				});
-				continue;
+			// A glob matching an already included model is still a match.
+			const glob = new Minimatch(globPattern, { nocase: true });
+			let matched = false;
+			for (const model of availableModels) {
+				if (!glob.match(formatModelRef(model)) && !glob.match(model.id)) continue;
+				matched = true;
+				include(model, thinkingLevel);
 			}
-
-			for (const model of matchingModels) {
-				if (!scopedModels.find((sm) => modelsAreEqual(sm.model, model))) {
-					scopedModels.push({ model, thinkingLevel });
-				}
-			}
+			if (!matched) unmatched(pattern);
 			continue;
 		}
 
@@ -420,34 +433,11 @@ export async function resolveModelScopeWithDiagnostics(
 			diagnostics.push({ type: "warning", code: "invalid-thinking-level", message: warning, pattern });
 		}
 
-		if (!model) {
-			diagnostics.push({
-				type: "warning",
-				code: "no-match",
-				message: `No models match pattern "${pattern}"`,
-				pattern,
-			});
-			continue;
-		}
-
-		// Avoid duplicates
-		if (!scopedModels.find((sm) => modelsAreEqual(sm.model, model))) {
-			scopedModels.push({ model, thinkingLevel });
-		}
+		if (model) include(model, thinkingLevel);
+		else unmatched(pattern);
 	}
 
-	return { scopedModels, diagnostics };
-}
-
-export async function resolveModelScope(
-	patterns: string[],
-	modelSource: ModelResolverModelSource | ModelAvailabilitySource,
-): Promise<ScopedModel[]> {
-	const { scopedModels, diagnostics } = await resolveModelScopeWithDiagnostics(patterns, modelSource);
-	for (const diagnostic of diagnostics) {
-		console.warn(chalk.yellow(`Warning: ${diagnostic.message}`));
-	}
-	return scopedModels;
+	return { scopedModels, diagnostics, selection };
 }
 
 export interface ResolveCliModelResult {

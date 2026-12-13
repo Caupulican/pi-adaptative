@@ -1,3 +1,4 @@
+import { acceptsReadOnlyProviderInput, readOnlyProviderPayloadHook } from "./history-work.ts";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./providers/cloudflare.ts";
 import { getOpenAICodexAccountId } from "./providers/openai-codex-auth.ts";
 import {
@@ -311,6 +312,7 @@ function watchIdentityHooks(
 				if (original !== account.model || payloadModel(selected) !== original) valid = false;
 				return replacement;
 			});
+		if (acceptsReadOnlyProviderInput(onPayload)) readOnlyProviderPayloadHook(options.onPayload);
 	}
 	if (onAuthRejection) {
 		const codexAccount =

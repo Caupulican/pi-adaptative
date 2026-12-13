@@ -21,11 +21,11 @@ const FOLLOW_UP_EXAMPLE = '{"action":"follow_up","agentId":"<returned agentId>",
 export function delegateCallGuidance(actions: readonly string[]): string {
 	return [
 		actions.includes("start") &&
-			`Start ${START_EXAMPLE}. ${WORKER_BRIEF_GUIDANCE} Scope edits with writePaths. Omit toolNames to inherit available tools. Choose a favorite with ${MODEL_START_EXAMPLE}, or an exact model with "model":{"provider":"<provider>","modelId":"<modelId>"}.`,
+			`Start ${START_EXAMPLE}. ${WORKER_BRIEF_GUIDANCE} Set readPaths to confine reads, writePaths for extra write roots. Omit toolNames to inherit. For a favorite use ${MODEL_START_EXAMPLE}, for an exact model use "model":{"provider":"<provider>","modelId":"<modelId>"}.`,
 		actions.includes("handoff") &&
-			'Transfer the current task and its workspace to a new model with {"action":"handoff","agentId":"<source agentId>","model":"<favorite or provider/modelId>"}. The successor runs in the background. Read progress with status on the source agentId.',
+			'Move task and workspace to a background successor with {"action":"handoff","agentId":"<source agentId>","model":"<favorite or provider/modelId>"}. Check status on the source agentId.',
 		actions.includes("review") &&
-			'Review mutations with {"action":"review","laneId":"<laneId>"} or agentId. Use profileId and brief fields such as note only on start.',
+			'Review changes with {"action":"review","laneId":"<laneId>"} or agentId. Only start takes profileId or brief fields like note.',
 		actions.includes("follow_up") && `Continue ${FOLLOW_UP_EXAMPLE}.`,
 	]
 		.filter(Boolean)

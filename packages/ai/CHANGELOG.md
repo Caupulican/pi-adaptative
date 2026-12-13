@@ -2,8 +2,14 @@
 
 ### Changed
 
+- Codex requests capture their tools once for streaming, continuation and diagnostics. Repeated tool searches reuse the current schema index and refresh it when definitions change.
 - Refreshed the model catalog. OpenRouter and Command Code now share a marker for sign-ins with no expiry so clients can skip date conversion.
 - Storage and message readers can import the shared value checks without loading the provider catalog.
+
+### Fixed
+
+- Replaying a retired tool name in Responses history no longer changes the names accepted for new calls.
+- Tool search and cost estimates now pick up nested schema edits. Payload hooks can edit their own copy of a tool declaration without changing later requests.
 
 ## [0.105.31] - 2026-12-13
 

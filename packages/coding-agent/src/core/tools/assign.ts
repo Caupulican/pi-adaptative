@@ -142,7 +142,7 @@ export function createAssignToolDefinition(delegate: ToolDefinition): ToolDefini
 		label: "Assign",
 		description:
 			"Hand a task to a worker: assign {task, context?, files?, deep?, doneWhen?, outOfScope?}. Workers receive only this brief. Put the slice's exact requirements from the owner in context when the files do not state them. The harness picks the worker's model (the owner's worker profile), tools, write scope (the files you name) and queue slot, and its result arrives as an event, so carry on with other work. Use deep only for a hard problem. Starting several independent tasks in one turn runs them in parallel. Use delegate only to follow up on, wait for or inspect workers.",
-		promptSnippet: `Assign one worker with task, context, files, deep, doneWhen and outOfScope. ${WORKER_BRIEF_GUIDANCE}`,
+		promptSnippet: `Assign one worker. Use deep for hard problems. ${WORKER_BRIEF_GUIDANCE}`,
 		neverDefer: true,
 		parameters: schema,
 		// As for delegate: the refusal view reaches the model as the failure record's evidence.

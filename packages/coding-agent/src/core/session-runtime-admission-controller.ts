@@ -43,7 +43,12 @@ export class SessionRuntimeAdmissionController {
 		void tracked.then(settled, settled);
 	}
 
-	async settleForClose(label: string, pending: Promise<void>, afterTimeout?: () => Promise<void>): Promise<boolean> {
+	async settleForClose(
+		label: string,
+		pending: Promise<void>,
+		afterTimeout?: () => Promise<void>,
+		unsettled?: ReadonlySet<string>,
+	): Promise<boolean> {
 		let settled = true;
 		await settleWithinShutdownBudget(
 			label,
@@ -52,7 +57,8 @@ export class SessionRuntimeAdmissionController {
 			(work) => {
 				settled = false;
 				this.holdBundleUntil(afterTimeout?.() ?? work, label);
-				process.emitWarning(`${label} is still settling after session shutdown`);
+				const detail = unsettled?.size ? ` (${[...unsettled].join(", ")})` : "";
+				process.emitWarning(`${label} is still settling after session shutdown${detail}`);
 			},
 			this.releaseTimers,
 		);
@@ -61,13 +67,16 @@ export class SessionRuntimeAdmissionController {
 
 	/** Bound the producer wait. Once the producers end, track their cleanup to completion. */
 	async finishClose(
-		producers: readonly Promise<void>[],
+		producers: Readonly<Record<string, Promise<void>>>,
 		release: () => void | Promise<void>,
 		label = "session inputs and mutations",
 	): Promise<void> {
-		const cleanup = () => joinShutdownOperations(producers, release);
-		const physical = Promise.allSettled(producers).then(() => undefined);
-		if (await this.settleForClose(label, physical, cleanup)) await cleanup();
+		const unsettled = new Set(Object.keys(producers));
+		const work = Object.entries(producers).map(([name, pending]) => pending.finally(() => unsettled.delete(name)));
+		const outcomes = Promise.allSettled(work);
+		const cleanup = () => joinShutdownOperations(outcomes, release);
+		const physical = outcomes.then(() => undefined);
+		if (await this.settleForClose(label, physical, cleanup, unsettled)) await cleanup();
 	}
 
 	/** Release after the session's shutdown barriers and any physical late work have settled. */

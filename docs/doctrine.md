@@ -422,13 +422,28 @@ at four characters per token. Wave C's aggregate ceiling is 7,105. Same-turn `as
 by group ID, and enriched `wait_many` results require no input schema growth. The public web
 tools add narrowly scoped allowances: `web_search` projects 612 characters (153 tokens), the
 `webfetch` batch, query, and navigation expansion stays within 276 characters (69 tokens), and the two names
-in the delegate worker tool enum pattern add 20 characters (5 tokens). The aggregate ceiling
-is 7,332. The unchanged 4,500-token base subtotal retains the original 73-token `webfetch`
+in the delegate worker tool enum pattern add 20 characters (5 tokens). The historical aggregate
+ceiling is 7,332. The unchanged 4,500-token base subtotal retains the original 73-token `webfetch`
 surface and excludes only the measured web additions. Both web tools require HTTP authority
 on worker lanes. Search and fetch use one public-address admission path for DNS, each redirect
 and each retry. Cache reads are bounded and partitioned by representation and search-provider
 configuration. Owner watches continue to sample current HTTP responses.
-Enforced by: packages/coding-agent/test/tool-schema-budget.test.ts (projects the full root tool surface and checks the delegate, base subtotal, and aggregate budgets)
+
+Use the original `delegate` actions from `b24f6d4db` and the inventory in
+`057f8d0b5^:packages/coding-agent/test/context-composition.test.ts` for those historical
+comparisons. The 875-token delegate limit covers those actions. Account separately for later
+briefs, grants, events, subscriptions, narrowed alternatives and examples. The 4,500-token base
+includes `improvement_loop`, parallel work and argument guidance. System One belongs in the
+aggregate. The historical report counted the first description line and projected schema. Bound
+the additional provider argument lists for `edit`, `write`, `task_steps` and `task_directory`
+at 225 tokens together and include them in all current totals.
+
+Pin the complete default inventory and bound every later tool. At four characters per estimated
+token, the offline root fixture allows 15,900 for all schemas including deferred tools, 8,650
+for resident declarations including `tool_search`, and 9,000 for the first harness request
+including the catalog. Check the actual provider projection against the context report. A
+missing tool or a resident-only tool moved behind search fails the contract.
+Enforced by: packages/coding-agent/test/tool-schema-budget.test.ts (historical subtotals, feature costs, full inventory and actual disclosure)
 
 **Deferred tool schemas remain bound to the model and surface that will execute them.** Any
 request whose final capability-filtered list has at least ten real tools may defer schemas behind
@@ -445,8 +460,12 @@ request against the model that will execute it, so worker routing and quota fall
 and a native surface cannot lend native search to another provider. Search results reference only
 the exact current request's deferred set. `/context` reports the latest accepted native disclosure
 counts, estimated hidden schema tokens, misses, and latency as historical evidence without
-subtracting them from the current request estimate.
-Enforced by: prose only
+subtracting them from the current request estimate. Provider projections isolate their schema
+trees before retaining size estimates or searchable text across requests. A request entering
+Codex shares that snapshot across transports and continuation frames. Mutable SDK declarations
+are measured afresh, including changes nested inside the same schema object. A mutable payload
+hook receives private tool declarations. Read-only projections can reuse the captured schema.
+Enforced by: packages/ai/test/tool-schema-disclosure.test.ts and packages/ai/test/codex-account-models.test.ts (deferred catalog refresh, request snapshots and provider-specific disclosure)
 
 **Equivalent action branches compact only at the provider boundary.** Identical `anyOf` branches
 may share an enum discriminator when every other validation constraint matches. Exclusive unions
@@ -1497,7 +1516,14 @@ Enforced by: packages/coding-agent/src/core/goals/goal-session-controller.ts; pa
 across providers for browsing and search. Favorites and active selections keep their identity.
 Within a generation the rolling name precedes dated snapshots, newest snapshot first.
 Display order leaves saved cycling order, routing eligibility and calibration execution intact.
-Enforced by: packages/coding-agent/src/presentation/model-catalog.ts; packages/coding-agent/test/editor-submit-router.test.ts; packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/list-models-scope.test.ts
+The editor shows the configured cycle positions, including offline entries. It preserves each
+entry's explicit thinking level. An orchestration profile pins cycling independently of the
+router. A CLI or SDK selection supersedes saved settings. Retrying unresolved patterns after
+sign-in never rematches an exact identity by similarity. Only automatic selection tracks future
+catalog additions. An empty explicit selection stays empty, including when all entries are
+unavailable. When routing is enabled, workers may always use the running session model. Only an
+unconfigured empty favorites pool allows arbitrary alternatives.
+Enforced by: packages/coding-agent/src/presentation/model-catalog.ts; packages/coding-agent/test/editor-submit-router.test.ts; packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/list-models-scope.test.ts; packages/coding-agent/test/antigravity-effort-cycle.test.ts; packages/coding-agent/test/auth-check-catalog.test.ts; packages/coding-agent/test/resource-profile-persistence.test.ts
 
 **The chat header counts the choices the switcher can open.** A retired bot remains selectable
 only in its open conversation. Only a current worker in the same conversation and team generation

@@ -1,3 +1,4 @@
+import { acceptsReadOnlyProviderInput } from "../history-work.ts";
 import { clampThinkingLevel } from "../model-capabilities.ts";
 import {
 	assertProviderTransportAuthorized,
@@ -130,12 +131,28 @@ export function getAnthropicCacheControl(
 	};
 }
 
+/** Only tool declarations may still share immutable schema nodes in a mutable request.
+ * Leave history, transport signals and other SDK options alone. */
+function detachPayloadTools(payload: unknown): void {
+	if (!isRecord(payload)) return;
+	const detach = (owner: unknown) => {
+		if (isRecord(owner) && Array.isArray(owner.tools)) owner.tools = structuredClone(owner.tools);
+	};
+	detach(payload);
+	detach(payload.config);
+	detach(payload.params);
+	detach(payload.toolConfig);
+	// Responses Lite preambles and replayed tool searches hold declarations inside the input.
+	if (Array.isArray(payload.input)) for (const item of payload.input) detach(item);
+}
+
 export async function applyProviderPayloadHook<TPayload, TModel extends Pick<Model<Api>, "api" | "provider" | "id">>(
 	payload: TPayload,
 	model: TModel,
 	hook?: (payload: unknown, model: TModel) => unknown | undefined | Promise<unknown | undefined>,
 	capture?: ProviderCachePolicyCapture,
 ): Promise<TPayload> {
+	if (!acceptsReadOnlyProviderInput(hook)) detachPayloadTools(payload);
 	const replacement = await hook?.(payload, model);
 	const selected = replacement === undefined ? payload : (replacement as TPayload);
 	if (capture) recordProviderCachePolicy(capture.message, model, selected, capture);

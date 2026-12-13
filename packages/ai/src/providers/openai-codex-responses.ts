@@ -5,7 +5,7 @@ import type {
 	ResponseInputItem,
 	ResponseStreamEvent,
 } from "openai/resources/responses/responses.js";
-import { canReuseProviderInput, providerInputPrefix, providerMessagePrefix } from "../history-work.ts";
+import { providerInputPrefix, providerMessagePrefix } from "../history-work.ts";
 
 // NEVER convert to top-level runtime imports - breaks browser/Vite builds
 let _os: typeof NodeOs | null = null;
@@ -30,12 +30,7 @@ import {
 	propagateProviderTransportGuard,
 	RequestAuthorityRefusedError,
 } from "../provider-request-guard.ts";
-import {
-	measureToolSchemaDisclosureRequest,
-	planToolSchemaDisclosure,
-	TOOL_SCHEMA_SEARCH_NAME,
-	type ToolSchemaDisclosurePlan,
-} from "../tool-schema-disclosure.ts";
+import { measureToolSchemaDisclosureRequest, type ToolSchemaDisclosurePlan } from "../tool-schema-disclosure.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -70,7 +65,8 @@ import {
 	DEFAULT_OPENAI_CODEX_BASE_URL,
 	requireOpenAICodexAccountId,
 } from "./openai-codex-auth.ts";
-import { groupCodexResponsesLiteTools, withCodexLitePreamble } from "./openai-codex-lite-input.ts";
+import { withCodexLitePreamble } from "./openai-codex-lite-input.ts";
+import { type CodexToolSurface, captureCodexToolSurface, convertCodexTools } from "./openai-codex-tool-surface.ts";
 import {
 	acquireWebSocket,
 	type CachedWebSocketConnection,
@@ -95,14 +91,16 @@ import {
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import {
 	applyOpenAIServiceTierPricing,
+	buildResponsesHistory,
 	buildResponsesInstructions,
-	convertResponsesMessages,
-	convertResponsesTools,
-	createOpenAIResponsesToolNameMap,
-	type OpenAIResponsesStreamOptions,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
-import { buildClampedSimpleOptions, prepareProviderWireSend, requireProviderApiKey } from "./provider-runtime.ts";
+import {
+	applyProviderPayloadHook,
+	buildClampedSimpleOptions,
+	prepareProviderWireSend,
+	requireProviderApiKey,
+} from "./provider-runtime.ts";
 
 // Configuration
 
@@ -397,16 +395,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			wireSent = true;
 		};
 		try {
-			// A tool reload during the request must not change the definitions returned by its search.
-			context = {
-				...context,
-				tools: context.tools?.map((tool) => ({
-					name: tool.name,
-					description: tool.description,
-					parameters: structuredClone(tool.parameters),
-					...(tool.neverDefer === true ? { neverDefer: true } : {}),
-				})),
-			};
+			const toolSurface = captureCodexToolSurface(model, context.tools);
+			context = { ...context, tools: toolSurface.tools };
 			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 			if (options?.reasoningEffort === "persistent" && !supportsPersistentThinking(model)) {
 				throw new Error(`The model catalog does not advertise persistent for ${model.id}.`);
@@ -418,11 +408,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId);
 			const cacheSessionId = affinityId && (clampOpenAIPromptCacheKey(options?.transportSessionId) ?? affinityId);
 			let body: RequestBody | undefined;
-			if (options?.onPayload) {
-				body = buildRequestBody(model, context, options, affinityId);
-				const nextBody = await options.onPayload(body, model);
-				if (nextBody !== undefined) body = nextBody as RequestBody;
-			}
+			const getBody = () => (body ??= buildRequestBody(model, context, toolSurface, options, affinityId));
+			if (options?.onPayload) body = await applyProviderPayloadHook(getBody(), model, options.onPayload);
 			assertProviderTransportAuthorized(options);
 			// Entitlement, handshake routing, and pricing follow the post-hook framing.
 			const framing = body ?? { model: model.id, service_tier: options?.serviceTier };
@@ -445,10 +432,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const routingHint = `model=${framing.model}${
 				framing.service_tier && framing.service_tier !== "default" ? `;tier=${framing.service_tier}` : ""
 			}`;
-			const getBody = (): RequestBody => {
-				if (!body) body = buildRequestBody(model, context, options, affinityId);
-				return body;
-			};
 			const websocketRequestId = affinityId ?? uuidv7();
 			let sseHeaders = buildSSEHeaders(
 				model.headers,
@@ -522,6 +505,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								resolveCodexWebSocketUrl(model.baseUrl),
 								getBody,
 								context,
+								toolSurface,
 								websocketHeaders,
 								output,
 								stream,
@@ -590,7 +574,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					}
 
 					assertSuccessfulTerminalResponse(output);
-					appendToolSearchDiagnostic(output, model, context, requestStartedAt);
+					appendToolSearchDiagnostic(output, model, context, toolSurface.toolSearch, requestStartedAt);
 					stream.push({
 						type: "done",
 						reason: output.stopReason as "stop" | "length" | "toolUse",
@@ -704,11 +688,18 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				startEmitted = true;
 				stream.push({ type: "start", partial: output });
 			}
-			await processStream(response, output, stream, model, context, effectiveOptions);
+			await processStream(
+				parseSSE(response, effectiveOptions?.signal),
+				output,
+				stream,
+				model,
+				toolSurface,
+				effectiveOptions,
+			);
 			markSseSuccess(cacheSessionId);
 
 			assertSuccessfulTerminalResponse(output);
-			appendToolSearchDiagnostic(output, model, context, requestStartedAt);
+			appendToolSearchDiagnostic(output, model, context, toolSurface.toolSearch, requestStartedAt);
 			stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
 			stream.end();
 		} catch (error) {
@@ -762,54 +753,14 @@ export const streamSimpleOpenAICodexResponses: StreamFunction<"openai-codex-resp
 
 // Request Building
 
-/**
- * The deferred-schema plan when this model serves client-executed tool search and enough tools are active. Any other
- * plan reaches this adapter already disclosed by the harness (its search tool is an ordinary function) or eager.
- */
-function planCodexToolSearch(
-	model: Model<"openai-codex-responses">,
-	context: Pick<Context, "tools">,
-): ToolSchemaDisclosurePlan | undefined {
-	if (!context.tools || context.tools.length === 0) return undefined;
-	const plan = planToolSchemaDisclosure(model, context.tools);
-	return plan.mode === "native" ? plan : undefined;
-}
-
-/**
- * Request tools under tool search: the resident tools and the search spec. Deferred tools are left out; a search
- * returns their definitions in a `tool_search_output` item, so this list is the same on every request.
- */
-function convertCodexToolSearchTools(
-	plan: ToolSchemaDisclosurePlan,
-	toolNameMap: ReturnType<typeof createOpenAIResponsesToolNameMap>,
-	lite: boolean,
-): OpenAITool[] {
-	const searchTools: OpenAITool[] = [];
-	const functionTools: OpenAITool[] = [];
-	for (const tool of plan.tools) {
-		if (tool.name === TOOL_SCHEMA_SEARCH_NAME) {
-			searchTools.push({
-				type: "tool_search",
-				execution: "client",
-				description: tool.description,
-				parameters: tool.parameters,
-			});
-		} else if (plan.eagerToolNames.has(tool.name)) {
-			functionTools.push(...convertResponsesTools([tool], { strict: lite ? false : null, toolNameMap }));
-		}
-	}
-	// Responses Lite carries every function in one namespace, next to the search spec.
-	return lite ? [...groupCodexResponsesLiteTools(functionTools), ...searchTools] : [...functionTools, ...searchTools];
-}
-
 /** Records what the tool search saved and how it resolved, the same record the Anthropic adapter writes. */
 function appendToolSearchDiagnostic(
 	output: AssistantMessage,
 	model: Model<"openai-codex-responses">,
 	context: Context,
+	plan: ToolSchemaDisclosurePlan | undefined,
 	startedAt: number,
 ): void {
-	const plan = planCodexToolSearch(model, context);
 	if (!plan) return;
 	appendAssistantMessageDiagnostic(output, {
 		type: "tool_schema_disclosure",
@@ -826,27 +777,20 @@ function appendToolSearchDiagnostic(
 function buildRequestBody(
 	model: Model<"openai-codex-responses">,
 	context: Context,
+	toolSurface: CodexToolSurface,
 	options: OpenAICodexResponsesOptions | undefined,
 	cacheSessionId: string | undefined,
 ): RequestBody {
 	const lite = model.openaiResponsesLite === true;
-	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
-	const toolSearch = planCodexToolSearch(model, context);
-	const reuse = canReuseProviderInput(context.messages, options?.onPayload);
-	const messages = convertResponsesMessages(model, context, CODEX_TOOL_CALL_PROVIDERS, {
+	const { toolNameMap, toolSearch } = toolSurface;
+	const messages = buildResponsesHistory(model, context, CODEX_TOOL_CALL_PROVIDERS, toolNameMap, options?.onPayload, {
 		imageDetail: lite ? null : "auto",
 		includeMessageType: lite,
-		...(reuse ? { reuseAcceptedPrefix: true } : { toolNameMap }),
 		toolSearch,
 	});
 	const configuredInstructions = buildResponsesInstructions(context);
 	const instructions = configuredInstructions || "You are a helpful assistant.";
-	const convertedTools = toolSearch
-		? convertCodexToolSearchTools(toolSearch, toolNameMap, lite)
-		: context.tools && context.tools.length > 0
-			? convertResponsesTools(context.tools, { strict: lite ? false : null, toolNameMap })
-			: [];
-	const tools = lite && !toolSearch ? groupCodexResponsesLiteTools(convertedTools) : convertedTools;
+	const tools = convertCodexTools(toolSurface, lite);
 	const input: ResponseInput = lite
 		? withCodexLitePreamble(messages, [
 				{
@@ -956,38 +900,30 @@ function resolveCodexWebSocketUrl(baseUrl?: string): string {
 
 // Response Processing
 
-async function processStream(
-	response: Response,
+/** Both transports resolve provider events against the declarations captured before the request started. */
+function processStream(
+	events: AsyncIterable<Record<string, unknown>>,
 	output: AssistantMessage,
 	stream: AssistantMessageEventStream,
 	model: Model<"openai-codex-responses">,
-	context: Context,
-	options?: OpenAICodexResponsesOptions,
+	{ toolNameMap, toolSearch }: CodexToolSurface,
+	options: OpenAICodexResponsesOptions | undefined,
+	onStart?: () => void,
 ): Promise<void> {
-	await processResponsesStream(
-		mapCodexEvents(parseSSE(response, options?.signal)),
+	const mapped = mapCodexEvents(events);
+	return processResponsesStream(
+		onStart ? startWebSocketOutputOnFirstEvent(mapped, onStart) : mapped,
 		output,
 		stream,
 		model,
-		codexResponsesStreamOptions(model, context, createOpenAIResponsesToolNameMap(context.tools ?? []), options),
+		{
+			toolNameMap,
+			toolSearch: toolSearch ? { plan: toolSearch, strict: model.openaiResponsesLite ? false : null } : undefined,
+			serviceTier: options?.serviceTier,
+			resolveServiceTier: resolveCodexServiceTier,
+			applyServiceTierPricing: (usage, serviceTier) => applyOpenAIServiceTierPricing(usage, serviceTier, model),
+		},
 	);
-}
-
-/** The stream-processing options both transports share: tool names, the tool-search snapshot plan and tier pricing. */
-function codexResponsesStreamOptions(
-	model: Model<"openai-codex-responses">,
-	context: Context,
-	toolNameMap: ReturnType<typeof createOpenAIResponsesToolNameMap>,
-	options: OpenAICodexResponsesOptions | undefined,
-): OpenAIResponsesStreamOptions {
-	const toolSearch = planCodexToolSearch(model, context);
-	return {
-		toolNameMap,
-		toolSearch: toolSearch ? { plan: toolSearch, strict: model.openaiResponsesLite ? false : null } : undefined,
-		serviceTier: options?.serviceTier,
-		resolveServiceTier: resolveCodexServiceTier,
-		applyServiceTierPricing: (usage, serviceTier) => applyOpenAIServiceTierPricing(usage, serviceTier, model),
-	};
 }
 
 /**
@@ -1721,6 +1657,7 @@ function prepareIncrementalWebSocketRequest(
 	entry: CodexCachedWebSocketConnection,
 	model: Model<"openai-codex-responses">,
 	context: Context,
+	toolSurface: CodexToolSurface,
 	options: OpenAICodexResponsesOptions | undefined,
 ): PreparedWebSocketRequest | undefined {
 	const continuation = entry.continuation;
@@ -1733,7 +1670,7 @@ function prepareIncrementalWebSocketRequest(
 	};
 	const cacheSessionId =
 		options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId);
-	const tailBody = buildRequestBody(model, tailContext, options, cacheSessionId);
+	const tailBody = buildRequestBody(model, tailContext, toolSurface, options, cacheSessionId);
 	if (!requestBodiesMatchExceptInput(tailBody, continuation.requestShape)) return undefined;
 	const tailInput = tailBody.input ?? [];
 	if (tailInput.length < continuation.responseItems.length) return undefined;
@@ -1769,6 +1706,7 @@ async function processWebSocketStream(
 	url: string,
 	getBody: () => RequestBody,
 	context: Context,
+	toolSurface: CodexToolSurface,
 	headers: Headers,
 	output: AssistantMessage,
 	stream: AssistantMessageEventStream,
@@ -1780,7 +1718,7 @@ async function processWebSocketStream(
 	options?: OpenAICodexResponsesOptions,
 	onWireSend?: () => void,
 ): Promise<void> {
-	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
+	const { toolNameMap, toolSearch } = toolSurface;
 	const { socket, entry, reused, release } = await acquireWebSocket<CachedWebSocketContinuationState>(
 		url,
 		headers,
@@ -1794,7 +1732,7 @@ async function processWebSocketStream(
 	// WebSocket continuation still works via connection-scoped previous_response_id state.
 	const prepared =
 		useCachedContext && entry
-			? (prepareIncrementalWebSocketRequest(entry, model, context, options) ??
+			? (prepareIncrementalWebSocketRequest(entry, model, context, toolSurface, options) ??
 				prepareFullWebSocketRequest(entry, getBody()))
 			: {
 					requestBody: getBody(),
@@ -1839,24 +1777,27 @@ async function processWebSocketStream(
 		const frame = JSON.stringify({ type: "response.create", ...wireRequestBody });
 		prepareProviderWireSend(options, onWireSend);
 		socket.send(frame);
-		await processResponsesStream(
-			startWebSocketOutputOnFirstEvent(
-				mapCodexEvents(withCodexRateLimitEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs), output)),
-				onStart,
-			),
+		await processStream(
+			withCodexRateLimitEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs), output),
 			output,
 			stream,
 			model,
-			codexResponsesStreamOptions(model, context, toolNameMap, options),
+			toolSurface,
+			options,
+			onStart,
 		);
 		if (options?.signal?.aborted) {
 			keepConnection = false;
 		} else if (useCachedContext && entry && output.responseId) {
 			// Isolated conversion fabricates missing tool results; only server output belongs in the continuation baseline.
-			const responseItems = convertResponsesMessages(model, { messages: [output] }, CODEX_TOOL_CALL_PROVIDERS, {
+			const responseItems = buildResponsesHistory(
+				model,
+				{ messages: [output] },
+				CODEX_TOOL_CALL_PROVIDERS,
 				toolNameMap,
-				toolSearch: planCodexToolSearch(model, context),
-			}).filter((item) => item.type !== "function_call_output" && item.type !== "tool_search_output");
+				undefined,
+				{ toolSearch },
+			).filter((item) => item.type !== "function_call_output" && item.type !== "tool_search_output");
 			entry.continuation = {
 				requestShape: requestBodyWithoutInput(requestBody),
 				lastResponseId: output.responseId,

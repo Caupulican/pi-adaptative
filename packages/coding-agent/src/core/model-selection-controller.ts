@@ -55,7 +55,7 @@ export interface ModelSelectionControllerDeps {
 	getExtensionRunner(): ExtensionRunner;
 	getAgentDir(): string;
 	/** Scoped models (--models flag), used by the cycle path. */
-	getScopedModels(): ScopedModel[];
+	getScopedModels(): ScopedModel[] | undefined;
 	/** The user-requested active tool set, re-applied when the model's capability class changes. */
 	getRequestedActiveToolNames(): string[] | undefined;
 	getActiveToolNames(): string[];
@@ -229,7 +229,7 @@ export class ModelSelectionController {
 	): Promise<ModelCycleResult | undefined> {
 		const scoped = this.deps.getScopedModels();
 		const registry = this.deps.getModelRegistry();
-		const choices = scoped.length ? scoped.filter(({ model }) => registry.hasConfiguredAuth(model)) : undefined;
+		const choices = scoped?.filter(({ model }) => registry.hasConfiguredAuth(model));
 		const models = choices ? choices.map((entry) => entry.model) : await registry.getAvailable();
 		if (models.length <= 1) return undefined;
 
@@ -289,7 +289,7 @@ export class ModelSelectionController {
 		if (family && model) {
 			const registry = this.deps.getModelRegistry();
 			const scoped = this.deps.getScopedModels();
-			const candidates = scoped.length ? scoped.map((entry) => entry.model) : registry.getAvailable();
+			const candidates = scoped?.map((entry) => entry.model) ?? registry.getAvailable();
 			const variants = candidates.filter(
 				(candidate) => antigravityGeminiEffortFamily(candidate) === family && registry.hasConfiguredAuth(candidate),
 			);

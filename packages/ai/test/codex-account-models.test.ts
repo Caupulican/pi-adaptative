@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { Type } from "typebox";
+import { describe, expect, it, vi } from "vitest";
 import {
 	clampThinkingLevel,
 	getModel,
@@ -16,7 +17,10 @@ import {
 	streamOpenAICodexResponses,
 	streamSimpleOpenAICodexResponses,
 } from "../src/providers/openai-codex-responses.ts";
-import type { Model } from "../src/types.ts";
+import { captureCodexToolSurface, convertCodexTools } from "../src/providers/openai-codex-tool-surface.ts";
+import { createAssistantMessage } from "../src/providers/provider-runtime.ts";
+import * as schemaDisclosure from "../src/tool-schema-disclosure.ts";
+import type { Model, Tool } from "../src/types.ts";
 
 const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account" } };
 const accessToken = `fixture.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fixture`;
@@ -107,4 +111,129 @@ describe("Codex persistent reasoning", () => {
 			{ reasoning: { effort: "low" } },
 		]);
 	});
+});
+
+it("preserves an activated harness catalog when the new model supports native search", () => {
+	const model = getModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const tools: Tool[] = [
+		{ name: "tool_search", description: "Find tools", parameters: Type.Object({}) },
+		...Array.from({ length: 10 }, (_, i) => ({
+			name: `local_${i}`,
+			description: "Local",
+			parameters: Type.Object({}),
+		})),
+		{ name: "large", description: "x".repeat(17_000), parameters: Type.Object({}) },
+	];
+	const native = captureCodexToolSurface(model, tools);
+	expect(convertCodexTools(native, true).map((tool) => tool.type)).toEqual(["namespace", "tool_search"]);
+	const { context } = schemaDisclosure.discloseToolSchemas(
+		{ ...model, compat: { supportsToolSearch: false } },
+		{ messages: [], tools },
+		{ appendActivated: true, forcedToolName: "large" },
+	);
+	const captured = captureCodexToolSurface(model, context.tools);
+	expect(captured.toolSearch).toBeUndefined();
+	const [group] = convertCodexTools(captured, true);
+	expect(group?.type).toBe("namespace");
+	if (group?.type !== "namespace") throw new Error("Expected Lite function declarations");
+	expect(group.tools.map((tool) => tool.name)).toContain("large");
+	expect(convertCodexTools(captured, false).every((tool) => tool.type === "function")).toBe(true);
+});
+
+it("captures one native search surface for payload, returned definitions and diagnostics across a reload", async () => {
+	const model = {
+		...(getModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">),
+		openaiResponsesLite: false,
+	};
+	const parameters = Type.Object({ value: Type.Literal("before") });
+	const needle: Tool = { name: "needle", description: "n".repeat(17_000), parameters };
+	const tools: Tool[] = [
+		{ name: "tool_search", description: "Find tools", parameters: Type.Object({ query: Type.String() }) },
+		{
+			name: "lookup.path",
+			description: "Always available",
+			parameters: Type.Object({ path: Type.String() }),
+			neverDefer: true,
+		},
+		needle,
+		...Array.from({ length: 8 }, (_, index) => ({
+			name: `tool_${index}`,
+			description: "x".repeat(17_000),
+			parameters: Type.Object({}),
+		})),
+	];
+	const item = {
+		type: "tool_search_call",
+		id: "search-item",
+		call_id: "search-call",
+		execution: "client",
+		arguments: { query: "select:needle", maxResults: 1 },
+	};
+	const previous = createAssistantMessage(model, { stopReason: "toolUse" });
+	previous.content.push({ type: "toolCall", id: "past", name: "lookup/path", arguments: {} });
+	const retiredAlias = {
+		type: "function_call",
+		id: "retired",
+		call_id: "alias",
+		name: "lookup_path_2",
+		arguments: "{}",
+	};
+	const events = [
+		{ type: "response.output_item.added", output_index: 0, item },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.output_item.added", output_index: 1, item: retiredAlias },
+		{ type: "response.output_item.done", output_index: 1, item: retiredAlias },
+		{
+			type: "response.completed",
+			response: { id: "response", status: "completed", output: [item, retiredAlias] },
+		},
+	];
+	const planning = vi.spyOn(schemaDisclosure, "planToolSchemaDisclosure");
+	const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+		const body = JSON.parse(String(init?.body));
+		expect(body.tools.map((tool: { type: string; name?: string }) => tool.name ?? tool.type)).toEqual([
+			"lookup_path",
+			"tool_search",
+		]);
+		expect(body.tools[0].parameters.properties.path.description).toBe("Edited by the hook");
+		expect(body.input).toContainEqual(expect.objectContaining({ type: "function_call", name: "lookup_path_2" }));
+		return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+			headers: { "content-type": "text/event-stream" },
+		});
+	});
+	try {
+		const result = await streamOpenAICodexResponses(
+			model,
+			{ messages: [previous], tools },
+			{
+				apiKey: accessToken,
+				transport: "sse",
+				async onPayload(payload) {
+					await Promise.resolve();
+					const body = payload as { tools: { parameters: { properties: { path: { description?: string } } } }[] };
+					body.tools[0]!.parameters.properties.path.description = "Edited by the hook";
+					needle.name = "reloaded";
+					Object.assign(parameters.properties.value, { const: "after" });
+				},
+			},
+		).result();
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: "lookup_path_2" }));
+		const search = result.content.find((block) => block.type === "toolCall");
+		expect(search?.toolSearch?.tools).toEqual([
+			{
+				name: "needle",
+				description: "n".repeat(17_000),
+				parameters: Type.Object({ value: Type.Literal("before") }),
+			},
+		]);
+		expect(result.diagnostics?.some((entry) => entry.type === "tool_schema_disclosure")).toBe(true);
+		expect(planning).toHaveBeenCalledTimes(1);
+		expect(tools[1]?.parameters).not.toHaveProperty("properties.path.description");
+		const snapshot = planning.mock.calls[0]?.[1].find((tool) => tool.name === "lookup.path");
+		expect(snapshot?.parameters).not.toHaveProperty("properties.path.description");
+	} finally {
+		planning.mockRestore();
+		transport.mockRestore();
+	}
 });

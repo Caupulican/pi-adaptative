@@ -184,8 +184,8 @@ export function isModelInRouterPool(pool: RouterCandidatePool, model: Model<Api>
 
 /**
  * Whether a worker may run on `model`. With the router off, any model; with it on, the router's pool, and the model the
- * session itself runs is always usable. A pool with no model in it is a setup nothing was chosen in (no favorites yet), not a
- * ban on every model: it restricts nothing.
+ * session itself runs is always usable. Only the default pool can fall back to unrestricted setup
+ * when no favorites are available. An explicit empty or unmatched scope remains a hard boundary.
  */
 export function workerModelAllocator(source: {
 	getSessionModel(): Model<Api> | undefined;
@@ -195,7 +195,7 @@ export function workerModelAllocator(source: {
 	return (model) => {
 		if (!source.isRouterEnabled() || modelsAreEqual(source.getSessionModel(), model)) return true;
 		const pool = source.getPool();
-		return pool.models.length === 0 || isModelInRouterPool(pool, model);
+		return (!pool.customized && pool.models.length === 0) || isModelInRouterPool(pool, model);
 	};
 }
 

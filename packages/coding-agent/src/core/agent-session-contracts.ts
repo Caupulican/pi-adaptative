@@ -48,6 +48,7 @@ import type { MemoryActivationEvent } from "./memory-controller.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import type { LocalRuntimeDeps } from "./models/local-runtime.ts";
+import type { InitialRouterPool } from "./models/session-model-scope.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import type { OrchestrationProfile } from "./orchestration/contracts.ts";
 import type { SessionBundleLease } from "./orchestration/session-bundle-lifecycle.ts";
@@ -207,10 +208,7 @@ export interface AgentSessionConfig {
 	 * `scopedModels`: an orchestration profile pins cycling to its root model without narrowing the
 	 * pool. Omitted with a `scopedModels` scope present, that scope becomes the pool (`sdk_models`).
 	 */
-	routerPool?: {
-		source: "enabled_models" | "cli_models" | "sdk_models";
-		models: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
-	};
+	routerPool?: InitialRouterPool;
 	resourceLoader: ResourceLoader;
 	/** SDK tools registered outside extensions. */
 	customTools?: ToolDefinition[];

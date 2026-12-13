@@ -127,7 +127,20 @@ function plan(value: string, field: string): string {
 	return text;
 }
 
-const DESCRIPTION = `Wait on your own work without polling: arm a watch on a file, a harness-managed process, a process id, a port, a command, a page, a GitHub Actions run, a pushed commit's CI or a release; the host checks it in code at no model cost and wakes you with the event when it becomes true (once; a condition that already holds when armed is the starting state), or with what it last saw when the deadline passes first. When your work waits on an external job (a CI run, a release or deploy workflow, a long process, a port, a file), arm a watch for it and keep working, talk to the owner or end the turn; never block a turn polling the job (gh run watch, sleep loops). Arming works in any turn, the owner's or one a result, event, goal continuation or wake started, and a wake may arm the next. arm takes watchId, source (a condition: ${WATCH_CONDITION_SHAPES}; or a GitHub source: ${GITHUB_WATCH_SHAPES}), onFire, deadline (at most ${HORIZON_HOURS}h) and optionally purpose, tellOwner (the owner also hears the result on their phone) and forRequirement (the id of the open goal requirement the wait stands for: pass it whenever a requirement is done only once the watched job is, so the goal waits on the watch and you are told to act when it ends). A command runs in your working directory and is admitted as your own shell call would be (a page as your own fetch call), at arming and at every check; its output comes back fenced as untrusted data. A watch fires once and is then done; this session holds at most ${MAX_AGENT_ARMED_WATCHES} live watches. The host arms one by itself on the CI of a commit you push, a run \`gh workflow run\` or a release script starts and a version tag you push, tells the owner its result, and tells you its id; arm no second watch on those. list shows this session's watches, live and recently ended; get reads one; cancel stops a live one, which then wakes nobody. A turn a third party's words or an owner channel opened reaches only the watches armed at its own standing or below. A wake is steered into your running turn, or starts a new turn once yours has ended.`;
+const WAIT_GUIDANCE =
+	"For an external job (CI, release, deploy, process, port or file), arm a watch with a deadline and keep working, talk to the owner or end the turn. Its event wakes you. Never block a turn polling with gh run watch or sleep loops.";
+const DESCRIPTION = [
+	"Wait on your own work through host checks with no model calls.",
+	WAIT_GUIDANCE,
+	`arm needs watchId, source, onFire and deadline (45m, 2h or 1h30m, at most ${HORIZON_HOURS}h). Optional purpose describes the wait and tellOwner sends the result to the owner's phone.`,
+	"Pass forRequirement with the open goal requirement that depends on this wait, so its continuation waits and tells you to act when the watch ends.",
+	`Condition sources are ${WATCH_CONDITION_SHAPES}. GitHub sources are ${GITHUB_WATCH_SHAPES}.`,
+	"Conditions fire once on becoming true after the initial baseline. A deadline wakes you with the last observation.",
+	"Commands run in your working directory, admitted as your shell calls are, and pages as your fetch calls are, both at arming and every check. Output is fenced untrusted data.",
+	`Arm in any turn, including a result, event, goal continuation or wake. A wake may arm the next. At most ${MAX_AGENT_ARMED_WATCHES} watches may be live in this session.`,
+	"The host automatically watches commits you push, runs started by gh workflow run or a release script, and pushed version tags. It gives you the id and tells the owner the result. Arm no second watch for those.",
+	"list shows live and recently ended watches, get reads one, and cancel stops a live one without waking anyone. A caller reaches watches armed at its own authority or below. Wakes steer the running turn or start a new one after it ends.",
+].join(" ");
 
 /** The session's `watch` tool. The port is read at the call, since the session's watch service is built with its store. */
 export function createWatchTool(getPort: () => SessionWatchPort | undefined): ToolDefinition {
@@ -136,9 +149,7 @@ export function createWatchTool(getPort: () => SessionWatchPort | undefined): To
 		label: "Watch",
 		neverDefer: true,
 		description: DESCRIPTION,
-		promptGuidelines: [
-			"When work waits on an external job (a CI run, a release or deploy workflow, a long process, a port, a file), arm a watch with a deadline and keep working or end the turn; you are woken with the event. Never block a turn polling (gh run watch, sleep loops).",
-		],
+		promptGuidelines: [WAIT_GUIDANCE],
 		parameters,
 		async execute(toolCallId, input: WatchArgs, signal) {
 			try {

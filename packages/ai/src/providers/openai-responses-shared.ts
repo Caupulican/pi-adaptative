@@ -220,6 +220,25 @@ export function buildResponsesInstructions(context: Context): string | undefined
 	return context.systemPrompt ? sanitizeSurrogates(context.systemPrompt) : undefined;
 }
 
+/** Only declared tool names may decode a response. Retired tools get aliases for this history pass alone. */
+export function buildResponsesHistory(
+	model: Model<Api>,
+	context: Context,
+	providers: ReadonlySet<string>,
+	toolNameMap: IndexedToolNameMap,
+	onPayload: StreamOptions["onPayload"],
+	format: Omit<ConvertResponsesMessagesOptions, "toolNameMap" | "reuseAcceptedPrefix">,
+): ResponseInput {
+	if (canReuseProviderInput(context.messages, onPayload))
+		return convertResponsesMessages(model, context, providers, { ...format, reuseAcceptedPrefix: true });
+	const declared = toolNameMap.checkpoint;
+	try {
+		return convertResponsesMessages(model, context, providers, { ...format, toolNameMap });
+	} finally {
+		toolNameMap.rewind(declared);
+	}
+}
+
 export function buildResponsesInput(
 	model: Model<Api>,
 	context: Context,
@@ -228,14 +247,7 @@ export function buildResponsesInput(
 	requestFormat?: ConvertResponsesMessagesOptions["requestFormat"],
 ) {
 	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
-	const declared = toolNameMap.checkpoint;
-	const reusable = canReuseProviderInput(context.messages, options?.onPayload);
-	const input = convertResponsesMessages(model, context, providers, {
-		requestFormat,
-		...(reusable ? { reuseAcceptedPrefix: true } : { toolNameMap }),
-	});
-	// History can allocate aliases for retired tools. Only declared names may decode the response.
-	toolNameMap.rewind(declared);
+	const input = buildResponsesHistory(model, context, providers, toolNameMap, options?.onPayload, { requestFormat });
 	const instructions = requestFormat === "xai-cli" ? undefined : buildResponsesInstructions(context);
 	return {
 		toolNameMap,
