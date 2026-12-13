@@ -1,46 +1,48 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { assertWindowsCurrentUserOnly, parseWindowsAclEntries } from "../src/core/util/windows-user-acl.ts";
+import { assertWindowsCurrentUserOnly, restrictWindowsToCurrentUser } from "../src/core/util/windows-user-acl.ts";
 
-const { realpath, icacls } = vi.hoisted(() => ({ realpath: vi.fn(), icacls: vi.fn() }));
-vi.mock("node:fs", async (load) => ({
-	...(await load<typeof import("node:fs")>()),
-	realpathSync: { native: realpath },
-}));
+const native = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (load) => ({
 	...(await load<typeof import("node:child_process")>()),
-	spawnSync: icacls,
-}));
-vi.mock("node:os", async (load) => ({
-	...(await load<typeof import("node:os")>()),
-	userInfo: () => ({ username: "fixture" }),
+	spawnSync: native,
 }));
 
-const shortName = "C:\\Users\\FIXTUR~1\\AppData\\Local\\Temp\\private data";
-const longName = "C:\\Users\\fixture admin\\AppData\\Local\\Temp\\private data";
+const target = "C:\\Users\\FIXTUR~1\\AppData\\Local\\Temp\\private [O'Brien] ü";
+const account = "S-1-5-21-123-456-789-1001";
+const other = "S-1-5-21-900-800-700-1001";
+const grant = `AccessAllowed ${account}`;
+afterEach(() => vi.resetAllMocks());
 
-afterEach(() => {
-	vi.unstubAllEnvs();
-	vi.resetAllMocks();
-});
+it.each(["check", "file", "directory"])(
+	"passes literal paths separately and verifies a %s operation by SID",
+	(mode) => {
+		native.mockReturnValue({ status: 0, stdout: [account, grant, `AccessDenied ${other}`].join("\r\n") });
+		if (mode === "check") assertWindowsCurrentUserOnly(target);
+		else restrictWindowsToCurrentUser(target, mode === "directory");
+		expect(native).toHaveBeenCalledTimes(1);
+		const [, args, options] = native.mock.calls[0]!;
+		expect(args.join(" ")).not.toContain(target);
+		expect(options.env).toMatchObject({ PI_ACL_MODE: mode, PI_ACL_TARGET: target });
+	},
+);
 
-it("uses the long form for both the ACL lookup and the echoed path, including spaces and case differences", () => {
-	vi.stubEnv("USERDOMAIN", "HOST");
-	realpath.mockReturnValue(longName);
-	icacls.mockReturnValue({ status: 0, stdout: `${longName.toUpperCase()} HOST\\fixture:(OI)(CI)(F)\r\n` });
-	assertWindowsCurrentUserOnly(shortName);
-	expect(realpath).toHaveBeenCalledWith(shortName);
-	expect(icacls).toHaveBeenCalledWith(expect.any(String), [longName], expect.anything());
-});
+it.each([`AccessAllowed ${other}`, "AccessAllowed S-1-5-32-545", `Unknown ${account}`, "unreadable"])(
+	"refuses a foreign or unsupported access entry alongside the current account (%s)",
+	(entry) => {
+		native.mockReturnValue({ status: 0, stdout: [account, grant, entry].join("\r\n") });
+		expect(() => assertWindowsCurrentUserOnly(target)).toThrow("another principal");
+	},
+);
 
-it.each(["HOST\\other", "OTHER\\fixture", "BUILTIN\\Users"])("continues to refuse access for %s", (principal) => {
-	vi.stubEnv("USERDOMAIN", "HOST");
-	realpath.mockReturnValue(longName);
-	icacls.mockReturnValue({ status: 0, stdout: `${longName} HOST\\fixture:(F)\r\n    ${principal}:(I)(RX)\r\n` });
-	expect(() => assertWindowsCurrentUserOnly(shortName)).toThrow("another principal");
-});
+it.each(["", account, `${account}\nAccessDenied ${account}`, "unknown\nAccessAllowed unknown"])(
+	"requires an explicit, readable current-account grant (%s)",
+	(stdout) => {
+		native.mockReturnValue({ status: 0, stdout });
+		expect(() => assertWindowsCurrentUserOnly(target)).toThrow("No current-account grant");
+	},
+);
 
-it("keeps unrecognized entries from disappearing behind a valid owner grant", () => {
-	expect(() => parseWindowsAclEntries(`${longName} HOST\\fixture:(F)\n    unexpected:(??? )`, longName)).toThrow(
-		"unknown rights",
-	);
+it("rejects failed verification even if partial output includes a grant", () => {
+	native.mockReturnValue({ status: 1, stdout: `${account}\n${grant}` });
+	expect(() => restrictWindowsToCurrentUser(target, true)).toThrow("could not check");
 });

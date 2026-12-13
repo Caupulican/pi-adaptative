@@ -1,80 +1,65 @@
-/**
- * Checks and applies current-user-only Windows access control on private paths by parsing icacls output into ACL entries.
- */
+/** Private Windows state is granted to the process token's SID and verified against the actual access rules. */
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { userInfo } from "node:os";
 import { join } from "node:path";
 
-/**
- * Windows access control for private files: a path is private when every ACL entry names the current user. icacls
- * prints principal names in the system language, but the rights codes such as
- * (F), (OI) and (I) are language-neutral. A short path can be echoed in its long form. The current user is matched by account
- * name and by DOMAIN\name, so a localized system never changes which entries count as the user's.
- */
-const ICACLS = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
-const ICACLS_TIMEOUT_MS = 5000;
-const RIGHTS_GROUPS = /^(?:\([A-Za-z,]+\))+$/;
+const POWERSHELL = join(
+	process.env.SystemRoot ?? "C:\\Windows",
+	"System32",
+	"WindowsPowerShell",
+	"v1.0",
+	"powershell.exe",
+);
 
-export interface WindowsAclEntry {
-	principal: string;
-	rights: string;
-}
+// Windows PowerShell exposes the native .NET security descriptor APIs. Keep the script constant and the
+// literal path out of the command line. One process applies a protected grant and reads it back by SID.
+const ACCESS_RULES = [
+	"$ErrorActionPreference = 'Stop'",
+	"$path = $env:PI_ACL_TARGET",
+	"$mode = $env:PI_ACL_MODE",
+	"$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User",
+	"$attributes = [IO.File]::GetAttributes($path)",
+	"if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid private path' }",
+	"$directory = [bool]($attributes -band [IO.FileAttributes]::Directory)",
+	"if ($mode -ne 'check') {",
+	"  if ($directory -ne ($mode -eq 'directory')) { throw 'Wrong private path kind' }",
+	"  $acl = if ($directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }",
+	"  $inherit = if ($directory) { 'ContainerInherit, ObjectInherit' } else { 'None' }",
+	"  $acl.SetAccessRuleProtection($true, $false)",
+	"  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inherit, 'None', 'Allow'))",
+	"  if ($directory) { [IO.Directory]::SetAccessControl($path, $acl) } else { [IO.File]::SetAccessControl($path, $acl) }",
+	"}",
+	"$acl = if ($directory) { [IO.Directory]::GetAccessControl($path) } else { [IO.File]::GetAccessControl($path) }",
+	"$descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)",
+	"$sid.Value",
+	"foreach ($entry in $descriptor.DiscretionaryAcl) {",
+	"  [string]$entry.AceType + ' ' + $entry.SecurityIdentifier.Value",
+	"}",
+].join("\n");
 
-function currentAccount(): { name: string; qualified: string } {
-	const name = userInfo().username;
-	const domain = process.env.USERDOMAIN;
-	return { name, qualified: domain ? `${domain}\\${name}` : name };
-}
-
-function runIcacls(args: readonly string[]): string {
-	// Windows-1252 bytes, as icacls writes them to a pipe on this host (an account name with accents keeps its letters).
-	const result = spawnSync(ICACLS, [...args], {
-		encoding: "latin1",
-		timeout: ICACLS_TIMEOUT_MS,
+function enforcePrivateAccess(path: string, mode: "check" | "file" | "directory"): void {
+	const result = spawnSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ACCESS_RULES], {
+		encoding: "utf8",
+		env: { ...process.env, PI_ACL_TARGET: path, PI_ACL_MODE: mode },
+		timeout: 5000,
 		windowsHide: true,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	if (result.error) throw new Error(`icacls could not run (${result.error.message}).`);
-	if (result.status !== 0) throw new Error(`icacls exited with status ${result.status}.`);
-	return result.stdout;
-}
-
-/** Entries of `icacls <path>` output; lines that carry no entry (the summary, blank lines) are skipped. */
-export function parseWindowsAclEntries(output: string, path: string): WindowsAclEntry[] {
-	const entries: WindowsAclEntry[] = [];
-	const prefix = path.toLowerCase();
-	for (const raw of output.split(/\r?\n/)) {
-		let line = raw.trim();
-		if (line.slice(0, path.length).toLowerCase() === prefix && /\s/.test(line.charAt(path.length)))
-			line = line.slice(path.length).trim();
-		const separator = line.indexOf(":(");
-		if (separator <= 0) continue;
-		const principal = line.slice(0, separator);
-		const rights = line.slice(separator + 1);
-		if (!RIGHTS_GROUPS.test(rights)) throw new Error(`The access list of ${path} has unknown rights.`);
-		entries.push({ principal, rights });
+	if (result.error || result.status !== 0) throw new Error(`Windows could not check private access to ${path}.`);
+	const [user, ...entries] = result.stdout.trim().split(/\r?\n/);
+	if (!user || !/^S-\d+(?:-\d+)+$/.test(user) || !entries.includes(`AccessAllowed ${user}`))
+		throw new Error(`No current-account grant could be verified for ${path}.`);
+	for (const entry of entries) {
+		if (/^AccessDenied S-\d+(?:-\d+)+$/.test(entry)) continue;
+		if (entry !== `AccessAllowed ${user}`) throw new Error(`${path} grants access to another principal.`);
 	}
-	return entries;
 }
 
-/** Refuses unless every entry of the path names the current account. An unreadable ACL is refused, never assumed. */
+/** Existing paths are checked without changing their access list. */
 export function assertWindowsCurrentUserOnly(path: string): void {
-	const canonical = realpathSync.native(path);
-	const entries = parseWindowsAclEntries(runIcacls([canonical]), canonical);
-	if (entries.length === 0) throw new Error(`The access list of ${path} could not be read.`);
-	const account = currentAccount();
-	const foreign = entries.filter((entry) => {
-		const principal = entry.principal.toLowerCase();
-		const own = principal === account.name.toLowerCase() || principal === account.qualified.toLowerCase();
-		return !own && !entry.rights.includes("(DENY)");
-	});
-	if (foreign.length > 0) throw new Error(`${path} grants access to another principal.`);
+	enforcePrivateAccess(path, "check");
 }
 
-/** Drops inherited entries and grants only the current account; children created afterwards inherit that grant. */
+/** Set a protected grant. Newly created children of a private directory inherit that grant. */
 export function restrictWindowsToCurrentUser(path: string, directory: boolean): void {
-	const grant = `${currentAccount().qualified}:${directory ? "(OI)(CI)F" : "F"}`;
-	runIcacls([path, "/inheritance:r", "/grant:r", grant]);
-	assertWindowsCurrentUserOnly(path);
+	enforcePrivateAccess(path, directory ? "directory" : "file");
 }

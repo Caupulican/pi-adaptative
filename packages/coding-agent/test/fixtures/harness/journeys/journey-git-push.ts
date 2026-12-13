@@ -36,7 +36,9 @@ export function mainPushWitness(world: HarnessWorld) {
 				reason,
 			).toEqual(NATIVE_PLATFORM_SHELL_BY_DEFAULT ? Array.from({ length: count }, () => PUSH_ARGS) : []);
 			for (const call of gitPushes()) {
-				expect(call.file, reason).toBe(world.git.executable);
+				// The Git filter spawns the PATH command directly. The installed absolute path is used by shell discovery.
+				expect(call.operation, reason).toBe("spawn");
+				expect(call.file, reason).toBe("git");
 				expect(call.cwd, reason).toBe(HARNESS_PROJECT_CWD);
 			}
 		},

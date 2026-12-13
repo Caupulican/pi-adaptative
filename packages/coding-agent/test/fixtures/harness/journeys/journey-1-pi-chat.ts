@@ -25,7 +25,7 @@ import { entryTurnOrigin } from "../../../../src/core/turn-origin.ts";
 import { assertWindowsCurrentUserOnly } from "../../../../src/core/util/windows-user-acl.ts";
 import { parentInputOriginalDetails } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
-import { calls, createBarrier } from "../scripted-provider.ts";
+import { calls, createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { MAIN_PUSH_COMMAND, mainPushWitness } from "./journey-git-push.ts";
 import { latestBatchResults } from "./shared.ts";
@@ -559,7 +559,10 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	const ownerRunLive = createBarrier();
 	const peerQueued = createBarrier();
 	const peerAside = "a peer aside during the owner's run";
-	const ownerAnswered = createBarrier();
+	// Capture requests synchronously. An assertion in a provider callback would leave the step pending
+	// and hide the actual failure behind the deadline for the next request.
+	const ownerAnswered = Promise.withResolvers<ScriptedRequest>();
+	const asideRun = Promise.withResolvers<ScriptedRequest>();
 	world.provider.enqueue(
 		"root",
 		{
@@ -572,26 +575,13 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		},
 		{
 			name: "pi-chat-owner-push-answer",
-			check: (request) => {
-				const seen = JSON.stringify(request.context.messages);
-				expect(JSON.stringify(request.context.messages.slice(-1)), "the owner's run is not held").not.toContain(
-					"Prepared, not run",
-				);
-				expect(seen, "the peer's message never joins the owner's run").not.toContain(peerAside);
-				ownerAnswered.release();
-			},
+			check: ownerAnswered.resolve,
 			reply: { content: [{ type: "text", text: "Pushed." }] },
 		},
 	);
-	const asideRun = createBarrier();
 	world.provider.enqueue("root", {
 		name: "pi-chat-peer-aside-answer",
-		check: (request) => {
-			expect(JSON.stringify(request.context.messages), "the queued message opens its own run").toContain(peerAside);
-			pushes.expectReached("pi-chat-owner-push", "the owner’s push completes before the peer’s queued run");
-			pushes.expectCount(1, "only the owner’s run sends a push");
-			asideRun.release();
-		},
+		check: asideRun.resolve,
 		reply: { content: [{ type: "text", text: "Noted." }] },
 	});
 	const ownerTurn = sessionC.prompt("Push main.");
@@ -607,9 +597,22 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		"a peer message during the owner's run is queued",
 	);
 	peerQueued.release();
-	await withDeadline(trace, "C's owner turn", ownerTurn);
-	await withDeadline(trace, "C's owner run pushes", ownerAnswered.promise);
-	await withDeadline(trace, "the queued peer message opens its own run", asideRun.promise);
+	const [, ownerRequest] = await withDeadline(
+		trace,
+		"C's owner turn and push answer",
+		Promise.all([ownerTurn, ownerAnswered.promise]),
+	);
+	expect(JSON.stringify(ownerRequest.context.messages.slice(-1)), "the owner's run is not held").not.toContain(
+		"Prepared, not run",
+	);
+	expect(
+		JSON.stringify(ownerRequest.context.messages),
+		"the peer's message never joins the owner's run",
+	).not.toContain(peerAside);
+	const aside = await withDeadline(trace, "the queued peer message opens its own run", asideRun.promise);
+	expect(JSON.stringify(aside.context.messages), "the queued message opens its own run").toContain(peerAside);
+	pushes.expectReached("pi-chat-owner-push", "the owner's push completes before the peer's queued run");
+	pushes.expectCount(1, "only the owner's run sends a push");
 	await sessionC.agent.waitForIdle();
 	pushes.expectReached("pi-chat-owner-push", "the owner’s run reaches the push boundary");
 	pushes.expectCount(1, "the owner’s run sends one push");

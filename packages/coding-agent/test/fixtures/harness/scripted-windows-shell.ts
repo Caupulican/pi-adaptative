@@ -763,7 +763,7 @@ export class ScriptedWindowsShellProcesses {
 	readonly unscripted: string[] = [];
 	readonly spawns: WindowsShellSpawnRecord[] = [];
 	readonly floorRequests: Array<{ pid: number; command: string; outcome: string }> = [];
-	/** Declared real-shaped answers for the lookups the native owners issue (Git discovery, taskkill, icacls, reg). */
+	/** Declared real-shaped answers for the lookups the native owners issue (Git discovery, taskkill, private ACLs, reg). */
 	readonly lookups: Array<{ readonly command: string; readonly arguments: readonly string[] }> = [];
 	private readonly io: Pick<
 		VirtualFileSystem,
@@ -911,7 +911,8 @@ export class ScriptedWindowsShellProcesses {
 			process.platform === "win32" ? candidate.toLowerCase() === file.toLowerCase() : candidate === file;
 		if (operation === "spawnSync") {
 			if (sameFile(system32("taskkill.exe")) && argumentsList.length === 4) return this.taskkill(argumentsList);
-			if (sameFile(system32("icacls.exe"))) return this.icacls(argumentsList);
+			if (sameFile(system32(join("WindowsPowerShell", "v1.0", "powershell.exe"))))
+				return this.privateAccess(argumentsList, options);
 			if (file === "where" && isDeepStrictEqual(argumentsList, ["git.exe"])) return this.whereGit();
 		}
 		if (operation === "execFile" && sameFile(system32("reg.exe"))) {
@@ -1109,55 +1110,39 @@ export class ScriptedWindowsShellProcesses {
 		};
 	}
 
-	/**
-	 * Windows private-path ACL operations (`windows-user-acl.ts`) over the world's virtual filesystem: `/inheritance:r /grant:r`
-	 * records an explicit current-user grant on the virtual file node. Inherited grants follow the same node through
-	 * an atomic staging rename, and an unrelated replacement never receives the old destination's grant.
-	 */
-	private icacls(argv: readonly unknown[]): WindowsShellProcessResult {
-		const notFound = (target: string): WindowsShellProcessResult => {
-			const stderr = `${target}: The system cannot find the file specified.\r\n`;
-			return {
-				handled: true,
-				value: { pid: 0, output: [null, "", stderr], stdout: "", stderr, status: 2, signal: null },
-			};
-		};
+	/** Model native access rules on the virtual node, including inheritance and staging renames. */
+	private privateAccess(argv: readonly unknown[], options: unknown): WindowsShellProcessResult {
+		const target = environmentValue(options, "PI_ACL_TARGET");
+		const mode = environmentValue(options, "PI_ACL_MODE");
 		if (
-			argv.length === 4 &&
-			typeof argv[0] === "string" &&
-			argv[1] === "/inheritance:r" &&
-			argv[2] === "/grant:r" &&
-			typeof argv[3] === "string"
-		) {
-			const targetPath = argv[0];
-			const parsed = /^([^:]+):((?:\([A-Za-z,]+\))*)(\([A-Za-z,]+\)|[A-Za-z,]+)$/u.exec(argv[3]);
-			if (!parsed) return undefined;
-			this.lookups.push({ command: "icacls", arguments: argv.map(String) });
-			if (!this.io.existsSync(targetPath)) return notFound(targetPath);
-			const perm = parsed[3]!.startsWith("(") ? parsed[3]! : `(${parsed[3]!})`;
-			this.io.setWindowsAcl(targetPath, { principal: parsed[1]!, flags: parsed[2]!, perm });
-			const stdout = `processed file: ${targetPath}\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
-			return {
-				handled: true,
-				value: { pid: 0, output: [null, stdout, ""], stdout, stderr: "", status: 0, signal: null },
-			};
+			!target ||
+			!mode ||
+			!["check", "file", "directory"].includes(mode) ||
+			argv.length !== 5 ||
+			!isDeepStrictEqual(argv.slice(0, 4), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]) ||
+			typeof argv[4] !== "string" ||
+			!argv[4].includes("WindowsIdentity]::GetCurrent().User") ||
+			!argv[4].includes("DiscretionaryAcl")
+		)
+			return undefined;
+		this.lookups.push({ command: "private-access", arguments: [mode, target] });
+		const user = "S-1-5-21-1100-2200-3300-1001";
+		const status = this.io.existsSync(target) ? 0 : 1;
+		let stdout = "";
+		if (status === 0) {
+			if (mode !== "check")
+				this.io.setWindowsAcl(target, {
+					principal: user,
+					flags: mode === "directory" ? "(OI)(CI)" : "",
+					perm: "(F)",
+				});
+			const entry = this.io.readWindowsAcl(target);
+			const sid = entry.principal === user ? user : "S-1-5-32-545";
+			stdout = `${user}\r\nAccessAllowed ${sid}\r\n`;
 		}
-		if (argv.length === 1 && typeof argv[0] === "string") {
-			const targetPath = argv[0];
-			this.lookups.push({ command: "icacls", arguments: [targetPath] });
-			if (!this.io.existsSync(targetPath)) return notFound(targetPath);
-			const acl = this.io.readWindowsAcl(targetPath);
-			const aclEntry = `${acl.principal}:${acl.inherited ? "(I)" : ""}${acl.flags}${acl.perm}`;
-			const stdout = `${targetPath} ${aclEntry}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
-			return {
-				handled: true,
-				value: { pid: 0, output: [null, stdout, ""], stdout, stderr: "", status: 0, signal: null },
-			};
-		}
-		return undefined;
+		return { handled: true, value: { pid: 0, output: [null, stdout, ""], stdout, stderr: "", status, signal: null } };
 	}
 
-	/** Windows host-identity lookup (`warmHostIdentity` in `host-identity.ts`): answers the exact `MachineGuid` registry query. */
 	private regQueryMachineGuid(argv: readonly unknown[], callback: unknown): WindowsShellProcessResult {
 		const expected = ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"] as const;
 		if (!isDeepStrictEqual(argv, [...expected]) || typeof callback !== "function") return undefined;
