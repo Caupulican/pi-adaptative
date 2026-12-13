@@ -22,7 +22,7 @@ import type { BotSessionHost, BotSessionState } from "./bot-session-host.ts";
 /** What the roster reads from the coordinator. */
 export interface BotRosterHost {
 	store(): PersistentBotTeamStore;
-	bindings(): Pick<BotRuntimeBindings, "revision" | "generationContext" | "alias">;
+	bindings(): Pick<BotRuntimeBindings, "revision" | "alias">;
 	isDelegateToolActive(): boolean;
 	hasWorkerState(): boolean;
 	listWorkerAgents(): WorkerAgentView[];
@@ -55,11 +55,22 @@ function withOwnSession(view: PersistentBotView, host: BotRosterHost): Persisten
 	return { ...projected, ...(watchCount > 0 ? { watchCount } : {}), ...(goal ? { goal } : {}) };
 }
 
+/** A retired bot stays selectable only while its own conversation is open. */
+export function isChatBot(view: PersistentBotView, openBotId?: string): boolean {
+	return view.state !== "retired" || view.agentId === openBotId;
+}
+
+interface RosterSnapshot {
+	defaultModelRef: string;
+	delegateActive: boolean;
+	bindings: object;
+	views: PersistentBotView[];
+	chatCount: number;
+}
+
 export class BotRoster {
 	private readonly host: BotRosterHost;
-	private cached:
-		| { defaultModelRef: string; delegateActive: boolean; bindings: object; views: PersistentBotView[] }
-		| undefined;
+	private cached: RosterSnapshot | undefined;
 
 	constructor(host: BotRosterHost) {
 		this.host = host;
@@ -72,27 +83,38 @@ export class BotRoster {
 
 	/** The roster of every bot, or, with `teamId`, of the group's members in that group's conversations. */
 	list(defaultModelRef: string, teamId?: string): PersistentBotView[] {
+		const { views } = this.snapshot(defaultModelRef, teamId);
+		return teamId ? views : [...views];
+	}
+
+	/** The root chat switcher uses the count from the same projection as the picker. */
+	chatCount(defaultModelRef: string): number {
+		return this.snapshot(defaultModelRef).chatCount;
+	}
+
+	private snapshot(defaultModelRef: string, teamId?: string): RosterSnapshot {
 		const delegateActive = this.host.isDelegateToolActive();
 		const bindings = this.host.bindings();
 		const revision = bindings.revision();
 		const cached = teamId ? undefined : this.cached;
-		const store = this.host.store();
-		const team = teamId ? store.getTeam(teamId) : undefined;
-		const inContext = (runtime: string) => {
-			const context = bindings.generationContext(runtime);
-			return (
-				context.teamId === teamId &&
-				(!teamId || context.teamIncarnationId === (team ? teamIncarnation(team) : undefined))
-			);
-		};
 		if (
 			cached &&
 			cached.defaultModelRef === defaultModelRef &&
 			cached.delegateActive === delegateActive &&
 			cached.bindings === revision
-		) {
-			return [...cached.views];
-		}
+		)
+			return cached;
+		const store = this.host.store();
+		const team = teamId ? store.getTeam(teamId) : undefined;
+		const scope = { teamId, teamIncarnationId: team && teamIncarnation(team) };
+		const scoped = <T extends WorkerAgentView | LaneRecord>(rows: readonly T[], runtime: (row: T) => string) => {
+			const matches: T[] = [];
+			for (const row of rows) {
+				const agentId = bindings.alias(runtime(row), scope);
+				if (agentId) matches.push({ ...row, agentId });
+			}
+			return matches;
+		};
 		let liveAgents: WorkerAgentView[] = [];
 		if (this.host.hasWorkerState() && delegateActive) {
 			try {
@@ -102,31 +124,28 @@ export class BotRoster {
 			}
 		}
 		const projected = store.projectBotViews(
-			liveAgents
-				.filter((agent) => inContext(agent.agentId))
-				.flatMap((agent) => {
-					const alias = bindings.alias(agent.agentId);
-					return alias ? [{ ...agent, agentId: alias }] : [];
-				}),
-			this.host
-				.laneRecords()
-				.filter((record) => inContext(record.agentId ?? record.laneId))
-				.flatMap((record) => {
-					const alias = bindings.alias(record.agentId ?? record.laneId);
-					return alias ? [{ ...record, agentId: alias }] : [];
-				}),
+			scoped(liveAgents, (agent) => agent.agentId),
+			scoped(this.host.laneRecords(), (record) => record.agentId ?? record.laneId),
 			defaultModelRef,
 			teamId === undefined,
 		);
-		// A machine joined over the link speaks from facts; a local bot's state comes from its lanes and its own session.
-		const views = projected.map((view) =>
-			view.remote && view.state !== "retired"
-				? { ...view, ...this.host.remoteWords(view.agentId) }
-				: teamId === undefined
-					? withOwnSession(view, this.host)
-					: view,
-		);
-		if (!teamId) this.cached = { defaultModelRef, delegateActive, bindings: revision, views };
-		return teamId ? views.filter((view) => team?.memberAgentIds.includes(view.agentId)) : [...views];
+		const members = teamId ? new Set(team?.memberAgentIds) : undefined;
+		const views: PersistentBotView[] = [];
+		let chatCount = 0;
+		for (const view of projected) {
+			if (members && !members.has(view.agentId)) continue;
+			// Remote machines report their own state. Local session state applies only to direct chats.
+			const bot =
+				view.remote && view.state !== "retired"
+					? { ...view, ...this.host.remoteWords(view.agentId) }
+					: teamId === undefined
+						? withOwnSession(view, this.host)
+						: view;
+			if (isChatBot(bot)) chatCount++;
+			views.push(bot);
+		}
+		const snapshot = { defaultModelRef, delegateActive, bindings: revision, views, chatCount };
+		if (!teamId) this.cached = snapshot;
+		return snapshot;
 	}
 }

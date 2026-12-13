@@ -107,14 +107,7 @@ export function isEligibleAgentModel(
  * Strip provider/gateway prefixes, tags, effort presets, and date snapshots so version and family extraction see the
  * canonical model name regardless of gateway wrapper format.
  */
-function canonicalModelLeaf(modelId: string): {
-	readonly leaf: string;
-	readonly withoutEffort: string;
-	readonly withoutDate: string;
-	readonly isAlias: boolean;
-	readonly isLatestAlias: boolean;
-	readonly isPreview: boolean;
-} {
+export function parseModelVersionTuple(modelId: string) {
 	const rawLower = modelId.trim().toLowerCase();
 	const lastSlash = rawLower.lastIndexOf("/");
 	let leaf = lastSlash >= 0 ? rawLower.slice(lastSlash + 1) : rawLower;
@@ -124,18 +117,9 @@ function canonicalModelLeaf(modelId: string): {
 	const colonIndex = leaf.indexOf(":");
 	if (colonIndex > 0) leaf = leaf.slice(0, colonIndex);
 	const withoutEffort = leaf.replace(EFFORT_SUFFIX_PATTERN, "");
-	const hasDate = TRAILING_DATE_PATTERN.test(withoutEffort);
-	const withoutDate = hasDate ? withoutEffort.replace(TRAILING_DATE_PATTERN, "") : withoutEffort;
-	const isLatestAlias = withoutDate === "latest" || withoutDate.endsWith("-latest");
-	const isPreview = PREVIEW_MODEL_PATTERN.test(withoutDate);
-	return {
-		leaf,
-		withoutEffort,
-		withoutDate,
-		isAlias: isLatestAlias || !hasDate,
-		isLatestAlias,
-		isPreview,
-	};
+	const date = TRAILING_DATE_PATTERN.exec(withoutEffort);
+	const withoutDate = date ? withoutEffort.slice(0, date.index) : withoutEffort;
+	return { withoutDate, snapshot: date?.[0].slice(1), ...generationTuple(withoutDate) };
 }
 
 function modelLineageOf(leaf: string): string {
@@ -167,11 +151,10 @@ function modelLineageOf(leaf: string): string {
  * Parse a semantic generation tuple `[major, minor, patch]` from a canonical model id without mistaking parameter
  * sizes (`120b`, `27b`, `256k`) or date stamps (`20251001`, `1017`) for version numbers.
  */
-export function parseModelVersionTuple(modelId: string): {
+function generationTuple(withoutDate: string): {
 	readonly hasVersion: boolean;
 	readonly version: ModelVersion;
 } {
-	const { withoutDate } = canonicalModelLeaf(modelId);
 	// Normalize Bedrock `-v1` wrapper suffix only when another version precedes it (e.g. `claude-opus-4-6-v1`).
 	const stripped = withoutDate.replace(/-v\d+$/, (match, offset) =>
 		/\d/.test(withoutDate.slice(0, offset)) ? "" : match,
@@ -274,9 +257,9 @@ function parseFeatures<T extends LatestModelCandidate>(
 	tier: LatestModelTier,
 	preferredEffort?: OrchestrationThinkingLevel,
 ): ParsedModelFeatures<T> {
-	const { withoutDate, isAlias, isLatestAlias, isPreview } = canonicalModelLeaf(model.id);
+	const { withoutDate, snapshot, hasVersion, version } = parseModelVersionTuple(model.id);
 	const lineage = modelLineageOf(withoutDate);
-	const { hasVersion, version } = parseModelVersionTuple(model.id);
+	const isLatestAlias = withoutDate === "latest" || withoutDate.endsWith("-latest");
 	const input = Number.isFinite(model.cost?.input) ? (model.cost?.input ?? 0) : 0;
 	const output = Number.isFinite(model.cost?.output) ? (model.cost?.output ?? 0) : 0;
 	const blendedCost = input + output;
@@ -285,8 +268,8 @@ function parseFeatures<T extends LatestModelCandidate>(
 		lineage,
 		hasVersion,
 		version,
-		isPreview,
-		isAlias,
+		isPreview: PREVIEW_MODEL_PATTERN.test(withoutDate),
+		isAlias: isLatestAlias || !snapshot,
 		isLatestAlias,
 		workhorseAffinity: workhorseAffinityOf(withoutDate, lineage),
 		flagshipAffinity: flagshipAffinityOf(withoutDate, lineage),

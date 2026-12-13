@@ -5,7 +5,7 @@
  * question is asked once) and judged again against the receipts when none of their workers is in flight.
  */
 
-import { asRecord } from "@caupulican/pi-ai";
+import { asRecord } from "@caupulican/pi-ai/value-guards";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { AnswerClaimScope, ClaimKind, ClaimReceiptEvent } from "./claim-delivery.ts";
 

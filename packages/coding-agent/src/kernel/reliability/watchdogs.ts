@@ -26,12 +26,13 @@ export function createSilenceWatchdog(opts: SilenceWatchdogOptions): SilenceWatc
 	let disarmed = false;
 	let currentSilenceMs = opts.silenceMs;
 
+	const expire = () => {
+		disarmed = true;
+		timer = undefined;
+		opts.onSilence();
+	};
 	const arm = () => {
-		timer = setTimeout(() => {
-			disarmed = true;
-			timer = undefined;
-			opts.onSilence();
-		}, currentSilenceMs);
+		timer = setTimeout(expire, currentSilenceMs);
 		// Never keep the host process alive just for a watchdog.
 		timer.unref?.();
 	};
@@ -39,10 +40,14 @@ export function createSilenceWatchdog(opts: SilenceWatchdogOptions): SilenceWatc
 	arm();
 
 	return {
-		touch(silenceMs?: number): void {
+		touch(silenceMs = currentSilenceMs): void {
 			if (disarmed) return;
-			if (silenceMs !== undefined) currentSilenceMs = silenceMs;
+			if (currentSilenceMs === silenceMs && typeof timer?.refresh === "function") {
+				timer.refresh();
+				return;
+			}
 			if (timer) clearTimeout(timer);
+			currentSilenceMs = silenceMs;
 			arm();
 		},
 		disarm(): void {
@@ -106,17 +111,20 @@ export interface StreamIdleOptions {
 	onStall?: (info: { phase: StallPhase; elapsedMs: number }) => void;
 }
 
+export const DEFAULT_OUTPUT_REPETITION_REPEATS = 6;
+export const DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS = 200;
+
 /** Defaults: connect 120s / first progress 120s / active 180s / quiet 600s. The quiet bound must stay
  *  below the HTTP dispatcher idle timeout (see coding-agent http-dispatcher.ts, 660s) or the
  *  HTTP layer would kill quiet-but-healthy streams before this watchdog ever sees the gap. */
-export const DEFAULT_STREAM_IDLE: StreamIdleOptions = {
-	outputRepetitionRepeats: 6,
-	outputRepetitionWindowChars: 200,
+export const DEFAULT_STREAM_IDLE = {
+	outputRepetitionRepeats: DEFAULT_OUTPUT_REPETITION_REPEATS,
+	outputRepetitionWindowChars: DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS,
 	connectMs: 120_000,
 	firstProgressMs: 120_000,
 	activeIdleMs: 180_000,
 	quietIdleMs: 600_000,
-};
+} satisfies StreamIdleOptions;
 
 /** Defaults for a cloud provider: connect 120s / first progress 120s / active 120s / quiet 300s.
  *  A hosted stream that goes silent is dead or wedged; the minutes of legitimate silence that
@@ -135,22 +143,11 @@ export const DEFAULT_CLOUD_STREAM_IDLE: StreamIdleOptions = {
 /** Re-resolved at the start of every request, so hosts can wire live-tunable settings. */
 export type StreamIdleOptionsResolver = (...args: Parameters<StreamFn>) => Partial<StreamIdleOptions>;
 
-/**
- * How many times the trailing window of generated text occurs in the recent output, when that
- * count reaches the guard's threshold; undefined otherwise. Text, thinking, and raw streaming
- * tool arguments all count, even when partial JSON parsing has stopped making progress.
- */
-export const DEFAULT_OUTPUT_REPETITION_REPEATS = 6;
-export const DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS = 200;
-
 /** An ordered-list marker: a number followed by "." or ")" and whitespace, not part of a word or version. */
 const ORDERED_LIST_MARKER_RE = /(?<![\w.])\d+[.)](?=\s)/g;
 const CALLER_ABORT_TERMINAL_GRACE_MS = 1_000;
 
-function outputRepetition(text: string, opts: StreamIdleOptions): number | undefined {
-	const repeatsNeeded = opts.outputRepetitionRepeats ?? DEFAULT_OUTPUT_REPETITION_REPEATS;
-	const window = opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS;
-	if (!(repeatsNeeded > 0) || !(window > 0)) return undefined;
+function outputRepetition(text: string, window: number, repeatsNeeded: number): number | undefined {
 	if (text.length < window * repeatsNeeded) return undefined;
 	// Compare with ordered-list markers collapsed: an enumerated loop ("2. retry the step",
 	// "3. retry the step", ... "513. retry the step") changes only its marker per repetition and
@@ -171,54 +168,62 @@ function outputRepetition(text: string, opts: StreamIdleOptions): number | undef
 	return undefined;
 }
 
-/** Sample hot deltas, and always check the threshold crossing and the end of a block. */
-function repetitionProbe(opts: StreamIdleOptions) {
-	const window = opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS;
-	const repeatsNeeded = opts.outputRepetitionRepeats ?? DEFAULT_OUTPUT_REPETITION_REPEATS;
+/** A block starts unseen, accumulates samples, then ignores all replays after its first end. */
+function streamProgress(window: number, repeatsNeeded: number) {
 	const threshold = window * repeatsNeeded;
 	const retainedChars = threshold * 2;
+	const enabled = window > 0 && repeatsNeeded > 0 && Number.isFinite(retainedChars);
 	const sampleChars = Math.min(256, threshold);
-	const blocks = new Map<number, { chars: number; deltas: number; checked: boolean; rawToolText?: string }>();
-	return (message: AssistantMessage, event: AssistantMessageEvent): number | undefined => {
-		if (!(window > 0) || !(repeatsNeeded > 0) || !Number.isFinite(retainedChars) || !("contentIndex" in event))
-			return undefined;
-		const block = message.content[event.contentIndex];
-		if (!block) return undefined;
-		let state = blocks.get(event.contentIndex);
-		if (!state) {
-			state = { chars: 0, deltas: 0, checked: false };
-			blocks.set(event.contentIndex, state);
+	type Sample = { chars: number; deltas: number; checked: boolean; rawToolText?: string };
+	const blocks = new Map<number, Sample | "ended">();
+	// A number is the runaway repeat count. Ordinary deltas return just the phase, with no event allocation.
+	return (message: AssistantMessage, event: AssistantMessageEvent): "active" | "quiet" | number | undefined => {
+		if (!("contentIndex" in event)) return;
+		const index = event.contentIndex;
+		let sample = blocks.get(index);
+		if (sample === "ended") return;
+		if ("delta" in event) {
+			// JSON padding alone cannot renew an idle deadline.
+			if (!event.delta || (event.type === "toolcall_delta" && !/\S/u.test(event.delta))) return;
+		} else {
+			if (!("content" in event) && event.type !== "toolcall_end") return;
+			blocks.set(index, "ended");
+			if (event.type !== "toolcall_end" && !event.content) return;
 		}
-		if (event.type === "toolcall_delta") {
-			state.rawToolText =
-				event.delta.length >= retainedChars
-					? event.delta.slice(-retainedChars)
-					: ((state.rawToolText ?? "") + event.delta).slice(-retainedChars);
+		const phase = event.type === "thinking_delta" || event.type === "thinking_end" ? "quiet" : "active";
+		const block = message.content[index];
+		if (!enabled || !block) return phase;
+		if ("delta" in event) {
+			if (!sample) {
+				sample = { chars: 0, deltas: 0, checked: false };
+				blocks.set(index, sample);
+			}
+			if (event.type === "toolcall_delta")
+				sample.rawToolText =
+					event.delta.length >= retainedChars
+						? event.delta.slice(-retainedChars)
+						: ((sample.rawToolText ?? "") + event.delta).slice(-retainedChars);
+			sample.chars += event.delta.length;
+			sample.deltas++;
+			if (sample.checked && sample.chars < sampleChars && sample.deltas < 16) return phase;
 		}
 		const text =
-			block.type === "text" ? block.text : block.type === "thinking" ? block.thinking : (state.rawToolText ?? "");
-		if ("delta" in event) {
-			state.chars += event.delta.length;
-			state.deltas++;
-			if (!state.checked && text.length < threshold) return undefined;
-			if (state.checked && state.chars < sampleChars && state.deltas < 16) return undefined;
-		} else {
-			blocks.delete(event.contentIndex);
+			block.type === "text" ? block.text : block.type === "thinking" ? block.thinking : (sample?.rawToolText ?? "");
+		if ("delta" in event && sample) {
+			if (!sample.checked && text.length < threshold) return phase;
+			sample.checked = true;
+			sample.chars = 0;
+			sample.deltas = 0;
 		}
-		// The provider may coalesce the last JSON token and its padding into a single delta.
-		let repeats = outputRepetition(block.type === "toolCall" ? text.trimEnd() : text, opts);
-		if (repeats === undefined && block.type === "toolCall") {
-			repeats = outputRepetition(
-				Object.values(block.arguments ?? {})
-					.filter((value): value is string => typeof value === "string")
-					.join("\n"),
-				opts,
-			);
-		}
-		state.checked = true;
-		state.chars = 0;
-		state.deltas = 0;
-		return repeats;
+		if (block.type !== "toolCall") return outputRepetition(text, window, repeatsNeeded) ?? phase;
+		// Raw deltas can keep growing after partial JSON parsing stops. A complete JSON token may
+		// also hide a looping string behind its closing quote and brace.
+		const raw = outputRepetition(text.trimEnd(), window, repeatsNeeded);
+		if (raw !== undefined) return raw;
+		const parsed = Object.values(block.arguments ?? {})
+			.filter((value): value is string => typeof value === "string")
+			.join("\n");
+		return outputRepetition(parsed, window, repeatsNeeded) ?? phase;
 	};
 }
 
@@ -299,7 +304,7 @@ export function withStreamIdleWatchdog(
 				else detachPending = () => resolve(undefined);
 				void pending.then(resolve, reject);
 			});
-		const checkRepetition = repetitionProbe(opts);
+		const progress = streamProgress(opts.outputRepetitionWindowChars, opts.outputRepetitionRepeats);
 		let abortSettlementTimer: NodeJS.Timeout | undefined;
 		const clearAbortSettlementTimer = () => {
 			if (abortSettlementTimer) clearTimeout(abortSettlementTimer);
@@ -482,7 +487,6 @@ export function withStreamIdleWatchdog(
 				// A setup promise may resolve after a connect stall or caller abort. The outer
 				// stream is already terminal in that case, so never attach a late event pump.
 				if (terminalPushed || callerAborted) return;
-				const completedBlocks = new Set<number>();
 				const iterator = inner[Symbol.asyncIterator]();
 				try {
 					for (;;) {
@@ -497,19 +501,18 @@ export function withStreamIdleWatchdog(
 						}
 						latest = partialFromEvent(event);
 						if (!callerAborted) {
-							const phase = eventProgressPhase(event, completedBlocks);
+							const phase = progress(latest, event);
 							if (phase === undefined) {
 								markTransportConfirmed();
 							} else {
-								const repeats = checkRepetition(latest, event);
-								if (repeats !== undefined) {
+								if (typeof phase === "number") {
 									settleTerminal({
 										type: "error",
 										reason: "error",
 										error: {
 											...latest,
 											stopReason: "error",
-											errorMessage: `output runaway: the last ${opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS} characters repeated ${repeats} times`,
+											errorMessage: `output runaway: the last ${opts.outputRepetitionWindowChars} characters repeated ${phase} times`,
 										},
 									});
 									controller.abort();
@@ -533,29 +536,4 @@ export function withStreamIdleWatchdog(
 
 		return ready;
 	};
-}
-
-function eventProgressPhase(
-	event: AssistantMessageEvent,
-	completedBlocks: Set<number>,
-): "quiet" | "active" | undefined {
-	switch (event.type) {
-		case "text_delta":
-		case "toolcall_delta":
-		case "thinking_delta":
-			if (event.delta.length === 0 || completedBlocks.has(event.contentIndex)) return undefined;
-			// A provider can keep sending JSON padding after its last useful argument. Padding alone neither
-			// renews the deadline nor proves a runaway, even when a valid JSON value has a long whitespace suffix.
-			if (event.type === "toolcall_delta" && !/\S/u.test(event.delta)) return undefined;
-			return event.type === "thinking_delta" ? "quiet" : "active";
-		case "text_end":
-		case "thinking_end":
-		case "toolcall_end":
-			if (completedBlocks.has(event.contentIndex)) return undefined;
-			completedBlocks.add(event.contentIndex);
-			if (event.type !== "toolcall_end" && event.content.length === 0) return undefined;
-			return event.type === "thinking_end" ? "quiet" : "active";
-		default:
-			return undefined;
-	}
 }

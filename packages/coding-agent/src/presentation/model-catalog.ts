@@ -8,21 +8,43 @@ import {
 
 type Compare<T> = (a: T, b: T) => number;
 
+interface DisplayVersion {
+	generation: ModelVersion;
+	snapshot: number;
+}
+
+/** Rolling names lead dated pins within a generation. The shared parser recognizes ISO, YYYYMMDD,
+ * MM-YYYY, YYMM and MMDD suffixes. A stamp without a year compares only by month and day. */
+function snapshotRank(stamp: string | undefined): number {
+	if (!stamp) return Number.MAX_SAFE_INTEGER;
+	if (stamp.length === 7) return Number(stamp.slice(3) + stamp.slice(0, 2)) * 100;
+	if (stamp.length === 4 && stamp[0]! >= "2") return Number(`20${stamp}`) * 100;
+	return Number(stamp.replaceAll("-", ""));
+}
+
 /** Keep the parsed generations for the lifetime of this catalog, including successive searches. */
 export function modelOrder<T>(id: (item: T) => string, tie?: Compare<T>): Compare<T> {
-	const versions = new Map<string, ModelVersion>();
-	function version(key: string): ModelVersion {
+	const versions = new Map<string, DisplayVersion>();
+	function getVersion(key: string): DisplayVersion {
 		const cached = versions.get(key);
 		if (cached) return cached;
-		// Display GPT-4o with generation 4 and ignore fractional weights such as Qwen3-1.7B.
+		// Keep GPT-4o with generation 4. Strip Bedrock transport tags and fractional sizes like Qwen3-1.7B.
 		const generation = key
+			.replace(/(\d{8})-v\d+(?=:\d+$)/i, "$1")
 			.replace(/\b(gpt-\d+)o(?=$|[-_:])/i, "$1")
 			.replace(/(^|[-_/])\d+\.\d+[bkt](?=$|[-_:])/gi, "$1");
-		const parsed = parseModelVersionTuple(generation).version;
+		const { version, snapshot } = parseModelVersionTuple(generation);
+		const parsed = { generation: version, snapshot: snapshotRank(snapshot) };
 		versions.set(key, parsed);
 		return parsed;
 	}
-	return (a, b) => compareVersionsDesc(version(id(a)), version(id(b))) || tie?.(a, b) || 0;
+	return (a, b) => {
+		const left = getVersion(id(a));
+		const right = getVersion(id(b));
+		return (
+			compareVersionsDesc(left.generation, right.generation) || right.snapshot - left.snapshot || tie?.(a, b) || 0
+		);
+	};
 }
 
 /** Never reorder a source used for routing, cycling or execution. */

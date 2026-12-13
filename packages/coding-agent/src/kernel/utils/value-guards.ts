@@ -2,7 +2,7 @@
  * Provides type guards for untrusted values: object and plain records, allowed-key checks, string arrays and numeric bounds.
  */
 
-import { isNonNullObject, isRecord as isRecordObject } from "@caupulican/pi-ai";
+import { isNonNullObject, isRecord as isRecordObject } from "@caupulican/pi-ai/value-guards";
 import { MAX_DATE_EPOCH_MS } from "./bounded-value.ts";
 
 /** Names that occur more than once, listed once each in order of their second occurrence. */

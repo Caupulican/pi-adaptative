@@ -10,6 +10,7 @@ import { type AgentSessionServices, createAgentSessionServices } from "../src/co
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { canUseFastListModelsPath, prepareFastListModelsRegistry } from "../src/main.ts";
+import { createModelSearch } from "../src/presentation/model-catalog.ts";
 
 const BEDROCK_VERIFIED_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
 const BEDROCK_UNVERIFIED_MODEL = "amazon.nova-lite-v1:0";
@@ -72,7 +73,9 @@ it.each([undefined, "gpt"])(
 			["a", "gpt-6.10"],
 			["a", "gpt-oss-120b"],
 			["a", "gpt-3.5"],
+			["a", "gpt-4o-2024-08-06"],
 			["a", "gpt-4o-2024-11-20"],
+			["a", "gpt-4o"],
 		].map(
 			([provider, id]) => ({ provider, id, contextWindow: 32000, maxTokens: 1024, input: ["text"] }) as Model<Api>,
 		);
@@ -88,13 +91,27 @@ it.each([undefined, "gpt"])(
 			["z", "gpt-6.4"],
 			["a", "gpt-6.3"],
 			["a", "gpt-5.6"],
+			["a", "gpt-4o"],
 			["a", "gpt-4o-2024-11-20"],
+			["a", "gpt-4o-2024-08-06"],
 			["a", "gpt-3.5"],
 			["a", "gpt-oss-120b"],
 		]);
 		expect(models).toEqual(original);
 	},
 );
+
+it.each([
+	["claude-sonnet-4-5-20251001-v1:0", "claude-sonnet-4-5-20250929-v1:0"],
+	["command-r-01-2026", "command-r-12-2025"],
+	["codestral-2601", "codestral-2512"],
+	["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-0731"],
+	["gpt-6.3-2025-01-01", "gpt-5.6-2026-09-09"],
+])("orders %s ahead of %s in the catalog and repeated searches", (newer, older) => {
+	const models = [older, newer].map((id) => ({ provider: "fixture", id }));
+	const search = createModelSearch();
+	for (const query of ["", "fixture", ""]) expect(search(models, query)).toEqual([models[1], models[0]]);
+});
 
 it("gates fast --list-models shortcut off when explicit -e paths or factories are provided", () => {
 	expect(canUseFastListModelsPath(parseArgs(["--list-models", "--no-extensions"]), [])).toBe(true);

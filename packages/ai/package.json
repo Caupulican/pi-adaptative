@@ -157,6 +157,11 @@
 			"pi-source": "./src/usage.ts",
 			"import": "./dist/usage.js"
 		},
+		"./value-guards": {
+			"types": "./dist/utils/value-guards.d.ts",
+			"pi-source": "./src/utils/value-guards.ts",
+			"import": "./dist/utils/value-guards.js"
+		},
 		"./validation": {
 			"types": "./dist/utils/validation.d.ts",
 			"pi-source": "./src/utils/validation.ts",

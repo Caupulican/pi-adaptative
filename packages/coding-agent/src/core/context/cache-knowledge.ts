@@ -1,19 +1,17 @@
 /**
  * Holds the session's learned view of provider caches from the decision ledger: lane survival curves, lineage lifetime and expected compaction outcomes.
  */
-import type {
-	CacheObservationRow,
-	CompactionOutcomeRow,
-	DecisionLedgerStore,
-} from "../operator-projection/decision-ledger-store.ts";
+import type { CacheObservationRow, DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
 import {
 	type CacheResponsePolicy,
 	cacheExpiryBounds,
 	cacheExpiryPolicyKey,
 	decayWeight,
+	effectiveN,
 	laneParts,
 	lineageRemainingRequests,
 	negligibleAgeMs,
+	pooledMean,
 	predictRetainedWithError,
 	type SurvivalCurve,
 	type SurvivalSettings,
@@ -57,8 +55,7 @@ export interface CompactionOutcomeEstimate {
 export class CacheKnowledge {
 	private readonly getLedger: () => DecisionLedgerStore | undefined;
 	private readonly settings: SurvivalSettings;
-	private readonly providerRows = new Map<string, CacheObservationRow[]>();
-	private readonly curves = new Map<string, Map<string, SurvivalCurve>>();
+	private readonly providers = new Map<string, { rows: CacheObservationRow[]; curves: Map<string, SurvivalCurve> }>();
 
 	constructor(
 		getLedger: () => DecisionLedgerStore | undefined,
@@ -70,11 +67,10 @@ export class CacheKnowledge {
 
 	/** A cache observation the session just recorded in the ledger. */
 	noteObservation(row: CacheObservationRow): void {
-		const provider = laneParts(row.lane).provider;
-		if (row.measuredCachePolicy) this.providerRows.get(provider)?.push(row);
-		for (const lane of [...this.curves.keys()]) {
-			if (laneParts(lane).provider === provider) this.curves.delete(lane);
-		}
+		const provider = this.providers.get(laneParts(row.lane).provider);
+		if (!provider) return;
+		if (row.measuredCachePolicy) provider.rows.push(row);
+		provider.curves.clear();
 	}
 
 	/** The retained share, with its standard error, a request on `lane` can expect after `gapMs` idle. */
@@ -157,65 +153,52 @@ export class CacheKnowledge {
 	compactionOutcome(lane: string, now: number): CompactionOutcomeEstimate | undefined {
 		const ledger = this.getLedger();
 		if (!ledger) return undefined;
-		const rows = ledger.compactionOutcomesSince(now - negligibleAgeMs(this.settings.halfLifeMs));
-		const all = this.weightedOutcome(rows, now);
-		if (!all) return undefined;
-		const own = this.weightedOutcome(
-			rows.filter((row) => row.lane === lane),
-			now,
-		);
-		if (!own) return { afterRatio: all.afterRatio, outputRatio: all.outputRatio, laneEffectiveN: 0 };
-		const k = this.settings.poolingWeight;
-		const pool = (mine: number, parent: number) => (own.effectiveN * mine + k * parent) / (own.effectiveN + k);
-		return {
-			afterRatio: pool(own.afterRatio, all.afterRatio),
-			outputRatio: pool(own.outputRatio, all.outputRatio),
-			laneEffectiveN: own.effectiveN,
-		};
-	}
-
-	private weightedOutcome(
-		rows: readonly CompactionOutcomeRow[],
-		now: number,
-	): { afterRatio: number; outputRatio: number; effectiveN: number } | undefined {
-		let weight = 0;
-		let weightSquared = 0;
-		let after = 0;
-		let output = 0;
-		for (const row of rows) {
+		const { halfLifeMs, poolingWeight } = this.settings;
+		const all = { weight: 0, after: 0, output: 0 };
+		const own = { ...all, weightSquared: 0 };
+		for (const row of ledger.compactionOutcomesSince(now - negligibleAgeMs(halfLifeMs))) {
 			if (row.tokensBefore <= 0) continue;
-			const w = decayWeight(now - row.observedAt, this.settings.halfLifeMs);
-			weight += w;
-			weightSquared += w * w;
-			after += w * (row.tokensAfter / row.tokensBefore);
-			output += w * (row.outputTokens / row.tokensBefore);
+			const w = decayWeight(now - row.observedAt, halfLifeMs);
+			const after = w * (row.tokensAfter / row.tokensBefore);
+			const output = w * (row.outputTokens / row.tokensBefore);
+			all.weight += w;
+			all.after += after;
+			all.output += output;
+			if (row.lane !== lane) continue;
+			own.weight += w;
+			own.weightSquared += w * w;
+			own.after += after;
+			own.output += output;
 		}
-		if (!(weight > 0)) return undefined;
-		return {
-			afterRatio: after / weight,
-			outputRatio: output / weight,
-			effectiveN: (weight * weight) / weightSquared,
+		if (!(all.weight > 0)) return undefined;
+		const laneEffectiveN = effectiveN(own);
+		const estimate = (key: "after" | "output") => {
+			const parent = all[key] / all.weight;
+			return own.weight > 0 ? pooledMean(own[key] / own.weight, laneEffectiveN, parent, poolingWeight) : parent;
 		};
+		return { afterRatio: estimate("after"), outputRatio: estimate("output"), laneEffectiveN };
 	}
 
 	private curve(lane: string, now: number, previous?: CacheResponsePolicy): SurvivalCurve | undefined {
 		const policy = previous?.cachePolicy;
 		if (!policy || policy.lane !== lane || policy.kind === "unknown") return undefined;
-		const policyKey = JSON.stringify([cacheExpiryPolicyKey(policy), cacheExpiryBounds(previous) ?? null]);
-		const cached = this.curves.get(lane)?.get(policyKey);
-		if (cached) return cached;
 		const provider = laneParts(lane).provider;
-		let rows = this.providerRows.get(provider);
-		if (!rows) {
+		let evidence = this.providers.get(provider);
+		if (!evidence) {
 			const ledger = this.getLedger();
 			if (!ledger) return undefined;
-			rows = ledger.measuredCacheObservationsForProvider(provider, now - negligibleAgeMs(this.settings.halfLifeMs));
-			this.providerRows.set(provider, rows);
+			const rows = ledger.measuredCacheObservationsForProvider(
+				provider,
+				now - negligibleAgeMs(this.settings.halfLifeMs),
+			);
+			evidence = { rows, curves: new Map() };
+			this.providers.set(provider, evidence);
 		}
-		const curve = survivalCurve(rows, lane, this.settings, now, previous);
-		const variants = this.curves.get(lane) ?? new Map<string, SurvivalCurve>();
-		variants.set(policyKey, curve);
-		this.curves.set(lane, variants);
+		const policyKey = JSON.stringify([cacheExpiryPolicyKey(policy), cacheExpiryBounds(previous) ?? null]);
+		const cached = evidence.curves.get(policyKey);
+		if (cached) return cached;
+		const curve = survivalCurve(evidence.rows, lane, this.settings, now, previous);
+		evidence.curves.set(policyKey, curve);
 		return curve;
 	}
 }

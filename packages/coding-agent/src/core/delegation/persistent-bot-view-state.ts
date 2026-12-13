@@ -6,6 +6,7 @@
  */
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { GoalProgress } from "../goals/goal-progress.ts";
+import type { PersistentRoutineDefinition } from "../routines/routine-contract.ts";
 import type { PersistentBotRecord, PersistentTeamRecord } from "./persistent-bot-team-store.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
 
@@ -91,11 +92,37 @@ export function botLiveState(
 	return "idle";
 }
 
-/** The groups the bot is a member of. */
-export function teamIdsOf(teams: Iterable<PersistentTeamRecord>, agentId: string): string[] {
-	const teamIds: string[] = [];
-	for (const team of teams) if (team.memberAgentIds.includes(agentId)) teamIds.push(team.teamId);
-	return teamIds;
+/** Team memberships and enabled routine counts needed by one bot roster projection. */
+export function indexBotViewState(
+	botIds: ReadonlySet<string>,
+	teams: Iterable<Pick<PersistentTeamRecord, "teamId" | "memberAgentIds">>,
+	routines: Iterable<Pick<PersistentRoutineDefinition, "enabled" | "target">>,
+): Map<string, { teamIds: string[]; routineCount: number }> {
+	const state = new Map<string, { teamIds: string[]; routineCount: number }>();
+	for (const agentId of botIds) state.set(agentId, { teamIds: [], routineCount: 0 });
+	if (state.size === 0) return state;
+
+	const teamRoutines = new Map<string, number>();
+	for (const { enabled, target } of routines) {
+		if (!enabled) continue;
+		if (target.kind === "bot") {
+			const bot = state.get(target.agentId);
+			if (bot) bot.routineCount++;
+		} else if (target.kind === "team") {
+			teamRoutines.set(target.teamId, (teamRoutines.get(target.teamId) ?? 0) + 1);
+		}
+	}
+	for (const { teamId, memberAgentIds } of teams) {
+		const count = teamRoutines.get(teamId) ?? 0;
+		for (const agentId of memberAgentIds) {
+			const bot = state.get(agentId);
+			// A duplicate member in a stored team still counts its routines only once.
+			if (!bot || bot.teamIds.at(-1) === teamId) continue;
+			bot.teamIds.push(teamId);
+			bot.routineCount += count;
+		}
+	}
+	return state;
 }
 
 /** The roster's order: running or queued bots first, then the persistent ones, then the most recently updated. */

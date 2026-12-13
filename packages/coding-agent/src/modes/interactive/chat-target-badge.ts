@@ -18,17 +18,18 @@ export function targetKey(target: ActiveChatTarget): string | undefined {
 	return undefined;
 }
 
-export function formatActiveChatTargetBadge(
-	target: ActiveChatTarget,
-	bots?: readonly PersistentBotView[],
-	teams?: readonly PersistentTeamRecord[],
-): string {
+export interface ChatBadgeSource {
+	listPersistentBots(defaultModelRef?: string, teamId?: string): PersistentBotView[];
+	listPersistentTeams(): PersistentTeamRecord[];
+}
+
+export function formatActiveChatTargetBadge(target: ActiveChatTarget, source: ChatBadgeSource): string {
 	const text = interfaceText();
 	switch (target.kind) {
 		case "root":
 			return text.chat.rootBadge;
 		case "bot": {
-			const bot = bots?.find((candidate) => candidate.agentId === target.agentId);
+			const bot = source.listPersistentBots().find((candidate) => candidate.agentId === target.agentId);
 			if (bot) {
 				const goal = bot.goal ? ` · ${goalProgressMark(bot.goal)}` : "";
 				return `${text.chat.botBadge(target.agentId, text.common.botState(bot.state))}${goal}`;
@@ -36,7 +37,7 @@ export function formatActiveChatTargetBadge(
 			return text.chat.botBadgeOnly(target.agentId);
 		}
 		case "team": {
-			const team = teams?.find((candidate) => candidate.teamId === target.teamId);
+			const team = source.listPersistentTeams().find((candidate) => candidate.teamId === target.teamId);
 			if (team) {
 				return text.chat.teamBadge(target.teamId, team.memberAgentIds.length);
 			}

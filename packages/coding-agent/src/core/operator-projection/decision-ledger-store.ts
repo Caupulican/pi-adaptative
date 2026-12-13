@@ -11,7 +11,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { readCacheExpiryPolicy } from "../context/cache-observation-recorder.ts";
-import type { CacheExpiryPolicy } from "../context/cache-survival.ts";
+import type { CacheExpiryPolicy, RecordedLineage, SurvivalObservation } from "../context/cache-survival.ts";
 import { constructSqliteDatabase, type SqliteDatabase } from "../context/sqlite-database.ts";
 import {
 	initializeOwnerPreferenceAttestations,
@@ -40,6 +40,7 @@ import type {
 	DecisionStageStoredEntry,
 } from "./decision-stage-log.ts";
 import { isLegacyIdleStageRow } from "./decision-stage-log.ts";
+import { ledgerSamples, sortedMedian } from "./ledger-measurements.ts";
 import type { RouteDecisionRow } from "./types.ts";
 import * as verificationSqlite from "./verification-calibration-store.ts";
 import { writeRecoveredWorkerRouteStarts } from "./worker-route-starts.ts";
@@ -90,26 +91,11 @@ export interface DecisionLedgerSessionRow {
 	readonly evaluations: number;
 }
 
-/** One System One route as the ledger keeps it: what was decided, from what evidence, who executed it. */
-/**
- * One provider response's cache outcome on a lane (api, provider, model): the idle gap since the lane's
- * previous response, the prompt size, the cached share of the previous prompt, and whether the prefix was
- * intact. The substrate the cache-survival estimator learns each provider's cache lifetime from.
- */
-export interface CacheObservationRow {
+/** One cache observation together with the session and history that produced it. */
+export interface CacheObservationRow extends SurvivalObservation {
 	readonly cachePolicy?: CacheExpiryPolicy;
-	readonly measuredCachePolicy?: CacheExpiryPolicy;
 	readonly sessionId: string;
 	readonly cwd: string;
-	readonly lane: string;
-	readonly observedAt: number;
-	/** Milliseconds from the lane's previous response to this request; absent on a lane's first request. */
-	readonly gapMs?: number;
-	readonly promptTokens: number;
-	readonly cacheReadTokens: number;
-	/** cacheRead over the previous request's prompt, clamped to [0, 1]; absent without a previous prompt. */
-	readonly retained?: number;
-	readonly prefixIntact: "true" | "false" | "unknown";
 	readonly divergenceKind?: string;
 	/**
 	 * The history lineage the request was made on: the compaction it follows, or `root` before the first
@@ -151,14 +137,6 @@ export interface CompactionOutcomeRow {
 	readonly tokensBefore: number;
 	readonly tokensAfter: number;
 	readonly outputTokens: number;
-}
-
-/** One session's history lineage: how many requests were made on it, and when the last one was. */
-export interface LineageEpisodeRow {
-	readonly sessionId: string;
-	readonly lineage: string;
-	readonly requests: number;
-	readonly lastObservedAt: number;
 }
 
 /**
@@ -506,13 +484,13 @@ export class DecisionLedgerStore {
 			const role = isWorker ? "worker" : this.attribution.role;
 			const parentPid = this.attribution.parentPid ?? (isWorker ? process.pid : null);
 			this.database
-				.prepare(
+				.statement(
 					"INSERT OR IGNORE INTO session_attribution (session_id, role, lane_key, parent_pid, first_seen_at) VALUES (?, ?, ?, ?, ?)",
 				)
 				.run(sessionId, role, this.attribution.laneKey ?? null, parentPid, Date.now());
 			this.attributedSessions.add(sessionId);
 		}
-		return this.database.prepare(sql);
+		return this.database.statement(sql);
 	}
 
 	/** Who wrote a session's rows, or undefined for a session recorded before attribution existed. */
@@ -772,11 +750,12 @@ export class DecisionLedgerStore {
 
 	/** Every recorded idle gap that ended with `holder` waking the lane, since `sinceMs`. */
 	returnGaps(holder: "owner" | "tool" | "host", sinceMs: number): number[] {
-		return this.database
-			.prepare("SELECT gap_ms FROM cache_observations WHERE holder = ? AND gap_ms IS NOT NULL AND observed_at >= ?")
-			.all(holder, ledgerSince(sinceMs))
-			.map((row) => asInteger(row.gap_ms))
-			.filter((gap): gap is number => gap !== undefined);
+		const rows = this.database
+			.statement(
+				"SELECT gap_ms FROM cache_observations WHERE holder = ? AND gap_ms IS NOT NULL AND observed_at >= ?",
+			)
+			.all(holder, ledgerSince(sinceMs));
+		return ledgerSamples(rows, "gap_ms");
 	}
 
 	/** Records one priced cache decision (see {@link CacheDecisionRow}). */
@@ -959,20 +938,15 @@ export class DecisionLedgerStore {
 	/** The median fixed worker prefix recorded since `sinceMs`; undefined before any. */
 	medianWorkerPrefixTokens(sinceMs: number): number | undefined {
 		const rows = this.database
-			.prepare("SELECT prefix_tokens FROM worker_prefixes WHERE observed_at >= ? ORDER BY prefix_tokens")
+			.statement("SELECT prefix_tokens FROM worker_prefixes WHERE observed_at >= ? ORDER BY prefix_tokens")
 			.all(ledgerSince(sinceMs));
-		const values = rows
-			.map((row) => asInteger(row.prefix_tokens))
-			.filter((value): value is number => value !== undefined);
-		if (values.length === 0) return undefined;
-		const middle = Math.floor(values.length / 2);
-		return values.length % 2 === 1 ? values[middle] : Math.round((values[middle - 1]! + values[middle]!) / 2);
+		return sortedMedian(ledgerSamples(rows, "prefix_tokens"), "rounded");
 	}
 
 	/** Valid compactable and ICM-note outcomes since `sinceMs`, oldest first. Legacy measurements are excluded. */
 	compactionOutcomesSince(sinceMs: number): CompactionOutcomeRow[] {
 		const rows = this.database
-			.prepare("SELECT * FROM compaction_outcomes WHERE observed_at >= ? ORDER BY observed_at, id")
+			.statement("SELECT * FROM compaction_outcomes WHERE observed_at >= ? ORDER BY observed_at, id")
 			.all(ledgerSince(sinceMs));
 		const out: CompactionOutcomeRow[] = [];
 		for (const row of rows) {
@@ -1002,7 +976,7 @@ export class DecisionLedgerStore {
 	measuredCacheObservationsForProvider(provider: string, sinceMs: number): CacheObservationRow[] {
 		const providerField = Buffer.from(`\u0000${provider}\u0000`);
 		const rows = this.database
-			.prepare(
+			.statement(
 				`SELECT * FROM cache_observations WHERE measured_cache_policy IS NOT NULL AND observed_at >= ?
 				 AND substr(CAST(lane AS BLOB), instr(CAST(lane AS BLOB), x'00'), ?) = ?
 				 ORDER BY observed_at, id`,
@@ -1018,7 +992,7 @@ export class DecisionLedgerStore {
 	 */
 	learnedRootRouteRequests(route: string): number | undefined {
 		const rows = this.database
-			.prepare(
+			.statement(
 				`WITH decisions AS (
 					SELECT session_id, route, executor, decided_at,
 						LEAD(decided_at) OVER (PARTITION BY session_id ORDER BY decided_at, id) AS next_at
@@ -1030,13 +1004,10 @@ export class DecisionLedgerStore {
 				WHERE d.route = ? AND d.executor = 'root' AND d.next_at IS NOT NULL`,
 			)
 			.all(route);
-		const counts = rows
-			.map((row) => asInteger(row.requests))
-			.filter((count): count is number => count !== undefined && count > 0)
+		const counts = ledgerSamples(rows, "requests")
+			.filter((count) => count > 0)
 			.sort((a, b) => a - b);
-		if (counts.length === 0) return undefined;
-		const mid = Math.floor(counts.length / 2);
-		return counts.length % 2 === 1 ? counts[mid] : ((counts[mid - 1] ?? 0) + (counts[mid] ?? 0)) / 2;
+		return sortedMedian(counts, "exact");
 	}
 
 	/** A session lane's most recent observation: where a resumed session's next gap is measured from. */
@@ -1045,7 +1016,7 @@ export class DecisionLedgerStore {
 		lane: string,
 	): { observedAt: number; promptTokens: number; cachePolicy?: CacheExpiryPolicy } | undefined {
 		const row = this.database
-			.prepare(
+			.statement(
 				"SELECT observed_at, prompt_tokens, cache_policy FROM cache_observations WHERE session_id = ? AND lane = ? ORDER BY observed_at DESC, id DESC LIMIT 1",
 			)
 			.get(sessionId, lane);
@@ -1061,15 +1032,15 @@ export class DecisionLedgerStore {
 	 * Every recorded history lineage across sessions: its request count and last request time, newest
 	 * first. Rows recorded without a lineage are not counted.
 	 */
-	lineageEpisodes(): LineageEpisodeRow[] {
+	lineageEpisodes(): RecordedLineage[] {
 		const rows = this.database
-			.prepare(
+			.statement(
 				`SELECT session_id, lineage, COUNT(*) AS requests, MAX(observed_at) AS last_at
 				 FROM cache_observations WHERE lineage IS NOT NULL
 				 GROUP BY session_id, lineage ORDER BY last_at DESC`,
 			)
 			.all();
-		const out: LineageEpisodeRow[] = [];
+		const out: RecordedLineage[] = [];
 		for (const row of rows) {
 			const sessionId = asText(row.session_id);
 			const lineage = asText(row.lineage);

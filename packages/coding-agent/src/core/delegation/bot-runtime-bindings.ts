@@ -72,6 +72,10 @@ function decodeContext(key: string): BotRuntimeContext {
 /** The bot records a runtime's bot is read from: the record of a bot id, undefined for an id no bot holds. */
 export type BotRecords = () => { getBot(agentId: string): { agentId: string; displayName?: string } | undefined };
 
+function bindingIndex() {
+	return { byKey: new Map<string, string>(), byRuntime: new Map<string, BotRuntimeContext>() };
+}
+
 /**
  * Bot names are durable aliases; each parent branch owns its current worker generations. A runtime is a bot's only when a
  * bot record stands behind its alias: a delegate worker, a managed lane or an unowned runtime resolves to no bot.
@@ -81,7 +85,7 @@ export class BotRuntimeBindings {
 	private readonly records: BotRecords;
 	private cachedEntry: object | undefined;
 	private cachedSession = "";
-	private current = new Map<string, string>();
+	private current = bindingIndex();
 	// Unbound runtime IDs are opaque (managed lanes include ':'), not serialized bot binding keys.
 	private readonly generationContexts = new Map<string, BotRuntimeContext>();
 
@@ -90,12 +94,12 @@ export class BotRuntimeBindings {
 		this.records = records;
 	}
 
-	private read(): Map<string, string> {
+	private read() {
 		const manager = this.manager();
 		const session = manager.getSessionId();
 		const entry = manager.getLatestCustomEntryOnBranch(BOT_RUNTIME_BINDINGS_CUSTOM_TYPE);
 		if (entry === this.cachedEntry && session === this.cachedSession) return this.current;
-		const bindings = entry ? this.decode(entry.data) : new Map<string, string>();
+		const bindings = entry ? this.decode(entry.data) : bindingIndex();
 		this.current = bindings;
 		this.cachedEntry = entry;
 		this.cachedSession = session;
@@ -103,9 +107,9 @@ export class BotRuntimeBindings {
 		return bindings;
 	}
 
-	private decode(data: unknown): Map<string, string> {
+	private decode(data: unknown) {
 		const manager = this.manager();
-		const bindings = new Map<string, string>();
+		const bindings = bindingIndex();
 		if (
 			!isPlainRecord(data) ||
 			data.version !== 1 ||
@@ -119,14 +123,14 @@ export class BotRuntimeBindings {
 		const entries = Object.entries(data.bindings);
 		if (entries.length > MAX_BINDINGS) throw new Error("Bot runtime binding limit exceeded.");
 		for (const [alias, runtime] of entries) {
-			decodeContext(alias);
+			const context = decodeContext(alias);
 			if (typeof runtime !== "string" || !ID.test(runtime)) throw new Error("Invalid bot runtime binding.");
-			bindings.set(alias, runtime);
+			if (bindings.byRuntime.has(runtime)) throw new Error("Ambiguous bot runtime bindings.");
+			bindings.byKey.set(alias, runtime);
+			bindings.byRuntime.set(runtime, context);
 		}
-		if (new Set(bindings.values()).size !== bindings.size) throw new Error("Ambiguous bot runtime bindings.");
 		// Forks copy custom history, but a new parent owns no workers from that history.
-		if (inherited) bindings.clear();
-		return bindings;
+		return inherited ? bindingIndex() : bindings;
 	}
 
 	preferredId(context: BotRuntimeContext): string {
@@ -135,7 +139,7 @@ export class BotRuntimeBindings {
 
 	runtime(alias: string, teamId?: string, teamIncarnationId?: string): string {
 		const context = { agentId: alias, teamId, teamIncarnationId };
-		return this.read().get(contextKey(context)) ?? this.preferredId(context);
+		return this.read().byKey.get(contextKey(context)) ?? this.preferredId(context);
 	}
 
 	revision(): object {
@@ -143,8 +147,10 @@ export class BotRuntimeBindings {
 	}
 
 	/** The bot alias a runtime is the current generation of; undefined for a superseded runtime, a delegate worker, a managed lane or a runtime no bot holds, none of which is a bot. */
-	alias(runtime: string): string | undefined {
-		const context = this.generationContext(runtime);
+	alias(runtime: string, scope?: Pick<BotRuntimeContext, "teamId" | "teamIncarnationId">): string | undefined {
+		const context = this.resolveGeneration(runtime);
+		if (scope && (context.teamId !== scope.teamId || context.teamIncarnationId !== scope.teamIncarnationId))
+			return undefined;
 		if (!isBotId(context.agentId) || !this.records().getBot(context.agentId)) return undefined;
 		return this.runtime(context.agentId, context.teamId, context.teamIncarnationId) === runtime
 			? context.agentId
@@ -153,7 +159,7 @@ export class BotRuntimeBindings {
 
 	/** The bot a runtime belongs to in any generation, as its record names it; undefined for a group thread, a delegate worker or a managed lane. */
 	botOf(runtime: string): { agentId: string; displayName?: string } | undefined {
-		const context = this.generationContext(runtime);
+		const context = this.resolveGeneration(runtime);
 		const bot =
 			context.teamId === undefined && isBotId(context.agentId) ? this.records().getBot(context.agentId) : undefined;
 		return bot ? { agentId: bot.agentId, displayName: bot.displayName } : undefined;
@@ -161,45 +167,38 @@ export class BotRuntimeBindings {
 
 	/** Historical ownership identifies a superseded sender; it never grants reuse of that runtime. */
 	generationContext(runtime: string): BotRuntimeContext {
-		const bindings = this.read();
-		for (const [alias, current] of bindings) if (current === runtime) return decodeContext(alias);
-		const cached = this.generationContexts.get(runtime);
-		if (cached) return { ...cached };
-		const branch = this.manager().getBranch();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
-			if (entry.type !== "custom" || entry.customType !== BOT_RUNTIME_BINDINGS_CUSTOM_TYPE) continue;
-			for (const [alias, previous] of this.decode(entry.data)) {
-				if (previous !== runtime) continue;
-				const context = decodeContext(alias);
-				this.rememberGeneration(runtime, context);
-				return context;
-			}
-		}
-		const context = { agentId: runtime };
-		this.rememberGeneration(runtime, context);
-		return context;
+		return { ...this.resolveGeneration(runtime) };
 	}
 
-	private rememberGeneration(runtime: string, context: BotRuntimeContext): void {
+	private resolveGeneration(runtime: string): BotRuntimeContext {
+		let context = this.read().byRuntime.get(runtime) ?? this.generationContexts.get(runtime);
+		if (context) return context;
+		if (this.cachedEntry) {
+			const history = this.manager().getCustomEntriesOnBranch([BOT_RUNTIME_BINDINGS_CUSTOM_TYPE]);
+			// The latest entry was indexed by read(). Only older generations remain to check.
+			for (let index = history.length - 2; index >= 0 && !context; index--)
+				context = this.decode(history[index]!.data).byRuntime.get(runtime);
+		}
+		context ??= { agentId: runtime };
 		if (this.generationContexts.size >= MAX_BINDINGS)
 			this.generationContexts.delete(this.generationContexts.keys().next().value!);
-		this.generationContexts.set(runtime, { ...context });
+		this.generationContexts.set(runtime, context);
+		return context;
 	}
 
 	runtimes(alias: string): string[] {
 		// A bot started before runtimes were bound ran under its own alias; a delegate worker's id is never a bot's runtime.
 		const result = new Set(isBotId(alias) ? [alias] : []);
-		for (const entry of this.manager().getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== BOT_RUNTIME_BINDINGS_CUSTOM_TYPE) continue;
-			for (const [key, runtime] of this.decode(entry.data))
-				if (decodeContext(key).agentId === alias) result.add(runtime);
+		const current = this.read();
+		for (const entry of this.manager().getCustomEntriesOnBranch([BOT_RUNTIME_BINDINGS_CUSTOM_TYPE])) {
+			const bindings = entry === this.cachedEntry ? current : this.decode(entry.data);
+			for (const [runtime, context] of bindings.byRuntime) if (context.agentId === alias) result.add(runtime);
 		}
 		return [...result];
 	}
 
 	assertCapacity(alias: string, teamId?: string, teamIncarnationId?: string): void {
-		const bindings = this.read();
+		const bindings = this.read().byKey;
 		if (!bindings.has(contextKey({ agentId: alias, teamId, teamIncarnationId })) && bindings.size >= MAX_BINDINGS)
 			throw new Error("Bot runtime binding limit exceeded.");
 	}
@@ -210,9 +209,10 @@ export class BotRuntimeBindings {
 		assertBotId(alias);
 		const key = contextKey({ agentId: alias, teamId, teamIncarnationId });
 		decodeContext(key);
-		const bindings = new Map(this.read());
-		for (const [other, current] of bindings)
-			if (other !== key && current === runtime) throw new Error("Worker already belongs to another bot.");
+		const current = this.read();
+		if (current.byRuntime.has(runtime) && current.byKey.get(key) !== runtime)
+			throw new Error("Worker already belongs to another bot.");
+		const bindings = new Map(current.byKey);
 		bindings.set(key, runtime);
 		this.manager().appendCustomEntry(BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, {
 			version: 1,

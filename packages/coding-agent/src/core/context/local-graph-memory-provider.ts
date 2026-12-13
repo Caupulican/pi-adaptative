@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { asRecord } from "@caupulican/pi-ai";
+import { asRecord } from "@caupulican/pi-ai/value-guards";
 import type { MemoryScope } from "./context-item.ts";
 import { fetchLocalMemoryItem, searchLocalMemoryItems, tokenOverlapScore } from "./local-memory-search.ts";
 import type {

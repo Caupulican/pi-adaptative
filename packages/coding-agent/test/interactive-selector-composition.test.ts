@@ -171,6 +171,21 @@ it("keeps newer releases above the active favorite through search and pin change
 	expect(rows()?.slice(0, 2)).toEqual(["gpt-6.3-astra", "gpt-5.6-sol"]);
 });
 
+it("shows the newest dated snapshot first among favorites and their search results", async () => {
+	const models = ["gpt-4o-2024-08-06", "gpt-4o-2024-11-20"].map((id) => pickerModel(id));
+	const { picker, rendered } = modelPicker(models, models);
+	await rendered;
+	picker.handleInput("\t");
+	const rows = () =>
+		stripVTControlCharacters(picker.render(160).join("\n"))
+			.match(/gpt-4o-[\d-]+/g)
+			?.slice(0, 2);
+	const expected = [models[1]!.id, models[0]!.id];
+	expect(rows()).toEqual(expected);
+	for (const key of "gpt-4o") picker.handleInput(key);
+	expect(rows()).toEqual(expected);
+});
+
 it("merges matching releases across providers without losing the selected model's identity", async () => {
 	const models = [
 		pickerModel("claude-opus-4-8", "anthropic"),

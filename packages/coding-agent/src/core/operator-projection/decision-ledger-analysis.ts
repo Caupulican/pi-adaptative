@@ -24,6 +24,7 @@ import type {
 	SemanticQuestionState,
 } from "../system-one/semantic-evaluation-ledger.ts";
 import { DECISION_LEDGER_SCHEMA_VERSION } from "./decision-ledger-store.ts";
+import { sortedMedian } from "./ledger-measurements.ts";
 import { asInteger, asText } from "./semantic-evaluation-row.ts";
 
 /** Rows per statement; the ledger is append-only and unbounded, a read is not. */
@@ -225,26 +226,6 @@ function trimVerdicts(counts: Map<string, number>): Record<string, number> {
 	const rest = sorted.slice(MAX_VERDICTS).reduce((sum, [, count]) => sum + count, 0);
 	if (rest > 0) kept.other = rest;
 	return kept;
-}
-
-function sortedValues(values: readonly number[]): number[] {
-	return [...values].sort((left, right) => left - right);
-}
-
-/** The two middle values averaged, as the ledger's other medians are; absent with no value. */
-function median(values: readonly number[]): number | undefined {
-	if (values.length === 0) return undefined;
-	const sorted = sortedValues(values);
-	const middle = Math.floor(sorted.length / 2);
-	return sorted.length % 2 === 1 ? sorted[middle]! : Math.round((sorted[middle - 1]! + sorted[middle]!) / 2);
-}
-
-/** Nearest rank: the smallest value at or above the percentile's share of the rows. */
-function percentile(values: readonly number[], share: number): number | undefined {
-	if (values.length === 0) return undefined;
-	const sorted = sortedValues(values);
-	const rank = Math.min(sorted.length, Math.max(1, Math.ceil((share / 100) * sorted.length)));
-	return sorted[rank - 1]!;
 }
 
 interface ScopeSql {
@@ -530,7 +511,10 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 				if (durationMs !== undefined) durations.push(durationMs);
 			},
 		);
-		const medianMs = median(durations);
+		const medianMs = sortedMedian(
+			durations.sort((a, b) => a - b),
+			"rounded",
+		);
 		return {
 			total,
 			actions: frequencyRecord(actions),
@@ -656,8 +640,9 @@ function accumulateEvaluation(
 function finalizePrograms(programs: Map<string, ProgramAccumulator>): DecisionProgramReport[] {
 	const out: DecisionProgramReport[] = [];
 	for (const [programId, program] of programs) {
-		const medianMs = median(program.durations);
-		const p90Ms = percentile(program.durations, 90);
+		const durations = program.durations.sort((a, b) => a - b);
+		const medianMs = sortedMedian(durations, "rounded");
+		const p90Ms = durations[Math.ceil(0.9 * durations.length) - 1];
 		out.push({
 			programId,
 			total: program.total,

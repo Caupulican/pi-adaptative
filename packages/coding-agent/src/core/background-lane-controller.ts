@@ -1380,13 +1380,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	signalWorkerReceiptDelivery(): void {
 		if (!this._workerBackgroundReady || this.deps.isDisposed()) return;
 		if (!this._workerLifecycle) {
-			if (
-				!accessExistingWorkerStore(
-					() => this._orchestrationStoreDir(),
-					() => this._getWorkerLifecycle(),
-					this._warn,
-				)
-			)
+			if (!accessExistingWorkerStore(this._orchestrationStoreDir, () => this._getWorkerLifecycle(), this._warn))
 				return;
 		} else if (this._parentWriteHolds.size > 0) {
 			// Writes that could not land before (no persisted transcript yet, a busy lock) are retried here.
@@ -1662,19 +1656,20 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	/** True once this session has a worker runtime or a persisted orchestration store: only then can workers or managed lanes exist. */
 	private _hasWorkerState(): boolean {
-		return (
-			!!this._workers || !!this._workerLifecycle || accessExistingWorkerStore(() => this._orchestrationStoreDir())
-		);
+		return !!this._workers || !!this._workerLifecycle || accessExistingWorkerStore(this._orchestrationStoreDir);
 	}
 
 	/** The session's orchestration event store directory, in the session's orchestration home. */
-	private _orchestrationStoreDir(): string {
-		return orchestrationEventStoreDir(this.deps.getOrchestrationHome(), this.deps.getSessionId());
-	}
+	private readonly _orchestrationStoreDir = () =>
+		orchestrationEventStoreDir(this.deps.getOrchestrationHome(), this.deps.getSessionId());
 
 	/** The bot roster (see `BotRoster`): projected once, served until an input reports a change. */
 	listPersistentBots(defaultModelRef = this.getRootModelLabel(), teamId?: string): PersistentBotView[] {
 		return this._botRoster.list(defaultModelRef, teamId);
+	}
+
+	get chatTargetCount(): number {
+		return this._botRoster.chatCount(this.getRootModelLabel()) + this.getBotTeamStore().countTeams();
 	}
 
 	/** The bot a worker runtime belongs to, as the store names it; undefined for a delegate worker, a managed lane or a group thread. */

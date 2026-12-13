@@ -1,4 +1,3 @@
-import { isRecord } from "@caupulican/pi-ai";
 import { countHistoryWork, historyWorkFallback, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
 import {
 	getToolExecutionAttemptMemory,
@@ -6,6 +5,7 @@ import {
 	type ToolFailurePhase,
 } from "@caupulican/pi-ai/tool-repair-registry";
 import type { AssistantMessage, ToolResultMessage } from "@caupulican/pi-ai/types";
+import { isRecord } from "@caupulican/pi-ai/value-guards";
 import { harnessLog } from "./harness-log.ts";
 import { withMessageSource } from "./message-revision.ts";
 import { PrefixFold } from "./prefix-fold.ts";

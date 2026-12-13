@@ -4,7 +4,8 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { BotRoster, type BotRosterHost } from "../src/core/bots/bot-roster.ts";
-import { botLiveState } from "../src/core/delegation/persistent-bot-view-state.ts";
+import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, BotRuntimeBindings } from "../src/core/delegation/bot-runtime-bindings.ts";
+import { botLiveState, indexBotViewState } from "../src/core/delegation/persistent-bot-view-state.ts";
 import { WorkerAgentMailbox, type WorkerAgentView } from "../src/core/delegation/worker-agent-control.ts";
 import { parseThirdPartyTurnAndOwnerDirect } from "../src/core/delegation/worker-agent-message-options.ts";
 import { sessionRootWorkerMessageOptions } from "../src/core/delegation/worker-control-mailbox-admission.ts";
@@ -16,6 +17,8 @@ import { ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contract
 import { createWorkerExecutionContract } from "../src/core/orchestration/worker-execution-contract.ts";
 import { createBotToolDefinition } from "../src/core/tools/bot.ts";
 import { SYSTEM_TIMER_PORT } from "../src/core/util/timer-port.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 function fixtureExecutionContract(now: string) {
 	const profile = {
@@ -84,6 +87,77 @@ function bindTestGrant(
 }
 
 describe("bot awaiting_parent resolution and create contract", () => {
+	it("tracks current bindings by conversation and preserves old ownership only on its branch", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+		const bindings = new BotRuntimeBindings(
+			() => manager,
+			() => ({
+				getBot: (agentId) => (agentId === "helper" ? { agentId } : undefined),
+			}),
+		);
+		bindings.bind("helper", "rt-first");
+		const first = manager.getLeafId();
+		const revision = bindings.revision();
+		expect(bindings.alias("rt-first", {})).toBe("helper");
+		bindings.generationContext("rt-first").agentId = "changed";
+		expect(bindings.alias("rt-first")).toBe("helper");
+		expect(() => bindings.bind("other", "rt-first")).toThrow("Worker already belongs to another bot");
+		bindings.bind("helper", "rt-second");
+		bindings.bind("helper", "rt-team", "crew", "v2");
+		expect(bindings.revision()).not.toBe(revision);
+		expect(bindings.alias("rt-first")).toBeUndefined();
+		expect(bindings.generationContext("rt-first")).toEqual({ agentId: "helper" });
+		expect(bindings.alias("rt-team", {})).toBeUndefined();
+		expect(bindings.alias("rt-team", { teamId: "crew", teamIncarnationId: "v1" })).toBeUndefined();
+		expect(bindings.alias("rt-team", { teamId: "crew", teamIncarnationId: "v2" })).toBe("helper");
+		expect(bindings.runtimes("helper")).toEqual(["helper", "rt-first", "rt-second", "rt-team"]);
+		manager.branch(first);
+		expect(bindings.alias("rt-first")).toBe("helper");
+		expect(bindings.alias("rt-team")).toBeUndefined();
+		expect(bindings.generationContext("rt-second")).toEqual({ agentId: "rt-second" });
+		expect(bindings.runtimes("helper")).toEqual(["helper", "rt-first"]);
+	});
+
+	it("rejects a replayed binding snapshot with a worker shared by two bots", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+		const bindings = new BotRuntimeBindings(
+			() => manager,
+			() => ({ getBot: (agentId) => ({ agentId }) }),
+		);
+		manager.appendCustomEntry(BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, {
+			version: 1,
+			sessionId: manager.getSessionId(),
+			bindings: { helper: "one-worker", other: "one-worker" },
+		});
+		expect(() => bindings.alias("one-worker")).toThrow("Ambiguous bot runtime bindings");
+		expect(() => bindings.runtime("helper")).toThrow("Ambiguous bot runtime bindings");
+	});
+
+	it("indexes roster teams and enabled direct and team routines once per projection", () => {
+		const teams = [
+			{ teamId: "z-team", memberAgentIds: ["bot-a", "bot-a"] },
+			{ teamId: "a-team", memberAgentIds: ["bot-a", "bot-b"] },
+		];
+		const routines = [
+			{ enabled: true, target: { kind: "bot", agentId: "bot-a" } },
+			{ enabled: false, target: { kind: "bot", agentId: "bot-a" } },
+			{ enabled: true, target: { kind: "team", teamId: "z-team" } },
+			{ enabled: true, target: { kind: "team", teamId: "z-team" } },
+		] as const;
+		const indexed = indexBotViewState(new Set(["bot-a", "bot-b"]), teams, routines);
+		expect(indexed.get("bot-a")).toEqual({
+			teamIds: ["z-team", "a-team"],
+			routineCount: 3,
+		});
+		expect(indexed.get("bot-b")).toEqual({ teamIds: ["a-team"], routineCount: 0 });
+	});
+
+	it("does not scan teams or routines for an empty roster", () => {
+		const unscanned = { [Symbol.iterator]: vi.fn<() => Iterator<never>>() };
+		expect(indexBotViewState(new Set(), unscanned, unscanned)).toEqual(new Map());
+		expect(unscanned[Symbol.iterator]).not.toHaveBeenCalled();
+	});
+
 	it("prefers failed status over awaiting_parent in botLiveState", () => {
 		const failedWorker: WorkerAgentView = {
 			agentId: "bot-1",
@@ -186,6 +260,7 @@ describe("bot awaiting_parent resolution and create contract", () => {
 			["rt-1", "bot-direct"],
 			["rt-2", "bot-session"],
 		]);
+		const revision = {};
 		const host = {
 			store: () => ({
 				getTeam: () => undefined,
@@ -207,8 +282,7 @@ describe("bot awaiting_parent resolution and create contract", () => {
 					}),
 			}),
 			bindings: () => ({
-				revision: () => ({}),
-				generationContext: () => ({}),
+				revision: () => revision,
 				alias: (rt: string) => runtimeMap.get(rt),
 			}),
 			isDelegateToolActive: () => true,
@@ -223,9 +297,19 @@ describe("bot awaiting_parent resolution and create contract", () => {
 			},
 		} as unknown as BotRosterHost;
 
-		const views = new BotRoster(host).list("openai/gpt-5");
+		const roster = new BotRoster(host);
+		const projection = vi.spyOn(host, "listWorkerAgents");
+		const views = roster.list("openai/gpt-5");
 		expect(views.find((v) => v.agentId === "bot-direct")?.state).toBe("idle");
 		expect(views.find((v) => v.agentId === "bot-session")?.state).toBe("idle");
+		views.pop();
+		expect(roster.chatCount("openai/gpt-5")).toBe(2);
+		expect(projection).toHaveBeenCalledOnce();
+		Object.assign(bots[0]!, { retired: true });
+		roster.invalidate();
+		expect(roster.chatCount("openai/gpt-5")).toBe(1);
+		expect(roster.list("openai/gpt-5")).toHaveLength(2);
+		expect(projection).toHaveBeenCalledTimes(2);
 	});
 
 	it("rejects message on bot action create instead of silently dropping it", async () => {

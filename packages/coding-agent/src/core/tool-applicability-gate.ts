@@ -1,4 +1,4 @@
-import { asRecord } from "@caupulican/pi-ai";
+import { asRecord } from "@caupulican/pi-ai/value-guards";
 import type { BeforeToolCallResult } from "../kernel/index.ts";
 import { choiceProbability } from "./decision/thresholds.ts";
 import type { SourceInfo } from "./source-info.ts";

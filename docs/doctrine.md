@@ -149,8 +149,10 @@ Both foreground and worker lanes use the same learned compaction costs. Each sup
 history and request overhead. Idle work owns one wake or one admitted job. Cancelling a job
 keeps its runtime reader until cleanup finishes. A prepared summary can be applied only to
 the branch, model, scope and settings it describes. A provider reading supplies an absolute
-context budget only for its matching checkpoint, timestamp and token count.
-Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts; packages/coding-agent/test/idle-compaction.test.ts; packages/coding-agent/test/context-audit-history.test.ts
+context budget only for its matching checkpoint, timestamp and token count. New measured
+cache evidence refreshes estimates on its provider while keeping account and wire policies
+separate. An unfinished history counts through its last request, including a tied ending.
+Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts; packages/coding-agent/test/idle-compaction.test.ts; packages/coding-agent/test/context-audit-history.test.ts; packages/coding-agent/test/cache-expiry-policy.test.ts
 
 **A live knowledge replacement authorizes only its own proved wire interval.** The request planner
 marks the exact final provider-message range occupied by request-only projections. A replacement may
@@ -762,7 +764,9 @@ window repeats the tier's number of times, classified as a runaway, never retrie
 comparison collapses ordered-list markers, so an enumerated loop whose only change is its number
 is still a loop, while rows that differ only in their numbers are still output. The guard samples
 raw argument deltas separately for each tool call even when partial JSON parsing stalls. A delta
-containing only JSON padding leaves the idle deadline unchanged.
+containing only JSON padding leaves the idle deadline unchanged. Each block closes once.
+Replayed endings and late deltas cannot renew a deadline. A change of phase applies the
+new silence allowance immediately. A disarmed or expired timer stays stopped.
 Enforced by: packages/coding-agent/src/kernel/reliability/watchdogs.ts (outputRepetition ends the stream as an output runaway before the cap); packages/coding-agent/src/kernel/reliability/classifier.ts (runaway_output is never retried); packages/coding-agent/test/provider-stream-watchdog.test.ts
 
 **Caller cancellation owns outer-stream settlement.** Before provider setup completes, cancellation
@@ -1447,8 +1451,16 @@ Enforced by: packages/coding-agent/src/core/goals/goal-session-controller.ts; pa
 
 **Model searches show newer versions first.** One display policy compares numeric versions
 across providers for browsing and search. Favorites and active selections keep their identity.
+Within a generation the rolling name precedes dated snapshots, newest snapshot first.
 Display order leaves saved cycling order, routing eligibility and calibration execution intact.
-Enforced by: packages/coding-agent/src/presentation/model-catalog.ts; packages/coding-agent/test/editor-submit-router.test.ts; packages/coding-agent/test/settings-router-selector.test.ts
+Enforced by: packages/coding-agent/src/presentation/model-catalog.ts; packages/coding-agent/test/editor-submit-router.test.ts; packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/list-models-scope.test.ts
+
+**The chat header counts the choices the switcher can open.** A retired bot remains selectable
+only in its open conversation. Only a current worker in the same conversation and team generation
+can supply a bot's live state. A branch change invalidates both worker ownership and the roster.
+The terminal may combine partial updates for a frame. Completion flushes the last update, and
+shutdown discards pending paints.
+Enforced by: packages/coding-agent/src/core/bots/bot-roster.ts; packages/coding-agent/src/core/delegation/bot-runtime-bindings.ts; packages/coding-agent/test/bot-awaiting-parent.test.ts; packages/coding-agent/test/chat-draft-preservation.test.ts; packages/coding-agent/test/interactive-streaming-work.test.ts
 
 **Settings follow the selected scope.** Changing the destination of an edit leaves every saved
 value intact. The next edit writes only the chosen field to that destination. Reopening the menu

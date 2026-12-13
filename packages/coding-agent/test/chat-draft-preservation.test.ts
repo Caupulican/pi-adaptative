@@ -43,13 +43,14 @@ function setupHarness(
 	const editor = new CustomEditor(tui, getEditorTheme(), keybindings);
 
 	const sendTeam = vi.fn(async () => ({ deliveries: [] }));
+	const resolveModelSpec = vi.fn(() => ({ provider: "fixture", modelId: "default" }));
 	const controller = new BotTeamChatController({
 		ui: tui,
 		getSessionPort: () =>
 			({
 				getRootModelLabel: () => "test-model",
 				listPersistentBots: () =>
-					store.listBots().map((bot) => ({
+					store.listBots({ includeRetired: true }).map((bot) => ({
 						...bot,
 						modelRef: `${bot.provider}/${bot.modelId}`,
 						state: bot.retired ? ("retired" as const) : ("idle" as const),
@@ -58,6 +59,14 @@ function setupHarness(
 						controllable: true,
 					})),
 				listPersistentTeams: () => store.listTeams(),
+				resolveModelSpec,
+				upsertPersistentBot: store.upsertBot.bind(store),
+				setPersistentTeamMembers: store.setTeamMembers.bind(store),
+				backgroundLanes: {
+					get chatTargetCount() {
+						return store.listBots().length + store.countTeams();
+					},
+				},
 				getPersistentTeam: (id: string) => store.getTeam(id),
 				upsertPersistentTeam: (input: Parameters<PersistentBotTeamStore["upsertTeam"]>[0]) =>
 					store.upsertTeam(input),
@@ -80,10 +89,23 @@ function setupHarness(
 		setEditorDraft: (draft) => restoreEditorDraft(editor, draft),
 	});
 
-	return { store, editor, controller, sendTeam };
+	return { store, editor, controller, sendTeam, resolveModelSpec };
 }
 
 describe("BotTeamChatController per-target draft preservation (M7)", () => {
+	it("resolves the roster and model once when adding several missing members", async () => {
+		const { controller, store, resolveModelSpec } = setupHarness();
+		store.upsertTeam({ teamId: "crew", memberAgentIds: ["bot-a"] });
+		const bots = vi.spyOn(store, "listBots");
+		await controller.handleTargetCommand("team", "members crew bot-a,bot-c,bot-d,bot-c");
+		expect(store.getTeam("crew")?.memberAgentIds).toEqual(["bot-a", "bot-c", "bot-d"]);
+		expect(bots).toHaveBeenCalledOnce();
+		expect(resolveModelSpec).toHaveBeenCalledOnce();
+		await controller.handleTargetCommand("team", "members crew bot-d,bot-a");
+		expect(store.getTeam("crew")?.memberAgentIds).toEqual(["bot-d", "bot-a"]);
+		expect(resolveModelSpec).toHaveBeenCalledOnce();
+	});
+
 	it("reads the title and switch count together and keeps only the open retired chat selectable", async () => {
 		const { controller, store } = setupHarness();
 		const bots = vi.spyOn(store, "listBots");
@@ -94,17 +116,21 @@ describe("BotTeamChatController per-target draft preservation (M7)", () => {
 			switchLabel: text.switchCount(2),
 		});
 		expect(bots).toHaveBeenCalledOnce();
-		expect(teams).toHaveBeenCalledOnce();
+		expect(teams).not.toHaveBeenCalled();
 		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
-		bots.mockReturnValue(store.listBots().map((bot) => ({ ...bot, retired: true })));
+		store.retireBot("bot-a");
+		store.retireBot("bot-b");
 		expect(controller.getChatRoster()).toMatchObject({
 			activeTarget: { kind: "bot", agentId: "bot-a" },
 			rootModelLabel: "test-model",
 			bots: [{ agentId: "bot-a" }],
 		});
+		teams.mockClear();
 		expect(controller.getConversationHeader().switchLabel).toBe(text.switchBack);
+		expect(teams).not.toHaveBeenCalled();
 		await controller.switchTarget({ kind: "root" });
 		expect(controller.getChatBots()).toEqual([]);
+		expect(controller.getConversationHeader()).toEqual({ title: text.conversation, switchLabel: text.switchChip });
 	});
 
 	it("uses the active bot for an unqualified team inbox and honors an explicit team", async () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sameElements } from "@caupulican/pi-ai";
+import { sameElements } from "@caupulican/pi-ai/value-guards";
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";

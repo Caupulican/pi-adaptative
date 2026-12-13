@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { sameElements } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Api, Model } from "@caupulican/pi-ai/types";
+import { sameElements } from "@caupulican/pi-ai/value-guards";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "../context/tool-output-packer.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "../delegation/worker-fleet-limits.ts";

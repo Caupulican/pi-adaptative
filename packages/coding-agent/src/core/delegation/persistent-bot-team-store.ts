@@ -112,9 +112,9 @@ import {
 import {
 	botLiveState,
 	compareBotViews,
+	indexBotViewState,
 	type PersistentBotView,
 	parseModelRef,
-	teamIdsOf,
 	workerLaneByAgentId,
 } from "./persistent-bot-view-state.ts";
 import {
@@ -320,7 +320,7 @@ export function isCurrentTeamMember(
 export const RESERVED_BOT_CREATOR_IDS: ReadonlySet<string> = new Set(["root", "owner"]);
 
 /** A group's member ids as saved: each trimmed and normalized, blanks dropped, each id once. */
-function normalizedMemberIds(ids: readonly string[]): string[] {
+export function normalizedMemberIds(ids: readonly string[]): string[] {
 	const trimmed = ids.map((id) => id.trim()).filter((id) => id.length > 0);
 	return Array.from(new Set(trimmed.map((id) => normalizeBotOrTeamId(id, "memberAgentId"))));
 }
@@ -1100,6 +1100,10 @@ export class PersistentBotTeamStore {
 			this._cachedTeamList = Array.from(this.teams.values()).map((team) => this.teamView(team));
 		}
 		return this._cachedTeamList.map((team) => ({ ...team, memberAgentIds: [...team.memberAgentIds] }));
+	}
+
+	countTeams(): number {
+		return this.teams.size;
 	}
 
 	getTeam(teamId: string): PersistentTeamRecord | undefined {
@@ -2045,10 +2049,11 @@ export class PersistentBotTeamStore {
 		for (const botId of this.bots.keys()) if (isBotId(botId)) allAgentIds.add(botId);
 		for (const agentId of liveAgentById.keys()) allAgentIds.add(agentId);
 		for (const agentId of laneByAgentId.keys()) allAgentIds.add(agentId);
+		const viewState = indexBotViewState(allAgentIds, this.teams.values(), this.routines.values());
 
 		const views: PersistentBotView[] = [];
 
-		for (const agentId of allAgentIds) {
+		for (const [agentId, { teamIds, routineCount }] of viewState) {
 			const storedBot = this.bots.get(agentId);
 			const botRecord =
 				storedBot && !includeDirectContinuity
@@ -2079,8 +2084,6 @@ export class PersistentBotTeamStore {
 				liveAgent?.lastResult?.reasonCode ??
 				botRecord?.lastSummary;
 
-			const teamIds = teamIdsOf(this.teams.values(), agentId);
-
 			const persistent = botRecord !== undefined;
 			const controllable = liveAgent?.controllable ?? !botRecord?.retired;
 
@@ -2093,13 +2096,6 @@ export class PersistentBotTeamStore {
 				new Date().toISOString();
 
 			const unreadCount = botRecord && botUnread(botRecord) ? 1 : 0;
-			const routineCount = Array.from(this.routines.values()).filter(
-				(r) =>
-					r.enabled &&
-					((r.target.kind === "bot" && r.target.agentId === agentId) ||
-						(r.target.kind === "team" && teamIds.includes(r.target.teamId))),
-			).length;
-
 			views.push({
 				agentId,
 				displayName,

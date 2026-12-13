@@ -7,6 +7,7 @@ import {
 } from "@caupulican/pi-ai";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+	createSilenceWatchdog,
 	type StreamIdleOptions,
 	StreamStallError,
 	withStreamIdleWatchdog,
@@ -63,6 +64,46 @@ async function watchedProvider(options: Partial<StreamIdleOptions> = {}) {
 }
 
 afterEach(() => vi.useRealTimers());
+
+it("refreshes one timer for steady progress, changes bounds and expires only once", () => {
+	vi.useFakeTimers();
+	const schedule = vi.spyOn(globalThis, "setTimeout");
+	try {
+		const onSilence = vi.fn();
+		const guard = createSilenceWatchdog({ silenceMs: 100, onSilence });
+		vi.advanceTimersByTime(50);
+		guard.touch();
+		expect(schedule).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(60);
+		expect(onSilence).not.toHaveBeenCalled();
+		guard.touch(200);
+		expect(schedule).toHaveBeenCalledTimes(2);
+		vi.advanceTimersByTime(199);
+		expect(onSilence).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		guard.touch();
+		vi.advanceTimersByTime(200);
+		expect(onSilence).toHaveBeenCalledOnce();
+		expect(schedule).toHaveBeenCalledTimes(2);
+	} finally {
+		schedule.mockRestore();
+	}
+});
+
+it("ignores a late delta after an empty block end without changing the current deadline", async () => {
+	const { provider, stream, onStall } = await watchedProvider();
+	const partial = message([
+		{ type: "thinking", thinking: "Plan" },
+		{ type: "text", text: "" },
+	]);
+	provider.push({ type: "thinking_delta", contentIndex: 0, delta: "Plan", partial });
+	provider.push({ type: "text_end", contentIndex: 1, content: "", partial });
+	await vi.advanceTimersByTimeAsync(150);
+	provider.push({ type: "text_delta", contentIndex: 1, delta: "late", partial });
+	await vi.advanceTimersByTimeAsync(50);
+	expect(onStall).toHaveBeenCalledExactlyOnceWith({ phase: "quiet", elapsedMs: 200 });
+	expect(await stream.result()).toMatchObject({ stopReason: "error" });
+});
 
 it.each([
 	{ type: "text_delta", phase: "active", elapsedMs: 100, block: { type: "text", text: "Draft" } },

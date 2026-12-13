@@ -729,7 +729,8 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const sessionRepo = initGitRepo(join(root, "pi-adaptative"), "app.ts", "export const ok = true;\n");
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
 			const symlinkRepo = join(root, "pi-adaptative-link");
-			symlinkSync(sessionRepo, symlinkRepo);
+			const directoryLink = process.platform === "win32" ? "junction" : "dir";
+			symlinkSync(sessionRepo, symlinkRepo, directoryLink);
 
 			const nested = join(siblingRepo, "nested");
 			mkdirSync(join(nested, ".git"), { recursive: true });
@@ -737,7 +738,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			writeFileSync(file, "");
 			expect(findCandidateRepository(nested)).toBe(siblingRepo);
 			const linked = join(sessionRepo, "linked-source");
-			symlinkSync(nested, linked, "dir");
+			symlinkSync(nested, linked, directoryLink);
 			const reviewChanges = (...newlyModifiedFiles: string[]) =>
 				resolvePeerReviewOperationCwd({ stage: "delivery", newlyModifiedFiles, evidence: "" }, sessionRepo);
 			expect(findCandidateRepository(linked)).toBe(siblingRepo);
@@ -980,6 +981,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 		const storage = createSessionVerificationStorage(() => manager);
 		const branchKey = storage.getBranchKey();
 		const receiverId = manager.getSessionId();
+		const registration = { id: "peer_review:k1", receiverId, digest: "a".repeat(64) };
 		storage.appendRecord(branchKey, {
 			version: 1,
 			branchKey,
@@ -988,8 +990,11 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			obligations: [],
 			receipts: [],
 			judgedTokens: [],
-			reportRegistrations: [{ id: "peer_review:k1", receiverId, digest: "digest-1" }],
+			reportRegistrations: [registration],
 		});
+		expect(createSessionVerificationStorage(() => manager).readRecords(branchKey)?.reportRegistrations).toEqual([
+			registration,
+		]);
 		// Clear reportRegistrations explicitly to [] on sequence 1, verify delta preserves [] across reload.
 		storage.appendRecord(branchKey, {
 			version: 1,

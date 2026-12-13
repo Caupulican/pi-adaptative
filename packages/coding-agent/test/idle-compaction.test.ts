@@ -124,14 +124,17 @@ it("prices each useful return once, counts early returns, and prefers the latest
 		coldUsdPerMillion: 10,
 		outputUsdPerMillion: 1,
 		summarizerSharesLane: true,
-		candidateTimesMs: [50, 10, 30, 10, 200, 0],
+		candidateTimesMs: [50, 10, 30, 10, 200, 0, 500],
 		returnGapsMs: [0, 10, 100, 200, -1, Number.NaN],
 		retainedAt,
 	};
 	const plan = planIdlePreparation(input);
 	expect(plan?.prepareAtMs).toBe(50);
 	expect(plan?.valueUsd).toBeCloseTo((0.9 - 0.101) / 2);
+	// Two useful returns share three preparation costs. Times at or beyond the last gap need no price.
 	expect(retainedAt.mock.calls.flat().sort((a, b) => a - b)).toEqual([10, 30, 50, 100, 200]);
+	retainedAt.mockClear();
 	expect(planIdlePreparation({ ...input, returnGapsMs: [0, 5, 10] })).toBeUndefined();
+	expect(retainedAt).not.toHaveBeenCalled();
 	expect(planIdlePreparation({ ...input, retainedAt: () => undefined })).toBeUndefined();
 });

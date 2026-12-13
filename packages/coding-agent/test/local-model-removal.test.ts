@@ -12,6 +12,11 @@ import {
 	removeLocalModel,
 } from "../src/modes/interactive/local-model-commands.ts";
 
+vi.mock(import("../src/core/models/local-registration.ts"), async (importOriginal) => {
+	const original = await importOriginal();
+	return { ...original, unregisterLocalModel: vi.fn(original.unregisterLocalModel) };
+});
+
 it("lists installed generations newest first without treating parameter sizes as versions", async () => {
 	const fitness = vi
 		.spyOn(FitnessStore, "forAgentDir")
@@ -76,7 +81,8 @@ it("removes empty Pi providers while retaining shared llama.cpp settings", () =>
 
 it("discloses deleted weights and retains fitness when registration refuses the edit", async () => {
 	const unregister = vi
-		.spyOn(registration, "unregisterLocalModel")
+		.mocked(registration.unregisterLocalModel)
+		.mockReset()
 		.mockReturnValue({ ok: false, reason: "refused", modelsJsonPath: "fixture" });
 	const fitness = vi.spyOn(FitnessStore, "forAgentDir").mockImplementation(() => {
 		throw new Error("unexpected fitness access");
@@ -120,7 +126,8 @@ it("only a confirmed Prism uninstall deletes the two repository-scoped downloads
 	const response = Promise.withResolvers<Response>();
 	const runtime = new PrismLlamaCppRuntime({ agentDir, deps: { fetchFn: async () => response.promise } });
 	const unregister = vi
-		.spyOn(registration, "unregisterLocalModel")
+		.mocked(registration.unregisterLocalModel)
+		.mockReset()
 		.mockReturnValue({ ok: false, reason: "refused", modelsJsonPath: "fixture" });
 	const showStatus = vi.fn();
 	const host = {

@@ -135,14 +135,11 @@ export function laneParts(lane: string): { api: string; provider: string; modelI
 /**
  * Who serves a lane's cache. A routing or hosting provider names its models `vendor/model`: each vendor
  * behind it keeps its own cache, so lanes pool with their vendor's lanes, never with every model the
- * provider fronts. `vendor` is whose documented cache lifetime applies.
+ * provider fronts.
  */
-export function cacheHost(lane: string): { key: string; vendor: string } {
-	const { provider, modelId } = laneParts(lane);
+function cacheHostKey({ provider, modelId }: ReturnType<typeof laneParts>): string {
 	const slash = modelId.indexOf("/");
-	if (slash <= 0) return { key: provider, vendor: provider };
-	const vendor = modelId.slice(0, slash);
-	return { key: `${provider}/${vendor}`, vendor };
+	return slash <= 0 ? provider : `${provider}/${modelId.slice(0, slash)}`;
 }
 
 export function gapBinIndex(gapMs: number, binsPerDecade: number): number {
@@ -177,10 +174,6 @@ interface BinAccumulator {
 	lowConfidenceWeight: number;
 }
 
-interface LevelBins {
-	readonly bins: Map<number, BinAccumulator>;
-}
-
 function measuring(observation: SurvivalObservation): observation is SurvivalObservation & {
 	gapMs: number;
 	retained: number;
@@ -194,26 +187,32 @@ function measuring(observation: SurvivalObservation): observation is SurvivalObs
 	);
 }
 
-function accumulate(observations: readonly SurvivalObservation[], settings: SurvivalSettings, now: number): LevelBins {
-	const bins = new Map<number, BinAccumulator>();
-	for (const observation of observations) {
-		if (!measuring(observation)) continue;
-		const weight = decayWeight(now - observation.observedAt, settings.halfLifeMs);
-		if (!(weight > 0)) continue;
-		const index = gapBinIndex(observation.gapMs, settings.binsPerDecade);
-		const bin = bins.get(index) ?? { weight: 0, weightSquared: 0, weightedRetained: 0, lowConfidenceWeight: 0 };
-		bin.weight += weight;
-		bin.weightSquared += weight * weight;
-		bin.weightedRetained += weight * Math.min(1, Math.max(0, observation.retained));
-		if (observation.prefixIntact === "unknown") bin.lowConfidenceWeight += weight;
+function addMeasurement(
+	bins: Map<number, BinAccumulator>,
+	index: number,
+	weight: number,
+	weightedRetained: number,
+	lowConfidence: boolean,
+): void {
+	let bin = bins.get(index);
+	if (!bin) {
+		bin = { weight: 0, weightSquared: 0, weightedRetained: 0, lowConfidenceWeight: 0 };
 		bins.set(index, bin);
 	}
-	return { bins };
+	bin.weight += weight;
+	bin.weightSquared += weight * weight;
+	bin.weightedRetained += weightedRetained;
+	if (lowConfidence) bin.lowConfidenceWeight += weight;
 }
 
 /** Kish effective sample size: equal weights give the count, skewed weights give fewer. */
-function effectiveN(bin: BinAccumulator | undefined): number {
+export function effectiveN(bin: { weight: number; weightSquared: number } | undefined): number {
 	return bin && bin.weightSquared > 0 ? (bin.weight * bin.weight) / bin.weightSquared : 0;
+}
+
+/** Give the parent estimate a fixed weight as the lane accumulates its own evidence. */
+export function pooledMean(mean: number, n: number, parent: number, poolingWeight: number): number {
+	return (n * mean + poolingWeight * parent) / (n + poolingWeight);
 }
 
 function shrink(
@@ -221,11 +220,9 @@ function shrink(
 	parent: number | undefined,
 	poolingWeight: number,
 ): number | undefined {
-	const n = effectiveN(own);
-	const mean = own && own.weight > 0 ? own.weightedRetained / own.weight : undefined;
-	if (mean === undefined) return parent;
-	if (parent === undefined) return mean;
-	return (n * mean + poolingWeight * parent) / (n + poolingWeight);
+	if (!own || !(own.weight > 0)) return parent;
+	const mean = own.weightedRetained / own.weight;
+	return parent === undefined ? mean : pooledMean(mean, effectiveN(own), parent, poolingWeight);
 }
 
 /** Pool-adjacent-violators for a non-increasing sequence; entries without a value are skipped. */
@@ -233,31 +230,31 @@ export function nonIncreasing(
 	values: readonly (number | undefined)[],
 	weights: readonly number[],
 ): (number | undefined)[] {
-	const blocks: { value: number; weight: number; indices: number[] }[] = [];
+	const blocks: { value: number; weight: number; end: number }[] = [];
 	values.forEach((value, index) => {
 		if (value === undefined) return;
-		blocks.push({ value, weight: Math.max(weights[index] ?? 0, Number.EPSILON), indices: [index] });
-		while (blocks.length > 1) {
-			const last = blocks[blocks.length - 1];
-			const previous = blocks[blocks.length - 2];
-			if (previous.value >= last.value) break;
-			const weight = previous.weight + last.weight;
-			blocks.splice(blocks.length - 2, 2, {
-				value: (previous.value * previous.weight + last.value * last.weight) / weight,
-				weight,
-				indices: [...previous.indices, ...last.indices],
-			});
+		const block = { value, weight: Math.max(weights[index] ?? 0, Number.EPSILON), end: index };
+		while (blocks.length) {
+			const previous = blocks[blocks.length - 1]!;
+			if (previous.value >= block.value) break;
+			const weight = previous.weight + block.weight;
+			block.value = (previous.value * previous.weight + block.value * block.weight) / weight;
+			block.weight = weight;
+			blocks.pop();
 		}
+		blocks.push(block);
 	});
-	const out: (number | undefined)[] = values.map(() => undefined);
-	for (const block of blocks) for (const index of block.indices) out[index] = block.value;
+	const out = values.slice();
+	let index = 0;
+	for (const block of blocks) {
+		for (; index <= block.end; index++) if (values[index] !== undefined) out[index] = block.value;
+	}
 	return out;
 }
 
 /**
  * The survival curve of one lane from every observation available (all lanes: the lane's model and
- * provider peers are its pooling parents). `retention` selects the documented TTL prior where the
- * provider has one.
+ * provider peers are its pooling parents). Only the previous response can supply the TTL prior.
  */
 export function survivalCurve(
 	observations: readonly SurvivalObservation[],
@@ -266,34 +263,52 @@ export function survivalCurve(
 	now: number,
 	previous?: CacheResponsePolicy,
 ): SurvivalCurve {
-	const { provider, modelId } = laneParts(lane);
+	const target = laneParts(lane);
+	const host = cacheHostKey(target);
 	const policy = previous?.cachePolicy;
-	const eligible =
-		policy?.lane === lane && policy.kind !== "unknown"
-			? observations.filter(
-					(row) =>
-						row.measuredCachePolicy?.lane === row.lane &&
-						row.measuredCachePolicy.accountScope === policy.accountScope &&
-						row.measuredCachePolicy.kind === policy.kind &&
-						row.measuredCachePolicy.wirePolicy === policy.wirePolicy &&
-						row.measuredCachePolicy.ttlMs === policy.ttlMs,
-				)
-			: [];
-	const laneObservations = eligible.filter((row) => row.lane === lane);
-	const modelObservations = eligible.filter((o) => {
-		const parts = laneParts(o.lane);
-		return parts.provider === provider && parts.modelId === modelId;
-	});
-	const host = cacheHost(lane);
-	const providerObservations = eligible.filter((o) => cacheHost(o.lane).key === host.key);
-	const laneBins = accumulate(laneObservations, settings, now).bins;
-	const modelBins = accumulate(modelObservations, settings, now).bins;
-	const providerBins = accumulate(providerObservations, settings, now).bins;
+	const laneBins = new Map<number, BinAccumulator>();
+	const modelBins = new Map<number, BinAccumulator>();
+	const providerBins = new Map<number, BinAccumulator>();
+	let laneObservations = 0;
+	let minCacheableTokens: number | undefined;
+	let lastIndex = -1;
+	if (policy?.lane === lane && policy.kind !== "unknown") {
+		for (const row of observations) {
+			const measured = row.measuredCachePolicy;
+			if (
+				measured?.lane !== row.lane ||
+				measured.accountScope !== policy.accountScope ||
+				measured.kind !== policy.kind ||
+				measured.wirePolicy !== policy.wirePolicy ||
+				measured.ttlMs !== policy.ttlMs
+			)
+				continue;
+			const own = row.lane === lane;
+			// An observed hit establishes a cacheable size even when the prefix changed.
+			if (own) {
+				laneObservations++;
+				if (row.cacheReadTokens > 0)
+					minCacheableTokens = Math.min(minCacheableTokens ?? row.promptTokens, row.promptTokens);
+			}
+			if (!measuring(row)) continue;
+			const parts = own ? target : laneParts(row.lane);
+			const sameModel = parts.provider === target.provider && parts.modelId === target.modelId;
+			if (!sameModel && cacheHostKey(parts) !== host) continue;
+			const weight = decayWeight(now - row.observedAt, settings.halfLifeMs);
+			if (!(weight > 0)) continue;
+			const index = gapBinIndex(row.gapMs, settings.binsPerDecade);
+			lastIndex = Math.max(lastIndex, index);
+			const retained = weight * Math.min(1, Math.max(0, row.retained));
+			const lowConfidence = row.prefixIntact === "unknown";
+			addMeasurement(providerBins, index, weight, retained, lowConfidence);
+			if (sameModel) addMeasurement(modelBins, index, weight, retained, lowConfidence);
+			if (own) addMeasurement(laneBins, index, weight, retained, lowConfidence);
+		}
+	}
 	const bounds = policy?.lane === lane ? cacheExpiryBounds(previous) : undefined;
 	const ttlMs = bounds?.coldAfterMs;
 	const warmUntilMs = bounds?.warmUntilMs;
 
-	let lastIndex = Math.max(-1, ...laneBins.keys(), ...modelBins.keys(), ...providerBins.keys());
 	if (ttlMs !== undefined) lastIndex = Math.max(lastIndex, gapBinIndex(ttlMs, settings.binsPerDecade) + 1);
 
 	const raw: (number | undefined)[] = [];
@@ -321,12 +336,6 @@ export function survivalCurve(
 	}
 	const monotone = nonIncreasing(raw, weights);
 
-	let minCacheableTokens: number | undefined;
-	for (const observation of laneObservations) {
-		if (observation.cacheReadTokens > 0) {
-			minCacheableTokens = Math.min(minCacheableTokens ?? observation.promptTokens, observation.promptTokens);
-		}
-	}
 	return {
 		lane,
 		bins: monotone.map((retained, index) => {
@@ -343,7 +352,7 @@ export function survivalCurve(
 			};
 		}),
 		minCacheableTokens,
-		laneObservations: laneObservations.length,
+		laneObservations,
 		priorTtlMs: ttlMs,
 		priorWarmUntilMs: warmUntilMs,
 	};
@@ -397,23 +406,25 @@ export interface LineageEpisode {
  * the evidence never falls to one half past `elapsed` (too few lineages that long have ended).
  */
 export function medianRemainingRequests(episodes: readonly LineageEpisode[], elapsed: number): number | undefined {
-	const atRisk = episodes.filter((episode) => episode.requests > elapsed);
-	if (atRisk.length === 0) return undefined;
-	const lengths = [...new Set(atRisk.filter((episode) => episode.ended).map((episode) => episode.requests))].sort(
-		(a, b) => a - b,
-	);
-	let survival = 1;
-	for (const length of lengths) {
-		let exposed = 0;
-		let ended = 0;
-		for (const episode of atRisk) {
-			const weight = episode.weight ?? 1;
-			if (episode.requests >= length) exposed += weight;
-			if (episode.ended && episode.requests === length) ended += weight;
+	const lengths = new Map<number, { requests: number; exposed: number; ended: number }>();
+	for (const { requests, ended, weight = 1 } of episodes) {
+		if (!(requests > elapsed) || weight === 0) continue;
+		let group = lengths.get(requests);
+		if (!group) {
+			group = { requests, exposed: 0, ended: 0 };
+			lengths.set(requests, group);
 		}
-		if (exposed <= 0) continue;
+		group.exposed += weight;
+		if (ended) group.ended += weight;
+	}
+	// A censored episode contributes through its last request, including any endings tied there.
+	const ordered = [...lengths.values()].sort((a, b) => a.requests - b.requests);
+	for (let i = ordered.length - 2; i >= 0; i--) ordered[i]!.exposed += ordered[i + 1]!.exposed;
+	let survival = 1;
+	for (const { requests, exposed, ended } of ordered) {
+		if (ended === 0 || exposed <= 0) continue;
 		survival *= 1 - ended / exposed;
-		if (survival <= 0.5) return length - elapsed;
+		if (survival <= 0.5) return requests - elapsed;
 	}
 	return undefined;
 }

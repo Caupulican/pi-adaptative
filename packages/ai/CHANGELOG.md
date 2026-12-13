@@ -3,6 +3,7 @@
 ### Changed
 
 - Refreshed the model catalog. OpenRouter and Command Code now share a marker for sign-ins with no expiry so clients can skip date conversion.
+- Storage and message readers can import the shared value checks without loading the provider catalog.
 
 ## [0.105.31] - 2026-12-13
 

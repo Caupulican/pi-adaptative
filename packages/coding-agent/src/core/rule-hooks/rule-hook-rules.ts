@@ -1,4 +1,4 @@
-import { asRecord } from "@caupulican/pi-ai";
+import { asRecord } from "@caupulican/pi-ai/value-guards";
 import { getCwdRelativePath, resolvePath } from "../../utils/paths.ts";
 import { PLAN_OFFERED_JOIN_KINDS } from "../plan/plan-graph.ts";
 import { ASSIGN_TOOL_NAME } from "../tools/assign-tool-name.ts";

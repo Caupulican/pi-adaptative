@@ -6,7 +6,7 @@
  * then the span from the first opening brace to the last closing brace). Schema and trust checks
  * remain the caller's responsibility.
  */
-import { asRecord } from "@caupulican/pi-ai";
+import { asRecord } from "@caupulican/pi-ai/value-guards";
 export function parseModelOutputJsonObject(text: string): Record<string, unknown> | undefined {
 	const whole = parseJsonObject(text);
 	if (whole !== undefined) return whole ?? undefined;

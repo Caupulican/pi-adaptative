@@ -11,6 +11,34 @@ function bunConnection() {
 }
 
 describe("Bun SQLite connection", () => {
+	it("reuses a cached statement and returns fresh arrays containing only valid rows", () => {
+		const engine = bunConnection();
+		const db = wrapBunDatabase(engine);
+		const statement = db.statement("SELECT value FROM fixture");
+		expect(db.statement("SELECT value FROM fixture")).toBe(statement);
+		expect(engine.prepare).toHaveBeenCalledExactlyOnceWith("SELECT value FROM fixture");
+
+		const native = engine.prepare.mock.results[0]!.value;
+		const row = { value: 1 };
+		native.get.mockReturnValueOnce(row).mockReturnValueOnce(null).mockReturnValueOnce([]);
+		expect(statement.get()).toBe(row);
+		expect(statement.get()).toBeUndefined();
+		expect(statement.get()).toBeUndefined();
+
+		const malformed = [null, undefined, [], "not a row", 1, false, Symbol("row")];
+		native.all.mockReturnValueOnce([row, ...malformed]);
+		const firstRows = statement.all();
+		expect(firstRows).toEqual([row]);
+		native.all.mockReturnValueOnce([row]);
+		const secondRows = statement.all();
+		expect(secondRows).toEqual([row]);
+		expect(secondRows).not.toBe(firstRows);
+		native.all.mockReturnValueOnce({ value: 1 });
+		expect(statement.all()).toEqual([]);
+		db[Symbol.dispose]();
+		expect(native.finalize).toHaveBeenCalledOnce();
+	});
+
 	it.each([undefined, 0, 123])("enables foreign keys and configures the timeout for %s", (busyTimeoutMs) => {
 		const engine = bunConnection();
 		const db = wrapBunDatabase(engine, busyTimeoutMs === undefined ? undefined : { busyTimeoutMs });
@@ -69,7 +97,8 @@ describe("Bun SQLite connection", () => {
 	it.each([false, true])("finalizes all statements before closing once, with finalize failure %s", (failFirst) => {
 		const engine = bunConnection();
 		const db = wrapBunDatabase(engine);
-		db.prepare("SELECT 1");
+		db.statement("SELECT 1");
+		db.statement("SELECT 1");
 		db.prepare("SELECT 2");
 		const [first, second] = engine.prepare.mock.results.map((result) => result.value);
 		if (failFirst) {

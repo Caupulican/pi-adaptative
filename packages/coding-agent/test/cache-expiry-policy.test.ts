@@ -30,10 +30,13 @@ import {
 import {
 	type CacheExpiryPolicy,
 	cacheExpiryBounds,
+	medianRemainingRequests,
+	nonIncreasing,
 	predictRetained,
 	survivalCurve,
 } from "../src/core/context/cache-survival.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
+import { ledgerSamples, sortedMedian } from "../src/core/operator-projection/ledger-measurements.ts";
 
 const model: Model<"anthropic-messages"> = {
 	id: "claude-fixture",
@@ -222,6 +225,8 @@ it("clears prior clock state on no-touch/unknown results and schedules both cons
 });
 
 it("migrates legacy rows as unknown and resumes the exact session/lane/account policy from SQLite", () => {
+	// Store startup applies the retention window. Its clock must match the observation timestamps.
+	vi.spyOn(Date, "now").mockReturnValue(16_000);
 	const dir = mkdtempSync(join(tmpdir(), "pi-cache-policy-"));
 	dirs.push(dir);
 	const databasePath = join(dir, "ledger.sqlite");
@@ -234,7 +239,7 @@ it("migrates legacy rows as unknown and resumes the exact session/lane/account p
 	).run("legacy", dir, lane, 1000, 1000, 900, "true");
 	old.close();
 	const first = storeAt(databasePath);
-	expect(first.latestCacheObservation("legacy", lane)?.cachePolicy).toBeUndefined();
+	expect(first.latestCacheObservation("legacy", lane)).toEqual({ observedAt: 1000, promptTokens: 1000 });
 	const row = {
 		sessionId: "owner",
 		cwd: dir,
@@ -347,6 +352,114 @@ it("does not reclassify legacy or differently scoped hit observations using the 
 	});
 	expect(measured.laneObservations).toBe(1);
 	expect(predictRetained(measured, 1000, settings.binsPerDecade)).toBe(1);
+});
+
+const automatic = (key: string) => policy({ lane: key, kind: "automatic", ttlMs: undefined, wirePolicy: "automatic" });
+function reading(key: string, retained: number) {
+	return {
+		lane: key,
+		measuredCachePolicy: automatic(key),
+		observedAt: 1_000,
+		gapMs: 1_000,
+		retained,
+		promptTokens: 1_000,
+		cacheReadTokens: 100,
+		prefixIntact: "true" as const,
+	};
+}
+
+it("refreshes a provider's sibling curves from new observations without reloading the ledger", () => {
+	const ledger = storeAt(":memory:");
+	const loads = vi.spyOn(ledger, "measuredCacheObservationsForProvider");
+	const knowledge = new CacheKnowledge(() => ledger, settings);
+	const sibling = cacheLaneKey("other-api", model.provider, model.id);
+	const unrelated = cacheLaneKey(model.api, "other-provider", model.id);
+	const forecast = (key: string) =>
+		knowledge.retainedAfter(key, 1_000, 2_000, { observedAt: 1_000, cachePolicy: automatic(key) })?.retained;
+	for (const key of [lane, sibling, unrelated]) expect(forecast(key)).toBeUndefined();
+	knowledge.noteObservation({ ...reading(lane, 0.75), sessionId: "owner", cwd: "." });
+	expect(forecast(lane)).toBe(0.75);
+	expect(forecast(sibling)).toBe(0.75);
+	expect(forecast(unrelated)).toBeUndefined();
+	expect(loads.mock.calls.map(([provider]) => provider)).toEqual([model.provider, "other-provider"]);
+});
+
+it("pools a measured gap only with the same model, cache host and account", () => {
+	const current = cacheLaneKey("api", "router", "vendor/one");
+	const curve = survivalCurve(
+		[
+			{ ...reading(current, 0.25), prefixIntact: "unknown" },
+			reading(cacheLaneKey("other-api", "router", "vendor/one"), 0.75),
+			reading(cacheLaneKey("api", "router", "vendor/two"), 1),
+			reading(cacheLaneKey("api", "router", "other/one"), 0),
+			reading(cacheLaneKey("api", "other", "vendor/one"), 0),
+			{ ...reading(current, 0), measuredCachePolicy: { ...automatic(current), accountScope: "another" } },
+			{ ...reading(current, 1), prefixIntact: "false", promptTokens: 200 },
+		],
+		current,
+		{ ...settings, poolingWeight: 1 },
+		2_000,
+		{ observedAt: 1_000, cachePolicy: automatic(current) },
+	);
+	expect(curve).toMatchObject({ laneObservations: 2, minCacheableTokens: 200 });
+	expect(curve.bins[1]).toMatchObject({ source: "lane", laneEffectiveN: 1, lowConfidenceShare: 1 });
+	// The host mean is 2/3, then the model estimate is 5/9 and the lane pools that with 1/4.
+	expect(curve.bins[1]?.retained).toBeCloseTo(29 / 72, 12);
+});
+
+it("keeps censored histories exposed through tied endings and conditions on elapsed requests", () => {
+	const episodes = [
+		{ requests: 9, ended: true, weight: 1 },
+		{ requests: 4, ended: false, weight: 2 },
+		{ requests: 4, ended: true, weight: 1 },
+		{ requests: 4, ended: true, weight: 0.5 },
+		{ requests: 1, ended: true, weight: 20 },
+	];
+	expect(medianRemainingRequests(episodes, 0)).toBe(1);
+	expect(medianRemainingRequests(episodes, 1)).toBe(8);
+	expect(medianRemainingRequests(episodes, 4)).toBe(5);
+	expect(medianRemainingRequests(episodes, 9)).toBeUndefined();
+	expect(medianRemainingRequests(episodes.slice(1), 1)).toBeUndefined();
+	expect(
+		medianRemainingRequests(
+			[
+				{ requests: 5, ended: true },
+				{ requests: 5, ended: false },
+			],
+			1,
+		),
+	).toBe(4);
+});
+
+it("keeps fractional route estimates separate from rounded duration and token measurements", () => {
+	const values = ledgerSamples([{ n: 1 }, { n: null }, { n: Infinity }, {}, { n: 2 }], "n");
+	expect(values).toEqual([1, 2]);
+	expect(sortedMedian(values, "exact")).toBe(1.5);
+	expect(sortedMedian(values, "rounded")).toBe(2);
+	expect(sortedMedian([], "rounded")).toBeUndefined();
+});
+
+it("merges increasing retention bins without filling gaps or changing the evidence", () => {
+	const values = [undefined, 0, 0.5, undefined, 1, 0.1, undefined];
+	expect(nonIncreasing(values, [0, 1, 2, 0, 1, 1, 0])).toEqual([undefined, 0.5, 0.5, undefined, 0.5, 0.1, undefined]);
+	expect(values[1]).toBe(0);
+});
+
+it("uses each compaction once in its lane and global estimates, including new ledger entries", () => {
+	const ledger = storeAt(":memory:");
+	const knowledge = new CacheKnowledge(() => ledger, { ...settings, halfLifeMs: 1_000, poolingWeight: 1 });
+	expect(knowledge.compactionOutcome(lane, 2_000)).toBeUndefined();
+	const base = { sessionId: "root", lane, observedAt: 2_000, tokensBefore: 4_000 };
+	ledger.recordCompactionOutcome({ ...base, observedAt: 1_000, tokensAfter: 2_000, outputTokens: 400 });
+	ledger.recordCompactionOutcome({ ...base, tokensAfter: 1_000, outputTokens: 200 });
+	ledger.recordCompactionOutcome({ ...base, lane: "other", tokensAfter: 3_000, outputTokens: 800 });
+	const own = knowledge.compactionOutcome(lane, 2_000);
+	expect(own?.laneEffectiveN).toBeCloseTo(1.8, 12);
+	expect(own?.afterRatio).toBeCloseTo(11 / 28, 12);
+	expect(own?.outputRatio).toBeCloseTo(3 / 35, 12);
+	const global = knowledge.compactionOutcome("unseen", 2_000);
+	expect(global).toMatchObject({ laneEffectiveN: 0, afterRatio: 0.5 });
+	expect(global?.outputRatio).toBeCloseTo(0.12, 12);
 });
 
 it("retains request-local account policy from public streamSimple through native SSE into SQLite", async () => {

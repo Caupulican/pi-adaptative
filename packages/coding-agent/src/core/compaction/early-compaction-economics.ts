@@ -204,39 +204,39 @@ export function planIdlePreparation(
 ): { prepareAtMs: number; valueUsd: number } | undefined {
 	const costs = compactionCosts(input);
 	if (!costs) return undefined;
-	const times = [...new Set(input.candidateTimesMs)].filter((time) => time > 0).sort((a, b) => a - b);
-	if (!times.length) return undefined;
+	const candidates = [...new Set(input.candidateTimesMs)]
+		.filter((time) => time > 0)
+		.sort((a, b) => a - b)
+		.map((time) => ({ time, preparation: undefined as number | undefined, sum: 0 }));
+	if (!candidates.length) return undefined;
 	const share = (gapMs: number, bound: -1 | 1) => {
 		const estimate = input.retainedAt(gapMs);
 		if (!estimate) return bound > 0 ? 1 : 0;
 		return Math.min(1, Math.max(0, estimate.retained + bound * estimate.standardError));
 	};
-	// Only the preparation cost varies with t. Price each return once, preserving observation order
-	// for the floating-point sum and counting even the early returns in the denominator.
+	// Keep one sum per candidate, in observation order. Early returns still count in the denominator.
 	let samples = 0;
-	let last = 0;
-	const returns: { gap: number; benefit: number }[] = [];
 	for (const gap of input.returnGapsMs) {
 		if (!Number.isFinite(gap) || gap < 0) continue;
 		samples++;
-		if (gap <= times[0]!) continue;
-		last = Math.max(last, gap);
+		if (candidates[0]!.time >= gap) continue;
 		const warm = share(gap, 1);
 		const resume = costs.resume(warm);
 		const benefit =
 			Math.min(resume, costs.summarize(warm) + costs.continueCompacted) - Math.min(resume, costs.continueCompacted);
-		returns.push({ gap, benefit });
+		for (const candidate of candidates) {
+			if (candidate.time >= gap) break;
+			candidate.preparation ??= costs.summarize(share(candidate.time, -1));
+			candidate.sum = candidate.sum + benefit - candidate.preparation;
+		}
 	}
 	let best: { prepareAtMs: number; valueUsd: number } | undefined;
-	for (const t of times) {
-		if (t >= last) break;
-		const preparation = costs.summarize(share(t, -1));
-		let sum = 0;
-		for (const { gap, benefit } of returns) if (gap > t) sum = sum + benefit - preparation;
-		const value = sum / samples;
+	for (const candidate of candidates) {
+		if (candidate.preparation === undefined) break;
+		const value = candidate.sum / samples;
 		// Among equally valuable moments the latest wins: a later preparation wastes less on a return the
 		// learned gaps did not show.
-		if (value > 0 && (!best || value >= best.valueUsd)) best = { prepareAtMs: t, valueUsd: value };
+		if (value > 0 && (!best || value >= best.valueUsd)) best = { prepareAtMs: candidate.time, valueUsd: value };
 	}
 	return best;
 }

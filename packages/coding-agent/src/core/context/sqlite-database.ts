@@ -1,12 +1,13 @@
 import { createRequire } from "node:module";
+import { asRecord, isNonNullObject, isRecord } from "@caupulican/pi-ai/value-guards";
 
 const require = createRequire(import.meta.url);
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 
 /** Both base and extended SQLite BUSY (5) and LOCKED (6) errors are retryable. */
 export function isSqliteBusy(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const { code, errcode } = error as { code?: unknown; errcode?: unknown };
+	if (!isNonNullObject(error)) return false;
+	const { code, errcode } = error;
 	if (typeof code === "string" && /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code)) return true;
 	if (typeof errcode !== "number") return false;
 	const primary = errcode & 0xff;
@@ -55,24 +56,14 @@ export type BunEngineDatabase = EngineDatabase & {
 	inTransaction: boolean;
 };
 
-function asRow(value: unknown): Record<string, unknown> | undefined {
-	if (value === null || value === undefined) return undefined;
-	if (typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
-	return undefined;
-}
-
 function wrapStatement(statement: EngineStatement): SqliteStatement {
 	return {
 		get(...params: unknown[]) {
-			return asRow(statement.get(...params));
+			return asRecord(statement.get(...params));
 		},
 		all(...params: unknown[]) {
 			const rows = statement.all(...params);
-			if (!Array.isArray(rows)) return [];
-			return rows.flatMap((row) => {
-				const record = asRow(row);
-				return record === undefined ? [] : [record];
-			});
+			return Array.isArray(rows) ? rows.filter(isRecord) : [];
 		},
 		run(...params: unknown[]) {
 			return statement.run(...params);

@@ -1,6 +1,6 @@
-import { isRecord } from "@caupulican/pi-ai";
 import type { ToolFailurePhase } from "@caupulican/pi-ai/tool-repair-registry";
 import type { ToolResultMessage } from "@caupulican/pi-ai/types";
+import { isRecord } from "@caupulican/pi-ai/value-guards";
 import type { ToolFailureMemoryRecord, ToolFailureState } from "./tool-failure-memory.ts";
 
 const MAX_FAILURE_CODE_CHARS = 48;

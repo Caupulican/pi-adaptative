@@ -672,7 +672,7 @@ export class AskQuestionDialog implements Component {
 			);
 			if (startIndex > 0) lines.push(this.theme.fg("dim", dialog.earlierLines(startIndex)));
 			for (let i = startIndex; i < endIndex; i++) {
-				lines.push(truncateToWidth(`  ${renderedInput[i]}`, width, ""));
+				lines.push(truncateToWidth(`  ${renderedInput[i]}`, width, "", false, true));
 			}
 			const remainingLines = renderedInput.length - endIndex;
 			if (remainingLines > 0) {
@@ -769,7 +769,9 @@ export class AskQuestionDialog implements Component {
 		lines.push("");
 		this.renderHelp(lines, safeWidth);
 		this.cachedWidth = width;
-		this.cachedLines = this.windowRows(lines, head, bodyEnd).map((line) => truncateToWidth(line, safeWidth, ""));
+		this.cachedLines = this.windowRows(lines, head, bodyEnd).map((line) =>
+			truncateToWidth(line, safeWidth, "", false, Boolean(this.input)),
+		);
 		return this.cachedLines;
 	}
 

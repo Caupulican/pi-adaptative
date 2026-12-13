@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Changed
+
+- Pi reuses the stream timer during steady output and skips repeated scans when estimating how much conversation history to keep. Cache estimates stay scoped to the provider and account.
+- Chat switching reuses the current bot roster. Adding multiple teammates resolves their default model once.
+
 ### Fixed
 
 - `pi auth check` no longer crashes on Command Code or OpenRouter sign-ins. It omits expiry fields for permanent keys and reports invalid dates per provider.
@@ -10,7 +15,9 @@
 - After a tool call consumes a harness notice, follow-up requests keep it in the same position so the provider can reuse the cached conversation.
 - Compaction now moves on from an unavailable summarizer without repeatedly looking up the same tier. A running memory summary no longer triggers a recovery warning or delays the next summary after it finishes.
 - Code Mode now describes nested calls as foreground work and reports completed calls when the shared deadline expires. Version checks over literal program lists no longer cause a separate local npm inspection to be treated as an install.
-- Model lists, Favorites, and `/model` suggestions now show newer versions first, including search results across providers. Settings and peer pickers follow the same order. The `/models` editor keeps your custom order when you clear the search.
+- Model lists, Favorites, and `/model` suggestions now show newer versions first, including search results across providers. For the same version, the rolling name comes first, followed by dated snapshots from newest to oldest. Settings and peer pickers follow the same order. The `/models` editor keeps your custom order when you clear the search.
+- Multiline answers keep the cursor in view when a long question scrolls.
+- The chat switcher count excludes retired bots. An open retired conversation stays accessible until you leave it.
 - Resuming a conversation cancels obsolete idle work. Foreground and worker sessions skip history sizing when there is no compaction evidence and reuse counts for unchanged messages.
 - Pi batches partial replies and tool progress for display. Tool boundaries and final answers still update immediately, and closing the UI cancels pending paints.
 - A saved compaction handoff takes precedence over another provider round. Rewriting history no longer makes queued input look delivered.
