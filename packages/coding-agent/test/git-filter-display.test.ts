@@ -24,8 +24,28 @@ describe("filtered Git output for Bash and recorded commands", () => {
 		directory = await mkdtemp(join(tmpdir(), "pi-git-display-"));
 	});
 	afterEach(async () => {
+		await disposeShellExecutionSessionAndWait(directory);
 		await rm(directory, { force: true, recursive: true });
 	});
+	const gitTool = () =>
+		createBashTool(directory, {
+			sessionKey: directory,
+			forceCwd: true,
+			outputDirectory: directory,
+			// Full output uses the real Windows shell. Use the runner's interpreter without acquiring one.
+			windowsShellEngineOptions: {
+				resolveRuntime: async () => ({
+					status: "ready",
+					uvPath: "",
+					pythonPath: execFileSync("python", ["-I", "-c", "import sys;print(sys.executable)"], {
+						encoding: "utf8",
+						windowsHide: true,
+						timeout: 5000,
+					}).trim(),
+					pythonInstalled: false,
+				}),
+			},
+		});
 
 	it("gates interactive commits and keeps failed Git output out of success summaries", async () => {
 		expect(classifyGitCommand("cd sub && git commit").eligible).toBe(false);
@@ -96,6 +116,13 @@ describe("filtered Git output for Bash and recorded commands", () => {
 		}
 	});
 
+	it("keeps full Git output on the live shell without adding a filter summary", async () => {
+		execFileSync("git", ["init", "--quiet"], { cwd: directory });
+		const rawStatus = await gitTool().execute("raw-git-status", { command: "git status --short", fullOutput: true });
+		expect(rawStatus.details?.displayTruncated).toBeUndefined();
+		expect(rawStatus.content).toEqual([{ type: "text", text: "(no output)" }]);
+	});
+
 	it("bounds filtered output at both model entry points and reports Git failures", async () => {
 		const git = (args: string[], input?: string) =>
 			execFileSync("git", args, { cwd: directory, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
@@ -123,10 +150,7 @@ describe("filtered Git output for Bash and recorded commands", () => {
 			message,
 		);
 		const command = "git log -1 --format=%B";
-		const tool = createBashTool(directory, { forceCwd: true, outputDirectory: directory });
-		const rawStatus = await tool.execute("raw-git-status", { command: "git status --short", fullOutput: true });
-		expect(rawStatus.details?.displayTruncated).toBeUndefined();
-		expect(rawStatus.content).toEqual([{ type: "text", text: "(no output)" }]);
+		const tool = gitTool();
 		const run = await tool.execute("git-log", { command });
 		expect(run.details?.displayTruncated).toBe(true);
 		const rendered = run.content[0];
@@ -168,7 +192,7 @@ describe("filtered Git output for Bash and recorded commands", () => {
 		execFileSync("git", ["add", "changed-file.txt"], { cwd: directory });
 		vi.stubEnv("PI_GIT_FILTER_MAX_RETAINED_BYTES", "8");
 		try {
-			const tool = createBashTool(directory, { forceCwd: true, outputDirectory: directory });
+			const tool = gitTool();
 			await expect(
 				tool.execute("git-exits-one", { command: "git diff --cached --name-only --exit-code" }),
 			).rejects.toThrow(/Raw Git output:[^\n]+[\s\S]*Command exited with code 1/u);

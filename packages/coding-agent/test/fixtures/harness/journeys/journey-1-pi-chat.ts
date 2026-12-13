@@ -27,6 +27,7 @@ import { parentInputOriginalDetails } from "../../../../src/kernel/session/paren
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { calls, createBarrier } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
+import { MAIN_PUSH_COMMAND, mainPushWitness } from "./journey-git-push.ts";
 import { latestBatchResults } from "./shared.ts";
 
 const TOOL_TIMEOUT_MS = 10_000;
@@ -306,7 +307,8 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	expect((await callTool(sessionA, "list_peers", {})).text, "A sees C on the mesh before it writes to it").toContain(
 		meshIdC,
 	);
-	const pushCommand = "git push origin main";
+	const pushCommand = MAIN_PUSH_COMMAND;
+	const pushes = mainPushWitness(world);
 	const drafts = () => managerC.getCustomEntriesOnBranch([OUTWARD_DRAFT_CUSTOM_TYPE]);
 	const heldNotices = () =>
 		managerC.getEntries().filter((entry) => {
@@ -349,7 +351,6 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		return answered;
 	};
 
-	const shellBefore = world.shell.requests.length;
 	const heldPush = pushTurn("pi-chat-peer-push", 2, (results) => {
 		expect(results, "the push is prepared, not run").toContain(`Prepared, not run: ${pushCommand} (git.publish`);
 		expect(results, "the result names the peer").toContain("a peer agent on pi-chat");
@@ -370,10 +371,7 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	);
 	await withDeadline(trace, "C's peer-opened run asks for the push", heldPush.promise);
 	await sessionC.agent.waitForIdle();
-	expect(
-		world.shell.requests.slice(shellBefore).map((request) => request.command),
-		"a peer's run never reaches the shell with the push",
-	).not.toContain(pushCommand);
+	pushes.expectCount(0, "a peer's run sends no push to the shell or native Git");
 	const kept = drafts().map((entry) => entry.data as OutwardDraftRecord);
 	expect(kept.length, "two attempts keep one draft").toBe(1);
 	expect(kept[0]?.toolName).toBe("bash");
@@ -419,10 +417,7 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	);
 	await withDeadline(trace, "C's wake run asks for the push", wakePush.promise);
 	await sessionC.agent.waitForIdle();
-	expect(
-		world.shell.requests.slice(shellBefore).map((request) => request.command),
-		"the wake run never reaches the shell with the push",
-	).not.toContain(pushCommand);
+	pushes.expectCount(0, "the wake run sends no push to the shell or native Git");
 	expect(drafts().length, "the wake's attempt is the same held request").toBe(1);
 	expect(heldNotices().length, "the owner is still told once").toBe(1);
 
@@ -560,7 +555,7 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 
 	// Control: the owner's own turn pushes under the default grant. A peer message arriving during that run is queued as a
 	// follow-up: it never joins the owner's run, which keeps its authority, and opens its own run once the owner's ends.
-	world.shell.enqueue({ name: "pi-chat-owner-push", command: pushCommand, output: "", exitCode: 0 });
+	pushes.enqueue("pi-chat-owner-push");
 	const ownerRunLive = createBarrier();
 	const peerQueued = createBarrier();
 	const peerAside = "a peer aside during the owner's run";
@@ -593,7 +588,8 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		name: "pi-chat-peer-aside-answer",
 		check: (request) => {
 			expect(JSON.stringify(request.context.messages), "the queued message opens its own run").toContain(peerAside);
-			expect(world.shell.reached, "after the owner's run has pushed").toContain("pi-chat-owner-push");
+			pushes.expectReached("pi-chat-owner-push", "the owner’s push completes before the peer’s queued run");
+			pushes.expectCount(1, "only the owner’s run sends a push");
 			asideRun.release();
 		},
 		reply: { content: [{ type: "text", text: "Noted." }] },
@@ -615,11 +611,12 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	await withDeadline(trace, "C's owner run pushes", ownerAnswered.promise);
 	await withDeadline(trace, "the queued peer message opens its own run", asideRun.promise);
 	await sessionC.agent.waitForIdle();
-	expect(world.shell.reached, "the owner's run reaches the shell").toContain("pi-chat-owner-push");
+	pushes.expectReached("pi-chat-owner-push", "the owner’s run reaches the push boundary");
+	pushes.expectCount(1, "the owner’s run sends one push");
 
 	// Control: once the owner grants git.publish themselves (their edge command), a peer's run pushes too.
 	sessionC.grantEdge("git.publish", "operator", { note: "the owner's edge command" });
-	world.shell.enqueue({ name: "pi-chat-granted-peer-push", command: pushCommand, output: "", exitCode: 0 });
+	pushes.enqueue("pi-chat-granted-peer-push");
 	const grantedPush = pushTurn("pi-chat-granted-peer-push", 1, (results) => {
 		expect(results, "a standing grant covers the peer's run").not.toContain("Prepared, not run");
 	});
@@ -635,7 +632,8 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	);
 	await withDeadline(trace, "C's granted peer run pushes", grantedPush.promise);
 	await sessionC.agent.waitForIdle();
-	expect(world.shell.reached, "the granted peer run reaches the shell").toContain("pi-chat-granted-peer-push");
+	pushes.expectReached("pi-chat-granted-peer-push", "the granted peer run reaches the push boundary");
+	pushes.expectCount(2, "the owner’s run and granted peer run each send one push");
 	expect(drafts().length, "nothing new is held").toBe(1);
 	trace.mark("root", "pi-chat.push-granted");
 

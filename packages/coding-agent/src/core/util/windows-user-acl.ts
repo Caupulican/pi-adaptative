@@ -2,13 +2,14 @@
  * Checks and applies current-user-only Windows access control on private paths by parsing icacls output into ACL entries.
  */
 import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 
 /**
  * Windows access control for private files: a path is private when every ACL entry names the current user. icacls
  * prints principal names in the system language, but the rights codes such as
- * (F), (OI) and (I) are language-neutral, and the path is echoed verbatim. The current user is matched by account
+ * (F), (OI) and (I) are language-neutral. A short path can be echoed in its long form. The current user is matched by account
  * name and by DOMAIN\name, so a localized system never changes which entries count as the user's.
  */
 const ICACLS = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
@@ -42,21 +43,25 @@ function runIcacls(args: readonly string[]): string {
 /** Entries of `icacls <path>` output; lines that carry no entry (the summary, blank lines) are skipped. */
 export function parseWindowsAclEntries(output: string, path: string): WindowsAclEntry[] {
 	const entries: WindowsAclEntry[] = [];
+	const prefix = path.toLowerCase();
 	for (const raw of output.split(/\r?\n/)) {
 		let line = raw.trim();
-		if (line.startsWith(path)) line = line.slice(path.length).trim();
+		if (line.slice(0, path.length).toLowerCase() === prefix && /\s/.test(line.charAt(path.length)))
+			line = line.slice(path.length).trim();
 		const separator = line.indexOf(":(");
 		if (separator <= 0) continue;
 		const principal = line.slice(0, separator);
 		const rights = line.slice(separator + 1);
-		if (RIGHTS_GROUPS.test(rights)) entries.push({ principal, rights });
+		if (!RIGHTS_GROUPS.test(rights)) throw new Error(`The access list of ${path} has unknown rights.`);
+		entries.push({ principal, rights });
 	}
 	return entries;
 }
 
 /** Refuses unless every entry of the path names the current account. An unreadable ACL is refused, never assumed. */
 export function assertWindowsCurrentUserOnly(path: string): void {
-	const entries = parseWindowsAclEntries(runIcacls([path]), path);
+	const canonical = realpathSync.native(path);
+	const entries = parseWindowsAclEntries(runIcacls([canonical]), canonical);
 	if (entries.length === 0) throw new Error(`The access list of ${path} could not be read.`);
 	const account = currentAccount();
 	const foreign = entries.filter((entry) => {

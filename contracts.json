@@ -75,6 +75,7 @@
 		"packages/coding-agent/test/verification-obligations.test.ts",
 		"packages/coding-agent/test/verify-commands.test.ts",
 		"packages/coding-agent/test/virtual-windows-acl.test.ts",
+		"packages/coding-agent/test/windows-user-acl.test.ts",
 		"packages/coding-agent/test/worker-adaptive-routing.test.ts",
 		"packages/coding-agent/test/worker-brief-admission.test.ts",
 		"packages/coding-agent/test/worker-lane-isolation-relocation.test.ts",

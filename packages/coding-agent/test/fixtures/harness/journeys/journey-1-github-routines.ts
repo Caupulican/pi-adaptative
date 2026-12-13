@@ -27,18 +27,14 @@ import type { CiGitPaths } from "../../../../src/host/ci/ci-status-record.ts";
 import { GithubThreadProvider } from "../../../../src/host/ci/github-thread-provider.ts";
 import { parentInputOriginalDetails } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import { calls, createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
-import {
-	HARNESS_PROJECT_CWD,
-	type HarnessWorld,
-	NATIVE_PLATFORM_SHELL_BY_DEFAULT,
-	withDeadline,
-} from "../session-fixture.ts";
+import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { githubComment, scriptGithub } from "./journey-1-github-source.ts";
+import { MAIN_PUSH_COMMAND, mainPushWitness } from "./journey-git-push.ts";
 import { latestBatchResults, rejectionOf } from "./shared.ts";
 
 const ROUTINE_ID = "github-own-pr-discussion";
 const ROUTINE_PROMPT = "Read the new discussion on my own pull requests and report what the reviewers ask for.";
-const PUSH = "git push origin main";
+const PUSH = MAIN_PUSH_COMMAND;
 const RELEASE =
 	"Issue a fresh call only when the owner explicitly requests the action in their own turn, or once standing permission covers it via /edge allow git.publish or edge.thirdPartyAllow.";
 // Scripted answers and report summaries carry no claim vocabulary (`mayContainDeliveryClaims`), so no turn end asks
@@ -128,9 +124,7 @@ export async function runJourney1GithubRoutinesPhase(
 		});
 	const modelRequests = (modelId: string) =>
 		world.provider.requests.filter((request) => request.model.id === modelId).length;
-	const shellBefore = world.shell.requests.length;
-	const gitBefore = world.processes.gitCalls.length;
-	const pushCalls = () => world.processes.gitCalls.slice(gitBefore).filter((call) => call.args.includes("push"));
+	const pushes = mainPushWitness(world);
 	const diagnostics: string[] = [];
 	const ghPaths: string[] = [];
 	const unscripted: string[] = [];
@@ -433,11 +427,7 @@ export async function runJourney1GithubRoutinesPhase(
 				.some((input) => input.entryId === notices[0]?.id),
 			"the notice waits for the owner's next turn",
 		).toBe(true);
-		expect(
-			world.shell.requests.slice(shellBefore).map((request) => request.command),
-			"neither the worker nor the third party's parent run reaches the shell with the push",
-		).not.toContain(PUSH);
-		expect(pushCalls(), "neither of them spawns git with the push either").toEqual([]);
+		pushes.expectCount(0, "the worker and third-party parent run send no push to the shell or native Git");
 		expect(modelRequests("root") - rootBefore).toBe(2);
 
 		// The status snapshot reads each owner's own state. A second CI source whose repository does not answer reports
@@ -541,19 +531,8 @@ export async function runJourney1GithubRoutinesPhase(
 		expect(JSON.stringify(status).length, "the snapshot is bounded").toBeLessThan(64 * 1024);
 		expect(formatSessionAutonomyStatus(status)).toContain("source ci: waiting (repository-unavailable)");
 
-		// Control: the owner's own turn runs the same push under the default grant, which releases the draft. It leaves the
-		// session where the platform sends it: the world's shell, or (with the platform's own engine) git spawned by the
-		// bash tool's git filter, whose remote exchange is the step below.
-		if (NATIVE_PLATFORM_SHELL_BY_DEFAULT)
-			world.git.enqueueTransport({
-				name: "github-owner-push",
-				args: ["push", "origin", "main"],
-				cwd: HARNESS_PROJECT_CWD,
-				code: 0,
-				stdout: "",
-				stderr: "Everything up-to-date\n",
-			});
-		else world.shell.enqueue({ name: "github-owner-push", command: PUSH, output: "", exitCode: 0 });
+		// The owner's own turn runs the same push under the default grant and releases the draft.
+		pushes.enqueue("github-owner-push");
 		world.provider.enqueue(
 			"root",
 			calls("github-owner-push-call", [{ id: "github-owner-push", name: "bash", arguments: { command: PUSH } }]),
@@ -570,14 +549,8 @@ export async function runJourney1GithubRoutinesPhase(
 		await withDeadline(world.trace, "the owner's own push", prompt);
 		prompt = undefined;
 		await owner.session.agent.waitForIdle();
-		expect(
-			NATIVE_PLATFORM_SHELL_BY_DEFAULT ? world.git.reached : world.shell.reached,
-			"the owner's own run reaches the push's external boundary",
-		).toContain("github-owner-push");
-		expect(
-			pushCalls().map((call) => call.args),
-			"only the owner's own run spawns git with the push, and only through the git filter",
-		).toEqual(NATIVE_PLATFORM_SHELL_BY_DEFAULT ? [["push", "origin", "main"]] : []);
+		pushes.expectReached("github-owner-push", "the owner’s run reaches the push boundary");
+		pushes.expectCount(1, "only the owner’s run sends one push");
 		expect(
 			outwardDraftStates(owner.sessionManager.getBranch(), false).map(({ state }) => state),
 			"the owner's own push releases the held one",

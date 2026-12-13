@@ -87,8 +87,9 @@ Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent
 **Local mesh admission belongs to the broker.** A persisted address never attests to a peer.
 Native Windows sessions prove shared private state before exchanging frames. Concurrent first
 sessions serialize private initialization and an inherited config cannot enable broadcast until
-confirmed. Workers stay outside the mesh.
-Enforced by: packages/coding-agent/test/chat-state.test.ts; packages/coding-agent/test/chat-transport.test.ts; packages/coding-agent/test/virtual-windows-acl.test.ts
+confirmed. Windows checks canonicalize the path while retaining the account's full identity.
+Workers stay outside the mesh.
+Enforced by: packages/coding-agent/test/chat-state.test.ts; packages/coding-agent/test/chat-transport.test.ts; packages/coding-agent/test/virtual-windows-acl.test.ts; packages/coding-agent/test/windows-user-acl.test.ts
 
 **Transport records stay with their owners.** Late RPC replies cannot become agent events or
 settle a restarted process. Displaying recent machine chat can include a complete final record
