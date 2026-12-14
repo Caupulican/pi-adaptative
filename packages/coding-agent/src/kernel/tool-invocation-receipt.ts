@@ -116,13 +116,16 @@ export function retainedToolInvocation(details: unknown): ToolInvocationReceipt 
 	return decodeToolInvocationReceipt(Object.getOwnPropertyDescriptor(details, "piToolInvocation")?.value);
 }
 
+/** Only a completed operation can establish success. Each reader owns its legacy missing-receipt policy. */
+export function invocationSucceeded(receipt: ToolInvocationReceipt): boolean {
+	return receipt.execution === "completed" && receipt.operationStatus === "success";
+}
+
 /** A thrown after-hook may mark presentation as erroneous without undoing a successful operation. */
 export function isSuccessfulOperationWithHookFailure(details: unknown): boolean {
 	const receipt = retainedToolInvocation(details);
 	return (
-		receipt?.execution === "completed" &&
-		receipt.operationStatus === "success" &&
-		receipt.postprocessingFailures.includes("after_hook")
+		receipt !== undefined && invocationSucceeded(receipt) && receipt.postprocessingFailures.includes("after_hook")
 	);
 }
 

@@ -732,11 +732,18 @@ relationships. Historical receipts without that proof remain unresolved.
 The executor's receipt is captured before hooks and survives hook mutation, replacement, failure,
 and background handoff. A hook cannot turn an executed failure into a passing witness or invent
 a witness for an opaque result; ordinary content and policy overrides remain available.
+Worker proof sheets and plan votes require a recorded zero exit and no tool error to show
+a command as passed. A goal proof sheet keeps a background handoff unresolved until a terminal
+record matches the session, task, tool and call. An explicit unknown execution stays unresolved
+even when delivery reports completion.
 Enforced by: .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts (receipt order and scope), packages/coding-agent/test/orchestration-composition.test.ts (legacy reports), packages/coding-agent/test/goal-state-migration.test.ts (imported evidence)
 
 **Completion includes receipts in transit.** A failed background check owned or cited by the
 goal can hold completion before the conversation receives it. Replay orders checks by known start,
 including after compaction. A retained row already covered by the checkpoint contributes once.
+The checkpoint retains the 16 most recent background starts and 16 recent check resolutions.
+When ordering evidence expires, a late failure can reopen a check. A background pass without
+its recorded start cannot clear a failure. A fresh, verified pass can resolve it.
 Loss of individual failure identities requires a separate acknowledgment of that loss.
 Command failures and semantic findings have separate recovery paths, even with identical IDs.
 A configured controller retained after a live disable still permits reasoned waivers. A waiver

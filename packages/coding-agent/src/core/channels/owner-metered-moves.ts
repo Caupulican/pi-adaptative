@@ -18,7 +18,12 @@
 
 import type { MeteredMoveGate, MeteredMoveMode } from "../agent-session-model-access.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { ChannelJournal, ChannelJournalState, ChannelJournalUpdate } from "./channel-journal.ts";
+import {
+	type ChannelJournal,
+	type ChannelJournalState,
+	type ChannelJournalUpdate,
+	hasActiveLateRun,
+} from "./channel-journal.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
 import { ownerMoveFits } from "./owner-channel.ts";
 
@@ -98,7 +103,7 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 			(batch) =>
 				batch.owner === true &&
 				batch.quota === true &&
-				(batch.state === "accepted" || batch.lateAnswerAfter !== undefined) &&
+				(batch.state === "accepted" || hasActiveLateRun(batch)) &&
 				batch.sessionId === sessionId &&
 				refs.has(batch.id),
 		);

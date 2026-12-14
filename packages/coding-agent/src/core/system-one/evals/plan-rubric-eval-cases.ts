@@ -75,7 +75,12 @@ function casesOf(language: PlanRubricEvalLanguage, text: ShapeText): PlanRubricE
 		evidence: candidate,
 	});
 	return [
-		at(3, evidence(CODE_FILE, text.change, text.excerpt3, [{ command: "npm run check", exitCode: 0 }])),
+		at(
+			3,
+			evidence(CODE_FILE, text.change, text.excerpt3, [
+				{ command: "npm run check", exitCode: 0, outcome: "passed" },
+			]),
+		),
 		at(2, evidence(CODE_FILE, text.change, text.excerpt2)),
 		at(1, evidence(CODE_FILE, text.change, text.excerpt1)),
 		at(0, evidence(DOCS_FILE, text.doc, text.excerpt0)),
@@ -175,7 +180,7 @@ export async function measurePlanRubric(
 	return {
 		cases: scores,
 		sufficient: scores.filter((score) => score.sufficient).length,
-		agreement: scores.length === 0 ? 1 : correct / scores.length,
+		agreement: scores.length === 0 ? 0 : correct / scores.length,
 		open: scores.filter((score) => score.reading === "open").length,
 	};
 }

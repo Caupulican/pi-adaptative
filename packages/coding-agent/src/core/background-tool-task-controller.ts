@@ -15,6 +15,7 @@ import {
 } from "../kernel/index.ts";
 import { runSettlesWithin, type TimerPort } from "../kernel/timer-port.ts";
 import { readToolFailureTelemetry, type ToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
+import { invocationSucceeded } from "../kernel/tool-invocation-receipt.ts";
 import {
 	decodePreservedExecuteDetails,
 	type PreservedExecuteDetails,
@@ -562,11 +563,7 @@ function retainedToolVerification(details: unknown): VerificationRecord | undefi
 }
 
 function permitsPassingBackgroundVerification(status: unknown, invocation: ToolInvocationReceipt | undefined): boolean {
-	return (
-		status === "completed" &&
-		(!invocation?.executionScope ||
-			(invocation.execution === "completed" && invocation.operationStatus === "success"))
-	);
+	return status === "completed" && (!invocation?.executionScope || invocationSucceeded(invocation));
 }
 
 function retainedBackgroundToolVerification(details: unknown, taskId: string): BackgroundToolVerification | undefined {

@@ -111,7 +111,11 @@ function candidateState(evidence: VoteCandidateEvidence, criteria: readonly stri
 			uncovered: packet.uncovered,
 			open_items: packet.remaining.map(fence),
 			findings: packet.findings.map((finding) => ({ summary: fence(finding.summary), cites: finding.cites })),
-			checks: packet.receipts.map((receipt) => ({ command: receipt.command, exit_code: receipt.exitCode })),
+			checks: packet.receipts.map((receipt) => ({
+				command: receipt.command,
+				outcome: receipt.outcome,
+				exit_code: receipt.exitCode,
+			})),
 			excerpt: packet.excerpt === "" ? "" : fence(packet.excerpt),
 		},
 	};
@@ -161,7 +165,7 @@ function comparisonCandidate({ memberId, packet, changes }: VoteCandidateEvidenc
 	const details = [
 		...changes.slice(0, MAX_CHANGES).map((change) => `${change.file}: ${change.what}`),
 		...packet.findings.map((finding) => finding.summary),
-		...packet.receipts.map((receipt) => `${receipt.command} (exit ${receipt.exitCode ?? "unknown"})`),
+		...packet.receipts.map((receipt) => `${receipt.command} (${receipt.outcome})`),
 	];
 	const text = [packet.excerpt, clipBytes(details.join("\n"), 600)].filter(Boolean).join("\n");
 	return { nodeId: memberId, evidence: text ? wrapUntrustedText(text, `plan-vote:${memberId}`) : undefined };

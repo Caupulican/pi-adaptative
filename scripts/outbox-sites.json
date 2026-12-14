@@ -8,9 +8,9 @@
 			"effectCount": 1
 		},
 		{
-			"file": "packages/coding-agent/src/core/channels/session-channels.ts",
+			"file": "packages/coding-agent/src/core/channels/channel-reply-send.ts",
 			"transport": "sendReplyParts(",
-			"enclosing": ["deliverReply"],
+			"enclosing": ["send"],
 			"count": 1,
 			"effectCount": 1
 		},

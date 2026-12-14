@@ -32,6 +32,7 @@ import {
 	type InboundChannelEvent,
 	type PendingControlRollback,
 	type PendingDecisionReply,
+	sendInFlight,
 } from "./channel-message.ts";
 import {
 	applyBatchSettlement,
@@ -172,7 +173,10 @@ export function readOwnerControlStatus(
 				isDraftOpen(draft) &&
 				draft.conversationKey === event.conversationKey &&
 				draft.address === event.address &&
-				scopedBatch(sessionId, draft.batchId)?.state === "drafted",
+				(scopedBatch(sessionId, draft.batchId)?.state === "drafted" ||
+					(scopedBatch(sessionId, draft.batchId)?.lateSettledAt !== undefined &&
+						draft.state === "sending" &&
+						!sendInFlight(draft))),
 		);
 	return { drafts, calls, ordinaryWork, hasUnconfirmedReply };
 }

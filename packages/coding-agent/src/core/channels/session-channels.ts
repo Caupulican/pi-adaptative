@@ -1,7 +1,6 @@
 /** Root-session channel coordinator: providers, admission, turn routing, and outbox-backed replies/drafts. */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { claimThenEffect } from "../../kernel/outbox.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { channelsDir } from "../agent-paths.ts";
@@ -37,6 +36,7 @@ import {
 	channelDayUsage,
 	digest,
 	isDraftOpen,
+	MAX_DRAFTS,
 } from "./channel-journal.ts";
 import {
 	admitInboundChannelMessage,
@@ -76,13 +76,11 @@ import {
 import {
 	applyBatchSettlement,
 	buildAcceptedBatch,
-	buildAndSettleDraft,
 	channelJournalWakeAt,
 	clearOfferedBatchMarks,
 	collectChannelJournalSummaries,
 	computeOwnerBoundPush,
 	expireUnofferedPending,
-	formatDraftFailureReason,
 	hasPendingLateOwnerBatch,
 	ownerAnswerDraftReason,
 	peekNextDeferredOwnerControl,
@@ -93,7 +91,6 @@ import {
 	reconcileLandedOfferedBatches,
 	recordAcceptedChannelBatch,
 	recordPendingOwnerControl,
-	resolveReplySendPlan,
 	sessionHoldsTurnRef,
 	settleClosedChannelBatches,
 	superviseRecoverableOwnerBatches,
@@ -106,7 +103,7 @@ import {
 	isValidChannelName,
 	type ResolvedChannelPolicy,
 } from "./channel-policy.ts";
-import { channelSendDisposition } from "./channel-transport.ts";
+import { buildAndSettleDraft, channelReplySender, type ReplyDraftOptions } from "./channel-reply-send.ts";
 import type {
 	ChannelDraftView,
 	ChannelHeldSenderView,
@@ -210,10 +207,6 @@ import {
 	takeTaskChannel,
 } from "./owner-task-controls.ts";
 import { OwnerWaitingNotices } from "./owner-waiting-notices.ts";
-import { sendReplyParts } from "./reply-parts.ts";
-
-/** Pending drafts per channel; past it the channel delivers nothing new until the owner sends or dismisses some. */
-const MAX_PENDING_DRAFTS = 32;
 
 /** Sessions of this process serving channels: a channel one of them gives up is offered to the others at once. */
 const startedSessions = new Set<SessionChannels>();
@@ -1189,7 +1182,7 @@ export class SessionChannels {
 					await routeLateAnswers(
 						this.latePass(name),
 						journal.read().result.batches,
-						(batch, text) =>
+						(batch, text, recoveryDraft) =>
 							this.sendOwnerAnswer(
 								name,
 								policy,
@@ -1197,6 +1190,8 @@ export class SessionChannels {
 								text,
 								0,
 								batch.state === "drafted" ? "drafted" : "replied",
+								undefined,
+								recoveryDraft,
 							),
 						(id) => this.endOwnerRun(id, true),
 					);
@@ -1527,7 +1522,7 @@ export class SessionChannels {
 		const { wakes, usd } = channelDayUsage(state, now);
 		const openDrafts = state.drafts.filter(isDraftOpen).length;
 		const usage = () => turnUsageHold(this.deps);
-		return channelCapWords(name, policy, { wakes, usd, openDrafts, maxDrafts: MAX_PENDING_DRAFTS, usage });
+		return channelCapWords(name, policy, { wakes, usd, openDrafts, maxDrafts: MAX_DRAFTS, usage });
 	}
 
 	/** Settles stale offers/dead accepted batches before picking the next waiting third-party or owner turn. */
@@ -1895,54 +1890,25 @@ export class SessionChannels {
 		from: "accepted" | "replied" | "drafted" = "accepted",
 		lateAnswerAfter?: string,
 		authorize?: () => boolean,
+		recoveryDraft?: ChannelDraftRecord,
 	): Promise<"sent" | "drafted" | "unsent"> {
-		const plan = resolveReplySendPlan(text, provider, draftReason);
-		const lateAnswer = from !== "accepted";
-		if (!plan.ok) {
-			this.keepDraft(name, batch, text, plan.reason, usd, { from, lateAnswer, lateAnswerAfter });
-			return "drafted";
-		}
-		const onFail = (draftState: "pending" | "sending") => (claim: { accepted: readonly string[] }, error: unknown) =>
-			this.keepDraft(name, batch, text, formatDraftFailureReason(plan.provider, error), 0, {
-				from: from === "accepted" ? "replied" : from,
-				accepted: claim.accepted,
-				draftState,
-				lateAnswer,
-			});
-		try {
-			const run = await claimThenEffect({
-				claim: () =>
-					!lateAnswer && !this.settleBatch(name, batch, "replied", usd, undefined, "accepted", lateAnswerAfter)
-						? undefined
-						: { accepted: [] as readonly string[] },
-				effect: (claim, token) =>
-					sendReplyParts(
-						plan.provider,
-						batch,
-						plan.parts,
-						token,
-						[],
-						(digests) => {
-							claim.accepted = digests;
-						},
-						authorize,
-					),
-				classifyFailure: channelSendDisposition,
-				release: onFail("pending"),
-				onReleaseFailed: (error) =>
-					this.deps.warn(`Channel ${name}: failed reply draft could not be saved (${causeHeadline(error)}).`),
-				onUnknownOutcome: onFail("sending"),
-				settle: () =>
-					harnessLog.info("channels", "a reply was sent", {
-						channel: name,
-						batch: batch.id,
-						parts: plan.parts.length,
-					}),
-			});
-			return run.kind === "skipped" ? "unsent" : "sent";
-		} catch {
-			return "unsent";
-		}
+		return channelReplySender.send({
+			name,
+			batch,
+			text,
+			usd,
+			provider,
+			draftReason,
+			from,
+			lateAnswerAfter,
+			authorize,
+			recoveryDraft,
+			journal: this.journal(name),
+			now: () => this.now(),
+			warn: (message) => this.deps.warn(message),
+			settleBatch: () => this.settleBatch(name, batch, "replied", usd, undefined, "accepted", lateAnswerAfter),
+			keepDraft: (body, reason, cost, options) => this.keepDraft(name, batch, body, reason, cost, options),
+		});
 	}
 
 	/** Settle an ended owner turn; answers sent while sub-work continues track late-answer cursors. */
@@ -1976,6 +1942,7 @@ export class SessionChannels {
 		usd: number,
 		from: "accepted" | "replied" | "drafted",
 		lateAnswerAfter?: string,
+		recoveryDraft?: ChannelDraftRecord,
 	): Promise<"sent" | "drafted" | "unsent"> {
 		const expectedHolder = this.expectedHolder(name);
 		const provider = this.registry.getChannel(name);
@@ -2008,6 +1975,7 @@ export class SessionChannels {
 					this.registry.getChannel(name),
 					this.holdsJournal(name, expectedHolder) && !this.deps.away?.isShuttingDown?.(),
 				),
+			recoveryDraft,
 		);
 		if (delivery === "drafted" && secret)
 			void this.ownerPush.push(
@@ -2071,13 +2039,7 @@ export class SessionChannels {
 		text: string,
 		reason: string,
 		usd: number,
-		options?: {
-			readonly from?: ChannelBatchRecord["state"];
-			readonly accepted?: readonly string[];
-			readonly draftState?: "pending" | "sending";
-			readonly lateAnswer?: boolean;
-			readonly lateAnswerAfter?: string;
-		},
+		options?: ReplyDraftOptions,
 	): void {
 		const from = options?.from ?? "accepted";
 		const now = this.now();
@@ -2096,6 +2058,7 @@ export class SessionChannels {
 				options?.draftState ?? "pending",
 				options?.lateAnswer ?? false,
 				options?.lateAnswerAfter,
+				options?.recoveryDraft,
 			),
 		).result;
 		if (!draft) return;

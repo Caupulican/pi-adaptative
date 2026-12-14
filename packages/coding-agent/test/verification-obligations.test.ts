@@ -70,19 +70,36 @@ it("ignores older background outcomes in either direction after fork and replay"
 	expect(tracker.getActiveIds()).toEqual(["a", "b"]);
 });
 
-it("keeps newer checks protected when the oldest resolution leaves the bounded history", () => {
+it.each([false, true])("keeps newer checks protected after resolution eviction (checkpoint %s)", (reopen) => {
 	const tracker = new VerificationObligationTracker([
 		result({ taskId: "pending", sessionId: "session", status: "running" }),
 		...Array.from({ length: 17 }, (_, i) => check(`check-${i}`, "passed")),
 	]);
-	tracker.record([
-		check("check-0", "failed", { originTaskId: "pending" }),
-		check("check-1", "failed", { originTaskId: "pending" }),
-	]);
+	const current = reopen ? new VerificationObligationTracker([checkpoint(tracker)]) : tracker;
+	const failures = ["check-0", "check-1"].map((id) => check(id, "failed", { originTaskId: "pending" }));
+	current.record(failures);
 	// The oldest result has no remaining proof of ordering. Require a fresh pass for that ID only.
-	expect(tracker.getActiveIds()).toEqual(["check-0"]);
-	tracker.record([check("check-0", "passed")]);
-	expect(tracker.getActiveIds()).toEqual([]);
+	expect(current.getActiveIds()).toEqual(["check-0"]);
+	current.record([check("check-0", "passed")]);
+	expect(current.getActiveIds()).toEqual([]);
+});
+
+it("holds a failure when a late pass has lost its start across a checkpoint", () => {
+	const starts = Array.from({ length: 17 }, (_, index) =>
+		result({ taskId: `task-${index}`, sessionId: "session", status: "running" }),
+	);
+	const tracker = new VerificationObligationTracker([check("a", "failed"), check("b", "failed"), ...starts]);
+	const reopened = new VerificationObligationTracker([checkpoint(tracker)]);
+	const piVerificationEvents = ["a", "b"].map((id, i) => ({
+		version: 1,
+		id,
+		status: "passed",
+		originTaskId: `task-${i}`,
+	}));
+	reopened.record([createCustomMessage("terminal", "Finished", true, { piVerificationEvents }, timestamp)]);
+	expect(reopened.getActiveIds()).toEqual(["a"]);
+	reopened.record([check("a", "passed")]);
+	expect(reopened.getActiveIds()).toEqual([]);
 });
 
 it("keeps lost failures through compaction and rejects stale, bulk and tool acknowledgments", () => {

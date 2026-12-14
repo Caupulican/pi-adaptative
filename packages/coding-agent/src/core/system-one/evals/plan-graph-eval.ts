@@ -11,7 +11,7 @@
  */
 import type { PlanNodeSpec } from "../../plan/plan-graph.ts";
 import type { OperationEffectEngine } from "../operation-classifier.ts";
-import { type PlanGraphReviewInput, reviewPlanGraph } from "../plan-graph-review.ts";
+import { PLAN_GRAPH_REVIEW_LIMITS, type PlanGraphReviewInput, reviewPlanGraph } from "../plan-graph-review.ts";
 
 export type PlanGraphEvalLanguage = "en" | "pt" | "es" | "zh";
 
@@ -387,8 +387,10 @@ export async function runPlanGraphEval(
 	const scores: PlanGraphCaseScore[] = [];
 	for (const testCase of cases) {
 		const review = await reviewPlanGraph(engine, planGraphEvalInput(testCase));
-		const pairs = testCase.pairs.map((pair) => {
+		const pairs = testCase.pairs.map((pair, index) => {
 			const key = `${pair.earlier}>${pair.later}`;
+			// Production omits pairs beyond its bound. Absence from the edge list cannot prove independence.
+			if (index >= PLAN_GRAPH_REVIEW_LIMITS.pairs) return { pair: key, reading: "open", correct: false } as const;
 			const edge = review.addEdges.some((ref) => ref.earlier === pair.earlier && ref.later === pair.later);
 			const open =
 				review.unjudged || review.open.some((ref) => ref.earlier === pair.earlier && ref.later === pair.later);
@@ -418,7 +420,7 @@ export async function runPlanGraphEval(
 }
 
 function ratio(correct: number, total: number): number {
-	return total === 0 ? 1 : correct / total;
+	return total === 0 ? 0 : correct / total;
 }
 
 function summarize(scores: readonly PlanGraphCaseScore[]): PlanGraphEvalSummary {

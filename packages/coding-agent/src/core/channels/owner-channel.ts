@@ -18,6 +18,7 @@ import {
 	type ChannelPendingMessage,
 	DAY_MS,
 	digest,
+	lateSpendPending,
 	pendingOfferTimes,
 	SEEN_RETENTION_MS,
 } from "./channel-journal.ts";
@@ -168,7 +169,7 @@ function appendOwnerBatchCharges(
 	const lateSettledUsd = Math.min(totalUsd, batch.lateUsd ?? 0);
 	const baseUsd = Math.max(0, totalUsd - lateSettledUsd);
 	const baseUntil = batch.acceptedAt + DAY_MS;
-	const pendingLate = batch.lateAnswerAfter !== undefined || batch.lateSpendAfter !== undefined;
+	const pendingLate = lateSpendPending(batch);
 	const active = batch.state === "accepted" || pendingLate;
 	if (baseUntil > now) {
 		charges.push({

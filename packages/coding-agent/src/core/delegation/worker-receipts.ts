@@ -106,7 +106,9 @@ export function workerCommandCheckCitation(receipt: WorkerCommandReceipt): strin
 }
 
 /** A missing exit outcome never establishes success. */
-export function workerCommandOutcome(receipt: WorkerCommandReceipt): "passed" | "failed" | undefined {
+export function workerCommandOutcome(
+	receipt: Pick<WorkerCommandReceipt, "isError" | "exitCode">,
+): "passed" | "failed" | undefined {
 	if (receipt.isError || (receipt.exitCode !== undefined && receipt.exitCode !== 0)) return "failed";
 	return receipt.exitCode === 0 ? "passed" : undefined;
 }

@@ -129,7 +129,7 @@ export async function measurePlanResults(
 		PLAN_RESULTS_QUESTIONS.map((question) => {
 			const asked = answers.filter((answer) => answer.question === question);
 			const agreeing = asked.filter(agrees).length;
-			return [question, asked.length === 0 ? 1 : agreeing / asked.length];
+			return [question, asked.length === 0 ? 0 : agreeing / asked.length];
 		}),
 	) as Record<PlanResultsQuestion, number>;
 	return { cases: scores, agreement, open: answers.filter((answer) => !settles(answer)).length };
@@ -155,8 +155,12 @@ export function formatPlanResultsEval(summary: PlanResultsEvalSummary): string {
 	});
 	lines.push("");
 	for (const question of PLAN_RESULTS_QUESTIONS) {
+		const count = summary.cases.reduce(
+			(n, score) => n + score.answers.filter((a) => a.question === question).length,
+			0,
+		);
 		lines.push(
-			`${question.padEnd(30)} agreement ${percent(summary.agreement[question])} (need ${percent(PLAN_GRAPH_EVAL_THRESHOLDS.agreement)})`,
+			`${question.padEnd(30)} agreement ${percent(summary.agreement[question])} on ${count} labels (need ${percent(PLAN_GRAPH_EVAL_THRESHOLDS.agreement)})`,
 		);
 	}
 	lines.push(`open readings across the result set: ${summary.open}`);

@@ -848,6 +848,42 @@ describe("owner-confirmed reporting requirements", () => {
 	const answered = "The retry setting is 7.";
 	const snapshot = { requirements: [requirement], complete: true, isCurrent: () => true };
 	const corrected = "The retry ceiling in settings.ts is 7.";
+	it.each([
+		["Use label valid.", "valid", "invalid", "valid", "valid", "reviewer_invalid_response"],
+		["Use label invalid.", "valid", "valid", "valid", "valid", "reviewer_invalid_response"],
+		["Use label valid.", "valid", "invalid, VALID!", "VALID", "valid", "fulfilled"],
+		["Use label valid.", "valid", "invalid, valid!", "valid", "valid", "fulfilled"],
+		["invalid; use label valid.", "valid", "valid", "valid", "valid", "fulfilled"],
+		["Use label valid.", "valid", "valid, invalid", "invalid", "valid", "reviewer_invalid_response"],
+		[
+			"Use label retry ceiling.",
+			"label retry ceiling",
+			"Retry ceiling: 7",
+			"Retry ceiling",
+			"retry ceiling",
+			"fulfilled",
+		],
+		["Use label café.", "café", "CAFÉ!", "CAFÉ", "café", "fulfilled"],
+		["Use label café.", "café", "décaféiné", "café", "café", "reviewer_invalid_response"],
+		["Use label cafe.", "cafe", "cafe\u0301", "cafe", "cafe", "reviewer_invalid_response"],
+		["Use label C++.", "C++", "C++: ready", "C++", "C++", "fulfilled"],
+		["Name the source.", "source", "settings.ts", "settings.ts", "", "fulfilled"],
+	] as const)(
+		"checks literal support in complete text: %s / %s / %s",
+		(rule, rulePart, answer, answerPart, literal, expected) => {
+			const checks = [{ ref: 1, verdict: "met", support: [{ rulePart, answerPart, literal }] }];
+			expect(
+				reportingVerdict(
+					JSON.stringify({ checks }),
+					{ ...snapshot, requirements: [{ id: "rule", text: rule }] },
+					stated,
+					answer,
+					undefined,
+				),
+			).toBe(expected);
+		},
+	);
+
 	it.each(["confirmed", "negative", "unrelated", "pending"] as const)(
 		"settles the accepted empty reporting snapshot when a classification is %s during review",
 		async (outcome) => {

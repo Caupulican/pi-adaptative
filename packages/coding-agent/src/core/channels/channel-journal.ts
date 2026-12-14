@@ -25,7 +25,7 @@ const MAX_SEEN = 1024;
 export const SEEN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_HELD = 64;
 const MAX_BATCHES = 64;
-const MAX_DRAFTS = 32;
+export const MAX_DRAFTS = 32;
 const MAX_GAPS = 32;
 const MAX_ONBOARDING = 16;
 /** The owner's private chats a channel pushes to. */
@@ -129,8 +129,44 @@ export interface ChannelBatchRecord {
 	lateSpendAfter?: string;
 	/** Metered spend added when settling the late answer (`owner-late-answers.ts`). */
 	lateUsd?: number;
-	/** When the late answer was settled, protecting the batch row from premature pruning. */
+	/** When later usage was settled. Delivery can still be waiting for a free draft slot. */
 	lateSettledAt?: number;
+}
+
+/** An owed delivery can outlive its metered work. Only unfinished work reserves a turn. */
+export function lateSpendPending(batch: ChannelBatchRecord): boolean {
+	return (
+		batch.lateSettledAt === undefined && (batch.lateAnswerAfter !== undefined || batch.lateSpendAfter !== undefined)
+	);
+}
+
+/** Only a request awaiting both a reply and settlement can resume metered work. */
+export function hasActiveLateRun(batch: ChannelBatchRecord): boolean {
+	return (
+		(batch.state === "replied" || batch.state === "drafted") &&
+		batch.lateAnswerAfter !== undefined &&
+		lateSpendPending(batch)
+	);
+}
+
+/** Recheck the same owner, chat and acceptance before claiming or sending a delayed reply. */
+export function sameOwnerReplyBatch(
+	current: ChannelBatchRecord | undefined,
+	expected: ChannelBatchRecord,
+): current is ChannelBatchRecord {
+	return (
+		current?.owner === true &&
+		expected.owner === true &&
+		current.id === expected.id &&
+		current.sessionId === expected.sessionId &&
+		current.ownerSessionId === expected.ownerSessionId &&
+		current.pid === expected.pid &&
+		current.holderGen === expected.holderGen &&
+		current.acceptanceId === expected.acceptanceId &&
+		current.senderDigest === expected.senderDigest &&
+		current.address === expected.address &&
+		current.conversationKey === expected.conversationKey
+	);
 }
 
 /** A private chat an owner message was admitted from: where the owner's updates are pushed. */
@@ -655,15 +691,18 @@ function prune(state: ChannelJournalState, now: number): void {
 	// An answer a request still owes its owner chat moves to spend-only at 7d, then clears past the 24h spend window.
 	for (const batch of state.batches) {
 		if (batch.lateAnswerAfter !== undefined && now - batch.acceptedAt >= SEEN_RETENTION_MS) {
-			batch.lateSpendAfter ??= batch.lateAnswerAfter;
+			if (lateSpendPending(batch)) batch.lateSpendAfter ??= batch.lateAnswerAfter;
 			delete batch.lateAnswerAfter;
 		}
 		if (batch.lateSpendAfter !== undefined && now - batch.acceptedAt >= SEEN_RETENTION_MS + DAY_MS)
 			delete batch.lateSpendAfter;
 	}
+	// Owner status needs the originating batch to scope an open reply to its sender and session.
+	const openDraftBatches = new Set(state.drafts.filter(isDraftOpen).map((draft) => draft.batchId));
 	const settledBatches = state.batches.filter(
 		(batch) =>
 			batch.state !== "accepted" &&
+			!(batch.owner === true && openDraftBatches.has(batch.id)) &&
 			batch.lateAnswerAfter === undefined &&
 			batch.lateSpendAfter === undefined &&
 			now - batch.acceptedAt >= DAY_MS &&

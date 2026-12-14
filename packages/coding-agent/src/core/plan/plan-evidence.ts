@@ -17,6 +17,7 @@ import {
 	type OutcomeDigest,
 	type OutcomeStatus,
 } from "../delegation/worker-outcome-contract.ts";
+import { workerCommandOutcome } from "../delegation/worker-receipts.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../provider-prompt-contracts.ts";
 import { boundedLine } from "../util/bounded-line.ts";
@@ -65,7 +66,11 @@ export interface ResultPacket {
 	readonly remaining: readonly string[];
 	/** Each finding with the places its own words name (`findingPlaces`). */
 	readonly findings: readonly { readonly summary: string; readonly cites: readonly string[] }[];
-	readonly receipts: readonly { readonly command: string; readonly exitCode?: number }[];
+	readonly receipts: readonly {
+		readonly command: string;
+		readonly exitCode?: number;
+		readonly outcome: "passed" | "failed" | "unknown";
+	}[];
 	readonly assurance: OutcomeAssurance;
 	/** The digest's summary, unfenced, at most {@link PLAN_EXCERPT_BYTES} bytes. */
 	readonly excerpt: string;
@@ -192,10 +197,21 @@ export function planStepEvidence(
 			const summary = boundedLine(unfenced(finding.summary), PACKET_LINE_CHARS);
 			return { summary, cites: findingPlaces(summary) };
 		}),
-		receipts: (digest?.receipts ?? []).slice(0, PACKET_RECEIPTS).map((receipt) => ({
-			command: boundedLine(receipt.command, PACKET_LINE_CHARS),
-			...(receipt.exitCode !== undefined ? { exitCode: receipt.exitCode } : {}),
-		})),
+		receipts: (digest?.receipts ?? []).slice(-PACKET_RECEIPTS).map((receipt) => {
+			const exitCode =
+				typeof receipt.exitCode === "number" && Number.isSafeInteger(receipt.exitCode)
+					? receipt.exitCode
+					: undefined;
+			const outcome =
+				typeof receipt.isError === "boolean"
+					? (workerCommandOutcome({ isError: receipt.isError, exitCode }) ?? "unknown")
+					: "unknown";
+			return {
+				command: boundedLine(receipt.command, PACKET_LINE_CHARS),
+				outcome,
+				...(exitCode !== undefined && outcome !== "unknown" ? { exitCode } : {}),
+			};
+		}),
 		assurance: outcome.assurance,
 		excerpt: digest ? clipBytes(unfenced(digest.summary).trim(), PLAN_EXCERPT_BYTES) : "",
 	};

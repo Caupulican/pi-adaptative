@@ -28,6 +28,7 @@ import {
 	clearOffer,
 	DAY_MS,
 	digest,
+	hasActiveLateRun,
 	isDraftOpen,
 	PENDING_EXPIRY_MS,
 	recordGap,
@@ -535,51 +536,6 @@ export function buildAcceptedBatch(options: {
 	};
 }
 
-/** Builds a draft record and settles its batch to `drafted` in one journal update; returns the draft if settled. */
-export function buildAndSettleDraft(
-	journal: ChannelJournalState,
-	name: string,
-	batch: ChannelBatchRecord,
-	text: string,
-	reason: string,
-	usd: number,
-	from: ChannelBatchRecord["state"],
-	now: number,
-	away: boolean,
-	accepted: readonly string[],
-	draftState: "pending" | "sending",
-	lateAnswer: boolean,
-	lateAnswerAfter?: string,
-): ChannelDraftRecord | undefined {
-	const draft = buildChannelDraftRecord({
-		name,
-		batch,
-		text,
-		reason,
-		createdAt: now,
-		state: draftState,
-		away,
-		deliveredParts: accepted,
-		lateAnswer,
-	});
-	return applyBatchSettlement({
-		journal,
-		name,
-		batchId: batch.id,
-		state: "drafted",
-		usd,
-		draft,
-		from,
-		now,
-		away,
-		lateAnswerAfter,
-		expectedHolderGen: batch.holderGen,
-		expectedAcceptanceId: batch.acceptanceId,
-	})
-		? draft
-		: undefined;
-}
-
 /** Transitions one batch from `from` to `state`, adding spend, optional draft, away-unanswered gap, and atomic owner notice. */
 export function applyBatchSettlement(options: {
 	readonly journal: ChannelJournalState;
@@ -825,8 +781,7 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 	const warn = options.warn ?? source?.warn;
 	for (const batch of state.batches) {
 		const isAcceptedRecovering = batch.state === "accepted" && batch.recovering === true;
-		const isLateOwed =
-			(batch.state === "replied" || batch.state === "drafted") && batch.lateAnswerAfter !== undefined;
+		const isLateOwed = hasActiveLateRun(batch);
 		if (
 			(!isAcceptedRecovering && !isLateOwed) ||
 			(options.ownsBatch ? !options.ownsBatch(batch) : batch.sessionId !== sessionId) ||
@@ -909,8 +864,7 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 				const stillEligible =
 					target?.quota === true &&
 					matchesHolder(current.holder, expectedHolder ?? sessionId) &&
-					((target.state === "accepted" && target.recovering === true) ||
-						((target.state === "replied" || target.state === "drafted") && target.lateAnswerAfter !== undefined));
+					((target.state === "accepted" && target.recovering === true) || hasActiveLateRun(target));
 				if (!stillEligible || !ownerPoolFits(name, candidateStateFor(current), policy, now)) return false;
 				delete target.quota;
 				return true;
@@ -1156,6 +1110,7 @@ export function settleLostOwnerSessionLateBatches(
 				continue;
 			delete batch.lateAnswerAfter;
 			delete batch.lateSpendAfter;
+			if (batch.lateSettledAt !== undefined) continue;
 			batch.lateSettledAt = lockedNow;
 			if (batch.quota !== true && lockedNow - batch.acceptedAt < SEEN_RETENTION_MS + DAY_MS) {
 				const remaining = Math.max(0, maxUsdPerTurn - (batch.usd ?? 0));

@@ -2,12 +2,25 @@
  * The answer an owner request owes its chat after the chat was answered early (`ordinary-work-late-answer.ts`). A batch
  * answered while its request still worked (a worker it launched kept it waiting) records the entry of that answer; once
  * the hosting session reports the request settled, its final answer goes to the same chat through the owner reply path.
- * The mark is cleared before the send, as a reply is marked replied before it is sent: a crash loses the late answer
- * rather than sending it twice. The same update adds what the request's later turns spent to the batch, so the owner pool
- * holds the whole request. It owns that mark and that spend and nothing else of the journal.
+ * Clearing the mark also retains a draft before sending. An interrupted send remains visible with an unknown outcome
+ * for the owner to resolve. The request's later turns are charged once, even when all draft slots are occupied.
  */
+import { randomUUID } from "node:crypto";
 import type { OrdinaryLateAnswer, OrdinaryLateSpend } from "../ordinary-work-late-answer.ts";
-import { type ChannelBatchRecord, type ChannelJournal, DAY_MS, SEEN_RETENTION_MS } from "./channel-journal.ts";
+import { markDraftSent } from "./channel-draft-send.ts";
+import {
+	type ChannelBatchRecord,
+	type ChannelDraftRecord,
+	type ChannelJournal,
+	DAY_MS,
+	isDraftOpen,
+	lateSpendPending,
+	MAX_DRAFTS,
+	SEEN_RETENTION_MS,
+	sameOwnerReplyBatch,
+} from "./channel-journal.ts";
+import { activeDraftSends } from "./channel-message.ts";
+import { buildChannelDraftRecord } from "./channel-outbox-helpers.ts";
 import type { OwnerChannelControl } from "./owner-channel-types.ts";
 
 /** Where the owed answers of one channel are read, marked and sent. */
@@ -55,14 +68,17 @@ export function hasOwedLateAnswer(pass: LateAnswerPass, batchId: string, afterEn
 }
 
 /**
- * Settle each owed answer of the channel whose request settled: the mark is cleared, and a final answer after the sent
- * one is handed to `send` (the owner reply path, with its draft rules). A request still working keeps its mark until
- * the seven-day expiry, after which already-incurred spend is settled without sending a reply.
+ * Settle each owed answer and retain its recovery draft before handing it to `send` through the owner reply path.
+ * A request still working keeps its mark until the seven-day expiry. Only spend is settled after expiry.
  */
 export async function routeLateAnswers(
 	pass: LateAnswerPass,
 	batches: readonly ChannelBatchRecord[],
-	send: (batch: ChannelBatchRecord, text: string) => Promise<unknown>,
+	send: (
+		batch: ChannelBatchRecord,
+		text: string,
+		recoveryDraft: ChannelDraftRecord,
+	) => Promise<"sent" | "drafted" | "unsent"> | Promise<void>,
 	onSettled?: (batchId: string) => void,
 ): Promise<void> {
 	for (const batch of batches) {
@@ -82,27 +98,34 @@ export async function routeLateAnswers(
 		if (!late || late.state === "pending") continue;
 		const usd = pass.meteredUsd(late.spend);
 		const readClock = () => (pass.readNow ? pass.readNow() : pass.now);
-		const claim = pass.journal.update(readClock, (state, lockedNow): "reply" | "settled" | false => {
+		const claim = pass.journal.update(readClock, (state, lockedNow) => {
 			const current = state.batches.find((entry) => entry.id === currentBatch.id);
 			if (
-				!current ||
-				current.sessionId !== currentBatch.sessionId ||
-				current.pid !== currentBatch.pid ||
-				current.holderGen !== currentBatch.holderGen ||
-				current.acceptanceId !== currentBatch.acceptanceId ||
+				!sameOwnerReplyBatch(current, currentBatch) ||
 				(current.state !== "replied" && current.state !== "drafted") ||
 				(current.lateAnswerAfter !== after && current.lateSpendAfter !== after)
 			)
 				return false;
 			const withinFinancialWindow = lockedNow - current.acceptedAt < SEEN_RETENTION_MS + DAY_MS;
 			const canReply =
-				!expired &&
-				late.state === "ready" &&
-				current.lateAnswerAfter === after &&
-				lockedNow - current.acceptedAt < SEEN_RETENTION_MS;
-			delete current.lateAnswerAfter;
-			delete current.lateSpendAfter;
-			if (withinFinancialWindow) {
+				!expired && current.lateAnswerAfter === after && lockedNow - current.acceptedAt < SEEN_RETENTION_MS;
+			let draft =
+				canReply && late.state === "ready"
+					? buildChannelDraftRecord({
+							name: pass.name,
+							batch: current,
+							text: late.text,
+							reason: "the final answer to an earlier request",
+							createdAt: lockedNow,
+							state: "sending",
+							away: current.away === true,
+							deliveredParts: [],
+							lateAnswer: true,
+						})
+					: undefined;
+			if (draft && state.drafts.some((entry) => entry.id === draft?.id)) draft = undefined;
+			const release = lateSpendPending(current);
+			if (withinFinancialWindow && release) {
 				current.lateSettledAt = lockedNow;
 				if (usd > 0) {
 					current.usd = (current.usd ?? 0) + usd;
@@ -110,11 +133,38 @@ export async function routeLateAnswers(
 					delete current.quota;
 				}
 			}
-			return canReply ? "reply" : "settled";
+			// Keep the delivery cursor, but release the completed run and charge it only once.
+			if (draft && state.drafts.filter(isDraftOpen).length >= MAX_DRAFTS) return { release, draft: undefined };
+			if (draft) {
+				draft.sendingBy = {
+					sessionId: pass.sessionId,
+					pid: process.pid,
+					at: lockedNow,
+					gen: current.holderGen,
+					sendId: randomUUID(),
+				};
+				state.drafts.push(draft);
+			}
+			delete current.lateAnswerAfter;
+			delete current.lateSpendAfter;
+			return { release, draft };
 		}).result;
-		if (claim) {
-			onSettled?.(currentBatch.id);
-			if (claim === "reply" && late.state === "ready") await send(currentBatch, late.text);
+		if (!claim) continue;
+		const { draft, release } = claim;
+		if (!draft || late.state !== "ready") {
+			if (release) onSettled?.(currentBatch.id);
+			continue;
+		}
+		const activeKey = `${pass.sessionId}\0${draft.id}`;
+		const token = Symbol();
+		activeDraftSends.set(activeKey, token);
+		try {
+			if (release) onSettled?.(currentBatch.id);
+			const delivery = await send(currentBatch, late.text, draft);
+			if (delivery === "sent")
+				pass.journal.update(readClock, (state, now) => markDraftSent(state, draft.id, now, draft.sendingBy));
+		} finally {
+			if (activeDraftSends.get(activeKey) === token) activeDraftSends.delete(activeKey);
 		}
 	}
 }

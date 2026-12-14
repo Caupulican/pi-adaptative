@@ -275,10 +275,9 @@ export async function reviewFindingPairs(
 	);
 	const settled = await Promise.allSettled(
 		pairs.map((pair) => {
-			const fence = (text: string) => wrapUntrustedText(text, `plan-finding:${pair.a}`);
 			const state = {
-				a: { summary: fence(pair.summaryA), step: pair.a },
-				b: { summary: fence(pair.summaryB), step: pair.b },
+				a: { summary: wrapUntrustedText(pair.summaryA, `plan-finding:${pair.a}`), step: pair.a },
+				b: { summary: wrapUntrustedText(pair.summaryB, `plan-finding:${pair.b}`), step: pair.b },
 				cite: pair.cite,
 			};
 			return withinPlanRequestBound((signal) => ask(engine, decisions, state, signal), { caller: options.signal });

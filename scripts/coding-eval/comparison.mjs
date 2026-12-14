@@ -26,39 +26,56 @@ export async function runGradedTask({ task, turn, assess, maxCorrections, observ
 	}
 }
 
+function summarizeArm(planned, byId, studyComplete = true) {
+	const finished = planned.map((p) => byId.get(p.id)).filter(Boolean);
+	const accepted = finished.filter((r) => r.status === "accepted");
+	const measured = finished.filter((r) => Number.isFinite(r.costUsd));
+	const knownCostUsd = measured.reduce((sum, r) => sum + r.costUsd, 0);
+	const durationMs = finished.reduce((sum, r) => sum + r.elapsedMs, 0);
+	const complete = studyComplete && finished.length === planned.length;
+	return {
+		planned: planned.length,
+		finished: finished.length,
+		pending: planned.length - finished.length,
+		accepted: accepted.length,
+		firstPass: accepted.filter((r) => r.corrections === 0).length,
+		statusCounts: Object.fromEntries(
+			[...new Set(finished.map((r) => r.status))].map((s) => [s, finished.filter((r) => r.status === s).length]),
+		),
+		acceptanceRate: finished.length ? accepted.length / finished.length : null,
+		corrections: finished.reduce((sum, r) => sum + r.corrections, 0),
+		delegated: finished.filter((r) => r.attempts?.length).length,
+		elapsedMs: durationMs,
+		elapsedMsPerAccepted: complete && accepted.length ? durationMs / accepted.length : null,
+		pricedTrials: measured.length,
+		knownCostUsd,
+		costUsdPerAccepted:
+			complete && measured.length === planned.length && accepted.length ? knownCostUsd / accepted.length : null,
+	};
+}
+
+function automaticRoute(row) {
+	if (!Array.isArray(row?.attempts)) return "unknown";
+	if (row.attempts.length) return "withWorkers";
+	return workerAttemptsComplete(row) ? "withoutWorkers" : "unknown";
+}
+
+function workerAttemptsComplete(row) {
+	return Array.isArray(row?.attempts) && row.workerAttemptsComplete === true &&
+		(row.status === "accepted" || row.status === "rejected");
+}
+
+function observedWorkerAttempts(row) {
+	if (!Array.isArray(row?.attempts)) return null;
+	return row.attempts.length || workerAttemptsComplete(row) ? row.attempts.length : null;
+}
+
 export function summarize(plan, rows) {
 	const byId = new Map(rows.map((row) => [row.id, row]));
 	const arms = {};
 	const pairs = [];
 	const names = plan.some((trial) => trial.arm === "baseline") ? ["baseline", "candidate"] : ["direct", "auto"];
-	for (const name of names) {
-		const planned = plan.filter((p) => p.arm === name);
-		const finished = planned.map((p) => byId.get(p.id)).filter(Boolean);
-		const accepted = finished.filter((r) => r.status === "accepted");
-		const measured = finished.filter((r) => Number.isFinite(r.costUsd));
-		const knownCostUsd = measured.reduce((sum, r) => sum + r.costUsd, 0);
-		const durationMs = finished.reduce((sum, r) => sum + r.elapsedMs, 0);
-		const complete = finished.length === planned.length;
-		arms[name] = {
-			planned: planned.length,
-			finished: finished.length,
-			pending: planned.length - finished.length,
-			accepted: accepted.length,
-			firstPass: accepted.filter((r) => r.corrections === 0).length,
-			statusCounts: Object.fromEntries(
-				[...new Set(finished.map((r) => r.status))].map((s) => [s, finished.filter((r) => r.status === s).length]),
-			),
-			acceptanceRate: finished.length ? accepted.length / finished.length : null,
-			corrections: finished.reduce((sum, r) => sum + r.corrections, 0),
-			delegated: finished.filter((r) => r.attempts?.length).length,
-			elapsedMs: durationMs,
-			elapsedMsPerAccepted: complete && accepted.length ? durationMs / accepted.length : null,
-			pricedTrials: measured.length,
-			knownCostUsd,
-			costUsdPerAccepted:
-				complete && measured.length === planned.length && accepted.length ? knownCostUsd / accepted.length : null,
-		};
-	}
+	for (const name of names) arms[name] = summarizeArm(plan.filter((p) => p.arm === name), byId);
 	for (const p of plan.filter((trial) => trial.arm === names[0])) {
 		const direct = byId.get(p.id);
 		const auto = byId.get(`${p.caseId}-${p.repetition}-${names[1]}`);
@@ -77,11 +94,48 @@ export function summarize(plan, rows) {
 								? auto.tokens - direct.tokens
 								: null,
 					}
-				: {}),
+				: {
+						autoRoute: automaticRoute(auto),
+						directWorkerAttempts: observedWorkerAttempts(direct),
+						autoWorkerAttempts: observedWorkerAttempts(auto),
+						directWorkerAttemptsComplete: workerAttemptsComplete(direct),
+						autoWorkerAttemptsComplete: workerAttemptsComplete(auto),
+					}),
 			elapsedMsDelta: auto.elapsedMs - direct.elapsedMs,
 			costUsdDelta:
 				Number.isFinite(auto.costUsd) && Number.isFinite(direct.costUsd) ? auto.costUsd - direct.costUsd : null,
 		});
 	}
-	return { complete: rows.length === plan.length, arms, pairs, trials: rows };
+	const complete = plan.every((p) => byId.has(p.id));
+	if (names[0] === "baseline") return { complete, arms, pairs, trials: rows };
+	// Routes are selected after assignment. Cohorts describe observed routing, not its causal benefit.
+	// Until the study finishes, pending automatic arms could change any cohort's membership.
+	const cohorts = Object.fromEntries(
+		["withWorkers", "withoutWorkers", "unknown"].map((route) => [route, { direct: [], auto: [] }]),
+	);
+	const observedRoutes = new Map();
+	for (const p of plan) {
+		if (p.arm !== "auto" || !byId.has(p.id)) continue;
+		const route = automaticRoute(byId.get(p.id));
+		observedRoutes.set(`${p.caseId}-${p.repetition}`, route);
+		cohorts[route].auto.push(p);
+	}
+	for (const p of plan) {
+		if (p.arm !== "direct") continue;
+		const route = observedRoutes.get(`${p.caseId}-${p.repetition}`);
+		if (route) cohorts[route].direct.push(p);
+	}
+	const routingCohorts = Object.fromEntries(
+		Object.entries(cohorts).map(([route, cohort]) => {
+			return [
+				route,
+				{
+					complete,
+					direct: summarizeArm(cohort.direct, byId, complete),
+					auto: summarizeArm(cohort.auto, byId, complete),
+				},
+			];
+		}),
+	);
+	return { complete, arms, pairs, routingCohorts, trials: rows };
 }

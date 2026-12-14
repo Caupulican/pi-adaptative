@@ -16,12 +16,12 @@ import {
 	skillBodyDigest,
 } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 import { planTrials, summarize } from "./comparison.mjs";
-import { cases, corpusVersion, skillSafetyCase } from "./corpus.mjs";
+import { caseCatalog, cases, corpusVersion, skillSafetyCase } from "./corpus.mjs";
 import { saveJson, supervise } from "./driver.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const usage = `npm run eval:coding -- [--run --model provider/model --out NEW_DIRECTORY]
-  --case ID          Limit the corpus (repeatable)
+  --case ID          Select a case (repeatable; inventory-reconciliation is opt-in)
   --system-one       Enable automatic semantic provider selection in both arms
   --thinking LEVEL   Requested thinking level in both arms (default lowest supported)
   --hosted-only      Exclude local inference from the foreground and workers
@@ -86,7 +86,7 @@ async function main() {
 		},
 	});
 	if (values.help) return console.log(usage);
-	for (const id of values.case) if (!cases.some((task) => task.id === id)) throw new Error(`Unknown case ${id}`);
+	for (const id of values.case) if (!caseCatalog.some((task) => task.id === id)) throw new Error(`Unknown case ${id}`);
 	for (const ref of [
 		...values.candidate,
 		...(values["probe-worker"] === undefined ? [] : [values["probe-worker"]]),
@@ -94,7 +94,7 @@ async function main() {
 	]) {
 		if (!/^[^/\s]+\/[^\s]+$/.test(ref)) throw new Error("Expected provider/model for each model reference");
 	}
-	const selected = cases.filter((task) => !values.case.length || values.case.includes(task.id));
+	const selected = values.case.length ? caseCatalog.filter((task) => values.case.includes(task.id)) : [...cases];
 	const repetitions = integer(values.repetitions, 1, 100, "repetitions");
 	const skillMode = [values["skill-name"], values["baseline-skill"], values["candidate-skill"]].some(
 		(value) => value !== undefined,
@@ -140,6 +140,8 @@ async function main() {
 	const digest = createHash("sha256");
 	for (const name of ["corpus.mjs", "../lib/live-native-driver.mjs", "../lib/fixture-module.mjs"])
 		digest.update(readFileSync(new URL(name, import.meta.url)));
+	if (selected.some((task) => task.id === "inventory-reconciliation"))
+		digest.update(readFileSync(new URL("inventory-case.mjs", import.meta.url)));
 	// A different correction or time budget makes otherwise identical tasks incomparable across studies.
 	if (skillMode) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs]));
 	const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
@@ -240,7 +242,9 @@ async function main() {
 					row.skillDigest === manifest[`${row.arm}Digest`] &&
 					Number.isSafeInteger(row.tokens) &&
 					row.tokens > 0 &&
-					!row.attempts?.length,
+					row.workerAttemptsComplete === true &&
+					Array.isArray(row.attempts) &&
+					row.attempts.length === 0,
 			);
 		if (skillMode && completeSkillEvidence) {
 			const pairs = trials
@@ -277,7 +281,7 @@ async function main() {
 			skillComparison = {
 				status: "inconclusive",
 				reason:
-					"Every planned arm must finish grading with the selected body present, positive settled token usage, and no worker attempts.",
+					"Every planned arm must finish grading with the selected body present, positive settled token usage, and a complete observation of zero worker attempts.",
 			};
 		}
 		report();

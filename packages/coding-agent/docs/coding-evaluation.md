@@ -28,6 +28,12 @@ System One is disabled by default to isolate the effect of offering workers. `--
 | `retry-migration` | Check the schema and both configurations for renamed fields, preserved values, and the zero override. |
 | `trace-override` | Check a structured diagnosis across three files and verify that their contents stayed intact. |
 | `event-adapters` | Exercise two event adapters, feed their results through the reducer in opposing arrival orders, and check ties, replay, and empty input. |
+| `inventory-reconciliation` (opt-in) | Grade stock, reservation and shipment totals separately, then reconcile the three outputs. Check revised SKU assignments, ties, replay, cancellations, zero quantities, missing totals, unusual keys and input preservation. |
+
+The default study uses the first four cases. Select `--case inventory-reconciliation` to give
+Pi three independent streams and a shared balance calculation. Both arms receive the same
+four files and can solve them directly. The automatic arm can also split the work. The grader
+checks the combined result regardless of how many workers participated.
 
 Every arm gets its own Git repository, session, and agent directory. Its worktree landing gate runs `git diff --check` against the seed commit to catch whitespace errors and newly introduced conflict markers. The first arm alternates across cases and repetitions. After foreground and worker activity settles, each failed submission gets the same grader feedback protocol. `--max-corrections` sets the number of feedback turns allowed, with a default of one. These counts estimate owner rework through scripted feedback. Human effort requires a separate observation.
 
@@ -36,6 +42,18 @@ Every arm gets its own Git repository, session, and agent directory. Its worktre
 `plan.json` identifies the source revision, dirty state, corpus digest, model configuration, prompts, and trial order. `report.json` is replaced atomically as work progresses. It contains an active trial checkpoint, per-arm totals, completed pairs, and individual trial results with the grade for each submission. Each trial directory retains the submitted checkout and Pi session evidence. Use a fresh output directory for a new run.
 
 - Compare first-pass and eventual acceptance, corrections, and actual worker attempts. An automatic session may legitimately finish a task itself.
+- Each completed pair records `autoRoute` and the observed worker attempt counts. In `report.json`,
+  `routingCohorts` groups each automatic trial with its matching direct baseline. `withWorkers`
+  includes failed attempts. `withoutWorkers` requires a graded outcome with zero attempts.
+  A missing or incomplete attempt history with no recorded attempts goes in `unknown`, including
+  legacy rows without a completeness marker. Pair counts are null when no attempts were observed
+  and the history is incomplete. A nonempty incomplete checkpoint proves worker use, but its count
+  is only a lower bound. The pair's `*WorkerAttemptsComplete` flags distinguish complete counts.
+  Final accounting opens the isolated session's runtime to read its attempt history.
+  If that history is unavailable, the observation remains incomplete.
+  Pending automatic trials have no group yet. The report withholds each group's cost and time
+  per acceptance until the study finishes. Pi chooses which tasks to delegate, so differences
+  between groups can reflect task difficulty. Use the full matched study to compare policies.
 - Cost per accepted task divides total API-equivalent spend across all finished trials in an arm, including rejected submissions, by the number accepted. The figure requires a complete arm and complete pricing. A null price means the total is unknown. Trial rows retain observed costs, model usage, and worker outcomes. API-equivalent USD measures usage at model rates. A subscription invoice can differ.
 - Elapsed time starts before fixture preparation and ends after SDK teardown or process termination. Elapsed time per accepted task includes time spent on failures. Pair deltas subtract the direct value from the automatic value. A timeout measures time to the cutoff. `--timeout-ms` sets the per-session deadline after fixture setup, five minutes by default.
 - Rejections, errors, timeouts, and interruptions remain visible. The command exits nonzero if any completed trial failed acceptance or the run stopped early. Persistent report coverage distinguishes an interrupted study from a completed one.

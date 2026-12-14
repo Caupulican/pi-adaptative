@@ -1,5 +1,6 @@
 /** Checks a recorded reply against the current owner's confirmed reporting requirements. */
 
+import { escapeRegExp } from "@caupulican/pi-ai";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import { parseSingleModelOutputJsonObject } from "../model-output-json.ts";
 import {
@@ -66,6 +67,29 @@ export function projectReportingRequirements(
 	return projected;
 }
 
+const WORD_SEGMENTS = new Intl.Segmenter(undefined, { granularity: "word" });
+
+/** Check the full text so clipping a quote cannot turn part of a word into the requested label. */
+function supportsLiteral(text: string, support: string, literal: string): boolean {
+	const segments = WORD_SEGMENTS.segment(text);
+	const pattern = new RegExp(`(?=(${escapeRegExp(literal)}))`, "giu");
+	let supportStart = -1;
+	let nextSupport = text.indexOf(support);
+	for (const match of text.matchAll(pattern)) {
+		while (nextSupport !== -1 && nextSupport <= match.index) {
+			supportStart = nextSupport;
+			nextSupport = text.indexOf(support, nextSupport + 1);
+		}
+		const end = match.index + match[1]!.length;
+		if (supportStart !== -1 && end <= supportStart + support.length) {
+			const first = segments.containing(match.index);
+			const last = segments.containing(end - 1);
+			if (first?.index === match.index && last && last.index + last.segment.length === end) return true;
+		}
+	}
+	return false;
+}
+
 export function reportingVerdict(
 	text: string,
 	snapshot: OrdinaryReportingRequirements,
@@ -105,12 +129,12 @@ export function reportingVerdict(
 							!answer.includes(part.answerPart)
 						)
 							return false;
-						const literal = part.literal.toLowerCase();
+						const literal = part.literal;
 						return (
 							literal === "" ||
 							(Boolean(literal.trim()) &&
-								part.rulePart.toLowerCase().includes(literal) &&
-								part.answerPart.toLowerCase().includes(literal))
+								supportsLiteral(rule.text, part.rulePart, literal) &&
+								supportsLiteral(answer, part.answerPart, literal))
 						);
 					})
 				)

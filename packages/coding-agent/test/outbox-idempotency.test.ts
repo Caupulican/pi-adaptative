@@ -21970,6 +21970,12 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			ch.core.scheduleWork();
 			await waitFor1sTimer();
 			expect(postCalls).toBe(callsBeforeLate + 1);
+			const inFlightLateDraft = ch.core
+				.journal("slack")
+				.read()
+				.result.drafts.find((d) => d.batchId === "batch-m3-late-mp");
+			expect(inFlightLateDraft?.state).toBe("sending");
+			expect(inFlightLateDraft?.deliveredParts).toHaveLength(1);
 			revokeU123KeepU999();
 			fire1sTimers();
 			await ch.waitForChannelState(
@@ -21977,16 +21983,17 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					ch.core
 						.journal("slack")
 						.read()
-						.result.drafts.some((d) => d.batchId === "batch-m3-late-mp"),
+						.result.drafts.some((d) => d.batchId === "batch-m3-late-mp" && d.state === "pending"),
 				"late multi-part draft preserves accepted part 1",
 			);
 			expect(postCalls).toBe(callsBeforeLate + 1);
-			const lateDraft = ch.core
+			const lateDrafts = ch.core
 				.journal("slack")
 				.read()
-				.result.drafts.find((d) => d.batchId === "batch-m3-late-mp");
-			expect(lateDraft?.state).toBe("pending");
-			expect(lateDraft?.deliveredParts).toHaveLength(1);
+				.result.drafts.filter((d) => d.batchId === "batch-m3-late-mp");
+			expect(lateDrafts).toMatchObject([
+				{ id: inFlightLateDraft!.id, state: "pending", deliveredParts: inFlightLateDraft!.deliveredParts },
+			]);
 
 			// (d) Unchanged-membership control for U999 delivers multi-part reply across 429 -> 200 completely.
 			clockNow += 2_000;

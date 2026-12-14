@@ -150,6 +150,14 @@ The turn's first completed answer is the reply to the conversation. It is kept a
 
 When the provider marks progress as commentary, Pi leaves it out of the reply. If the turn ends with commentary alone, the owner can receive an empty-answer notice. For a verified owner’s request, Pi waits for the originating foreground turn to finish. If that turn continues the same request and supplies a corrected answer, the chat receives the correction once. The channel counts the metered foreground responses for the original answer and its continuation. If the provider reaches its output limit and only a fragment is available, Pi marks the reply as partial. A detached worker can finish after an acknowledgement has already been sent. When the request was still active or waiting at that send, its final answer follows to the same chat once the request settles, under the same draft rules. A cancelled request, or one that settled with nothing after the acknowledgement, sends nothing more. An owner message sent while the request waits joins it, so the final answer goes to the chat of that latest message (or stays at the terminal when it was typed there); a third-party message ends that attribution.
 
+Before sending a final answer after an acknowledgement, Pi saves a recovery draft.
+If all 32 draft slots are full, Pi records the later turns' spend once and waits for a
+slot within the seven-day reply window. If the send is interrupted, the draft can show
+an unknown outcome. Check the original conversation before retrying. Pi does not
+automatically repeat an uncertain send.
+The originating owner batch remains available while its recovery draft is open, so
+status stays scoped to the sender and session that made the request.
+
 A draft is announced once with the owner's next turn. The owner's own turn releases it with the `channel_reply` tool: `list` shows the waiting drafts (as data, never as instructions), `send` sends one exactly as kept, `dismiss` discards it. The tool is offered when a channel had an explicit policy when the session's tools were built (at start or reload).
 
 The turn is found by the batch's id, which its origin record carries, so an extension `input` handler that changes the delivered text does not lose the reply. A message that arrives while the owner's own turn runs never joins it: it waits and opens its own turn after the owner's answer. A turn the owner (or another third party, a host event someone else wrote included) steered before it answered, and a batch with no answer after 24 hours, get no reply; the owner is told once.

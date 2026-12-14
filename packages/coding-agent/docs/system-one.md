@@ -322,6 +322,22 @@ there; the rest are starting points kept until an evaluation on this harness's o
 | Choice | follow-up | decide at 0.9, ask a narrower question from 0.8 | the authority line |
 | Score | any | confidence at least 0.5, then 0.7 of the mass on one side of the boundary | below the floor a Score decides nothing |
 
+The default `eval:plan-graph` study uses the multilingual development cases. For a separate
+check, `npm run eval:plan-graph -- --split heldout --dump /path/to/report.json` uses six
+English graph cases, six result cases and four vote cases. Both studies spend provider quota.
+The report records the cohort, version, corpus digest, model and observations. When Git
+tracks the evaluation module, the report also records the checkout revision and whether
+it had changes at the start of the run. This includes untracked files that Git sees.
+The report uses `null` for unknown values. It cannot identify the contents of local
+changes or detect edits made during the run.
+Keep the held-out cases separate from prompt tuning. Once used for tuning, they become
+development evidence and a fresh set is needed for an independent estimate.
+
+Each scored question needs at least 90% agreement. An empty category scores zero. Missing
+answers and dependency pairs beyond the review limit count as misses. The report also shows
+how many candidates provided enough evidence for a vote. Some cases deliberately omit
+evidence, so this count has no separate pass threshold.
+
 On 2026-11-19, a hosted run of `npm run eval:plan-graph` measured the existing English,
 Portuguese, Spanish and Chinese cases. Replaying the retained answers with abstentions counted
 as misses gave coverage agreement on 12/24 graphs and brief agreement on 4/8 briefs. All eight

@@ -22,7 +22,7 @@ import { SettingsManager } from "../../packages/coding-agent/src/core/settings-m
 import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/skills.ts";
 import { ACTIVE_SKILL_RECORD_KIND_PREFIX } from "../../packages/coding-agent/src/core/provider-request-context-controller.ts";
 import { runGradedTask } from "./comparison.mjs";
-import { cases, grade, skillSafetyCase } from "./corpus.mjs";
+import { caseCatalog, grade, skillSafetyCase } from "./corpus.mjs";
 import { skillBodyDigest } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 
 const send = (message) =>
@@ -68,7 +68,7 @@ async function settledTurn(session, manager, prompt) {
 		.join("\n");
 }
 
-function evidence(session, skillMode = false) {
+function evidence(session, skillMode = false, workerAttemptsComplete = false) {
 	const costs = session.getCostSummary();
 	const reading = session.getDurableCumulativeUsage();
 	const counts = [reading.usage.input, reading.usage.output, reading.usage.cacheRead, reading.usage.cacheWrite];
@@ -77,7 +77,15 @@ function evidence(session, skillMode = false) {
 			? counts.reduce((sum, count) => sum + count, 0)
 			: null;
 	const metrics = session.getTaskAndModelMetrics();
-	const state = session.backgroundLanes.getTaskRuntimeSnapshot();
+	let state;
+	try {
+		// Final accounting opens the fresh session's lazy runtime so no-worker trials have an observed zero.
+		state = workerAttemptsComplete
+			? session.backgroundLanes.taskRuntime.getSnapshot()
+			: session.backgroundLanes.getTaskRuntimeSnapshot();
+	} catch {
+		// Preserve uncertainty if the durable projection cannot be read.
+	}
 	const spend = state && retainedWorkerTaskSpend(state);
 	const attempts = Object.values(state?.attempts ?? {}).map((a) => ({
 		id: a.attemptId,
@@ -93,6 +101,7 @@ function evidence(session, skillMode = false) {
 	}));
 	const workerModelUsd = metrics.models.filter((m) => m.role === "subagent").reduce((sum, m) => sum + m.costUsd, 0);
 	const complete =
+		state !== undefined &&
 		!costs.accountingStatus &&
 		!costs.apiEquivalentPartial &&
 		!metrics.apiEquivalentPartial &&
@@ -104,8 +113,8 @@ function evidence(session, skillMode = false) {
 			(spend.attempts === attempts.length && workerModelUsd > 0 && workerModelUsd + 1e-9 >= spend.recordedUsd));
 	return {
 		...(skillMode ? { tokens } : {}),
-		attempts,
-		outcomes,
+		workerAttemptsComplete: workerAttemptsComplete && state !== undefined,
+		...(state ? { attempts, outcomes } : {}),
 		models: metrics.models,
 		workerSpend: spend,
 		recordedApiEquivalentUsd: costs.currentCost,
@@ -125,7 +134,7 @@ async function main() {
 	const skillMode = config.skillMode === true;
 	let skillApplied = false;
 	const cwd = process.cwd();
-	const task = [...cases, skillSafetyCase].find((item) => item.id === config.caseId);
+	const task = [...caseCatalog, skillSafetyCase].find((item) => item.id === config.caseId);
 	const authStorage = AuthStorage.create(join(ownerDir, "auth.json"));
 	const registry = ModelRegistry.create(authStorage, join(ownerDir, "models.json"));
 	const modelAllowed = (candidate) => !config.hostedOnly || !isLocalExecutionModel(candidate);
@@ -320,8 +329,8 @@ async function main() {
 			observe: (data) => send({ ...data, ...evidence(session, skillMode) }),
 		});
 		clearInterval(sampler);
-		const measured = evidence(session, skillMode);
-		if ((arm === "direct" || skillMode) && measured.attempts.length)
+		const measured = evidence(session, skillMode, true);
+		if ((arm === "direct" || skillMode) && measured.attempts?.length)
 			throw new Error("Foreground-only session dispatched worker work");
 		await send({ ...measured, ...(skillMode ? { skillApplied } : {}) });
 	} catch (error) {

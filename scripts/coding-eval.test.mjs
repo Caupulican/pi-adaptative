@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { ENV_AGENT_DIR } from "../packages/coding-agent/src/config.ts";
 import { planTrials, runGradedTask, summarize } from "./coding-eval/comparison.mjs";
-import { cases, grade } from "./coding-eval/corpus.mjs";
+import { caseCatalog, cases, grade } from "./coding-eval/corpus.mjs";
 import { seedWorkspace, supervise } from "./coding-eval/driver.mjs";
 
 function temporary(t) {
@@ -19,7 +19,7 @@ function temporary(t) {
 }
 
 function fixture(t, id) {
-	const task = cases.find((c) => c.id === id);
+	const task = caseCatalog.find((c) => c.id === id);
 	const cwd = join(temporary(t), "work");
 	seedWorkspace(cwd, task);
 	return { task, cwd };
@@ -145,6 +145,51 @@ test("cost per acceptance charges failed work and withholds unknown or incomplet
 	assert.equal(partial.arms.auto.costUsdPerAccepted, null);
 	assert.equal(partial.pairs.length, 1);
 	assert.equal(summarize(plan, rows).pairs[1].costUsdDelta, null);
+});
+
+test("route accounting matches direct baselines, counts failed attempts and preserves uncertainty", () => {
+	const plan = planTrials(cases.slice(0, 1), 4);
+	const rows = plan.map((p) => ({
+		...p,
+		status: p.arm === "auto" && p.repetition > 2 ? "timeout" : "accepted",
+		costUsd: p.repetition,
+		elapsedMs: 100 * p.repetition,
+		corrections: 0,
+		attempts: p.arm === "auto" && p.repetition % 2 ? [{ id: "worker" }] : [],
+		workerAttemptsComplete: true,
+	}));
+	const partial = summarize(plan, rows.slice(0, 3));
+	assert.equal(partial.routingCohorts.withWorkers.auto.costUsdPerAccepted, null);
+	assert.equal(partial.routingCohorts.withoutWorkers.direct.pending, 1);
+	assert.equal(partial.routingCohorts.unknown.auto.planned, 0);
+	const { pairs, routingCohorts: groups } = summarize(plan, rows);
+	assert.deepEqual(pairs.map((p) => p.autoRoute), ["withWorkers", "withoutWorkers", "withWorkers", "unknown"]);
+	assert.equal(groups.withWorkers.direct.costUsdPerAccepted, 2);
+	assert.equal(groups.withWorkers.auto.costUsdPerAccepted, 4);
+	assert.equal(groups.withWorkers.auto.elapsedMsPerAccepted, 400);
+	assert.equal(groups.withoutWorkers.auto.firstPass, 1);
+	assert.equal(groups.unknown.direct.knownCostUsd, 4);
+	assert.equal(groups.unknown.auto.statusCounts.timeout, 1);
+	assert.equal(pairs[0].autoWorkerAttempts, 1);
+	assert.equal(pairs[0].autoWorkerAttemptsComplete, true);
+	assert.equal(pairs[1].autoWorkerAttempts, 0);
+	assert.equal(pairs[2].autoWorkerAttempts, 1);
+	assert.equal(pairs[2].autoWorkerAttemptsComplete, false);
+	assert.equal(pairs[3].autoWorkerAttempts, null);
+	assert.equal(pairs[3].autoWorkerAttemptsComplete, false);
+	const unknown = summarize(plan, rows.map((r) => r.arm === "auto" ? { ...r, attempts: undefined } : r));
+	assert.equal(unknown.routingCohorts.unknown.auto.finished, 4);
+	assert.equal(unknown.pairs[0].autoWorkerAttempts, null);
+	assert.equal(unknown.pairs[0].autoWorkerAttemptsComplete, false);
+	const unavailable = summarize(plan, rows.map((r) => ({ ...r, attempts: [], workerAttemptsComplete: false })));
+	assert.equal(unavailable.pairs[0].autoRoute, "unknown");
+	assert.equal(unavailable.pairs[0].autoWorkerAttempts, null);
+	const legacy = summarize(plan, rows.map(({ workerAttemptsComplete, ...row }) => row));
+	assert.equal(legacy.pairs[1].autoRoute, "unknown");
+	assert.equal(legacy.pairs[1].autoWorkerAttempts, null);
+	assert.equal(legacy.pairs[0].autoRoute, "withWorkers");
+	const skillPlan = planTrials(cases.slice(0, 1), 1, ["baseline", "candidate"]);
+	assert.equal(Object.hasOwn(summarize(skillPlan, []), "routingCohorts"), false);
 });
 
 test("the external deadline retains checkpoints from a stalled synthetic session and invalidates its partial price", async (t) => {
@@ -280,6 +325,10 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 	assert.equal(run.code, undefined, run.stderr);
 	assert.equal(report.trials[0].activeTools.includes("delegate"), false);
 	assert.equal(report.trials[1].activeTools.includes("delegate"), true);
+	assert.deepEqual(report.trials[0].attempts, []);
+	assert.equal(report.trials[0].workerAttemptsComplete, true);
+	assert.equal(report.pairs[0].directWorkerAttempts, 0);
+	assert.equal(report.pairs[0].directWorkerAttemptsComplete, true);
 	const auto = report.trials[1];
 	assert.equal(auto.settings.workerDelegation.modelPins.default.thinkingLevel, "low");
 	assert.equal(auto.foreground.thinking, "low");
@@ -320,6 +369,45 @@ test("cross-module repair requires adapters and reducer to agree across both rep
 	}`,
 	);
 	assert.deepEqual(grade(task, cwd, ""), []);
+});
+
+test("opt-in inventory grading checks each stream and their combined balance", (t) => {
+	const { cwd, task } = fixture(t, "inventory-reconciliation");
+	assert.ok(!cases.includes(task));
+	assert.ok(grade(task, cwd, "done").length);
+	for (const [name, key, include] of [
+		["stock", "JSON.stringify([r.warehouse, r.sku])", "true"],
+		["reservations", "r.id", 'r.state === "active"'],
+		["shipments", "r.id", 'r.state === "shipped"'],
+	]) {
+		writeFileSync(join(cwd, "inventory", name + ".ts"), `export function ${name}(rows: any[]) {
+			const selected = new Map();
+			for (const r of [...rows].sort((a,b) => b.revision - a.revision)) {
+				const key = ${key};
+				if (!selected.has(key)) selected.set(key, r);
+			}
+			const out = Object.create(null);
+			for (const r of selected.values()) if (${include}) out[r.sku] = (out[r.sku] ?? 0) + r.quantity;
+			return out;
+		}`);
+	}
+	assert.ok(grade(task, cwd, "").length);
+	const reducer = join(cwd, "inventory/reconcile.ts");
+	const solution = `export function reconcile(...streams: Record<string,number>[]) {
+		const out = Object.create(null);
+		for (const sku of new Set(streams.flatMap(s => Object.keys(s)))) {
+			const [onHand, reserved, shipped] = streams.map(s => Object.hasOwn(s, sku) ? s[sku] : 0);
+			const balance = onHand - reserved - shipped;
+			out[sku] = {onHand, reserved, shipped, available: Math.max(0,balance), shortage: Math.max(0,-balance)};
+		}
+		return out;
+	}`;
+	writeFileSync(reducer, solution);
+	assert.deepEqual(grade(task, cwd, ""), []);
+	writeFileSync(reducer, solution.replace("return out", "delete streams[0].a; return out"));
+	assert.ok(grade(task, cwd, "").length);
+	writeFileSync(reducer, solution.replace("Math.max(0,-balance)", "0"));
+	assert.ok(grade(task, cwd, "").length);
 });
 
 test("native file search loads without inspecting sockets and restores Node's setting on failure", async (t) => {

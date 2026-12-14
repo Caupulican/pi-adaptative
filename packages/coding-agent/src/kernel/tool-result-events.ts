@@ -2,7 +2,7 @@
 import type { ToolResultMessage } from "@caupulican/pi-ai/types";
 import type { AgentEventSink } from "./agent-loop.ts";
 import { retainCommittedToolReceipt } from "./committed-tool-receipt.ts";
-import { retainedToolInvocation, stampToolInvocation } from "./tool-invocation-receipt.ts";
+import { invocationSucceeded, retainedToolInvocation, stampToolInvocation } from "./tool-invocation-receipt.ts";
 import type {
 	AgentRequestId,
 	AgentToolCall,
@@ -544,9 +544,7 @@ export function finalizeToolResultDetails(params: {
 
 export function isCompletedSuccessfulInvocation(details: unknown): boolean {
 	const invocation = retainedToolInvocation(details);
-	return (
-		invocation === undefined || (invocation.execution === "completed" && invocation.operationStatus === "success")
-	);
+	return invocation === undefined || invocationSucceeded(invocation);
 }
 
 export async function drainPendingBackgroundCompletions(
