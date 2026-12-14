@@ -34,6 +34,10 @@ export function deliveryNeedsAttention(review: PeerReviewReceipt, open?: Readonl
 	return open?.has(review.key) || pendingVerification(review) || (!open && !review.settled && !review.acknowledgement);
 }
 
+/**
+ * @deprecated Use `requireReport` to persist the report ID with each new peer obligation.
+ * Remove this backfill once supported journals no longer contain peer obligations without a report ID.
+ */
 export function adoptLegacyVerification(
 	verification: PeerVerification,
 	reviews: readonly PeerReviewReceipt[],
