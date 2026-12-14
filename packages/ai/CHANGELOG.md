@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Includes the bundled provider catalog refresh from the unpublished v0.105.33 tag.
+
 ## [0.105.33] - 2026-12-14
 
 ### Changed

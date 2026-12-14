@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+This patch includes the changes from v0.105.33, which was tagged but never published.
+
+### Added
+
+- Use `peer({action:"consult"})` to ask the project reviewer to challenge the current approach. Add `question` to focus the critique. Each new consultation sends a bounded, redacted excerpt of the request and recent work and incurs provider usage.
+- Planning evaluations support a held-out set. Coding evaluations compare direct runs with automatic runs grouped by observed worker use, including unknown routing.
+
+### Fixed
+
+- The peer can use the lead model in a separate conversation and retain bounded history across restarts. `/peer status` shows the latest consultation and cache reads. `peer recover_result` can recover unpublished paid reports even after that history rotates.
+- Use `reviewId` in place of `reviewKey` for acknowledgement, recovery and disposal. Existing journals remain readable.
+- Delivery reviews keep the selected checkout when the active directory changes. Unresolved findings trigger a bounded follow-up and block repeat reviews of the same checkout and objective, even with System One off. Unrelated reads no longer interrupt resolution.
+- Pi saves a recovery draft before sending a delayed final reply. After an interruption, the original sender can check its status without sending a duplicate. A full draft queue no longer delays accounting for completed work.
+- Proof sheets and plan votes preserve failed and unknown outcomes. Running background commands stay unconfirmed, findings retain their sources, and a partial word no longer satisfies a required label.
+- Windows release checks now verify the exact checkout paths used by Git and the filesystem when temporary directories have short names.
+
+### Changed
+
+- Refreshed model availability and pricing in the bundled provider catalog.
+
 ## [0.105.33] - 2026-12-14
 
 ### Added

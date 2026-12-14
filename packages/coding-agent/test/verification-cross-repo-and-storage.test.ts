@@ -40,7 +40,7 @@ function initGitRepo(dir: string, filename: string, content: string): string {
 	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore" });
 	execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
 	execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
-	return realpathSync(dir);
+	return realpathSync.native(dir);
 }
 
 const leadModel: Model<Api> = {
@@ -248,7 +248,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 	});
 
 	it("infers sibling repository scope for peer review and resolves cross-repo repairs and systemone evidence", async () => {
-		const root = mkdtempSync(join(tmpdir(), "pi-cross-repo-verify-"));
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-cross-repo-verify-")));
 		try {
 			const sessionRepo = initGitRepo(join(root, "pi-adaptative"), "app.ts", "export const ok = true;\n");
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
@@ -699,7 +699,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 	});
 
 	it("routes python through judge when obligations are open and rejects unsafe python", async () => {
-		const root = mkdtempSync(join(tmpdir(), "pi-python-judge-"));
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-python-judge-")));
 		try {
 			const sessionRepo = initGitRepo(join(root, "pi-adaptative"), "app.ts", "export const ok = true;\n");
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
@@ -760,7 +760,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 	});
 
 	it("prevents incidental evidence paths, disallowed roots, and explicit overrides from mis-scoping sessionRepo", () => {
-		const root = mkdtempSync(join(tmpdir(), "pi-scope-guard-"));
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-scope-guard-")));
 		try {
 			const sessionRepo = initGitRepo(join(root, "pi-adaptative"), "app.ts", "export const ok = true;\n");
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
@@ -838,10 +838,14 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 	});
 
 	it("persists operationCwd on PeerReviewReceipt across reload for completion, acknowledge, and disposeAttempt", async () => {
-		const root = mkdtempSync(join(tmpdir(), "pi-peer-reload-cwd-"));
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-peer-reload-cwd-")));
 		try {
 			const sessionRepo = initGitRepo(join(root, "pi-adaptative"), "app.ts", "export const ok = true;\n");
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
+			const siblingGitRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+				cwd: siblingRepo,
+				encoding: "utf8",
+			}).trim();
 			const manager = SessionManager.inMemory(ownerSessionStorageRoots(sessionRepo));
 			const host = createSessionVerificationHost(
 				() => manager,
@@ -940,7 +944,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				newlyModifiedFiles: ["../BinaryAnalysis/analyzer.py"],
 			});
 			expect(initialResult.status).toBe("reviewed");
-			expect(journal.read().at(-1)?.operationCwd).toBe(siblingRepo);
+			expect(journal.read().at(-1)?.operationCwd).toBe(siblingGitRoot);
 
 			// Reload controller (fresh instance, empty in-memory operationCwds) and acknowledge with siblingRepo operationCwd.
 			const reloaded = new PeerReviewController(makeDeps());
@@ -950,7 +954,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			).resolves.toMatchObject({
 				status: "acknowledged",
 			});
-			expect(capturedOperationCwds).toEqual([siblingRepo]);
+			expect(capturedOperationCwds).toEqual([siblingGitRoot]);
 
 			// Record an unavailable attempt on siblingRepo, then reload and disposeAttempt: captureContext receives siblingRepo.
 			stopReason = "error";
@@ -967,7 +971,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			await expect(
 				reloadedAfterFail.disposeAttempt(failedAttempt.reviewId!, "Retrying after transient error"),
 			).resolves.toMatchObject({ status: "attempt_disposed" });
-			expect(capturedOperationCwds).toEqual([siblingRepo]);
+			expect(capturedOperationCwds).toEqual([siblingGitRoot]);
 
 			// Test reviewCompletion after reload registers unrecorded siblingRepo findings with siblingRepo operationCwd.
 			stopReason = "stop";
@@ -1009,7 +1013,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				sourceRevision: sessionRev,
 			});
 			expect(completion.passed).toBe(false);
-			expect(requestedOperationCwds).toEqual([siblingRepo]);
+			expect(requestedOperationCwds).toEqual([siblingGitRoot]);
 			expect(coordinator.status().obligations.at(-1)?.scope).toBe(siblingRepo);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
