@@ -3,6 +3,7 @@
 ### Added
 
 - `peer({action:"consult"})` asks the project reviewer to challenge the current approach. Pi sends a bounded, redacted excerpt of the active request and recent work. Add `question` to focus the critique. New calls incur provider usage.
+- Planning evaluations can use a separate held-out set. Coding evaluations now compare direct runs with automatic runs grouped by observed worker use, including an explicit group for unknown routing.
 
 ### Fixed
 
@@ -11,6 +12,9 @@
 - `peer recover_result` can recover an unpublished paid report after restarting the owning session, even after other consultations rotate the reviewer's history.
 - Peer tools now expose `reviewId` consistently through review, status and obligations. Use it instead of `reviewKey` for acknowledgement, recovery and disposal. Existing journals remain readable.
 - Delivery reviews honor checkout-relative paths under an explicit review directory and retain the checkout when the active directory changes.
+- Pi saves a recovery draft before sending a delayed final reply to an owner chat. After an interruption, the original sender can check its status without triggering a duplicate send. A full draft queue no longer delays accounting for completed work.
+- Proof sheets keep running background commands unconfirmed. Worker proof sheets and plan votes preserve failed and unknown command outcomes, and finding comparisons identify the correct source for each finding.
+- A required label can no longer be verified by quoting part of a longer word.
 
 ## [0.105.32] - 2026-12-13
 

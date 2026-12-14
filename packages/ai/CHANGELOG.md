@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Refreshed model availability and pricing in the bundled provider catalog.
+
 ## [0.105.32] - 2026-12-13
 
 ### Changed

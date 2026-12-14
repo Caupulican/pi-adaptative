@@ -116,7 +116,7 @@ export function retainedToolInvocation(details: unknown): ToolInvocationReceipt 
 	return decodeToolInvocationReceipt(Object.getOwnPropertyDescriptor(details, "piToolInvocation")?.value);
 }
 
-/** Only a completed operation can establish success. Each reader owns its legacy missing-receipt policy. */
+/** Checks a recorded operation for success. Callers decide how to handle missing receipts. */
 export function invocationSucceeded(receipt: ToolInvocationReceipt): boolean {
 	return receipt.execution === "completed" && receipt.operationStatus === "success";
 }
