@@ -1,6 +1,8 @@
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
 import { peerFindingsSchema } from "./peer-review-contract.ts";
 
@@ -19,6 +21,8 @@ export type PeerReviewScope = Static<typeof scopeSchema>;
 
 const receiptSchema = Type.Object({
 	key: Type.String(),
+	/** Owning ordinary request, kept out of the paid review identity. Earlier journals have no such claim. */
+	openingEntryId: Type.Optional(Type.String({ minLength: 1 })),
 	scope: scopeSchema,
 	stage: Type.Union([Type.Literal("plan"), Type.Literal("delivery")]),
 	outcome: Type.Union([Type.Literal("pending"), Type.Literal("reviewed"), Type.Literal("unavailable")]),
@@ -47,6 +51,60 @@ const journalSchema = Type.Object({
 	reviews: Type.Array(receiptSchema, { maxItems: MAX_REVIEWS }),
 });
 
+export function pendingVerification(review: Omit<PeerReviewReceipt, "key">): boolean {
+	return (
+		review.outcome === "reviewed" &&
+		requiresVerification(review.stage, review) &&
+		!review.verificationRecorded &&
+		!review.acknowledgement &&
+		!review.settled
+	);
+}
+
+/** Plans are advisory. Each delivery limitation contributes one evidence gap. */
+export function requiresVerification(
+	stage: PeerReviewReceipt["stage"],
+	report: Pick<PeerReviewReceipt, "findings" | "limitations">,
+): boolean {
+	return stage !== "plan" && (report.findings.length > 0 || report.limitations.length > 0);
+}
+
+export function sameObjective(left: PeerReviewScope, right: PeerReviewScope): boolean {
+	return left.sessionId === right.sessionId && left.objectiveId === right.objectiveId;
+}
+
+export function sameReviewCheckout(left?: string, right?: string): boolean {
+	return (left && canonicalPathScopeIdentity(left)) === (right && canonicalPathScopeIdentity(right));
+}
+
+/** Restoring a paid delivery can only add work. A later goal cannot acknowledge or dispose it. */
+export function mayRecoverReview(
+	receipt: PeerReviewReceipt,
+	context: { scope: PeerReviewScope; operationCwd?: string },
+): boolean {
+	return (
+		sameObjective(receipt.scope, context.scope) ||
+		(receipt.stage === "delivery" &&
+			receipt.scope.sessionId === context.scope.sessionId &&
+			!!receipt.operationCwd &&
+			sameReviewCheckout(receipt.operationCwd, context.operationCwd))
+	);
+}
+
+/** Older receipts used the candidate content alone. Reuse those receipts only on their owning checkout. */
+export function deliveryReviewId(
+	reviews: readonly PeerReviewReceipt[],
+	contentId: string,
+	cwd: string | undefined,
+	sessionCheckout: boolean,
+) {
+	if (!cwd) return contentId;
+	const previous = reviews.find((review) => review.key === contentId);
+	if (previous && (previous.operationCwd ? sameReviewCheckout(previous.operationCwd, cwd) : sessionCheckout))
+		return contentId;
+	return sha256Json([contentId, canonicalPathScopeIdentity(cwd)]);
+}
+
 /** Branch-owned, bounded receipts. A pending record survives a crash without pretending review completed. */
 export class PeerReviewJournal {
 	private readonly manager: () => SessionManager;
@@ -67,7 +125,7 @@ export class PeerReviewJournal {
 		return entry.data.reviews;
 	}
 
-	record(receipt: PeerReviewReceipt, protectedKeys?: ReadonlySet<string>): string {
+	record(receipt: PeerReviewReceipt, protectedKeys?: ReadonlySet<string>, open?: ReadonlyMap<string, string>): string {
 		const manager = this.manager();
 		if (receipt.scope.sessionId !== manager.getSessionId()) throw new Error("Peer review session changed.");
 		if (!Value.Check(receiptSchema, receipt)) throw new Error("Invalid root peer review receipt.");
@@ -83,10 +141,13 @@ export class PeerReviewJournal {
 				const reusable = reviews.findIndex(
 					(previous) =>
 						!protectedKeys?.has(previous.key) &&
+						!open?.has(previous.key) &&
+						!((open || previous.scope.semanticEnabled) && pendingVerification(previous)) &&
 						(previous.scope.sessionId !== receipt.scope.sessionId ||
 							previous.scope.objectiveId !== receipt.scope.objectiveId ||
 							previous.settled ||
 							previous.acknowledgement ||
+							(open && previous.stage === "delivery" && previous.verificationRecorded) ||
 							(previous.outcome === "reviewed" &&
 								previous.verdict === "no_findings" &&
 								previous.limitations.length === 0)),

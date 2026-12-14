@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+
+- With System One enabled, the lead gets a bounded follow-up for unresolved delivery findings. A new review of the same checkout waits for the earlier report to be handled. Unrelated reads no longer invalidate a resolution in progress.
+- Peer tools now expose `reviewId` consistently through review, status and obligations. Use it instead of `reviewKey` for acknowledgement, recovery and disposal. Existing journals remain readable.
+- Delivery reviews honor checkout-relative paths under an explicit review directory and retain the checkout when the active directory changes.
+
 ## [0.105.32] - 2026-12-13
 
 ### Added

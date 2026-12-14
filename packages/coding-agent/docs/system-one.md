@@ -562,6 +562,8 @@ Then call `peer` with `action: "review"` and a `review` object containing:
 | `objective` | Requested outcome, up to 2,000 characters. |
 | `artifact` | Relevant complete plan or change snapshot, up to 24,000 characters. |
 | `evidence` | Source with references, checks, adverse findings and limitations, up to 48,000 characters. |
+| `cwd` | Directory of the checkout being reviewed. |
+| `newlyModifiedFiles` | Changed paths in that checkout. Use absolute paths when a name exists under both the session directory and the review directory. |
 
 Independent review needs no System One model-strength judgment and works with System One disabled.
 The root's branch journal and repository fingerprint own its lifetime. Repository discovery or
@@ -570,16 +572,18 @@ review. It requires
 `workflow.delegate`; stronger selection and proof resolution additionally require `semantic.judge`.
 
 `peer status` returns bounded durable review receipts, including pending/unavailable attempts,
-full findings and limitations. Identical live requests coalesce; repeated requests reuse their result
-without charging their usage again. A restarted session retains the attempt and requires explicit
+full findings and limitations. Use `reviews[].reviewId` to identify a report across calls and reloads.
+The same ID appears on each linked item in `peer obligations`. With System One enabled,
+`pendingReviewIds` identifies deliveries awaiting action. Identical live requests coalesce and
+repeated requests reuse their result without charging their usage again. A restarted session retains the attempt and requires explicit
 recovery instead of silently paying for it again. Review receipts bind the root objective, requirement
 definitions, candidate, mode and session branch. Pending or failed attempts never mean review passed.
 Disabling the peer preserves `peer status`, earlier findings and their resolution paths. It only
 prevents new paid reviews; it does not erase an outstanding obligation.
 
 If a completed paid review could not save its receipt, its bounded result remains available in the
-current process. Inspect `peer status` for its `reviewKey`, fix storage, then call `peer` with
-`action: "recover_result"` and `attempt: {reviewKey, reason}`. This republishes the retained result
+current process. Inspect `peer status` for its `reviewId`, fix storage, then call `peer` with
+`action: "recover_result"` and `attempt: {reviewId, reason}`. This republishes the retained result
 without another model call, including when the peer is now disabled, exhausted or configured
 differently. Recovery requires the original session and a branch that owns the same pending receipt:
 the original branch remains eligible after navigating away and back, and a descendant may recover a
@@ -587,10 +591,18 @@ receipt it explicitly inherits. Unrelated branches cannot inspect or recover the
 Navigation during recovery is fenced by the fresh recovery context. The retained in-memory result
 is not a durable review receipt and can be lost on process exit until it is successfully saved;
 the original tool result also disclosed the report.
-The journal retains at most 32 entries and refuses new admission when it cannot evict a settled or
-superseded entry; unresolved same-objective advice is not discarded to make room.
+
+If the review was saved but its verification registration failed, `peer status` shows the pending
+registration. After correcting the cause, use the same `recover_result` action on the owning branch.
+Pi registers the saved findings against their checkout without another paid review. A later objective
+can recover a delivery only when its recorded checkout still matches. Recovery preserves the original
+objective and grants no authority to acknowledge its report. The result `verification_registered`
+leaves resolution to the lead. Inspecting status or obligations does not retry registration.
+
+The journal retains at most 32 entries. Resolving the last linked finding makes a registered report
+eligible for reuse of its slot. Active reports remain protected. Admission stops if there is no slot.
 For a non-running pending or unavailable attempt, use `dispose_attempt` with
-`attempt: {reviewKey, reason}` after inspecting its failure. This records the reason and current
+`attempt: {reviewId, reason}` after inspecting its failure. This records the reason and current
 candidate and releases capacity while preserving the original non-reviewed outcome. It works with
 System One on or off, cannot dispose reviewed findings or an active request, and does not satisfy
 the delivery-review requirement.
@@ -612,10 +624,20 @@ supplied evidence and specify a reproducible check.
 Plan reviews are advisory. With System One enabled, delivery findings and stated limitations open
 durable obligations in the receiving lead's own lane. Investigate the evidence, repair confirmed
 failures and recheck before affected work continues. A delivery review binds to one checkout.
-List changed files in `newlyModifiedFiles` with absolute paths or paths relative to the session
-directory. Pi uses their checkout even when the session starts above it. Split changes across
-checkouts into separate reviews. Review loose workspace files separately from checkout changes.
-Pi refuses a mixed list before calling the peer.
+Use absolute paths or paths relative to the session directory in `newlyModifiedFiles`. An explicit
+review `cwd` also accepts checkout-relative paths when the session starts above or beside that
+checkout. When both bases contain distinct entries, Pi asks for an absolute path. If neither has
+the file, an existing session checkout takes precedence. From a parent workspace, the directory
+containing the deleted file must still exist in the explicit checkout. Split changes across
+checkouts into separate reviews and review loose workspace files separately. Pi refuses a mixed
+list before calling the peer.
+
+While a delivery is in flight, a different delivery request for that checkout must wait. With
+System One enabled, settle the report's remaining findings and evidence gaps before requesting
+another delivery review of that checkout. Active obligations still apply after edits, directory
+switches and changes of objective. Other checkouts, advisory plans, identical replay and recovery of paid
+results remain available. Use the current lane's proof receipts for findings inherited from another
+branch or objective. Only the original objective can record a lead decision about its report.
 The session branch journal retains the full
 bounded finding, candidate identity and scope across reopening. A trusted fork carries active
 findings into its receiving lane and discards parent proof receipts.
@@ -626,7 +648,7 @@ usage is retained even when its response is unusable. Permissions and approval r
 For receipt-based validation with System One enabled, use `resolve` as described below. With System
 One off, findings remain root-owned advice. In either mode, after investigating every item in a
 report, the root can record its own decision with `action: "acknowledge"` and
-`acknowledgement: {reviewKey, evidence}`. Use the matching `reviews[].key` from `peer` status.
+`acknowledgement: {reviewId, evidence}`. Use the matching `reviews[].reviewId` from `peer` status.
 Include concrete evidence and retain any limitations. This supersedes only that report's open
 obligations in the receiving lane. The record includes the current candidate identity and the
 label `root_decision_only`. It provides no System One validation or owner waiver. A repair may
@@ -663,7 +685,9 @@ proof obligation (`peer_review_evidence`), a fresh check can supply the missing 
 a justified narrower claim with its limitation retained. This requires at least 0.65 probability
 for `closes_gap` and 0.60 for the overall resolution. This action never dispatches another peer.
 Prose, a successful executor return or a later clean review cannot discharge an obligation.
-After a refusal, inspect the missing conditions. Retry only with materially different evidence.
+An unrelated read completing during judgment leaves the selected proof valid. A changed branch,
+candidate, obligation or selected receipt still invalidates it. After a refusal, inspect the missing
+conditions and the report ID. Retry only with materially different evidence.
 After repeated refusals, pause until the missing evidence changes. Disclose any remaining blocker and
 continue independent work. Identical proof stays blocked across reloads.
 
@@ -885,6 +909,15 @@ On a normal stop, Jev reads the original request, subsequent owner steering, the
 available receipts. For a proposed continuation, an isolated reviewer on the configured expensive
 tier must identify the missing deliverable and a feasible next step. A general continuation receives those findings as suggestions under its existing permissions. On an answer-only turn the foreground composes the reply from the original request and its receipts. A veto, insufficient evidence or a limit
 leaves the work unresolved. A recorded tool outcome that is uncertain prevents automatic replay.
+
+A delivery report opened by this ordinary request records its opening entry in the branch journal.
+With System One enabled, a normal stop with open findings gives the lead one follow-up for those
+reports within the existing three-continuation budget. The lead inspects the evidence and records
+a disposition. Pi never treats a later review as a resolution. If the reports stay open after that
+follow-up, the turn limit is reached or the peer tool is unavailable, Pi warns and keeps the request
+unverified. This follow-up cannot enable tools on an answer-only turn or override queued owner input.
+A later unrelated request does not inherit the follow-up. Older journals still expose reports and
+accept dispositions by ID, without assigning them to an inferred request.
 
 Earlier owner corrections remain available to the foreground as conversation context. An older
 statement may have been superseded or may refer to another task. The completion check uses the

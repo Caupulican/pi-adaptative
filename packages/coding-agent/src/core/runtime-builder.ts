@@ -93,7 +93,6 @@ import { captureWorkerReceiptAnchor } from "./delegation/worker-receipt-origin.t
 import { execCommand } from "./exec.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { capturePeerReviewContext, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
-import { peerReportFindingGroups } from "./expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type { ExtensionImportAuthority } from "./extension-import-authority.ts";
@@ -473,6 +472,7 @@ export interface RuntimeBuilderDeps
 
 	/** Goal-tool state accessors. */
 	getGoalStateSnapshot(): GoalState | undefined;
+	getOrdinaryOpeningEntryId?(): string | undefined;
 	saveGoalStateSnapshot(...args: Parameters<GoalToolDependencies["saveGoalState"]>): string;
 	prepareCompletionPresentation?: GoalToolDependencies["prepareCompletionPresentation"];
 	/** Why automatic continuation is stopped for a lasting reason, for the goal tool's `get`. */
@@ -1003,6 +1003,18 @@ export class RuntimeBuilder {
 			this._createToolAccessPolicy().allows("peer")
 			? this._peerReviewController
 			: undefined;
+	}
+
+	peerFollowUp(openingEntryId: string) {
+		// Losing tool access stops dispatch but does not erase reports the opening already owns.
+		const controller = this._peerReviewController;
+		const reviewIds = controller?.pendingForOpening(openingEntryId);
+		if (!reviewIds?.length) return;
+		const available =
+			!!controller?.verification &&
+			this.getPeerReviewController() === controller &&
+			this.deps.getActiveToolNames().includes("peer");
+		return { reviewIds, available };
 	}
 
 	private isSystemOneEnabled(): boolean {
@@ -1553,16 +1565,6 @@ export class RuntimeBuilder {
 						)
 					: undefined;
 			if (this.deps.getScopedModelCandidates && toolAccess.allows("peer")) {
-				const withVerification = (
-					fn: (
-						v: NonNullable<ReturnType<NonNullable<typeof this.deps.getSystemOneController>>>["verification"],
-					) => void,
-				) => {
-					if (!this.isSystemOneEnabled()) return;
-					const v = this.deps.getSystemOneController?.()?.verification;
-					if (!v) throw new Error("System One verification is unavailable.");
-					fn(v);
-				};
 				this._peerReviewController ??= new PeerReviewController({
 					getLead: () => {
 						const state = this.deps.getAgent().state;
@@ -1592,8 +1594,8 @@ export class RuntimeBuilder {
 							this.getPeerReviewController() === this._peerReviewController &&
 							this._peerReviewController !== undefined,
 						isSystemOneEnabled: () => this.isSystemOneEnabled(),
-						openVerificationCount: () =>
-							this.isSystemOneEnabled() ? systemOne?.verification.status().obligations.length : 0,
+						getVerification: () => this.deps.getSystemOneController?.()?.verification,
+						getOrdinaryOpeningEntryId: this.deps.getOrdinaryOpeningEntryId,
 						getCwd: () => this._taskDirectories.cwd,
 						journal: new PeerReviewJournal(() => this.deps.getSessionManager()),
 						captureContext: (signal, options) =>
@@ -1611,22 +1613,8 @@ export class RuntimeBuilder {
 								options,
 							),
 					},
-					requestVerification: (reportId, findings, evidenceGaps, operationCwd) =>
-						withVerification((verification) => {
-							const groups = peerReportFindingGroups(findings, evidenceGaps);
-							if (groups.length > 0) verification.requireReport(reportId, groups, operationCwd);
-						}),
-					releaseVerification: (reportId) => withVerification((v) => v.releaseReport(reportId)),
-					reconcileVerification: (retainedReportIds, inconsistentReportIds) =>
-						withVerification((v) => v.reconcileReports("peer_review:", retainedReportIds, inconsistentReportIds)),
-					adoptLegacyVerification: (owners) => withVerification((v) => v.adoptLegacyPeerReportIds(owners)),
 				});
-				this._baseToolDefinitions.set(
-					"peer",
-					createPeerReviewToolDefinition(this._peerReviewController, () =>
-						this.isSystemOneEnabled() ? this.deps.getSystemOneController?.()?.verification : undefined,
-					),
-				);
+				this._baseToolDefinitions.set("peer", createPeerReviewToolDefinition(this._peerReviewController));
 			}
 			if (systemOneEvidenceStore) {
 				const reviewer = sessionSystemOneReviewer({

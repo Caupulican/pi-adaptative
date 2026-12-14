@@ -754,6 +754,7 @@ export class AgentSession {
 		});
 		this.ordinaryWork = new OrdinaryWorkController({
 			getSessionManager,
+			peerFollowUp: (opening) => this._runtimeBuilder.peerFollowUp(opening),
 			getStore: () => this.getDecisionLedger()?.ordinaryWork,
 			peekStore: () => this._semanticPlane.peekDecisionLedger()?.ordinaryWork,
 			reportingRequirements: () => this._memory.reportingRequirements(),
@@ -2054,6 +2055,7 @@ export class AgentSession {
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
 		this._runtimeBuilder = new RuntimeBuilder({
 			...sessionToolDeps,
+			getOrdinaryOpeningEntryId: () => this.ordinaryWork.activeOpeningEntryId(),
 			getAgent,
 			mutationIdentity: { mutationScope: this.mutationScope, mutationAnnouncer: this._shellSessionKey },
 			getCapabilityTierPolicy: () => this.getCapabilityTierPolicy(),
@@ -2271,9 +2273,8 @@ export class AgentSession {
 			getState: () => this.state,
 			getMessages: () => this.messages,
 			getModel,
-			getSessionManager,
+			...sessionManagers,
 			getPendingSemanticUsage: () => this._semanticUsage.pendingProjection(),
-			getSettingsManager,
 			getToolDefinition: (name) => this.getToolDefinition(name),
 			getToolArgumentValidationStats: () => this._toolRecoveryLogger.validationStats(),
 			getAgentDir,
@@ -2291,12 +2292,11 @@ export class AgentSession {
 			captureUsageOrigin: () => this._semanticUsage.captureOrigin(),
 			recordMaintenanceUsage: (component, route, origin) =>
 				this._semanticUsage.recordMaintenanceUsage(component, route, origin),
-			getSessionManager,
+			...sessionManagers,
 			addSpawnedUsage: (usage, options) => this.addSpawnedUsage(usage, options),
 			getModel,
 			getExtensionRunner,
 			getRequiredRequestAuth: (model) => this._modelAccess.getRequiredRequestAuth(model),
-			getSettingsManager,
 			getAgent,
 			// The navigation's history rewrite occupies the foreground and excludes a running turn, at the run owner.
 			beginHistoryRewrite: () => this._foregroundRecovery.beginHistoryRewrite(),

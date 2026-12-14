@@ -9,8 +9,7 @@ import { choiceProbability } from "../decision/thresholds.ts";
 import {
 	PEER_DISPOSITION_GUIDANCE,
 	PEER_REVIEW_EVIDENCE_SOURCE,
-	PEER_REVIEW_SOURCE,
-	peerReportId,
+	peerReviewId,
 } from "../expert-routing/peer-review-contract.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "../goals/goal-tool-names.ts";
 import {
@@ -589,13 +588,22 @@ export class VerificationCoordinator {
 		});
 	}
 
+	/** One report belongs to one checkout in the receiving lane, even after the active directory changes. */
+	openPeerReports(): ReadonlyMap<string, string> {
+		const receiverId = this.host.getReceiverId();
+		const open = new Map<string, string>();
+		for (const item of this.status().obligations) {
+			const reviewId = peerReviewId(item);
+			if (reviewId && item.receiverId === receiverId) open.set(reviewId, item.scope);
+		}
+		return open;
+	}
+
 	/** A lead disposition closes only findings registered by its acknowledged review on this receiving lane. */
 	acknowledgePeerFindings(key: string, note: string): readonly SemanticVerificationObligationView[] {
-		const reportId = peerReportId(key);
 		const receiverId = this.host.getReceiverId();
-		const targetScope = this.status().obligations.find(
-			(item) => item.receiverId === receiverId && item.reportId === reportId,
-		)?.scope;
+		const targetScope = this.openPeerReports().get(key);
+		if (targetScope === undefined) return [];
 		return this.tracker.close({
 			kind: "superseded",
 			candidateId: this.host.getCandidate(targetScope).id,
@@ -604,7 +612,7 @@ export class VerificationCoordinator {
 				.replace(/\p{Cc}+/gu, " ")
 				.trim()
 				.slice(0, 500),
-			select: (item) => item.receiverId === receiverId && item.reportId === reportId,
+			select: (item) => item.receiverId === receiverId && peerReviewId(item) === key,
 		});
 	}
 
@@ -979,14 +987,16 @@ export class VerificationCoordinator {
 						: "direct counter-evidence for this finding on the current candidate";
 				const conditions = [...new Set(missingProof.map(({ condition }) => condition))];
 				const missing = conditions.length ? conditions.join(", ") : "verification_resolution_valid";
-				const peerReport =
-					prepared.obligation.reportId &&
-					(prepared.obligation.source === PEER_REVIEW_SOURCE ||
-						prepared.obligation.source === PEER_REVIEW_EVIDENCE_SOURCE);
-				const nextAction =
+				const reviewId = peerReviewId(prepared.obligation);
+				const retry =
 					prepared.priorRejections > 0
-						? `Stop retrying until materially different evidence addresses ${missing}. ${peerReport ? `${PEER_DISPOSITION_GUIDANCE} ` : ""}If proof is unavailable, report the blocker now and continue independent work.`
-						: `The evidence did not establish ${missing}. Retry only with materially different same-lane evidence showing ${proofNeeded}. Otherwise retain the finding and report the blocker.`;
+						? `Stop retrying until materially different evidence addresses ${missing}.`
+						: `The evidence did not establish ${missing}. Retry only with materially different same-lane evidence showing ${proofNeeded}.`;
+				const nextAction = [
+					retry,
+					...(reviewId ? [`Review ID ${reviewId}. ${PEER_DISPOSITION_GUIDANCE}`] : []),
+					"If still blocked, retain the finding, report the blocker and continue independent work.",
+				].join(" ");
 				return {
 					status: "unresolved" as const,
 					...result,
@@ -994,6 +1004,7 @@ export class VerificationCoordinator {
 					remediation: {
 						finding: {
 							id: prepared.obligation.id,
+							...(reviewId ? { reviewId } : {}),
 							reason: prepared.obligation.reason,
 							scope: prepared.obligation.scope,
 						},

@@ -5,6 +5,7 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	canonicalPathScopeIdentity,
+	isPathWithinScope,
 	matchesReviewScope,
 	resolveReviewPath,
 	safeRealpathSync,
@@ -161,10 +162,43 @@ export function resolvePeerReviewOperationCwd(
 ): string | undefined {
 	const baseCwd = sessionCwd ?? process.cwd();
 	const sessionCandidate = sessionCwd ? locateCandidateRoot(resolve(sessionCwd)) : undefined;
+	const explicit = request.cwd?.trim() || request.scope?.trim();
+	const explicitPath = explicit ? resolveReviewPath(baseCwd, explicit) : undefined;
+	const explicitDirectory =
+		explicitPath &&
+		statSync(explicitPath, { throwIfNoEntry: false })?.isDirectory() &&
+		locateCandidateRoot(explicitPath).kind === "repository"
+			? explicitPath
+			: undefined;
 	const modified = (request.newlyModifiedFiles ?? [])
 		.map(cleanExtractedPath)
 		.filter(Boolean)
-		.map((file) => locateCandidateRoot(resolveReviewPath(baseCwd, file), "change"));
+		.map((file) => {
+			const sessionPath = resolveReviewPath(baseCwd, file);
+			const sessionRoot = locateCandidateRoot(sessionPath, "change");
+			if (!explicitDirectory) return sessionRoot;
+			const declaredPath = resolveReviewPath(explicitDirectory, file);
+			if (
+				!isPathWithinScope(declaredPath, explicitDirectory) ||
+				canonicalPathScopeIdentity(safeRealpath(declaredPath)) ===
+					canonicalPathScopeIdentity(safeRealpath(sessionPath))
+			)
+				return sessionRoot;
+			const declaredRoot = locateCandidateRoot(declaredPath, "change");
+			const declaredEntry = lstatSync(declaredPath, { throwIfNoEntry: false });
+			if (
+				declaredRoot.kind !== "repository" ||
+				(!declaredEntry && !statSync(dirname(declaredPath), { throwIfNoEntry: false })?.isDirectory())
+			)
+				return sessionRoot;
+			const sessionEntry = lstatSync(sessionPath, { throwIfNoEntry: false });
+			if (sessionEntry && declaredEntry)
+				throw new Error(
+					"Changed path is ambiguous between the session and review cwd. Use absolute newlyModifiedFiles.",
+				);
+			// A deleted path with no concrete entry under either base retains the documented session checkout.
+			return sessionEntry || (!declaredEntry && sessionRoot.kind === "repository") ? sessionRoot : declaredRoot;
+		});
 	// A delivery receipt has one candidate fingerprint. A workspace above its checkouts has none.
 	if (request.stage === "delivery" && modified.length) {
 		const roots = new Set(
@@ -185,7 +219,6 @@ export function resolvePeerReviewOperationCwd(
 		}
 	}
 	const hasModifiedFileInSession = modified.some((candidate) => isWithinSessionScope(candidate, sessionCandidate));
-	const explicit = request.cwd?.trim() || request.scope?.trim();
 	if (explicit && !hasModifiedFileInSession) {
 		const candidate = locateCandidateRoot(resolveReviewPath(baseCwd, explicit));
 		if (isWithinSessionScope(candidate, sessionCandidate)) return undefined;
@@ -381,6 +414,7 @@ export async function capturePeerReviewContext(
 	};
 	return {
 		scope,
+		operationCwd: options?.skipDeliveryFingerprint ? undefined : (fingerprint?.repositoryRoot ?? targetCwd),
 		objective: { ...objective, evidence: outcomeEvidence },
 		assertCurrent: async () => {
 			assertOwner();

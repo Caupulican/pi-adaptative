@@ -18,7 +18,7 @@
 		"packages/coding-agent/src/core/routines/routine-intake-timing.ts": 3241,
 		"packages/coding-agent/src/core/delegation/worker-agent-control-coordinator.ts": 1863,
 		"packages/coding-agent/src/core/routines/routine-contract.ts": 2793,
-		"packages/coding-agent/src/core/runtime-builder.ts": 2754,
+		"packages/coding-agent/src/core/runtime-builder.ts": 2742,
 		"packages/coding-agent/src/kernel/agent-loop.ts": 2943,
 		"packages/coding-agent/src/core/delegation/worker-conversation-store.ts": 2845,
 		"packages/coding-agent/src/core/compaction-controller.ts": 2528,

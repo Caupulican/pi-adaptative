@@ -106,7 +106,12 @@ Enforced by: packages/coding-agent/test/lesson-candidates.test.ts; packages/codi
 next run. An isolated peer request captures its input before callbacks can change it. One delivery
 review can bind only one checkout. Declared changes in multiple checkouts need separate reviews,
 including when the session starts in their common parent directory. Review scope excludes native system directories and shared roots on every host, including paths reached through aliases.
-Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts
+An open delivery finding stays with its checkout across edits and objectives. A later review
+cannot clear it. The lead uses the report's public `reviewId` to recover a saved result or
+record an explicit decision, which remains distinct from receipt-based validation. An ordinary
+request can spend one existing continuation on its pending reports. If they remain open, the
+request stays unverified. A different request cannot inherit that continuation.
+Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
 before publishing the migration marker. After validation, persist the listing cutoff and any
@@ -727,9 +732,10 @@ Command failures and semantic findings have separate recovery paths, even with i
 A configured controller retained after a live disable still permits reasoned waivers. A waiver
 creates no passing receipt. Each verified invocation owns its outcome. Dispatch checks the
 receiving branch and active findings after asynchronous work. A judged checkout must still
-match the candidate used for admission. Losing proof after execution leaves the finding open
-and preserves the tool's actual result.
-Enforced by: packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts; packages/coding-agent/test/verification-cross-repo-and-storage.test.ts
+match the candidate used for admission. A prepared decision binds the current branch, finding,
+candidate and selected receipts. An unrelated read can finish during judgment without invalidating
+that proof. Losing proof after execution leaves the finding open and preserves the tool's actual result.
+Enforced by: packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts; packages/coding-agent/test/verification-cross-repo-and-storage.test.ts; packages/coding-agent/test/verification-resolution-token.test.ts
 
 **Delivery uses the proven candidate.** Commit proof is local. A no-push binding covers branch and
 tag pushes. A dependent action waits for the preceding receipt, and the branch push names the

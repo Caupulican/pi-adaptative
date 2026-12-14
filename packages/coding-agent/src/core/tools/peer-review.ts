@@ -1,9 +1,13 @@
 import { type Static, Type } from "typebox";
 import type { PeerReviewController } from "../expert-routing/peer-review.ts";
-import { peerReviewRequestSchema } from "../expert-routing/peer-review.ts";
-import { PEER_DISPOSITION_GUIDANCE } from "../expert-routing/peer-review-contract.ts";
+import {
+	PEER_DELIVERY_GUIDANCE,
+	PEER_DISPOSITION_GUIDANCE,
+	peerReviewId,
+	peerReviewRequestSchema,
+} from "../expert-routing/peer-review-contract.ts";
+import { requiresVerification } from "../expert-routing/peer-review-journal.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import type { VerificationCoordinator } from "../system-one/verification-coordinator.ts";
 
 const resolutionSchema = Type.Object(
 	{
@@ -44,7 +48,7 @@ const schema = Type.Object(
 		attempt: Type.Optional(
 			Type.Object(
 				{
-					reviewKey: Type.String({ minLength: 1, maxLength: 256 }),
+					reviewId: Type.String({ minLength: 1, maxLength: 256 }),
 					reason: Type.String({ minLength: 1, maxLength: 4000 }),
 				},
 				{ additionalProperties: false },
@@ -53,7 +57,7 @@ const schema = Type.Object(
 		acknowledgement: Type.Optional(
 			Type.Object(
 				{
-					reviewKey: Type.String({ minLength: 1, maxLength: 256 }),
+					reviewId: Type.String({ minLength: 1, maxLength: 256 }),
 					evidence: Type.String({ minLength: 1, maxLength: 4000 }),
 				},
 				{ additionalProperties: false, description: PEER_DISPOSITION_GUIDANCE },
@@ -63,17 +67,14 @@ const schema = Type.Object(
 	{ additionalProperties: false },
 );
 
-export function createPeerReviewToolDefinition(
-	controller: PeerReviewController,
-	getVerification?: () => VerificationCoordinator | undefined,
-): ToolDefinition {
+export function createPeerReviewToolDefinition(controller: PeerReviewController): ToolDefinition {
 	return {
 		name: "peer",
 		label: "Peer review",
 		readOnly: true,
 		neverDefer: true,
-		description: `Get an independent review of a materially uncertain plan or a complex delivery in one checkout. Omit peer and thinkingLevel to use the owner's configured selection. Otherwise use options, which lists eligible models and effort. Equal effort is allowed. Stronger selection requires a listed strongerThinkingLevel and System One task-strength judgment. Plans are advisory. Investigate each finding, repair confirmed defects and recheck them. With System One enabled, inspect obligations and use resolve with a resolution object and same-lane receipt IDs for one finding. Use materially different evidence after a refusal. ${PEER_DISPOSITION_GUIDANCE} Keep unresolved limitations explicit. A later clean review cannot clear prior findings. A required delivery review must cover the current candidate. Root only. Workers report to their parent. An identical request reuses the stored result. Check status for reviews and retainedReviews. After fixing storage use recover_result with attempt {reviewKey, reason} on the owning branch to save a retained result without another model call, even when peer is disabled. Use dispose_attempt with attempt {reviewKey, reason} only for an inspected, inactive pending or unavailable attempt without findings. An unavailable, incomplete or disposed review grants no validation.`,
-		promptSnippet: "Peer plan and delivery review",
+		description: `Get an independent review of a materially uncertain plan or a complex delivery in one checkout. Omit peer and thinkingLevel to use the owner's configured selection. Otherwise use options, which lists eligible models and effort. Equal effort is allowed. Stronger selection requires a listed strongerThinkingLevel and System One task-strength judgment. Plans are advisory. With System One enabled, handle each delivery report before another review of this checkout. ${PEER_DELIVERY_GUIDANCE} Use materially different evidence after a refusal. ${PEER_DISPOSITION_GUIDANCE} Keep unresolved limitations explicit. A later clean review cannot clear prior findings. A required delivery review must cover the current candidate. Root only. Workers report to their parent. An identical request reuses the stored result. Check status for pendingReviewIds, reviews and retainedReviews. After fixing storage use recover_result with attempt {reviewId, reason} on the owning branch to save a retained result or retry a failed registration without another model call, even when peer is disabled. Use dispose_attempt with attempt {reviewId, reason} only for an inspected, inactive pending or unavailable attempt without findings. An unavailable, incomplete or disposed review grants no validation.`,
+		promptSnippet: "Peer review. Resolve findings",
 		promptGuidelines: [
 			"Use peer to consult an independent reviewer before committing to hard or materially uncertain plans, or before delivering complex or risky work, especially when the owner configured an advisor.",
 			"Without a pinned advisor, start with peer options. Supply verbatim evidence and include newlyModifiedFiles on follow-ups. If reviewLoop.reconsiderApproach is true, reassess the design before retrying.",
@@ -82,8 +83,8 @@ export function createPeerReviewToolDefinition(
 		async execute(_toolCallId, input: Static<typeof schema>, signal, _onUpdate, context) {
 			if (input.action === "dispose_attempt") {
 				const result = input.attempt
-					? await controller.disposeAttempt(input.attempt.reviewKey, input.attempt.reason, signal)
-					: { status: "unavailable", reason: "attempt with reviewKey and reason is required" };
+					? await controller.disposeAttempt(input.attempt.reviewId, input.attempt.reason, signal)
+					: { status: "unavailable", reason: "attempt with reviewId and reason is required" };
 				return {
 					content: [{ type: "text", text: JSON.stringify(result) }],
 					details: result,
@@ -100,12 +101,12 @@ export function createPeerReviewToolDefinition(
 					};
 				}
 				const acknowledgement = input.acknowledgement;
-				const reviewKey = acknowledgement?.reviewKey.trim();
+				const reviewId = acknowledgement?.reviewId.trim();
 				const evidence = acknowledgement?.evidence.trim();
-				if (!acknowledgement || !reviewKey || !evidence) {
+				if (!acknowledgement || !reviewId || !evidence) {
 					const unavailable = {
 						status: "unavailable" as const,
-						reason: "acknowledgement with reviewKey and concrete evidence is required",
+						reason: "acknowledgement with reviewId and concrete evidence is required",
 					};
 					return {
 						content: [{ type: "text", text: JSON.stringify(unavailable) }],
@@ -114,12 +115,7 @@ export function createPeerReviewToolDefinition(
 					};
 				}
 				try {
-					const ack = await controller.acknowledge(reviewKey, evidence);
-					const closed = getVerification?.()?.acknowledgePeerFindings(reviewKey, evidence) ?? [];
-					const result = {
-						...ack,
-						closedObligationIds: closed.map((item) => item.id),
-					};
+					const result = await controller.acknowledge(reviewId, evidence, signal);
 					return {
 						content: [{ type: "text", text: JSON.stringify(result) }],
 						details: result,
@@ -138,14 +134,24 @@ export function createPeerReviewToolDefinition(
 				}
 			}
 			if (input.action === "obligations" || input.action === "resolve") {
-				const verification = getVerification?.();
-				const result = !verification
+				const verification = controller.verification;
+				const outcome = !verification
 					? { status: "unavailable", reason: "System One verification is unavailable" }
 					: input.action === "obligations"
 						? verification.status()
 						: input.resolution
 							? await verification.resolve(input.resolution, context?.executionContext?.sessionId, signal)
 							: { status: "unresolved", reason: "resolution with finding ID and host receipt IDs is required" };
+				const result =
+					outcome.status === "obligations" && "obligations" in outcome
+						? {
+								...outcome,
+								obligations: outcome.obligations.map((item) => {
+									const reviewId = peerReviewId(item);
+									return reviewId ? { reviewId, ...item } : item;
+								}),
+							}
+						: outcome;
 				// Failed results pass through the kernel's bounded diagnostic. Put the reason and
 				// corrective action first, together, so JSON scaffolding cannot crowd out the repair.
 				let text: string;
@@ -168,8 +174,8 @@ export function createPeerReviewToolDefinition(
 			const result =
 				input.action === "recover_result"
 					? input.attempt
-						? await controller.recoverResult(input.attempt.reviewKey, input.attempt.reason, signal)
-						: { status: "unavailable" as const, reason: "attempt with reviewKey and reason is required" }
+						? await controller.recoverResult(input.attempt.reviewId, input.attempt.reason, signal)
+						: { status: "unavailable" as const, reason: "attempt with reviewId and reason is required" }
 					: input.action === "options"
 						? controller.options()
 						: input.review
@@ -178,7 +184,17 @@ export function createPeerReviewToolDefinition(
 									status: "unavailable" as const,
 									reason: "review is required; use peer options to discover eligible peers",
 								};
-			const { usage, ...receipt } = "usage" in result ? result : { ...result, usage: undefined };
+			const { usage, ...payload } = "usage" in result ? result : { ...result, usage: undefined };
+			const receipt =
+				result.status === "reviewed" && !result.replayed && requiresVerification(result.stage, result.review)
+					? {
+							reviewId: result.reviewId,
+							nextAction: controller.verification
+								? `${PEER_DELIVERY_GUIDANCE} ${PEER_DISPOSITION_GUIDANCE}`
+								: PEER_DISPOSITION_GUIDANCE,
+							...payload,
+						}
+					: payload;
 			return {
 				content: [{ type: "text" as const, text: JSON.stringify(receipt) }],
 				details: receipt,

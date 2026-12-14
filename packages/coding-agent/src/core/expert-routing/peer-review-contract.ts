@@ -1,13 +1,24 @@
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
+import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
+import { MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "./system-one-choice.ts";
 
 export const PEER_REVIEW_SOURCE = "peer_review";
 export const PEER_REVIEW_EVIDENCE_SOURCE = "peer_review_evidence";
 
-export const peerReportId = (key: string): string => `peer_review:${key}`;
+export const PEER_REPORT_PREFIX = "peer_review:";
+export const peerReportId = (reviewId: string): string => `${PEER_REPORT_PREFIX}${reviewId}`;
+
+export function peerReviewId(item: { source: string; reportId?: string }): string | undefined {
+	if (item.source !== PEER_REVIEW_SOURCE && item.source !== PEER_REVIEW_EVIDENCE_SOURCE) return;
+	return item.reportId?.startsWith(PEER_REPORT_PREFIX) ? item.reportId.slice(PEER_REPORT_PREFIX.length) : undefined;
+}
+
+export const PEER_DELIVERY_GUIDANCE =
+	"Inspect peer status and peer obligations. Investigate every item, repair confirmed defects and recheck. Use peer resolve with same-lane receipts for each repair or refutation. Keep unproven limitations explicit.";
 
 /** A report disposition records the lead's decision separately from receipt-based validation. */
 export const PEER_DISPOSITION_GUIDANCE =
-	'After investigating every item, the root may use peer {action:"acknowledge", acknowledgement:{reviewKey,evidence}} for the whole report. Use reviews[].key from peer status and concrete evidence. This is root_decision_only and grants no validation.';
+	'After investigating every item, the root may use peer {action:"acknowledge", acknowledgement:{reviewId,evidence}} for the whole report. Use reviews[].reviewId from peer status and concrete evidence. This is root_decision_only and grants no validation.';
 
 /** Formats one peer finding or evidence gap into its canonical verification obligation reason string. */
 export function peerFindingReason(finding: { summary: string; requiredCheck: string; evidence: string }): string {
@@ -15,7 +26,7 @@ export function peerFindingReason(finding: { summary: string; requiredCheck: str
 }
 
 /** Converts plan/delivery limitations into evidence-gap items for verification registration or obligation matching. */
-export function buildPeerEvidenceGaps(limitations: readonly string[], stage: string, identity: string) {
+function buildPeerEvidenceGaps(limitations: readonly string[], stage: string, identity: string) {
 	return limitations.map((limitation) => ({
 		summary: `Peer review evidence gap (${stage}, ${identity})`,
 		evidence: limitation,
@@ -25,7 +36,7 @@ export function buildPeerEvidenceGaps(limitations: readonly string[], stage: str
 }
 
 /** Groups findings and evidence gaps into verification registration entries. */
-export function peerReportFindingGroups(
+function peerReportFindingGroups(
 	findings: readonly { summary: string; requiredCheck: string; evidence: string }[],
 	evidenceGaps: readonly { summary: string; requiredCheck: string; evidence: string }[],
 ): { source: string; reasons: string[] }[] {
@@ -49,6 +60,52 @@ export function peerReportObligationGroups(
 ): { source: string; reasons: string[] }[] {
 	return peerReportFindingGroups(findings, buildPeerEvidenceGaps(limitations, stage, identity));
 }
+
+export const peerReviewRequestSchema = Type.Object(
+	{
+		peer: Type.Optional(
+			Type.String({
+				minLength: 1,
+				maxLength: 256,
+				description: "Exact provider/model reference from peer options. Omit when the owner selected a peer.",
+			}),
+		),
+		thinkingLevel: Type.Optional(ORCHESTRATION_THINKING_LEVEL_SCHEMA),
+		selection: Type.Optional(Type.Enum(["independent", "stronger"])),
+		recover: Type.Optional(
+			Type.Boolean({
+				description:
+					"Explicitly retry a previously unavailable review after its cause was addressed; never reroll a completed review.",
+			}),
+		),
+		stage: Type.Union([Type.Literal("plan"), Type.Literal("delivery")]),
+		objective: Type.String({ minLength: 1, maxLength: MAX_ROUTE_CHOICE_REQUEST_CHARACTERS / 2 }),
+		artifact: Type.String({
+			minLength: 1,
+			maxLength: 24_000,
+			description: "Complete relevant plan or change snapshot to review.",
+		}),
+		evidence: Type.String({
+			minLength: 1,
+			maxLength: 48_000,
+			description:
+				"The text the reviewer must be able to quote verbatim: paste the relevant source, diff, check output, adverse findings and limitations. The reviewer has no file access, so a file:line reference alone is not evidence and its findings cannot be grounded.",
+		}),
+		newlyModifiedFiles: Type.Optional(
+			Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
+				maxItems: 64,
+				description:
+					"Use absolute paths or paths relative to the session or explicit review cwd. Use absolute paths if ambiguous. One checkout per delivery review.",
+			}),
+		),
+		cwd: Type.Optional(
+			Type.String({ minLength: 1, maxLength: 1000, description: "Working directory of the reviewed checkout." }),
+		),
+		scope: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+	},
+	{ additionalProperties: false },
+);
+export type PeerReviewRequest = Static<typeof peerReviewRequestSchema>;
 
 /** One finding contract for provider responses and durable advisor receipts. */
 export const peerFindingsSchema = Type.Array(

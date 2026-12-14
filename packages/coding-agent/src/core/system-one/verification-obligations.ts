@@ -522,10 +522,6 @@ function resolutionProofFingerprint(
 	});
 }
 
-function resolutionToken(branchKey: string, snapshot: SemanticVerificationSnapshot, proofFingerprint: string): string {
-	return sha256Json({ branchKey, evidenceRevision: snapshot.evidenceRevision, proofFingerprint });
-}
-
 function cloneObligation(obligation: SemanticVerificationObligation): SemanticVerificationObligation {
 	return {
 		...obligation,
@@ -1097,13 +1093,14 @@ export class SemanticVerificationObligationTracker {
 			if (item.fingerprint === proofFingerprint) return unresolved("evidence_already_judged", roles);
 			if (item.candidateId === input.candidateId) priorRejections++;
 		}
-		const token = resolutionToken(branchKey, snapshot, proofFingerprint);
+		// The proof already binds branch, obligation, candidate and exact selected receipts. A separate
+		// journal-wide revision would invalidate it when an unrelated read finishes during judgment.
 		return {
 			ready: true,
 			obligation: cloneObligation(obligation),
 			receipts: selected,
 			priorRejections,
-			token: `${this.branchGeneration}.${token}`,
+			token: `${this.branchGeneration}.${proofFingerprint}`,
 		};
 	}
 
@@ -1111,8 +1108,7 @@ export class SemanticVerificationObligationTracker {
 		const { branchKey, snapshot } = this.load();
 		const prepared = this.prepareResolution(input);
 		if (!prepared.ready) return { resolved: false, reason: prepared.reason };
-		const expectedToken = `${this.branchGeneration}.${prepared.token.slice(prepared.token.indexOf(".") + 1)}`;
-		if (input.judgment.token !== expectedToken) return { resolved: false, reason: "prepared_resolution_stale" };
+		if (input.judgment.token !== prepared.token) return { resolved: false, reason: "prepared_resolution_stale" };
 		if (
 			!isBoundedText(input.judgment.id, MAX_ID_LENGTH) ||
 			typeof input.judgment.accepted !== "boolean" ||

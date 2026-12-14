@@ -15,19 +15,22 @@ import { PeerReviewController, type PeerReviewDependencies } from "../src/core/e
 import { capturePeerReviewContext } from "../src/core/expert-routing/peer-review-context.ts";
 import {
 	peerFindingReason,
-	peerReportFindingGroups,
 	peerReportId,
+	peerReportObligationGroups,
 } from "../src/core/expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model-resolver.ts";
 import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
 import { ReflectionController } from "../src/core/reflection-controller.ts";
+import { RuntimeBuilder } from "../src/core/runtime-builder.ts";
+import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
 import type { SemanticVerificationSnapshot } from "../src/core/system-one/verification-obligations.ts";
 import { createPeerReviewToolDefinition } from "../src/core/tools/peer-review.ts";
+import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -81,11 +84,15 @@ function reviewHarness(raw = JSON.stringify(report)) {
 			candidateKind: "snapshot" as const,
 			semanticEnabled: false,
 		},
+		operationCwd: "work",
 		objective: request.objective,
 		assertCurrent,
 	}));
 	const completion = { text: raw, usage: createEmptyUsage(), stopReason: "stop" as const, messages: [] };
 	const runCompletion = vi.fn(async () => completion);
+	const verification = new VerificationCoordinator(verificationHost().host, vi.fn());
+	vi.spyOn(verification, "requireReport");
+	vi.spyOn(verification, "releaseReport");
 	const deps: PeerReviewDependencies = {
 		getLead: () => ({ model: lead, thinkingLevel: "low" }),
 		getModels: () => [lead, peer],
@@ -95,13 +102,10 @@ function reviewHarness(raw = JSON.stringify(report)) {
 		isExhausted: () => false,
 		getJudge: () => undefined,
 		runCompletion,
-		requestVerification: vi.fn(),
-		releaseVerification: vi.fn(),
-		reconcileVerification: vi.fn(),
 		runtime: {
 			isRoot: () => true,
 			isSystemOneEnabled: () => false,
-			openVerificationCount: () => 0,
+			getVerification: () => verification,
 			journal,
 			hasBranchEntry: (id) => manager.getBranch().some((entry) => entry.id === id),
 			captureContext,
@@ -110,6 +114,7 @@ function reviewHarness(raw = JSON.stringify(report)) {
 	return {
 		controller: new PeerReviewController(deps),
 		deps,
+		verification,
 		settings,
 		journal,
 		assertCurrent,
@@ -117,6 +122,11 @@ function reviewHarness(raw = JSON.stringify(report)) {
 		runCompletion,
 		completion,
 	};
+}
+
+function guardedPeer(controller: PeerReviewController) {
+	const tool = wrapToolDefinition(createPeerReviewToolDefinition(controller));
+	return wrapToolWithCredentialExposureGuard(tool, process.cwd(), undefined, "mock", true);
 }
 
 function verificationHost() {
@@ -252,82 +262,393 @@ describe("independent peer review", () => {
 	);
 
 	it("keeps plan findings advisory and registers delivery evidence only after the paid report is durable", async () => {
-		const { controller, deps, journal } = reviewHarness();
+		const { controller, deps, journal, verification } = reviewHarness();
 		deps.runtime!.isSystemOneEnabled = () => true;
 		await controller.review(request);
-		expect(deps.requestVerification).not.toHaveBeenCalled();
+		expect(verification.requireReport).not.toHaveBeenCalled();
 		const result = await controller.review({ ...request, stage: "delivery" });
 		expect(result.status).toBe("reviewed");
-		expect(deps.requestVerification).toHaveBeenCalledWith(peerReportId(result.reviewKey!), report.findings, []);
-		expect(journal.read().find((r) => r.key === result.reviewKey)).toMatchObject({
+		expect(verification.requireReport).toHaveBeenCalledWith(
+			peerReportId(result.reviewId!),
+			peerReportObligationGroups(report.findings, [], "delivery", result.reviewId!),
+			"work",
+		);
+		expect(journal.read().find((r) => r.key === result.reviewId)).toMatchObject({
 			outcome: "reviewed",
 			verificationRecorded: true,
 		});
 	});
 
+	it("returns the owning report instead of stacking delivery findings, including after reload and candidate changes", async () => {
+		const { controller, deps, runCompletion, captureContext, verification, journal } = reviewHarness(
+			JSON.stringify({ ...report, limitations: ["Historical evidence is incomplete."] }),
+		);
+		const delivery = { ...request, stage: "delivery" as const };
+		deps.runtime!.isSystemOneEnabled = () => true;
+		deps.runtime!.getOrdinaryOpeningEntryId = () => "request-a";
+		const first = await controller.review(delivery);
+		const reviewId = first.reviewId!;
+		expect(first.status).toBe("reviewed");
+		expect(journal.read()[0]).toMatchObject({ openingEntryId: "request-a", operationCwd: "work" });
+		expect(await controller.review(delivery)).toMatchObject({ reviewId, replayed: true });
+		expect(verification.status().obligations.map((item) => item.source)).toEqual([
+			"peer_review",
+			"peer_review_evidence",
+		]);
+		const reloaded = new PeerReviewController(deps);
+		expect(reloaded.pendingForOpening("request-a")).toEqual([reviewId]);
+		expect(reloaded.pendingForOpening("request-b")).toEqual([]);
+		deps.runtime!.getOrdinaryOpeningEntryId = () => "request-b";
+		deps.runtime!.captureContext = async () => {
+			const context = await captureContext();
+			return { ...context, scope: { ...context.scope, candidateId: "changed" } };
+		};
+		const next = { ...delivery, artifact: "persist(record) after change" };
+		expect(await reloaded.review(next)).toMatchObject({
+			status: "unavailable",
+			reviewId,
+			reason: expect.stringMatching(/peer resolve.*acknowledge/),
+		});
+		expect(runCompletion).toHaveBeenCalledTimes(1);
+		expect(journal.read()).toHaveLength(1);
+		expect(await reloaded.review(request)).toMatchObject({ status: "reviewed" });
+		const ids = verification.status().obligations.map((item) => item.id);
+		vi.spyOn(verification, "acknowledgePeerFindings").mockImplementationOnce(() => {
+			throw new Error("write failed");
+		});
+		const note = "Checked persistence and retained the stated historical limitation.";
+		await expect(reloaded.acknowledge(reviewId, note)).rejects.toThrow("write failed");
+		expect(reloaded.status()).toMatchObject({ pendingReviewIds: [reviewId] });
+		expect(reloaded.status().reviews.find((item) => item.reviewId === reviewId)?.settled).toBe(false);
+		expect(await reloaded.review(next)).toMatchObject({ status: "unavailable", reviewId });
+		expect(await reloaded.acknowledge(reviewId, note)).toMatchObject({
+			validation: "root_decision_only",
+			closedObligationIds: ids,
+		});
+		expect(reloaded.pendingForOpening("request-a")).toEqual([]);
+		expect(await reloaded.review(next)).toMatchObject({ status: "reviewed" });
+		expect(reloaded.pendingForOpening("request-b")).toHaveLength(1);
+		expect(runCompletion).toHaveBeenCalledTimes(3);
+	});
+
+	it("keeps identical candidates in different checkouts independent when the task directory switches", async () => {
+		const { controller, deps, captureContext, runCompletion } = reviewHarness();
+		const delivery = { ...request, stage: "delivery" as const };
+		let checkout = "work";
+		deps.runtime!.captureContext = async () => ({ ...(await captureContext()), operationCwd: checkout });
+		const first = await controller.review(delivery);
+		checkout = "other";
+		const second = await controller.review(delivery);
+		expect(second.status).toBe("reviewed");
+		expect(second.reviewId).not.toBe(first.reviewId);
+		checkout = "work";
+		expect(await controller.review(delivery)).toMatchObject({ reviewId: first.reviewId, replayed: true });
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps delivery limits actionable through the guarded peer tool even after a clean verdict", async () => {
+		const { controller, deps, verification, runCompletion } = reviewHarness(
+			JSON.stringify({
+				verdict: "no_findings",
+				findings: [],
+				summary: "No contradictions.",
+				limitations: ["No runtime coverage."],
+			}),
+		);
+		deps.runtime!.isSystemOneEnabled = () => true;
+		deps.runtime!.getOrdinaryOpeningEntryId = () => "opening";
+		const tool = guardedPeer(controller);
+		const first = await tool.execute("delivery", { action: "review", review: { ...request, stage: "delivery" } });
+		const [reviewId] = controller.pendingForOpening("opening");
+		expect(reviewId).toMatch(/^[0-9a-f]{64}$/);
+		expect(first.details).toMatchObject({ reviewId, nextAction: expect.stringMatching(/peer resolve.*acknowledge/) });
+		const list = await tool.execute("obligations", { action: "obligations" });
+		expect(list.details).toMatchObject({ obligations: [{ reviewId, source: "peer_review_evidence" }] });
+		expect(await controller.review({ ...request, stage: "delivery", evidence: "narrower scope" })).toMatchObject({
+			status: "unavailable",
+			reviewId,
+		});
+		const decision = await tool.execute("decision", {
+			action: "acknowledge",
+			acknowledgement: { reviewId, evidence: "I inspected the source and limited delivery to static observations." },
+		});
+		expect(decision.details).toMatchObject({ status: "acknowledged", validation: "root_decision_only", reviewId });
+		expect(verification.status().obligations).toHaveLength(0);
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("coalesces identical live reviews and declines a competing delivery until its checkout is free", async () => {
+		const { controller, deps, completion, runCompletion } = reviewHarness();
+		deps.runtime!.isSystemOneEnabled = () => true;
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<typeof completion>();
+		runCompletion.mockImplementationOnce(() => {
+			started.resolve();
+			return finish.promise;
+		});
+		const delivery = { ...request, stage: "delivery" as const };
+		const first = controller.review(delivery);
+		await started.promise;
+		const same = controller.review(delivery);
+		try {
+			expect(await controller.review({ ...delivery, objective: "Different question" })).toMatchObject({
+				status: "unavailable",
+				reason: expect.stringContaining("pending"),
+			});
+		} finally {
+			finish.resolve(completion);
+		}
+		const reviewed = await first;
+		expect(await same).toMatchObject({ reviewId: reviewed.reviewId, replayed: true });
+		expect(runCompletion).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not transfer an admission across ordinary openings while capturing a candidate", async () => {
+		const { controller, deps, journal, runCompletion, assertCurrent } = reviewHarness();
+		let opening = "request-a";
+		deps.runtime!.getOrdinaryOpeningEntryId = () => opening;
+		assertCurrent.mockImplementationOnce(async () => {
+			opening = "request-b";
+		});
+		await expect(controller.review({ ...request, stage: "delivery" })).resolves.toMatchObject({
+			status: "unavailable",
+			reason: expect.stringContaining("owning request changed"),
+		});
+		expect(journal.read()).toEqual([]);
+		expect(runCompletion).not.toHaveBeenCalled();
+	});
+
+	it("reclaims proven-closed journal slots and protects reports still open in the receiving lane", async () => {
+		const { controller, deps, journal, verification } = reviewHarness();
+		deps.runtime!.isSystemOneEnabled = () => true;
+		const delivery = { ...request, stage: "delivery" as const };
+		const first = await controller.review(delivery);
+		const receipt = journal.read()[0]!;
+		const active = verification.openPeerReports();
+		for (let i = 1; i < 32; i++) journal.record({ ...receipt, key: `registered-${i}` });
+		const pending = { ...receipt, key: "new", outcome: "pending" as const, verificationRecorded: false };
+		expect(() => journal.record(pending)).toThrow("capacity");
+		journal.record(pending, new Set(), active);
+		expect(journal.read()).toHaveLength(32);
+		expect(journal.read().map((item) => item.key)).toContain(first.reviewId);
+		expect(journal.read().map((item) => item.key)).not.toContain("registered-1");
+	});
+
+	it("recovers a saved registration failure after reload and resolves it without a second peer call", async () => {
+		const { controller, deps, runCompletion, journal } = reviewHarness();
+		const { host } = verificationHost();
+		const judge = vi.fn(async () => ({
+			id: "confirmed",
+			answers: {
+				verification_resolution_valid: { noul: 0.99 },
+				reproduction_addresses_finding: { choice: "addresses", probabilities: { addresses: 0.99 } },
+				reproduction_refutes_finding: { choice: "refutes", probabilities: { refutes: 0.99 } },
+			},
+		}));
+		let verification = new VerificationCoordinator(host, judge);
+		vi.spyOn(verification, "requireReport").mockImplementationOnce(() => {
+			throw new Error("storage full");
+		});
+		deps.runtime!.getVerification = () => verification;
+		deps.runtime!.getOrdinaryOpeningEntryId = () => "request";
+		deps.runtime!.isSystemOneEnabled = () => true;
+		const delivery = { ...request, stage: "delivery" as const };
+		const paid = await controller.review(delivery);
+		expect(paid).toMatchObject({
+			status: "reviewed",
+			verificationWarning: expect.stringContaining("recover_result"),
+		});
+		const reviewId = paid.reviewId!;
+		verification = new VerificationCoordinator(host, judge);
+		const restored = new PeerReviewController(deps);
+		expect(restored.status()).toMatchObject({
+			pendingReviewIds: [reviewId],
+			reviews: [{ reviewId, nextAction: expect.stringContaining("recover_result") }],
+		});
+		expect(await restored.review({ ...delivery, objective: "Try another report" })).toMatchObject({
+			status: "unavailable",
+			reviewId,
+			reason: expect.stringContaining("recover_result"),
+		});
+		expect(verification.status().obligations).toHaveLength(0);
+		const recovery = { action: "recover_result", attempt: { reviewId, reason: "Storage restored." } };
+		const tool = guardedPeer(restored);
+		expect((await tool.execute("recover", recovery)).details).toMatchObject({
+			status: "verification_registered",
+			validation: "peer_review_only",
+			reviewId,
+		});
+		expect(journal.read()[0]).toMatchObject({ verificationRecorded: true, recoveryNote: "Storage restored." });
+		expect((await tool.execute("again", recovery)).isError).toBe(true);
+		const obligations = verification.status().obligations;
+		expect(obligations).toHaveLength(1);
+		expect(obligations[0]?.scope).toBe("work");
+		await verification.executeOperation(
+			{ tool: "read", args: { path: "persistence.ts" }, cwd: "work" },
+			async () => ({
+				content: [{ type: "text", text: "persist(record) writes the record before returning." }],
+				details: {},
+			}),
+		);
+		const receiptId = verification.status().receipts.at(-1)!.id;
+		expect(
+			await verification.resolve({
+				id: obligations[0]!.id,
+				disposition: "rejected",
+				evidence: [{ receiptId, role: "reproduction" }],
+			}),
+		).toMatchObject({ status: "resolved" });
+		expect(restored.pendingForOpening("request")).toEqual([]);
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("protects a saved registration across goal changes and capacity pressure until its checkout recovers", async () => {
+		const { controller, deps, journal, captureContext, runCompletion, verification } = reviewHarness();
+		deps.runtime!.isSystemOneEnabled = () => true;
+		vi.mocked(verification.requireReport).mockImplementationOnce(() => {
+			throw new Error("storage full");
+		});
+		const delivery = { ...request, stage: "delivery" as const };
+		const paid = await controller.review(delivery);
+		const receipt = journal.read()[0]!;
+		expect(receipt.verificationRecorded).toBe(false);
+		for (let i = 1; i < 32; i++)
+			journal.record({ ...receipt, key: `closed-${i}`, verificationRecorded: true, settled: true });
+
+		let checkout = "work";
+		deps.runtime!.captureContext = async () => {
+			const context = await captureContext();
+			return { ...context, operationCwd: checkout, scope: { ...context.scope, objectiveId: "later-goal" } };
+		};
+		const reloaded = new PeerReviewController(deps);
+		expect(await reloaded.review(delivery)).toMatchObject({
+			status: "unavailable",
+			reviewId: paid.reviewId,
+			reason: expect.stringContaining("recover_result"),
+		});
+		expect(await reloaded.review(request)).toMatchObject({ status: "reviewed" });
+		expect(journal.read()).toHaveLength(32);
+		expect(journal.read()[0]).toEqual(receipt);
+		checkout = "other";
+		expect(await reloaded.recoverResult(receipt.key, "Wrong checkout")).toMatchObject({ status: "unavailable" });
+		expect(verification.status().obligations).toEqual([]);
+		checkout = "work";
+		expect(await reloaded.recoverResult(receipt.key, "Storage restored.")).toMatchObject({
+			status: "verification_registered",
+		});
+		await expect(reloaded.acknowledge(receipt.key, "Later goal")).rejects.toThrow("objective");
+		expect(verification.openPeerReports().get(receipt.key)).toBe("work");
+		expect(await reloaded.review(delivery)).toMatchObject({
+			status: "unavailable",
+			reason: expect.stringContaining("another objective"),
+		});
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
+	it("preserves findings when a later goal takes over the same checkout or a tool policy withdraws access", async () => {
+		const { controller, deps, captureContext, runCompletion } = reviewHarness();
+		let objectiveId = "goal-a";
+		let allowed = true;
+		deps.runtime!.isRoot = () => allowed;
+		deps.runtime!.isSystemOneEnabled = () => true;
+		deps.runtime!.getOrdinaryOpeningEntryId = () => "request";
+		deps.runtime!.captureContext = async () => {
+			const context = await captureContext();
+			return { ...context, scope: { ...context.scope, objectiveId } };
+		};
+		const delivery = { ...request, stage: "delivery" as const };
+		const first = await controller.review(delivery);
+		objectiveId = "goal-b";
+		expect(await controller.review(delivery)).toMatchObject({
+			status: "unavailable",
+			reviewId: first.reviewId,
+			reason: expect.stringContaining("another objective"),
+		});
+		await expect(controller.acknowledge(first.reviewId!, "Wrong goal")).rejects.toThrow("objective");
+		expect(runCompletion).toHaveBeenCalledOnce();
+		const builder: RuntimeBuilder = Object.assign(Object.create(RuntimeBuilder.prototype), {
+			_peerReviewController: controller,
+			getPeerReviewController: () => (allowed ? controller : undefined),
+			deps: { getActiveToolNames: () => ["peer"] },
+		});
+		expect(builder.peerFollowUp("request")).toEqual({ reviewIds: [first.reviewId], available: true });
+		allowed = false;
+		expect(builder.peerFollowUp("request")).toEqual({ reviewIds: [first.reviewId], available: false });
+		expect(builder.peerFollowUp("other")).toBeUndefined();
+	});
+
 	it("retries verification after a receipt write failure before releasing the report marker", async () => {
-		const { controller, deps, journal, captureContext, runCompletion } = reviewHarness();
+		const { controller, deps, journal, captureContext, runCompletion, verification } = reviewHarness();
 		const target = { objectiveId: "root", sourceRevision: "revision" };
 		deps.runtime!.isSystemOneEnabled = () => true;
 		deps.runtime!.captureContext = async () => {
 			const context = await captureContext();
 			return { ...context, scope: { ...context.scope, ...target, semanticEnabled: true } };
 		};
-		vi.mocked(deps.requestVerification).mockImplementationOnce(() => {
-			vi.spyOn(journal, "record").mockImplementationOnce(() => {
-				throw new Error("receipt unavailable");
+		vi.mocked(verification.requireReport)
+			.mockImplementation(() => {})
+			.mockImplementationOnce(() => {
+				vi.spyOn(journal, "record").mockImplementationOnce(() => {
+					throw new Error("receipt unavailable");
+				});
 			});
-		});
 		const result = await controller.review({ ...request, stage: "delivery" });
 		expect(result).toMatchObject({
 			status: "reviewed",
 			verificationWarning: expect.stringContaining("receipt unavailable"),
 		});
 		expect(journal.read()[0]?.verificationRecorded).toBe(false);
-		expect(deps.releaseVerification).not.toHaveBeenCalled();
+		expect(verification.releaseReport).not.toHaveBeenCalled();
 		await expect(controller.reviewCompletion(target)).resolves.toMatchObject({ passed: true });
-		expect(deps.requestVerification).toHaveBeenCalledTimes(2);
+		expect(verification.requireReport).toHaveBeenCalledTimes(2);
 		expect(journal.read()[0]).toMatchObject({ verificationRecorded: true, settled: true });
-		expect(deps.releaseVerification).toHaveBeenCalledWith(peerReportId(result.reviewKey!));
+		expect(verification.releaseReport).toHaveBeenCalledWith(peerReportId(result.reviewId!));
 		vi.mocked(journal.record).mockClear();
 		await expect(controller.reviewCompletion(target)).resolves.toMatchObject({ passed: true });
 		expect(journal.record).not.toHaveBeenCalled();
-		expect(deps.requestVerification).toHaveBeenCalledTimes(2);
-		expect(deps.releaseVerification).toHaveBeenCalledTimes(1);
+		expect(verification.requireReport).toHaveBeenCalledTimes(2);
+		expect(verification.releaseReport).toHaveBeenCalledTimes(1);
 		expect(runCompletion).toHaveBeenCalledTimes(1);
 	});
 
 	it("refuses an acknowledgement that raced a newer disposition on the same branch", async () => {
-		const { controller, deps, journal, assertCurrent } = reviewHarness();
+		const { controller, journal, assertCurrent, verification } = reviewHarness();
 		const review = await controller.review(request);
 		assertCurrent.mockImplementationOnce(async () => {
 			journal.record({ ...journal.read()[0]!, acknowledgement: "newer evidence", settled: true });
 		});
-		await expect(controller.acknowledge(review.reviewKey!, "older evidence")).rejects.toThrow(
+		await expect(controller.acknowledge(review.reviewId!, "older evidence")).rejects.toThrow(
 			/changed during acknowledgement/,
 		);
 		expect(journal.read()[0]?.acknowledgement).toBe("newer evidence");
-		expect(deps.releaseVerification).not.toHaveBeenCalled();
+		expect(verification.releaseReport).not.toHaveBeenCalled();
 	});
 
-	it("keeps the peer tool discoverable and accepts a disposition only for a real report with evidence", async () => {
-		const { controller, journal } = reviewHarness();
-		const tool = createPeerReviewToolDefinition(controller);
-		expect(tool.neverDefer).toBe(true);
-		const result = await controller.review(request);
-		const ack = (key: string, evidence: string) =>
-			tool.execute(
-				"ack",
-				{ action: "acknowledge", acknowledgement: { reviewKey: key, evidence } },
-				undefined,
-				undefined,
-				{} as Parameters<typeof tool.execute>[4],
-			);
-		expect(await ack(result.reviewKey!, " ")).toMatchObject({ isError: true });
-		expect(await ack("all", "invalid report")).toMatchObject({ isError: true });
-		expect(await ack(result.reviewKey!, " Verified the stored record. ")).toMatchObject({
+	it("keeps the peer tool discoverable and its guarded review ID usable for acknowledgement after reload", async () => {
+		const { controller, deps, journal } = reviewHarness();
+		const result = await guardedPeer(controller).execute("review", { action: "review", review: request });
+		const stored = journal.read()[0]!;
+		expect(result).toMatchObject({
 			isError: false,
-			details: { status: "acknowledged", validation: "root_decision_only" },
+			details: { reviewId: stored.key },
+			content: [{ text: expect.stringContaining(`"reviewId":"${stored.key}"`) }],
+		});
+		const tool = guardedPeer(new PeerReviewController(deps));
+		expect(tool.neverDefer).toBe(true);
+		const status = await tool.execute("status", { action: "status" });
+		const block = status.content[0];
+		if (block?.type !== "text") throw new Error("Peer status must include a text receipt.");
+		const receipt = JSON.parse(block.text).reviews[0];
+		expect(receipt).toMatchObject({ reviewId: stored.key, scope: { sessionId: "<mocked:sessionId>" } });
+		expect(receipt).not.toHaveProperty("key");
+		expect(status.details).toMatchObject({ reviews: [receipt] });
+		const ack = (reviewId: string, evidence: string) =>
+			tool.execute("ack", { action: "acknowledge", acknowledgement: { reviewId, evidence } });
+		expect(await ack(receipt.reviewId, " ")).toMatchObject({ isError: true });
+		expect(await ack("all", "invalid report")).toMatchObject({ isError: true });
+		expect(await ack(receipt.reviewId, " Verified the stored record. ")).toMatchObject({
+			isError: false,
+			details: { status: "acknowledged", validation: "root_decision_only", reviewId: stored.key },
 		});
 		expect(journal.read()[0]?.acknowledgement).toBe("Verified the stored record.");
 	});
@@ -335,8 +656,18 @@ describe("independent peer review", () => {
 	it("rejects contradictory evidence or a malformed report without publishing it as reviewed", async () => {
 		for (const text of ["missing report", JSON.stringify({ ...report, verdict: "no_findings" })]) {
 			const { controller, journal } = reviewHarness(text);
-			expect(await controller.review(request)).toMatchObject({ status: "unavailable" });
+			const failed = await controller.review(request);
+			expect(failed).toMatchObject({ status: "unavailable" });
 			expect(journal.read().at(-1)?.outcome).toBe("unavailable");
+			const disposed = await guardedPeer(controller).execute("dispose", {
+				action: "dispose_attempt",
+				attempt: { reviewId: failed.reviewId, reason: "The response contained no valid report." },
+			});
+			expect(disposed.details).toMatchObject({
+				status: "attempt_disposed",
+				validation: "no_review_validation",
+				reviewId: journal.read()[0]!.key,
+			});
 		}
 	});
 
@@ -349,12 +680,19 @@ describe("independent peer review", () => {
 		const refused = await controller.review(request);
 		expect(refused).toMatchObject({ status: "unavailable", retainedReview: report });
 		expect(controller.status().capacity.retained).toBe(1);
-		const recovered = await controller.recoverResult(
-			refused.reviewKey!,
-			"Reviewed candidate drift before recovering the paid receipt.",
-		);
-		expect(recovered).toMatchObject({
+		const tool = guardedPeer(controller);
+		const status = await tool.execute("status", { action: "status" });
+		expect(status.details).toMatchObject({ retainedReviews: [{ reviewId: refused.reviewId }] });
+		const recovered = await tool.execute("recover", {
+			action: "recover_result",
+			attempt: {
+				reviewId: refused.reviewId,
+				reason: "Reviewed candidate drift before recovering the paid receipt.",
+			},
+		});
+		expect(recovered.details).toMatchObject({
 			status: "unavailable",
+			reviewId: refused.reviewId,
 			reason: expect.stringMatching(/historical advice/),
 			retainedReview: report,
 		});
@@ -362,7 +700,7 @@ describe("independent peer review", () => {
 		expect(runCompletion).toHaveBeenCalledTimes(1);
 		expect(journal.read()[0]?.staleReason).toMatch(/changed/i);
 		await expect(controller.acknowledge("all", "investigated evidence")).rejects.toThrow(/matches/);
-		await expect(controller.acknowledge(refused.reviewKey!, "  ")).rejects.toThrow(/evidence/);
+		await expect(controller.acknowledge(refused.reviewId!, "  ")).rejects.toThrow(/evidence/);
 	});
 
 	it("skips repository discovery for plan capture while retaining branch freshness fences", async () => {
@@ -422,11 +760,9 @@ describe("independent peer review", () => {
 		let verification = new VerificationCoordinator(host, judge);
 		const { controller, deps, journal } = reviewHarness();
 		deps.runtime!.isSystemOneEnabled = () => true;
-		deps.requestVerification = (key, findings, gaps) =>
-			verification.requireReport(key, peerReportFindingGroups(findings, gaps));
-		deps.releaseVerification = (key) => verification.releaseReport(key);
+		deps.runtime!.getVerification = () => verification;
 		const review = await controller.review({ ...request, stage: "delivery" });
-		const tool = createPeerReviewToolDefinition(controller, () => verification);
+		const tool = createPeerReviewToolDefinition(controller);
 		const discovery = searchCodeModeCatalog([tool], { detail: "full" }).matches[0]!;
 		expect(discovery.summary).toContain("one checkout");
 		expect(discovery.parameters).toMatchObject({
@@ -452,10 +788,20 @@ describe("independent peer review", () => {
 				undefined,
 				context,
 			);
+		expect(await tool.execute("list", { action: "obligations" }, undefined, undefined, context)).toMatchObject({
+			details: { obligations: [{ id, reviewId: review.reviewId }] },
+		});
 		const first = await check("write.ts");
 		expect(await resolve(first)).toMatchObject({
 			isError: true,
-			content: [{ text: expect.stringMatching(/reproduction_refutes_finding.*materially different/) }],
+			content: [
+				{
+					text: expect.stringMatching(
+						/reproduction_refutes_finding.*materially different.*acknowledge.*root_decision_only/,
+					),
+				},
+			],
+			details: { remediation: { finding: { reviewId: review.reviewId } } },
 		});
 		verification = new VerificationCoordinator(host, judge);
 		expect(await resolve(first)).toMatchObject({ details: { reason: "evidence_already_judged" } });
@@ -473,7 +819,7 @@ describe("independent peer review", () => {
 				{
 					action: "acknowledge",
 					acknowledgement: {
-						reviewKey: review.reviewKey!,
+						reviewId: review.reviewId!,
 						evidence: "Inspected both paths. Reload remains unverified.",
 					},
 				},

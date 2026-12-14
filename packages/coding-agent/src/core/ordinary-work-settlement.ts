@@ -2,12 +2,15 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { assistantAnswerTextParts } from "../kernel/assistant-answer.ts";
 import type { AgentMessage } from "../kernel/types.ts";
+import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import { RUNAWAY_STOP_CUSTOM_TYPE } from "./agent-session-contracts.ts";
+import { PEER_DELIVERY_GUIDANCE, PEER_DISPOSITION_GUIDANCE } from "./expert-routing/peer-review-contract.ts";
 import { containsStatedOwnerQuote } from "./learning/owner-evidence-ledger.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import {
 	findUnansweredOrdinaryContinuation,
+	ORDINARY_ANSWER_RESERVATION,
 	ORDINARY_REPORTING_RESERVATION,
 	ORDINARY_WORK_CONTINUATION_TYPE,
 	ORDINARY_WORK_EVIDENCE_CHARS,
@@ -103,12 +106,69 @@ export async function reviewOrdinaryWork(
 		}
 		// Its wait ran out, also a host fact: one continuation checks on the work; with none left the owner decides.
 		const reserved = work.reserveContinuation(held);
-		if (reserved) return workerWaitContinuation(reserved);
+		if (reserved)
+			return ordinaryContinuation(
+				reserved,
+				`A worker this request launched has not reported its result within ${ORDINARY_WORK_WORKER_WAIT_MS / 60_000} minutes. Check its progress, then cancel it, redirect it, or keep waiting for it, and say which. Do not redo its work while it still runs.`,
+			);
 		work.checkpoint(held, {
 			status: "owner_needed",
 			reason: "worker_wait_exhausted",
 			frontierEntryId: evidence.entries.at(-1)?.id,
 		});
+		return;
+	}
+	// A delivery report from this opening is a host fact, even if its tool result fell outside the judge's window.
+	let followUp: ReturnType<OrdinaryWorkController["peerFollowUp"]>;
+	try {
+		followUp = work.peerFollowUp(held);
+	} catch {
+		if (work.checkpoint(held, { status: "unverified", reason: "peer_review_unavailable" }))
+			warn("Pi could not read the peer reports for this request. Check peer status before claiming completion.");
+		return;
+	}
+	if (followUp?.reviewIds.length) {
+		const pending = followUp.reviewIds;
+		const unassigned = new Set(pending);
+		for (const entry of evidence.entries) {
+			if (
+				entry.type === "custom_message" &&
+				entry.customType === ORDINARY_WORK_CONTINUATION_TYPE &&
+				isPlainRecord(entry.details) &&
+				entry.details.sessionId === held.sessionId &&
+				entry.details.openingEntryId === held.openingEntryId &&
+				Array.isArray(entry.details.peerReviewIds)
+			)
+				for (const id of entry.details.peerReviewIds) unassigned.delete(id);
+		}
+		if (
+			!options.atRoundCap &&
+			held.continuationCount < ORDINARY_WORK_MAX_CONTINUATIONS &&
+			expected.reason !== ORDINARY_ANSWER_RESERVATION &&
+			expected.reason !== ORDINARY_REPORTING_RESERVATION &&
+			expected.reason !== "process_interrupted" &&
+			terminal?.stopReason === "stop" &&
+			followUp.available &&
+			unassigned.size > 0
+		) {
+			const reserved = work.reserveContinuation(held);
+			if (reserved)
+				return ordinaryContinuation(
+					reserved,
+					[
+						"Finish the delivery reports this request opened within the original scope and permissions. Recover retained results after fixing storage.",
+						PEER_DELIVERY_GUIDANCE,
+						PEER_DISPOSITION_GUIDANCE,
+						"Do not request another review to clear findings. Do not run unauthorized checks. If blocked, state exactly what remains open and why.",
+						wrapUntrustedText(JSON.stringify(pending), "peer-review-ids"),
+					].join("\n"),
+					pending,
+				);
+		}
+		if (work.checkpoint(held, { status: "unverified", reason: "peer_findings_pending" }))
+			warn(
+				`This request still has ${pending.length} open peer ${pending.length === 1 ? "report" : "reports"}. Inspect peer status and peer obligations for the remaining findings.`,
+			);
 		return;
 	}
 	const resultCount = evidence.messages.filter((message) => message.role === "toolResult").length;
@@ -227,42 +287,36 @@ export async function reviewOrdinaryWork(
 	}
 	const reserved = work.reserveContinuation(held, judgment.responseMode, revision);
 	if (!reserved) return;
-	return {
-		role: "custom",
-		customType: ORDINARY_WORK_CONTINUATION_TYPE,
-		display: false,
-		content: revision
-			? "Revise the presentation of your preceding answer using the applicable confirmed reporting requirements supplied for this turn. Preserve the supported facts. Current owner instructions take precedence. This turn has no tools."
-			: judgment.responseMode === "answer_only"
-				? "Answer the original request using its recorded results. Follow the reporting preferences the owner has already given. This turn has no tools."
-				: [
-						"Continue the unfinished part of the existing owner request. Check the reviewer’s suggestion against the original scope, permissions and receipts before acting.",
-						wrapUntrustedText(JSON.stringify(judgment), "ordinary-work-review"),
-					].join("\n"),
-		details: {
-			sessionId: reserved.sessionId,
-			openingEntryId: reserved.openingEntryId,
-			generation: reserved.generation,
-			revision: reserved.revision,
-			...(revision ? { reportingRevision: true } : {}),
-			...(judgment.responseMode === "answer_only" ? { responseMode: "answer_only" } : {}),
-		},
-		timestamp: Date.now(),
-	};
+	const content = revision
+		? "Revise the presentation of your preceding answer using the applicable confirmed reporting requirements supplied for this turn. Preserve the supported facts. Current owner instructions take precedence. This turn has no tools."
+		: judgment.responseMode === "answer_only"
+			? "Answer the original request using its recorded results. Follow the reporting preferences the owner has already given. This turn has no tools."
+			: [
+					"Continue the unfinished part of the existing owner request. Check the reviewer’s suggestion against the original scope, permissions and receipts before acting.",
+					wrapUntrustedText(JSON.stringify(judgment), "ordinary-work-review"),
+				].join("\n");
+	return ordinaryContinuation(reserved, content);
 }
 
-/** The continuation an expired wait on launched work spends: the foreground checks the workers it is waiting on. */
-function workerWaitContinuation(reserved: OrdinaryWorkRecord): AgentMessage {
+function ordinaryContinuation(
+	reserved: OrdinaryWorkRecord,
+	content: string,
+	peerReviewIds?: readonly string[],
+): AgentMessage {
+	const reporting = reserved.reason === ORDINARY_REPORTING_RESERVATION;
 	return {
 		role: "custom",
 		customType: ORDINARY_WORK_CONTINUATION_TYPE,
 		display: false,
-		content: `A worker this request launched has not reported its result within ${ORDINARY_WORK_WORKER_WAIT_MS / 60_000} minutes. Check its progress, then cancel it, redirect it, or keep waiting for it, and say which. Do not redo its work while it still runs.`,
+		content,
 		details: {
 			sessionId: reserved.sessionId,
 			openingEntryId: reserved.openingEntryId,
 			generation: reserved.generation,
 			revision: reserved.revision,
+			...(reporting ? { reportingRevision: true } : {}),
+			...(reporting || reserved.reason === ORDINARY_ANSWER_RESERVATION ? { responseMode: "answer_only" } : {}),
+			...(peerReviewIds ? { peerReviewIds } : {}),
 		},
 		timestamp: Date.now(),
 	};

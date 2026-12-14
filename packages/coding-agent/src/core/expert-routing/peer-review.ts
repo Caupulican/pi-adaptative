@@ -13,72 +13,44 @@ import {
 	summarizePeerReviewLoop,
 } from "../delegation/review-loop.ts";
 import { formatModelRef } from "../models/model-identity.ts";
-import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
 import { isValidThinkingLevel, RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 import { buildCapabilityCard, describeModelCard } from "./capability-card.ts";
 import { sameReviewModel } from "./independence.ts";
 import { groundPeerFindings, resolvePeerReviewOperationCwd } from "./peer-review-context.ts";
 import {
-	buildPeerEvidenceGaps,
 	PEER_DISPOSITION_GUIDANCE,
+	type PeerReviewRequest,
 	peerFindingsSchema,
 	peerReportId,
 	peerReportObligationGroups,
+	peerReviewRequestSchema,
 } from "./peer-review-contract.ts";
-import type { PeerReviewJournal, PeerReviewReceipt, PeerReviewScope } from "./peer-review-journal.ts";
+import {
+	deliveryReviewId,
+	mayRecoverReview,
+	type PeerReviewJournal,
+	type PeerReviewReceipt,
+	type PeerReviewScope,
+	pendingVerification,
+	requiresVerification,
+	sameObjective,
+	sameReviewCheckout,
+} from "./peer-review-journal.ts";
 import { parsePeerReviewReport } from "./peer-review-parse.ts";
+import {
+	adoptLegacyVerification,
+	deliveryBlocker,
+	deliveryNeedsAttention,
+	type PeerVerification,
+	reconcilePeerReports,
+} from "./peer-review-verification.ts";
 import {
 	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,
 	ROUTE_CHOICE_QUESTION_ID,
 	type RouteChoiceJudge,
 } from "./system-one-choice.ts";
 
-export const peerReviewRequestSchema = Type.Object(
-	{
-		peer: Type.Optional(
-			Type.String({
-				minLength: 1,
-				maxLength: 256,
-				description: "Exact provider/model reference from peer options. Omit when the owner selected a peer.",
-			}),
-		),
-		thinkingLevel: Type.Optional(ORCHESTRATION_THINKING_LEVEL_SCHEMA),
-		selection: Type.Optional(Type.Enum(["independent", "stronger"])),
-		recover: Type.Optional(
-			Type.Boolean({
-				description:
-					"Explicitly retry a previously unavailable review after its cause was addressed; never reroll a completed review.",
-			}),
-		),
-		stage: Type.Union([Type.Literal("plan"), Type.Literal("delivery")]),
-		objective: Type.String({ minLength: 1, maxLength: MAX_ROUTE_CHOICE_REQUEST_CHARACTERS / 2 }),
-		artifact: Type.String({
-			minLength: 1,
-			maxLength: 24_000,
-			description: "Complete relevant plan or change snapshot to review.",
-		}),
-		evidence: Type.String({
-			minLength: 1,
-			maxLength: 48_000,
-			description:
-				"The text the reviewer must be able to quote verbatim: paste the relevant source, diff, check output, adverse findings and limitations. The reviewer has no file access, so a file:line reference alone is not evidence and its findings cannot be grounded.",
-		}),
-		newlyModifiedFiles: Type.Optional(
-			Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
-				maxItems: 64,
-				description:
-					"Changed paths relative to the session directory or absolute. Use one checkout per delivery review.",
-			}),
-		),
-		cwd: Type.Optional(
-			Type.String({ minLength: 1, maxLength: 1000, description: "Working directory of the reviewed checkout." }),
-		),
-		scope: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-	},
-	{ additionalProperties: false },
-);
-export type PeerReviewRequest = Static<typeof peerReviewRequestSchema>;
 type BoundPeerReviewRequest = PeerReviewRequest & { peer: string; thinkingLevel: ThinkingLevel };
 
 const reportSchema = Type.Object(
@@ -117,33 +89,19 @@ export interface PeerReviewDependencies {
 	isExhausted(model: Model<Api>): boolean;
 	getJudge(): RouteChoiceJudge | undefined;
 	runCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-	/** Atomically register one report in the receiving lead's canonical verification lane. */
-	requestVerification(
-		reportId: string,
-		findings: PeerReport["findings"],
-		evidenceGaps: PeerReport["findings"],
-		operationCwd?: string,
-	): void;
-	/** Release registration identity only after the report receipt records successful registration. */
-	releaseVerification(reportId: string): void;
-	/** Remove obsolete peer registration identities while preserving incomplete current-branch reports. */
-	reconcileVerification(retainedReportIds: readonly string[], inconsistentReportIds: readonly string[]): void;
-	/** Recover ownership of historical `reportId`-less peer obligations from reviewed journal records. */
-	adoptLegacyVerification?(
-		owners: readonly { reportId: string; entries: readonly { source: string; reason: string }[] }[],
-	): void;
 	/** Root-owned lifetime and journal; independent review does not require a semantic evaluator. */
 	runtime?: {
 		isRoot(): boolean;
 		isSystemOneEnabled(): boolean;
-		openVerificationCount(): number | undefined;
+		getVerification(): PeerVerification | undefined;
+		getOrdinaryOpeningEntryId?(): string | undefined;
 		getCwd?(): string;
 		journal: PeerReviewJournal;
 		hasBranchEntry(entryId: string): boolean;
 		captureContext(
 			signal?: AbortSignal,
 			options?: { skipDeliveryFingerprint?: boolean; operationCwd?: string },
-		): Promise<{ scope: PeerReviewScope; objective: unknown; assertCurrent(): Promise<void> }>;
+		): Promise<{ scope: PeerReviewScope; operationCwd?: string; objective: unknown; assertCurrent(): Promise<void> }>;
 	};
 }
 
@@ -189,22 +147,14 @@ export type PeerReviewResult = (
 			selection: "stronger";
 			strength: { source: "system_one_task_judgment"; confidence: number };
 	  })
-) & { reviewKey?: string; replayed?: true };
+) & { reviewId?: string; replayed?: true };
 
-function sameObjective(left: PeerReviewScope, right: PeerReviewScope): boolean {
-	return left.sessionId === right.sessionId && left.objectiveId === right.objectiveId;
-}
-
-function pendingVerification(review: PeerReviewReceipt): boolean {
-	return review.outcome === "reviewed" && !review.verificationRecorded && !review.acknowledgement && !review.settled;
-}
-
-/** Plans are advisory. Each delivery limitation contributes one evidence gap. */
-function requiresVerification(
-	stage: PeerReviewReceipt["stage"],
-	report: Pick<PeerReport, "findings" | "limitations">,
-): boolean {
-	return stage !== "plan" && (report.findings.length > 0 || report.limitations.length > 0);
+type PeerRuntime = NonNullable<PeerReviewDependencies["runtime"]>;
+interface RetainedPeerReview {
+	pendingEntryId: string;
+	receipt: PeerReviewReceipt;
+	result: Extract<PeerReviewResult, { status: "reviewed" }>;
+	staleReason?: string;
 }
 
 function usageFields(result: PeerReviewResult) {
@@ -216,41 +166,31 @@ export class PeerReviewController {
 	private readonly deps: PeerReviewDependencies;
 	private readonly running = new Map<string, { key: string; promise: Promise<PeerReviewResult> }>();
 	private readonly results = new Map<string, { key: string; result: PeerReviewResult }>();
-	private readonly operationCwds = new Map<string, string>();
-	private readonly unpublished = new Map<
-		string,
-		{
-			pendingEntryId: string;
-			receipt: PeerReviewReceipt;
-			result: Extract<PeerReviewResult, { status: "reviewed" }>;
-			staleReason?: string;
-			operationCwd?: string;
-		}
-	>();
+	private readonly unpublished = new Map<string, RetainedPeerReview>();
 	constructor(deps: PeerReviewDependencies) {
 		this.deps = deps;
 	}
 
-	private runningOnBranch(key: string, runtime: NonNullable<PeerReviewDependencies["runtime"]>) {
+	private runningOnBranch(key: string, runtime: PeerRuntime) {
 		for (const [entryId, running] of this.running) {
 			if (running.key === key && runtime.hasBranchEntry(entryId)) return running.promise;
 		}
 	}
 
-	private retainedOnBranch(key: string, runtime: NonNullable<PeerReviewDependencies["runtime"]>) {
+	private retainedOnBranch(key: string, runtime: PeerRuntime) {
 		for (const held of this.unpublished.values()) {
 			if (held.receipt.key === key && runtime.hasBranchEntry(held.pendingEntryId)) return held;
 		}
 	}
 
-	private cachedOnBranch(key: string, runtime: NonNullable<PeerReviewDependencies["runtime"]>) {
+	private cachedOnBranch(key: string, runtime: PeerRuntime) {
 		for (const [entryId, cached] of [...this.results].reverse()) {
 			if (cached.key === key && runtime.hasBranchEntry(entryId)) return cached.result;
 		}
 	}
 
 	/** Active and retained paid results must keep their pending receipt until publication or disposal. */
-	private recordReceipt(runtime: NonNullable<PeerReviewDependencies["runtime"]>, receipt: PeerReviewReceipt): string {
+	private protectedReviewIds(runtime: PeerRuntime): ReadonlySet<string> {
 		const protectedKeys = new Set<string>();
 		for (const [entryId, running] of this.running) {
 			if (runtime.hasBranchEntry(entryId)) protectedKeys.add(running.key);
@@ -258,42 +198,30 @@ export class PeerReviewController {
 		for (const held of this.unpublished.values()) {
 			if (runtime.hasBranchEntry(held.pendingEntryId)) protectedKeys.add(held.receipt.key);
 		}
-		return runtime.journal.record(receipt, protectedKeys);
+		return protectedKeys;
 	}
 
-	private adoptLegacyVerification(reviews: readonly PeerReviewReceipt[], scope?: PeerReviewScope): void {
-		this.deps.adoptLegacyVerification?.(
-			reviews
-				.filter(
-					(review) =>
-						(!scope || sameObjective(review.scope, scope)) &&
-						review.outcome === "reviewed" &&
-						review.stage !== "plan" &&
-						!review.attemptDisposition &&
-						!review.acknowledgement &&
-						!review.settled,
-				)
-				.map((review) => ({
-					reportId: peerReportId(review.key),
-					entries: peerReportObligationGroups(
-						review.findings,
-						review.limitations,
-						review.stage,
-						review.key,
-					).flatMap((group) => group.reasons.map((reason) => ({ source: group.source, reason }))),
-				})),
-		);
+	private recordReceipt(
+		runtime: PeerRuntime,
+		receipt: PeerReviewReceipt,
+		open?: ReadonlyMap<string, string>,
+		protectedIds = this.protectedReviewIds(runtime),
+	): string {
+		return runtime.journal.record(receipt, protectedIds, open);
+	}
+
+	get verification(): PeerVerification | undefined {
+		const runtime = this.deps.runtime;
+		return runtime?.isSystemOneEnabled() ? runtime.getVerification() : undefined;
 	}
 
 	/** A durable report owns its marker until registration is acknowledged or its receipt is evicted. */
-	private reconcileVerification(runtime: NonNullable<PeerReviewDependencies["runtime"]>): void {
+	private reconcileVerification(runtime: PeerRuntime): PeerVerification | undefined {
 		if (!runtime.isSystemOneEnabled()) return;
-		const reviews = runtime.journal.read();
-		this.adoptLegacyVerification(reviews);
-		this.deps.reconcileVerification(
-			reviews.filter(pendingVerification).map((review) => peerReportId(review.key)),
-			reviews.filter((review) => review.outcome !== "reviewed").map((review) => peerReportId(review.key)),
-		);
+		const verification = this.verification;
+		if (!verification) throw new Error("System One verification is unavailable.");
+		reconcilePeerReports(verification, runtime.journal.read());
+		return verification;
 	}
 
 	private eligible(lead: LeadSnapshot, selectedRef?: string): { model: Model<Api>; option: PeerOption }[] {
@@ -441,6 +369,23 @@ export class PeerReviewController {
 		};
 	}
 
+	private pendingDeliveries(reviews: readonly PeerReviewReceipt[]) {
+		const runtime = this.deps.runtime;
+		if (!runtime?.isSystemOneEnabled()) return [];
+		const open = this.verification?.openPeerReports();
+		return reviews.filter((review) => {
+			const held = review.outcome === "pending" && this.retainedOnBranch(review.key, runtime);
+			return held ? requiresVerification(review.stage, held.result.review) : deliveryNeedsAttention(review, open);
+		});
+	}
+
+	pendingForOpening(openingEntryId: string): readonly string[] {
+		const runtime = this.deps.runtime;
+		if (!runtime?.isSystemOneEnabled()) return [];
+		const owned = runtime.journal.read().filter((review) => review.openingEntryId === openingEntryId);
+		return owned.length ? this.pendingDeliveries(owned).map((review) => review.key) : [];
+	}
+
 	status() {
 		const { revision: _revision, ...configuration } = this.deps.getAdvisorSettings();
 		const runtime = this.deps.runtime;
@@ -448,46 +393,80 @@ export class PeerReviewController {
 		const retainedReviews = reviews.flatMap((record) => {
 			const held = runtime ? this.retainedOnBranch(record.key, runtime) : undefined;
 			return held && sha256Json(held.receipt.scope) === sha256Json(record.scope)
-				? [{ reviewKey: record.key, review: held.result.review }]
+				? [{ reviewId: record.key, review: held.result.review }]
 				: [];
 		});
+		const pendingReviewIds = this.pendingDeliveries(reviews).map((review) => review.key);
 		return {
 			status: "advisor" as const,
 			configuration,
-			reviews,
+			pendingReviewIds,
+			// The journal's private key field is masked as credential content in tool results.
+			reviews: reviews.map(({ key, ...review }) => ({
+				reviewId: key,
+				...review,
+				...(pendingVerification(review) && runtime?.isSystemOneEnabled()
+					? { nextAction: "Fix the registration failure and use peer recover_result with this reviewId." }
+					: {}),
+				...(review.stage === "delivery" && review.outcome === "reviewed" && runtime?.isSystemOneEnabled()
+					? { settled: !pendingReviewIds.includes(key) }
+					: {}),
+			})),
 			capacity: { active: this.running.size, retained: this.unpublished.size, maximum: 32 },
 			...(retainedReviews.length ? { retainedReviews } : {}),
 		};
 	}
 
-	/** Publish an already-paid retained review in its owning branch without another provider request. */
-	async recoverResult(reviewKey: string, reason: string, signal?: AbortSignal): Promise<PeerReviewResult> {
+	/** Retry either interrupted publication step without another provider call. */
+	async recoverResult(reviewId: string, reason: string, signal?: AbortSignal) {
 		const runtime = this.deps.runtime;
-		if (!runtime?.isRoot()) return { status: "unavailable", reason: "Only the root may recover a peer result." };
-		const held = this.retainedOnBranch(reviewKey, runtime);
-		if (!held)
-			return {
-				status: "unavailable",
-				reason: "No retained peer result exists on this branch for that review key.",
-			};
+		if (!runtime?.isRoot())
+			return { status: "unavailable" as const, reason: "Only the root may recover a peer result." };
 		if (!reason.trim() || reason.length > 4000)
-			return { status: "unavailable", reason: "Recovery requires a bounded reason." };
-		if (this.runningOnBranch(reviewKey, runtime))
-			return { status: "unavailable", reason: "This peer attempt is still active." };
-		const operationCwd = held.operationCwd ?? held.receipt.operationCwd;
+			return { status: "unavailable" as const, reason: "Recovery requires a bounded reason." };
+		if (this.runningOnBranch(reviewId, runtime))
+			return { status: "unavailable" as const, reason: "This peer attempt is still active." };
+		const held = this.retainedOnBranch(reviewId, runtime);
+		if (held) return this.recoverRetained(runtime, held, reason, signal);
+		try {
+			return await this.withCurrentRecord(runtime, reviewId, "recovery", signal, (record) => {
+				if (!pendingVerification(record))
+					throw new Error("No retained result or pending registration exists for this review ID.");
+				const verification = this.reconcileVerification(runtime);
+				if (!verification) throw new Error("System One verification is unavailable.");
+				this.registerVerification(runtime, verification, { ...record, recoveryNote: reason.trim() });
+				return {
+					status: "verification_registered" as const,
+					reviewId,
+					validation: "peer_review_only" as const,
+					leadMustResolve: true,
+				};
+			});
+		} catch (error) {
+			return {
+				status: "unavailable" as const,
+				reviewId,
+				reason: error instanceof Error ? error.message : String(error),
+			};
+		}
+	}
+
+	private async recoverRetained(runtime: PeerRuntime, held: RetainedPeerReview, reason: string, signal?: AbortSignal) {
+		const reviewId = held.receipt.key;
+		const operationCwd = held.receipt.operationCwd;
 		const recovery = (async (): Promise<PeerReviewResult> => {
 			try {
 				const context = await runtime.captureContext(signal, {
 					skipDeliveryFingerprint: held.receipt.stage === "plan",
 					...(operationCwd !== undefined ? { operationCwd } : {}),
 				});
-				const receipt = runtime.journal.read().find((item) => item.key === reviewKey);
+				const receipt = runtime.journal.read().find((item) => item.key === reviewId);
 				if (
 					!receipt ||
 					receipt.attemptDisposition ||
 					!runtime.hasBranchEntry(held.pendingEntryId) ||
 					sha256Json(receipt.scope) !== sha256Json(held.receipt.scope) ||
-					!sameObjective(context.scope, held.receipt.scope)
+					!mayRecoverReview(held.receipt, context)
 				)
 					throw new Error("The retained review does not belong to the current root objective and branch.");
 				await context.assertCurrent();
@@ -495,18 +474,18 @@ export class PeerReviewController {
 				this.unchangedReviews(runtime.journal, receipt, changed);
 				if (!runtime.hasBranchEntry(held.pendingEntryId)) throw new Error(changed);
 				return this.publishResult(
-					reviewKey,
+					reviewId,
 					{ ...receipt, recoveryNote: reason.trim() },
 					held.result,
 					runtime,
 					held.pendingEntryId,
-					held.staleReason,
-					operationCwd,
+					held.staleReason ??
+						(!sameObjective(held.receipt.scope, context.scope) ? "The original objective changed." : undefined),
 				);
 			} catch (error) {
 				return {
 					status: "unavailable",
-					reviewKey,
+					reviewId,
 					reason:
 						`The retained review could not be recovered: ${error instanceof Error ? error.message : String(error)}`.slice(
 							0,
@@ -515,7 +494,7 @@ export class PeerReviewController {
 				};
 			}
 		})();
-		this.running.set(held.pendingEntryId, { key: reviewKey, promise: recovery });
+		this.running.set(held.pendingEntryId, { key: reviewId, promise: recovery });
 		try {
 			return await recovery;
 		} finally {
@@ -523,18 +502,29 @@ export class PeerReviewController {
 		}
 	}
 
-	private async captureRecordContext(
-		runtime: NonNullable<PeerReviewDependencies["runtime"]>,
-		reviewKey: string,
-		signal?: AbortSignal,
-	) {
-		const record = runtime.journal.read().find((item) => item.key === reviewKey);
-		const operationCwd = record?.operationCwd ?? this.operationCwds.get(reviewKey);
+	/** The mutation runs synchronously after the branch, candidate and receipt have all been rechecked. */
+	private async withCurrentRecord<T>(
+		runtime: PeerRuntime,
+		reviewId: string,
+		operation: "recovery" | "disposition" | "acknowledgement",
+		signal: AbortSignal | undefined,
+		apply: (record: PeerReviewReceipt, scope: PeerReviewScope, reviews: readonly PeerReviewReceipt[]) => T,
+	): Promise<T> {
+		const record = runtime.journal.read().find((item) => item.key === reviewId);
+		const missing = "No peer report matches this ID on the active branch and objective.";
+		if (!record) throw new Error(missing);
+		const operationCwd =
+			record.operationCwd ??
+			(record.stage === "delivery" ? this.verification?.openPeerReports().get(reviewId) : undefined);
 		const context = await runtime.captureContext(signal, {
-			skipDeliveryFingerprint: record?.stage === "plan",
+			skipDeliveryFingerprint: record.stage === "plan",
 			...(operationCwd !== undefined ? { operationCwd } : {}),
 		});
-		return { record, context };
+		if (operation === "recovery" ? !mayRecoverReview(record, context) : !sameObjective(record.scope, context.scope))
+			throw new Error(missing);
+		await context.assertCurrent();
+		const reviews = this.unchangedReviews(runtime.journal, record, `Peer report changed during ${operation}.`);
+		return apply(record, context.scope, reviews);
 	}
 
 	private unchangedReviews(journal: PeerReviewJournal, record: PeerReviewReceipt, message: string) {
@@ -545,60 +535,59 @@ export class PeerReviewController {
 	}
 
 	/** Frees only a failed attempt's capacity; its outcome never becomes a completed review. */
-	async disposeAttempt(reviewKey: string, reason: string, signal?: AbortSignal) {
+	async disposeAttempt(reviewId: string, reason: string, signal?: AbortSignal) {
 		const runtime = this.deps.runtime;
 		if (!runtime?.isRoot()) throw new Error("Only the root may dispose a peer attempt.");
 		if (!reason.trim() || reason.length > 4000) throw new Error("Attempt disposition requires a bounded reason.");
-		const { record, context } = await this.captureRecordContext(runtime, reviewKey, signal);
-		if (!record || record.outcome === "reviewed" || record.findings.length > 0 || record.limitations.length > 0)
-			throw new Error("Only pending or unavailable attempts without reviewed findings can be disposed.");
-		if (!sameObjective(record.scope, context.scope))
-			throw new Error("Peer attempt belongs to another root objective.");
-		await context.assertCurrent();
-		if (this.retainedOnBranch(reviewKey, runtime))
-			throw new Error("This attempt has a retained review. Fix storage and recover it without another model call.");
-		if (this.runningOnBranch(reviewKey, runtime)) throw new Error("An active peer attempt cannot be disposed.");
-		this.unchangedReviews(runtime.journal, record, "Peer attempt changed during disposition.");
-		this.recordReceipt(runtime, {
-			...record,
-			settled: true,
-			attemptDisposition: reason,
-			disposedCandidateId: context.scope.candidateId,
+		return this.withCurrentRecord(runtime, reviewId, "disposition", signal, (record, scope) => {
+			if (record.outcome === "reviewed" || record.findings.length > 0 || record.limitations.length > 0)
+				throw new Error("Only pending or unavailable attempts without reviewed findings can be disposed.");
+			if (this.retainedOnBranch(reviewId, runtime))
+				throw new Error(
+					"This attempt has a retained review. Fix storage and recover it without another model call.",
+				);
+			if (this.runningOnBranch(reviewId, runtime)) throw new Error("An active peer attempt cannot be disposed.");
+			this.recordReceipt(runtime, {
+				...record,
+				settled: true,
+				attemptDisposition: reason,
+				disposedCandidateId: scope.candidateId,
+			});
+			return {
+				status: "attempt_disposed" as const,
+				validation: "no_review_validation" as const,
+				reviewId,
+				outcome: record.outcome,
+			};
 		});
-		return {
-			status: "attempt_disposed" as const,
-			validation: "no_review_validation" as const,
-			reviewKey,
-			outcome: record.outcome,
-		};
 	}
 
-	async acknowledge(
-		reviewKey: string,
-		evidence: string,
-	): Promise<{ status: "acknowledged"; validation: "root_decision_only" }> {
+	async acknowledge(reviewId: string, evidence: string, signal?: AbortSignal) {
 		const runtime = this.deps.runtime;
 		if (!runtime?.isRoot()) throw new Error("Only the root may disposition peer findings.");
 		if (!evidence.trim() || evidence.length > 4000)
 			throw new Error("Root disposition requires bounded concrete evidence.");
-		const { record, context } = await this.captureRecordContext(runtime, reviewKey);
-		if (record && record.outcome === "reviewed" && sameObjective(record.scope, context.scope)) {
-			await context.assertCurrent();
-			const reviews = this.unchangedReviews(runtime.journal, record, "Peer report changed during acknowledgement.");
-			if (runtime.isSystemOneEnabled()) this.adoptLegacyVerification(reviews, context.scope);
+		return this.withCurrentRecord(runtime, reviewId, "acknowledgement", signal, (record, scope, reviews) => {
+			if (record.outcome !== "reviewed") throw new Error("Only a reviewed report can be acknowledged.");
+			const verification = this.verification;
+			if (runtime.isSystemOneEnabled() && !verification) throw new Error("System One verification is unavailable.");
+			if (verification) adoptLegacyVerification(verification, reviews, scope);
+			// Persist the decision first. No await may switch branches between the decision and its lane closure.
 			this.recordReceipt(runtime, {
 				...record,
 				acknowledgement: evidence,
-				acknowledgedCandidateId: context.scope.candidateId,
+				acknowledgedCandidateId: scope.candidateId,
 				settled: true,
 			});
-			try {
-				this.deps.releaseVerification(peerReportId(reviewKey));
-			} catch {
-				// Best-effort release when verification report registration was already released.
-			}
-		} else throw new Error("No reviewed peer report matches this key on the active branch and objective.");
-		return { status: "acknowledged", validation: "root_decision_only" };
+			const closed = verification?.acknowledgePeerFindings(reviewId, evidence) ?? [];
+			verification?.releaseReport(peerReportId(reviewId));
+			return {
+				status: "acknowledged" as const,
+				validation: "root_decision_only" as const,
+				reviewId,
+				closedObligationIds: closed.map((item) => item.id),
+			};
+		});
 	}
 
 	/** Consumes root review evidence; it never launches a peer or manufactures approval. */
@@ -620,7 +609,10 @@ export class PeerReviewController {
 			return refused("Obtain a root peer delivery review of this exact objective and source revision.");
 		const objectiveReviews = runtime.journal.read().filter((item) => sameObjective(item.scope, context.scope));
 		const scopeDigest = sha256Json(context.scope);
-		const current = objectiveReviews.filter((item) => sha256Json(item.scope) === scopeDigest);
+		const onCandidate = (item: PeerReviewReceipt) =>
+			sha256Json(item.scope) === scopeDigest &&
+			(!item.operationCwd || sameReviewCheckout(item.operationCwd, context.operationCwd));
+		const current = objectiveReviews.filter(onCandidate);
 		if (objectiveReviews.some((review) => this.retainedOnBranch(review.key, runtime)))
 			return refused("Recover the retained peer result before completing this objective.");
 		const record = [...current]
@@ -637,7 +629,8 @@ export class PeerReviewController {
 			return refused(
 				"Use peer review with stage delivery, complete current evidence and the root's selected peer; incomplete review remains owed.",
 			);
-		if (runtime.isSystemOneEnabled() && runtime.openVerificationCount() !== undefined) {
+		const verification = this.verification;
+		if (verification) {
 			try {
 				this.reconcileVerification(runtime);
 			} catch (error) {
@@ -647,11 +640,11 @@ export class PeerReviewController {
 			}
 			for (const review of objectiveReviews) {
 				try {
-					if (pendingVerification(review)) this.registerVerification(runtime, review);
+					if (pendingVerification(review)) this.registerVerification(runtime, verification, review);
 					// Reconciliation removed recorded markers. The journal also accepts arbitrary keys,
 					// which still need the coordinator's ID validation when they aren't generated digests.
 					else if (review.verificationRecorded && !isSha256Hex(review.key))
-						this.deps.releaseVerification(peerReportId(review.key));
+						verification.releaseReport(peerReportId(review.key));
 				} catch (error) {
 					const reason = review.verificationRecorded
 						? "Peer verification registration cleanup failed"
@@ -665,7 +658,7 @@ export class PeerReviewController {
 		if (
 			current.some((review) => review.outcome === "pending" && !review.attemptDisposition) ||
 			(runtime.isSystemOneEnabled()
-				? runtime.openVerificationCount() !== 0
+				? this.verification?.status().obligations.length !== 0
 				: objectiveReviews.some(
 						(review) =>
 							review.outcome === "reviewed" &&
@@ -686,14 +679,14 @@ export class PeerReviewController {
 		const latest = runtime.journal.read();
 		if (
 			sha256Json(latest) !== journalIdentity ||
-			(runtime.isSystemOneEnabled() && runtime.openVerificationCount() !== 0)
+			(runtime.isSystemOneEnabled() && this.verification?.status().obligations.length !== 0)
 		)
 			return refused(
 				"Peer results or verification obligations changed during completion; inspect current reviews and recheck.",
 			);
 		if (runtime.isSystemOneEnabled()) {
 			for (const review of latest) {
-				if (review.outcome === "reviewed" && !review.settled && sha256Json(review.scope) === scopeDigest)
+				if (review.outcome === "reviewed" && !review.settled && onCandidate(review))
 					this.recordReceipt(runtime, { ...review, settled: true });
 			}
 		}
@@ -711,6 +704,7 @@ export class PeerReviewController {
 		if (!Value.Check(peerReviewRequestSchema, request))
 			return { status: "unavailable", reason: "Invalid or oversized peer review request" };
 		const requested = structuredClone(request);
+		const openingEntryId = requested.stage === "delivery" ? runtime.getOrdinaryOpeningEntryId?.() : undefined;
 		const settings = { ...this.deps.getAdvisorSettings() };
 		const admission = this.bindRequest(requested, settings);
 		if (!admission.ok) return { status: "unavailable", reason: admission.reason };
@@ -731,6 +725,11 @@ export class PeerReviewController {
 			? await runtime.captureContext(signal, captureOpts)
 			: await runtime.captureContext(signal);
 		await context.assertCurrent();
+		if (requested.stage === "delivery") {
+			if (openingEntryId !== runtime.getOrdinaryOpeningEntryId?.())
+				return { status: "unavailable", reason: "The owning request changed while preparing the delivery review." };
+			operationCwd = context.operationCwd ?? operationCwd;
+		}
 		try {
 			this.assertAdvisorSettings(settings);
 		} catch (error) {
@@ -747,7 +746,7 @@ export class PeerReviewController {
 		const leadIdentity = JSON.stringify(currentAdmission.lead);
 		const modelIdentity = JSON.stringify(currentAdmission.model);
 		const { recover: _recover, cwd: _cwd, scope: _scope, ...content } = bound;
-		const key = sha256Json({
+		const contentId = sha256Json({
 			content,
 			scope: context.scope,
 			lead: currentAdmission.lead,
@@ -755,11 +754,11 @@ export class PeerReviewController {
 				? { advisor: { model: settings.model, thinkingLevel: settings.thinkingLevel } }
 				: {}),
 		});
-		if (operationCwd !== undefined) {
-			this.operationCwds.set(key, operationCwd);
-			while (this.operationCwds.size > 64) this.operationCwds.delete(this.operationCwds.keys().next().value!);
-		}
 		const reviews = runtime.journal.read();
+		const key =
+			bound.stage === "delivery"
+				? deliveryReviewId(reviews, contentId, operationCwd, captureOpts.operationCwd === undefined)
+				: contentId;
 		const reviewLoop = summarizePeerReviewLoop(reviews, context.scope, bound.stage, bound.newlyModifiedFiles);
 		const prior = reviews.find((record) => record.key === key);
 		const running = this.runningOnBranch(key, runtime);
@@ -777,13 +776,18 @@ export class PeerReviewController {
 			if (!bound.recover)
 				return {
 					status: "unavailable",
-					reviewKey: key,
+					reviewId: key,
 					replayed: true,
 					reason:
 						"A completed review is retained in memory because its receipt could not be saved. Fix storage and use peer recover_result without another model call.",
 					retainedReview: unpublished.result.review,
 				};
-			return this.recoverResult(key, "Recover the retained peer result after fixing storage.", signal);
+			return this.recoverRetained(
+				runtime,
+				unpublished,
+				"Recover the retained peer result after fixing storage.",
+				signal,
+			);
 		}
 		if (prior && !(bound.recover && prior.outcome !== "reviewed")) {
 			await context.assertCurrent();
@@ -794,7 +798,7 @@ export class PeerReviewController {
 				? { ...cached, usage: undefined, replayed: true }
 				: {
 						status: "unavailable",
-						reviewKey: key,
+						reviewId: key,
 						replayed: true,
 						reason: `Peer ${prior.outcome} receipt retained: ${prior.summary}. Inspect peer status. Recover only an unavailable review after addressing its cause; changed evidence needs a new review.`,
 					};
@@ -804,9 +808,15 @@ export class PeerReviewController {
 				status: "unavailable",
 				reason: "Peer capacity is occupied by active or unsaved reviews; recover them first.",
 			};
+		const protectedIds = this.protectedReviewIds(runtime);
+		let open: ReadonlyMap<string, string> | undefined;
 		try {
 			// Reconcile before reserving a key, so an evicted report cannot be mistaken for this new attempt.
-			this.reconcileVerification(runtime);
+			open = this.reconcileVerification(runtime)?.openPeerReports();
+			if (bound.stage === "delivery") {
+				const blocker = deliveryBlocker(reviews, context.scope, operationCwd, key, protectedIds, open);
+				if (blocker) return { status: "unavailable", ...blocker };
+			}
 		} catch (error) {
 			return {
 				status: "unavailable",
@@ -816,6 +826,7 @@ export class PeerReviewController {
 		const pending: PeerReviewReceipt = {
 			key,
 			scope: context.scope,
+			...(openingEntryId ? { openingEntryId } : {}),
 			stage: bound.stage,
 			outcome: "pending",
 			...(operationCwd !== undefined ? { operationCwd } : {}),
@@ -825,7 +836,7 @@ export class PeerReviewController {
 			limitations: [],
 			findings: [],
 		};
-		const pendingEntryId = this.recordReceipt(runtime, pending);
+		const pendingEntryId = this.recordReceipt(runtime, pending, open, protectedIds);
 		const settingsAbort = new AbortController();
 		const unsubscribe = this.deps.subscribeAdvisorSettings(() => {
 			if (this.deps.getAdvisorSettings().revision !== settings.revision)
@@ -846,12 +857,11 @@ export class PeerReviewController {
 					receipt: pending,
 					result: { ...paidReviewed, usage: undefined },
 					staleReason: reason,
-					...(operationCwd !== undefined ? { operationCwd } : {}),
 				});
 			}
 			return {
 				status: "unavailable",
-				reviewKey: key,
+				reviewId: key,
 				reason,
 				...(paidReviewed ? { retainedReview: paidReviewed.review } : {}),
 				...usageFields(result),
@@ -875,8 +885,7 @@ export class PeerReviewController {
 			}
 			const failure = this.currentReviewFailure(requested, bound, settings, leadIdentity, modelIdentity);
 			if (failure) {
-				if (paidReviewed)
-					return this.publishResult(key, pending, paidReviewed, runtime, pendingEntryId, failure, operationCwd);
+				if (paidReviewed) return this.publishResult(key, pending, paidReviewed, runtime, pendingEntryId, failure);
 				try {
 					this.recordReceipt(runtime, { ...pending, outcome: "unavailable", summary: failure.slice(0, 2000) });
 				} catch (error) {
@@ -893,7 +902,7 @@ export class PeerReviewController {
 			if (result.status === "unavailable" && paidReviewed) {
 				return retainUnavailable(result.reason, result, paidReviewed);
 			}
-			return this.publishResult(key, pending, result, runtime, pendingEntryId, undefined, operationCwd);
+			return this.publishResult(key, pending, result, runtime, pendingEntryId);
 		};
 		void execute().then(reservation.resolve, reservation.reject);
 		try {
@@ -909,19 +918,16 @@ export class PeerReviewController {
 
 	/** A failed receipt write must leave the registration marker in place for replay. */
 	private registerVerification(
-		runtime: NonNullable<PeerReviewDependencies["runtime"]>,
+		runtime: PeerRuntime,
+		verification: PeerVerification,
 		receipt: PeerReviewReceipt,
 	): void {
 		const { key, stage, findings, limitations } = receipt;
 		const reportId = peerReportId(key);
-		if (requiresVerification(stage, receipt)) {
-			const evidenceGaps = buildPeerEvidenceGaps(limitations, stage, key);
-			const cwd = receipt.operationCwd ?? this.operationCwds.get(key);
-			if (cwd !== undefined) this.deps.requestVerification(reportId, findings, evidenceGaps, cwd);
-			else this.deps.requestVerification(reportId, findings, evidenceGaps);
-		}
+		const groups = peerReportObligationGroups(findings, limitations, stage, key);
+		verification.requireReport(reportId, groups, receipt.operationCwd);
 		this.recordReceipt(runtime, { ...receipt, verificationRecorded: true });
-		this.deps.releaseVerification(reportId);
+		verification.releaseReport(reportId);
 	}
 
 	/** Persist the complete report before attempting semantic obligation publication. */
@@ -929,18 +935,15 @@ export class PeerReviewController {
 		key: string,
 		pending: PeerReviewReceipt,
 		result: PeerReviewResult,
-		runtime: NonNullable<PeerReviewDependencies["runtime"]>,
+		runtime: PeerRuntime,
 		pendingEntryId: string,
 		staleReason?: string,
-		operationCwd?: string,
 	): PeerReviewResult {
 		const reviewed = result.status === "reviewed" ? result : undefined;
 		const hasVerificationObligations =
 			reviewed !== undefined && requiresVerification(reviewed.stage, reviewed.review);
-		const resolvedCwd = operationCwd ?? pending.operationCwd ?? this.operationCwds.get(key);
 		const receipt: PeerReviewReceipt = {
 			...pending,
-			...(resolvedCwd !== undefined ? { operationCwd: resolvedCwd } : {}),
 			outcome: result.status,
 			summary: result.status === "reviewed" ? result.review.summary : result.reason,
 			...(reviewed
@@ -963,7 +966,6 @@ export class PeerReviewController {
 					receipt: pending,
 					result: { ...reviewed, usage: undefined },
 					staleReason,
-					...(resolvedCwd !== undefined ? { operationCwd: resolvedCwd } : {}),
 				});
 			const cause = error instanceof Error ? error.message : String(error);
 			const recovery = reviewed
@@ -971,7 +973,7 @@ export class PeerReviewController {
 				: "Fix storage and inspect the attempt before retrying.";
 			return {
 				status: "unavailable",
-				reviewKey: key,
+				reviewId: key,
 				reason: `Peer receipt could not be saved: ${cause}. ${recovery}`.slice(0, 1000),
 				...(reviewed ? { retainedReview: reviewed.review } : {}),
 				...usageFields(result),
@@ -980,13 +982,11 @@ export class PeerReviewController {
 		this.unpublished.delete(pendingEntryId);
 		if (result.status === "reviewed" && hasVerificationObligations && runtime.isSystemOneEnabled()) {
 			try {
-				if (runtime.openVerificationCount() === undefined)
-					throw new Error("System One verification is unavailable.");
-				this.reconcileVerification(runtime);
-				this.registerVerification(runtime, receipt);
+				const verification = this.reconcileVerification(runtime);
+				if (verification) this.registerVerification(runtime, verification, receipt);
 			} catch (error) {
 				const cause = error instanceof Error ? error.message : String(error);
-				const warning = `The review is saved, but verification registration or cleanup needs attention: ${cause}. Inspect the findings and recheck completion after resolving the cause.`;
+				const warning = `The review is saved, but verification registration or cleanup needs attention: ${cause}. Fix the cause, inspect peer status, then use peer recover_result for any pending registration.`;
 				result = { ...result, verificationWarning: warning.slice(0, 1000) };
 			}
 		}
@@ -998,12 +998,12 @@ export class PeerReviewController {
 			staleNote && result.status === "reviewed"
 				? {
 						status: "unavailable",
-						reviewKey: key,
+						reviewId: key,
 						reason: staleNote.slice(0, 1000),
 						retainedReview: result.review,
 						...usageFields(result),
 					}
-				: { ...result, reviewKey: key };
+				: { ...result, reviewId: key };
 		this.results.set(receiptEntryId, { key, result: { ...recorded, usage: undefined } });
 		while (this.results.size > 32) this.results.delete(this.results.keys().next().value!);
 		return recorded;

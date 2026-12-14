@@ -571,6 +571,109 @@ describe("ordinary work stop", () => {
 });
 
 describe("ordinary stop canonical host evidence", () => {
+	it.each([
+		"resolved",
+		"still-open",
+		"round-cap",
+		"answer-only",
+		"unavailable",
+		"unreadable",
+		"interrupted",
+		"steered",
+	] as const)("hands the request's pending peer reports to its lead once (%s)", async (scenario) => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-ordinary-peer-"));
+		const ledger = new DecisionLedgerStore({ databasePath: join(dir, "decisions.sqlite") });
+		try {
+			const manager = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+			const reviewId = "a".repeat(64);
+			let outstanding = true;
+			const peerFollowUp = vi.fn((openingEntryId: string) => {
+				if (scenario === "unreadable") throw new Error("journal unavailable");
+				if (openingEntryId === entryId && outstanding)
+					return { reviewIds: [reviewId], available: scenario !== "unavailable" };
+			});
+			const work = new OrdinaryWorkController({
+				getSessionManager: () => manager,
+				getStore: () => ledger.ordinaryWork,
+				isEnabled: () => true,
+				peerFollowUp,
+			});
+			const id = "prompt:peer-findings" as OwnerInputId;
+			const owner = { role: "user" as const, content: "Review this change.", timestamp: 1 };
+			stampOwnerInput(owner, id);
+			const entryId = manager.appendMessage(owner);
+			const opening = work.noteOwnerInput({ id, message: owner, entryId })!;
+			expect(work.activeOpeningEntryId()).toBe(entryId);
+			const answer: AssistantMessage = {
+				role: "assistant",
+				api: "openai-completions",
+				provider: "fixture",
+				model: "fixture",
+				content: [{ type: "text", text: "I reviewed the change." }],
+				stopReason: "stop",
+				usage: createEmptyUsage(),
+				timestamp: 2,
+			};
+			manager.appendMessage(answer);
+			if (scenario === "answer-only") work.reserveContinuation(work.beginReview(opening)!, "answer_only");
+			if (scenario === "interrupted")
+				work.checkpoint(opening, { status: "unverified", reason: "process_interrupted" });
+			const decideOrdinaryWorkStop = vi.fn(async () => "fulfilled" as const);
+			const warn = vi.fn();
+			const stop = () =>
+				reviewOrdinaryWork(
+					work,
+					{ decideOrdinaryWorkStop },
+					{
+						expected: work.current()!,
+						signal,
+						warn,
+						mayDispatch: () => scenario !== "steered",
+						atRoundCap: scenario === "round-cap",
+					},
+				);
+			const followUp = await stop();
+			expect(decideOrdinaryWorkStop).not.toHaveBeenCalled();
+			if (scenario === "steered") {
+				expect(followUp).toBeUndefined();
+				expect(peerFollowUp).not.toHaveBeenCalled();
+				expect(work.current()).toEqual(opening);
+				return;
+			}
+			expect(peerFollowUp).toHaveBeenCalledWith(entryId);
+			if (scenario === "resolved" || scenario === "still-open") {
+				if (followUp?.role !== "custom") throw new Error("Expected a peer follow-up");
+				expect(followUp.content).toContain("peer resolve");
+				expect(followUp.content).toContain("root_decision_only");
+				expect(followUp.details).toMatchObject({ openingEntryId: entryId, peerReviewIds: [reviewId] });
+				expect(() => assertOrdinaryDispatch(followUp, work.current())).not.toThrow();
+				manager.appendCustomMessageEntry(followUp.customType, followUp.content, false, followUp.details);
+				expect(await stop()).toBeUndefined();
+				expect(work.current()?.continuationCount).toBe(1);
+				manager.appendMessage({ ...answer, timestamp: 3 });
+				outstanding = scenario !== "resolved";
+				expect(await stop()).toBeUndefined();
+				if (!outstanding) {
+					expect(decideOrdinaryWorkStop).toHaveBeenCalledOnce();
+					expect(work.current()).toMatchObject({ status: "fulfilled", continuationCount: 1 });
+					expect(warn).not.toHaveBeenCalled();
+					return;
+				}
+			} else expect(followUp).toBeUndefined();
+			expect(decideOrdinaryWorkStop).not.toHaveBeenCalled();
+			expect(warn).toHaveBeenCalledOnce();
+			expect(work.current()).toMatchObject({
+				status: "unverified",
+				reason: scenario === "unreadable" ? "peer_review_unavailable" : "peer_findings_pending",
+				continuationCount: scenario === "still-open" || scenario === "answer-only" ? 1 : 0,
+			});
+			expect(work.recover()).toBeUndefined();
+		} finally {
+			ledger.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["complete", "prefix", "legacy"] as const)("exposes quote authority from a %s owner source", (kind) => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-ordinary-owner-proof-"));
 		const ledger = new DecisionLedgerStore({ databasePath: join(dir, "decisions.sqlite") });

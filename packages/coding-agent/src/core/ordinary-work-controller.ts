@@ -90,6 +90,7 @@ interface OrdinaryWorkControllerDeps {
 	now?: () => number;
 	/** The durable task runtime, when this session has loaded one; the source of the launched-work fact. */
 	getTaskRuntimeSnapshot?(): TaskRuntimeProjection | undefined;
+	peerFollowUp?(openingEntryId: string): { reviewIds: readonly string[]; available: boolean } | undefined;
 	/** The session's timers: the `ordinary-work` clock stamps records and arms the wait alarm. */
 	timers?: TimerSource;
 	/** A request's wait on the work it launched ran out: review it now (`ordinary-work-wait.ts`). */
@@ -141,6 +142,20 @@ export class OrdinaryWorkController {
 			this.noteUnavailable();
 			return undefined;
 		}
+	}
+
+	private ownsOpening(request: OrdinaryWorkRecord): boolean {
+		return (request.status === "active" && request.leaseId === this.lease.id) || awaitsLaunchedWork(request);
+	}
+
+	activeOpeningEntryId(): string | undefined {
+		if (this.deps.ownershipGoalId?.()) return;
+		const request = this.current();
+		return request && this.mayAcquire(request) && this.ownsOpening(request) ? request.openingEntryId : undefined;
+	}
+
+	peerFollowUp(request: OrdinaryWorkRecord) {
+		return this.deps.peerFollowUp?.(request.openingEntryId);
 	}
 
 	readStatus(
@@ -367,11 +382,8 @@ export class OrdinaryWorkController {
 		let record: OrdinaryWorkRecord | undefined;
 		// A follow-up joins the request still active, or waiting on work it launched (also once its automatic checks on that
 		// work ran out): that work stays in the request's scope, so its result settles the request the follow-up became part of.
-		const joins =
-			(current?.status === "active" && current.leaseId === this.lease.id) ||
-			(current !== undefined && awaitsLaunchedWork(current));
 		try {
-			if (current && joins)
+			if (current && this.ownsOpening(current))
 				record =
 					current.frontierEntryId === pending.entryId
 						? current

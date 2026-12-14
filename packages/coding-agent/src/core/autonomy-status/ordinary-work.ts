@@ -31,6 +31,8 @@ const REASONS = [
 	"goal_completed",
 	"goal_cancelled",
 	"worker_wait_exhausted",
+	"peer_findings_pending",
+	"peer_review_unavailable",
 	"system_bound",
 ] as const;
 export type OrdinaryWorkStatusReason = (typeof REASONS)[number];

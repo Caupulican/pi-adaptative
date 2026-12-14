@@ -11,7 +11,6 @@ import {
 	filterAdditionalVerificationScopes,
 	resolvePeerReviewOperationCwd,
 } from "../src/core/expert-routing/peer-review-context.ts";
-import { peerReportFindingGroups } from "../src/core/expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { TypeSafeEvidenceMaterializer } from "../src/core/review/typesafe-evidence-materializer.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -260,6 +259,30 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				evidence: "The comparison also mentions file:BinaryAnalysis/analyzer.py",
 			};
 			expect(resolvePeerReviewOperationCwd(fromWorkspace, root)).toBe(sessionRepo);
+			const fromChild = { ...fromWorkspace, cwd: siblingRepo, newlyModifiedFiles: ["analyzer.py"] };
+			for (const base of [root, sessionRepo])
+				expect(resolvePeerReviewOperationCwd(fromChild, base)).toBe(siblingRepo);
+			mkdirSync(join(siblingRepo, "lib"));
+			expect(resolvePeerReviewOperationCwd({ ...fromChild, newlyModifiedFiles: ["lib/deleted.py"] }, root)).toBe(
+				siblingRepo,
+			);
+			expect(
+				resolvePeerReviewOperationCwd({ ...fromChild, newlyModifiedFiles: [join(sessionRepo, "app.ts")] }, root),
+			).toBe(sessionRepo);
+			expect(() =>
+				resolvePeerReviewOperationCwd(
+					{ ...fromChild, newlyModifiedFiles: ["analyzer.py", "pi-adaptative/app.ts"] },
+					root,
+				),
+			).toThrow("one review per checkout");
+			writeFileSync(join(root, "analyzer.py"), "workspace copy");
+			expect(() => resolvePeerReviewOperationCwd(fromChild, root)).toThrow("ambiguous");
+			expect(
+				resolvePeerReviewOperationCwd(
+					{ ...fromChild, newlyModifiedFiles: [join(siblingRepo, "analyzer.py")] },
+					root,
+				),
+			).toBe(siblingRepo);
 			expect(
 				resolvePeerReviewOperationCwd({ ...fromWorkspace, cwd: ".", newlyModifiedFiles: ["app.ts"] }, sessionRepo),
 			).toBeUndefined();
@@ -359,17 +382,10 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 					stopReason: "stop",
 					messages: [],
 				}),
-				requestVerification: (reportId, findings, evidenceGaps, operationCwd) => {
-					const groups = peerReportFindingGroups(findings, evidenceGaps);
-					if (groups.length > 0) coordinator.requireReport(reportId, groups, operationCwd);
-				},
-				releaseVerification: (reportId) => coordinator.releaseReport(reportId),
-				reconcileVerification: (retained, inconsistent) =>
-					coordinator.reconcileReports("peer_review:", retained, inconsistent),
 				runtime: {
 					isRoot: () => true,
 					isSystemOneEnabled: () => true,
-					openVerificationCount: () => coordinator.status().obligations.length,
+					getVerification: () => coordinator,
 					getCwd: () => sessionRepo,
 					journal,
 					hasBranchEntry: (id) => manager.getBranch().some((entry) => entry.id === id),
@@ -388,7 +404,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				},
 			};
 			const controller = new PeerReviewController(deps);
-			const peerTool = createPeerReviewToolDefinition(controller, () => coordinator);
+			const peerTool = createPeerReviewToolDefinition(controller);
 			expect(peerTool.description).toContain("acknowledge");
 			expect(peerTool.description).toContain("resolve");
 
@@ -425,6 +441,18 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const obligations = coordinator.status().obligations;
 			expect(obligations).toHaveLength(1);
 			expect(obligations[0]?.scope).toBe(siblingRepo);
+			expect(controller.status().pendingReviewIds).toEqual([reviewed.reviewId]);
+			expect(
+				await controller.review({
+					stage: "delivery",
+					objective: "Recheck the sibling before acting on the finding",
+					artifact: "def analyze(): return 1",
+					evidence: "return 1",
+					cwd: siblingRepo,
+					newlyModifiedFiles: ["analyzer.py"],
+				}),
+			).toMatchObject({ status: "unavailable", reviewId: reviewed.reviewId });
+			expect(completion).toHaveBeenCalledTimes(1);
 
 			const output = { content: [], details: {} };
 			const run = (operation: Parameters<typeof coordinator.executeOperation>[0]) =>
@@ -525,6 +553,10 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				],
 			});
 			expect(resolved).toMatchObject({ status: "resolved", resolved: true });
+			expect(controller.status()).toMatchObject({
+				pendingReviewIds: [],
+				reviews: [{ reviewId: reviewed.reviewId, settled: true }],
+			});
 			expect(judge.mock.calls.at(-1)).toMatchObject([
 				{ obligation: { reason: obligations[0]!.reason }, disposition: "repaired" },
 				{
@@ -822,6 +854,12 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const capturedOperationCwds: Array<string | undefined> = [];
 			const requestedOperationCwds: Array<string | undefined> = [];
 			let failVerificationRegistration = true;
+			const requireReport = coordinator.requireReport.bind(coordinator);
+			vi.spyOn(coordinator, "requireReport").mockImplementation((reportId, groups, operationCwd) => {
+				requestedOperationCwds.push(operationCwd);
+				if (failVerificationRegistration) throw new Error("registration paused");
+				requireReport(reportId, groups, operationCwd);
+			});
 			let activeReport: {
 				verdict: "findings" | "no_findings" | "insufficient_evidence";
 				summary: string;
@@ -852,19 +890,10 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 					...(stopReason === "error" ? { errorMessage: "transient error" } : {}),
 					messages: [],
 				}),
-				requestVerification: (reportId, findings, evidenceGaps, operationCwd) => {
-					requestedOperationCwds.push(operationCwd);
-					if (failVerificationRegistration) throw new Error("registration paused");
-					const groups = peerReportFindingGroups(findings, evidenceGaps);
-					if (groups.length > 0) coordinator.requireReport(reportId, groups, operationCwd);
-				},
-				releaseVerification: (reportId) => coordinator.releaseReport(reportId),
-				reconcileVerification: (retained, inconsistent) =>
-					coordinator.reconcileReports("peer_review:", retained, inconsistent),
 				runtime: {
 					isRoot: () => true,
 					isSystemOneEnabled: () => true,
-					openVerificationCount: () => coordinator.status().obligations.length,
+					getVerification: () => coordinator,
 					getCwd: () => sessionRepo,
 					journal,
 					hasBranchEntry: (id) => manager.getBranch().some((entry) => entry.id === id),
@@ -896,7 +925,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				},
 			});
 
-			// Initial controller records a sibling-repo review while requestVerification fails (verificationRecorded stays false).
+			// Initial controller records a sibling-repo review while report registration fails (verificationRecorded stays false).
 			const initial = new PeerReviewController(makeDeps());
 			const initialResult = await initial.review({
 				stage: "delivery",
@@ -912,7 +941,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const reloaded = new PeerReviewController(makeDeps());
 			capturedOperationCwds.length = 0;
 			await expect(
-				reloaded.acknowledge(initialResult.reviewKey!, "Verified fix in siblingRepo"),
+				reloaded.acknowledge(initialResult.reviewId!, "Verified fix in siblingRepo"),
 			).resolves.toMatchObject({
 				status: "acknowledged",
 			});
@@ -931,7 +960,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const reloadedAfterFail = new PeerReviewController(makeDeps());
 			capturedOperationCwds.length = 0;
 			await expect(
-				reloadedAfterFail.disposeAttempt(failedAttempt.reviewKey!, "Retrying after transient error"),
+				reloadedAfterFail.disposeAttempt(failedAttempt.reviewId!, "Retrying after transient error"),
 			).resolves.toMatchObject({ status: "attempt_disposed" });
 			expect(capturedOperationCwds).toEqual([siblingRepo]);
 
