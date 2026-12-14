@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- `peer({action:"consult"})` asks the project reviewer to challenge the current approach. Pi sends a bounded, redacted excerpt of the active request and recent work. Add `question` to focus the critique. New calls incur provider usage.
+
 ### Fixed
 
 - The peer can use the lead model in a separate project conversation. Saved sessions reuse bounded reviewer history across restarts. `/peer status` shows the latest consultation and provider cache reads.

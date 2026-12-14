@@ -664,6 +664,7 @@ describe("Active-work empirical proactivity", () => {
 		expect(enforceProactiveAngleToolPolicy("peer", { action: "options" }, true)).toBeUndefined();
 		expect(enforceProactiveAngleToolPolicy("peer", { action: "obligations" }, true)).toBeUndefined();
 		expect(enforceProactiveAngleToolPolicy("peer", { action: "review" }, true)?.block).toBe(true);
+		expect(enforceProactiveAngleToolPolicy("peer", { action: "consult" }, true)?.block).toBe(true);
 		expect(enforceProactiveAngleToolPolicy("peer", { action: "acknowledge" }, true)?.block).toBe(true);
 		expect(enforceProactiveAngleToolPolicy("peer", { action: "resolve" }, true)?.block).toBe(true);
 		expect(enforceProactiveAngleToolPolicy("assign", { task: "sub" }, true)?.block).toBe(true);

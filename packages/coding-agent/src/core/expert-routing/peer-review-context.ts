@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
@@ -10,13 +10,46 @@ import {
 	resolveReviewPath,
 	safeRealpathSync,
 } from "../autonomy/path-scope.ts";
-import type { GoalState } from "../goals/goal-state.ts";
+import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import { captureRepoDeliveryFingerprint } from "../objective-execution/repo-delivery-fingerprint.ts";
+import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
 import { findCandidateRepository } from "../system-one/candidate-snapshot.ts";
 import { discoverWorkRepositoryAsync } from "../system-one/work-diff.ts";
 import { TASK_DIRECTORY_STATE_CUSTOM_TYPE } from "../tasks/session-task-directory-store.ts";
 import { restoreTaskDirectoryState } from "../tasks/task-directory-state.ts";
-import type { PeerReviewScope } from "./peer-review-journal.ts";
+import { resolveToCwd } from "../tools/path-utils.ts";
+import { type ConsultationExcerpt, captureConsultation } from "./peer-consultation.ts";
+import type { PeerConsultation } from "./peer-review-contract.ts";
+import { PeerReviewJournal, type PeerReviewScope } from "./peer-review-journal.ts";
+import type { PeerVerification } from "./peer-review-verification.ts";
+import { PeerSessionStore } from "./peer-session-store.ts";
+
+export interface PeerContextOptions {
+	skipDeliveryFingerprint?: boolean;
+	operationCwd?: string;
+	consultation?: PeerConsultation;
+}
+
+export interface PeerContextCapture {
+	scope: PeerReviewScope;
+	operationCwd?: string;
+	objective: unknown;
+	consultation?: ConsultationExcerpt;
+	guard?(): void;
+	assertCurrent(): Promise<void>;
+}
+
+export interface PeerRuntime {
+	isRoot(): boolean;
+	isSystemOneEnabled(): boolean;
+	getVerification(): PeerVerification | undefined;
+	getOrdinaryOpeningEntryId?(): string | undefined;
+	getCwd?(): string;
+	journal: PeerReviewJournal;
+	sessions: PeerSessionStore;
+	hasBranchEntry(entryId: string): boolean;
+	captureContext(signal?: AbortSignal, options?: PeerContextOptions): Promise<PeerContextCapture>;
+}
 
 interface ContextOwner {
 	getSessionManager(): SessionManager;
@@ -24,6 +57,25 @@ interface ContextOwner {
 	getCwd(): string;
 	isCurrent(): boolean;
 	isSystemOneEnabled(): boolean;
+	getOrdinaryOpeningEntryId?(): string | undefined;
+	credentialBoundary?: CredentialExposureBoundary;
+}
+
+/** Bind transcript, reviewer and receipts to the same live root for every call. */
+export function createPeerReviewRuntime(
+	owner: ContextOwner & Pick<PeerRuntime, "getVerification"> & { credentialBoundary: CredentialExposureBoundary },
+): PeerRuntime {
+	return {
+		hasBranchEntry: (entryId) => owner.getSessionManager().isEntryOnDurableBranch(entryId),
+		sessions: new PeerSessionStore(owner.getSessionManager),
+		journal: new PeerReviewJournal(owner.getSessionManager),
+		isRoot: owner.isCurrent,
+		isSystemOneEnabled: owner.isSystemOneEnabled,
+		getVerification: owner.getVerification,
+		getOrdinaryOpeningEntryId: owner.getOrdinaryOpeningEntryId,
+		getCwd: owner.getCwd,
+		captureContext: (signal, options) => capturePeerReviewContext(owner, signal, options),
+	};
 }
 
 function locateCandidateRoot(
@@ -351,31 +403,54 @@ export function groundPeerFindings<
 	};
 }
 
+/** A filename is only a scope hint. Exclude aliases outside the checkout, protected files and nested projects. */
+function consultationFileLabel(cwd: string, repository: string | undefined, boundary: CredentialExposureBoundary) {
+	const admitted = (path: string) =>
+		!!repository && isPathWithinScope(path, repository) && !isProtectedCredentialPath(path, cwd, boundary);
+	return (path: string): string | undefined => {
+		if (!repository || !path || path.length > 1_000) return;
+		try {
+			const target = resolveToCwd(path, cwd);
+			if (!admitted(target)) return;
+			const physical = safeRealpathSync(target);
+			if (physical !== target && !admitted(physical)) return;
+			const label = relative(repository, physical);
+			if (!label || label.split(/[\\/]/).some((part) => part.startsWith("."))) return;
+			if (findCandidateRepository(dirname(physical)) === repository) return label;
+		} catch {
+			// Uncertain path, credential or checkout ownership excludes the name.
+		}
+	};
+}
+
 /** Exact root, branch, objective and repository lifetime, independent of any evaluator. */
 export async function capturePeerReviewContext(
 	owner: ContextOwner,
 	signal?: AbortSignal,
-	options?: { skipDeliveryFingerprint?: boolean; operationCwd?: string },
-) {
+	options?: PeerContextOptions,
+): Promise<PeerContextCapture> {
 	const manager = owner.getSessionManager();
 	const assertBranch = manager.captureBranchContext();
 	const cwd = owner.getCwd();
 	const targetCwd = options?.operationCwd ? resolve(cwd, options.operationCwd) : cwd;
 	const semanticEnabled = owner.isSystemOneEnabled();
-	const objectiveOf = () => {
-		const goal = owner.getGoal();
-		return goal
+	const openingId = options?.consultation && owner.getOrdinaryOpeningEntryId?.();
+	const project = options?.consultation && locateCandidateRoot(safeRealpathSync(cwd));
+	const goal = owner.getGoal();
+	const goalStatus = goal?.status;
+	const objectiveOf = (state: GoalState | undefined) => {
+		return state
 			? {
-					goalId: goal.goalId,
-					objective: goal.userGoal,
-					requirements: goal.requirements.map(
+					goalId: state.goalId,
+					objective: state.userGoal,
+					requirements: state.requirements.map(
 						({ status: _status, evidenceIds: _evidence, ...definition }) => definition,
 					),
 				}
 			: undefined;
 	};
-	const objective = objectiveOf();
-	const outcomeEvidence = owner.getGoal()?.evidence ?? [];
+	const objective = objectiveOf(goal);
+	const outcomeEvidence = goal?.evidence ?? [];
 	const outcomeDigest = sha256Json(outcomeEvidence);
 	const contractDigest = sha256Json(objective ?? null);
 	const assertOwner = () => {
@@ -388,10 +463,47 @@ export async function capturePeerReviewContext(
 		)
 			throw new Error("Root advisor ownership or mode changed; review is stale.");
 		assertBranch();
-		if (sha256Json(objectiveOf() ?? null) !== contractDigest)
+		const currentGoal = owner.getGoal();
+		if (sha256Json(objectiveOf(currentGoal) ?? null) !== contractDigest)
 			throw new Error("Root objective changed; review is stale.");
+		if (project && (owner.getOrdinaryOpeningEntryId?.() !== openingId || currentGoal?.status !== goalStatus))
+			throw new Error("The active peer request changed.");
 	};
 	assertOwner();
+	let consultation: Awaited<ReturnType<typeof captureConsultation>> | undefined;
+	if (options?.consultation && project) {
+		if (
+			!owner.credentialBoundary ||
+			options.operationCwd ||
+			!options.skipDeliveryFingerprint ||
+			isDisallowedCandidateRoot(project)
+		)
+			throw new Error("Cannot safely capture this project. Use peer review with selected evidence.");
+		consultation = await captureConsultation(
+			{
+				manager,
+				boundary: owner.credentialBoundary,
+				fileLabel: consultationFileLabel(
+					cwd,
+					project.kind === "repository" ? project.root : undefined,
+					owner.credentialBoundary,
+				),
+				openingId,
+				goal: goal && isGoalExecutionActive(goal.status) ? goal : undefined,
+			},
+			options.consultation,
+			signal,
+		);
+	}
+	const guard = () => {
+		assertOwner();
+		if (consultation && project) {
+			const current = locateCandidateRoot(safeRealpathSync(cwd));
+			if (current.kind !== project.kind || current.root !== project.root)
+				throw new Error("The current peer checkout changed.");
+			consultation.guard();
+		}
+	};
 	const capture = async () => {
 		if (options?.skipDeliveryFingerprint) return undefined;
 		const discovery = await discoverWorkRepositoryAsync(targetCwd, { signal });
@@ -402,26 +514,30 @@ export async function capturePeerReviewContext(
 		return value;
 	};
 	const fingerprint = await capture();
-	assertOwner();
+	guard();
 	const scope: PeerReviewScope = {
 		sessionId: manager.getSessionId(),
 		...(objective ? { objectiveId: objective.goalId } : {}),
 		contractDigest,
 		semanticEnabled,
-		candidateId: fingerprint ? fingerprint.digest : `snapshot:${sha256Json([targetCwd, outcomeEvidence])}`,
+		candidateId: fingerprint
+			? fingerprint.digest
+			: `snapshot:${sha256Json([targetCwd, outcomeEvidence, ...(consultation ? [consultation.sourceId] : [])])}`,
 		candidateKind: fingerprint ? "repository" : "snapshot",
 		...(fingerprint?.head ? { sourceRevision: fingerprint.head } : {}),
 	};
 	return {
 		scope,
 		operationCwd:
+			project?.root ??
 			fingerprint?.repositoryRoot ??
 			(options?.skipDeliveryFingerprint ? locateCandidateRoot(targetCwd).root : targetCwd),
-		objective: { ...objective, evidence: outcomeEvidence },
+		objective: consultation ? undefined : { ...objective, evidence: outcomeEvidence },
+		...(consultation && { consultation: consultation.excerpt, guard }),
 		assertCurrent: async () => {
-			assertOwner();
+			guard();
 			const current = await capture();
-			assertOwner();
+			guard();
 			if (fingerprint ? current?.digest !== fingerprint.digest : current !== undefined)
 				throw new Error("Root review candidate changed; review is stale.");
 			if (!fingerprint && sha256Json(owner.getGoal()?.evidence ?? []) !== outcomeDigest)

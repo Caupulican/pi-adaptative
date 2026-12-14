@@ -251,7 +251,8 @@ function isVerificationRecoveryOperation(input: VerificationOperation, boundedRe
 			action === "acknowledge" ||
 			action === "options" ||
 			action === "recover_result" ||
-			action === "review"
+			action === "review" ||
+			action === "consult"
 		);
 	}
 	if (input.tool === "task_directory" && input.args && typeof input.args === "object") {

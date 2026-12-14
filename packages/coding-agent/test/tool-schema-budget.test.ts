@@ -188,6 +188,11 @@ function checkCatalog(tools: Tool[], source: Tool, eager: number, deferred: numb
 		delete p.review!.properties.newlyModifiedFiles;
 		delete p.review!.properties.cwd;
 	});
+	component(peer, "active peer consultation", 26, (p) => {
+		excludeAction(p, "consult");
+		delete p.question;
+		delete p.recover;
+	});
 	costs.set("peer", check("peer review and proof", characters(peer), 350));
 	const system = get("systemone");
 	component(system, "System One vision, locator and worker fit", 925, (p) => {

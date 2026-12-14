@@ -3,10 +3,10 @@ import type { PeerReviewController } from "../expert-routing/peer-review.ts";
 import {
 	PEER_DELIVERY_GUIDANCE,
 	PEER_DISPOSITION_GUIDANCE,
+	peerConsultationSchema,
 	peerReviewId,
 	peerReviewRequestSchema,
 } from "../expert-routing/peer-review-contract.ts";
-import { requiresVerification } from "../expert-routing/peer-review-journal.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 
 const resolutionSchema = Type.Object(
@@ -42,7 +42,9 @@ const schema = Type.Object(
 			"acknowledge",
 			"obligations",
 			"resolve",
+			"consult",
 		]),
+		...peerConsultationSchema.properties,
 		review: Type.Optional(peerReviewRequestSchema),
 		resolution: Type.Optional(resolutionSchema),
 		attempt: Type.Optional(
@@ -73,14 +75,25 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 		label: "Peer review",
 		readOnly: true,
 		neverDefer: true,
-		description: `Consult a critical reviewer for one checkout in a separate session, even on the same model. Send current evidence. Omit peer and thinkingLevel for configured defaults or see options. Stronger requires a distinct model, listed higher effort and System One strength judgment. Plans are advisory. Handle each delivery report before another delivery review of this checkout. ${PEER_DELIVERY_GUIDANCE} Use materially different evidence after a refusal. ${PEER_DISPOSITION_GUIDANCE} Keep unresolved limitations explicit. A later clean review cannot clear prior findings. A required delivery review must cover the current candidate. Root only. Workers report to their parent. An identical request reuses the stored result. Check status for pendingReviewIds, reviews, retainedReviews and recoveryErrors. After fixing storage use recover_result with attempt {reviewId, reason} on the owning branch to save a retained result or retry a failed registration without another model call, even when peer is disabled. Use dispose_attempt with attempt {reviewId, reason} only for an inspected, inactive pending or unavailable attempt without findings. An unavailable, incomplete or disposed review grants no validation.`,
-		promptSnippet: "Peer review. Resolve findings",
+		description: `Ask a separate, tool-free project reviewer to challenge your approach. Use consult with an optional question for advice on a bounded, redacted excerpt of active work. Consult stays on the lead provider, API and endpoint. It uses the configured peer or the eligible lead model. New calls incur usage. Use review with selected evidence for a plan or the current delivery candidate. Omit peer and thinkingLevel for configured defaults or see options. Stronger requires a distinct model, higher effort and System One judgment. Resolve each delivery report before another delivery review of this checkout. ${PEER_DELIVERY_GUIDANCE} ${PEER_DISPOSITION_GUIDANCE} A later clean review cannot clear earlier findings. Root only. Workers report to their parent. Identical requests reuse saved results. After fixing an unavailable attempt's cause, use recover on that same request. Check status for pendingReviewIds, reviews, retainedReviews and recoveryErrors. After fixing storage use recover_result with attempt {reviewId, reason} on the owning branch to save a retained result or retry a failed registration without another model call, even when peer is disabled. Use dispose_attempt with attempt {reviewId, reason} only for an inspected, inactive pending or unavailable attempt without findings. An unavailable, incomplete or disposed review grants no validation.`,
+		promptSnippet: "Consult, review and resolve",
 		promptGuidelines: [
-			"Use the plan stage for early critique and changes of direction. When advice conflicts with source evidence, bring the contradiction back to the reviewer and resolve it.",
-			"Without a pinned advisor, start with peer options. Supply verbatim evidence and include newlyModifiedFiles on follow-ups. If reviewLoop.reconsiderApproach is true, reassess the design before retrying.",
+			"Consult for advice on the lead endpoint. Bring contradictions back with current evidence. Without a pin, consult uses the eligible lead model and review needs a peer from options.",
+			"For delivery review, supply verbatim evidence and include newlyModifiedFiles on follow-ups. If reviewLoop.reconsiderApproach is true, reassess the design before retrying.",
 		],
 		parameters: schema,
 		async execute(_toolCallId, input: Static<typeof schema>, signal, _onUpdate, context) {
+			if (input.action !== "consult" && ("question" in input || "recover" in input)) {
+				const unavailable = {
+					status: "unavailable" as const,
+					reason: "Top-level question and recover are only valid for consult.",
+				};
+				return {
+					content: [{ type: "text", text: JSON.stringify(unavailable) }],
+					details: unavailable,
+					isError: true,
+				};
+			}
 			if (input.action === "dispose_attempt") {
 				const result = input.attempt
 					? await controller.disposeAttempt(input.attempt.reviewId, input.attempt.reason, signal)
@@ -171,22 +184,25 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 					isError: result.status !== "obligations" && result.status !== "resolved",
 				};
 			}
+			const { action: _action, ...consultation } = input;
 			const result =
-				input.action === "recover_result"
-					? input.attempt
-						? await controller.recoverResult(input.attempt.reviewId, input.attempt.reason, signal)
-						: { status: "unavailable" as const, reason: "attempt with reviewId and reason is required" }
-					: input.action === "options"
-						? controller.options()
-						: input.review
-							? await controller.review(input.review, signal)
-							: {
-									status: "unavailable" as const,
-									reason: "review is required; use peer options to discover eligible peers",
-								};
+				input.action === "consult"
+					? await controller.consult(consultation, signal)
+					: input.action === "recover_result"
+						? input.attempt
+							? await controller.recoverResult(input.attempt.reviewId, input.attempt.reason, signal)
+							: { status: "unavailable" as const, reason: "attempt with reviewId and reason is required" }
+						: input.action === "options"
+							? controller.options()
+							: input.action === "review" && input.review
+								? await controller.review(input.review, signal)
+								: {
+										status: "unavailable" as const,
+										reason: "review is required; use peer options to discover eligible peers",
+									};
 			const { usage, ...payload } = "usage" in result ? result : { ...result, usage: undefined };
 			const receipt =
-				result.status === "reviewed" && !result.replayed && requiresVerification(result.stage, result.review)
+				"leadMustResolve" in result && result.leadMustResolve
 					? {
 							reviewId: result.reviewId,
 							nextAction: controller.verification

@@ -62,7 +62,9 @@ For high-stakes work, check which independent review already covers the delivere
 
 ### Hear the other side
 
-When the owner holds a hard stance on a consequential decision, ask the separate `peer` session at stage `plan` for the strongest evidence-backed counterargument. Report both sides and the evidence. The owner decides.
+When a consequential decision rests on a strong assumption, call `peer({action:"consult",question:"What is the strongest counterargument?"})`. The separate reviewer sees a bounded, redacted excerpt of current work. Weigh its advice against the evidence and report both sides. The owner decides.
+
+Use `peer` with action `review` to submit specific evidence for a formal review. Resolve delivery findings separately.
 
 ### Offer the quiz on high stakes
 

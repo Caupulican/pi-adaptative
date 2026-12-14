@@ -61,6 +61,7 @@
 		"packages/coding-agent/test/objective-work-class.test.ts",
 		"packages/coding-agent/test/orchestration-composition.test.ts",
 		"packages/coding-agent/test/owner-follow-up-history.test.ts",
+		"packages/coding-agent/test/peer-consultation.test.ts",
 		"packages/coding-agent/test/peer-review.test.ts",
 		"packages/coding-agent/test/plan-join-error-hold.test.ts",
 		"packages/coding-agent/test/plan-releases.test.ts",

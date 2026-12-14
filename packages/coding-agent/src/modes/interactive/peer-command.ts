@@ -212,7 +212,7 @@ export function reportLiveConfiguration(
 	);
 	host.showStatus(
 		`${text.statuses.peerApplied(selection, scopeLabel(targetScope))} [${eligibleHint}]${
-			sameLeadModel ? " · same model in a separate reviewer conversation without foreground history" : ""
+			sameLeadModel ? " · same model in a separate reviewer conversation" : ""
 		}`,
 	);
 	return effective;
@@ -252,6 +252,12 @@ function showPeerStatus(host: PeerCommandHost): void {
 		const preview = options.peers.slice(0, 12).map((peer) => `${peer.ref} [${peer.thinkingLevels.join("/")}]`);
 		const remainder = options.peers.length > 12 ? ` (+${options.peers.length - 12} more)` : "";
 		lines.push(`Eligible peers (${options.peers.length}): ${preview.join(", ")}${remainder}`);
+		const consult = options.consultation;
+		lines.push(
+			"reason" in consult
+				? `Consult unavailable. ${consult.reason}`
+				: `Consult uses ${consult.ref} (${consult.thinkingLevel}) with a redacted excerpt of active work. New calls incur usage.`,
+		);
 	}
 
 	if (status) {

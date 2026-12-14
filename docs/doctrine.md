@@ -106,7 +106,11 @@ Enforced by: packages/coding-agent/test/lesson-candidates.test.ts; packages/codi
 next run. An isolated peer request captures its input before callbacks can change it. The peer
 has a separate, tool-free conversation even on the lead model. Only an explicitly stronger
 review needs a distinct model and a higher effort. A saved session reuses the reviewer's bounded
-history within the same checkout, host home and provider binding. Only the current snapshot can
+history within the same checkout, host home and provider binding. A root consultation uses only
+bounded, redacted material from the active request, stays on the lead provider, API and endpoint
+and yields advisory plan feedback. Its receipt follows the selected branch, request and observations.
+Consulting cannot certify delivery or settle earlier findings. The lead's resolution flag follows
+the receiving lane's outstanding delivery findings, including on replay. Only the current snapshot can
 ground a finding. The requesting branch owns the paid report until disposition, independently
 of reviewer history rotation. Declared changes in multiple checkouts need separate reviews,
 including when the session starts in their common parent directory. Review scope excludes native system directories and shared roots on every host, including paths reached through aliases.
@@ -115,7 +119,7 @@ cannot clear it. The lead uses the report's public `reviewId` to recover a saved
 record an explicit decision, which remains distinct from receipt-based validation. An ordinary
 request can spend one existing continuation on its pending reports. If they remain open, the
 request stays unverified. A different request cannot inherit that continuation.
-Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/peer-session-store.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts
+Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/peer-consultation.test.ts; packages/coding-agent/test/peer-session-store.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
 before publishing the migration marker. After validation, persist the listing cutoff and any
@@ -414,7 +418,9 @@ so retaining those validation values is deliberate. Explicit independent special
 from the unchanged 875-token ceiling for the prior delegate surface. The 4,500-token combined
 base-tool ceiling stays fixed. This is a deliberate new control for mandatory specialist reuse;
 it does not permit unrelated description growth. Explicit `peer` review has a separate 350-token
-schema allowance, measured at 344 tokens, for independent or stronger review, durable obligation inspection and proof resolution.
+schema allowance, historically measured at 344 tokens, for independent or stronger review, durable obligation inspection and proof resolution.
+The consult action, optional question and retry flag have a separate 26-token ceiling.
+The full catalog, resident schemas and existing review surface keep their ceilings.
 Canonical System One input validation shares one schema with provider projection, replacing the permissive compact rubric. Under identical live runtime framing, the prior schema costs 358 tokens and the canonical schema costs 828; its explicit 470-token delta receives a separate allowance. The root may also list and disposition current advisory uncertainties in its own journal through `systemone`; these owner-model judgments do not prove verification, satisfy mandatory obligations, or authorize actions. The canonical schema now costs 932 tokens, adding a measured 104-token allowance for those uncertainty actions and their validated disposition object. The pre-Wave C default surface measured 6,991 schema tokens
 against a 7,039-token aggregate ceiling (4,500 base + 350 task_directory + 720 task_automation +
 100 decision_ledger_read + 143 repo_read + 140 self_compact + 162 goal-check growth + 350 peer + 574 canonical System One tool schema, comprising the original 470-token delta and 104-token advisory-uncertainty addition).

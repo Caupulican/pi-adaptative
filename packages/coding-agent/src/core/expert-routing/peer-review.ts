@@ -1,5 +1,4 @@
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
-import { getSupportedThinkingLevels, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { Value } from "typebox/value";
 import type { ThinkingLevel } from "../../kernel/index.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
@@ -10,14 +9,20 @@ import {
 	summarizePeerReviewLoop,
 } from "../delegation/review-loop.ts";
 import { formatModelRef } from "../models/model-identity.ts";
-import { isValidThinkingLevel, RANKED_THINKING_LEVELS } from "../thinking-level.ts";
+import { awaitWithSignal } from "../preflight.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
-import { sameReviewModel } from "./independence.ts";
-import { resolvePeerReviewOperationCwd } from "./peer-review-context.ts";
+import {
+	type PeerContextCapture,
+	type PeerContextOptions,
+	type PeerRuntime,
+	resolvePeerReviewOperationCwd,
+} from "./peer-review-context.ts";
 import {
 	PEER_DISPOSITION_GUIDANCE,
+	type PeerConsultation,
 	type PeerReport,
 	type PeerReviewRequest,
+	peerConsultationSchema,
 	peerReportId,
 	peerReportObligationGroups,
 	peerReviewRequestSchema,
@@ -33,6 +38,12 @@ import {
 	sameReviewCheckout,
 	scopedReviewId,
 } from "./peer-review-journal.ts";
+import {
+	type PeerReviewOptions,
+	PeerReviewSelection,
+	type PeerSelection,
+	type PeerSelectionSource,
+} from "./peer-review-selection.ts";
 import { bindPeerSession, consultPeer, peerSnapshot, recoveredAssessment } from "./peer-review-session.ts";
 import { assessPeerStrength } from "./peer-review-strength.ts";
 import {
@@ -45,69 +56,27 @@ import {
 import type { PeerSessionBinding, PeerSessionStore, ReviewerSession } from "./peer-session-store.ts";
 import type { RouteChoiceJudge } from "./system-one-choice.ts";
 
+export type { PeerAdvisorConfiguration, PeerOption, PeerReviewOptions } from "./peer-review-selection.ts";
+
 type BoundPeerReviewRequest = PeerReviewRequest & { peer: string; thinkingLevel: ThinkingLevel };
 
-interface LeadSnapshot {
-	model: Model<Api>;
-	thinkingLevel: ThinkingLevel;
-}
 interface PeerAdmission {
-	ok: true;
 	request: BoundPeerReviewRequest;
-	lead: LeadSnapshot;
+	lead: PeerSelection["lead"];
 	model: Model<Api>;
 }
-export interface PeerAdvisorConfiguration {
-	enabled: boolean;
-	model?: string;
-	thinkingLevel?: ThinkingLevel;
-	error?: string;
-	revision: number;
-}
-export interface PeerReviewDependencies {
-	getLead(): LeadSnapshot | undefined;
-	/** Peer selection may include a pinned advisor outside the lead's cycling scope; runtime access policy still applies. */
-	getModels(selectedRef?: string): readonly Model<Api>[];
-	getAdvisorSettings(): PeerAdvisorConfiguration;
-	subscribeAdvisorSettings(listener: () => void): () => void;
-	hasAuth(model: Model<Api>): boolean;
-	isExhausted(model: Model<Api>): boolean;
+export interface PeerReviewDependencies extends PeerSelectionSource {
 	getJudge(): RouteChoiceJudge | undefined;
 	runCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
 	/** Root-owned lifetime and journal; independent review does not require a semantic evaluator. */
-	runtime?: {
-		isRoot(): boolean;
-		isSystemOneEnabled(): boolean;
-		getVerification(): PeerVerification | undefined;
-		getOrdinaryOpeningEntryId?(): string | undefined;
-		getCwd?(): string;
-		journal: PeerReviewJournal;
-		sessions: PeerSessionStore;
-		hasBranchEntry(entryId: string): boolean;
-		captureContext(
-			signal?: AbortSignal,
-			options?: { skipDeliveryFingerprint?: boolean; operationCwd?: string },
-		): Promise<{ scope: PeerReviewScope; operationCwd?: string; objective: unknown; assertCurrent(): Promise<void> }>;
-	};
+	runtime?: PeerRuntime;
 }
 
-export interface PeerOption {
-	ref: string;
-	thinkingLevels: ThinkingLevel[];
-	strongerThinkingLevels: ThinkingLevel[];
-}
-export interface PeerReviewOptions {
-	status: "options";
-	lead: { ref: string; thinkingLevel: ThinkingLevel } | undefined;
-	strength: "optional_stronger_selection";
-	peers: PeerOption[];
-	configuration: Omit<PeerAdvisorConfiguration, "revision">;
-	reason?: string;
-}
 interface ReviewedPeerResult {
 	status: "reviewed";
 	validation: "peer_review_only";
-	leadMustResolve: true;
+	/** True only while this report requires a delivery disposition. */
+	leadMustResolve: boolean;
 	lead: { ref: string; thinkingLevel: ThinkingLevel };
 	peer: { ref: string; thinkingLevel: ThinkingLevel };
 	stage: PeerReviewRequest["stage"];
@@ -137,7 +106,6 @@ export type PeerReviewResult = (
 	  })
 ) & { reviewId?: string; replayed?: true };
 
-type PeerRuntime = NonNullable<PeerReviewDependencies["runtime"]>;
 interface RetainedPeerReview {
 	pendingEntryId: string;
 	receipt: PeerReviewReceipt;
@@ -152,11 +120,13 @@ function usageFields(result: PeerReviewResult) {
 /** Owns admission and review evidence; the foreground remains responsible for execution and checks. */
 export class PeerReviewController {
 	private readonly deps: PeerReviewDependencies;
+	private readonly selection: PeerReviewSelection;
 	private readonly running = new Map<string, { key: string; promise: Promise<PeerReviewResult> }>();
 	private readonly results = new Map<string, { key: string; result: PeerReviewResult }>();
 	private readonly unpublished = new Map<string, RetainedPeerReview>();
 	constructor(deps: PeerReviewDependencies) {
 		this.deps = deps;
+		this.selection = new PeerReviewSelection(deps);
 	}
 
 	private runningOnBranch(key: string, runtime: PeerRuntime) {
@@ -203,6 +173,16 @@ export class PeerReviewController {
 		}
 	}
 
+	/** A replay repeats the assessment, while the receiving lane owns its current resolution state. */
+	private replay(runtime: PeerRuntime, result: PeerReviewResult): PeerReviewResult {
+		const replayed = { ...result, usage: undefined, replayed: true as const };
+		if (replayed.status === "reviewed" && replayed.leadMustResolve) {
+			const latest = runtime.journal.read().find((record) => record.key === replayed.reviewId);
+			if (latest) replayed.leadMustResolve = this.pendingDeliveries([latest]).length > 0;
+		}
+		return replayed;
+	}
+
 	/** Active and retained paid results must keep their pending receipt until publication or disposal. */
 	private protectedReviewIds(runtime: PeerRuntime): Set<string> {
 		const protectedKeys = new Set<string>();
@@ -246,136 +226,8 @@ export class PeerReviewController {
 		return verification;
 	}
 
-	private eligible(lead: LeadSnapshot, selectedRef?: string): { model: Model<Api>; option: PeerOption }[] {
-		if (!isValidThinkingLevel(lead.thinkingLevel)) return [];
-		const level = RANKED_THINKING_LEVELS.indexOf(lead.thinkingLevel);
-		return this.deps.getModels(selectedRef).flatMap((model) => {
-			if (!this.deps.hasAuth(model) || this.deps.isExhausted(model)) return [];
-			const thinkingLevels = getSupportedThinkingLevels(model).filter(isValidThinkingLevel);
-			if (thinkingLevels.length === 0) return [];
-			// Independence is a separate conversation. A stronger model still needs a different identity.
-			const strongerThinkingLevels = sameReviewModel(model.id, lead.model.id)
-				? []
-				: thinkingLevels.filter((effort) => level >= 0 && RANKED_THINKING_LEVELS.indexOf(effort) > level);
-			return [{ model, option: { ref: formatModelRef(model), thinkingLevels, strongerThinkingLevels } }];
-		});
-	}
-
-	private assertAdvisorSettings(expected: PeerAdvisorConfiguration): void {
-		const current = this.deps.getAdvisorSettings();
-		if (
-			current.revision !== expected.revision ||
-			current.enabled !== expected.enabled ||
-			current.model !== expected.model ||
-			current.thinkingLevel !== expected.thinkingLevel ||
-			current.error !== expected.error
-		)
-			throw new Error("Peer settings changed; review selection is stale.");
-	}
-
-	/** Bind the operator's choice before replay, journaling, or any paid review. */
-	private bindRequest(
-		request: PeerReviewRequest,
-		settings: PeerAdvisorConfiguration,
-	): PeerAdmission | { ok: false; reason: string } {
-		if (settings.error) return { ok: false, reason: `Invalid peer settings: ${settings.error}` };
-		if (!settings.enabled) return { ok: false, reason: "Peer is disabled. Enable it in /settings > Peer." };
-		if (settings.model && request.peer && request.peer !== settings.model)
-			return { ok: false, reason: `Peer is set to ${settings.model}; omit peer or use the configured model.` };
-		if (settings.thinkingLevel && request.thinkingLevel && request.thinkingLevel !== settings.thinkingLevel)
-			return {
-				ok: false,
-				reason: `Peer thinking is set to ${settings.thinkingLevel}; omit thinkingLevel or use that level.`,
-			};
-		const peer = settings.model ?? request.peer;
-		if (!peer) return { ok: false, reason: "Select a peer in /settings, or use peer options to choose one." };
-		const lead = this.deps.getLead();
-		if (!lead) return { ok: false, reason: "No foreground model is available for an independent review." };
-		const candidate = this.eligible(lead, settings.model).find(({ option }) => option.ref === peer);
-		if (!candidate)
-			return {
-				ok: false,
-				reason: `Peer ${peer} is unavailable: it must be an authenticated model allowed by the current model scope, policy and quota.`,
-			};
-		const thinkingLevel =
-			settings.thinkingLevel ?? request.thinkingLevel ?? resolveModelThinkingLevel(candidate.model, undefined);
-		if (request.selection === "stronger" && sameReviewModel(lead.model.id, candidate.model.id))
-			return {
-				ok: false,
-				reason: "Same-model review uses an independent session. Stronger selection requires a distinct model.",
-			};
-		const levels =
-			request.selection === "stronger" ? candidate.option.strongerThinkingLevels : candidate.option.thinkingLevels;
-		if (!levels.includes(thinkingLevel))
-			return {
-				ok: false,
-				reason: `Peer ${peer} does not support the requested ${thinkingLevel} effort for this selection.`,
-			};
-		return { ok: true, request: { ...request, peer, thinkingLevel }, lead, model: candidate.model };
-	}
-
-	/** Check every authority and identity again after a wait before replaying or publishing a result. */
-	private currentReviewFailure(
-		requested: PeerReviewRequest,
-		bound: BoundPeerReviewRequest,
-		settings: PeerAdvisorConfiguration,
-		leadIdentity: string,
-		modelIdentity: string,
-	): string | undefined {
-		try {
-			this.assertAdvisorSettings(settings);
-		} catch (error) {
-			return error instanceof Error ? error.message : "Peer settings changed.";
-		}
-		const current = this.bindRequest(requested, settings);
-		if (!current.ok) return current.reason;
-		if (
-			current.request.peer !== bound.peer ||
-			current.request.thinkingLevel !== bound.thinkingLevel ||
-			JSON.stringify(current.lead) !== leadIdentity ||
-			JSON.stringify(current.model) !== modelIdentity
-		)
-			return "Peer model, effort or foreground binding changed; review selection is stale.";
-	}
-
 	options(): PeerReviewOptions {
-		const lead = this.deps.getLead();
-		const { revision: _revision, ...configuration } = this.deps.getAdvisorSettings();
-		const peers =
-			!configuration.error && configuration.enabled && lead
-				? this.eligible(lead, configuration.model)
-						.filter(({ option }) => !configuration.model || option.ref === configuration.model)
-						.map(({ option }) => ({
-							...option,
-							thinkingLevels: configuration.thinkingLevel
-								? option.thinkingLevels.filter((level) => level === configuration.thinkingLevel)
-								: option.thinkingLevels,
-							strongerThinkingLevels: configuration.thinkingLevel
-								? option.strongerThinkingLevels.filter((level) => level === configuration.thinkingLevel)
-								: option.strongerThinkingLevels,
-						}))
-						.filter((option) => option.thinkingLevels.length > 0)
-				: [];
-		return {
-			status: "options",
-			lead: lead ? { ref: formatModelRef(lead.model), thinkingLevel: lead.thinkingLevel } : undefined,
-			strength: "optional_stronger_selection",
-			configuration,
-			peers,
-			...(configuration.error
-				? { reason: `Invalid peer settings: ${configuration.error}` }
-				: !configuration.enabled
-					? { reason: "Peer is disabled. Enable it in /settings > Peer." }
-					: !lead
-						? { reason: "No foreground model is available for an independent review." }
-						: peers.length === 0
-							? {
-									reason: configuration.model
-										? `Configured peer ${configuration.model} is not currently eligible; check scope, policy, quota, authentication and effort.`
-										: "No authenticated reviewer is eligible. Check model scope, access and quota.",
-								}
-							: {}),
-		};
+		return this.selection.options();
 	}
 
 	private pendingDeliveries(reviews: readonly PeerReviewReceipt[]) {
@@ -464,8 +316,9 @@ export class PeerReviewController {
 						reviewId,
 						review: report,
 						reviewerSession: saved.session,
+						stage: receipt.stage,
 						validation: "peer_review_only" as const,
-						leadMustResolve: true,
+						leadMustResolve: requiresVerification(receipt.stage, report),
 					};
 				}
 				if (!pendingVerification(record))
@@ -641,7 +494,7 @@ export class PeerReviewController {
 			return refused("Peer is disabled. Enable it in /settings or change the completion profile.");
 		const context = await runtime.captureContext(signal);
 		try {
-			this.assertAdvisorSettings(settings);
+			this.selection.assertAdvisorSettings(settings);
 		} catch {
 			return refused("Peer settings changed; inspect the current selection and recheck completion.");
 		}
@@ -708,7 +561,7 @@ export class PeerReviewController {
 		const journalIdentity = sha256Json(runtime.journal.read());
 		await context.assertCurrent();
 		try {
-			this.assertAdvisorSettings(settings);
+			this.selection.assertAdvisorSettings(settings);
 		} catch {
 			return refused("Peer settings changed; inspect the current selection and recheck completion.");
 		}
@@ -733,60 +586,94 @@ export class PeerReviewController {
 		};
 	}
 
+	async consult(input: PeerConsultation = {}, signal?: AbortSignal): Promise<PeerReviewResult> {
+		if (!Value.Check(peerConsultationSchema, input) || (input.question !== undefined && !input.question.trim()))
+			return {
+				status: "unavailable",
+				reason: "Consult accepts only an optional nonblank question and recover flag.",
+			};
+		return this.submit({ consultation: input }, signal);
+	}
+
 	async review(request: PeerReviewRequest, signal?: AbortSignal): Promise<PeerReviewResult> {
-		const runtime = this.deps.runtime;
-		if (!runtime?.isRoot())
-			return { status: "unavailable", reason: "Peer reviews are root-only; workers report to their parent." };
 		if (!Value.Check(peerReviewRequestSchema, request))
 			return { status: "unavailable", reason: "Invalid or oversized peer review request" };
-		const requested = structuredClone(request);
-		const openingEntryId = requested.stage === "delivery" ? runtime.getOrdinaryOpeningEntryId?.() : undefined;
+		return this.submit({ request }, signal);
+	}
+
+	/** Both entry points reserve, charge, replay and publish through the same branch journal. */
+	private async submit(
+		input: { request: PeerReviewRequest; consultation?: never } | { consultation: PeerConsultation; request?: never },
+		signal?: AbortSignal,
+	): Promise<PeerReviewResult> {
+		const { request, consultation } = structuredClone(input);
+		const runtime = this.deps.runtime;
+		if (!runtime?.isRoot())
+			return { status: "unavailable", reason: "Peer reviews are root-only. Workers report to their parent." };
+		const openingEntryId = request?.stage === "delivery" ? runtime.getOrdinaryOpeningEntryId?.() : undefined;
 		const settings = { ...this.deps.getAdvisorSettings() };
-		const admission = this.bindRequest(requested, settings);
-		if (!admission.ok) return { status: "unavailable", reason: admission.reason };
+		const selection = this.selection.bind(request, settings);
+		if (!selection.ok) return { status: "unavailable", reason: selection.reason };
+		const selected = structuredClone(selection);
 		let operationCwd: string | undefined;
 		try {
-			operationCwd = resolvePeerReviewOperationCwd(requested, runtime.getCwd?.());
+			// Automatic excerpts belong to the active checkout. Paths mentioned in conversation cannot redirect them.
+			if (request) operationCwd = resolvePeerReviewOperationCwd(request, runtime.getCwd?.());
 		} catch (error) {
 			return {
 				status: "unavailable",
 				reason: error instanceof Error ? error.message : "Cannot identify the reviewed checkout.",
 			};
 		}
-		const captureOpts = {
-			...(requested.stage === "plan" ? { skipDeliveryFingerprint: true } : {}),
+		const captureOpts: PeerContextOptions = {
+			...(request?.stage !== "delivery" ? { skipDeliveryFingerprint: true } : {}),
 			...(operationCwd !== undefined ? { operationCwd } : {}),
+			...(consultation && { consultation }),
 		};
-		const context = Object.keys(captureOpts).length
-			? await runtime.captureContext(signal, captureOpts)
-			: await runtime.captureContext(signal);
-		await context.assertCurrent();
-		if (requested.stage === "delivery") {
-			if (openingEntryId !== runtime.getOrdinaryOpeningEntryId?.())
-				return { status: "unavailable", reason: "The owning request changed while preparing the delivery review." };
+		let context: PeerContextCapture;
+		try {
+			context = Object.keys(captureOpts).length
+				? await runtime.captureContext(signal, captureOpts)
+				: await runtime.captureContext(signal);
+			await context.assertCurrent();
+		} catch (error) {
+			if (!consultation) throw error;
+			return {
+				status: "unavailable",
+				reason: error instanceof Error ? error.message : "Active work is unavailable.",
+			};
 		}
+		if (request?.stage === "delivery" && openingEntryId !== runtime.getOrdinaryOpeningEntryId?.())
+			return { status: "unavailable", reason: "The owning request changed while preparing the delivery review." };
 		operationCwd = context.operationCwd ?? operationCwd ?? runtime.getCwd?.();
 		if (!operationCwd) return { status: "unavailable", reason: "Cannot identify the project for this peer session." };
-		try {
-			this.assertAdvisorSettings(settings);
-		} catch (error) {
-			return { status: "unavailable", reason: error instanceof Error ? error.message : "Peer settings changed." };
-		}
-		const currentAdmission = this.bindRequest(requested, settings);
-		if (!currentAdmission.ok) return { status: "unavailable", reason: currentAdmission.reason };
-		if (
-			currentAdmission.request.peer !== admission.request.peer ||
-			currentAdmission.request.thinkingLevel !== admission.request.thinkingLevel
-		)
-			return { status: "unavailable", reason: "Peer model or effort changed while preparing the review." };
-		const admitted = structuredClone(currentAdmission);
-		const bound = admitted.request;
-		const leadIdentity = JSON.stringify(admitted.lead);
-		const modelIdentity = JSON.stringify(admitted.model);
-		const checkSelection = () =>
-			runtime.isRoot()
-				? this.currentReviewFailure(requested, bound, settings, leadIdentity, modelIdentity)
-				: "Root peer access changed while awaiting review.";
+		const checkSelection = () => {
+			if (!runtime.isRoot()) return "Root peer access changed while awaiting review.";
+			try {
+				context.guard?.();
+			} catch (error) {
+				return error instanceof Error ? error.message : "Peer context is stale.";
+			}
+			return this.selection.currentFailure(request, selected, settings);
+		};
+		const blocked = checkSelection();
+		if (blocked) return { status: "unavailable", reason: blocked };
+		const packet =
+			request ??
+			(context.consultation && {
+				stage: "plan" as const,
+				objective: context.consultation.objective,
+				artifact: context.consultation.artifact,
+				evidence: context.consultation.evidence,
+				...(consultation.recover && { recover: true }),
+			});
+		if (!packet || (consultation && !Value.Check(peerReviewRequestSchema, packet)))
+			return {
+				status: "unavailable",
+				reason: "Cannot prepare a bounded consultation. Use peer review with selected evidence.",
+			};
+		const bound: BoundPeerReviewRequest = { ...packet, peer: selected.peer, thinkingLevel: selected.thinkingLevel };
+		const admitted = { request: bound, lead: selected.lead, model: selected.model };
 		const { recover: _recover, cwd: _cwd, scope: _scope, ...content } = bound;
 		const contentId = sha256Json({
 			content,
@@ -807,11 +694,11 @@ export class PeerReviewController {
 		const prior = reviews.find((record) => record.key === key);
 		const running = this.runningOnBranch(key, runtime);
 		if (running) {
-			const result = await running;
+			const result = await awaitWithSignal(running, signal);
 			await context.assertCurrent();
 			const failure = checkSelection();
 			if (failure) return { status: "unavailable", reason: failure };
-			return { ...result, usage: undefined, replayed: true };
+			return this.replay(runtime, result);
 		}
 		const unpublished = this.retainedOnBranch(key, runtime);
 		if (unpublished) {
@@ -849,7 +736,7 @@ export class PeerReviewController {
 			if (failure) return { status: "unavailable", reason: failure };
 			const cached = this.cachedOnBranch(key, runtime);
 			return cached
-				? { ...cached, usage: undefined, replayed: true }
+				? this.replay(runtime, cached)
 				: {
 						status: "unavailable",
 						reviewId: key,
@@ -1134,7 +1021,7 @@ export class PeerReviewController {
 			const reviewed: ReviewedPeerResult = {
 				status: "reviewed",
 				validation: "peer_review_only",
-				leadMustResolve: true,
+				leadMustResolve: requiresVerification(input.stage, grounded.report),
 				lead: { ref: formatModelRef(lead.model), thinkingLevel: lead.thinkingLevel },
 				peer: { ref: formatModelRef(peer), thinkingLevel: input.thinkingLevel },
 				stage: input.stage,

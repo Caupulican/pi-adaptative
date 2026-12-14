@@ -66,11 +66,12 @@ Each settled join other than the final one wakes you with one plan update. Read 
 
 ### Review with the peer tool
 
-1. Consult the project peer after orientation, before choosing an approach, when stuck or changing direction, and before delivery. Give it current evidence, the relevant change, adverse facts and known limits.
-2. Sort each finding: act on (blocks a real change), consider (valid, cost unclear), noted (valid, low impact), dismissed (wrong, with the reason).
-3. A finding from two reviewers has more weight than a lone finding. Read the lone finding anyway.
-4. Reproduce each candidate defect in your own lane. Fix the confirmed ones and recheck. Report the rejected ones with evidence.
-5. Never ask again with the same request to get a better answer. An unsettled finding stays open until you gather new evidence.
+1. Call `peer({action:"consult"})` after orientation and before choosing an approach. Add a question when stuck, changing direction or facing conflicting evidence. Pi sends a bounded, redacted excerpt of current work to the project reviewer. New consultations incur usage.
+2. For delivery, call `peer` with action `review`, stage `delivery` and current evidence. Include adverse facts and known limits. Consultation alone cannot certify delivery or resolve open findings.
+3. Sort each finding: act on (blocks a real change), consider (valid, cost unclear), noted (valid, low impact), dismissed (wrong, with the reason).
+4. A finding from two reviewers has more weight than a lone finding. Read the lone finding anyway.
+5. Reproduce each candidate defect in your own lane. Fix the confirmed ones and recheck. Report the rejected ones with evidence.
+6. Never ask again with the same request to get a better answer. An unsettled finding stays open until you gather new evidence.
 
 ### Iterative review in separate sessions
 

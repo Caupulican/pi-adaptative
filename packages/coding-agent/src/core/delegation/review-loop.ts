@@ -11,7 +11,7 @@ import { formatModelRef } from "../models/model-identity.ts";
 /** Maximum consecutive failed review rounds before the lead must reconsider its approach. */
 export const MAX_FAILED_REVIEW_ROUNDS = 3;
 
-export const LEAD_REVIEW_RULE = `For non-trivial work, consult the project peer after orientation, before choosing an approach. Revisit it when stuck, when changing direction and before delivery. Its separate reviewer session can use the same model. Provide contrary evidence and ask it to flag similar bugs together. Resolve findings before another delivery review. Focus follow-ups on newly modified code, callers and regressions. Stop and reconsider the underlying approach after ${MAX_FAILED_REVIEW_ROUNDS} failed rounds. If peer is unavailable, use read-only plan verification or delegate when allowed.`;
+export const LEAD_REVIEW_RULE = `For non-trivial work, consult the project peer after orientation and before choosing an approach. Its separate reviewer session can use the same model. Revisit it when stuck, when evidence conflicts, when changing direction and before delivery. Ask it to flag similar bugs together. Check its advice and fix confirmed defects. Focus follow-ups on newly modified code, callers and regressions. Use current evidence for delivery review and resolve findings before another round. Stop and reconsider the underlying approach after ${MAX_FAILED_REVIEW_ROUNDS} failed rounds. If peer is unavailable, use read-only plan verification or delegate when allowed.`;
 
 const MAX_LISTED_DELTA_FILES = 24;
 const MAX_FILE_HINT_CHARS = 160;

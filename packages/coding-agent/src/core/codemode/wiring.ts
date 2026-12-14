@@ -13,7 +13,7 @@ import {
 	type CodeModeSourceTool,
 	resolveCodeModeToolByName,
 } from "./catalog.ts";
-import { CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
 
 export function codeModeOptions(
 	settings: CodeModeSettings,
@@ -77,8 +77,11 @@ export function codeModePrompt(
 		if (index.trim()) sections.push(index.trimEnd());
 	}
 	if (names.includes("peer") && advisor?.enabled !== false) {
+		const call = names.includes(CODEMODE_EXECUTE_TOOL_NAME)
+			? 'await tools.peer({action:"consult"})'
+			: 'peer({action:"consult"})';
 		sections.push(
-			`Advisor/peer configured: ${advisor?.model ?? "Agent chooses"}${advisor?.thinkingLevel ? ` [${advisor.thinkingLevel}]` : ""}. The separate reviewer remembers project consultations. Supply current evidence and changes since its last review.`,
+			`Advisor/peer configured: ${advisor?.model ?? "Agent chooses"}${advisor?.thinkingLevel ? ` [${advisor.thinkingLevel}]` : ""}. Use ${call} for critique. Add question if useful. Pi shares a redacted excerpt of active work with the project reviewer. New calls incur usage. Use review with explicit evidence for delivery.`,
 		);
 	}
 	return sections.join("\n");

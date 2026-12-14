@@ -22,7 +22,7 @@ import {
 import { resolveMutationKey, WILDCARD_MUTATION_KEY } from "../src/core/codemode/mutation-key.ts";
 import { markNativeParallelDispatch, readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import { classifyCallPolicy } from "../src/core/codemode/scheduler.ts";
-import { codeModeOptions } from "../src/core/codemode/wiring.ts";
+import { codeModeOptions, codeModePrompt } from "../src/core/codemode/wiring.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
 import {
@@ -55,6 +55,16 @@ import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.
 import { assessToolFailure } from "../src/kernel/tool-failure-memory.ts";
 
 const argumentsSchema = Type.Object({ path: Type.String() });
+
+it("advertises a callable peer consultation only on an enabled peer surface", () => {
+	const direct = codeModePrompt(["peer"], []);
+	expect(direct).toContain('peer({action:"consult"})');
+	expect(direct).not.toContain("tools.peer");
+	const names = ["search", "execute", "peer"];
+	expect(codeModePrompt(names, [])).toContain('await tools.peer({action:"consult"})');
+	expect(codeModePrompt(names, [], { enabled: false })).not.toContain("tools.peer");
+	expect(codeModePrompt(["search", "execute"], [])).not.toContain("tools.peer");
+});
 
 it("rejects a script wrapped in a string while permitting an explicit string result", async () => {
 	await expect(runConfinedScript("String.raw`return 1;`")).rejects.toThrow("The entire script is a string literal");
@@ -170,6 +180,7 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 			await tools.read({path:"file"});
 			await tools.edit({path:"file"});
 			await tools.peer({action:"obligations"});
+			await tools.peer({action:"consult"});
 			await tools.bash({command:"set -euo pipefail\\nprintf '%s\\n' check\\nrg -n match source.ts\\ngit diff -- source.ts"});
 			await tools.bash({command:"sed -n '1p' source.ts"});
 			await tools.bash({command:"biome check"});
@@ -184,7 +195,7 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 	expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("held 3") });
 	expect(observe).toHaveBeenCalledTimes(1);
 	expect(edit).toHaveBeenCalledTimes(1);
-	expect(peer).toHaveBeenCalledTimes(1);
+	expect(peer).toHaveBeenCalledTimes(2);
 	expect(process).toHaveBeenCalledTimes(3);
 	expect(judge).toHaveBeenCalledTimes(3);
 	expect(judge).toHaveBeenCalledWith(

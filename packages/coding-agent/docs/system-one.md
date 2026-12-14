@@ -521,17 +521,43 @@ Disabling System One preserves existing verification obligations.
 
 ## Explicit peer review
 
-The lead calls `peer` after orientation and before choosing a substantive approach. It consults
-again when stuck, when changing direction, when evidence conflicts with earlier advice and before
-delivery. The reviewer challenges assumptions and checks the change for counterexamples. The
-lead weighs the advice against the evidence, acts on findings and owns delivery.
+For substantive work, consult the project peer after orientation and before choosing an
+approach. Ask again when stuck, when changing direction or when evidence contradicts earlier
+advice. The reviewer looks for counterexamples and challenges assumptions. The lead checks
+its advice, acts on findings and owns delivery. Only the root can ask. Workers report to their parent.
 
-The peer runs in its own conversation, even when both sessions use the same model and thinking
-level. It has no tools and inherits no foreground messages. Supply the relevant snapshot,
-including adverse evidence and known limits. The reviewer can revisit earlier advice, but only
-the current snapshot can support a new finding. Workers send findings and questions to their
-parent. Only the root can request a consultation. Each new call uses the selected provider and
-spends tokens. Enabling the peer by itself starts no calls.
+### Consult during work
+
+Call `peer({action:"consult"})` for a general critique. To focus it, use a question of up to
+2,000 characters, for example `peer({action:"consult",question:"Which assumption could lose data?"})`.
+In Code Mode use `await tools.peer({action:"consult"})`.
+
+Pi prepares a bounded, redacted excerpt from the current branch. It can contain the active
+goal and requirements, recent owner instructions, new or rewritten plan steps, visible lead
+statements and tool outcomes. A matching file operation can contribute a scoped filename.
+Code Mode file batches contribute tool names and scoped changed paths. Pi omits hidden reasoning,
+raw arguments, file contents, shell output and prior peer results from this excerpt. A path can
+change targets after a read, so its name supplies context only. The reviewer has no tools.
+These observations can be stale. Pi does not read files again or take a live checkout
+fingerprint for advice.
+
+This material goes to the peer provider and can remain in the private project history described
+below. Automatic excerpts stay on the lead provider, API and endpoint. Pi uses the pinned peer,
+or the eligible lead model and effort when unpinned. A fixed peer effort takes precedence.
+Use `review` with selected evidence for another endpoint or checkout.
+
+Each new consultation incurs provider usage. Enabling the peer starts no calls. An unchanged
+retry reuses the receipt. A new owner request or fresh observation can require a new call even
+when its wording matches. Use top-level `recover: true` only after fixing the cause of an unavailable
+attempt. Use `recover_result` to recover a saved response.
+
+Consultations are advisory plan reviews. They share the project reviewer with explicit reviews
+under the same binding. Only current evidence can ground a new finding. Before delivery, use
+`review` with stage `delivery` and current evidence. Consultation cannot satisfy that checkpoint
+or close previous findings. The result flag `leadMustResolve` identifies delivery reports that
+still need action, including on a replay. Check the advice even when no obligation opens.
+
+### Peer selection
 
 Choose the peer in **`/settings` → Peer**. The submenu provides Enabled, Model,
 Thinking and Save scope controls. Selecting a model enables the peer. Save globally, for this
@@ -543,7 +569,7 @@ A pinned model can sit outside the lead's favorites and cycling scope without ch
 Automatic selection respects the current model pool. Provider access, authentication, supported
 effort and quota apply in either case. Pi refuses an unavailable choice without substituting
 another model. A fixed Thinking choice is enforced exactly. **Agent chooses** permits the root to
-request a supported effort; an omitted effort uses the model default. Selecting a different model
+request a supported effort in explicit reviews. An omitted review effort uses the model default. Selecting a different model
 clears an incompatible effort override. Changing the effective preference cancels an active peer
 request when possible and prevents its stale result from satisfying the new selection.
 
@@ -551,7 +577,8 @@ Call `peer` with `{"action":"options"}` to discover exact `provider/model` refer
 all supported `thinkingLevels`, plus the strictly higher `strongerThinkingLevels` for explicit
 stronger review. Options reflect the configured peer choice and its supported effort. Without a
 saved choice, they use the host routing pool. Authentication, quota and model scope apply in both
-cases. Options do not assert strength.
+cases. The `consultation` field and `/peer status` show the model and effort for a consultation
+or explain why it is unavailable. Options do not assert strength.
 Ordinary independent review works at equal effort, including when the root is at maximum effort.
 Effort is never silently clamped.
 

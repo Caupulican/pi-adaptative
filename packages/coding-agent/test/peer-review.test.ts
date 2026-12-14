@@ -14,7 +14,7 @@ import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../src
 import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import { advisorBadge } from "../src/core/codemode/wiring.ts";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
-import { capturePeerReviewContext } from "../src/core/expert-routing/peer-review-context.ts";
+import { capturePeerReviewContext, createPeerReviewRuntime } from "../src/core/expert-routing/peer-review-context.ts";
 import {
 	peerFindingReason,
 	peerReportId,
@@ -27,6 +27,7 @@ import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model
 import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
 import { ReflectionController } from "../src/core/reflection-controller.ts";
 import { RuntimeBuilder } from "../src/core/runtime-builder.ts";
+import type { CredentialExposureBoundary } from "../src/core/secrets/credential-exposure-guard.ts";
 import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
@@ -133,6 +134,54 @@ function reviewHarness(raw = JSON.stringify(report), manager = memorySession()) 
 function guardedPeer(controller: PeerReviewController) {
 	const tool = wrapToolDefinition(createPeerReviewToolDefinition(controller));
 	return wrapToolWithCredentialExposureGuard(tool, process.cwd(), undefined, "mock", true);
+}
+
+function consultationHarness(options: { peerModel?: Model<Api>; enabled?: boolean; root?: boolean } = {}) {
+	const { manager, settings, deps, controller, runCompletion } = reviewHarness(
+		JSON.stringify({
+			verdict: "no_findings",
+			summary: "No concrete issue found in this excerpt.",
+			findings: [],
+			limitations: [],
+		}),
+	);
+	const secret = "fixture-consult-secret-only";
+	const openingEntryId = manager.appendMessage({
+		role: "user",
+		content: `Refactor the parser safely. Synthetic credential: ${secret}`,
+		timestamp: 1,
+	});
+	manager.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "I am checking how the parser handles empty input." }],
+		provider: lead.provider,
+		model: lead.id,
+		api: lead.api,
+		stopReason: "stop",
+		usage: createEmptyUsage(),
+		timestamp: 2,
+	});
+	const peerModel = options.peerModel;
+	settings.clearAdvisorSettings("global");
+	settings.setAdvisorSettings({
+		enabled: options.enabled ?? true,
+		...(peerModel ? { model: `${peerModel.provider}/${peerModel.id}` } : {}),
+	});
+	deps.getModels = () => [lead, peerModel ?? peer];
+	const redactSensitiveText = vi.fn((text: string) => text.replaceAll(secret, "[redacted fixture]"));
+	const getSensitiveValues = vi.fn(() => [secret]);
+	const credentialBoundary: CredentialExposureBoundary = { redactSensitiveText, getSensitiveValues };
+	deps.runtime = createPeerReviewRuntime({
+		getSessionManager: () => manager,
+		getGoal: () => undefined,
+		getCwd: () => process.cwd(),
+		isCurrent: () => options.root ?? true,
+		isSystemOneEnabled: () => false,
+		getVerification: () => undefined,
+		getOrdinaryOpeningEntryId: () => openingEntryId,
+		credentialBoundary,
+	});
+	return { controller, deps, credentialBoundary, runCompletion };
 }
 
 function verificationHost() {
@@ -266,6 +315,7 @@ describe("independent peer review", () => {
 		expect(showStatus).toHaveBeenCalledWith(
 			expect.stringContaining("consultation #2, 1 prior exchange, 345 cache-read tokens"),
 		);
+		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining(`Consult uses ${ref} (persistent)`));
 	});
 
 	it("keeps the reviewer across lead sessions without transferring the lead's journal or obligations", async () => {
@@ -398,7 +448,10 @@ describe("independent peer review", () => {
 		const pin = "other/lead";
 		settings.setAdvisorSettings({ model: pin });
 		deps.getModels = () => [lead, alias, peer];
-		expect(controller.options().peers).toMatchObject([{ ref: pin, strongerThinkingLevels: [] }]);
+		expect(controller.options()).toMatchObject({
+			peers: [{ ref: pin, strongerThinkingLevels: [] }],
+			consultation: { reason: expect.stringContaining("Automatic context cannot cross") },
+		});
 
 		const registry = {
 			refresh: vi.fn(),
@@ -445,10 +498,10 @@ describe("independent peer review", () => {
 	it("keeps plan findings advisory and registers delivery evidence only after the paid report is durable", async () => {
 		const { controller, deps, journal, verification } = reviewHarness();
 		deps.runtime!.isSystemOneEnabled = () => true;
-		await controller.review(request);
+		expect(await controller.review(request)).toMatchObject({ status: "reviewed", leadMustResolve: false });
 		expect(verification.requireReport).not.toHaveBeenCalled();
 		const result = await controller.review({ ...request, stage: "delivery" });
-		expect(result.status).toBe("reviewed");
+		expect(result).toMatchObject({ status: "reviewed", leadMustResolve: true });
 		expect(verification.requireReport).toHaveBeenCalledWith(
 			peerReportId(result.reviewId!),
 			peerReportObligationGroups(report.findings, [], "delivery", result.reviewId!),
@@ -475,7 +528,7 @@ describe("independent peer review", () => {
 			text: JSON.stringify({ ...report, verdict: "no_findings", summary: "Change examined.", findings: [] }),
 		});
 		const delivery = await controller.review({ ...request, stage: "delivery" });
-		expect(delivery.status).toBe("reviewed");
+		expect(delivery).toMatchObject({ status: "reviewed", leadMustResolve: false });
 		expect(journal.read()).toHaveLength(32);
 		expect(journal.read().some((item) => item.key === plan.reviewId)).toBe(false);
 		expect(await controller.reviewCompletion(target)).toMatchObject({ passed: true });
@@ -568,6 +621,11 @@ describe("independent peer review", () => {
 			await reopened.acknowledge(first.reviewId!, "Checked the write order and retained the missing reload check."),
 		).toMatchObject({ validation: "root_decision_only" });
 		expect(reopened.pendingForOpening("opening")).toEqual([]);
+		expect(await controller.review({ ...request, stage: "delivery" })).toMatchObject({
+			status: "reviewed",
+			replayed: true,
+			leadMustResolve: false,
+		});
 		expect(await reopened.review(next)).toMatchObject({ status: "reviewed" });
 		expect(verification.requireReport).not.toHaveBeenCalled();
 	});
@@ -1321,8 +1379,142 @@ describe("advisor controls", () => {
 		reportLiveConfiguration(host as unknown as PeerCommandHost, "global", lead);
 		expect(host.showWarning).not.toHaveBeenCalled();
 		expect(host.showStatus).toHaveBeenCalledWith(
-			expect.stringContaining("same model in a separate reviewer conversation without foreground history"),
+			expect.stringContaining("same model in a separate reviewer conversation"),
 		);
+	});
+});
+
+describe("peer consult tool", () => {
+	it("captures the active root excerpt without a packet, keeps it advisory, and replays in the same reviewer", async () => {
+		for (const pinned of [false, true]) {
+			const { controller, credentialBoundary, runCompletion } = consultationHarness({
+				...(pinned ? { peerModel: peer } : {}),
+			});
+			const tool = guardedPeer(controller);
+			const first = await tool.execute(`consult-${pinned}`, { action: "consult" });
+			expect(first.details).toMatchObject({
+				status: "reviewed",
+				stage: "plan",
+				validation: "peer_review_only",
+				leadMustResolve: false,
+				review: { verdict: "no_findings" },
+			});
+			expect(controller.status().pendingReviewIds).toEqual([]);
+			expect(controller.status().reviews).toHaveLength(1);
+
+			const firstRequest = runCompletion.mock.calls[0]![0];
+			expect(firstRequest.model).toEqual(pinned ? peer : lead);
+			expect(firstRequest.tools).toBeUndefined();
+			expect(firstRequest.history).toEqual([]);
+			const firstText = JSON.stringify(firstRequest.messages);
+			expect(firstText).toContain("Owner input: Refactor the parser safely.");
+			expect(firstText).toContain("Lead: I am checking how the parser handles empty input.");
+			expect(firstText).not.toContain("fixture-consult-secret-only");
+			expect(credentialBoundary.getSensitiveValues).toHaveBeenCalled();
+			expect(credentialBoundary.redactSensitiveText).toHaveBeenCalled();
+
+			const reviewerId = (first.details as { reviewerSession: { id: string } }).reviewerSession.id;
+			const replay = await tool.execute(`consult-replay-${pinned}`, { action: "consult" });
+			expect(replay.details).toMatchObject({ replayed: true, reviewerSession: { id: reviewerId } });
+			expect(runCompletion).toHaveBeenCalledTimes(1);
+
+			const focused = await tool.execute(`consult-question-${pinned}`, {
+				action: "consult",
+				question: "Challenge the empty-input handling.",
+			});
+			expect(focused.details).toMatchObject({
+				status: "reviewed",
+				reviewerSession: { id: reviewerId, consultation: 2 },
+			});
+			expect(JSON.stringify(runCompletion.mock.calls[1]![0].messages)).toContain(
+				"Challenge the empty-input handling.",
+			);
+			expect(controller.status().pendingReviewIds).toEqual([]);
+			const formal = await controller.review({ ...request, peer: pinned ? peerRef : "fixture/lead" });
+			expect(formal).toMatchObject({ status: "reviewed", reviewerSession: { id: reviewerId, consultation: 3 } });
+			expect(runCompletion.mock.calls[2]![0].history).toHaveLength(4);
+		}
+	});
+
+	it("blocks malformed questions, unscoped lead fallback and model drift before charging", async () => {
+		const { controller, deps, credentialBoundary, runCompletion } = consultationHarness();
+		for (const question of ["", "   ", "x".repeat(2_001)]) {
+			expect(await controller.consult({ question })).toMatchObject({ status: "unavailable" });
+		}
+		const available = deps.getModels;
+		deps.getModels = vi.fn(() => [peer]);
+		expect(await controller.consult()).toMatchObject({ status: "unavailable" });
+		expect(deps.getModels).toHaveBeenCalledWith(undefined);
+		expect(credentialBoundary.getSensitiveValues).not.toHaveBeenCalled();
+		deps.getModels = available;
+		credentialBoundary.getSensitiveValues = () => {
+			deps.getLead = () => ({ model: lead, thinkingLevel: "high" });
+			return [];
+		};
+		expect(await controller.consult()).toMatchObject({
+			status: "unavailable",
+			reason: expect.stringContaining("changed"),
+		});
+		expect(controller.status().reviews).toHaveLength(0);
+		expect(runCompletion).not.toHaveBeenCalled();
+	});
+
+	it("retries an unavailable consult only on explicit recovery and never rerolls a completed answer", async () => {
+		const { controller, runCompletion } = consultationHarness();
+		runCompletion.mockRejectedValueOnce(new Error("provider unavailable"));
+		expect(await controller.consult()).toMatchObject({ status: "unavailable" });
+		expect(await controller.consult()).toMatchObject({ status: "unavailable", replayed: true });
+		expect(runCompletion).toHaveBeenCalledOnce();
+		expect(await controller.consult({ recover: true })).toMatchObject({ status: "reviewed" });
+		expect(await controller.consult({ recover: true })).toMatchObject({ status: "reviewed", replayed: true });
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
+	it("refuses disabled, non-root and cross-provider, API or endpoint consults before redaction or completion", async () => {
+		const incompatible: Model<Api>[] = [
+			{ ...peer, provider: "other-provider" },
+			{ ...peer, api: "openai-responses" as Api },
+			{ ...peer, baseUrl: "https://other.invalid" },
+		];
+		for (const options of [{ enabled: false }, { root: false }]) {
+			const { controller, credentialBoundary, runCompletion } = consultationHarness(options);
+			const result = await guardedPeer(controller).execute("blocked-consult", { action: "consult" });
+			expect(result.details).toMatchObject({ status: "unavailable" });
+			expect(runCompletion).not.toHaveBeenCalled();
+			expect(credentialBoundary.getSensitiveValues).not.toHaveBeenCalled();
+			expect(credentialBoundary.redactSensitiveText).not.toHaveBeenCalled();
+		}
+
+		for (const peerModel of incompatible) {
+			const { controller, credentialBoundary, runCompletion } = consultationHarness({ peerModel });
+			const result = await guardedPeer(controller).execute("cross-boundary-consult", { action: "consult" });
+			expect(result.details).toMatchObject({
+				status: "unavailable",
+				reason: expect.stringContaining("Automatic context cannot cross"),
+			});
+			expect(runCompletion).not.toHaveBeenCalled();
+			expect(credentialBoundary.getSensitiveValues).not.toHaveBeenCalled();
+			expect(credentialBoundary.redactSensitiveText).not.toHaveBeenCalled();
+		}
+	});
+
+	it("rejects mixed formal-review and consult-only arguments without rerouting", async () => {
+		const { controller, credentialBoundary, runCompletion } = consultationHarness();
+		const tool = guardedPeer(controller);
+		const invalidCalls = [
+			tool.execute("mixed-consult", {
+				action: "consult",
+				review: { ...request, stage: "delivery", selection: "stronger" },
+			}),
+			tool.execute("mixed-review", { action: "review", review: request, question: "Use this as a consult." }),
+			tool.execute("question-on-status", { action: "status", question: "Not a consult action." }),
+			tool.execute("recover-on-options", { action: "options", recover: true }),
+		];
+		const results = await Promise.all(invalidCalls);
+		for (const result of results) expect(result.details).toMatchObject({ status: "unavailable" });
+		expect(runCompletion).not.toHaveBeenCalled();
+		expect(credentialBoundary.getSensitiveValues).not.toHaveBeenCalled();
+		expect(credentialBoundary.redactSensitiveText).not.toHaveBeenCalled();
 	});
 });
 

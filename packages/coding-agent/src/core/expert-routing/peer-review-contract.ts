@@ -107,6 +107,22 @@ export const peerReviewRequestSchema = Type.Object(
 );
 export type PeerReviewRequest = Static<typeof peerReviewRequestSchema>;
 
+/** A consultation asks for advice on this request. Only an explicit review can claim delivery coverage. */
+export const peerConsultationSchema = Type.Object(
+	{
+		question: Type.Optional(
+			Type.String({
+				minLength: 1,
+				maxLength: MAX_ROUTE_CHOICE_REQUEST_CHARACTERS / 2,
+				description: "Optional focus for a critique of the active work. Omit for a general challenge.",
+			}),
+		),
+		recover: peerReviewRequestSchema.properties.recover,
+	},
+	{ additionalProperties: false },
+);
+export type PeerConsultation = Static<typeof peerConsultationSchema>;
+
 /** One finding contract for provider responses and durable advisor receipts. */
 export const peerFindingsSchema = Type.Array(
 	Type.Object(
