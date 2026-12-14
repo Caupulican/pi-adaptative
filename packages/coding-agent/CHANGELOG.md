@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.105.34] - 2026-12-14
 
 This patch includes the changes from v0.105.33, which was tagged but never published.
 
