@@ -12,6 +12,7 @@ import {
 	resolvePeerReviewOperationCwd,
 } from "../src/core/expert-routing/peer-review-context.ts";
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
+import { PeerSessionStore } from "../src/core/expert-routing/peer-session-store.ts";
 import { TypeSafeEvidenceMaterializer } from "../src/core/review/typesafe-evidence-materializer.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { findCandidateRepository } from "../src/core/system-one/candidate-snapshot.ts";
@@ -383,6 +384,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 					messages: [],
 				}),
 				runtime: {
+					sessions: new PeerSessionStore(() => manager),
 					isRoot: () => true,
 					isSystemOneEnabled: () => true,
 					getVerification: () => coordinator,
@@ -413,18 +415,20 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				["app.ts", "../BinaryAnalysis/analyzer.py"],
 				["app.ts", "../notes.md"],
 			]) {
-				const mixed = await controller.review({
-					stage: "delivery",
-					objective: "Review two checkouts",
-					artifact: "Diff across projects",
-					evidence: "app.ts and analyzer.py",
-					cwd: root,
-					newlyModifiedFiles,
-				});
-				expect(mixed).toMatchObject({
-					status: "unavailable",
-					reason: expect.stringContaining("one review per checkout"),
-				});
+				for (const stage of ["plan", "delivery"] as const) {
+					const mixed = await controller.review({
+						stage,
+						objective: "Review two checkouts",
+						artifact: "Diff across projects",
+						evidence: "app.ts and analyzer.py",
+						cwd: root,
+						newlyModifiedFiles,
+					});
+					expect(mixed).toMatchObject({
+						status: "unavailable",
+						reason: expect.stringContaining("one review per checkout"),
+					});
+				}
 			}
 			expect(completion).not.toHaveBeenCalled();
 			expect(journal.read()).toHaveLength(0);
@@ -891,6 +895,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 					messages: [],
 				}),
 				runtime: {
+					sessions: new PeerSessionStore(() => manager),
 					isRoot: () => true,
 					isSystemOneEnabled: () => true,
 					getVerification: () => coordinator,

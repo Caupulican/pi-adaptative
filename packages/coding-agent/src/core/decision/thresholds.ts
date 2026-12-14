@@ -162,6 +162,9 @@ export const CHOICE_ACT = Object.freeze({
 /** Runner-up margin, only where a close second changes what code does; unmeasured. */
 export const CHOICE_RUNNER_UP_MARGIN = 0.15;
 
+/** Existing threshold for an explicit task-specific stronger peer judgment. Unmeasured. */
+export const PEER_STRENGTH_MIN_PROBABILITY = 0.95;
+
 /**
  * The authority line's gate on a Choice (on P(chosen option)) or a Score (on its confidence): decide
  * at 0.9, ask a narrower follow-up from 0.8, below that the answer decides nothing.

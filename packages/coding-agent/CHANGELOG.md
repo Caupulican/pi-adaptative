@@ -2,7 +2,9 @@
 
 ### Fixed
 
-- With System One enabled, the lead gets a bounded follow-up for unresolved delivery findings. A new review of the same checkout waits for the earlier report to be handled. Unrelated reads no longer invalidate a resolution in progress.
+- The peer can use the lead model in a separate project conversation. Saved sessions reuse bounded reviewer history across restarts. `/peer status` shows the latest consultation and provider cache reads.
+- The lead gets a bounded follow-up for unresolved delivery findings. Another delivery review of that checkout and objective waits for the earlier report to be handled, even with System One off. Unrelated reads no longer invalidate a resolution in progress.
+- `peer recover_result` can recover an unpublished paid report after restarting the owning session, even after other consultations rotate the reviewer's history.
 - Peer tools now expose `reviewId` consistently through review, status and obligations. Use it instead of `reviewKey` for acknowledgement, recovery and disposal. Existing journals remain readable.
 - Delivery reviews honor checkout-relative paths under an explicit review directory and retain the checkout when the active directory changes.
 

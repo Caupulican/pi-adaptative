@@ -799,7 +799,7 @@ export class InteractiveLayout {
 			getCacheRemainingMs: () => this.cacheClock.remainingMs(),
 			getAutonomyStatus: () => port.footerDataProvider.getAutonomyStatus(),
 			getExtensionStatuses: () => port.footerDataProvider.getExtensionStatuses(),
-			getAdvisorBadge: () => advisorBadge(port.getSettings().getAdvisorSettings?.(), port.getSession().model),
+			getAdvisorBadge: () => advisorBadge(port.getSettings().getAdvisorSettings?.()),
 			getPeerFindingCount: () => port.getSession().getSemanticVerificationObligations().length,
 		};
 		const statusProjection = this.projectView(() =>

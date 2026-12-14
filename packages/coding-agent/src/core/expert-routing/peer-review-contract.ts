@@ -14,7 +14,7 @@ export function peerReviewId(item: { source: string; reportId?: string }): strin
 }
 
 export const PEER_DELIVERY_GUIDANCE =
-	"Inspect peer status and peer obligations. Investigate every item, repair confirmed defects and recheck. Use peer resolve with same-lane receipts for each repair or refutation. Keep unproven limitations explicit.";
+	"Inspect peer status. Investigate every item, repair confirmed defects and recheck. With System One enabled, inspect peer obligations and use peer resolve with same-lane receipts for each repair or refutation. Keep unproven limitations explicit.";
 
 /** A report disposition records the lead's decision separately from receipt-based validation. */
 export const PEER_DISPOSITION_GUIDANCE =
@@ -95,7 +95,7 @@ export const peerReviewRequestSchema = Type.Object(
 			Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
 				maxItems: 64,
 				description:
-					"Use absolute paths or paths relative to the session or explicit review cwd. Use absolute paths if ambiguous. One checkout per delivery review.",
+					"Use absolute paths or paths relative to the session or explicit review cwd. Use absolute paths if ambiguous. One checkout per review.",
 			}),
 		),
 		cwd: Type.Optional(
@@ -119,3 +119,18 @@ export const peerFindingsSchema = Type.Array(
 	),
 	{ maxItems: 8 },
 );
+
+export const reportSchema = Type.Object(
+	{
+		verdict: Type.Union([
+			Type.Literal("no_findings"),
+			Type.Literal("findings"),
+			Type.Literal("insufficient_evidence"),
+		]),
+		summary: Type.String({ minLength: 1, maxLength: 2000 }),
+		findings: peerFindingsSchema,
+		limitations: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 8 }),
+	},
+	{ additionalProperties: false },
+);
+export type PeerReport = Static<typeof reportSchema>;

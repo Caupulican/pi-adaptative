@@ -94,6 +94,7 @@ import { execCommand } from "./exec.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { capturePeerReviewContext, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
+import { PeerSessionStore } from "./expert-routing/peer-session-store.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type { ExtensionImportAuthority } from "./extension-import-authority.ts";
 import { type ContinuousChatAudit, createCoreDiagnosticsToolDefinitions } from "./extensions/builtin.ts";
@@ -1010,10 +1011,7 @@ export class RuntimeBuilder {
 		const controller = this._peerReviewController;
 		const reviewIds = controller?.pendingForOpening(openingEntryId);
 		if (!reviewIds?.length) return;
-		const available =
-			!!controller?.verification &&
-			this.getPeerReviewController() === controller &&
-			this.deps.getActiveToolNames().includes("peer");
+		const available = !!controller?.canDisposition && this.deps.getActiveToolNames().includes("peer");
 		return { reviewIds, available };
 	}
 
@@ -1565,6 +1563,15 @@ export class RuntimeBuilder {
 						)
 					: undefined;
 			if (this.deps.getScopedModelCandidates && toolAccess.allows("peer")) {
+				const owner = {
+					getSessionManager: () => this.deps.getSessionManager(),
+					getGoal: () => this.deps.getGoalStateSnapshot(),
+					getCwd: () => this._taskDirectories.cwd,
+					isCurrent: () =>
+						this._peerReviewController !== undefined &&
+						this.getPeerReviewController() === this._peerReviewController,
+					isSystemOneEnabled: () => this.isSystemOneEnabled(),
+				};
 				this._peerReviewController ??= new PeerReviewController({
 					getLead: () => {
 						const state = this.deps.getAgent().state;
@@ -1585,33 +1592,15 @@ export class RuntimeBuilder {
 					getJudge: () => (this.isSystemOneEnabled() ? this.deps.getSystemOneController?.() : undefined),
 					runCompletion: (options) => this.deps.runIsolatedCompletion(options),
 					runtime: {
-						hasBranchEntry: (entryId) =>
-							this.deps
-								.getSessionManager()
-								.getBranch()
-								.some((entry) => entry.id === entryId),
-						isRoot: () =>
-							this.getPeerReviewController() === this._peerReviewController &&
-							this._peerReviewController !== undefined,
-						isSystemOneEnabled: () => this.isSystemOneEnabled(),
+						hasBranchEntry: (entryId) => owner.getSessionManager().isEntryOnDurableBranch(entryId),
+						sessions: new PeerSessionStore(owner.getSessionManager),
+						journal: new PeerReviewJournal(owner.getSessionManager),
+						isRoot: owner.isCurrent,
+						isSystemOneEnabled: owner.isSystemOneEnabled,
 						getVerification: () => this.deps.getSystemOneController?.()?.verification,
 						getOrdinaryOpeningEntryId: this.deps.getOrdinaryOpeningEntryId,
-						getCwd: () => this._taskDirectories.cwd,
-						journal: new PeerReviewJournal(() => this.deps.getSessionManager()),
-						captureContext: (signal, options) =>
-							capturePeerReviewContext(
-								{
-									getSessionManager: () => this.deps.getSessionManager(),
-									getGoal: () => this.deps.getGoalStateSnapshot(),
-									getCwd: () => this._taskDirectories.cwd,
-									isCurrent: () =>
-										this.getPeerReviewController() === this._peerReviewController &&
-										this._peerReviewController !== undefined,
-									isSystemOneEnabled: () => this.isSystemOneEnabled(),
-								},
-								signal,
-								options,
-							),
+						getCwd: owner.getCwd,
+						captureContext: (signal, options) => capturePeerReviewContext(owner, signal, options),
 					},
 				});
 				this._baseToolDefinitions.set("peer", createPeerReviewToolDefinition(this._peerReviewController));

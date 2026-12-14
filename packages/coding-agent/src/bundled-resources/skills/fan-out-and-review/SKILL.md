@@ -66,15 +66,15 @@ Each settled join other than the final one wakes you with one plan update. Read 
 
 ### Review with the peer tool
 
-1. Use the peer tool for an independent review by a different model. Give it the full change, the evidence and the known limits. Do not hide adverse facts.
+1. Consult the project peer after orientation, before choosing an approach, when stuck or changing direction, and before delivery. Give it current evidence, the relevant change, adverse facts and known limits.
 2. Sort each finding: act on (blocks a real change), consider (valid, cost unclear), noted (valid, low impact), dismissed (wrong, with the reason).
 3. A finding from two reviewers has more weight than a lone finding. Read the lone finding anyway.
 4. Reproduce each candidate defect in your own lane. Fix the confirmed ones and recheck. Report the rejected ones with evidence.
 5. Never ask again with the same request to get a better answer. An unsettled finding stays open until you gather new evidence.
 
-### Two-model iterative review loop
+### Iterative review in separate sessions
 
-1. For any non-trivial approach or code change (skip pure Q&A and trivial 1-line typos), keep implementation and review in separate sessions using two models: run the implementer in its lane and dispatch an isolated `readOnly: true` reviewer subagent on a second distinct model (`delegate`, `plan` verify, or `peer` for bounded snapshots). Prefer the configured Peer Advisor or another authenticated model family; fall back to a fresh isolated subagent on the lead model only with an explicit warning when no second model is available.
+1. Keep implementation and review in separate sessions. The configured `peer` keeps its own conversation for the checkout and can use the lead model. Its history helps it question earlier choices. Only the latest snapshot supports a current finding. For a reviewer that must read files directly, use a permitted read-only `delegate` or `plan` verification step under the worker model policy.
 2. Flag similar bugs together: ask the reviewer to scan for sibling instances of the same defect pattern and report them grouped in one round so fixes close the class at once.
 3. Focus subsequent reviews on newly modified code: pass `newlyModifiedFiles` (or only the files changed since the prior round plus direct callers/regressions) on Round 2+ so follow-up rounds do not re-audit unchanged files from scratch.
 4. Reconsider the approach after 3 failed rounds: when 3 consecutive review rounds return findings without passing, stop patching symptoms, step back to re-evaluate the underlying design (or propose a clean alternative), reset the approach generation, and start fresh.

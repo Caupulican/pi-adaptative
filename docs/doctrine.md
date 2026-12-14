@@ -103,15 +103,19 @@ change. Follow-up deduplication respects owner edits throughout the session file
 Enforced by: packages/coding-agent/test/lesson-candidates.test.ts; packages/coding-agent/test/owner-follow-up-history.test.ts
 
 **Each run uses its own settings and messages.** Changes to provider hooks apply to the
-next run. An isolated peer request captures its input before callbacks can change it. One delivery
-review can bind only one checkout. Declared changes in multiple checkouts need separate reviews,
+next run. An isolated peer request captures its input before callbacks can change it. The peer
+has a separate, tool-free conversation even on the lead model. Only an explicitly stronger
+review needs a distinct model and a higher effort. A saved session reuses the reviewer's bounded
+history within the same checkout, host home and provider binding. Only the current snapshot can
+ground a finding. The requesting branch owns the paid report until disposition, independently
+of reviewer history rotation. Declared changes in multiple checkouts need separate reviews,
 including when the session starts in their common parent directory. Review scope excludes native system directories and shared roots on every host, including paths reached through aliases.
 An open delivery finding stays with its checkout across edits and objectives. A later review
 cannot clear it. The lead uses the report's public `reviewId` to recover a saved result or
 record an explicit decision, which remains distinct from receipt-based validation. An ordinary
 request can spend one existing continuation on its pending reports. If they remain open, the
 request stays unverified. A different request cannot inherit that continuation.
-Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts
+Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/peer-session-store.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
 before publishing the migration marker. After validation, persist the listing cutoff and any

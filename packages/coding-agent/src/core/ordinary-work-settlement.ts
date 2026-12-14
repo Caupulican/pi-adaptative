@@ -167,7 +167,7 @@ export async function reviewOrdinaryWork(
 		}
 		if (work.checkpoint(held, { status: "unverified", reason: "peer_findings_pending" }))
 			warn(
-				`This request still has ${pending.length} open peer ${pending.length === 1 ? "report" : "reports"}. Inspect peer status and peer obligations for the remaining findings.`,
+				`This request still has ${pending.length} open peer ${pending.length === 1 ? "report" : "reports"}. Inspect peer status for the remaining findings.`,
 			);
 		return;
 	}

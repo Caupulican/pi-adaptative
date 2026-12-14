@@ -27,7 +27,7 @@ export function isAssistantCommentary(content: Pick<TextContent, "textSignature"
 	return assistantTextPhase(content) === "commentary";
 }
 
-export function assistantAnswerTextParts(message: AssistantMessage | undefined): string[] {
+export function assistantAnswerTextParts(message: Pick<AssistantMessage, "content"> | undefined): string[] {
 	const content = message?.content;
 	if (typeof content === "string") return [content];
 	const parts: string[] = [];
@@ -37,6 +37,6 @@ export function assistantAnswerTextParts(message: AssistantMessage | undefined):
 	return parts;
 }
 
-export function assistantResultText(message: AssistantMessage): string {
+export function assistantResultText(message: Pick<AssistantMessage, "content">): string {
 	return assistantAnswerTextParts(message).join("");
 }

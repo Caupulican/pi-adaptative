@@ -105,18 +105,21 @@ export function modelPickerOptions(
 		const ref = formatModelRef(model);
 		const provider = registry.getProviderDisplayName(model.provider);
 		const current = modelsAreEqual(model, lead);
-		const excluded = Boolean(advisor && sameReviewModel(model.id, lead?.id));
 		const active = advisor ? Boolean(advisor.enabled && advisor.model === ref) : current;
 		const parts: string[] = [];
 		const [priority, label] = advisor ? peerAuth(registry, model) : settingsAuth(registry, model);
 		if (advisor) {
 			if (active) parts.push(advisor.thinkingLevel ? `✓ active (${advisor.thinkingLevel})` : "✓ active");
-			if (excluded) parts.push(current ? "(current lead)" : "(same model ID as lead)");
+			if (sameReviewModel(model.id, lead?.id))
+				parts.push(
+					current
+						? "(lead model · separate reviewer conversation)"
+						: "(same model ID as lead · separate reviewer conversation)",
+				);
 		}
 		parts.push(provider, label + (!advisor && current ? interfaceText().autoLearn.current : ""));
 		if (model.name && model.name !== model.id) parts.push(model.name);
 		return {
-			excluded,
 			active,
 			priority,
 			provider,
@@ -128,7 +131,6 @@ export function modelPickerOptions(
 		rows,
 		(row) => row.id,
 		(a, b) =>
-			Number(a.excluded) - Number(b.excluded) ||
 			Number(b.active) - Number(a.active) ||
 			a.priority - b.priority ||
 			a.provider.localeCompare(b.provider) ||

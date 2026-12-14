@@ -148,7 +148,7 @@ function isDisallowedCandidateRoot({ root, kind }: { kind: "repository" | "outco
 /**
  * Resolves the target candidate repository/directory for a peer review from explicit `cwd`/`scope`,
  * `newlyModifiedFiles`, or file paths cited in `evidence`. Returns `undefined` when the review
- * belongs to the session's own repository/directory. A delivery cannot bind one fingerprint to two checkouts.
+ * belongs to the session's own repository/directory. A single reviewer history belongs to one checkout.
  */
 export function resolvePeerReviewOperationCwd(
 	request: {
@@ -199,8 +199,8 @@ export function resolvePeerReviewOperationCwd(
 			// A deleted path with no concrete entry under either base retains the documented session checkout.
 			return sessionEntry || (!declaredEntry && sessionRoot.kind === "repository") ? sessionRoot : declaredRoot;
 		});
-	// A delivery receipt has one candidate fingerprint. A workspace above its checkouts has none.
-	if (request.stage === "delivery" && modified.length) {
+	// Keep mixed-project material out of persistent review history, including advisory plans.
+	if (request.stage && modified.length) {
 		const roots = new Set(
 			modified.filter((item) => item.kind === "repository").map((item) => canonicalPathScopeIdentity(item.root)),
 		);
@@ -414,7 +414,9 @@ export async function capturePeerReviewContext(
 	};
 	return {
 		scope,
-		operationCwd: options?.skipDeliveryFingerprint ? undefined : (fingerprint?.repositoryRoot ?? targetCwd),
+		operationCwd:
+			fingerprint?.repositoryRoot ??
+			(options?.skipDeliveryFingerprint ? locateCandidateRoot(targetCwd).root : targetCwd),
 		objective: { ...objective, evidence: outcomeEvidence },
 		assertCurrent: async () => {
 			assertOwner();

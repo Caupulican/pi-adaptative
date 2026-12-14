@@ -711,7 +711,7 @@ export const SETTINGS_SCREEN = {
 		model: {
 			label: "Model",
 			description:
-				"Choose a peer from configured accounts. Lead model, quota and explicit --models/SDK scope can make a choice unavailable.",
+				"The peer keeps its own project conversation and can use the lead model. It sees review snapshots only. Provider access and quota still apply.",
 		},
 		thinking: {
 			label: "Thinking",

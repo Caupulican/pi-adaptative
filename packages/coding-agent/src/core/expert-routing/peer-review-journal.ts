@@ -4,7 +4,8 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
-import { peerFindingsSchema } from "./peer-review-contract.ts";
+import { type PeerReport, peerFindingsSchema } from "./peer-review-contract.ts";
+import { peerSessionBindingSchema, reviewerSessionSchema } from "./peer-session-store.ts";
 
 const CUSTOM_TYPE = "pi_root_peer_reviews";
 const MAX_REVIEWS = 32;
@@ -21,6 +22,9 @@ export type PeerReviewScope = Static<typeof scopeSchema>;
 
 const receiptSchema = Type.Object({
 	key: Type.String(),
+	/** Private lookup for a paid consultation that completed before the branch receipt could be published. */
+	sessionBinding: Type.Optional(peerSessionBindingSchema),
+	reviewerSession: Type.Optional(reviewerSessionSchema),
 	/** Owning ordinary request, kept out of the paid review identity. Earlier journals have no such claim. */
 	openingEntryId: Type.Optional(Type.String({ minLength: 1 })),
 	scope: scopeSchema,
@@ -92,7 +96,7 @@ export function mayRecoverReview(
 }
 
 /** Older receipts used the candidate content alone. Reuse those receipts only on their owning checkout. */
-export function deliveryReviewId(
+export function scopedReviewId(
 	reviews: readonly PeerReviewReceipt[],
 	contentId: string,
 	cwd: string | undefined,
@@ -125,6 +129,38 @@ export class PeerReviewJournal {
 		return entry.data.reviews;
 	}
 
+	/**
+	 * A branch can descend from the pending entry before another branch publishes the paid result.
+	 * Only that exact attempt can read the immutable report back from the append-only session.
+	 * Never inherit a sibling's disposition, verification, or completion credit.
+	 */
+	publishedAttempt(pending: PeerReviewReceipt) {
+		const binding = pending.sessionBinding;
+		if (pending.outcome !== "pending" || !binding || pending.attemptDisposition) return;
+		const manager = this.manager();
+		const matches = (review: PeerReviewReceipt) =>
+			review.key === pending.key &&
+			review.sessionBinding?.attempt === binding.attempt &&
+			review.sessionBinding.partition === binding.partition;
+		if (
+			pending.scope.sessionId !== manager.getSessionId() ||
+			!this.read().some((review) => review.outcome === "pending" && !review.attemptDisposition && matches(review))
+		)
+			return;
+		// Cold recovery only. The active writer and its unpublished copy are checked first.
+		const entries = manager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i]!;
+			if (entry.type !== "custom" || entry.customType !== CUSTOM_TYPE) continue;
+			if (!Value.Check(journalSchema, entry.data) || entry.data.sessionId !== pending.scope.sessionId) continue;
+			const paid = entry.data.reviews.find((review) => review.outcome === "reviewed" && matches(review));
+			if (!paid?.verdict || !paid.reviewerSession || !manager.isEntryDurableForSession(entry.id)) continue;
+			const { verdict, summary, findings, limitations } = paid;
+			const report: PeerReport = { verdict, summary, findings, limitations };
+			return { session: paid.reviewerSession, report };
+		}
+	}
+
 	record(receipt: PeerReviewReceipt, protectedKeys?: ReadonlySet<string>, open?: ReadonlyMap<string, string>): string {
 		const manager = this.manager();
 		if (receipt.scope.sessionId !== manager.getSessionId()) throw new Error("Peer review session changed.");
@@ -145,6 +181,7 @@ export class PeerReviewJournal {
 						!((open || previous.scope.semanticEnabled) && pendingVerification(previous)) &&
 						(previous.scope.sessionId !== receipt.scope.sessionId ||
 							previous.scope.objectiveId !== receipt.scope.objectiveId ||
+							(previous.stage === "plan" && previous.outcome === "reviewed") ||
 							previous.settled ||
 							previous.acknowledgement ||
 							(open && previous.stage === "delivery" && previous.verificationRecorded) ||
@@ -160,10 +197,14 @@ export class PeerReviewJournal {
 			}
 			reviews.push(receipt);
 		}
-		return manager.appendCustomEntry(CUSTOM_TYPE, {
+		const entryId = manager.appendCustomEntry(CUSTOM_TYPE, {
 			version: 1,
 			sessionId: manager.getSessionId(),
 			reviews,
 		});
+		// A buffered first entry cannot anchor a paid dispatch or supersede its recovery copy.
+		manager.flushBufferedEntries();
+		if (!manager.isEntryOnDurableBranch(entryId)) throw new Error("Peer receipt is not on the durable branch.");
+		return entryId;
 	}
 }

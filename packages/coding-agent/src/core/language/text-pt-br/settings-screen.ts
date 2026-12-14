@@ -716,7 +716,7 @@ export const SETTINGS_SCREEN = {
 		model: {
 			label: "Modelo",
 			description:
-				"Escolha o modelo do peer entre as contas configuradas. O modelo líder, a cota e o escopo explícito de --models/SDK podem tornar uma escolha indisponível.",
+				"O peer mantém uma conversa própria por projeto e pode usar o mesmo modelo da sessão principal. Ele recebe apenas o material de revisão. O acesso e a cota do provedor continuam valendo.",
 		},
 		thinking: {
 			label: "Raciocínio",

@@ -62,7 +62,7 @@ For high-stakes work, check which independent review already covers the delivere
 
 ### Hear the other side
 
-When the owner holds a hard stance on a consequential decision, get the counter-argument from a different model: `peer` with stage `plan`, asked to argue the opposite with evidence. Report both sides and the evidence; the owner decides.
+When the owner holds a hard stance on a consequential decision, ask the separate `peer` session at stage `plan` for the strongest evidence-backed counterargument. Report both sides and the evidence. The owner decides.
 
 ### Offer the quiz on high stakes
 

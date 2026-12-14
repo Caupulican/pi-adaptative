@@ -521,22 +521,27 @@ Disabling System One preserves existing verification obligations.
 
 ## Explicit peer review
 
-The root model uses the native `peer` peer for plans with material uncertainty and delivery review.
-It remains the executor; the peer receives only the supplied snapshot and has no tools or inherited
-foreground history. This review uses the host's configured provider connections and spends tokens on
-the chosen peer. Workers cannot launch a peer review: they send findings and questions to their parent.
-Peer calls never spawn another peer or a worker.
+The lead calls `peer` after orientation and before choosing a substantive approach. It consults
+again when stuck, when changing direction, when evidence conflicts with earlier advice and before
+delivery. The reviewer challenges assumptions and checks the change for counterexamples. The
+lead weighs the advice against the evidence, acts on findings and owns delivery.
+
+The peer runs in its own conversation, even when both sessions use the same model and thinking
+level. It has no tools and inherits no foreground messages. Supply the relevant snapshot,
+including adverse evidence and known limits. The reviewer can revisit earlier advice, but only
+the current snapshot can support a new finding. Workers send findings and questions to their
+parent. Only the root can request a consultation. Each new call uses the selected provider and
+spends tokens. Enabling the peer by itself starts no calls.
 
 Choose the peer in **`/settings` → Peer**. The submenu provides Enabled, Model,
 Thinking and Save scope controls. Selecting a model enables the peer. Save globally, for this
-project, or for the directory profile; the highest configured scope replaces the entire lower-scope
-peer configuration. The selector shows the effective selection and warns when another scope masks
-a change. Selecting or enabling a peer does not purchase a review: the root requests each review.
-Independent review works with System One off.
+project, or for the directory profile. The highest configured scope replaces the entire lower-scope
+peer configuration. The selector warns when another scope masks a change. Independent review
+works with System One off. The optional `stronger` selection has separate requirements below.
 
-An explicit model choice is honored even outside router favorites without changing those favorites.
-Explicit `--models`/SDK scope, model-pool policy, configured authentication, quota and the distinct-lead
-check still apply. An unavailable choice produces a warning and refuses review instead of substituting
+A pinned model can sit outside the lead's favorites and cycling scope without changing them.
+Automatic selection respects the current model pool. Provider access, authentication, supported
+effort and quota apply in either case. Pi refuses an unavailable choice without substituting
 another model. A fixed Thinking choice is enforced exactly. **Agent chooses** permits the root to
 request a supported effort; an omitted effort uses the model default. Selecting a different model
 clears an incompatible effort override. Changing the effective preference cancels an active peer
@@ -550,12 +555,12 @@ cases. Options do not assert strength.
 Ordinary independent review works at equal effort, including when the root is at maximum effort.
 Effort is never silently clamped.
 
-Then call `peer` with `action: "review"` and a `review` object containing:
+The `peer` action `review` accepts a `review` object with the following fields.
 
 | Field | Content |
 |---|---|
-| `peer` | Exact reference disclosed by `options`; omit when a peer model is configured. A conflicting model is refused. |
-| `thinkingLevel` | Omit to use a configured fixed effort or the model default. Otherwise choose a disclosed supported level; stronger review needs higher effort. A conflicting fixed effort is refused. |
+| `peer` | Exact reference disclosed by `options`. Omit when a peer model is configured. A conflicting model is refused. |
+| `thinkingLevel` | Omit to use a configured fixed effort or the model default. Otherwise choose a disclosed supported level. Stronger review needs higher effort. A conflicting fixed effort is refused. |
 | `selection` | Optional `independent` (default) or `stronger`. |
 | `recover` | Optional explicit recovery of a previously unavailable attempt after its cause was addressed. Completed reviews cannot be rerolled. |
 | `stage` | `plan` or `delivery`. |
@@ -565,55 +570,73 @@ Then call `peer` with `action: "review"` and a `review` object containing:
 | `cwd` | Directory of the checkout being reviewed. |
 | `newlyModifiedFiles` | Changed paths in that checkout. Use absolute paths when a name exists under both the session directory and the review directory. |
 
-Independent review needs no System One model-strength judgment and works with System One disabled.
-The root's branch journal and repository fingerprint own its lifetime. Repository discovery or
-fingerprint errors refuse the review; an actual non-repository task is identified as a supplied-snapshot
-review. It requires
-`workflow.delegate`; stronger selection and proof resolution additionally require `semantic.judge`.
+### Project history and recovery
 
-`peer status` returns bounded durable review receipts, including pending/unavailable attempts,
-full findings and limitations. Use `reviews[].reviewId` to identify a report across calls and reloads.
-The same ID appears on each linked item in `peer obligations`. With System One enabled,
-`pendingReviewIds` identifies deliveries awaiting action. Identical live requests coalesce and
-repeated requests reuse their result without charging their usage again. A restarted session retains the attempt and requires explicit
-recovery instead of silently paying for it again. Review receipts bind the root objective, requirement
-definitions, candidate, mode and session branch. Pending or failed attempts never mean review passed.
-Disabling the peer preserves `peer status`, earlier findings and their resolution paths. It only
-prevents new paid reviews; it does not erase an outstanding obligation.
+File-backed sessions share a reviewer for the same canonical checkout, orchestration home,
+provider, API, model ID, endpoint and reviewer instructions. A different checkout or model gets
+a different conversation. In-memory sessions keep the reviewer's history in memory only.
+Persistent thinking effort is a separate model setting. It is optional for conversation reuse.
 
-If a completed paid review could not save its receipt, its bounded result remains available in the
-current process. Inspect `peer status` for its `reviewId`, fix storage, then call `peer` with
-`action: "recover_result"` and `attempt: {reviewId, reason}`. This republishes the retained result
-without another model call, including when the peer is now disabled, exhausted or configured
-differently. Recovery requires the original session and a branch that owns the same pending receipt:
-the original branch remains eligible after navigating away and back, and a descendant may recover a
-receipt it explicitly inherits. Unrelated branches cannot inspect or recover the retained report.
-Navigation during recovery is fenced by the fresh recovery context. The retained in-memory result
-is not a durable review receipt and can be lost on process exit until it is successfully saved;
-the original tool result also disclosed the report.
+The private `peer-sessions` directory under the orchestration home holds the supplied snapshots
+and reviewer replies. Each conversation retains up to 12 exchanges and 1 MiB. It outlives the
+individual lead session. A consultation replays up to 24,000 estimated history tokens within
+the model's available context. When the newest exchange is too large, Pi can use its verdict
+and summary if they fit. Current evidence takes priority. Pi requests at most 8,192 reply tokens
+and asks the provider adapter to disable automatic retries.
 
-If the review was saved but its verification registration failed, `peer status` shows the pending
-registration. After correcting the cause, use the same `recover_result` action on the owning branch.
-Pi registers the saved findings against their checkout without another paid review. A later objective
-can recover a delivery only when its recorded checkout still matches. Recovery preserves the original
-objective and grants no authority to acknowledge its report. The result `verification_registered`
-leaves resolution to the lead. Inspecting status or obligations does not retry registration.
+`/peer status` shows the last reviewer session on this branch, its persistence, consultation
+number, prior exchanges and provider-reported cache reads. The tool returns those fields in
+`reviews[].reviewerSession`. Cache reuse and cost savings depend on the provider and request prefix.
 
-The journal retains at most 32 entries. Resolving the last linked finding makes a registered report
-eligible for reuse of its slot. Active reports remain protected. Admission stops if there is no slot.
+A review requires `workflow.delegate`. Stronger selection and proof resolution additionally
+require `semantic.judge`. A delivery binds the root objective, requirements, candidate, checkout,
+mode and branch. Repository discovery and fingerprint errors refuse delivery review. For work
+outside a repository, the supplied snapshot identifies the candidate.
+
+Use the tool's `status` action to inspect attempts, findings and limitations. The public
+`reviews[].reviewId` also appears on each linked item in `peer obligations`. The
+`pendingReviewIds` list names delivery reports awaiting action. Identical live requests share
+one execution. Replay never charges usage twice. Disabling the peer blocks new paid calls and
+preserves existing findings and recovery paths.
+
+Pi first records the planned attempt on the lead's branch. After a valid reply, it saves a
+separate recovery copy in the owning session bundle before updating the rolling project history.
+That copy survives history rotation until the branch journal records the complete report.
+A crash before a reply is saved can leave an uncertain pending attempt. If both writes fail,
+only the current process and the original tool result may still hold the report.
+
+Inspect `retainedReviews` and `recoveryErrors` in `peer status`. After repairing storage, use
+`action: "recover_result"` with `attempt: {reviewId, reason}` on a branch that owns the matching
+pending receipt. A descendant that inherits the pending attempt can recover the original report
+even after another branch publishes it. The sibling's disposition and verification stay on that
+sibling. Another lead cannot use the project's shared history to claim the result. Restoring a
+paid report after a restart records historical advice. The lead must address the findings and obtain fresh evidence for
+any required current review.
+
+If registration failed after the report was saved, use the same action to register its findings
+against the original checkout. Recovery makes no model call and works while the peer is disabled.
+A later objective can recover a delivery only for its recorded checkout. Recovery never gives
+that objective authority to acknowledge the report. The result `verification_registered` leaves
+resolution to the lead. Inspecting status or obligations does not retry registration.
+
+The journal holds up to 32 reports. Completed plan consultations can rotate out. Resolving
+the last linked obligation makes a registered delivery report's slot reusable. Active and
+unpublished reports stay protected. Admission stops when no slot can be reused.
 For a non-running pending or unavailable attempt, use `dispose_attempt` with
 `attempt: {reviewId, reason}` after inspecting its failure. This records the reason and current
 candidate and releases capacity while preserving the original non-reviewed outcome. It works with
 System One on or off, cannot dispose reviewed findings or an active request, and does not satisfy
 the delivery-review requirement.
 
-For explicit `stronger` selection, System One compares the proposed distinct peer with the lead for
+### Review strength and findings
+
+For explicit `stronger` selection, System One compares the proposed distinct model with the lead for
 this task. Admission requires higher supported effort and a `stronger` judgment at confidence at
 least 0.95. This is task-specific judgment, not measured benchmark proof. Equal capability,
 uncertainty, a missing judge or an evaluator outage leaves only this stronger request unavailable.
 The strength question carries the complete objective, stage and model facts within the host's
 4,000-character routing budget; oversized metadata is refused explicitly. The peer receives the full
-accepted artifact and evidence. The same model id under another provider is not a distinct peer.
+accepted artifact and evidence. The same model ID under another provider is ineligible for `stronger`.
 The host fixes the peer and effort for the call, rechecks admission before the provider request,
 and rejects results if the lead, peer configuration, pool, authentication, quota, reviewed candidate
 or session branch changes.
@@ -621,9 +644,9 @@ or session branch changes.
 The bounded response contains a snapshot digest, lead and peer settings, selection, findings and
 limitations. Only stronger review includes strength judgment provenance. Each finding must quote
 supplied evidence and specify a reproducible check.
-Plan reviews are advisory. With System One enabled, delivery findings and stated limitations open
-durable obligations in the receiving lead's own lane. Investigate the evidence, repair confirmed
-failures and recheck before affected work continues. A delivery review binds to one checkout.
+Plan reviews are advisory. With System One enabled, delivery findings and stated limitations
+open durable obligations in the lead's own lane. Investigate the evidence, repair confirmed
+failures and recheck before affected work continues. Each review covers one checkout.
 Use absolute paths or paths relative to the session directory in `newlyModifiedFiles`. An explicit
 review `cwd` also accepts checkout-relative paths when the session starts above or beside that
 checkout. When both bases contain distinct entries, Pi asks for an absolute path. If neither has
@@ -632,14 +655,14 @@ containing the deleted file must still exist in the explicit checkout. Split cha
 checkouts into separate reviews and review loose workspace files separately. Pi refuses a mixed
 list before calling the peer.
 
-While a delivery is in flight, a different delivery request for that checkout must wait. With
-System One enabled, settle the report's remaining findings and evidence gaps before requesting
-another delivery review of that checkout. Active obligations still apply after edits, directory
-switches and changes of objective. Other checkouts, advisory plans, identical replay and recovery of paid
-results remain available. Use the current lane's proof receipts for findings inherited from another
-branch or objective. Only the original objective can record a lead decision about its report.
-The session branch journal retains the full
-bounded finding, candidate identity and scope across reopening. A trusted fork carries active
+While a delivery is in flight, a different delivery request for that checkout must wait.
+Before another paid delivery review of that checkout and objective, resolve the open items
+with evidence or acknowledge the report as described below. With System One off, record the
+lead's acknowledgement. Other checkouts, plan consultations, replay and recovery remain available.
+
+With System One enabled, open obligations persist across edits, directory switches and objective
+changes. Use the receiving lane's proof receipts for findings inherited from another branch or
+objective. Only the original objective can acknowledge its report. A trusted fork carries active
 findings into its receiving lane and discards parent proof receipts.
 `no_findings` never clears an earlier unresolved directive or certifies completion. Missing evidence,
 malformed or truncated output, cancellation and service failures grant no validation. Reported peer

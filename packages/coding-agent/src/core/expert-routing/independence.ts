@@ -7,7 +7,7 @@
 import type { ExpertBinding } from "./contracts.ts";
 import type { ExpertIndependenceLevel } from "./vocabulary.ts";
 
-/** Switching providers cannot make the same model an independent reviewer. */
+/** Changing providers does not create model diversity. Conversation isolation is a separate property. */
 export function sameReviewModel(id: string, otherId: string | undefined): boolean {
 	return id === otherId;
 }

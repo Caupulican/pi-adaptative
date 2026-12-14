@@ -177,13 +177,6 @@ export function reportLiveConfiguration(
 
 	if (selectedModel) {
 		const canonicalRef = formatModelRef(selectedModel);
-		const lead = host.session.model;
-		if (lead && sameReviewModel(selectedModel.id, lead.id)) {
-			host.showWarning(
-				`Peer ${canonicalRef} saved to ${scopeLabel(targetScope)}, but it shares the model ID of the current lead (${formatModelRef(lead)}) so independent peer review cannot use it while that lead is active.`,
-			);
-			return effective;
-		}
 		if (!host.session.modelRegistry.hasConfiguredAuth(selectedModel)) {
 			host.showWarning(
 				`Peer ${canonicalRef} saved to ${scopeLabel(targetScope)}, but provider "${selectedModel.provider}" is unauthenticated.`,
@@ -214,7 +207,14 @@ export function reportLiveConfiguration(
 	const eligibleHint = effective.model
 		? `eligible (${options.peers.length} matching)`
 		: `${options.peers.length} eligible peer(s)`;
-	host.showStatus(`${text.statuses.peerApplied(selection, scopeLabel(targetScope))} [${eligibleHint}]`);
+	const sameLeadModel = Boolean(
+		selectedModel && host.session.model && sameReviewModel(selectedModel.id, host.session.model.id),
+	);
+	host.showStatus(
+		`${text.statuses.peerApplied(selection, scopeLabel(targetScope))} [${eligibleHint}]${
+			sameLeadModel ? " · same model in a separate reviewer conversation without foreground history" : ""
+		}`,
+	);
 	return effective;
 }
 
@@ -255,6 +255,18 @@ function showPeerStatus(host: PeerCommandHost): void {
 	}
 
 	if (status) {
+		const last = status.reviews.findLast((review) => review.reviewerSession)?.reviewerSession;
+		if (last) {
+			const persistence = last.persistent ? "persistent" : "in memory";
+			lines.push(
+				`Last reviewer session: ${last.id} (${persistence}), consultation #${last.consultation}, ${last.historyTurns} prior ${last.historyTurns === 1 ? "exchange" : "exchanges"}, ${last.cacheReadTokens} cache-read tokens`,
+			);
+		}
+		if (status.pendingReviewIds.length)
+			lines.push(
+				`Delivery reports awaiting action: ${status.pendingReviewIds.length}. Inspect peer status before another review.`,
+			);
+		for (const issue of status.recoveryErrors ?? []) lines.push(`Review ${issue.reviewId}: ${issue.reason}`);
 		const retainedCount = status.retainedReviews?.length ?? status.capacity.retained;
 		lines.push(
 			`Journal reviews: ${status.reviews.length} (active: ${status.capacity.active}, retained: ${retainedCount})`,

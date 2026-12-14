@@ -6,9 +6,11 @@ import {
 	type AssistantMessage,
 	AssistantMessageEventStream,
 	createEmptyUsage,
+	getModel,
 	type Model,
 } from "@caupulican/pi-ai";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../src/core/agent-session-contracts.ts";
 import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import { advisorBadge } from "../src/core/codemode/wiring.ts";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
@@ -19,6 +21,7 @@ import {
 	peerReportObligationGroups,
 } from "../src/core/expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
+import { PeerSessionStore } from "../src/core/expert-routing/peer-session-store.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model-resolver.ts";
 import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
@@ -71,8 +74,7 @@ const report = {
 };
 const memorySession = () => SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
 
-function reviewHarness(raw = JSON.stringify(report)) {
-	const manager = memorySession();
+function reviewHarness(raw = JSON.stringify(report), manager = memorySession()) {
 	const journal = new PeerReviewJournal(() => manager);
 	const settings = SettingsManager.inMemory({ advisor: { model: peerRef, thinkingLevel: "high" } });
 	const assertCurrent = vi.fn(async () => {});
@@ -89,7 +91,9 @@ function reviewHarness(raw = JSON.stringify(report)) {
 		assertCurrent,
 	}));
 	const completion = { text: raw, usage: createEmptyUsage(), stopReason: "stop" as const, messages: [] };
-	const runCompletion = vi.fn(async () => completion);
+	const runCompletion = vi.fn(
+		async (_options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> => completion,
+	);
 	const verification = new VerificationCoordinator(verificationHost().host, vi.fn());
 	vi.spyOn(verification, "requireReport");
 	vi.spyOn(verification, "releaseReport");
@@ -103,6 +107,7 @@ function reviewHarness(raw = JSON.stringify(report)) {
 		getJudge: () => undefined,
 		runCompletion,
 		runtime: {
+			sessions: new PeerSessionStore(() => manager),
 			isRoot: () => true,
 			isSystemOneEnabled: () => false,
 			getVerification: () => verification,
@@ -113,6 +118,7 @@ function reviewHarness(raw = JSON.stringify(report)) {
 	};
 	return {
 		controller: new PeerReviewController(deps),
+		manager,
 		deps,
 		verification,
 		settings,
@@ -175,7 +181,7 @@ describe("independent peer review", () => {
 		]);
 	});
 
-	it("explains unavailable pinned peers when disabled, unauthenticated, exhausted, or identical to the lead", () => {
+	it("keeps auth, quota and enablement gates while accepting the same model in a separate session", () => {
 		const { controller, deps, settings } = reviewHarness();
 		expect(controller.options().peers.map((p) => p.ref)).toEqual([peerRef]);
 		deps.hasAuth = () => false;
@@ -185,9 +191,181 @@ describe("independent peer review", () => {
 		expect(controller.options().peers).toEqual([]);
 		deps.isExhausted = () => false;
 		settings.setAdvisorSettings({ model: `${lead.provider}/${lead.id}` });
-		expect(controller.options().peers).toEqual([]);
+		expect(controller.options().peers).toMatchObject([{ ref: "fixture/lead", strongerThinkingLevels: [] }]);
 		settings.setAdvisorSettings({ enabled: false });
 		expect(controller.options().reason).toMatch(/disabled/i);
+	});
+
+	it("lets both sessions use Persistent while retaining only the reviewer's history and cache identity", async () => {
+		const { controller, deps, settings, runCompletion, completion, manager } = reviewHarness();
+		const model = getModel("openai-codex", "gpt-6.3-astra")!;
+		const ref = `${model.provider}/${model.id}`;
+		deps.getLead = () => ({ model, thinkingLevel: "persistent" });
+		deps.getModels = () => [model];
+		settings.setAdvisorSettings({ model: ref, thinkingLevel: "persistent" });
+		manager.appendMessage({ role: "user", content: "Foreground-only note.", timestamp: 1 });
+		expect(controller.options().peers).toEqual([{ ref, thinkingLevels: ["persistent"], strongerThinkingLevels: [] }]);
+		expect(await controller.review({ ...request, selection: "stronger" })).toMatchObject({
+			status: "unavailable",
+			reason: expect.stringContaining("distinct model"),
+		});
+		const first = await controller.review(request);
+		if (first.status !== "reviewed") throw new Error(first.reason);
+		const { id } = first.reviewerSession;
+		expect(first.reviewerSession).toMatchObject({ consultation: 1, persistent: false, historyTurns: 0 });
+		expect(id).not.toBe(manager.getSessionId());
+		const start = runCompletion.mock.calls[0]![0];
+		expect(start).toMatchObject({
+			model,
+			thinkingLevel: "persistent",
+			history: [],
+			cacheRetention: "short",
+			conversationId: `peer:${id}`,
+			promptCacheKey: expect.stringMatching(/^peer:/),
+			maxTokens: 8192,
+			maxRetries: 0,
+		});
+		expect(start.tools).toBeUndefined();
+		expect(start.systemPrompt).toContain("independent critical reviewer");
+		expect(start.systemPrompt).not.toContain("round 1");
+		expect(JSON.stringify(start.messages)).not.toContain("Foreground-only");
+		completion.usage.cacheRead = 345;
+		const next = await new PeerReviewController(deps).review({
+			...request,
+			artifact: "flush(record)",
+			evidence: "flush(record)",
+			newlyModifiedFiles: ["storage.ts"],
+		});
+		expect(next).toMatchObject({
+			status: "reviewed",
+			reviewerSession: { id, consultation: 2, historyTurns: 1, cacheReadTokens: 345 },
+			review: { verdict: "insufficient_evidence", findings: [] },
+			droppedFindings: [{ quotedEvidence: "persist(record)" }],
+		});
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+		const follow = runCompletion.mock.calls[1]![0];
+		expect(follow).toMatchObject({
+			systemPrompt: start.systemPrompt,
+			conversationId: start.conversationId,
+			promptCacheKey: start.promptCacheKey,
+			history: [start.messages[0], { role: "assistant", content: [{ type: "text", text: completion.text }] }],
+		});
+		expect(JSON.stringify(follow.messages)).toContain("round 2");
+		expect(JSON.stringify(follow.messages)).not.toContain("persist(record)");
+		expect(JSON.stringify(follow.history)).not.toContain("Foreground-only");
+		expect(controller.status().reviews.at(-1)).not.toHaveProperty("sessionBinding");
+		const showStatus = vi.fn();
+		await handlePeerCommand(
+			{
+				settingsManager: settings,
+				session: { model, thinkingLevel: "persistent", getPeerReviewController: () => controller },
+				showStatus,
+			} as unknown as PeerCommandHost,
+			"/peer status",
+		);
+		expect(showStatus).toHaveBeenCalledWith(
+			expect.stringContaining("consultation #2, 1 prior exchange, 345 cache-read tokens"),
+		);
+	});
+
+	it("keeps the reviewer across lead sessions without transferring the lead's journal or obligations", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-shared-reviewer-"));
+		try {
+			const roots = ownerSessionStorageRoots(root);
+			const first = reviewHarness(undefined, SessionManager.create(root, roots));
+			first.deps.runtime!.isSystemOneEnabled = () => true;
+			const paid = await first.controller.review({ ...request, stage: "delivery" });
+			if (paid.status !== "reviewed") throw new Error(paid.reason);
+			const second = reviewHarness(undefined, SessionManager.create(root, roots));
+			second.deps.runtime!.isSystemOneEnabled = () => true;
+			expect(second.controller.status().reviews).toEqual([]);
+			expect(second.verification.status().obligations).toEqual([]);
+			const fresh = await second.controller.review(request);
+			expect(fresh).toMatchObject({
+				status: "reviewed",
+				reviewerSession: { id: paid.reviewerSession.id, persistent: true, consultation: 2, historyTurns: 1 },
+			});
+			expect(fresh.reviewId).not.toBe(paid.reviewId);
+			expect(first.controller.status().pendingReviewIds).toEqual([paid.reviewId]);
+			expect(second.controller.status().pendingReviewIds).toEqual([]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("restores a paid delivery after restart without retrying, disposing, or validating the historical report", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-peer-publication-"));
+		try {
+			const roots = ownerSessionStorageRoots(root);
+			const original = reviewHarness(undefined, SessionManager.create(root, roots));
+			original.deps.runtime!.isSystemOneEnabled = () => true;
+			original.runCompletion.mockImplementationOnce(async () => {
+				vi.spyOn(original.journal, "record").mockImplementationOnce(() => {
+					throw new Error("journal unavailable");
+				});
+				return original.completion;
+			});
+			const delivery = { ...request, stage: "delivery" as const };
+			const failed = await original.controller.review(delivery);
+			expect(failed).toMatchObject({ status: "unavailable", retainedReview: report });
+			const reviewId = failed.reviewId!;
+			const restored = reviewHarness(undefined, SessionManager.open(original.manager.getSessionFile()!, roots));
+			const pendingEntry = restored.manager.getLeafId()!;
+			restored.deps.runtime!.isSystemOneEnabled = () => true;
+			const { controller, verification, journal } = restored;
+			expect(controller.status()).toMatchObject({
+				pendingReviewIds: [reviewId],
+				retainedReviews: [{ reviewId, review: report }],
+			});
+			expect(await controller.review({ ...delivery, recover: true })).toMatchObject({
+				status: "unavailable",
+				reason: expect.stringContaining("recover_result"),
+			});
+			await expect(controller.disposeAttempt(reviewId, "Clean up")).rejects.toThrow(/retained review/);
+			restored.settings.setAdvisorSettings({ enabled: false });
+			expect(await controller.recoverResult(reviewId, "Resume publication.")).toMatchObject({
+				status: "review_recovered",
+				reviewId,
+				review: report,
+				validation: "peer_review_only",
+			});
+			expect(journal.read()).toMatchObject([
+				{ verificationRecorded: true, staleReason: expect.stringContaining("Historical") },
+			]);
+			expect(verification.status().obligations).toHaveLength(1);
+			expect(await controller.recoverResult(reviewId, "Repeated")).toMatchObject({ status: "unavailable" });
+			await controller.acknowledge(reviewId, "The first branch checked the recorded change.");
+			expect(verification.status().obligations).toHaveLength(0);
+			restored.manager.branch(pendingEntry);
+			restored.manager.appendCustomEntry("sibling", {});
+			const sibling = reviewHarness(undefined, SessionManager.open(restored.manager.getSessionFile()!, roots));
+			sibling.deps.runtime!.isSystemOneEnabled = () => true;
+			expect(sibling.controller.status()).toMatchObject({
+				pendingReviewIds: [reviewId],
+				retainedReviews: [{ reviewId, review: report }],
+			});
+			await expect(sibling.controller.disposeAttempt(reviewId, "Inspect on this branch")).rejects.toThrow(
+				/retained review/,
+			);
+			expect(await sibling.controller.recoverResult(reviewId, "Recover inherited attempt")).toMatchObject({
+				status: "review_recovered",
+				reviewId,
+				review: report,
+				validation: "peer_review_only",
+			});
+			expect(sibling.journal.read()[0]?.acknowledgement).toBeUndefined();
+			expect(sibling.verification.status().obligations).toHaveLength(1);
+			sibling.manager.branch(null);
+			expect(sibling.controller.status().retainedReviews).toBeUndefined();
+			expect(await sibling.controller.recoverResult(reviewId, "No pending ancestor")).toMatchObject({
+				status: "unavailable",
+			});
+			expect(sibling.runCompletion).not.toHaveBeenCalled();
+			expect(original.runCompletion).toHaveBeenCalledOnce();
+			expect(restored.runCompletion).not.toHaveBeenCalled();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	it("keeps strict peer identity separate from CLI disambiguation and preserves slashes in model IDs", () => {
@@ -214,13 +392,13 @@ describe("independent peer review", () => {
 		expect(() => settings.getModelFavorites(["missing-provider"])).toThrow(/Invalid model favorite reference/);
 	});
 
-	it("labels only the exact lead while excluding its ID through any provider", () => {
+	it("allows a matching model ID through another provider without claiming greater strength", () => {
 		const { controller, deps, settings } = reviewHarness();
 		const alias = { ...lead, provider: "other" };
 		const pin = "other/lead";
 		settings.setAdvisorSettings({ model: pin });
 		deps.getModels = () => [lead, alias, peer];
-		expect(controller.options().peers).toEqual([]);
+		expect(controller.options().peers).toMatchObject([{ ref: pin, strongerThinkingLevels: [] }]);
 
 		const registry = {
 			refresh: vi.fn(),
@@ -231,9 +409,12 @@ describe("independent peer review", () => {
 			authStorage: { get: () => ({ type: "oauth" }) },
 		} as unknown as Parameters<typeof modelPickerOptions>[0];
 		const { items } = modelPickerOptions(registry, lead, settings.getAdvisorSettings());
-		expect(items.map((item) => item.value)).toEqual([peerRef, pin, "fixture/lead"]);
-		expect(items[1].description).toContain("(same model ID as lead)");
-		expect(items[2].description).toContain("(current lead)");
+		expect(items.find((item) => item.value === pin)?.description).toContain(
+			"(same model ID as lead · separate reviewer conversation)",
+		);
+		expect(items.find((item) => item.value === "fixture/lead")?.description).toContain(
+			"(lead model · separate reviewer conversation)",
+		);
 		expect(modelPickerOptions(registry, lead).items[0].value).toBe("fixture/lead");
 	});
 
@@ -277,6 +458,28 @@ describe("independent peer review", () => {
 			outcome: "reviewed",
 			verificationRecorded: true,
 		});
+	});
+
+	it("admits delivery after a full journal of critical plan consultations without treating advice as an obligation", async () => {
+		const { controller, deps, captureContext, journal, runCompletion, completion } = reviewHarness();
+		const target = { objectiveId: "goal", sourceRevision: "revision" };
+		deps.runtime!.captureContext = async () => {
+			const context = await captureContext();
+			return { ...context, scope: { ...context.scope, ...target } };
+		};
+		const plan = await controller.review(request);
+		const first = journal.read()[0]!;
+		for (let i = 1; i < 32; i++) journal.record({ ...first, key: `plan-${i}` });
+		runCompletion.mockResolvedValueOnce({
+			...completion,
+			text: JSON.stringify({ ...report, verdict: "no_findings", summary: "Change examined.", findings: [] }),
+		});
+		const delivery = await controller.review({ ...request, stage: "delivery" });
+		expect(delivery.status).toBe("reviewed");
+		expect(journal.read()).toHaveLength(32);
+		expect(journal.read().some((item) => item.key === plan.reviewId)).toBe(false);
+		expect(await controller.reviewCompletion(target)).toMatchObject({ passed: true });
+		expect(runCompletion).toHaveBeenCalledTimes(2);
 	});
 
 	it("returns the owning report instead of stacking delivery findings, including after reload and candidate changes", async () => {
@@ -344,6 +547,76 @@ describe("independent peer review", () => {
 		checkout = "work";
 		expect(await controller.review(delivery)).toMatchObject({ reviewId: first.reviewId, replayed: true });
 		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
+	it("requires a lead decision before stacking delivery findings even with System One off", async () => {
+		const { controller, deps, runCompletion, verification } = reviewHarness();
+		deps.runtime!.getOrdinaryOpeningEntryId = () => "opening";
+		const first = await controller.review({ ...request, stage: "delivery" });
+		const next = { ...request, stage: "delivery" as const, evidence: "persist(record) after the change" };
+		const reopened = new PeerReviewController(deps);
+		expect(reopened.canDisposition).toBe(true);
+		expect(reopened.pendingForOpening("opening")).toEqual([first.reviewId]);
+		expect(await reopened.review(next)).toMatchObject({
+			status: "unavailable",
+			reviewId: first.reviewId,
+			reason: expect.stringContaining("acknowledge"),
+		});
+		expect(runCompletion).toHaveBeenCalledOnce();
+		expect(await reopened.review(request)).toMatchObject({ status: "reviewed" });
+		expect(
+			await reopened.acknowledge(first.reviewId!, "Checked the write order and retained the missing reload check."),
+		).toMatchObject({ validation: "root_decision_only" });
+		expect(reopened.pendingForOpening("opening")).toEqual([]);
+		expect(await reopened.review(next)).toMatchObject({ status: "reviewed" });
+		expect(verification.requireReport).not.toHaveBeenCalled();
+	});
+
+	it("keeps unreadable recovery data visible and blocks disposal or repeat payment", async () => {
+		const { controller, deps, journal, runCompletion, completion } = reviewHarness();
+		runCompletion.mockImplementationOnce(async () => {
+			vi.spyOn(journal, "record").mockImplementationOnce(() => {
+				throw new Error("journal unavailable");
+			});
+			return completion;
+		});
+		const delivery = { ...request, stage: "delivery" as const };
+		const reviewId = (await controller.review(delivery)).reviewId!;
+		const reopened = new PeerReviewController(deps);
+		const failure = vi.spyOn(deps.runtime!.sessions, "recover").mockImplementation(() => {
+			throw new Error("read failed");
+		});
+		expect(reopened.status()).toMatchObject({
+			pendingReviewIds: [reviewId],
+			recoveryErrors: [{ reviewId, reason: expect.stringContaining("Repair") }],
+		});
+		await expect(reopened.disposeAttempt(reviewId, "Tried to read")).rejects.toThrow(/Repair/);
+		expect(await reopened.review({ ...delivery, recover: true })).toMatchObject({ status: "unavailable", reviewId });
+		expect(await reopened.recoverResult(reviewId, "Storage failed")).toMatchObject({ status: "unavailable" });
+		failure.mockRestore();
+		expect(await reopened.recoverResult(reviewId, "Readable again")).toMatchObject({ status: "review_recovered" });
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("keeps a short prior conclusion when the earlier evidence no longer fits the reviewer's history budget", async () => {
+		const { controller, runCompletion, deps } = reviewHarness();
+		const large = { ...peer, contextWindow: 128_000 };
+		deps.getModels = () => [large];
+		const wideEvidence = 'line\t"quoted"\n'.repeat(3400);
+		const first = await controller.review({
+			...request,
+			artifact: "persist(record)".repeat(1400),
+			evidence: wideEvidence,
+		});
+		expect(first.status).toBe("reviewed");
+		const next = await controller.review(request);
+		expect(next).toMatchObject({ status: "reviewed", reviewerSession: { historyTurns: 1 } });
+		const follow = runCompletion.mock.calls[1]![0];
+		expect(follow.history).toHaveLength(2);
+		expect(JSON.stringify(follow.history)).toContain("Original evidence omitted");
+		expect(JSON.stringify(follow.history)).toContain(report.summary);
+		expect(JSON.stringify(follow.history)).not.toContain("quoted");
+		expect(JSON.stringify(follow.messages)).toContain(request.evidence);
 	});
 
 	it("keeps delivery limits actionable through the guarded peer tool even after a clean verdict", async () => {
@@ -1019,11 +1292,37 @@ describe("advisor controls", () => {
 		expect(onChange).toHaveBeenCalledWith({ enabled: false, model: "fixture/global-model" }, "global");
 	});
 
-	it("shows a peer badge only for a configured model, warning for an ineligible lead identity across providers", () => {
-		expect(advisorBadge({ enabled: true }, lead)).toBeUndefined();
-		expect(advisorBadge({ enabled: false, model: peerRef }, lead)).toBeUndefined();
-		expect(advisorBadge({ model: peerRef }, lead)).toEqual({ value: "peer", tone: "muted" });
-		expect(advisorBadge({ model: "other/lead" }, lead)).toEqual({ value: "peer", tone: "warning" });
+	it("shows a neutral peer badge for configured models, including the current lead identity", () => {
+		expect(advisorBadge({ enabled: true })).toBeUndefined();
+		expect(advisorBadge({ enabled: false, model: peerRef })).toBeUndefined();
+		expect(advisorBadge({ model: peerRef })).toEqual({ value: "peer", tone: "muted" });
+		expect(advisorBadge({ model: "other/lead" })).toEqual({ value: "peer", tone: "muted" });
+	});
+
+	it("reports a same-model peer selection as an isolated reviewer conversation", () => {
+		const { controller, settings } = reviewHarness();
+		settings.setAdvisorSettings({ model: "fixture/lead" });
+		vi.spyOn(controller, "options").mockReturnValue({
+			...controller.options(),
+			peers: [{ ref: "fixture/lead", thinkingLevels: ["low"], strongerThinkingLevels: [] }],
+		});
+		const host = {
+			session: {
+				model: lead,
+				modelRegistry: { hasConfiguredAuth: () => true },
+				getPeerReviewController: () => controller,
+				getProviderLoadView: () => ({ limits: [] }),
+			},
+			settingsManager: settings,
+			showStatus: vi.fn(),
+			showWarning: vi.fn(),
+			showError: vi.fn(),
+		};
+		reportLiveConfiguration(host as unknown as PeerCommandHost, "global", lead);
+		expect(host.showWarning).not.toHaveBeenCalled();
+		expect(host.showStatus).toHaveBeenCalledWith(
+			expect.stringContaining("same model in a separate reviewer conversation without foreground history"),
+		);
 	});
 });
 

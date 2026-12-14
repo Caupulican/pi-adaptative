@@ -96,7 +96,7 @@ export function deliveryBlocker(
 				reason:
 					"This delivery is saved but its verification registration is incomplete. Fix storage and use peer recover_result with this reviewId before another review.",
 			};
-		if (open?.has(review.key) && sameObjective(review.scope, scope))
+		if (sameObjective(review.scope, scope) && deliveryNeedsAttention(review, open))
 			return {
 				reviewId: review.key,
 				reason: `Resolve the open delivery report ${review.key} before another review of this checkout. ${PEER_DELIVERY_GUIDANCE} ${PEER_DISPOSITION_GUIDANCE}`,

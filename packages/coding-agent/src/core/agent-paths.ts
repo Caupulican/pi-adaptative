@@ -29,8 +29,10 @@
  *                                      typesafe-reviews/ (read only),
  *                                      orchestration/ (its sessions' orchestration home)
  *   state/orchestration/              the owner's orchestration home                         -- ownerOrchestrationHome
+ *     peer-sessions/<digest>.json     bounded project reviewer history                      -- peerSessionFile
  *     bot-replies/                    bots' answers to the orchestrator's asks, per session  -- rootBotRepliesDir
  *     sessions/<session-key>/         one foreground-session-owned control-plane bundle      -- orchestrationSessionDir
+ *       peer-reviews/<digest>.json    unpublished results until branch publication         -- pendingPeerReviewFile
  *       worker-context-forks/<identity-digest>-<content-digest>.json                       -- immutable birth snapshots
  *     deletions/<session-key>.json    bundle tombstone (+ `.leases.json` lifetime leases)    -- orchestrationSessionDeletionFile
  *   worktrees/<repo-slug>/<laneKey>   durable lane checkouts (core/worktree-sync)           -- worktreesDir
@@ -546,6 +548,17 @@ export function typeSafeEvidenceDir(home: OrchestrationHome, parentSessionId: st
  */
 export function decisionLedgerFile(agentDir: string): string {
 	return stateFile(agentDir, "decision-ledger.sqlite");
+}
+
+/** A project's private tool-free reviewer conversation is separate from the lead's session bundles. */
+export function peerSessionFile(home: OrchestrationHome, partition: string): string {
+	if (!isSha256Hex(partition)) throw new TypeError("Invalid peer session digest.");
+	return join(home.root, "peer-sessions", `${partition}.json`);
+}
+
+export function pendingPeerReviewFile(home: OrchestrationHome, sessionId: string, digest: string): string {
+	if (!isSha256Hex(digest)) throw new TypeError("Invalid peer attempt digest.");
+	return join(orchestrationSessionDir(home, sessionId), "peer-reviews", `${digest}.json`);
 }
 
 /**
