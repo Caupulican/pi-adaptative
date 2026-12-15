@@ -4,7 +4,7 @@ import type { ObjectiveRoute } from "./objective-route.ts";
 
 /** Host lifetime changes interrupt obsolete work independently of ordinary accounting revisions. */
 export class ObjectiveExecutionInterruptedError extends Error {
-	readonly reason: "session_disposed" | "session_replaced" | "goal_replaced" | "goal_changed";
+	readonly reason: "session_disposed" | "session_replaced" | "goal_replaced" | "goal_changed" | "continuation_changed";
 
 	constructor(reason: ObjectiveExecutionInterruptedError["reason"]) {
 		super(`The objective loop was interrupted: ${reason}.`);

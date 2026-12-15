@@ -15,6 +15,7 @@ import {
 	unchangedMessagePrefix,
 	withMessageSource,
 } from "../kernel/message-revision.ts";
+import { TASK_STEPS_CONTEXT_CUSTOM_TYPE } from "../kernel/session/parent-input-custom-types.ts";
 import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
 import { classifyTransientRecord, transientRecordPackedDetails } from "../kernel/transient-records.ts";
 import { domainSha256 } from "../kernel/utils/sha256.ts";
@@ -195,8 +196,7 @@ const DEFAULT_SEMANTIC_MEMORY_GC_SETTINGS: Required<SemanticMemoryGcSettings> = 
 		"<automata_doctor",
 		"<automata_optimizer",
 		"<automata_mesh",
-		// The host's own task_steps page is recognized by its type (isTaskStepsContextMessage), not
-		// by a marker. A pipeline page also arrives in `pipeline` tool results, so it keeps its marker.
+		// The host's task_steps page has a dedicated type. Pipeline pages can also arrive in tool results.
 		"<pipeline_context",
 	],
 };
@@ -340,18 +340,6 @@ function joinedPartsContainAnyMarker(parts: string[], markers: readonly string[]
 	return markers.some((marker) => joinedPartsContainMarker(parts, marker));
 }
 
-/**
- * The injected task_steps checklist page (tasks/task-state.ts formatTaskStepsContext), re-derived fresh every turn
- * from live TaskStepsState: packed like a memory recall page (stale turn-copies go down to the most recent one) and
- * recognized by the type the host gives it, whatever the configured markers. Every persisted page has carried this
- * type since the page first existed, so no page is recognized by its text.
- */
-const TASK_STEPS_CONTEXT_TYPE = "task_steps_context";
-
-function isTaskStepsContextMessage(message: AgentMessage): boolean {
-	return message.role === "custom" && message.customType === TASK_STEPS_CONTEXT_TYPE;
-}
-
 // Gates which custom-message types are eligible for the semantic-memory packer below. Despite the
 // name, this also covers deterministic injected task_steps and pipeline pages. They are
 // re-derivable from live state exactly like a memory recall page, so they get the same GC treatment.
@@ -365,7 +353,7 @@ function isSemanticMemoryCustomMessage(message: AgentMessage): boolean {
 		customType.includes("automata") ||
 		customType.includes("memory") ||
 		customType.includes("mind") ||
-		customType === TASK_STEPS_CONTEXT_TYPE ||
+		customType === TASK_STEPS_CONTEXT_CUSTOM_TYPE ||
 		customType === "pipeline_context"
 	);
 }
@@ -396,7 +384,9 @@ const semanticMarkerScans = new WeakMap<AgentMessage, { readonly markersKey: str
 function semanticMessageHasMarker(message: AgentMessage, settings: Required<SemanticMemoryGcSettings>): boolean {
 	if (message.role !== "toolResult" && !isSemanticMemoryCustomMessage(message)) return false;
 	if (message.role === "custom" && parentInputMetadataOfMessage(message)) return false;
-	if (isTaskStepsContextMessage(message)) return true;
+	// Older sessions injected a full checklist on each turn. Current records are packed by supersession alone.
+	if (message.role === "custom" && message.customType === TASK_STEPS_CONTEXT_CUSTOM_TYPE)
+		return !isReplaceableHostRecord(message);
 	const markersKey = getMarkersKey(settings.markers);
 	const cached = semanticMarkerScans.get(message);
 	if (cached && cached.markersKey === markersKey) return cached.result;

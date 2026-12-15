@@ -11,6 +11,7 @@ import {
 	markBotInboxMailGiven,
 	readBotInbox,
 	readBotInboxGiven,
+	readBotInboxRefusals,
 	refuseBotInboxMessage,
 	restoreGivenBotInboxMail,
 	takeBotInboxMessage,
@@ -60,6 +61,8 @@ describe("prop: BotMail, BotInbox conservation, and WORKER_OUTCOME_MACHINE", () 
 			fc.property(addrArb, fc.integer({ min: 1, max: MAX_BOT_MAIL_HOPS + 2 }), fc.boolean(), (addr, hop, reply) => {
 				const formatted = botMailAddressText(addr);
 				expect(parseBotMailAddress(formatted)).toEqual(addr);
+				// Earlier group addresses still round-trip but can no longer generate a direct-chat prompt.
+				if (addr.kind === "group") return;
 				const prompt = botMailPrompt(addr, hop, "hello", reply);
 				expect(prompt).toContain("hello");
 				if (!reply && addr.kind === "bot" && hop >= MAX_BOT_MAIL_HOPS) {
@@ -165,7 +168,10 @@ describe("prop: BotMail, BotInbox conservation, and WORKER_OUTCOME_MACHINE", () 
 					} else if (op.kind === "enqueue_mail") {
 						const ref = `mail:ref-${op.refIdx}`;
 						const waiting = readBotInbox(agentDir, agentId, unreadable);
-						const alreadyHeld = activeRefs.has(ref) || givenRefs.has(ref);
+						const refused = readBotInboxRefusals(agentDir, agentId, unreadable).find(
+							(item) => item.message.origin?.ref === ref,
+						);
+						const alreadyHeld = activeRefs.has(ref) || givenRefs.has(ref) || refused !== undefined;
 						const origin = {
 							v: 1 as const,
 							k: "agent-mail" as const,
@@ -174,6 +180,23 @@ describe("prop: BotMail, BotInbox conservation, and WORKER_OUTCOME_MACHINE", () 
 							hop: 1,
 							ref,
 						};
+						const previous = [
+							...waiting,
+							...readBotInboxGiven(agentDir, agentId, unreadable),
+							...(refused ? [refused] : []),
+						].find((item) => item.message.origin?.ref === ref);
+						if (previous && previous.message.text !== op.text) {
+							expect(() =>
+								enqueueBotInbox(agentDir, {
+									agentId,
+									text: op.text,
+									at: clock,
+									from: { pid: 123, cwd: "/tmp" },
+									origin,
+								}),
+							).toThrow(/different input/);
+							continue;
+						}
 						if (!alreadyHeld && waiting.length >= MAX_BOT_INBOX_MESSAGES) {
 							expect(() =>
 								enqueueBotInbox(agentDir, {
@@ -193,7 +216,7 @@ describe("prop: BotMail, BotInbox conservation, and WORKER_OUTCOME_MACHINE", () 
 								origin,
 							});
 							expect(item.message.origin?.ref).toBe(ref);
-							if (!givenRefs.has(ref)) activeRefs.add(ref);
+							if (!givenRefs.has(ref) && !refused) activeRefs.add(ref);
 						}
 						expect(() =>
 							enqueueBotInbox(agentDir, {

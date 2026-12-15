@@ -1,10 +1,11 @@
+/** Capture branch-local task progress and guard request projections against a changed session or checklist. */
 import type { SessionManager } from "../../kernel/node.ts";
 import {
 	appendSessionSnapshot,
 	getLatestSessionSnapshotOnBranch,
 	type SessionSnapshotCodec,
 } from "../session-snapshot.ts";
-import { cloneTaskStepsState, isTaskStepsState, type TaskStepsState } from "./task-state.ts";
+import { cloneTaskStepsState, formatTaskStepsContext, isTaskStepsState, type TaskStepsState } from "./task-state.ts";
 
 export const TASK_STEPS_STATE_CUSTOM_TYPE = "task_steps_state";
 
@@ -32,4 +33,29 @@ export function getLatestTaskStepsStateSnapshot(
 	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch">,
 ): TaskStepsState | undefined {
 	return getLatestSessionSnapshotOnBranch(sessionManager, TASK_STEPS_STATE_SNAPSHOT_CODEC);
+}
+
+export interface TaskStepsContextPlan {
+	readonly content: string | undefined;
+	isCurrent(): boolean;
+}
+
+/** Project once; the branch-local snapshot head identifies the state used by the projection. */
+export function captureSessionTaskStepsContext(session: SessionManager): TaskStepsContextPlan {
+	const assertBranch = session.captureBranchContext();
+	const entry = session.getLatestCustomEntryOnBranch(TASK_STEPS_STATE_CUSTOM_TYPE);
+	const entryData = entry?.data;
+	const state = getLatestTaskStepsStateSnapshot(session);
+	return {
+		content: state ? formatTaskStepsContext(state, 12) : undefined,
+		isCurrent: () => {
+			try {
+				assertBranch();
+			} catch {
+				return false;
+			}
+			const current = session.getLatestCustomEntryOnBranch(TASK_STEPS_STATE_CUSTOM_TYPE);
+			return current === entry && current?.data === entryData;
+		},
+	};
 }

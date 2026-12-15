@@ -695,13 +695,13 @@ export class Agent {
 		if (lastMessage === undefined || lastMessage.role === "assistant") {
 			const queuedSteering = this.steeringQueue.drain();
 			if (queuedSteering.length > 0) {
-				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true, queuedPrompts: true });
 				return;
 			}
 
 			const queuedFollowUps = this.followUpQueue.drain();
 			if (queuedFollowUps.length > 0) {
-				await this.runPromptMessages(queuedFollowUps);
+				await this.runPromptMessages(queuedFollowUps, { queuedPrompts: true });
 				return;
 			}
 
@@ -741,7 +741,7 @@ export class Agent {
 
 	private async runPromptMessages(
 		messages: AgentMessage[] | undefined,
-		options: { skipInitialSteeringPoll?: boolean } = {},
+		options: { skipInitialSteeringPoll?: boolean; queuedPrompts?: boolean } = {},
 		previous?: AgentLoopContinuationState,
 	): Promise<void> {
 		// Seeded from the persistent, SESSION-scoped mark - NOT the zero-arg default, which would
@@ -761,7 +761,7 @@ export class Agent {
 					this.streamFn,
 					continuationState,
 				] as const;
-				if (messages) await runAgentLoop(messages, ...args);
+				if (messages) await runAgentLoop(messages, ...args, options.queuedPrompts);
 				else await runAgentLoopContinue(...args);
 			} finally {
 				// Inside the run, before it ends: `finishRun` wakes `waitForIdle()` callers, and one that starts the next prompt

@@ -105,6 +105,11 @@ export class PlanReleases {
 		this.hold = hold;
 	}
 
+	/** Preparation is executing for this exact step. */
+	hasActiveOperation(planId: string, nodeId: string, since: number): boolean {
+		return this.entries.get(planReleaseKey(planId, nodeId, since))?.phase.kind === "preparing";
+	}
+
 	dispose(): void {
 		this.unsubscribeCandidates?.();
 		for (const unsubscribe of this.subscriptions.values()) unsubscribe();

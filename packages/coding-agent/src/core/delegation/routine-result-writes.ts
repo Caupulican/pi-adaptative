@@ -7,18 +7,38 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
 import {
 	ROUTINE_FAILURE_PAUSE_THRESHOLD,
+	type RoutineDefinitionView,
 	type RoutineOccurrence,
 	type RoutineResult,
 	type RoutineTerminalOutcome,
 	routineResultDigest,
 	routineTriggerAt,
 } from "../routines/routine-contract.ts";
+import { latestRoutineOccurrenceAt } from "../routines/routine-journal-selection.ts";
 import { routineTurnOrigin } from "../routines/routine-parent-input.ts";
 import { applyRoutineRunProgress, parseRoutineProgress, type RoutineRunFacts } from "../routines/routine-progress.ts";
 import type { RoutineStoreState } from "./routine-occurrence-journal.ts";
 import { carriesRoutineProgress, resultSummaryText, withRoutineRunState } from "./routine-run-state.ts";
 
 type FinishedRoutineOccurrence = RoutineOccurrence & { result: RoutineResult };
+
+/** A scheduled prompt is owed to the session; no worker has run. */
+export function recordSessionPromptDue(
+	state: RoutineStoreState,
+	routine: RoutineDefinitionView,
+	occurrence: RoutineOccurrence,
+): RoutineOccurrence {
+	state.routines.set(routine.routineId, withRoutineRunState(routine, occurrence));
+	const due = withResult(
+		state,
+		{ ...occurrence, phase: "terminal" },
+		"succeeded",
+		"Scheduled session prompt due.",
+		occurrence.parentOrigin.sessionId,
+	);
+	state.occurrences.set(occurrence.occurrenceId, due);
+	return due;
+}
 
 export function pendingRoutineResult(
 	outcome: RoutineTerminalOutcome,
@@ -86,7 +106,10 @@ export function recordRoutineResult(
 ): void {
 	const routine = state.routines.get(finished.routineId);
 	if (routine?.incarnationId !== finished.definition.incarnationId) return;
-	const latest = routine.lastRunAt === routineTriggerAt(finished.trigger);
+	const latest =
+		routine.lastRunAt === routineTriggerAt(finished.trigger) &&
+		(!state.occurrences.has(finished.occurrenceId) ||
+			latestRoutineOccurrenceAt(routine, state.occurrences.values())?.occurrenceId === finished.occurrenceId);
 	// A later claim can share this trigger's millisecond. Resolve only a still-uncertain cache entry.
 	if (latest && (!finished.priorUncertaintyResult || routine.lastStatus === "uncertain"))
 		state.routines.set(routine.routineId, withRoutineRunState(routine, finished));

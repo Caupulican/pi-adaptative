@@ -770,6 +770,56 @@ level must all match within the allowed pool. Shared model names keep separate p
 evidence. Ranking uses outcomes for the requested role.
 Enforced by: packages/coding-agent/test/worker-adaptive-routing.test.ts
 
+**One admitted turn owns the current goal instruction.** An assigned route determines the action.
+The wake explains why the turn started and the branch checklist supplies progress. The host
+appends a changed record or clears it when the goal ends. A steer retires the instruction.
+Continuation markers retain their source positions and carry no assignment on the wire.
+Checkpoint and request conversion preserve owner quotations. A change of branch, assignment
+or checklist invalidates a request planned from the earlier state. Worker claims need verification.
+Inspect omitted results before relying on them. A stopped parent remains stopped.
+Enforced by: packages/coding-agent/test/goal-turn-context.test.ts, packages/coding-agent/test/task-steps-context-projection.test.ts, packages/coding-agent/test/harness-long-run-stalls.test.ts, packages/coding-agent/test/session-context-compaction-order.test.ts, packages/coding-agent/test/worker-terminal-handoff-guidance.test.ts
+
+**Wait for the work that can resolve the goal.** A running plan, bound worker or relevant tool
+takes precedence over a stall. Recovery reconciles an expired assignment and checks its identity
+again at admission. An unchanged completed recovery gets one fixed recheck deadline. New evidence
+or a replacement assignment invalidates that delay. Ownership, verification and authority checks
+continue to govern each route. The goal tool, prompt and refusal share the threshold for a block.
+Enforced by: packages/coding-agent/test/goal-continuation-controller.test.ts, packages/coding-agent/test/goal-plan-ownership.test.ts, packages/coding-agent/test/objective-worker-wait.test.ts, packages/coding-agent/test/objective-wait-recovery.test.ts, packages/coding-agent/test/goal-check-retention.test.ts, packages/coding-agent/test/goal-auto-continue-controller.test.ts, packages/coding-agent/test/goal-block-guidance.test.ts
+
+**Retry the failed delivery under its original identity.** A timer wakes reconciliation after
+a failed publication, acknowledgement or durable plan transition. Recheck the live record before
+writing it. A failed hold keeps the failure detail for its plan revision so retrying that write
+does not repeat the vote or merge. Each retry sequence is bounded and disposal retires its alarms.
+Enforced by: packages/coding-agent/test/receipt-delivery-retry.test.ts, packages/coding-agent/test/worker-receipt-delivery-retry.test.ts, packages/coding-agent/test/plan-update-recovery.test.ts, packages/coding-agent/test/plan-result-gate-recovery.test.ts, packages/coding-agent/test/plan-join-error-hold.test.ts
+
+**Queued input changes hands at message start.** If cancellation wins during polling or
+admission, return each unstarted occurrence to its queue. Finish delivery of a started message
+and balance an opened turn even if no provider request follows.
+Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts
+
+**Ground session checks in the owner's request.** A new plain recurring clock wakes the same
+open session. Explicit worker settings select workers and saved worker schedules keep their mode
+on ordinary edits. Intake and the routine tool share an accounted intent check and a 15-minute
+minimum for new model-authored session checks. Validate the requested action against the existing
+definition on an edit, resume or manual run. Recheck the request and its branch before writing.
+Only a validated call for a session check can dispense with worker delegation on a clock.
+Enforced by: packages/coding-agent/test/session-prompt-authoring.test.ts, packages/coding-agent/test/session-prompt-intent.test.ts, packages/coding-agent/test/session-prompt-timing.test.ts, packages/coding-agent/test/routine-capability-policy.test.ts, packages/coding-agent/test/session-routine-tool-binding.test.ts
+
+**A clock slot belongs to the open session.** An unrestricted interval runs around the clock.
+A daily window starts at its local opening and excludes its close. A direct slot produces one
+identifiable parent prompt and no worker. The away host and worker-result wake limits do not
+participate. A session prompt alone cannot start the daemon. Busy sessions can coalesce missed slots. Never replay slots from a closed session.
+The queued status records a due prompt and makes no claim about the outcome of the work.
+Enforced by: packages/coding-agent/test/session-prompt-calendar.test.ts, packages/coding-agent/test/session-prompt-contract.test.ts, packages/coding-agent/test/session-prompt-claim.test.ts, packages/coding-agent/test/session-prompt-scheduler.test.ts, packages/coding-agent/test/session-prompt-daemon-status.test.ts
+
+**A scheduled prompt can expire until its first request binds.** Check the saved incarnation,
+revision, slot, window and session lifetime under the routine lock at that boundary. Retire stale
+unbound inputs through the transcript ledger. Retry roster lock contention before entry only.
+A bound check can finish after the window closes.
+The wake marker carries no goal instruction or fresh owner authority. Normal foreground permissions
+and costs apply. The session history displays a single line for the prompt.
+Enforced by: packages/coding-agent/test/session-prompt-delivery.test.ts, packages/coding-agent/test/session-prompt-ledger.test.ts, packages/coding-agent/test/session-prompt-tui.test.ts
+
 **Manual goal turns stay manual through settlement.** An owner interrupt or disabled automatic
 continuation leaves the goal with the owner. With autoContinueGoal set to false, a detached delivery
 can delay settlement but cannot restart the goal through the watchdog. Queued worker follow-ups retain
@@ -1110,6 +1160,45 @@ An automatic effort step must change the advertised provider effort in the reque
 A deep plan step raises the selected worker’s usual level after routing when the model has a
 higher supported effort. Persistent has no rank and remains an explicit choice.
 Enforced by: packages/coding-agent/src/core/delegation/worker-authority-resolver.ts, packages/coding-agent/src/core/delegation/worker-start-phases.ts, packages/coding-agent/src/core/plan/plan-revision.ts (refuses misplaced join question and vote criteria); packages/coding-agent/src/core/plan/plan-executor.ts (verify_wrap settles only after revision and cancel releases plan lanes); packages/coding-agent/src/core/delegation/worker-outcome.ts (defers lane findings behind uncovered work and failed checks); packages/coding-agent/src/core/delegation/worker-escalation.ts (reuses or allocates worktree lanes); packages/coding-agent/src/core/delegation/worker-escalation-policy.ts (host-check, time_exhausted and model-move ladder gates); packages/coding-agent/src/core/delegation/worker-escalation-facts.ts (reads origin model policy and cumulative wall-clock ceilings); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-in-memory.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-9-rerun-and-model-move.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-9-worktree-rerun.ts, packages/coding-agent/test/worker-lane-isolation-relocation.test.ts, packages/coding-agent/test/worker-adaptive-routing.test.ts, packages/ai/test/codex-account-models.test.ts, packages/coding-agent/test/cost-guard-settings.test.ts
+
+**A conversation can create a bot without a command.** Save the requested name and standing
+instructions once with the invocation receipt. Preserve existing and retired names. Default to
+the current session model and read-only access. Require current owner evidence for persistent
+write access or standing leadership, including write access for a named leader's helper. An owner-appointed leader outlives a single goal.
+Creation starts no work. Dispatch a requested first task separately using the saved handle.
+Enforced by: packages/coding-agent/test/bot-creation-owner-guard.test.ts, packages/coding-agent/test/bot-natural-create.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-root-bot.ts
+
+**A bot's execution route follows its authority and conversation.** Leaders and their children
+stay on supervised workers. Direct chat can use a bot session, a scoped worker or a link. Validate
+new local group members under the roster lock. A group binds workers to the current room generation
+and grants neither direct-session history nor root chat access to them or their descendants.
+An older worker cannot supply a new room's conversation. A keyed start reuses the admitted request.
+Creation refuses an existing ID. An owner can deliberately edit a bot or resume a retired conversation.
+Enforced by: packages/coding-agent/test/bot-execution-route.test.ts, packages/coding-agent/test/bot-group-isolation.test.ts, packages/coding-agent/test/bot-roster-admission.test.ts, packages/coding-agent/test/bot-chat-visibility-and-notices.test.ts
+
+**Keep mail until a reply or refusal has a destination.** Root asks keep their invocation
+identity. Bot replies survive a full destination or a host exit. Permanently unreachable recipients
+produce an owner-visible outcome. A leader waiting for mail blocks at its earlier deadline or
+30 elapsed minutes from its first recorded wait. A late answer for a closed goal goes to the parent
+with the original attribution. Reusing the leader never transfers the reply to a different goal.
+Enforced by: packages/coding-agent/test/root-bot-ask-identity.test.ts, packages/coding-agent/test/bot-mail-durability.test.ts, packages/coding-agent/test/leader-mail-timeout.test.ts, packages/coding-agent/test/root-bot-late-goal-reply.test.ts
+
+**A named bot clock and the bot's turn have separate evidence.** Pin the host project, receipt
+origin and requested bot. The clock records prompt delivery. Only the corresponding turn can
+establish an answer. Bind the whole recipient name and recheck the same bot when saving. An explicit
+`@handle` identifies only that ID. A daily window requires a native local session bot and applies
+until the first run starts. A manual run stays explicit. Away supervision requires the owner's opt-in.
+Each request carries its metered share across model changes, nested watches and linked receipts.
+Enforced by: packages/coding-agent/test/named-bot-window.test.ts, packages/coding-agent/test/bot-schedule-receipt.test.ts, packages/coding-agent/test/bot-daemon-keeper.test.ts, packages/coding-agent/test/bot-spend-window-lineage.test.ts, packages/coding-agent/test/worker-knowledge-budget-currency.test.ts
+
+**A late bill settles the original linked attempt once.** Check cancellation and the deadline
+at final enqueue. Preserve the original attempt even when its start response is lost. A local
+tool that cannot incur a service bill needs no provider receipt. Both repository readers keep
+Git local and refuse lazy fetches. Seal a pending invoice only for
+peers that negotiated it. Keep the outcome and the executor's source until settlement. Require
+complete billing evidence across generations, preserve an unknown balance and bind any final
+invoice to the original job and outcome. A retry must never restart work or repeat the debit.
+Enforced by: packages/coding-agent/test/remote-job-invoice.test.ts, packages/coding-agent/test/remote-job-invoice-store.test.ts, packages/coding-agent/test/session-job-invoice.test.ts, packages/coding-agent/test/remote-leader-executor.test.ts, packages/coding-agent/test/lane-tool-admission.test.ts, packages/coding-agent/test/repo-read-local-environment.test.ts
 
 **Bots, standing leaders, orchestration retention, and in-memory sessions bound live state without
 stranding active work.** Persistent bots keep their own `botSoul` separate from a profile's soul;
@@ -1689,6 +1778,7 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-15 | Made goal instructions turn-scoped, reconciled timeout recovery with live work, and pinned delivery retry and interrupted queue ownership. Defined owner-authorized clocks, local daily windows and the last point a queued check can expire. |
 | 2026-12-05 | Kept already-accepted frozen packed bytes compacted across context-store retention epoch bumps while refreshing `retrievalAvailable` from current store availability. |
 | 2026-12-03 | Consolidated live reload around cache custody, kept untrusted web output fenced through evidence storage and retrieval, and made the Brazilian Portuguese catalogue load on demand. |
 | 2026-12-03 | Added public web search and shared safe retrieval, scoped dependency linking to verified read-only mounts, and accounted for the expanded public web and worker schemas. |

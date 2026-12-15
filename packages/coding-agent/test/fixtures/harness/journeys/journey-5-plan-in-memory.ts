@@ -404,7 +404,9 @@ export async function runJourney5PlanInMemoryPhase(world: HarnessWorld): Promise
 		);
 		world.systemOne.enterPhase("j5-in-memory-plan2-cancel", INTAKE_JUDGMENTS);
 		await withDeadline(trace, "J5 in-memory cancel turn", session.prompt("Cancel the second plan now."));
-		expect(cancelResultText).toContain("The plan is cancelled; its running steps are stopped.");
+		expect(cancelResultText).toContain(
+			"The plan is cancelled. Cancellation was requested for its running steps; their terminal results confirm when they stop.",
+		);
 
 		await waitUntil(trace, "plan running and queued lanes cancelled", () => {
 			const plan = planTitled(session, CANCEL_TITLE);

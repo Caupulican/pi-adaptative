@@ -1,3 +1,4 @@
+/** Join branch-local goal evidence with the live workers, plans, tool tasks and watches that can advance it. */
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
@@ -6,8 +7,17 @@ import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts
 import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
 import { getWorkerClaimSnapshots } from "../delegation/session-worker-claim.ts";
 import { getLearningDecisionSnapshots } from "../learning/session-learning-decision.ts";
-import { isInFlightAttemptStatus, type TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import { projectSessionWorkState, type SessionWorkStateProjection } from "../orchestration/work-state-projection.ts";
+import { evidenceMarkerOf } from "../objective-execution/objective-stall-fingerprint.ts";
+import {
+	isInFlightAttemptStatus,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
+import {
+	goalObjectiveId,
+	projectSessionWorkState,
+	type SessionWorkStateProjection,
+} from "../orchestration/work-state-projection.ts";
 import { activeRootPlan, planLastActivityAt } from "../plan/plan-view.ts";
 import { getLatestEvidenceBundleSnapshot } from "../research/session-evidence-bundle.ts";
 import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
@@ -20,8 +30,9 @@ import {
 	type GoalBoundWatch,
 	type GoalContinuationDecision,
 } from "./goal-continuation-controller.ts";
-import { DEFAULT_GOAL_WORKER_WAIT_MS } from "./goal-continuation-defaults.ts";
+import { DEFAULT_GOAL_WORKER_WAIT_MS, EXPIRED_WORKER_RECHECK_MS } from "./goal-continuation-defaults.ts";
 import type { GoalState } from "./goal-state.ts";
+import { goalProgressSnapshot } from "./goal-tool-core.ts";
 import { requirementCoverageProbe } from "./requirement-dependencies.ts";
 import { attachCurrentWorkerEvidence } from "./requirement-proof.ts";
 import { getLatestGoalStateSnapshot, goalIdentityConflict } from "./session-goal-state.ts";
@@ -121,6 +132,7 @@ export interface GoalWatchFacts {
 export interface GoalRuntimeFacts {
 	readonly laneRecords?: readonly LaneRecord[];
 	readonly taskRuntime?: TaskRuntimeProjection;
+	readonly hasActivePlanOperation?: (planId: string, nodeId: string) => boolean;
 	readonly backgroundToolTasks?: readonly BackgroundToolTaskRef[];
 	readonly watches?: GoalWatchFacts;
 }
@@ -129,6 +141,7 @@ export interface GoalRuntimeFacts {
 export interface GoalRuntimeFactSources {
 	getLaneRecords(): readonly LaneRecord[];
 	getTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined;
+	hasActivePlanOperation?(planId: string, nodeId: string): boolean;
 	ownWatches(): { readonly goals: GoalWatchFacts };
 }
 
@@ -139,6 +152,7 @@ export function goalRuntimeFactsOf(
 	return {
 		laneRecords: lanes.getLaneRecords(),
 		taskRuntime: lanes.getTaskRuntimeSnapshot(),
+		hasActivePlanOperation: lanes.hasActivePlanOperation?.bind(lanes),
 		backgroundToolTasks,
 		watches: lanes.ownWatches().goals,
 	};
@@ -165,56 +179,42 @@ export function goalHasInFlightWork(
  * state, evidence bundle, worker claims, learning decisions, and open task steps in the
  * returned snapshot are never a mix of the current branch and a sibling branch's history.
  */
-export function buildGoalRuntimeSnapshot(args: {
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch" | "getBranch">;
-	settings: GoalRuntimeSnapshotSettings;
-	/**
-	 * Live lane records (queued/running/terminal), independent of branch scoping. Used ONLY to (a)
-	 * detect a worker in flight against the active goal's open requirement ("waiting" — see
-	 * `evaluateGoalContinuation`'s `inFlightGoalLaneIds`), and (b) surface this goal's cumulative
-	 * worker/subagent spend (advisory — see `GoalState.continuationWorkerSpendUsd`). Optional so
-	 * every pre-existing caller (hand-built snapshots, tests) that predates lane-awareness keeps
-	 * compiling and behaving byte-identically: omitting it disables both the "waiting" branch and the
-	 * worker-spend overlay, and never changes any OTHER continuation outcome.
-	 */
-	laneRecords?: readonly LaneRecord[];
-	/**
-	 * Current time as an ISO-string factory, threaded into `evaluateGoalContinuation`'s never-hang
-	 * wait-timeout check (`now`/`maxWorkerWaitMs` — see there) alongside `maxWorkerWaitMs` below.
-	 * Defaults to the real wall clock. A factory (not a plain string) so a caller/test can inject a
-	 * fixed clock without freezing global `Date`.
-	 */
-	now?: () => string;
-	/**
-	 * Current epoch milliseconds on the orchestration clock: the clock that stamps a running plan's movements and a
-	 * suspended worker attempt's retry. The plan wait's remaining time and a suspended goal worker's time to its retry are
-	 * measured on it, so the same clock that stamped each decides its deadline. Defaults to the system clock.
-	 */
-	planNow?: () => number;
-	/**
-	 * Maximum milliseconds a bound in-flight requirement may wait before the continuation escalates
-	 * to `worker_wait_timeout` instead of `"waiting"` forever (see `evaluateGoalContinuation`).
-	 * Defaults to `DEFAULT_GOAL_WORKER_WAIT_MS`.
-	 */
-	maxWorkerWaitMs?: number;
-	/**
-	 * Live per-lane worktree-sync status, independent of branch scoping -- exactly like `laneRecords`,
-	 * this builder performs NO I/O of its own; the caller derives this array (e.g. from
-	 * `core/worktree-sync/git-engine.ts`'s live status) and supplies it ready-made. Used to (a) build
-	 * `requirementWorktreeStates` (per-requirement projection, matched via `boundLaneId`) and (b)
-	 * derive the `laneSyncConflictLaneKeys`/`syncRequiredLaneKeys` sets threaded into
-	 * `evaluateGoalContinuation`. Optional so every pre-existing caller (predating worktree-sync
-	 * awareness) keeps compiling and behaving byte-identically: omitting it disables both, and never
-	 * changes any OTHER continuation outcome.
-	 */
-	worktreeLaneStatus?: readonly GoalRuntimeWorktreeLaneStatus[];
-	/** Durable worker DAG projection, supplied only when the delegate capability has been loaded. */
-	taskRuntime?: TaskRuntimeProjection;
-	/** Live background tool_task records for this session. */
-	backgroundToolTasks?: readonly BackgroundToolTaskRef[];
-	/** The session's watches bound to the goal's requirements, and System One's saved judgments of outside waits. */
-	watches?: GoalWatchFacts;
-}): GoalRuntimeSnapshot {
+export function buildGoalRuntimeSnapshot(
+	args: GoalRuntimeFacts & {
+		sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch" | "getBranch">;
+		settings: GoalRuntimeSnapshotSettings;
+		/**
+		 * Current time as an ISO-string factory, threaded into `evaluateGoalContinuation`'s never-hang
+		 * wait-timeout check (`now`/`maxWorkerWaitMs` — see there) alongside `maxWorkerWaitMs` below.
+		 * Defaults to the real wall clock. A factory (not a plain string) so a caller/test can inject a
+		 * fixed clock without freezing global `Date`.
+		 */
+		now?: () => string;
+		/**
+		 * Current epoch milliseconds on the orchestration clock: the clock that stamps a running plan's movements and a
+		 * suspended worker attempt's retry. The plan wait's remaining time and a suspended goal worker's time to its retry are
+		 * measured on it, so the same clock that stamped each decides its deadline. Defaults to the system clock.
+		 */
+		planNow?: () => number;
+		/**
+		 * Maximum milliseconds a bound in-flight requirement may wait before the continuation escalates
+		 * to `worker_wait_timeout` instead of `"waiting"` forever (see `evaluateGoalContinuation`).
+		 * Defaults to `DEFAULT_GOAL_WORKER_WAIT_MS`.
+		 */
+		maxWorkerWaitMs?: number;
+		/**
+		 * Live per-lane worktree-sync status, independent of branch scoping -- exactly like `laneRecords`,
+		 * this builder performs NO I/O of its own; the caller derives this array (e.g. from
+		 * `core/worktree-sync/git-engine.ts`'s live status) and supplies it ready-made. Used to (a) build
+		 * `requirementWorktreeStates` (per-requirement projection, matched via `boundLaneId`) and (b)
+		 * derive the `laneSyncConflictLaneKeys`/`syncRequiredLaneKeys` sets threaded into
+		 * `evaluateGoalContinuation`. Optional so every pre-existing caller (predating worktree-sync
+		 * awareness) keeps compiling and behaving byte-identically: omitting it disables both, and never
+		 * changes any OTHER continuation outcome.
+		 */
+		worktreeLaneStatus?: readonly GoalRuntimeWorktreeLaneStatus[];
+	},
+): GoalRuntimeSnapshot {
 	const branchEntries = getActiveSessionBranchEntries(args.sessionManager);
 	let goalState = getLatestGoalStateSnapshot(args.sessionManager);
 	const latestEvidenceBundle = getLatestEvidenceBundleSnapshot(branchEntries);
@@ -295,6 +295,12 @@ export function buildGoalRuntimeSnapshot(args: {
 	const now = (args.now ?? (() => new Date().toISOString()))();
 	const maxWorkerWaitMs = args.maxWorkerWaitMs ?? DEFAULT_GOAL_WORKER_WAIT_MS;
 	const orchestrationNow = args.planNow ?? (() => Date.now());
+	// Running attempts join through the objective waiter. The scheduler retains work between runs.
+	const admissionPending = (attemptId: string) => {
+		const status = args.taskRuntime?.attempts[attemptId]?.status;
+		return status !== undefined && status !== "running" && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(status);
+	};
+	const admissionPendingLaneIds = new Set<string>();
 	// A goal worker whose attempt was given a later retry (a subscription's usage reset, a backoff) waits correctly until
 	// it, and its wait counts from that retry: while it is suspended for it, and once it is leased and running again after
 	// it. The retry's offset from now is measured on the orchestration clock that stamped it; a passed retry's is negative.
@@ -302,6 +308,7 @@ export function buildGoalRuntimeSnapshot(args: {
 	if (inFlightGoalLaneIds && args.laneRecords && args.taskRuntime) {
 		for (const record of args.laneRecords) {
 			if (!inFlightGoalLaneIds.has(record.laneId) || record.attemptId === undefined) continue;
+			if (admissionPending(record.attemptId)) admissionPendingLaneIds.add(record.laneId);
 			const attempt = args.taskRuntime.attempts[record.attemptId];
 			if (attempt?.retry === undefined || !isInFlightAttemptStatus(attempt.status)) continue;
 			const offsetMs = Date.parse(attempt.retry.notBefore) - orchestrationNow();
@@ -326,22 +333,34 @@ export function buildGoalRuntimeSnapshot(args: {
 	// reads the continuation clock; the continuation turns what is left into its own resume instant.
 	const planActivityAt =
 		plan && args.taskRuntime && planStepsInFlight > 0 ? planLastActivityAt(args.taskRuntime, plan.planId) : undefined;
-	const planRemainingMs =
+	let planRemainingMs =
 		planActivityAt === undefined ? undefined : planActivityAt + maxWorkerWaitMs - orchestrationNow();
+	// A review, preparation or join can still be executing after the last worker has settled.
+	if (
+		plan &&
+		planRemainingMs !== undefined &&
+		planRemainingMs <= 0 &&
+		inFlightNodes.some(
+			(node) =>
+				args.hasActivePlanOperation?.(plan.planId, node.id) ||
+				(node.taskId && args.taskRuntime?.tasks[node.taskId]?.attemptIds.some(admissionPending)),
+		)
+	)
+		planRemainingMs = EXPIRED_WORKER_RECHECK_MS;
 
-	// Obligations live on the branch's own transcript, the same source the goal-completion gate reads.
-	const activeVerificationIds = new VerificationObligationTracker(
-		args.sessionManager
-			.getBranch()
-			.flatMap((entry) => (entry.type === "message" ? [entry.message as AgentMessage] : [])),
-	).getActiveIds();
 	const watches = args.watches;
 	const continuation = evaluateGoalContinuation({
 		state: goalState,
 		identityConflict: goalState && goalIdentityConflict(args.sessionManager, goalState),
 		settings: { maxStallTurns: args.settings.maxStallTurns },
-		...(activeVerificationIds.length > 0 ? { activeVerificationIds } : {}),
+		// Only the completion decision needs this branch replay; waiting and other work do not.
+		get activeVerificationIds() {
+			return new VerificationObligationTracker(
+				branchEntries.flatMap((entry) => (entry.type === "message" ? [entry.message as AgentMessage] : [])),
+			).getActiveIds();
+		},
 		inFlightGoalLaneIds,
+		admissionPendingLaneIds,
 		now,
 		maxWorkerWaitMs,
 		...(workerRetryOffsetMs !== undefined ? { workerRetryOffsetMs } : {}),
@@ -366,12 +385,42 @@ export function buildGoalRuntimeSnapshot(args: {
 			: {}),
 	});
 
+	let timeoutIdentity: GoalContinuationDecision["timeoutIdentity"];
+	if (goalState && continuation.reasonCode === "worker_wait_timeout") {
+		const targets = new Set(continuation.timedOutRequirementIds);
+		const attempts = new Map(
+			args.laneRecords
+				?.filter((lane) => lane.goalId === goalState.goalId && isActiveLaneStatus(lane.status))
+				.map((lane) => [lane.laneId, lane.attemptId]),
+		);
+		timeoutIdentity = {
+			evidenceMarker: evidenceMarkerOf(
+				args.taskRuntime,
+				goalObjectiveId(goalState.goalId),
+				goalProgressSnapshot(goalState),
+			),
+			plan:
+				plan && planStepsInFlight
+					? {
+							id: plan.planId,
+							version: plan.version,
+							activityAt: planActivityAt,
+							stepIds: planInFlightStepIds,
+						}
+					: undefined,
+			workers: goalState.requirements.flatMap(({ id, boundLaneId, boundAt }) =>
+				boundLaneId && targets.has(id)
+					? [{ requirementId: id, laneId: boundLaneId, boundAt, attemptId: attempts.get(boundLaneId) }]
+					: [],
+			),
+		};
+	}
 	return {
 		goalState,
 		latestEvidenceBundle,
 		workerClaims,
 		learningDecisions,
-		continuation,
+		continuation: timeoutIdentity ? { ...continuation, timeoutIdentity } : continuation,
 
 		openTaskSteps,
 		workState,

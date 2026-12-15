@@ -42,6 +42,7 @@ function revisionOf(bot: PersistentBotRecord): string {
 			bot.canWrite === true,
 			bot.leader === true,
 			bot.createdBy ?? null,
+			bot.creationReceipt !== undefined,
 		]),
 	);
 }

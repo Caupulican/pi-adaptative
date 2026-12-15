@@ -12,6 +12,7 @@ import {
 	captureEditorDraft,
 	restoreEditorDraft,
 } from "../src/modes/interactive/bot-team-chat-controller.ts";
+import { parseBotSchedule } from "../src/modes/interactive/chat-routines.ts";
 import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
 import { type EditorSubmitHost, EditorSubmitRouter } from "../src/modes/interactive/editor-submit-router.ts";
 import type { QueuedMessageController } from "../src/modes/interactive/queued-message-controller.ts";
@@ -44,6 +45,8 @@ function setupHarness(
 
 	const sendTeam = vi.fn(async () => ({ deliveries: [] }));
 	const resolveModelSpec = vi.fn(() => ({ provider: "fixture", modelId: "default" }));
+	const errors: string[] = [];
+	const warnings: string[] = [];
 	const controller = new BotTeamChatController({
 		ui: tui,
 		getSessionPort: () =>
@@ -60,9 +63,15 @@ function setupHarness(
 					})),
 				listPersistentTeams: () => store.listTeams(),
 				resolveModelSpec,
+				modelRegistry: { getAll: () => [] },
+				createPersistentBot: store.createBotIfAbsent.bind(store),
 				upsertPersistentBot: store.upsertBot.bind(store),
 				setPersistentTeamMembers: store.setTeamMembers.bind(store),
 				backgroundLanes: {
+					captureBotScheduleOrigin: () => ({
+						receiptOrigin: { sessionId: "root", leafId: "owner" },
+						botProjectCwd: dir,
+					}),
 					get chatTargetCount() {
 						return store.listBots().length + store.countTeams();
 					},
@@ -81,29 +90,131 @@ function setupHarness(
 		renderRootConversation: overrides.renderRootConversation ?? (async () => {}),
 		appendRenderedMessageToTarget() {},
 		showStatus() {},
-		showWarning() {},
-		showError() {},
+		showWarning: (message) => warnings.push(message),
+		showError: (message) => errors.push(message),
 		promptForEdit: async () => undefined,
 		openSelectorModal() {},
 		getEditorDraft: () => captureEditorDraft(editor),
 		setEditorDraft: (draft) => restoreEditorDraft(editor, draft),
 	});
 
-	return { store, editor, controller, sendTeam, resolveModelSpec };
+	return { store, editor, controller, sendTeam, resolveModelSpec, errors, warnings, dir };
 }
 
 describe("BotTeamChatController per-target draft preservation (M7)", () => {
-	it("resolves the roster and model once when adding several missing members", async () => {
-		const { controller, store, resolveModelSpec } = setupHarness();
+	it("keeps add and set distinct and never retargets a named bot schedule", async () => {
+		const { controller, store, warnings } = setupHarness();
+		await controller.handleTargetCommand("bot", "schedule add daily bot-a 30m Check queue");
+		const original = store.getRoutine("daily")!;
+		expect(original.target).toEqual({ kind: "bot", agentId: "bot-a" });
+		await controller.handleTargetCommand("bot", "schedule add daily bot-b 1h Wrong task");
+		expect(store.getRoutine("daily")).toEqual(original);
+		await controller.handleTargetCommand("bot", "schedule set daily bot-b 1h Wrong target");
+		expect(store.getRoutine("daily")).toEqual(original);
+		await controller.handleTargetCommand("bot", "schedule set missing bot-a 1h Wrong id");
+		expect(store.getRoutine("missing")).toBeUndefined();
+		expect(warnings).toHaveLength(3);
+		await controller.handleTargetCommand("bot", "schedule set daily bot-a 1h Check backlog");
+		expect(store.getRoutine("daily")).toMatchObject({ target: original.target, prompt: "Check backlog" });
+	});
+
+	it("applies the same create and target rules to team schedules", async () => {
+		const { controller, store, warnings } = setupHarness();
 		store.upsertTeam({ teamId: "crew", memberAgentIds: ["bot-a"] });
-		const bots = vi.spyOn(store, "listBots");
+		store.upsertTeam({ teamId: "other", memberAgentIds: ["bot-b"] });
+		await controller.handleTargetCommand("team", "schedule add daily crew 30m Check queue");
+		const original = store.getRoutine("daily")!;
+		await controller.handleTargetCommand("team", "schedule add daily other 1h Wrong task");
+		await controller.handleTargetCommand("team", "schedule set daily other 1h Wrong target");
+		expect(store.getRoutine("daily")).toEqual(original);
+		expect(warnings).toHaveLength(2);
+		await controller.handleTargetCommand("team", "schedule set daily crew 1h Check backlog");
+		expect(store.getRoutine("daily")).toMatchObject({
+			target: { kind: "team", teamId: "crew" },
+			prompt: "Check backlog",
+		});
+	});
+
+	it("does not recreate a schedule deleted by another store during set", async () => {
+		const { controller, store, dir, errors } = setupHarness();
+		await controller.handleTargetCommand("bot", "schedule add daily bot-a 30m Check queue");
+		const second = new PersistentBotTeamStore(dir);
+		const write = store.upsertRoutine.bind(store);
+		try {
+			vi.spyOn(store, "upsertRoutine").mockImplementationOnce((input) => {
+				second.deleteRoutine("daily");
+				return write(input);
+			});
+			await controller.handleTargetCommand("bot", "schedule set daily bot-a 1h Check backlog");
+			expect(store.getRoutine("daily")).toBeUndefined();
+			expect(errors).toHaveLength(1);
+		} finally {
+			second.dispose();
+		}
+	});
+
+	it("does not overwrite a schedule created by another store during add", async () => {
+		const { controller, store, dir, errors } = setupHarness();
+		const second = new PersistentBotTeamStore(dir);
+		const write = store.upsertRoutine.bind(store);
+		try {
+			vi.spyOn(store, "upsertRoutine").mockImplementationOnce((input) => {
+				second.upsertRoutine({ ...input, prompt: "Concurrent task" });
+				return write(input);
+			});
+			await controller.handleTargetCommand("bot", "schedule add daily bot-a 30m Check queue");
+			expect(store.getRoutine("daily")?.prompt).toBe("Concurrent task");
+			expect(errors).toHaveLength(1);
+		} finally {
+			second.dispose();
+		}
+	});
+
+	it("preserves prompts starting with from while rejecting malformed clock-shaped windows", () => {
+		expect(parseBotSchedule("30m", "from the audit log extract errors")).toEqual({
+			schedule: { kind: "interval", intervalMs: 1_800_000 },
+			prompt: "from the audit log extract errors",
+		});
+		expect(parseBotSchedule("30m", "from 2024 logs extract errors").prompt).toBe("from 2024 logs extract errors");
+		expect(() => parseBotSchedule("30m", "from 8am until 6pm Check queue")).toThrow();
+		expect(() => parseBotSchedule("30m", "from 9-17 only Check queue")).toThrow();
+		expect(() => parseBotSchedule("30m", "from noon to 6pm only Check queue")).toThrow();
+		expect(parseBotSchedule("30m", "from 8 to 18 only Check queue").schedule.kind).toBe("calendar");
+	});
+
+	it("rejects missing team members without creating bots or changing membership", async () => {
+		const { controller, store, resolveModelSpec, errors } = setupHarness();
+		store.upsertTeam({ teamId: "crew", memberAgentIds: ["bot-a"] });
 		await controller.handleTargetCommand("team", "members crew bot-a,bot-c,bot-d,bot-c");
-		expect(store.getTeam("crew")?.memberAgentIds).toEqual(["bot-a", "bot-c", "bot-d"]);
-		expect(bots).toHaveBeenCalledOnce();
-		expect(resolveModelSpec).toHaveBeenCalledOnce();
-		await controller.handleTargetCommand("team", "members crew bot-d,bot-a");
-		expect(store.getTeam("crew")?.memberAgentIds).toEqual(["bot-d", "bot-a"]);
-		expect(resolveModelSpec).toHaveBeenCalledOnce();
+		expect(store.getTeam("crew")?.memberAgentIds).toEqual(["bot-a"]);
+		expect(store.getBot("bot-c")).toBeUndefined();
+		expect(errors).toHaveLength(1);
+		await controller.handleTargetCommand("team", "members missing bot-typo");
+		expect(store.getBot("bot-typo")).toBeUndefined();
+		await controller.handleTargetCommand("team", "members crew bot-b,bot-a");
+		expect(store.getTeam("crew")?.memberAgentIds).toEqual(["bot-b", "bot-a"]);
+		expect(resolveModelSpec).not.toHaveBeenCalled();
+	});
+
+	it("requires explicit configuration and does not recreate a bot", async () => {
+		const { controller, store, errors } = setupHarness();
+		store.upsertBot({ agentId: "bot-a", displayName: "Custom", provider: "old", modelId: "model", canWrite: true });
+		await controller.handleTargetCommand("bot", "new bot-a");
+		expect(store.getBot("bot-a")).toMatchObject({
+			displayName: "Custom",
+			provider: "old",
+			modelId: "model",
+			canWrite: true,
+		});
+		expect(errors).toHaveLength(1);
+		await controller.handleTargetCommand("bot", "write bot-a off");
+		expect(store.getBot("bot-a")?.canWrite).toBe(false);
+		await controller.handleTargetCommand("bot", "model bot-a fixture/default");
+		expect(store.getBot("bot-a")).toMatchObject({ provider: "fixture", modelId: "default", canWrite: false });
+		store.retireBot("bot-a");
+		await controller.handleTargetCommand("bot", "new bot-a");
+		expect(store.getBot("bot-a")?.retired).toBe(true);
+		expect(errors).toHaveLength(2);
 	});
 
 	it("reads the title and switch count together and keeps only the open retired chat selectable", async () => {

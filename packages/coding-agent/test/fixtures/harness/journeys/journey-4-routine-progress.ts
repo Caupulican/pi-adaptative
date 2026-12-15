@@ -208,6 +208,11 @@ export async function runJourney4RoutineProgressPhase(world: HarnessWorld): Prom
 		await withDeadline(trace, "setup turn finished", setupDone.promise);
 		await withDeadline(trace, "session idle before run 1 wake", session.waitForForegroundIdle());
 		expect(notedRevision, "an owner note does not bump the routine revision").toBe(createdRevision);
+		const saved = store().getRoutine(ROUTINE_ID)!;
+		expect(saved.schedule).toMatchObject({ kind: "interval", wakeSession: false });
+		expect(saved.executionSnapshot?.profileId, "the explicit worker profile remains the execution owner").toBe(
+			PROFILE_ID,
+		);
 
 		// 2. Run 1 finishes and wakes the root (`routine-completion` non-owner turn). On that wake turn, `note` and
 		// `reset_progress` are refused because the owner did not speak in this turn.

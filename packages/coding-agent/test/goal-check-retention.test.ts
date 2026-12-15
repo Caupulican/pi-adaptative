@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { requirementKey } from "../src/core/goals/goal-acceptance.ts";
+import { EXPIRED_WORKER_RECHECK_MS } from "../src/core/goals/goal-continuation-defaults.ts";
 import { goalEvidenceHasRoom, MAX_GOAL_EVIDENCE } from "../src/core/goals/goal-evidence-ledger.ts";
 import { buildGoalRuntimeSnapshot } from "../src/core/goals/goal-runtime-snapshot.ts";
 import { GoalSessionController, type GoalSessionControllerDeps } from "../src/core/goals/goal-session-controller.ts";
@@ -74,14 +75,19 @@ function goalController(
 	synchronizeGoalState: () => void,
 	prompt: GoalSessionControllerDeps["prompt"] = async () => {},
 	objective?: ObjectiveExecutionController,
+	runtimeFacts: GoalSessionControllerDeps["runtimeFacts"] = () => ({}),
+	timers: GoalSessionControllerDeps["timers"] = SYSTEM_TIMER_SOURCE,
+	waitForObjectiveWorkers: GoalSessionControllerDeps["waitForObjectiveWorkers"] = async () => undefined,
+	mode?: "legacy_goal" | "objective_shadow" | "objective_primary",
 ) {
 	const controller = new GoalSessionController({
 		getSessionManager: () => manager,
 		getObjectiveExecutionController: () => objective,
-		getExecutionLoopMode: () => (objective ? "objective_primary" : "legacy_goal"),
-		timers: SYSTEM_TIMER_SOURCE,
+		getExecutionLoopMode: () => mode ?? (objective ? "objective_primary" : "legacy_goal"),
+		timers,
 		getModel: () => undefined,
-		runtimeFacts: () => ({}),
+		runtimeFacts,
+		waitForObjectiveWorkers,
 		getOwnerEvidence: () => {
 			throw new Error("Unexpected owner evidence access");
 		},
@@ -409,6 +415,400 @@ it("does not bill a preparation error or a turn that changed branches", async ()
 		else await expect(work).rejects.toThrow("preparation failed");
 		expect(controller.getState()?.continuationTurnsUsed ?? 0).toBe(0);
 	}
+});
+
+it.each([
+	["legacy", "fresh"],
+	["legacy", "expired-rebind"],
+	["legacy", "new-attempt"],
+	["timeout-route", "fresh"],
+	["timeout-route", "expired-rebind"],
+	["independent-route", "fresh"],
+	["independent-route", "new-attempt"],
+] as const)(
+	"retires a resolved worker timeout and preserves independent route scope (%s, transition=%s)",
+	async (mode, transition) => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		const original = applyGoalEvent(checkedGoal(), {
+			type: "dispatch_worker",
+			id: "ready-0",
+			instructions: "Measure",
+			laneId: "old-lane",
+			now: "2000-01-01T00:00:00Z",
+		});
+		appendGoalStateSnapshot(manager, original);
+		let laneId = "old-lane";
+		let attemptId = "attempt-1";
+		const objective =
+			mode === "legacy"
+				? undefined
+				: new ObjectiveExecutionController({
+						runtime: { reconcileObjective: async () => emptyProjection() },
+					});
+		const controller = goalController(
+			manager,
+			vi.fn(),
+			async (_text, options) => {
+				controller.beginExecution(options?.goalExecutionId);
+				options?.onGoalExecutionStart?.();
+				const admitted = controller.getGoalTurnContext();
+				expect(admitted?.decision).toMatchObject({
+					reasonCode: "worker_wait_timeout",
+					timedOutRequirementIds: ["ready-0"],
+				});
+				expect(controller.getGoalTurnContext()).toBe(admitted);
+				if (transition === "new-attempt") {
+					attemptId = "attempt-2";
+				} else {
+					laneId = "new-lane";
+					controller.saveToolState(
+						applyGoalEvent(controller.getState()!, {
+							type: "dispatch_worker",
+							id: "ready-0",
+							instructions: "Measure again",
+							laneId,
+							now: transition === "fresh" ? new Date().toISOString() : "2000-01-01T00:00:00Z",
+						}),
+					);
+				}
+				expect(controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe(
+					transition === "fresh" ? "worker_in_flight" : "worker_wait_timeout",
+				);
+				const afterRebind = controller.getGoalTurnContext();
+				if (mode === "independent-route") {
+					expect(afterRebind?.route).toMatchObject({
+						route: "deterministic_test",
+						target_requirement_ids: ["ready-0"],
+					});
+					expect(afterRebind?.decision).toBeUndefined();
+				} else expect(afterRebind).toBeUndefined();
+				expect(controller.getGoalTurnContext()).toBe(afterRebind);
+				// A later expired attempt for the same requirement cannot resurrect this pass's old instruction.
+				laneId = "old-lane";
+				attemptId = "attempt-1";
+				controller.saveToolState(
+					applyGoalEvent(controller.getState()!, {
+						type: "dispatch_worker",
+						id: "ready-0",
+						instructions: "Retry",
+						laneId,
+						now: "2000-01-01T00:00:00Z",
+					}),
+				);
+				expect(controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe(
+					"worker_wait_timeout",
+				);
+				expect(controller.getGoalTurnContext()).toBe(afterRebind);
+			},
+			objective,
+			() => ({ laneRecords: [{ laneId, attemptId, type: "worker", status: "running", goalId: "retention" }] }),
+		);
+		if (objective) {
+			vi.spyOn(objective, "runCycles").mockImplementation(async (objective_id, _count, signal) => {
+				await controller.objectiveRootExecutor().execute(
+					{
+						schema_version: "1.0",
+						cycle_id: "cycle",
+						objective_id,
+						route: mode === "timeout-route" ? "replan" : "deterministic_test",
+						reason_codes: [mode === "timeout-route" ? "worker_wait_timeout" : "same_lane_verification_required"],
+						target_requirement_ids: ["ready-0"],
+					},
+					signal,
+				);
+				return undefined;
+			});
+		}
+		expect((await controller.continueOnce({ maxStallTurns: 3 })).submitted).toBe(true);
+		expect(controller.getGoalTurnContext()).toBeUndefined();
+	},
+);
+
+it("retires an admitted goal instruction on owner steering before the turn ends", async () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	appendGoalStateSnapshot(manager, checkedGoal());
+	const controller = goalController(manager, vi.fn(), async (_text, options) => {
+		controller.beginExecution(options?.goalExecutionId);
+		options?.onGoalExecutionStart?.();
+		const admitted = controller.getGoalTurnContext();
+		expect(admitted).toBeDefined();
+		expect(controller.getGoalTurnContext()).toBe(admitted);
+		controller.noteUserMessageRead();
+		expect(controller.getGoalTurnContext()).toBeUndefined();
+	});
+	expect((await controller.continueOnce({ maxStallTurns: 3 })).submitted).toBe(true);
+	expect(controller.getGoalTurnContext()).toBeUndefined();
+});
+
+function timeoutRecoveryFixture(
+	mode: "legacy" | "shadow" | "primary",
+	outcome: "completed" | "interrupted" | "steered" | "unadmitted" | "independent" = "completed",
+	duringPreparation?: "settled" | "replaced",
+	settings?: {
+		runtime: () => ReturnType<typeof emptyProjection>;
+		wait: GoalSessionControllerDeps["waitForObjectiveWorkers"];
+		beforeAssert?: () => void;
+	},
+) {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const goal = applyGoalEvent(checkedGoal(), {
+		type: "dispatch_worker",
+		id: "ready-0",
+		instructions: "Measure",
+		laneId: "lane",
+		now: "2000-01-01T00:00:00Z",
+	});
+	appendGoalStateSnapshot(manager, goal);
+	let time = Date.parse("2026-01-01T00:00:00Z");
+	let attemptId = "attempt-1";
+	let live = true;
+	let calls = 0;
+	const objective =
+		mode === "primary"
+			? new ObjectiveExecutionController({
+					runtime: { reconcileObjective: async () => emptyProjection() },
+				})
+			: undefined;
+	const timers: GoalSessionControllerDeps["timers"] = {
+		...SYSTEM_TIMER_SOURCE,
+		port: (owner) =>
+			owner === "goal-continuation"
+				? { ...SYSTEM_TIMER_SOURCE.port(owner), now: () => time }
+				: SYSTEM_TIMER_SOURCE.port(owner),
+	};
+	const controller = goalController(
+		manager,
+		vi.fn(),
+		async (_text, options) => {
+			calls++;
+			if (outcome === "unadmitted") return;
+			if (duringPreparation === "settled") live = false;
+			if (duringPreparation === "replaced") attemptId = "attempt-2";
+			settings?.beforeAssert?.();
+			options?.assertGoalExecutionCurrent?.();
+			controller.beginExecution(options?.goalExecutionId);
+			options?.onGoalExecutionStart?.();
+			if (outcome === "steered") controller.noteUserMessageRead();
+			const message = reply(0, 0);
+			manager.appendMessage(outcome === "interrupted" ? { ...message, stopReason: "aborted" } : message);
+		},
+		objective,
+		() => ({
+			...(settings ? { taskRuntime: settings.runtime() } : {}),
+			laneRecords: live
+				? [{ laneId: "lane", attemptId, type: "worker", status: "running", goalId: goal.goalId }]
+				: [],
+		}),
+		timers,
+		settings?.wait,
+		mode === "shadow" ? "objective_shadow" : undefined,
+	);
+	if (objective) {
+		vi.spyOn(objective, "runCycles").mockImplementation(async (objective_id, _count, signal) => {
+			await controller.objectiveRootExecutor().execute(
+				{
+					schema_version: "1.0",
+					cycle_id: "cycle",
+					objective_id,
+					route: outcome === "independent" ? "deterministic_test" : "replan",
+					reason_codes: [outcome === "independent" ? "same_lane_verification_required" : "worker_wait_timeout"],
+					target_requirement_ids: ["ready-0"],
+				},
+				signal,
+			);
+			return undefined;
+		});
+	}
+	return {
+		controller,
+		goal,
+		calls: () => calls,
+		advance: (ms: number) => {
+			time += ms;
+		},
+		changeAttempt: () => {
+			attemptId = "attempt-2";
+		},
+	};
+}
+
+it.each(["legacy", "primary"] as const)(
+	"declines obsolete timeout recovery before billing a turn (%s)",
+	async (mode) => {
+		for (const change of ["settled", "replaced"] as const) {
+			const f = timeoutRecoveryFixture(mode, "completed", change);
+			const result = await f.controller.continueOnce({ maxStallTurns: 3 });
+			expect(f.calls()).toBe(1);
+			expect(result.submitted).toBe(false);
+			expect(result.turnOutcome).toBeUndefined();
+			expect(f.controller.getState()?.continuationTurnsUsed ?? 0).toBe(0);
+			expect(f.controller.getGoalTurnContext()).toBeUndefined();
+			if (change === "settled") expect(result.snapshot.continuation.reasonCode).not.toBe("worker_wait_timeout");
+			else expect(result.snapshot.continuation.timeoutIdentity?.workers[0]?.attemptId).toBe("attempt-2");
+		}
+	},
+);
+
+function recoveryAttempts() {
+	const runtime = emptyProjection();
+	runtime.tasks = {
+		own: { task: { taskId: "own", objectiveId: "goal:retention", status: "running" }, attemptIds: ["attempt-1"] },
+		foreign: {
+			task: { taskId: "foreign", objectiveId: "goal:other", status: "running" },
+			attemptIds: ["foreign-attempt"],
+		},
+	} as never;
+	runtime.attempts = {
+		"attempt-1": { attemptId: "attempt-1", taskId: "own", status: "running", checkpointIds: [], dispatch: {} },
+		"foreign-attempt": {
+			attemptId: "foreign-attempt",
+			taskId: "foreign",
+			status: "running",
+			checkpointIds: [],
+			dispatch: {},
+		},
+	} as never;
+	return runtime;
+}
+
+it.each(["legacy", "shadow"] as const)(
+	"joins live objective and foreign work before direct timeout recovery (%s)",
+	async (mode) => {
+		const runtime = recoveryAttempts();
+		const wait = vi.fn<GoalSessionControllerDeps["waitForObjectiveWorkers"]>(async () => ({ kind: "timed_out" }));
+		const f = timeoutRecoveryFixture(mode, "completed", undefined, { runtime: () => runtime, wait });
+		const result = await f.controller.continueOnce({ maxStallTurns: 3 });
+		expect(wait).toHaveBeenCalledOnce();
+		expect(wait.mock.calls[0]?.[0]).toMatchObject({
+			recovery: true,
+			inFlightAttempts: [
+				expect.objectContaining({ attemptId: "attempt-1" }),
+				expect.objectContaining({ attemptId: "foreign-attempt" }),
+			],
+		});
+		expect(result.submitted).toBe(false);
+		expect(f.calls()).toBe(0);
+		expect(f.controller.getState()?.continuationTurnsUsed ?? 0).toBe(0);
+	},
+);
+
+it("does not join a foreign attempt whose authority is read-only", async () => {
+	const runtime = recoveryAttempts();
+	runtime.attempts = {
+		"foreign-attempt": {
+			...runtime.attempts["foreign-attempt"]!,
+			grant: { capabilities: [], allowedTools: [], writePaths: [] } as never,
+		},
+	};
+	const wait = vi.fn<GoalSessionControllerDeps["waitForObjectiveWorkers"]>();
+	const f = timeoutRecoveryFixture("legacy", "completed", undefined, { runtime: () => runtime, wait });
+	expect((await f.controller.continueOnce({ maxStallTurns: 3 })).submitted).toBe(true);
+	expect(wait).not.toHaveBeenCalled();
+	expect(f.calls()).toBe(1);
+});
+
+it.each(["legacy", "primary"] as const)(
+	"rejects timeout recovery when work appears during prompt preparation (%s)",
+	async (mode) => {
+		let runtime = emptyProjection();
+		const wait = vi.fn<GoalSessionControllerDeps["waitForObjectiveWorkers"]>();
+		const f = timeoutRecoveryFixture(mode, "completed", undefined, {
+			runtime: () => runtime,
+			wait,
+			beforeAssert: () => {
+				runtime = recoveryAttempts();
+			},
+		});
+		const result = await f.controller.continueOnce({ maxStallTurns: 3 });
+		expect(result.submitted).toBe(false);
+		expect(f.calls()).toBe(1);
+		expect(wait).not.toHaveBeenCalled();
+		expect(f.controller.getState()?.continuationTurnsUsed ?? 0).toBe(0);
+	},
+);
+
+it("admits independent verification even when the expired worker settles during preparation", async () => {
+	const f = timeoutRecoveryFixture("primary", "independent", "settled");
+	expect((await f.controller.continueOnce({ maxStallTurns: 3 })).submitted).toBe(true);
+	expect(f.controller.getState()?.continuationTurnsUsed).toBe(1);
+});
+
+it.each(["legacy", "primary"] as const)("waits at one fixed deadline after a timeout recovery (%s)", async (mode) => {
+	const f = timeoutRecoveryFixture(mode);
+	expect((await f.controller.continueOnce({ maxStallTurns: 3 })).submitted).toBe(true);
+	const waiting = f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation;
+	expect(waiting).toMatchObject({ action: "waiting", reasonCode: "worker_recovery_backoff" });
+	const deadline = waiting.resumeAt;
+	expect(deadline).toBe(new Date(Date.parse("2026-01-01T00:00:00Z") + EXPIRED_WORKER_RECHECK_MS).toISOString());
+	f.advance(EXPIRED_WORKER_RECHECK_MS / 2);
+	f.controller.recordContinuationTelemetry({ turns: 1, wallClockMs: 20 });
+	expect(f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation).toMatchObject({
+		action: "waiting",
+		resumeAt: deadline,
+	});
+	expect((await f.controller.continueOnce({ maxStallTurns: 3 })).submitted).toBe(false);
+	expect(f.calls()).toBe(1);
+	f.advance(EXPIRED_WORKER_RECHECK_MS / 2);
+	expect(f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe("worker_wait_timeout");
+});
+
+it.each(["legacy", "primary"] as const)(
+	"releases the recovery wait for a new attempt or trusted evidence (%s)",
+	async (mode) => {
+		for (const change of ["attempt", "evidence"] as const) {
+			const f = timeoutRecoveryFixture(mode);
+			await f.controller.continueOnce({ maxStallTurns: 3 });
+			expect(f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe(
+				"worker_recovery_backoff",
+			);
+			if (change === "attempt") f.changeAttempt();
+			else {
+				f.controller.saveState(
+					applyGoalEvent(f.controller.getState()!, {
+						type: "add_evidence",
+						id: "unverified",
+						kind: "file",
+						summary: "Unverified claim",
+						now,
+					}),
+				);
+				expect(f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe(
+					"worker_recovery_backoff",
+				);
+				f.controller.saveState(
+					applyGoalEvent(f.controller.getState()!, {
+						type: "add_evidence",
+						id: "host-check",
+						kind: "check",
+						summary: "New host measurement",
+						verified: true,
+						directHostCheck: true,
+						now,
+					}),
+				);
+			}
+			expect(f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe(
+				"worker_wait_timeout",
+			);
+		}
+	},
+);
+
+it.each([
+	["legacy", "interrupted"],
+	["legacy", "steered"],
+	["legacy", "unadmitted"],
+	["primary", "interrupted"],
+	["primary", "steered"],
+	["primary", "unadmitted"],
+	["primary", "independent"],
+] as const)("does not defer after an %s %s turn", async (mode, outcome) => {
+	const f = timeoutRecoveryFixture(mode, outcome);
+	const result = await f.controller.continueOnce({ maxStallTurns: 3 });
+	expect(result.submitted).toBe(outcome !== "unadmitted");
+	if (outcome === "interrupted") expect(result.turnOutcome).toBe("interrupted");
+	expect(f.calls()).toBe(1);
+	expect(f.controller.getRuntimeSnapshot({ maxStallTurns: 3 }).continuation.reasonCode).toBe("worker_wait_timeout");
 });
 
 it("keeps a concurrent no-root route from claiming a different cycle's admission", async () => {

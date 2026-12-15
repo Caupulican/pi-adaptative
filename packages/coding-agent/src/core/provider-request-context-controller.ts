@@ -1,9 +1,14 @@
+/** Assemble the request view and check that the context still applies before committing and dispatching it. */
 import { isDeepStrictEqual } from "node:util";
 import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
 import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
 import { HOST_TRANSIENT_CLEARED_DETAILS } from "../kernel/index.ts";
 import { PrefixFirstMatchByFirstItem } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
+import {
+	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+	TASK_STEPS_CONTEXT_CUSTOM_TYPE,
+} from "../kernel/session/parent-input-custom-types.ts";
 import { transientRecordDigest } from "../kernel/transient-record-decision.ts";
 import { recordedTransientKinds, transientRecordMessageOf } from "../kernel/transient-records.ts";
 import type { AgentMessage } from "../kernel/types.ts";
@@ -33,10 +38,9 @@ import { collectWireTexts, PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "./context/path-
 import { frozenPrefixLength } from "./context/prefix-stability.ts";
 import type { ContextGcReport, ContextGcResult } from "./context-gc.ts";
 import {
-	captureGoalContextProjection,
-	injectCompactGoalContext,
-	type RoutedGoalContext,
-	stripHistoricalGoalContinuationPayloads,
+	ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE,
+	type GoalTurnContext,
+	goalContextRecord,
 } from "./goals/compact-goal-context.ts";
 import type { GoalState } from "./goals/goal-state.ts";
 import {
@@ -53,11 +57,13 @@ import {
 	replayableDiscoveredSkill,
 } from "./skill-header-record.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
+import type { TaskStepsContextPlan } from "./tasks/session-task-state.ts";
 import {
 	TASK_DIRECTORY_CONTEXT_CLEARED,
 	TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE,
 	type TaskDirectoryContextPlan,
 } from "./tasks/task-directory-context.ts";
+import { TASK_STEPS_CONTEXT_CLEARED } from "./tasks/task-state.ts";
 
 /**
  * The steps one request's context is planned with. The mechanics every conversation needs (context GC,
@@ -107,7 +113,8 @@ export interface ProviderRequestContextControllerDeps {
 	previewReturnBrief?(): Promise<ReturnBriefPlan>;
 	previewSelfCompactionGuidance?(): { readonly content: string | undefined; readonly cleared: string };
 	getGoalState?(): GoalState | undefined;
-	getRoutedGoalContext?(): RoutedGoalContext | undefined;
+	previewTaskStepsContext?(): TaskStepsContextPlan;
+	getGoalTurnContext?(): GoalTurnContext | undefined;
 	/** Why automatic continuation is stopped for a lasting reason, in one sentence for the model; undefined while it is not. */
 	getGoalAutoContinueNote?(): string | undefined;
 	skillVault?: Pick<SkillVaultController, "captureRequestContext" | "acceptRequestContext">;
@@ -420,13 +427,8 @@ export class ProviderRequestContextController {
 			? await this.deps.transformExtensions(transformed)
 			: { messages: transformed, transientMessages: [] as AgentMessage[] };
 		inheritHistoryWork(messages, extensionPlan.messages);
-		const routedGoalContext = this.deps.getRoutedGoalContext?.();
+		const goalTurnContext = this.deps.getGoalTurnContext?.();
 		const goalAutoContinueNote = this.deps.getGoalAutoContinueNote?.();
-		const goalContextProjection = captureGoalContextProjection(
-			extensionPlan.messages,
-			routedGoalContext,
-			goalAutoContinueNote,
-		);
 		const reflectionCuePlan = this.deps.previewReflectionCue?.();
 		// The request's records by kind: the history, with the carried head ahead of it when a frame carries one. Each kind's
 		// last record answers the presence checks below. The extension view is not scanned for these kinds: they are host-reserved
@@ -443,6 +445,8 @@ export class ProviderRequestContextController {
 		// rest of this plan. A plan that asks neither question (a granted authority, no directory to judge) runs no pass.
 		let viewScan: RequestViewScan | undefined;
 		const scanView = (): RequestViewScan => (viewScan ??= scanRequestView(extensionPlan.messages));
+		const hasSummary = () =>
+			scanView().summaryMarker || (messages !== extensionPlan.messages && historySummaryScans.find(messages) >= 0);
 		const directoryPlan = this.deps.previewTaskDirectoryContext?.();
 		// The directory is judged on the request's view and on its carried head: a view a side trip narrows still reads its own.
 		const directoryRecorded = () =>
@@ -469,7 +473,14 @@ export class ProviderRequestContextController {
 		const selfCompactionText =
 			selfCompaction?.content ??
 			(selfCompaction && recorded.has(SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE) ? selfCompaction.cleared : undefined);
+		const taskStepsPlan = this.deps.previewTaskStepsContext?.();
+		const taskStepsContent = taskStepsPlan?.content;
 		const providerTransients = [...extensionPlan.transientMessages];
+		if (taskStepsContent !== undefined) {
+			providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, taskStepsContent));
+		} else if (taskStepsPlan && (recorded.has(TASK_STEPS_CONTEXT_CUSTOM_TYPE) || hasSummary())) {
+			providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, TASK_STEPS_CONTEXT_CLEARED));
+		}
 		if (reflectionCuePlan) providerTransients.push(reflectionCuePlan.message);
 		if (selfCompaction && selfCompactionText)
 			providerTransients.push(
@@ -499,18 +510,9 @@ export class ProviderRequestContextController {
 					rawReturnBrief === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
 				),
 			);
-		const durableMessages = stripHistoricalGoalContinuationPayloads(
-			extensionPlan.messages,
-			this.deps.getGoalState?.(),
-			goalContextProjection,
-			frozenPrefixLength(messages, sentPrefixCount, extensionPlan.messages),
-		).filtered;
-		inheritHistoryWork(messages, durableMessages);
-		// `sentPrefixCount` indexes `messages` as received above; `durableMessages` is the same
-		// conversation after transformBase/extension hooks/goal-context stripping may have reshaped
-		// it. Re-anchor the mark by reference so packing only ever freezes what is PROVABLY still the
-		// same already-sent content, computed once and reused for both the preview and commit GC
-		// passes below so they can never disagree about what is frozen.
+		const durableMessages = extensionPlan.messages;
+		// Prefix marks index source rows. Keep the trigger in place through all planning stages. Its
+		// wire projection is identical across continuation turns, resumed sessions and compaction.
 		const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, durableMessages);
 		const extensionMessages = appendPlanningMessages(durableMessages, providerTransients);
 		const auditReport = this.deps.runContextAudit?.(durableMessages, providerTransients);
@@ -563,7 +565,16 @@ export class ProviderRequestContextController {
 				? this.deps.appendMemoryEvidence(beforeMemory, memoryReport, wire.messages ?? [])
 				: undefined;
 		const withMemory = memoryPlan?.messages ?? beforeMemory;
-		const beforeSkill = injectCompactGoalContext(withMemory, goalState, goalContextProjection, frozenBelow);
+		const goalRecord = goalContextRecord(
+			goalState,
+			goalTurnContext,
+			goalAutoContinueNote,
+			this.deps.getGoalState !== undefined &&
+				(recorded.has(ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE) ||
+					recorded.has(GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE) ||
+					hasSummary()),
+		);
+		const beforeSkill = goalRecord ? appendPlanningMessages(withMemory, [goalRecord]) : withMemory;
 		if (!sameMessagePrefix(beforeSkill, compactableMessages)) {
 			throw new Error("Provider request transient contributors changed compactable history");
 		}
@@ -624,9 +635,7 @@ export class ProviderRequestContextController {
 		const authorityContext = resolveAuthorityContext(
 			this.deps.getEdgeGrants,
 			() => recorded.has(AUTHORITY_CONTEXT_CUSTOM_TYPE),
-			() =>
-				scanView().summaryMarker ||
-				(messages !== extensionPlan.messages && historySummaryScans.find(messages) >= 0),
+			hasSummary,
 		);
 
 		const transientMessages = beforeSkill.slice(compactableMessages.length);
@@ -663,8 +672,14 @@ export class ProviderRequestContextController {
 			appendPlanningMessages(compactableMessages, transientMessages),
 		);
 
+		const workProjectionCurrent = () =>
+			taskStepsPlan?.isCurrent() !== false &&
+			this.deps.getGoalState?.() === goalState &&
+			this.deps.getGoalTurnContext?.() === goalTurnContext &&
+			this.deps.getGoalAutoContinueNote?.() === goalAutoContinueNote;
 		const dependenciesCurrent = () =>
 			extensionPlan.isCurrent?.() !== false &&
+			workProjectionCurrent() &&
 			// The memory records were composed against one memory generation, content revision and
 			// headroom; a request planned against a different memory state is planned again.
 			memoryPlan?.isCurrent() !== false &&
@@ -672,10 +687,6 @@ export class ProviderRequestContextController {
 			directoryPlan?.isCurrent() !== false &&
 			automationPlan?.isCurrent() !== false &&
 			(returnBriefPlan?.content === undefined || returnBriefPlan.isCurrent()) &&
-			// The goal snapshot is one shared frozen value per journal position (session-goal-state.ts).
-			this.deps.getGoalState?.() === goalState &&
-			this.deps.getRoutedGoalContext?.() === routedGoalContext &&
-			this.deps.getGoalAutoContinueNote?.() === goalAutoContinueNote &&
 			isDeepStrictEqual(
 				// Re-read on every currency check, never from the plan's scan: a summary or authority record that appeared in place
 				// after planning must still flip the result.
@@ -712,9 +723,12 @@ export class ProviderRequestContextController {
 					: compactableMessages,
 			compressionPolicy: history.compressionPolicy,
 			acceptProviderHistory:
-				history.acceptProviderHistory &&
+				(history.acceptProviderHistory || returnBriefPlan?.commit) &&
 				(() => {
-					if (committed) history.acceptProviderHistory!();
+					if (committed) {
+						history.acceptProviderHistory?.();
+						returnBriefPlan?.commit?.();
+					}
 				}),
 			transientMessages,
 			discoveredSkillReplay,
@@ -723,6 +737,7 @@ export class ProviderRequestContextController {
 			isCurrent: () =>
 				dependenciesCurrent() && skillContextCurrent(false) && pathAliasPlan.isTableCurrent?.() !== false,
 			isDispatchCurrent: () =>
+				workProjectionCurrent() &&
 				previewEnforcement.isDispatchCurrent?.() !== false &&
 				skillContextCurrent(true) &&
 				(memoryPlan === undefined || isContextPlanDispatchCurrent(memoryPlan)),
@@ -742,8 +757,6 @@ export class ProviderRequestContextController {
 				reflectionCuePlan?.commit();
 				// Published only now: a discarded plan leaves memory diagnostics and recall accounting untouched.
 				memoryPlan?.commit();
-				// The owner is shown the brief only by a request that is sent, so its items are marked seen here.
-				returnBriefPlan?.commit?.();
 				pathAliasPlan.commitTable?.();
 				if (contextProjection) this.deps.commitContextProjection?.(contextProjection);
 				committed = true;

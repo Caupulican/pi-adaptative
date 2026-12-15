@@ -8,7 +8,7 @@ import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/ch
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
-import { executeBoundedRepoRead } from "./bounded-repo-read.ts";
+import { executeBoundedRepoRead, LOCAL_REPO_GIT_ENV } from "./bounded-repo-read.ts";
 import { reduceToolOutput } from "./output-reduction.ts";
 import type { OutputReductionDetails } from "./output-reduction-types.ts";
 import { resolveToCwd } from "./path-utils.ts";
@@ -391,6 +391,7 @@ function repoReadEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	env.PAGER = "cat";
 	// A read never refreshes the index or takes the optional locks `status` would otherwise write.
 	env.GIT_OPTIONAL_LOCKS = "0";
+	Object.assign(env, LOCAL_REPO_GIT_ENV);
 	return env;
 }
 

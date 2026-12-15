@@ -33,6 +33,7 @@ import {
 	enqueueBot,
 	MODEL_ID,
 	modelOf,
+	offeredTools,
 	positionOf,
 	reached,
 	TRACK,
@@ -55,6 +56,7 @@ const OUTSIDER = "ghost";
 const TEAM_ONE_SOUL = "You answer group messages about the retry limit with one short sentence.";
 const TEAM_TWO_SOUL = "You answer group messages about the request timeout with one short sentence.";
 const TEAM_MESSAGE = "What is the retry limit?";
+const TEAM_PRIVATE = "The private direct-chat marker is violet.";
 const TEAM_MENTION_BODY = "Answer once more, please.";
 const TEAM_MENTION = `@${TEAM_ONE} ${TEAM_MENTION_BODY}`;
 const OUTSIDER_MENTION = `@${OUTSIDER} Anything to add?`;
@@ -78,8 +80,8 @@ const QUITTER_SOUL = "You answer owner questions about the batch size with one s
 /**
  * Leg 2: the owner writes to one bot and then to a group. A send to an idle bot starts its own session (no worker stands
  * for it); a send while that session's turn is held is taken by the same session at its next request boundary, in order,
- * and both messages and the answer are in the bot's own session files. A group send fans out to every member, each taking
- * it in its own session (no worker stands for a member), a mention narrows it to one, and a mention of a bot outside the group is refused before anything is delivered. None of it
+ * and both messages and the answer are in the bot's own session files. A group send fans out to each member's isolated
+ * group worker; a mention narrows it to one, and an outsider is refused before delivery. None of it
  * starts a root turn: the owner talks to the bots, not through the orchestrator. A message to a bot another host holds
  * waits in the bot's inbox, naming that host's session and process, and builds nothing here; once that host gives the bot
  * back, this host takes the message and the bot answers it here, once. A stop of a bot another host holds that the bot's
@@ -121,7 +123,8 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		secondCarried: false,
 		order: [] as number[],
 		teamOneBodies: [] as string[],
-		mentionRoom: undefined as { room: boolean; peerAnswer: boolean; mentionInRoom: boolean } | undefined,
+		groupIsolation: [] as Array<{ direct: boolean; zoom: boolean; date: boolean }>,
+		followUpRoom: undefined as { peerAnswer: boolean; currentMessage: boolean } | undefined,
 		teamTwoCount: 0,
 	};
 
@@ -158,9 +161,19 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		MODEL_ID.teamOne,
 		TEAM_ONE_SOUL,
 		{
+			name: "j7-team-one-private",
+			check: (request) => expect(carries(request, TEAM_PRIVATE)).toBe(true),
+			reply: { content: [{ type: "text", text: "Private note received." }] },
+		},
+		{
 			name: "j7-team-one-first",
 			check: (request) => {
 				seen.teamOneBodies.push(carries(request, TEAM_MENTION_BODY) ? "mention" : "group");
+				seen.groupIsolation.push({
+					direct: carries(request, TEAM_PRIVATE),
+					zoom: offeredTools(request).includes("zoom"),
+					date: offeredTools(request).includes("date"),
+				});
 			},
 			reply: { content: [{ type: "text", text: "It is three." }] },
 		},
@@ -168,11 +181,15 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 			name: "j7-team-one-second",
 			check: (request) => {
 				seen.teamOneBodies.push(carries(request, TEAM_MENTION_BODY) ? "mention" : "group");
-				seen.mentionRoom = {
-					room: carries(request, "### The group's room"),
+				seen.followUpRoom = {
 					peerAnswer: carries(request, "It is two."),
-					mentionInRoom: carries(request, `**operator**: ${TEAM_MENTION}`),
+					currentMessage: carries(request, `**operator**: ${TEAM_MENTION}`),
 				};
+				seen.groupIsolation.push({
+					direct: carries(request, TEAM_PRIVATE),
+					zoom: offeredTools(request).includes("zoom"),
+					date: offeredTools(request).includes("date"),
+				});
 			},
 			reply: { content: [{ type: "text", text: "It is still three." }] },
 		},
@@ -188,8 +205,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 	// The bot's own session runs System One as the root does. Its first message starts a turn that calls no tool, so its
 	// words are never judged; the second, written while that turn runs, is a steer judged in full when it is queued: the
 	// owner-policy questions alone, since every edge class is granted, no rule is written and no optional tool is offered.
-	// Each group member answers in a session of its own: a group's message starts a turn there that calls no tool, so it is
-	// never judged either, and no answer names a claim kind, so nothing else is asked. The held bot's second
+	// Each group member answers in its group worker. The held bot's second
 	// message (`leftoverInInbox`) is routed after its first turn, which called no tool and left its words queued: the
 	// backlog screen reads them before that turn is routed (`carries_0`), and a question asking how large the cache is
 	// asks to understand something and instructs nothing, so it is set aside and not classified in full.
@@ -236,6 +252,14 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		order: true,
 	});
 
+	// The same bot has direct history before its group worker is born.
+	await session.sendOperatorMessageToBot(TEAM_ONE, TEAM_PRIVATE);
+	await withDeadline(
+		trace,
+		"J7 leg 2: the member took its private message",
+		world.provider.whenReached(reached(TRACK.teamOne, "j7-team-one-private")),
+	);
+	await waitForBotRosterState(world, session, TEAM_ONE, "idle");
 	// A group of both bots: no mention reaches every member, one request each, and the group's message is stored with them.
 	const groupMessage = await session.sendOperatorMessageToTeam(TEAM, TEAM_MESSAGE);
 	await withDeadline(
@@ -261,10 +285,10 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 			storedText: storedGroup?.text,
 			firstInLog: { sent: logAfterGroup[0]?.sender.kind, text: logAfterGroup[0]?.text },
 			requestsEach: [seen.teamOneBodies.length, seen.teamTwoCount],
-			// Each member takes the group's message in its own session: no worker stands for either.
+			// Each member has a worker scoped to this group's incarnation.
 			workers: [agentsOn(session, MODEL_ID.teamOne).length, agentsOn(session, MODEL_ID.teamTwo).length],
 		},
-		"a group message with no mention is delivered to both members, one request each in their own sessions, and stored for both before their answers",
+		"a group message reaches both isolated group workers and is stored before their answers",
 	).toEqual({
 		targets: [TEAM_ONE, TEAM_TWO],
 		deliveries: [
@@ -279,13 +303,29 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		storedText: TEAM_MESSAGE,
 		firstInLog: { sent: "operator", text: TEAM_MESSAGE },
 		requestsEach: [1, 1],
-		workers: [0, 0],
+		workers: [1, 1],
 	});
 
 	// A mention narrows the group to one member and reaches it without the address. Both members' turns have ended first,
 	// so the mention starts a turn of its own rather than steering the one still answering the group.
-	await waitForBotRosterState(world, session, TEAM_ONE, "idle");
-	await waitForBotRosterState(world, session, TEAM_TWO, "idle");
+	for (const member of [TEAM_ONE, TEAM_TWO]) {
+		let ended = false;
+		try {
+			await withDeadline(
+				trace,
+				`the group worker ${member} finishes`,
+				(async () => {
+					while (
+						!ended &&
+						session.listPersistentBots(undefined, TEAM).find((bot) => bot.agentId === member)?.state !== "idle"
+					)
+						await new Promise<void>((resolve) => setImmediate(resolve));
+				})(),
+			);
+		} finally {
+			ended = true;
+		}
+	}
 	const mentioned = await session.sendOperatorMessageToTeam(TEAM, TEAM_MENTION);
 	await withDeadline(
 		trace,
@@ -316,9 +356,16 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		"both members read the group message, and only the mentioned one reads the mention, without its address",
 	).toEqual(["group", "mention"]);
 	expect(
-		seen.mentionRoom,
-		"the mention carries the group's room as a worker's start does: the other member's answer from the group's log, never the mention itself",
-	).toEqual({ room: true, peerAnswer: true, mentionInRoom: false });
+		seen.groupIsolation,
+		"the group worker and its follow-up exclude the direct chat and root navigation tools",
+	).toEqual([
+		{ direct: false, zoom: false, date: false },
+		{ direct: false, zoom: false, date: false },
+	]);
+	expect(seen.followUpRoom, "the follow-up reads earlier room activity without repeating its own message").toEqual({
+		peerAnswer: true,
+		currentMessage: false,
+	});
 
 	// A mention of a bot the group does not hold is refused before any delivery or write.
 	const storedBefore = teamMessages(session, TEAM).length;

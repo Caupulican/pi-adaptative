@@ -1,3 +1,4 @@
+/** Model-facing routine commands, validated arguments and result views. */
 import { StringEnum } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -27,6 +28,8 @@ import { WATCH_CONDITION_SHAPES } from "./watch-contract.ts";
 
 const ROUTINE_LIST_PAGE_SIZE = 20;
 
+import type { NamedBotReceipt } from "../bots/bot-schedule-outcome.ts";
+
 export interface RoutineToolInput extends RoutineAuthoringInput {
 	readonly profileId?: string;
 	readonly knowledge?: readonly KnowledgeGrantReference[];
@@ -34,6 +37,9 @@ export interface RoutineToolInput extends RoutineAuthoringInput {
 
 export interface RoutineToolSummary {
 	readonly routineId: string;
+	readonly mode: "session_prompt" | "watch" | "worker" | "bot";
+	readonly targetBot?: string;
+	readonly botTurn?: NamedBotReceipt;
 	readonly revision: number;
 	readonly unattended: RoutineAwayReadiness;
 	readonly enabled: boolean;
@@ -57,6 +63,7 @@ export interface RoutineToolSummary {
 /** A retired routine as `get` and `list` show it: what it was and how it ended; it has no revision and cannot be changed. */
 export interface RoutineToolRetired {
 	readonly routineId: string;
+	readonly mode: "session_prompt" | "watch" | "worker";
 	readonly retired: true;
 	/**
 	 * `spent` (its one run was delivered), `condition` (its stated end was met), `expired` (its end time passed), `deleted`, or
@@ -76,7 +83,7 @@ export interface RoutineToolRetired {
 /** The compact line `list` gives a retired routine; `get` has the rest. */
 export type RoutineToolRetiredSummary = Pick<
 	RoutineToolRetired,
-	"routineId" | "retired" | "reason" | "retiredAt" | "lastStatus"
+	"routineId" | "mode" | "retired" | "reason" | "retiredAt" | "lastStatus"
 >;
 
 /** Complete authored values for read-before-edit, without compiled authority or parent identity. */
@@ -139,7 +146,7 @@ export interface RoutineToolPort {
 		expectedRevision: number,
 		invocationId: string,
 		signal?: AbortSignal,
-	): Promise<{ occurrenceId: string }>;
+	): Promise<{ occurrenceId: string; status?: "scheduled" }>;
 	/** Sets the owner's note on where the task stands, which every later run reads; the owner's turn only. */
 	note(routineId: string, text: string, signal?: AbortSignal): Promise<RoutineToolView>;
 	/** Forgets where the task stood, so the next run starts fresh; the owner's turn only. */
@@ -152,12 +159,12 @@ const authoringFields = {
 		Type.String({
 			minLength: 1,
 			maxLength: MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
-			description: "The worker profile this routine's runs use. A watch runs no worker and takes none.",
+			description: "The worker profile for a worker routine. Session prompts and watches take none.",
 		}),
 	),
 	knowledge: Type.Optional(
 		knowledgeGrantReferencesSchema(
-			"Exact current knowledge references for this routine's runs only. Omit for none; never copy fact text. A watch runs no worker and takes none.",
+			"Exact current knowledge references for worker routine runs only. Session prompts and watches take none.",
 		),
 	),
 };
@@ -193,6 +200,11 @@ const commandSchema = Type.Union([
 		{ additionalProperties: false },
 	),
 ]);
+
+/** Capability facts relax only for a complete command the tool itself would admit. */
+export function isValidRoutineCommand(value: unknown): boolean {
+	return Value.Check(commandSchema, value);
+}
 
 // The command schema owns action fields, provider declarations and repair diagnostics together.
 const actionSchemas = new Map(
@@ -279,7 +291,9 @@ export function createRoutineToolDefinition(getPort: () => RoutineToolPort | und
 		label: "Routine",
 		description: [
 			"Manage owner-requested scheduled prompts for this main session. create, update, resume, run, note and reset_progress require a turn the owner spoke in. Use watch for your own waits in any turn.",
-			"create needs routineId, prompt and schedule. Calendar schedules use five-field cron in an IANA time zone, defaulting to the host zone on create and the saved zone on update. Missed slots coalesce into one run. once.notAfter and calendar maxLatenessMs bound late starts.",
+			"For a new session check, copy the owner's exact task words into prompt, including timing if it splits the task. Match the owner's actual cadence. Use intervalMs 1800000 for every 30 minutes around the clock. For 8am to 6pm only, use calendar dailyWindow with start 08:00, end 18:00 and everyMinutes 30. The end is exclusive. Leave the zone local unless specified. Session checks are at least 15 minutes apart.",
+			"create needs routineId, prompt and schedule. A plain recurring interval or calendar schedule queues the prompt in this same session when due, including all day if no daily window is specified. Calendar schedules accept five-field cron or dailyWindow with start, end and everyMinutes, in an IANA time zone; the zone defaults to the host zone on create and the saved zone on update. Missed slots coalesce. once.notAfter and calendar maxLatenessMs bound late starts.",
+			"For interval or cron schedules, set wakeSession false, specify a worker profile or knowledge, or use readyBy to run a scheduled worker instead. Session prompts take no worker preferences or readyBy; explicit wakeSession true requests a session prompt. For a named bot requested by the owner, the host derives the target from their words; preserve those exact words and use its clock schedule. For a bot, delivered means the prompt was accepted. The separate botTurn reports available answer evidence, which cannot prove the task succeeded.",
 			"For a result ready by a slot, set readyBy true on an interval, once or calendar schedule. Runs may start before their slot by readyLeadMs or a lead derived from measured runs, while still belonging to that slot. No early start overlaps an unfinished earlier run. get and list show startsFrom.",
 			"An event schedule with kind 'event' and source 'ci' runs per new matching CI attempt and appends facts as data. stopAfterFirstRun limits it to the next match. source 'github' with kinds runs per batch of matching pull request or issue occurrences in this checkout's repository, at most 25 per run, oldest first, with third-party text fenced. Kinds covering every thread need pullRequest, branch, ownPullRequests (opened by the signed-in login) or authors (occurrence authors).",
 			"expiresAt ends an interval, calendar or event schedule. No new slot or attempt is admitted at or after it. Admitted work finishes and is delivered before removal and one owner notice. A later expiresAt extends it.",
@@ -288,7 +302,7 @@ export function createRoutineToolDefinition(getPort: () => RoutineToolPort | und
 			"For other conditions, a scheduled worker prompt can check and report ownerUpdate none when unchanged. That result waits for the owner's next turn. Failures and other results start a parent turn.",
 			"list pages metadata. get returns the full prompt, worker preferences and progress from the last run. Routines that finish, meet their end condition, expire, are deleted or lose their origin remain readable as retired records, with the latest listed after live ones.",
 			"Call get before updating. update replaces all authored fields, so preserve unchanged prompt, schedule, profileId and knowledge. update, pause, resume, delete and run need its exact revision. run queues one durable manual clock or event occurrence without changing the schedule. Watches cannot run manually.",
-			"Each run reads prior progress. note sets the owner's line for later runs and reset_progress clears it. Neither needs a revision or changes the routine. Unreachable results settle instead of waiting. If the routine's saved origin is lost, unstarted runs are cancelled. get reports lastOriginLoss as undelivered or unstarted when the session file is gone or its anchored entry is absent.",
+			"Worker runs read prior progress. note sets the owner's line for later worker runs and reset_progress clears it. Neither needs a revision or changes the routine. Unreachable results settle instead of waiting. If the routine's saved origin is lost, unstarted runs are cancelled. get reports lastOriginLoss as undelivered or unstarted when the session file is gone or its anchored entry is absent.",
 			"Selected knowledge needs exact current records. Omission grants none. External recipients are unsupported.",
 		].join(" "),
 		parameters,

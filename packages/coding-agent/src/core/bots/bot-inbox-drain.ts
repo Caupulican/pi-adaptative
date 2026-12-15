@@ -9,22 +9,28 @@
  * when the home watch sees a message written and, while that watch does not run, on a timer.
  */
 import { existsSync } from "node:fs";
+import { alarmAt, type WallAlarm } from "../../kernel/timer-port.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { errorText } from "./bot-error-text.ts";
 import {
+	type BotInboxItem,
 	type BotInboxMessage,
 	botInboxStopWaiting,
 	botInboxWaiting,
+	holdBotInboxRefusal,
 	markBotInboxMailGiven,
 	readBotInbox,
 	readBotInboxGiven,
+	readBotInboxRefusing,
 	refuseBotInboxMessage,
+	settleBotInboxRefusal,
 	takeBotInboxMessage,
 	tellUnreadableInboxRecord,
 } from "./bot-inbox.ts";
 import { botFailureForModel } from "./bot-owner-error.ts";
+import { BotScheduleWindowClosed, type BotTurnOutcome } from "./bot-schedule-outcome.ts";
 
 /** How often the inboxes of the hosted bots are read while the home watch does not run. */
 const INBOX_POLL_MS = 5 * 1000;
@@ -48,9 +54,15 @@ export interface BotInboxDrainPorts {
 	 * `settleReturnedMail`), read from the bot's transcript, before the record leaves: false when it could not be written,
 	 * which keeps the record for the next pass. True for any other record.
 	 */
-	settleGiven(agentId: string, message: BotInboxMessage): boolean;
+	settleGiven(agentId: string, item: BotInboxItem): boolean | Promise<boolean>;
+	/** Read the exact scheduled input's transcript once its session is idle. */
+	scheduledOutcome?(agentId: string, ref: string): BotTurnOutcome;
 	/** Answers the sender of a mail the session refused, or set aside, that no answer comes (`refuseUntakenMail`). */
-	refuseMail(agentId: string, origin: TurnOriginRecord | undefined, reason: string): void;
+	refuseMail(
+		agentId: string,
+		origin: TurnOriginRecord | undefined,
+		reason: string,
+	): boolean | undefined | Promise<boolean | undefined>;
 	/** Whether the bot's loaded session runs a turn or holds input; undefined when none is loaded here. */
 	busy(agentId: string): boolean | undefined;
 	/** Monotonic stop epoch advanced whenever a stop cancels active/waiting work for `agentId`. */
@@ -94,6 +106,7 @@ export async function awaitBotPromptAcceptance(
 	onSettled: () => void,
 ): Promise<{ accepted: boolean; reason?: string }> {
 	let wasAccepted = false;
+	let expired: BotScheduleWindowClosed | undefined;
 	let accept: (accepted: boolean, reason?: string) => void = () => {};
 	const accepted = new Promise<{ accepted: boolean; reason?: string }>((resolve) => {
 		accept = (value, reason) => {
@@ -106,11 +119,16 @@ export async function awaitBotPromptAcceptance(
 			() => accept(false),
 			(error: unknown) => {
 				if (wasAccepted) onAcceptedFailure(error);
-				else accept(false, errorText(error));
+				else {
+					if (error instanceof BotScheduleWindowClosed) expired = error;
+					accept(false, errorText(error));
+				}
 			},
 		)
 		.finally(onSettled);
-	return accepted;
+	const result = await accepted;
+	if (expired) throw expired;
+	return result;
 }
 
 export class BotInboxDrain {
@@ -118,6 +136,8 @@ export class BotInboxDrain {
 	/** The bots whose inbox a pass is taking now: whether a change asked for another read when it ends, and its end. */
 	private readonly passes = new Map<string, { again: boolean; done?: Promise<void> }>();
 	private poll: unknown;
+	private readonly retries = new Map<string, { at: number; timer: WallAlarm }>();
+	private readonly retryDelays = new Map<string, number>();
 	/** What the poll last told for each bot whose inbox it did not take: one cause is told once. */
 	private readonly toldNotTaken = new Map<string, string>();
 	private stopped = false;
@@ -162,12 +182,33 @@ export class BotInboxDrain {
 		const unreadable = tellUnreadableInboxRecord(
 			agentId,
 			(message) => this.ports.warn(message),
-			(origin, reason) => this.ports.refuseMail(agentId, origin, reason),
+			(origin, reason) => {
+				void this.ports.refuseMail(agentId, origin, reason);
+			},
 		);
+		for (const item of readBotInboxRefusing(agentDir, agentId, unreadable)) {
+			// A released bot can be reactivated before the held answer was delivered.
+			const settled = item.message.replySnapshot
+				? await this.ports.settleGiven(agentId, item)
+				: await this.ports.refuseMail(agentId, item.message.origin, item.message.reason);
+			if (settled === false) {
+				this.retryLater(agentId);
+				continue;
+			}
+			settleBotInboxRefusal(item);
+			this.ports.changed(agentId);
+		}
 		// The mail given before this pass: an idle session has ended the turns that took it, and each is answered.
 		if (!busy)
-			for (const item of readBotInboxGiven(agentDir, agentId, unreadable))
-				if (this.ports.settleGiven(agentId, item.message)) takeBotInboxMessage(item);
+			for (const item of readBotInboxGiven(agentDir, agentId, unreadable)) {
+				if (!(await this.ports.settleGiven(agentId, item))) {
+					this.retryLater(agentId);
+					continue;
+				}
+				const ref = item.message.projectBound && item.message.origin?.ref;
+				takeBotInboxMessage(item, ref ? this.ports.scheduledOutcome?.(agentId, ref) : undefined);
+				if (ref) this.ports.changed(agentId);
+			}
 		const items = readBotInbox(agentDir, agentId, unreadable);
 		const stopIntervened = (): boolean =>
 			this.ports.stopEpoch?.(agentId) !== stopEpoch || botInboxStopWaiting(agentDir, agentId);
@@ -181,15 +222,28 @@ export class BotInboxDrain {
 			try {
 				given = await this.ports.give(agentId, item.message);
 			} catch (error) {
+				if (error instanceof BotScheduleWindowClosed) {
+					if (existsSync(item.file)) takeBotInboxMessage(item, "expired");
+					this.ports.changed(agentId);
+					continue;
+				}
 				const intervened = stopIntervened();
 				if (intervened) {
 					pass.again = true;
 					if (!existsSync(item.file) || botInboxStopWaiting(agentDir, agentId)) break;
 				}
 				const reason = errorText(error);
+				// A reply is already the sender's terminal outcome: retain it until this session can take it.
+				if (item.message.origin?.ref?.startsWith("reply:")) {
+					this.tellNotTaken(agentId, error);
+					this.retryLater(agentId);
+					break;
+				}
 				// The sender of a mail (the orchestrator, a worker, a bot) is answered first, in English for its model.
-				this.ports.refuseMail(agentId, item.message.origin, errorText(botFailureForModel(error)));
-				refuseBotInboxMessage(agentDir, item, reason, this.ports.timers().now());
+				if (item.message.origin) {
+					holdBotInboxRefusal(item, errorText(botFailureForModel(error)), this.ports.timers().now());
+					pass.again = true;
+				} else refuseBotInboxMessage(agentDir, item, reason, this.ports.timers().now());
 				this.ports.warn(words.botInboxRefused(agentId, reason));
 				this.ports.changed(agentId);
 				if (intervened) break;
@@ -197,21 +251,52 @@ export class BotInboxDrain {
 			}
 			if (given === "gone") return false;
 			if (given === "keep") {
+				const deadline = item.message.expiresAt;
+				if (deadline !== undefined) this.retryLater(agentId, deadline);
 				if (stopIntervened()) {
 					pass.again = true;
 					break;
 				}
 				continue;
 			}
-			if (given === "given") markBotInboxMailGiven(item);
-			else takeBotInboxMessage(item);
+			if (given === "given") {
+				markBotInboxMailGiven(item);
+				pass.again = true;
+			} else takeBotInboxMessage(item);
 			this.ports.changed(agentId);
 			if (item.message.phone?.action === "stop" || stopIntervened()) {
 				pass.again = true;
 				break; // The stop may have removed or superseded waiting records from this snapshot.
 			}
 		}
+		if (!botInboxWaiting(agentDir, agentId)) {
+			const timer = this.retries.get(agentId);
+			timer?.timer.stop();
+			this.retries.delete(agentId);
+			this.retryDelays.delete(agentId);
+		}
 		return true;
+	}
+
+	/** One alarm per bot for the earliest queued expiry or delivery retry, including while the watch is healthy. */
+	private retryLater(agentId: string, deadline?: number): void {
+		if (this.stopped) return;
+		const timers = this.ports.timers();
+		const now = timers.now();
+		const delay = this.retryDelays.get(agentId) ?? 5_000;
+		const at = deadline ?? now + delay;
+		const current = this.retries.get(agentId);
+		if (current && current.at <= at) return;
+		current?.timer.stop();
+		if (deadline === undefined) this.retryDelays.set(agentId, Math.min(delay * 2, 60_000));
+		const timer = alarmAt(timers, at, () => {
+			this.retries.delete(agentId);
+			void this.drain(agentId).catch((error: unknown) => {
+				this.tellNotTaken(agentId, error);
+				this.retryLater(agentId);
+			});
+		});
+		this.retries.set(agentId, { at, timer });
 	}
 
 	/**
@@ -254,6 +339,9 @@ export class BotInboxDrain {
 	/** No pass starts after it, and the timer ends. */
 	stop(): void {
 		this.stopped = true;
+		for (const { timer } of this.retries.values()) timer.stop();
+		this.retries.clear();
+		this.retryDelays.clear();
 		if (this.poll !== undefined) this.ports.timers().clearTimeout(this.poll);
 		this.poll = undefined;
 	}

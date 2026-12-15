@@ -127,11 +127,11 @@
 			"reason": "port adapter of the leader coordinator: it skips a delivery the parent ledger holds (hasDelivered) or this process delivered, and the delivery id is the parent ledger's idempotency key"
 		},
 		{
-			"file": "packages/coding-agent/src/core/background-lane-controller.ts",
+			"file": "packages/coding-agent/src/core/plan/plan-executor.ts",
 			"transport": "this.deps.deliverParentInput(",
-			"enclosing": ["_composePlanExecutor"],
+			"enclosing": ["deliverUpdate"],
 			"count": 1,
-			"reason": "port adapter of the plan executor: it skips a delivery the parent ledger holds (isDelivered) and a delivery in flight in this process (delivering); the delivery id is the parent ledger's idempotency key"
+			"reason": "The plan journal records the event before delivery. The executor skips recorded and in-flight deliveries. Under the append lock the parent ledger checks the delivery ID and the executor rejects superseded work."
 		}
 	]
 }

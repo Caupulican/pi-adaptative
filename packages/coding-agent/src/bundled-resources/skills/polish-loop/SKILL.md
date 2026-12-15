@@ -57,7 +57,7 @@ Give each slice a self-contained brief combining its friction entry, exact writa
 
 ### 6. Recurring rounds and stopping rule
 
-1. **Foreground root vs unattended `routine` runs:** foreground root sessions run multi-worker `delegate`, `plan`, and `peer` integration rounds. Unattended recurring rounds scheduled via Pi's `routine` tool execute in worker mode (without `delegate`, `plan`, or `peer`), so keep scheduled routine rounds scoped to reconnaissance, `.pi-polish/log.md` updates, and bounded single-target checks/reports using worker tools only.
+1. **Foreground root vs unattended `routine` runs:** foreground root sessions run multi-worker `delegate`, `plan`, and `peer` integration rounds. Unattended recurring worker rounds scheduled via Pi's `routine` tool need `wakeSession: false` on an interval or cron schedule. They execute in worker mode without `delegate`, `plan`, or `peer`, so keep scheduled routine rounds scoped to reconnaissance, `.pi-polish/log.md` updates, and bounded single-target checks/reports using worker tools only.
 2. **Human-on-the-edge boundary:** never auto-push, tag, publish releases, or mutate external trackers/deployments on a polish loop without explicit owner approval.
 3. **Stopping rule:** stop the loop once `P0` and `P1` items are cleared and remaining `P2`/`P3` candidates yield diminishing returns (complexity cost exceeds user-facing gain). Summarize remaining low-priority notes cleanly for the owner.
 

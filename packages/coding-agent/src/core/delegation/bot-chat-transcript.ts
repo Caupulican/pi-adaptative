@@ -26,13 +26,13 @@ import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
 import { botChatOperatorText, botReplyText, botUserText } from "./bot-chat-text.ts";
+import { teamIncarnation } from "./bot-group-room.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { isSyntheticBotReplyId, visibleTeamMessage } from "./bot-team-routine-helpers.ts";
 import {
 	normalizeBotOrTeamId,
 	type PersistentBotRecord,
 	type PersistentBotTeamStore,
-	teamIncarnation,
 } from "./persistent-bot-team-store.ts";
 import type { WorkerConversation } from "./worker-conversation-store.ts";
 import { SUBMIT_REPORT_TOOL_NAME } from "./worker-report.ts";
@@ -317,7 +317,7 @@ export class BotChatTranscript {
 	 * A worker conversation's messages as the chat draws them; undefined when it holds nothing the chat shows. A bot that
 	 * answers through `submit_report` said its summary: the chat shows those words, not the call.
 	 */
-	private shapeWorkerMessages(msgs: readonly DeepReadonly<AgentMessage>[]): AgentMessage[] | undefined {
+	private shapeWorkerMessages(msgs: readonly DeepReadonly<AgentMessage>[], group = false): AgentMessage[] | undefined {
 		const filtered = msgs.filter((msg) => {
 			if (msg.role !== "user") return true;
 			const trimmed = botUserText(msg).trimStart();
@@ -349,7 +349,7 @@ export class BotChatTranscript {
 				continue;
 			}
 			const control = workerControlOf(msg as AgentMessage);
-			const text = botChatOperatorText(msg, control);
+			const text = botChatOperatorText(msg, control, group);
 			if (!control?.body && isModelFacingText(text)) continue;
 			// A follow-up reaches the bot twice, as its wake task and as its mailbox message: one line in the chat.
 			const previous = shown.at(-1);
@@ -379,7 +379,7 @@ export class BotChatTranscript {
 		const runtime = this.botBindings.runtime(normId, teamId, group.incarnation);
 		const live = this.readLiveWorkerContext(normId, runtime);
 		if (live) {
-			const shown = this.shapeWorkerMessages(live.rawMessages);
+			const shown = this.shapeWorkerMessages(live.rawMessages, true);
 			if (shown) return shown;
 		}
 

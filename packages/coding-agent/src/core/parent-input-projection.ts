@@ -6,6 +6,8 @@ import { VersionedMessageFilter } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
 import {
 	hiddenParentInputIds,
+	isSkippedScheduledWake,
+	PARENT_INPUT_WAKE_CUSTOM_TYPE,
 	type ParentNoteSelection,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	parentEntryAdmitted,
@@ -26,9 +28,31 @@ function matchesIds(left: ReadonlySet<string>, right: ReadonlySet<string>): bool
 	return left.size === right.size && [...left].every((id) => right.has(id));
 }
 
-function hiddenParentInput(message: AgentMessage, hiddenIds: ReadonlySet<string>): boolean {
+function hiddenParentInput(
+	message: AgentMessage,
+	hiddenIds: ReadonlySet<string>,
+	skipped: ReadonlySet<string>,
+): boolean {
 	const id = savedInputId(message);
-	return id !== false && hiddenIds.has(id);
+	if (id !== false && hiddenIds.has(id)) return true;
+	return (
+		skipped.size > 0 &&
+		message.role === "custom" &&
+		message.customType === PARENT_INPUT_WAKE_CUSTOM_TYPE &&
+		isSkippedScheduledWake(
+			{
+				type: "custom_message",
+				id: "",
+				parentId: null,
+				timestamp: "",
+				customType: message.customType,
+				content: message.content,
+				display: message.display,
+				details: message.details,
+			},
+			skipped,
+		)
+	);
 }
 
 /** Only a pending selection can follow a checkpoint when the original owner has left the wire. */
@@ -90,10 +114,11 @@ export function projectParentInputs(
 	getSubmissionEpoch: () => number | undefined,
 ): AgentContextPlanFn {
 	let hidden: ReadonlySet<string> = new Set();
-	const createFilter = (hiddenIds: ReadonlySet<string>) =>
-		new VersionedMessageFilter((message) => hiddenParentInput(message, hiddenIds));
-	let inputFilter = createFilter(hidden);
-	let outputFilter = createFilter(hidden);
+	let skippedIds: ReadonlySet<string> = new Set();
+	const createFilter = (hiddenIds: ReadonlySet<string>, skipped: ReadonlySet<string>) =>
+		new VersionedMessageFilter((message) => hiddenParentInput(message, hiddenIds, skipped));
+	let inputFilter = createFilter(hidden, skippedIds);
+	let outputFilter = createFilter(hidden, skippedIds);
 	// A compacted history can move or remove an owner. Always recheck the stamp at the cached position.
 	const ownerPositions = new WeakMap<ParentNoteSelection, number>();
 	return async (request, signal) => {
@@ -127,10 +152,11 @@ export function projectParentInputs(
 			const bound = new Set(manager.getBoundParentNotes(epoch));
 			return retained.every((note) => bound.has(note));
 		};
-		if (!matchesIds(hidden, hiddenIds)) {
+		if (!matchesIds(hidden, hiddenIds) || !matchesIds(skippedIds, skipped)) {
 			hidden = hiddenIds;
-			inputFilter = createFilter(hidden);
-			outputFilter = createFilter(hidden);
+			skippedIds = skipped;
+			inputFilter = createFilter(hidden, skippedIds);
+			outputFilter = createFilter(hidden, skippedIds);
 		}
 		const inputs = inputFilter;
 		const outputs = outputFilter;
@@ -147,7 +173,7 @@ export function projectParentInputs(
 				(!selection || selection.isCurrent())
 			);
 		};
-		const keep = (message: AgentMessage) => !hiddenParentInput(message, hiddenIds);
+		const keep = (message: AgentMessage) => !hiddenParentInput(message, hiddenIds, skipped);
 		const keepInput = window ? (message: AgentMessage): boolean => admitted(message) && keep(message) : keep;
 		const filter = (messages: AgentMessage[], projection: VersionedMessageFilter): AgentMessage[] =>
 			hiddenIds.size === 0 && messageHistoryVersion(messages) ? messages : projection.filter(messages);

@@ -2,10 +2,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
+import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import type { WorkerResultContract } from "../src/core/orchestration/contracts.ts";
+import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
+import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { localFacts, type ModelFact } from "../src/core/remote/capabilities.ts";
 import { JobHost } from "../src/core/remote/job-host.ts";
+import { JobInvoicePublisher } from "../src/core/remote/job-invoice-publisher.ts";
 import {
 	bindJobOutcomeToOffer,
 	digestOffer,
@@ -17,6 +22,7 @@ import {
 	parseJobOffer,
 	parseJobOutcome,
 	parseLeaderTurn,
+	placedJobReference,
 } from "../src/core/remote/job-protocol.ts";
 import { buildJobWorkerRequest, JobRunner, type JobRunnerSession } from "../src/core/remote/job-runner.ts";
 import {
@@ -26,6 +32,8 @@ import {
 	readRunner,
 	remoteRecordName,
 } from "../src/core/remote/job-store.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT } from "../src/kernel/timer-port.ts";
 
 const directories: string[] = [];
@@ -210,9 +218,9 @@ it("keeps typed actions intact through durable outcomes and excludes them from o
 	expect(parseJobOutcome({ ...outcome, leaderAction: { action: "delegate", tasks: [] } })).toBeUndefined();
 });
 
-it.each([true, false, undefined])(
-	"preserves usage after cancellation and classifies metered spend only from executor billing (%s)",
-	(metered) => {
+it.each([0, 0.01, 0.03, undefined])(
+	"requires authoritative usage even for success and retains settled charges on cancellation (%s)",
+	(meteredCostUsd) => {
 		const session: JobRunnerSession = {
 			startWorkerDelegation: vi.fn(),
 			subscribeLaneRecords: vi.fn(),
@@ -229,25 +237,99 @@ it.each([true, false, undefined])(
 			workerAgentIdForRecord: vi.fn(),
 			acknowledgePlacedJobTerminals: vi.fn(),
 		};
-		const billing = vi.fn(() => metered);
+		const billing = vi.fn(() => (meteredCostUsd === undefined ? undefined : { costUsd: 0.03, meteredCostUsd }));
 		const runner = new JobRunner({
 			agentDir: temporaryDirectory(),
 			session,
 			models: () => [],
 			room: () => 1,
-			isMeteredAttempt: billing,
+			attemptInvoice: billing,
 		});
 		const lane: LaneRecord = { laneId: "worker", attemptId: "actual-attempt", type: "worker", status: "succeeded" };
 		const read = (input: ExecutorJobRecord): JobOutcome =>
 			Reflect.get(runner, "outcomeOf").call(runner, input, lane, "succeeded");
 		try {
 			expect(read(record()).leaderAction).toBeUndefined();
-			expect(read(record()).usage?.meteredCostUsd).toBe(metered === undefined ? undefined : metered ? 0.03 : 0);
-			expect(billing).toHaveBeenCalledWith("actual-attempt");
-			expect(read({ ...record(), cancel: "owner" })).toMatchObject({
-				status: "cancelled",
-				usage: { costUsd: 0.03, totalTokens: 12 },
-			});
+			expect(read(record()).usage?.meteredCostUsd).toBe(meteredCostUsd);
+			const ordinary = { ...offer(), kind: "task" as const, leader: undefined };
+			const expected = meteredCostUsd === undefined ? undefined : { costUsd: 0.03, meteredCostUsd, totalTokens: 12 };
+			expect(parseJobOutcome(read(record(ordinary)))?.usage).toEqual(expected);
+			expect(billing).toHaveBeenCalledWith("actual-attempt", placedJobReference(record().placerId, record().jobId));
+			const cancelled = read({ ...record(), cancel: "owner" });
+			expect(cancelled.status).toBe("cancelled");
+			expect(cancelled.usage).toEqual(expected);
+		} finally {
+			runner.dispose();
+		}
+	},
+);
+
+it("does not invoice a synthetic zero result but preserves a proven zero invoice", () => {
+	const session = {
+		startWorkerDelegation: vi.fn(),
+		subscribeLaneRecords: vi.fn(),
+		cancelWorkerAgent: vi.fn(),
+		workerAgentIdForRecord: vi.fn(),
+		acknowledgePlacedJobTerminals: vi.fn(),
+		getWorkerResult: () =>
+			({
+				status: "completed",
+				reasonCode: "completed",
+				summary: "",
+				usage: { costUsd: 0, totalTokens: 0 },
+			}) as WorkerResultContract,
+	} satisfies JobRunnerSession;
+	let invoice: { costUsd: number; meteredCostUsd: number } | undefined;
+	const runner = new JobRunner({
+		agentDir: temporaryDirectory(),
+		session,
+		models: () => [],
+		room: () => 1,
+		attemptInvoice: () => invoice,
+	});
+	const lane: LaneRecord = {
+		laneId: "worker",
+		attemptId: "worker-attempt",
+		type: "worker",
+		status: "succeeded",
+		costUsd: 0,
+	};
+	try {
+		const read = () => Reflect.get(runner, "outcomeOf").call(runner, record(), lane, "succeeded") as JobOutcome;
+		expect(read().usage?.costUsd).toBeUndefined();
+		expect(read().usage?.meteredCostUsd).toBeUndefined();
+		invoice = { costUsd: 0, meteredCostUsd: 0 };
+		expect(read().usage).toMatchObject(invoice);
+	} finally {
+		runner.dispose();
+	}
+});
+
+it.each(["canceled", "timeout", "failed", "budget_exhausted"] as const)(
+	"keeps a linked invoice unresolved after a %s lane even when earlier usage is known",
+	(status) => {
+		const session = {
+			startWorkerDelegation: vi.fn(),
+			subscribeLaneRecords: vi.fn(),
+			getWorkerResult: () => undefined,
+			cancelWorkerAgent: vi.fn(),
+			workerAgentIdForRecord: vi.fn(),
+			acknowledgePlacedJobTerminals: vi.fn(),
+		} satisfies JobRunnerSession;
+		const invoice = vi.fn(() => undefined);
+		const runner = new JobRunner({
+			agentDir: temporaryDirectory(),
+			session,
+			models: () => [],
+			room: () => 1,
+			attemptInvoice: invoice,
+		});
+		const lane: LaneRecord = { laneId: "worker", attemptId: "attempt", type: "worker", status, costUsd: 0.1 };
+		try {
+			const outcome = Reflect.get(runner, "outcomeOf").call(runner, record(), lane, status) as JobOutcome;
+			expect(outcome.usage?.costUsd).toBeUndefined();
+			expect(outcome.usage?.meteredCostUsd).toBeUndefined();
+			expect(invoice).toHaveBeenCalledWith("attempt", placedJobReference(record().placerId, record().jobId));
 		} finally {
 			runner.dispose();
 		}
@@ -321,4 +403,246 @@ it("requires usable cost evidence for successful bounded leadership without chan
 	expect(bindJobOutcomeToOffer(subscription, bounded)).toEqual(subscription);
 	const ordinary = { status: "succeeded" as const, summary: "Unknown cost", usage: { totalTokens: 12 } };
 	expect(bindJobOutcomeToOffer(ordinary, { ...bounded, kind: "task", leader: undefined })).toEqual(ordinary);
+});
+
+it.each(["owner", "revoked", "deadline"] as const)(
+	"blocks enqueue for a %s stop during asynchronous preparation, including without billing",
+	async (reason) => {
+		const agentDir = temporaryDirectory();
+		const store = new JobStore(agentDir);
+		const job = record();
+		store.admit(job);
+		let now = job.admittedAt;
+		let admitted = false;
+		let reachedFence = false;
+		const runner = new JobRunner({
+			agentDir,
+			timers: { ...SYSTEM_TIMER_PORT, now: () => now },
+			models: () => [],
+			room: () => 1,
+			...(reason === "revoked" ? { sessionId: () => "session", attemptInvoice: () => undefined } : {}),
+			session: {
+				startWorkerDelegation: async (request) => {
+					await Promise.resolve();
+					if (reason === "deadline") now = job.deadlineAt;
+					else store.cancelExecuted(job.placerId, job.jobId, reason);
+					reachedFence = true;
+					request.assertReceiptAdmission?.({ taskId: "worker", attemptId: "attempt" });
+					admitted = true;
+					return { started: false, skipReason: "unexpected admission" };
+				},
+				subscribeLaneRecords: () => () => {},
+				getWorkerResult: () => undefined,
+				cancelWorkerAgent: vi.fn(),
+				workerAgentIdForRecord: vi.fn(),
+				acknowledgePlacedJobTerminals: vi.fn(),
+			},
+		});
+		try {
+			await Reflect.get(runner, "claim").call(runner, job);
+			const saved = store.in.read(remoteRecordName(job.placerId, job.jobId))!;
+			expect(reachedFence).toBe(true);
+			expect(admitted).toBe(false);
+			expect(saved.laneId).toBeUndefined();
+			expect(saved.pendingInvoice).toBeUndefined();
+			expect(saved.outbox.at(-1)?.frame).toMatchObject({
+				t: "job.outcome",
+				outcome: {
+					status: reason === "deadline" ? "blocked" : "cancelled",
+					blockerCode: reason === "deadline" ? "deadline_reached" : "cancelled_by_owner",
+					usage: { costUsd: 0, meteredCostUsd: 0 },
+				},
+			});
+		} finally {
+			runner.dispose();
+		}
+	},
+);
+
+it("retains the admitted attempt when the start response is lost after durable enqueue", async () => {
+	const agentDir = temporaryDirectory();
+	const store = new JobStore(agentDir);
+	const admitted = record();
+	store.admit(admitted);
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(agentDir));
+	const sessionId = () => manager.getSessionId();
+	const runtime = new DurableTaskRuntime({
+		store: new OrchestrationEventStore({
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			sessionId: sessionId(),
+		}),
+	});
+	const objective = runtime.createObjective({ title: "Linked request", description: "Read only" });
+	const read = () => new JobStore(agentDir).in.read(remoteRecordName(admitted.placerId, admitted.jobId))!;
+	let attemptId: string | undefined;
+	let beforeResponse: ExecutorJobRecord | undefined;
+	const acknowledge = vi.fn();
+	const runner = new JobRunner({
+		agentDir,
+		sessionId,
+		timers: { ...SYSTEM_TIMER_PORT, now: () => admitted.admittedAt },
+		models: () => [],
+		room: () => 1,
+		attemptInvoice: () => undefined,
+		session: {
+			startWorkerDelegation: async (request) => {
+				const receiptOrigin = captureWorkerReceiptOrigin(manager, request.assertReceiptAdmission);
+				const taskId = "worker-1";
+				const { attempt } = runtime.prepareTaskAttempt(
+					{ taskId, objectiveId: objective.objectiveId, title: "Job", description: "Read", role: "implementer" },
+					{
+						taskId,
+						profileId: "reader",
+						instructions: request.instructions,
+						resourcePointerIds: [],
+						receiptOrigin,
+						turnOrigin: request.turnOrigin,
+					},
+				);
+				attemptId = attempt.attemptId;
+				beforeResponse = read();
+				throw new Error("Response lost");
+			},
+			subscribeLaneRecords: () => () => {},
+			getWorkerResult: () => undefined,
+			cancelWorkerAgent: vi.fn(),
+			workerAgentIdForRecord: vi.fn(),
+			acknowledgePlacedJobTerminals: acknowledge,
+		},
+	});
+	try {
+		await Reflect.get(runner, "claim").call(runner, admitted);
+		expect(attemptId).toBeDefined();
+		const source = { sessionId: sessionId(), attemptId };
+		expect(beforeResponse).toMatchObject({ state: "running", laneId: "worker-1", invoiceSource: source });
+		expect(read()).toMatchObject({ state: "terminal", pendingInvoice: source });
+		expect(acknowledge).not.toHaveBeenCalled();
+	} finally {
+		runner.dispose();
+	}
+});
+
+it("reopens the original executor's pending bill, then appends one final invoice without a second outcome", async () => {
+	const agentDir = temporaryDirectory();
+	const store = new JobStore(agentDir);
+	const admitted = record();
+	store.admit(admitted);
+	const reference = placedJobReference(admitted.placerId, admitted.jobId);
+	const sessionId = () => "executor-session";
+	const acknowledge = vi.fn();
+	const lane: LaneRecord = {
+		laneId: "worker",
+		attemptId: "attempt",
+		status: "canceled",
+		type: "worker",
+		costUsd: 0.11,
+	};
+	const session: JobRunnerSession = {
+		startWorkerDelegation: async () => ({ started: true, record: lane }),
+		subscribeLaneRecords: () => () => {},
+		getWorkerResult: () => undefined,
+		cancelWorkerAgent: vi.fn(),
+		workerAgentIdForRecord: vi.fn(),
+		acknowledgePlacedJobTerminals: acknowledge,
+	};
+	const timers = { ...SYSTEM_TIMER_PORT, now: () => admitted.admittedAt };
+	const runner = new JobRunner({
+		agentDir,
+		sessionId,
+		session,
+		models: () => [],
+		room: () => 1,
+		timers,
+		attemptInvoice: () => {
+			throw new Error("Temporary accounting read failure");
+		},
+	});
+	try {
+		await Reflect.get(runner, "claim").call(runner, admitted);
+	} finally {
+		runner.dispose();
+	}
+	const read = () => new JobStore(agentDir).in.read(remoteRecordName(admitted.placerId, admitted.jobId))!;
+	const pending = read();
+	expect(pending.pendingInvoice).toMatchObject({ sessionId: sessionId(), attemptId: "attempt" });
+	expect(pending.outbox.at(-1)?.frame).toMatchObject({ t: "job.outcome", outcome: { status: "cancelled" } });
+	expect(acknowledge).not.toHaveBeenCalled();
+	let settled = false;
+	let onAccounting: ((attemptId: string) => void) | undefined;
+	const unsubscribe = vi.fn();
+	const invoice = { costUsd: 0.15, meteredCostUsd: 0.04, totalTokens: 18 };
+	const attemptInvoice = vi.fn(() => (settled ? invoice : undefined));
+	const ports = {
+		store,
+		timers,
+		sessionId,
+		attemptInvoice,
+		acknowledge,
+		subscribe: (listener: (attemptId: string) => void) => {
+			onAccounting = listener;
+			return unsubscribe;
+		},
+	};
+	const wrong = new JobInvoicePublisher({ ...ports, sessionId: () => "another-session" });
+	wrong.refresh([pending]);
+	await Promise.resolve();
+	wrong.dispose();
+	expect(attemptInvoice).not.toHaveBeenCalled();
+	const publisher = new JobInvoicePublisher(ports);
+	try {
+		publisher.refresh([pending]);
+		await Promise.resolve();
+		expect(attemptInvoice).toHaveBeenCalledWith("attempt", reference);
+		expect(read().pendingInvoice).toEqual(pending.pendingInvoice);
+		settled = true;
+		onAccounting?.("other");
+		await Promise.resolve();
+		expect(attemptInvoice).toHaveBeenCalledTimes(1);
+		onAccounting?.("attempt");
+		onAccounting?.("attempt");
+		await Promise.resolve();
+		const frames = read().outbox.map(({ frame }) => frame);
+		expect(frames.filter((frame) => frame.t === "job.outcome")).toEqual(
+			pending.outbox.filter(({ frame }) => frame.t === "job.outcome").map(({ frame }) => frame),
+		);
+		expect(frames.filter((frame) => frame.t === "job.invoice")).toEqual([
+			{
+				t: "job.invoice",
+				jobId: admitted.jobId,
+				seq: pending.seq + 1,
+				outcomeDigest: pending.pendingInvoice!.outcomeDigest,
+				usage: invoice,
+			},
+		]);
+		expect(acknowledge).toHaveBeenCalledWith([reference]);
+		expect(unsubscribe).toHaveBeenCalledOnce();
+		expect(read().pendingInvoice).toBeUndefined();
+	} finally {
+		publisher.dispose();
+	}
+});
+
+it("cancels a queued invoice check on shutdown without consuming proof", async () => {
+	const attemptInvoice = vi.fn();
+	const stop = vi.fn();
+	const publisher = new JobInvoicePublisher({
+		sessionId: () => "s",
+		attemptInvoice,
+		timers: SYSTEM_TIMER_PORT,
+		store: { appendFinalInvoice: vi.fn() },
+		subscribe: () => stop,
+		acknowledge: vi.fn(),
+	});
+	publisher.refresh([
+		{
+			...record(),
+			v: 2,
+			state: "terminal",
+			pendingInvoice: { sessionId: "s", attemptId: "a", outcomeDigest: "d".repeat(64), since: 1 },
+		},
+	]);
+	publisher.dispose();
+	await Promise.resolve();
+	expect(stop).toHaveBeenCalledOnce();
+	expect(attemptInvoice).not.toHaveBeenCalled();
 });

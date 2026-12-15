@@ -4,7 +4,7 @@
  * records share lives here too, because a stored identifier is read here first. The store holds the live state, the file
  * and every mutation; this module only reads a value out of the file.
  */
-import { isRecordObject } from "../util/value-guards.ts";
+import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 import type {
 	PersistentBotRecord,
 	PersistentTeamMemberDelivery,
@@ -42,6 +42,7 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 		canWrite,
 		leader,
 		createdBy,
+		creationReceipt,
 		remote,
 		createdAt,
 		updatedAt,
@@ -59,6 +60,14 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 	} = value;
 	// Records written before the soul concept stored the same text under `instructions`; the next save writes `soul`.
 	const soul = storedSoul ?? legacyInstructions;
+	if (
+		creationReceipt !== undefined &&
+		(!isRecordObject(creationReceipt) ||
+			Object.keys(creationReceipt).length !== 2 ||
+			!isSha256Hex(creationReceipt.key) ||
+			!isSha256Hex(creationReceipt.intent))
+	)
+		throw new Error("Bot creation receipt is invalid; refusing to lose replay evidence.");
 
 	if (
 		typeof agentId !== "string" ||
@@ -94,6 +103,9 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 		canWrite: typeof canWrite === "boolean" ? canWrite : undefined,
 		leader: typeof leader === "boolean" ? leader : undefined,
 		createdBy: typeof createdBy === "string" && createdBy.length > 0 ? createdBy : undefined,
+		...(isRecordObject(creationReceipt) && isSha256Hex(creationReceipt.key) && isSha256Hex(creationReceipt.intent)
+			? { creationReceipt: Object.freeze({ key: creationReceipt.key, intent: creationReceipt.intent }) }
+			: {}),
 		remote: remote === true ? true : undefined,
 		createdAt,
 		updatedAt,

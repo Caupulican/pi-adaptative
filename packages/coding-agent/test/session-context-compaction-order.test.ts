@@ -1,6 +1,11 @@
 import { expect, it } from "vitest";
-import { sessionContextItems } from "../src/kernel/session/session-context-builder.ts";
+import { messageSourceOf, sessionMessageEntryIdOf } from "../src/kernel/message-revision.ts";
+import { convertToLlm } from "../src/kernel/messages.ts";
+import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
+import { sessionContextItems, sessionContextMessageEntries } from "../src/kernel/session/session-context-builder.ts";
 import type { CompactionEntry, SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { stampTurnOrigin, turnOriginStampOf } from "../src/kernel/turn-origin-stamp.ts";
+import { workerControlOf } from "../src/kernel/worker-control-stamp.ts";
 
 const timestamp = new Date(0).toISOString();
 function message(id: string): SessionEntry {
@@ -84,4 +89,47 @@ it("carries cumulative and superseding records in branch order across kinds", ()
 		"after",
 		"last",
 	]);
+});
+
+it.each([false, true])("restores identities on a frozen user message with existing origin=%s", (alreadyStamped) => {
+	const original = { role: "user" as const, content: "A message", timestamp: 0 };
+	const origin = { v: 1 as const, k: "inbound-channel" as const, thirdParty: true as const };
+	if (alreadyStamped) stampTurnOrigin(original, origin);
+	Object.freeze(original);
+	const entry: SessionEntry = {
+		type: "message",
+		id: "frozen",
+		parentId: null,
+		timestamp,
+		message: original,
+		ownerInputId: "extension:one",
+		turnOrigin: origin,
+		workerControl: { v: 1, k: "steer", id: "control" },
+	};
+	const restored = sessionContextItems([entry])[0]!.message;
+	expect(restored).not.toBe(original);
+	expect(messageSourceOf(restored)).toBe(original);
+	expect(sessionMessageEntryIdOf(restored)).toBe("frozen");
+	expect(sessionContextMessageEntries.get(restored)).toBe(entry);
+	expect(ownerInputIdOf(restored)).toBe("extension:one");
+	expect(turnOriginStampOf(restored)).toEqual(origin);
+	expect(workerControlOf(restored)).toMatchObject({ k: "steer", id: "control" });
+});
+
+it("excludes legacy continuation gaps from the rebuilt checkpoint but keeps owner quotations", () => {
+	const legacy = "Goal continuation context\n=========================\n\nAction: continue\nReason: old state";
+	const gap = (id: string, ownerInputId?: string): SessionEntry => ({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp,
+		message: Object.freeze({ role: "user" as const, content: legacy, timestamp: 0 }),
+		...(ownerInputId ? { ownerInputId } : {}),
+	});
+	const build = (entry: SessionEntry) =>
+		sessionContextItems([message("owner"), gap("old"), cut("first", "owner"), entry, cut("second", "owner")]);
+	const withoutOwner = build(gap("legacy"));
+	expect(JSON.stringify(convertToLlm(withoutOwner.map(({ message }) => message)))).not.toContain(legacy);
+	const withOwner = build(gap("quote", "owner:one"));
+	expect(JSON.stringify(convertToLlm(withOwner.map(({ message }) => message)))).toContain(legacy);
 });

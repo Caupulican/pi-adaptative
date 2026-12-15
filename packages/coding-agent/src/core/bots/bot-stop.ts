@@ -63,6 +63,7 @@ import { botHomeOf, botHomeOwnSessionIds } from "./bot-home.ts";
 import { LEFTOVER_REREAD_MAX_MINUTES } from "./bot-home-records.ts";
 import {
 	type BotInboxStop,
+	holdBotInboxRefusal,
 	readBotInbox,
 	readBotInboxStops,
 	refuseBotInboxMessage,
@@ -424,8 +425,9 @@ function refuseMessagesBeforeStop(agentDir: string, agentId: string, at: number,
 	);
 	for (const item of readBotInbox(agentDir, agentId, unreadable))
 		if (item.message.at <= at) {
-			ports.refuseMail(agentId, item.message.origin, englishText().botTeam.botTurnAbortReasons.ownerStopped);
-			refuseBotInboxMessage(agentDir, item, reason, ports.now());
+			if (item.message.origin)
+				holdBotInboxRefusal(item, englishText().botTeam.botTurnAbortReasons.ownerStopped, ports.now());
+			else refuseBotInboxMessage(agentDir, item, reason, ports.now());
 		}
 }
 

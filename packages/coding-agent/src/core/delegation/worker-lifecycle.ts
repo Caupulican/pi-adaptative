@@ -60,6 +60,7 @@ import {
 import { type VerifierVerdict, verdictReasonCode } from "../orchestration/verification-verdict.ts";
 import { verifierWorkerExecutionContract } from "../orchestration/worker-execution-contract.ts";
 import { workerTerminalNotificationId } from "../orchestration/worker-terminal-notification.ts";
+import { placedJobRef } from "../remote/job-protocol.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { generatedWorkerLaneId, generatedWorkerLaneNumber } from "./worker-lane-id.ts";
@@ -467,7 +468,22 @@ export class WorkerLifecycle {
 		const identity = { attemptId: handle.attemptId, leaseId: handle.leaseId, fencingToken: handle.fencingToken };
 		const runtime = this.ledger.runtime;
 		const existing = runtime.getSnapshot().attempts[identity.attemptId]?.usageAccounting;
-		const baseline = runtime.beginAttemptUsage(identity, existing ? undefined : recoveryBaseline);
+		const attempt = runtime.getSnapshot().attempts[identity.attemptId];
+		const freshLinked =
+			!existing &&
+			identity.fencingToken === 1 &&
+			placedJobRef(attempt?.dispatch.turnOrigin) !== undefined &&
+			recoveryBaseline.costUsd === 0 &&
+			recoveryBaseline.totalTokens === 0 &&
+			recoveryBaseline.toolCalls === 0;
+		const baseline = runtime.beginAttemptUsage(
+			identity,
+			existing
+				? undefined
+				: freshLinked
+					? { ...recoveryBaseline, providerRequestsOpened: 0, providerRequestsClosed: 0 }
+					: recoveryBaseline,
+		);
 		return {
 			identity: Object.freeze({ leaseId: identity.leaseId, fencingToken: identity.fencingToken }),
 			baseline,

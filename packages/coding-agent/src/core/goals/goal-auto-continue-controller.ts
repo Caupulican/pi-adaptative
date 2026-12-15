@@ -1,3 +1,4 @@
+/** Own the single automatic continuation timer and reconcile its wake with foreground and background work. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AgentBusyError } from "../../kernel/agent.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -25,14 +26,7 @@ import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "./goal-ru
  * wake cannot hold the goal.
  */
 function isDeadlineWait(continuation: GoalRuntimeSnapshot["continuation"]): boolean {
-	return (
-		continuation.action === "waiting" &&
-		(continuation.reasonCode === "worker_in_flight" ||
-			continuation.reasonCode === "plan_in_flight" ||
-			continuation.reasonCode === "watch_in_flight" ||
-			continuation.reasonCode === "executor_admission_backoff") &&
-		continuation.resumeAt !== undefined
-	);
+	return continuation.action === "waiting" && continuation.resumeAt !== undefined;
 }
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -279,13 +273,7 @@ export class GoalAutoContinueController {
 		const resumeAtMs = continuation.resumeAt === undefined ? Number.NaN : Date.parse(continuation.resumeAt);
 		const waitingForWorkerDeadline = isDeadlineWait(continuation) && Number.isFinite(resumeAtMs);
 		if (continuation.action !== "continue" && !waitingForWorkerDeadline) return { action: "clear" };
-		const activeGoalId = snapshot.goalState?.goalId;
-		if (
-			activeGoalId !== undefined &&
-			this.deps.hasInFlightLaneForGoal(activeGoalId) &&
-			continuation.reasonCode !== "worker_wait_timeout" &&
-			!waitingForWorkerDeadline
-		) {
+		if (!waitingForWorkerDeadline && !this.scheduledContinuationAllowed(snapshot)) {
 			return { action: "clear" };
 		}
 		// The worker deadline is stamped (the goal tool's `boundAt`) and decided (the runtime snapshot's `now`) on the goal
@@ -302,7 +290,8 @@ export class GoalAutoContinueController {
 					action: "arm",
 					delayMs: Math.max(0, resumeAtMs - timers.now()),
 					wake: "workerDeadline",
-					planWait: continuation.reasonCode === "plan_in_flight",
+					planWait:
+						continuation.reasonCode === "plan_in_flight" || continuation.timeoutIdentity?.plan !== undefined,
 				}
 			: { action: "arm", delayMs: goalAutoContinueDelayMs, wake: "continuation", planWait: false };
 	}
@@ -332,13 +321,23 @@ export class GoalAutoContinueController {
 	}
 
 	async continueExclusive(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
+		return this.continueWithMode(options, false);
+	}
+
+	private async continueWithMode(
+		options: GoalContinuationLoopOptions,
+		scheduled: boolean,
+	): Promise<GoalContinuationLoopResult> {
 		if (this._isContinuing) return this.skippedResult(options, "already_continuing");
 		const initialGuard = this.unavailableResult(options);
 		if (initialGuard) return initialGuard;
-		return ownIdleContinuationAdmission.run(true, () => this.continueAdmitted(options));
+		return ownIdleContinuationAdmission.run(true, () => this.continueAdmitted(options, scheduled));
 	}
 
-	private async continueAdmitted(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
+	private async continueAdmitted(
+		options: GoalContinuationLoopOptions,
+		scheduled: boolean,
+	): Promise<GoalContinuationLoopResult> {
 		this._isContinuing = true;
 		this._replanAfterPass = false;
 		this._interruptedByOwner = false;
@@ -358,6 +357,9 @@ export class GoalAutoContinueController {
 				const postWaitGuard = this.unavailableResult(options);
 				if (postWaitGuard) return postWaitGuard;
 				if (this.deps.hasActiveSelfCompaction?.()) {
+					return this.skippedResult(options, "continuation_not_allowed");
+				}
+				if (scheduled && !this.scheduledContinuationAllowed(this.deps.getGoalRuntimeSnapshot(options))) {
 					return this.skippedResult(options, "continuation_not_allowed");
 				}
 				try {
@@ -388,7 +390,11 @@ export class GoalAutoContinueController {
 	}
 
 	private async runScheduled(): Promise<void> {
-		if (this._isContinuing || this._disposed || this.deps.isDisposed()) return;
+		if (this._disposed || this.deps.isDisposed()) return;
+		if (this._isContinuing) {
+			this._replanAfterPass = true;
+			return;
+		}
 		const { maxStallTurns, goalContinueTurns, goalContinueMaxWallClockMinutes, goalAutoContinue } = this.deps
 			.getSettingsManager()
 			.getAutonomySettings();
@@ -405,13 +411,17 @@ export class GoalAutoContinueController {
 			if (isDeadlineWait(snapshot.continuation)) this.scheduleFromIdle();
 			return;
 		}
+		if (!this.scheduledContinuationAllowed(snapshot)) return;
 		let interrupted = false;
 		try {
-			const result = await this.continueExclusive({
-				maxTurns: goalContinueTurns,
-				maxStallTurns,
-				maxWallClockMinutes: goalContinueMaxWallClockMinutes,
-			});
+			const result = await this.continueWithMode(
+				{
+					maxTurns: goalContinueTurns,
+					maxStallTurns,
+					maxWallClockMinutes: goalContinueMaxWallClockMinutes,
+				},
+				true,
+			);
 			if (result.stopReason === "turn_interrupted") {
 				interrupted = true;
 			}
@@ -427,6 +437,16 @@ export class GoalAutoContinueController {
 				this.scheduleFromIdle();
 			}
 		}
+	}
+
+	private scheduledContinuationAllowed(snapshot: GoalRuntimeSnapshot): boolean {
+		if (snapshot.continuation.action !== "continue") return false;
+		const goalId = snapshot.goalState?.goalId;
+		return (
+			goalId === undefined ||
+			snapshot.continuation.reasonCode === "worker_wait_timeout" ||
+			!this.deps.hasInFlightLaneForGoal(goalId)
+		);
 	}
 
 	private emitContinuationFailure(error: unknown): void {

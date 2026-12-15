@@ -3,6 +3,7 @@ import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { BOT_TOOL_NAME } from "../../../../src/core/delegation/bot-creation.ts";
 import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
+import { PersistentBotTeamStore } from "../../../../src/core/delegation/persistent-bot-team-store.ts";
 import { BOT_MAIL_TOOL_NAME } from "../../../../src/core/tools/bot-mail-tool-name.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
@@ -61,6 +62,7 @@ export async function runJourney7RootBotPhase(world: HarnessWorld): Promise<void
 	} finally {
 		expect(await world.disposeSessionInBody(session), "the root session disposes cleanly").toBeUndefined();
 	}
+	await runNamedRoleJourney(world);
 	trace.mark("root", "j7.root-bot");
 }
 
@@ -280,8 +282,22 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		{ text: JSON.parse(seen.create) as unknown, details: seen.created },
 		"creation answers with the id the harness derived from the purpose, the bot's model, that it is read-only and that the root made it",
 	).toEqual({
-		text: { agentId: BOT_ID, modelRef: modelOf(MODEL_ID.retry), canWrite: false, createdBy: "root" },
-		details: { agentId: BOT_ID, modelRef: modelOf(MODEL_ID.retry), canWrite: false, createdBy: "root" },
+		text: {
+			agentId: BOT_ID,
+			displayName: BOT_NAME,
+			modelRef: modelOf(MODEL_ID.retry),
+			canWrite: false,
+			leader: false,
+			createdBy: "root",
+		},
+		details: {
+			agentId: BOT_ID,
+			displayName: BOT_NAME,
+			modelRef: modelOf(MODEL_ID.retry),
+			canWrite: false,
+			leader: false,
+			createdBy: "root",
+		},
 	});
 	const record = seen.record;
 	if (record === undefined) throw new Error("the record was not read after creation");
@@ -304,7 +320,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		displayName: BOT_NAME,
 		namedFor: true,
 		description: DESCRIPTION,
-		soul: SOUL,
+		soul: `${DESCRIPTION}\n\n${SOUL}`,
 		createdBy: "root",
 		model: modelOf(MODEL_ID.retry),
 		leader: false,
@@ -353,6 +369,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 				modelRef: modelOf(MODEL_ID.retry),
 				leader: false,
 				retired: false,
+				executionRoute: "session",
 				createdBy: "root",
 			},
 		],
@@ -385,4 +402,160 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 		stillRetired: true,
 		botRequests: 0,
 	});
+}
+
+/** A plain owner request creates a named role on the current model and gives it its first task. */
+async function runNamedRoleJourney(world: HarnessWorld): Promise<void> {
+	const name = "Mara Vale";
+	const id = "mara-vale";
+	const role = "You explain retry limits in one concise sentence.";
+	const task = "What is the retry limit?";
+	const ownerWords = `Please create a bot named ${name} to explain retry limits in one concise sentence, then ask it: ${task}`;
+	const botTrack = "j7-named-role-bot";
+	const rootTrack = "j7-named-role-root";
+	const replyHead = `Reply from bot ${id} to your ask.`;
+	const asked = createBarrier();
+	const replyArrived = createBarrier();
+	const agentDir = `${world.agentDir}-named-role`;
+	const { session } = await world.createRootSession(MODEL_ID.root, {
+		agentDir,
+		sessionManager: world.createSessionManager(agentDir),
+		systemOneEnabled: false,
+	});
+	let saved: ReturnType<typeof botRecord> | undefined;
+	let created: Record<string, unknown> | undefined;
+	let ask: Record<string, unknown> | undefined;
+	let botReceivedTask = false;
+	let receivedReply = false;
+	try {
+		enqueueBot(world, botTrack, MODEL_ID.root, role, {
+			name: "named-role-answer",
+			gate: asked.promise,
+			check: (request) => {
+				botReceivedTask = carries(request, task) && (request.context.systemPrompt ?? "").includes(role);
+			},
+			reply: { content: [{ type: "text", text: ANSWER }] },
+		});
+		const load = loadBotToolStep("named-role-load");
+		world.provider.enqueueTrack(
+			rootTrack,
+			MODEL_ID.root,
+			(request) => !(request.context.systemPrompt ?? "").includes(role),
+			{
+				...load,
+				check: (request) => {
+					load.check?.(request);
+					expect(carries(request, ownerWords), "the plain owner request reaches the root").toBe(true);
+					expect(
+						request.context.systemPrompt,
+						"the root can discover bot creation before loading its schema",
+					).toMatch(/\bbot:\s*[^\n]*create/iu);
+				},
+			},
+			{
+				name: "named-role-create",
+				check: (request) => {
+					const tool = request.context.tools?.find((item) => item.name === BOT_TOOL_NAME);
+					expect(tool, "tool search exposes the bot tool to the root").toBeDefined();
+					expect(tool?.description).toMatch(/create/iu);
+					expect(tool?.description).toMatch(/ask/iu);
+					const schema = JSON.stringify(tool?.parameters);
+					for (const field of ["displayName", "soul", "model", "canWrite", "leader"])
+						expect(schema).toContain(`"${field}"`);
+				},
+				reply: {
+					content: [
+						{
+							type: "toolCall",
+							id: "named-role-create-call",
+							name: BOT_TOOL_NAME,
+							arguments: {
+								action: "create",
+								displayName: name,
+								description: "Explains retry limits",
+								soul: role,
+							},
+						},
+					],
+					stopReason: "toolUse",
+				},
+			},
+			{
+				name: "named-role-ask",
+				check: (request) => {
+					created = acceptedJson(request, BOT_TOOL_NAME);
+					const reopened = new PersistentBotTeamStore(session.getBotTeamStore().getAgentDir());
+					try {
+						saved = reopened.getBot(id);
+					} finally {
+						reopened.dispose();
+					}
+				},
+				reply: {
+					content: [
+						{
+							type: "toolCall",
+							id: "named-role-ask-call",
+							name: BOT_TOOL_NAME,
+							arguments: {
+								action: "ask",
+								agentId: id,
+								message: task,
+							},
+						},
+					],
+					stopReason: "toolUse",
+				},
+			},
+			{
+				name: "named-role-asked",
+				check: (request) => {
+					ask = acceptedJson(request, BOT_TOOL_NAME);
+					asked.release();
+				},
+				reply: { content: [{ type: "text", text: "Mara Vale is ready and has the question." }] },
+			},
+			{
+				name: "named-role-reply",
+				until: (request) => deliveredLines(request).some((line) => line.startsWith(replyHead)),
+				reply: (request) => {
+					receivedReply = deliveredLines(request).some((line) => line.includes(ANSWER));
+					if (receivedReply) replyArrived.release();
+					return { content: [{ type: "text", text: "The retry limit is three." }] };
+				},
+			},
+		);
+		await withDeadline(world.trace, "named role plain owner request", session.prompt(ownerWords));
+		await withDeadline(
+			world.trace,
+			"named role receives its first task",
+			world.provider.whenReached(reached(botTrack, "named-role-answer")),
+		);
+		await withDeadline(world.trace, "named role answer reaches root", replyArrived.promise);
+		await withDeadline(world.trace, "named role root is idle", session.waitForForegroundIdle());
+		expect(created).toMatchObject({
+			agentId: id,
+			displayName: name,
+			modelRef: modelOf(MODEL_ID.root),
+			canWrite: false,
+			leader: false,
+			createdBy: "root",
+		});
+		expect(saved, "a fresh store reads the role and defaults from disk").toMatchObject({
+			agentId: id,
+			displayName: name,
+			description: "Explains retry limits",
+			soul: `Explains retry limits\n\n${role}`,
+			provider: "harness-script",
+			modelId: MODEL_ID.root,
+			canWrite: false,
+			leader: false,
+			createdBy: "root",
+		});
+		expect(ask).toEqual({ sent: true, agentId: id });
+		expect({ botReceivedTask, receivedReply }).toEqual({ botReceivedTask: true, receivedReply: true });
+	} finally {
+		asked.release();
+		expect(await world.disposeSessionInBody(session), "the named role session disposes cleanly").toBeUndefined();
+	}
 }

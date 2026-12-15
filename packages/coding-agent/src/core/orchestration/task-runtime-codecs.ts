@@ -30,15 +30,15 @@ import { assertApprovalTarget } from "./approval-transitions.ts";
 import { assertAttemptAgentBinding } from "./attempt-agent-identity.ts";
 import { retryStateFromValue } from "./attempt-retry-state.ts";
 import {
-	ATTEMPT_USAGE_COST_FIELDS,
+	ATTEMPT_USAGE_FIELDS,
 	addAttemptUsage,
 	EMPTY_ATTEMPT_USAGE,
-	REQUIRED_ATTEMPT_USAGE_FIELDS,
 	validateAttemptUsageSnapshot,
 } from "./attempt-usage.ts";
 import {
 	type AttemptUsageAccounting,
 	type AttemptUsageGeneration,
+	legacyMeteredFromValue,
 	sameAttemptUsage,
 	totalAttemptGenerationUsage,
 	usageGenerationIdentityFromValue,
@@ -946,8 +946,6 @@ export function checkpointFromValue(value: unknown, label: string): AttemptCheck
 	};
 }
 
-const ATTEMPT_USAGE_FIELDS = [...REQUIRED_ATTEMPT_USAGE_FIELDS, ...ATTEMPT_USAGE_COST_FIELDS];
-
 export function usageFromPayload(value: unknown, label: string): AttemptUsageSnapshot {
 	const usage = exactRecord(value, label, ATTEMPT_USAGE_FIELDS);
 	try {
@@ -1043,11 +1041,10 @@ function usageReceiptsFromValue(value: unknown, label: string): Readonly<Record<
 }
 
 function usageAccountingFromValue(value: unknown, label: string): AttemptUsageAccounting {
-	const accounting = exactRecord(value, label, ["total", "generations"]);
-	const entries = record(accounting.generations, `${label}.generations`);
+	const accounting = exactRecord(value, label, ["total", "generations", "legacyMetered"]);
 	const generations: Record<string, AttemptUsageGeneration> = Object.create(null);
 	const fences = new Set<number>();
-	for (const [leaseId, entry] of Object.entries(entries)) {
+	for (const [leaseId, entry] of Object.entries(record(accounting.generations, `${label}.generations`))) {
 		const generation = exactRecord(entry, `${label}.generations.${leaseId}`, [
 			"fencingToken",
 			"baseline",
@@ -1064,11 +1061,11 @@ function usageAccountingFromValue(value: unknown, label: string): AttemptUsageAc
 		};
 	}
 	const total = usageFromPayload(accounting.total, `${label}.total`);
-	if (!sameAttemptUsage(total, totalAttemptGenerationUsage(generations)))
+	const legacy = legacyMeteredFromValue(accounting.legacyMetered, `${label}.legacyMetered`);
+	if (!sameAttemptUsage(total, totalAttemptGenerationUsage(generations, legacy)))
 		throw new DurableTaskRuntimeError(`${label} accounting total does not match its generations.`);
-	return { total, generations };
+	return { total, generations, ...(legacy !== undefined ? { legacyMetered: legacy } : {}) };
 }
-
 export function resultFromValue(value: unknown, label: string): WorkerResultContract {
 	const result = exactRecord(value, label, [
 		"schemaVersion",

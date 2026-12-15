@@ -39,6 +39,7 @@ export type GatewayDecisionCode =
 	| "path_argument_required"
 	| "path_outside_scope"
 	| "scope_denied"
+	| "billing_changed"
 	| "tool_call_budget_exhausted"
 	| "token_budget_exhausted"
 	| "cost_budget_exhausted"
@@ -90,6 +91,8 @@ export interface ProviderBudgetReservation {
 }
 
 export interface SharedCapabilityBudget {
+	/** Billing kind the host used to compose this generation's shared budget ports. */
+	readonly admittedMetered?: boolean;
 	assertBudgetAvailable(subject: string): void;
 	/** All received usage for this attempt, including other generations' pending writes. */
 	getAttemptUsage(): AttemptUsageSnapshot;
@@ -341,11 +344,36 @@ export class CapabilityGateway {
 		this.dirtyUsage ||= isMeteredDelta(delta);
 	}
 
-	recordUsage(delta: GatewayUsageDelta): void {
-		this.charge(validatedUsageDelta(delta), "usage delta");
+	/** Billing for the request being admitted, held by its receipt owner after this returns. */
+	requestIsMetered(): boolean {
+		const metered = this.meteredSpend();
+		if (this.sharedBudget?.admittedMetered !== undefined && this.sharedBudget.admittedMetered !== metered)
+			this.deny(
+				"provider",
+				"billing_changed",
+				"Worker billing changed; restart the worker to admit the new billing and its shared budget.",
+			);
+		return metered;
+	}
+
+	recordUsage(delta: GatewayUsageDelta, metered = this.meteredSpend()): void {
+		const usage = validatedUsageDelta(delta);
+		// Legacy unsplit baselines are classified once by the durable accounting owner.
+		usage.meteredCostUsd = metered ? usage.costUsd : 0;
+		this.charge(usage, "usage delta");
 		// The receipt owner first records its cumulative invocation baseline, then flushes. Throwing
 		// from persistence inside this delta callback would let a receipt retry add the delta twice.
 		if (!this.usageAccounting) this.publishUsage();
+	}
+
+	/** The linked executor records request admission before transport and its receipt before closure. */
+	providerRequest(open: boolean): void {
+		if (this.localUsage.providerRequestsOpened === undefined) return;
+		this.charge(
+			{ ...EMPTY_ATTEMPT_USAGE, ...(open ? { providerRequestsOpened: 1 } : { providerRequestsClosed: 1 }) },
+			"usage delta",
+		);
+		this.flushUsage();
 	}
 
 	/** Enforce resumed cumulative budgets before a provider request that has no tool-call boundary. */
@@ -364,13 +392,23 @@ export class CapabilityGateway {
 		if (!Number.isSafeInteger(requestedMaxTokens) || requestedMaxTokens <= 0) {
 			throw new Error("CapabilityGateway: provider token reservation must be a positive safe integer.");
 		}
+		this.requestIsMetered();
 		this.assertBudgetAvailable(subject);
 		const localRemaining = this.remainingAttemptTokenBudget();
 		const maxTokens = Math.min(requestedMaxTokens, localRemaining ?? requestedMaxTokens);
 		if (maxTokens <= 0) {
 			this.deny(subject, "token_budget_exhausted", "Token budget exhausted.");
 		}
-		if (this.sharedBudget) return this.sharedBudget.reserveProviderBudget(maxTokens, subject, signal, request);
+		if (this.sharedBudget) {
+			const reservation = await this.sharedBudget.reserveProviderBudget(maxTokens, subject, signal, request);
+			try {
+				this.requestIsMetered();
+			} catch (error) {
+				reservation.release();
+				throw error;
+			}
+			return reservation;
+		}
 		if (signal?.aborted) throw signal.reason;
 		return {
 			maxTokens,
@@ -497,7 +535,7 @@ export class CapabilityGateway {
 			this.deny(toolName, "token_budget_exhausted", "Token budget exhausted.");
 		}
 		const maxCostUsd = costCeilingUsd(budget, this.meteredSpend());
-		if (maxCostUsd !== undefined && usage.costUsd >= maxCostUsd) {
+		if (maxCostUsd !== undefined && (usage.meteredCostUsd ?? usage.costUsd) >= maxCostUsd) {
 			this.deny(toolName, "cost_budget_exhausted", "Cost budget exhausted.");
 		}
 		if (budget.maxWallClockMs !== undefined && usage.wallClockMs >= budget.maxWallClockMs) {

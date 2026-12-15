@@ -10,6 +10,7 @@ export const ATTEMPT_USAGE_COST_FIELDS = [
 	"cacheReadCostUsd",
 	"cacheWriteCostUsd",
 ] as const;
+export const ATTEMPT_USAGE_REQUEST_FIELDS = ["providerRequestsOpened", "providerRequestsClosed"] as const;
 
 const ATTEMPT_TOKEN_FIELDS = [
 	"inputTokens",
@@ -20,9 +21,17 @@ const ATTEMPT_TOKEN_FIELDS = [
 ] as const;
 const COUNT_FIELDS = ["toolCalls", ...ATTEMPT_TOKEN_FIELDS] as const;
 export const REQUIRED_ATTEMPT_USAGE_FIELDS = [...COUNT_FIELDS, "costUsd", "activeWallClockMs"] as const;
+export const ATTEMPT_USAGE_FIELDS = [
+	...REQUIRED_ATTEMPT_USAGE_FIELDS,
+	...ATTEMPT_USAGE_COST_FIELDS,
+	...ATTEMPT_USAGE_REQUEST_FIELDS,
+];
 
 export type GatewayUsageSnapshot = Omit<AttemptUsageSnapshot, "activeWallClockMs"> & { wallClockMs: number };
-export type BilledUsage = Omit<AttemptUsageSnapshot, "toolCalls" | "activeWallClockMs">;
+export type BilledUsage = Omit<
+	AttemptUsageSnapshot,
+	"toolCalls" | "activeWallClockMs" | "providerRequestsOpened" | "providerRequestsClosed"
+>;
 
 export const EMPTY_ATTEMPT_USAGE: AttemptUsageSnapshot = {
 	toolCalls: 0,
@@ -73,6 +82,24 @@ export function recordedAttemptCostUsd(
 	const checkpoint = latestCheckpointUsage(attempt, checkpoints)?.costUsd;
 	if (checkpoint === undefined) return terminal;
 	return terminal === undefined ? checkpoint : Math.max(terminal, checkpoint);
+}
+
+/** Use the recorded metered share, including zero. Only an unsplit amount needs model-based classification. */
+export function recordedAttemptMeteredCostUsd(
+	attempt: Pick<AttemptRuntimeState, "checkpointIds" | "usageAccounting" | "result">,
+	metered: boolean,
+	checkpoints?: TaskRuntimeProjection["checkpoints"],
+): number {
+	if (attempt.usageAccounting) {
+		const usage = attempt.usageAccounting.total;
+		return usage.meteredCostUsd ?? (metered ? usage.costUsd : 0);
+	}
+	const checkpoint = latestCheckpointUsage(attempt, checkpoints);
+	const total = recordedAttemptCostUsd(attempt, checkpoints) ?? 0;
+	// A terminal result can extend a checkpoint without saying which model billed the extension.
+	if (checkpoint?.meteredCostUsd !== undefined)
+		return checkpoint.meteredCostUsd + Math.max(0, total - checkpoint.costUsd);
+	return metered ? total : 0;
 }
 
 /**
@@ -177,7 +204,11 @@ export function hasBillableAttemptUsageIncrease(increase: BilledUsage): boolean 
 }
 
 export function isMeteredDelta(delta: AttemptUsageSnapshot): boolean {
-	return delta.toolCalls > 0 || hasBillableAttemptUsageIncrease(delta);
+	return (
+		delta.toolCalls > 0 ||
+		hasBillableAttemptUsageIncrease(delta) ||
+		ATTEMPT_USAGE_REQUEST_FIELDS.some((field) => (delta[field] ?? 0) > 0)
+	);
 }
 
 /** Read only accounting fields. Omitted cost components stay absent, even across a clock-name conversion. */
@@ -206,6 +237,12 @@ function readUsageSnapshot(
 		if (!isNonNegativeFinite(value)) throw new Error(`${label}.${field} must be finite and non-negative.`);
 		snapshot[field] = value;
 	}
+	for (const field of ATTEMPT_USAGE_REQUEST_FIELDS) {
+		const value = usage[field];
+		if (value === undefined) continue;
+		if (!isNonNegativeSafeInteger(value)) throw new Error(`${label}.${field} must be a non-negative safe integer.`);
+		snapshot[field] = value;
+	}
 	return snapshot;
 }
 
@@ -231,6 +268,10 @@ function combineAttemptUsage(
 		if (left[field] !== undefined || right[field] !== undefined) {
 			result[field] = combine(left[field] ?? 0, right[field] ?? 0);
 		}
+	}
+	for (const field of ATTEMPT_USAGE_REQUEST_FIELDS) {
+		if (left[field] !== undefined || right[field] !== undefined)
+			result[field] = combine(left[field] ?? 0, right[field] ?? 0);
 	}
 	return validateAttemptUsageSnapshot(result, label);
 }

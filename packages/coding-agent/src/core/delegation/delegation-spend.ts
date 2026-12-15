@@ -5,7 +5,11 @@
  * facts; nothing here judges.
  */
 
-import { projectAttemptUsage, recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
+import {
+	projectAttemptUsage,
+	recordedAttemptCostUsd,
+	recordedAttemptMeteredCostUsd,
+} from "../orchestration/attempt-usage.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
 import { linkedTurnRole } from "../orchestration/linked-placement.ts";
 import {
@@ -142,7 +146,11 @@ export function meteredAttemptCostUsd(
 	isMetered: (attempt: AttemptRuntimeState) => boolean,
 	checkpoints?: TaskRuntimeProjection["checkpoints"],
 ): number {
-	return linkedTurnRole(attempt.dispatch) || isMetered(attempt) ? attemptCostUsd(attempt, checkpoints) : 0;
+	return recordedAttemptMeteredCostUsd(
+		attempt,
+		linkedTurnRole(attempt.dispatch) !== undefined || isMetered(attempt),
+		checkpoints,
+	);
 }
 
 /** The recorded cost of the attempts that are metered. Subscription turns are not money and count nothing. */

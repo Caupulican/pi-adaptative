@@ -18,6 +18,7 @@ import type { PersistentBotLiveState } from "../delegation/persistent-bot-team-s
 import { OWNER_STOPPED_REASON } from "../delegation/worker-fleet-stop.ts";
 import type { RemoteBackendPort, RemoteMachineStatus } from "../fleet/remote-admit.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
+import type { OrchestrationEvent } from "../orchestration/contracts.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
@@ -26,10 +27,12 @@ import type { RemotePlacementSession } from "./abandoned-placements.ts";
 import { MAX_ADVERT_MODELS, type ModelFact, WIRE_WORD } from "./capabilities.ts";
 import { type FleetMachine, FleetMachines } from "./fleet-machines.ts";
 import { type PlaceOptions, type PlaceResult, type PreparedOffer, RemoteJobClient } from "./job-client.ts";
+import { JobInvoicePublisher, type JobInvoiceReader } from "./job-invoice-publisher.ts";
 import { JOB_CANCEL_REASONS, type JobCancelReason } from "./job-protocol.ts";
 import { JobRunner, type JobRunnerSession } from "./job-runner.ts";
 import {
 	activeExecutorJobs,
+	finishedPlacedJobReferences,
 	inDir,
 	JobStore,
 	outDir,
@@ -41,11 +44,12 @@ import { resolveRepoIdentity } from "./repo-identity.ts";
 import { DirectoryWatch } from "./store-watch.ts";
 
 /** The session's worker surface, structurally the background lane controller's own methods. */
-export type RemoteJobSession = JobRunnerSession & RemotePlacementSession;
+export type RemoteJobSession = JobRunnerSession &
+	RemotePlacementSession & {
+		subscribeOrchestrationStore?(listener: (event: OrchestrationEvent) => void): () => void;
+	};
 
 export interface RemoteJobPorts {
-	/** Told on every change of the job stores, from any process: a session settles the terminals it still holds. */
-	readonly onJobsChanged?: () => void;
 	readonly session: RemoteJobSession;
 	readonly sessionId: () => string;
 	readonly placementOnly?: boolean;
@@ -55,7 +59,7 @@ export interface RemoteJobPorts {
 	/** The models this session can run, for the advert's provider classes (never an account or a key). */
 	readonly models: () => readonly Model<Api>[];
 	readonly usesSubscription: (model: Model<Api>) => boolean;
-	readonly isMeteredAttempt?: (attemptId: string) => boolean | undefined;
+	readonly attemptInvoice?: JobInvoiceReader;
 	readonly timers?: TimerPort;
 }
 
@@ -143,6 +147,7 @@ export class RemoteJobs {
 	readonly client: RemoteJobClient;
 	private readonly store: JobStore;
 	private runner: JobRunner | undefined;
+	private invoices?: JobInvoicePublisher;
 	private readonly capacity = new Map<string, () => void>();
 	private readonly onRosterChange: () => void;
 	private stopFleet: (() => void) | undefined;
@@ -210,12 +215,31 @@ export class RemoteJobs {
 				this.registerCapacity();
 				this.onRosterChange();
 			});
+			if (!this.ports.placementOnly && this.ports.attemptInvoice && this.ports.session.subscribeOrchestrationStore)
+				this.invoices = new JobInvoicePublisher({
+					store: this.store,
+					sessionId: this.ports.sessionId,
+					attemptInvoice: this.ports.attemptInvoice,
+					timers: this.timers,
+					subscribe: (wake) =>
+						this.ports.session.subscribeOrchestrationStore!((event) => {
+							if (
+								event.type === "attempt.usage_recorded" ||
+								event.type === "attempt.finished" ||
+								event.type === "attempt.cancelled" ||
+								event.type === "attempt.lease_expired"
+							)
+								wake(event.aggregateId);
+						}),
+					acknowledge: (refs) => this.ports.session.acknowledgePlacedJobTerminals(refs),
+				});
 			// A job's end or a placed job's change is written by a process that may not be this one: the stores are watched.
 			this.jobsWatch = new DirectoryWatch([outDir(this.agentDir), inDir(this.agentDir)], () => {
 				this.onRosterChange();
-				this.ports.onJobsChanged?.();
+				this.reconcileTerminals();
 			});
 			this.jobsWatch.start();
+			this.reconcileTerminals();
 			this.linkWatch = new DirectoryWatch([join(this.agentDir, "remote")], () => this.refreshLink());
 			this.linkWatch.start();
 		}
@@ -233,13 +257,22 @@ export class RemoteJobs {
 		this.syncBackend();
 	}
 
+	/** A reopened invoice owner can complete accounting even when another session holds the runner lock. */
+	private reconcileTerminals(): void {
+		const records = this.store.in.list();
+		this.invoices?.refresh(records);
+		this.ports.session.acknowledgePlacedJobTerminals(finishedPlacedJobReferences(records));
+	}
+
 	/** Takes the runner role for this agent directory, or waits for the session holding it. */
 	armRunner(): void {
 		if (!this.runner || this.runner.retired) {
 			this.runner = new JobRunner({
 				agentDir: this.agentDir,
 				session: this.ports.session,
-				isMeteredAttempt: this.ports.isMeteredAttempt,
+				attemptInvoice: this.ports.attemptInvoice,
+				sessionId: this.ports.sessionId,
+				onPendingInvoice: (record) => this.invoices?.track(record),
 				models: () => modelFacts(this.ports.models(), this.ports.usesSubscription),
 				room: () => loadLinkSettings(this.agentDir).jobRoom,
 				timers: this.timers,
@@ -261,6 +294,8 @@ export class RemoteJobs {
 		for (const unregister of this.capacity.values()) unregister();
 		this.capacity.clear();
 		this.dropBackend();
+		this.invoices?.dispose();
+		this.invoices = undefined;
 		this.client.dispose();
 		this.runner?.dispose();
 		this.runner = undefined;

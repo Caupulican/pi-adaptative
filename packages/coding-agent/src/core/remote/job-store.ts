@@ -51,18 +51,27 @@ import { isMissingPathError } from "../util/filesystem-errors.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import { liveRunnerAdvert, type ModelFact, type RunnerAdvert } from "./capabilities.ts";
 import {
+	parseInvoiceSource,
+	parsePendingInvoice,
+	sameInvoiceSource,
+	validInvoiceOutbox,
+	validInvoiceTransition,
+} from "./job-invoice-store.ts";
+import {
 	bindJobOutcomeToOffer,
 	digestOutcome,
 	JOB_CANCEL_REASONS,
 	JOB_REFUSALS,
 	type JobCancelReason,
 	type JobFrame,
+	type JobInvoiceUsage,
 	type JobOffer,
 	type JobOutcome,
 	type JobProgress,
 	type JobRefusal,
 	MAX_JOB_DEADLINE_MS,
 	parseJobFrame,
+	parseJobInvoiceUsage,
 	parseJobOffer,
 	parseJobOutcome,
 	parseJobProgress,
@@ -116,7 +125,7 @@ export interface PlacementKey {
 }
 
 interface StoredJob {
-	readonly v: 1;
+	readonly v: 1 | 2;
 	readonly jobId: string;
 	readonly offer: JobOffer;
 	readonly offerDigest: string;
@@ -153,13 +162,26 @@ export interface PlacerJobRecord extends StoredJob {
 	readonly cancelSent?: true;
 	/** The managed lane holds the end; nothing more is applied. */
 	readonly appliedAt?: number;
+	readonly awaitingInvoice?: true;
+	readonly finalInvoice?: JobInvoiceUsage;
+	readonly invoiceAppliedAt?: number;
 }
 
 export type ExecutorJobState = "admitted" | "running" | "terminal";
 
 export interface OutboxEntry {
 	readonly seq: number;
-	readonly frame: Extract<JobFrame, { t: "job.progress" | "job.outcome" }>;
+	readonly frame: Extract<JobFrame, { t: "job.progress" | "job.outcome" | "job.invoice" }>;
+}
+
+export interface JobInvoiceSource {
+	readonly sessionId: string;
+	readonly attemptId: string;
+}
+
+export interface PendingJobInvoice extends JobInvoiceSource {
+	readonly outcomeDigest: string;
+	readonly since: number;
 }
 
 export interface ExecutorJobRecord extends StoredJob {
@@ -179,6 +201,9 @@ export interface ExecutorJobRecord extends StoredJob {
 	readonly seq: number;
 	readonly outbox: readonly OutboxEntry[];
 	readonly ackedSeq: number;
+	readonly invoiceSource?: JobInvoiceSource;
+	readonly pendingInvoice?: PendingJobInvoice;
+	readonly invoiceRetainSince?: number;
 }
 
 const MAX_OUTBOX = 64;
@@ -224,7 +249,7 @@ function parseStoredJob(value: Record<string, unknown>): StoredJob | undefined {
 	const offer = parseJobOffer(value.offer);
 	if (!offer) return undefined;
 	const cancel = pickOne(JOB_CANCEL_REASONS, value.cancel);
-	return { v: 1, jobId, offer, offerDigest, deadlineAt, ...(cancel ? { cancel } : {}) };
+	return { v: value.v as 1 | 2, jobId, offer, offerDigest, deadlineAt, ...(cancel ? { cancel } : {}) };
 }
 
 function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): PlacerJobRecord | undefined {
@@ -243,6 +268,34 @@ function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): Plac
 	const progress = parseJobProgress(value.progress, job.jobId);
 	const parsedOutcome = parseJobOutcome(value.outcome);
 	const outcome = parsedOutcome ? bindJobOutcomeToOffer(parsedOutcome, job.offer) : undefined;
+	if (
+		value.pendingInvoice !== undefined ||
+		value.invoiceSource !== undefined ||
+		value.invoiceRetainSince !== undefined
+	)
+		return undefined;
+	const finalInvoice = value.finalInvoice === undefined ? undefined : parseJobInvoiceUsage(value.finalInvoice);
+	if (
+		(value.awaitingInvoice !== undefined && value.awaitingInvoice !== true) ||
+		(value.awaitingInvoice === true &&
+			(finalInvoice ||
+				!outcome ||
+				outcome.usage !== undefined ||
+				(state !== "terminal" && state !== "ended") ||
+				value.outcomeDigest !== digestOutcome(outcome))) ||
+		(value.finalInvoice !== undefined && !finalInvoice) ||
+		(value.invoiceAppliedAt !== undefined && (!finalInvoice || !isNonNegativeSafeInteger(value.invoiceAppliedAt))) ||
+		(finalInvoice &&
+			(!outcome ||
+				outcome.usage !== undefined ||
+				(state !== "terminal" && state !== "ended") ||
+				value.outcomeDigest !== digestOutcome(outcome))) ||
+		(job.v === 1 &&
+			(value.awaitingInvoice !== undefined ||
+				value.finalInvoice !== undefined ||
+				value.invoiceAppliedAt !== undefined))
+	)
+		return undefined;
 	const refusal = pickOne(JOB_REFUSALS, value.refusal);
 	const ending = pickOne(PLACER_ENDINGS, value.ending);
 	const placement = placementOf(value.placement);
@@ -265,6 +318,9 @@ function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): Plac
 		...(isNonNegativeSafeInteger(value.appliedAt) ? { appliedAt: value.appliedAt } : {}),
 		...(typeof value.attemptId === "string" && value.attemptId.length > 0 ? { attemptId: value.attemptId } : {}),
 		...(placement ? { placement } : {}),
+		...(value.awaitingInvoice === true ? { awaitingInvoice: true as const } : {}),
+		...(finalInvoice ? { finalInvoice } : {}),
+		...(isNonNegativeSafeInteger(value.invoiceAppliedAt) ? { invoiceAppliedAt: value.invoiceAppliedAt } : {}),
 	};
 }
 
@@ -281,17 +337,47 @@ function parseExecutorRecord(value: Record<string, unknown>, job: StoredJob): Ex
 		!Array.isArray(entries)
 	)
 		return undefined;
+	if (value.awaitingInvoice !== undefined || value.finalInvoice !== undefined || value.invoiceAppliedAt !== undefined)
+		return undefined;
+	const invoiceSource = value.invoiceSource === undefined ? undefined : parseInvoiceSource(value.invoiceSource);
+	const pendingInvoice = value.pendingInvoice === undefined ? undefined : parsePendingInvoice(value.pendingInvoice);
+	if (
+		(value.invoiceSource !== undefined && !invoiceSource) ||
+		(value.pendingInvoice !== undefined && !pendingInvoice) ||
+		(pendingInvoice && invoiceSource && !sameInvoiceSource(pendingInvoice, invoiceSource)) ||
+		(value.invoiceRetainSince !== undefined && !isNonNegativeSafeInteger(value.invoiceRetainSince)) ||
+		(pendingInvoice && value.invoiceRetainSince !== undefined) ||
+		((pendingInvoice || value.invoiceRetainSince !== undefined) && state !== "terminal") ||
+		(job.v === 1 &&
+			(value.invoiceSource !== undefined ||
+				value.pendingInvoice !== undefined ||
+				value.invoiceRetainSince !== undefined))
+	)
+		return undefined;
 	const outbox: OutboxEntry[] = [];
+	let invoiceCount = 0;
 	for (const entry of entries) {
 		if (!isPlainRecord(entry) || !isNonNegativeSafeInteger(entry.seq)) return undefined;
 		const frame = parseJobFrame(entry.frame);
-		if (frame?.t !== "job.progress" && frame?.t !== "job.outcome") return undefined;
+		if (frame?.t !== "job.progress" && frame?.t !== "job.outcome" && frame?.t !== "job.invoice") return undefined;
+		if (frame.t === "job.invoice") {
+			if (job.v !== 2 || pendingInvoice || value.invoiceRetainSince === undefined || ++invoiceCount > 1)
+				return undefined;
+		}
+		if (
+			frame.t === "job.outcome" &&
+			pendingInvoice &&
+			(frame.outcome.usage !== undefined ||
+				digestOutcome(bindJobOutcomeToOffer(frame.outcome, job.offer)) !== pendingInvoice.outcomeDigest)
+		)
+			return undefined;
 		outbox.push({
 			seq: entry.seq,
 			frame:
 				frame.t === "job.outcome" ? { ...frame, outcome: bindJobOutcomeToOffer(frame.outcome, job.offer) } : frame,
 		});
 	}
+	if (job.v === 2 && !validInvoiceOutbox(job.jobId, seq, ackedSeq, outbox)) return undefined;
 	return {
 		...job,
 		placerId,
@@ -305,6 +391,9 @@ function parseExecutorRecord(value: Record<string, unknown>, job: StoredJob): Ex
 		seq,
 		outbox,
 		ackedSeq,
+		...(invoiceSource ? { invoiceSource } : {}),
+		...(pendingInvoice ? { pendingInvoice } : {}),
+		...(isNonNegativeSafeInteger(value.invoiceRetainSince) ? { invoiceRetainSince: value.invoiceRetainSince } : {}),
 	};
 }
 
@@ -363,7 +452,11 @@ const reportedUnreadable = new Set<string>();
 const UNREADABLE_GRACE_MS = 10 * 60_000;
 
 /** Only a missing path is absent. Invalid records must still block replay and replacement. */
-function readRecord<T>(path: string, decode: (value: Record<string, unknown>) => T | undefined): RecordRead<T> {
+function readRecord<T>(
+	path: string,
+	decode: (value: Record<string, unknown>) => T | undefined,
+	versions: readonly number[] = [1],
+): RecordRead<T> {
 	let text = "";
 	try {
 		retryTransientWin32Sync(() => {
@@ -374,7 +467,8 @@ function readRecord<T>(path: string, decode: (value: Record<string, unknown>) =>
 	}
 	try {
 		const value: unknown = JSON.parse(text);
-		const record = isPlainRecord(value) && value.v === 1 ? decode(value) : undefined;
+		const record =
+			isPlainRecord(value) && typeof value.v === "number" && versions.includes(value.v) ? decode(value) : undefined;
 		return record === undefined ? { kind: "unreadable" } : { kind: "valid", record };
 	} catch {
 		return { kind: "unreadable" };
@@ -480,11 +574,15 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 	/** What the record named `name` holds now. A file this build cannot read is reported once, until it reads again. */
 	inspect(name: string): RecordRead<T> {
 		const path = this.path(name);
-		const state = readRecord(path, (value) => {
-			const job = parseStoredJob(value);
-			const record = job && this.parse(value, job);
-			return record && this.matches(name, record) ? record : undefined;
-		});
+		const state = readRecord(
+			path,
+			(value) => {
+				const job = parseStoredJob(value);
+				const record = job && this.parse(value, job);
+				return record && this.matches(name, record) ? record : undefined;
+			},
+			[1, 2],
+		);
 		if (state.kind !== "unreadable") {
 			reportedUnreadable.delete(path);
 			return state;
@@ -696,7 +794,11 @@ export class JobStore {
 		if (!owners) {
 			const pending = new Set<string>();
 			for (const job of pass.valid.values()) {
-				if (job.appliedAt === undefined && placedJobTerminal(job)) pending.add(job.ownerSession);
+				if (
+					(job.appliedAt === undefined && placedJobTerminal(job)) ||
+					(job.finalInvoice !== undefined && job.invoiceAppliedAt === undefined)
+				)
+					pending.add(job.ownerSession);
 			}
 			owners = pending;
 			unappliedTerminalOwners.set(pass, owners);
@@ -790,7 +892,26 @@ export class JobStore {
 		change: (current: PlacerJobRecord) => PlacerJobRecord | undefined,
 	): PlacerJobRecord | undefined {
 		this.dropPlacedPass();
-		return this.out.update(remoteRecordName(machineId, jobId), change);
+		return this.out.update(remoteRecordName(machineId, jobId), (current) => {
+			const next = change(current);
+			if (!next) return undefined;
+			if (
+				current.awaitingInvoice &&
+				(!isDeepStrictEqual(current.outcome, next.outcome) ||
+					current.outcomeDigest !== next.outcomeDigest ||
+					(!next.awaitingInvoice && !next.finalInvoice))
+			)
+				throw new Error("An outstanding invoice obligation cannot be changed or cleared.");
+			if (current.finalInvoice && !isDeepStrictEqual(current.finalInvoice, next.finalInvoice))
+				throw new Error("A final invoice cannot be replaced.");
+			const versioned =
+				next.awaitingInvoice || next.finalInvoice || next.invoiceAppliedAt !== undefined
+					? { ...next, v: 2 as const }
+					: next;
+			if (!parsePlacerRecord(versioned as unknown as Record<string, unknown>, versioned))
+				throw new Error("Invalid placed job invoice state.");
+			return versioned;
+		});
 	}
 
 	/** Keeps a stop for a placed record this build cannot read (`cancel` in the placer's `out/`). */
@@ -854,7 +975,15 @@ export class JobStore {
 		jobId: string,
 		change: (current: ExecutorJobRecord) => ExecutorJobRecord | undefined,
 	): ExecutorJobRecord | undefined {
-		return this.in.update(remoteRecordName(placerId, jobId), change);
+		return this.in.update(remoteRecordName(placerId, jobId), (current) => {
+			const next = change(current);
+			if (!next) return undefined;
+			if (!validInvoiceTransition(current, next))
+				throw new Error("An invoice transition cannot be replaced or rolled back.");
+			if (next.v === 2 && !parseExecutorRecord(next as unknown as Record<string, unknown>, next))
+				throw new Error("Invalid executor job invoice state.");
+			return next;
+		});
 	}
 
 	/** Appends one outbox frame with the next number; the outbox never holds more than its bound (oldest progress first). */
@@ -863,11 +992,27 @@ export class JobStore {
 		jobId: string,
 		frame: (seq: number) => OutboxEntry["frame"],
 		state?: ExecutorJobState,
+		pending?: { readonly sessionId: string; readonly attemptId: string; readonly since: number },
 	): ExecutorJobRecord | undefined {
 		return this.updateExecuted(placerId, jobId, (current) => {
 			if (current.state === "terminal") return undefined;
 			const seq = current.seq + 1;
 			const next = frame(seq);
+			if (next.t === "job.invoice") throw new Error("Invoices require a pending invoice.");
+			if (pending && (next.t !== "job.outcome" || state !== "terminal" || next.outcome.usage !== undefined))
+				throw new Error("A pending invoice requires a terminal outcome without usage.");
+			const pendingInvoice =
+				pending && next.t === "job.outcome"
+					? parsePendingInvoice({
+							...pending,
+							outcomeDigest: digestOutcome(bindJobOutcomeToOffer(next.outcome, current.offer)),
+						})
+					: undefined;
+			if (
+				pending &&
+				(!pendingInvoice || (current.invoiceSource && !sameInvoiceSource(current.invoiceSource, pending)))
+			)
+				throw new Error("Invalid pending invoice.");
 			let outbox = [
 				...current.outbox,
 				{
@@ -883,19 +1028,67 @@ export class JobStore {
 				if (progress < 0) break;
 				outbox = outbox.filter((_, index) => index !== progress);
 			}
-			return { ...current, seq, outbox, ...(state ? { state } : {}) };
+			return {
+				...current,
+				seq,
+				outbox,
+				...(state ? { state } : {}),
+				...(pendingInvoice ? { v: 2 as const, pendingInvoice } : {}),
+			};
+		});
+	}
+
+	/** Replaces a matching pending invoice with one sequenced outbox frame under the job lock. */
+	appendFinalInvoice(
+		placerId: string,
+		jobId: string,
+		pendingInvoice: PendingJobInvoice,
+		usage: JobInvoiceUsage,
+		resolvedAt: number,
+	): ExecutorJobRecord | undefined {
+		const valid = parseJobInvoiceUsage(usage);
+		if (!valid || !isNonNegativeSafeInteger(resolvedAt)) throw new Error("Invalid final invoice.");
+		return this.in.update(remoteRecordName(placerId, jobId), (current) => {
+			if (!current.pendingInvoice || !isDeepStrictEqual(current.pendingInvoice, pendingInvoice)) return undefined;
+			const seq = current.seq + 1;
+			const frame = {
+				t: "job.invoice" as const,
+				jobId,
+				seq,
+				outcomeDigest: pendingInvoice.outcomeDigest,
+				usage: valid,
+			};
+			const { pendingInvoice: _pending, ...rest } = current;
+			const next: ExecutorJobRecord = {
+				...rest,
+				v: 2,
+				seq,
+				invoiceRetainSince: resolvedAt,
+				outbox: [...current.outbox, { seq, frame }],
+			};
+			if (
+				!validInvoiceTransition(current, next, true) ||
+				!parseExecutorRecord(next as unknown as Record<string, unknown>, next)
+			)
+				throw new Error("Invalid final invoice transition.");
+			return next;
 		});
 	}
 
 	/**
-	 * Removes finished records older than the retention, so replay detection stays bounded. A placed record is removed once applied and past
-	 * retention, whether or not the executor has been acknowledged its outcome: an outcome that arrives later meets no record, and is
-	 * acknowledged without being kept (`JobTransport`), so the executor's outbox drains.
+	 * Removes resolved records after retention. An outstanding invoice keeps both sides' evidence until it is resolved;
+	 * an applied invoice starts a fresh retention window, as does an executor invoice appended to its outbox.
 	 */
 	prune(now: number, acknowledge: (references: readonly string[]) => void): void {
 		this.dropPlacedPass();
 		for (const [name, record] of this.out.scan().valid) {
-			if (record.appliedAt === undefined || now - record.appliedAt <= FINISHED_RETENTION_MS) continue;
+			if (
+				record.appliedAt === undefined ||
+				record.awaitingInvoice ||
+				(record.finalInvoice && record.invoiceAppliedAt === undefined) ||
+				now - Math.max(record.appliedAt, record.invoiceAppliedAt ?? 0) <= FINISHED_RETENTION_MS
+			)
+				continue;
 			const remove = () => this.out.remove(name, record);
 			if (record.routineScope) pruneRoutineJob(jobsDir(this.agentDir), record.routineScope, name, remove);
 			else remove();
@@ -906,8 +1099,9 @@ export class JobStore {
 			.filter(
 				(record) =>
 					record.state === "terminal" &&
+					!record.pendingInvoice &&
 					record.outbox.length === 0 &&
-					now - record.admittedAt > FINISHED_RETENTION_MS,
+					now - (record.invoiceRetainSince ?? record.admittedAt) > FINISHED_RETENTION_MS,
 			);
 		acknowledge(expired.map((record) => placedJobReference(record.placerId, record.jobId)));
 		for (const record of expired) this.in.remove(remoteRecordName(record.placerId, record.jobId), record);
@@ -978,7 +1172,7 @@ export function activeExecutorJobs(store: JobStore, now: number, holdMs: number)
 /** One executor snapshot supplies both startup cleanup and terminal acknowledgements. */
 export function finishedPlacedJobReferences(records: readonly ExecutorJobRecord[]): string[] {
 	return records.flatMap((record) =>
-		record.state === "terminal" ? [placedJobReference(record.placerId, record.jobId)] : [],
+		record.state === "terminal" && !record.pendingInvoice ? [placedJobReference(record.placerId, record.jobId)] : [],
 	);
 }
 
@@ -989,5 +1183,6 @@ export function finishedPlacedJobReferences(records: readonly ExecutorJobRecord[
 export function placedJobFinished(agentDir: string, reference: string): boolean {
 	const key = parsePlacedJobReference(reference);
 	if (!key) return false;
-	return new JobStore(agentDir).in.read(remoteRecordName(key.placerId, key.jobId))?.state === "terminal";
+	const record = new JobStore(agentDir).in.read(remoteRecordName(key.placerId, key.jobId));
+	return record?.state === "terminal" && !record.pendingInvoice;
 }

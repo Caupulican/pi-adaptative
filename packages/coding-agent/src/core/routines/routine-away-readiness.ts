@@ -3,6 +3,7 @@ import type { PersistentBotRecord } from "../delegation/persistent-bot-team-stor
 import type { RoutineAwayAutostart } from "../settings/settings-schema.ts";
 import { type AwayModelSource, awaySavedRoutineRefusal } from "./away-routine-admission.ts";
 import { type RoutineDefinitionView, routineEnded } from "./routine-contract.ts";
+import { isSessionPromptSchedule } from "./routine-save-origin.ts";
 
 export interface RoutineAwayHostFacts {
 	readonly daemon: "running" | "starting" | "stopped" | "unknown";
@@ -50,6 +51,8 @@ export function routineAwayReadiness(routine: RoutineDefinitionView, host: Routi
 }
 
 function blockedAway(routine: RoutineDefinitionView, host: RoutineAwayHostFacts): string | undefined {
+	if (isSessionPromptSchedule(routine.schedule))
+		return "Session prompt schedules run only while their parent session is open.";
 	if (!host.enabled) return "Unattended execution is off in the owner's settings.";
 	if (routine.target.kind === "team") return "A root session dispatches group schedules.";
 	if (routine.target.kind !== "bot" && host.bot?.profileId)

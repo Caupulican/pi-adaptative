@@ -5,6 +5,7 @@ import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { appendGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
+import { ObjectiveExecutionInterruptedError } from "../../../../src/core/objective-execution/current-objective-execution.ts";
 import { createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { verifyGoalCancellation } from "./journey-2-goal-cancellation.ts";
@@ -15,6 +16,7 @@ import { verifyToolHandoffOwnership } from "./journey-2-tool-handoff-ownership.t
 
 /** Extend journey 2's goal orchestration across a late route judgment and a real goal replacement. */
 export async function verifyGoalReplacementDuringRoute(world: HarnessWorld): Promise<void> {
+	await verifyStaleRecoveryDuringPreflight(world);
 	for (const directReplacement of [false, true]) await verifyReplacementVariant(world, directReplacement);
 	await verifyReplacementVariant(world, true, true);
 	await verifyGoalRetrievalReplacement(world);
@@ -22,6 +24,76 @@ export async function verifyGoalReplacementDuringRoute(world: HarnessWorld): Pro
 	await verifyGoalCancellation(world);
 	await verifyToolHandoffOwnership(world);
 	await verifyOwnerGoalIntent(world);
+}
+
+/** The prompt adapter must check a recovery after hooks, before taking staged messages or starting the agent. */
+async function verifyStaleRecoveryDuringPreflight(world: HarnessWorld): Promise<void> {
+	const label = "goal-stale-recovery-preflight";
+	const reached = createBarrier();
+	const release = createBarrier();
+	let hold = true;
+	let current = true;
+	let admitted = false;
+	const { session } = await world.createRootSession("root", {
+		agentDir: `${world.agentDir}-${label}`,
+		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		extensionFactories: [
+			(pi) => {
+				pi.on("before_agent_start", async () => {
+					if (!hold) return;
+					hold = false;
+					reached.release();
+					await release.promise;
+				});
+			},
+		],
+	});
+	await session.bindExtensions({
+		uiContext: world.humanInput.ui,
+		onError: (error) => {
+			throw error.error;
+		},
+	});
+	const pending = `${label}: staged next-turn context`;
+	let stale: Promise<void> | undefined;
+	try {
+		await session.sendCustomMessage(
+			{ customType: "recovery-preflight-context", content: pending, display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		const before = world.provider.requests.length;
+		world.systemOne.enterPhase(label, NEUTRAL_TURN);
+		stale = session.prompt("Continue active goal.", {
+			internalContextType: "goal_continuation_trigger",
+			autoContinueGoal: false,
+			assertGoalExecutionCurrent: () => {
+				if (!current) throw new ObjectiveExecutionInterruptedError("continuation_changed");
+			},
+			onGoalExecutionStart: () => {
+				admitted = true;
+			},
+		});
+		await withDeadline(world.trace, `${label}: preflight reached`, reached.promise);
+		current = false;
+		release.release();
+		await expect(withDeadline(world.trace, `${label}: stale submission`, stale)).rejects.toMatchObject({
+			reason: "continuation_changed",
+		});
+		expect(admitted).toBe(false);
+		expect(world.provider.requests).toHaveLength(before);
+
+		world.systemOne.enterPhase(`${label}-next`, FIRST_TURN);
+		world.provider.enqueue("root", text(`${label}-next`, "The next turn received its context."));
+		await withDeadline(world.trace, `${label}: next turn`, session.prompt("Continue with the retained context."));
+		await withDeadline(world.trace, `${label}: foreground idle`, session.waitForForegroundIdle());
+		const request = world.provider.requests[before];
+		expect(request).toBeDefined();
+		expect(JSON.stringify(request?.context.messages).split(pending).length - 1).toBe(1);
+	} finally {
+		release.release();
+		if (stale) await stale.catch(() => {});
+		expect(await world.disposeSessionInBody(session)).toBeUndefined();
+	}
 }
 
 async function verifyReplacementVariant(

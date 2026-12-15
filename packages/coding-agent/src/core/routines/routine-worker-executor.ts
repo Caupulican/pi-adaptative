@@ -5,6 +5,7 @@ import { workerAgentMessageId } from "../delegation/worker-agent-control.ts";
 import { projectWorkerAttemptLaneRecord } from "../delegation/worker-lane-projection.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
+import { recordedAttemptMeteredCostUsd } from "../orchestration/attempt-usage.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import {
 	type AttemptRuntimeState,
@@ -123,7 +124,11 @@ export class RoutineWorkerExecutor {
 			for (const attemptId of this.notificationAttemptIds(request)) {
 				const attempt = snapshot.attempts[attemptId];
 				if (!attempt?.usageAccounting || NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return undefined;
-				if (this.deps.isMeteredAttempt(attempt)) costUsd += attempt.usageAccounting.total.costUsd;
+				costUsd += recordedAttemptMeteredCostUsd(
+					attempt,
+					this.deps.isMeteredAttempt(attempt),
+					snapshot.checkpoints,
+				);
 			}
 			return costUsd;
 		} catch {

@@ -55,7 +55,7 @@ import { assertObjectiveRouteOwner } from "./dispatch-request-fields.ts";
 import type { OrchestrationEventStore } from "./event-store.ts";
 import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { type GoalObjectiveSource, goalObjectiveReconciliationEvent } from "./goal-objective-reconciliation.ts";
-import { linkedTurnRole } from "./linked-placement.ts";
+import { linkedInvoiceOwner } from "./linked-placement.ts";
 import { ModelTransferRuntime } from "./model-transfer-runtime.ts";
 import { approvalNotificationId } from "./notification-eviction.ts";
 import { assertEvidenceCriteriaRetained } from "./objective-criteria.ts";
@@ -488,7 +488,7 @@ export class DurableTaskRuntime {
 				}),
 			},
 			undefined,
-			() => assertWorkerReceiptAdmission(dispatch.receiptOrigin),
+			() => assertWorkerReceiptAdmission(dispatch.receiptOrigin, { taskId, attemptId }),
 		);
 		return structuredClone(this.state.attempts[attemptId]!);
 	}
@@ -698,7 +698,7 @@ export class DurableTaskRuntime {
 		const reported = usageFromPayload(usage, "usage report");
 		const event = attemptUsageRecordedEvent(attempt.usageAccounting, handle.attemptId, identity, reported, {
 			...options,
-			...(linkedTurnRole(attempt.dispatch) ? { receiptOwner: "managed-worker" as const } : {}),
+			...(linkedInvoiceOwner(attempt.dispatch) ? { receiptOwner: "managed-worker" as const } : {}),
 		});
 		if (event) this.commit(event, lockOptions);
 		return structuredClone(this.state.attempts[handle.attemptId]!.usageAccounting!.total);
@@ -1341,9 +1341,9 @@ export class DurableTaskRuntime {
 			expectedLastOrdinal: this.state.lastOrdinal,
 			validateBeforeCommit: (candidate) => {
 				if (candidate.ordinal > this.state.lastOrdinal) {
-					assertAdmission?.(candidate.occurredAt);
 					admittedProjection = applyOrchestrationEvent(this.state, candidate, "admission");
 					assertWorkTreeCapacity(this.state, admittedProjection, this.treeCeiling, candidate);
+					assertAdmission?.(candidate.occurredAt);
 				}
 			},
 			...(lockOptions ? { lockOptions } : {}),

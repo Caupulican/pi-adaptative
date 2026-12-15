@@ -36,10 +36,11 @@ export function botUserText(message: { content: string | readonly { type: string
 export function botChatOperatorText(
 	message: { content: string | readonly { type: string; text?: string }[] },
 	control: WorkerControlRecord | undefined,
+	group = false,
 ): string {
 	if (control?.body && typeof message.content === "string") {
 		const words = message.content.slice(control.body.from, control.body.to);
-		return (control.k === "task" ? withoutBotMemoryBlock(words) : words).trim();
+		return (control.k === "task" || group ? withoutBotMemoryBlock(words) : words).trim();
 	}
 	return operatorTextOf(botUserText(message));
 }

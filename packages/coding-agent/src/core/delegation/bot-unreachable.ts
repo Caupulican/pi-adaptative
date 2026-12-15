@@ -21,7 +21,20 @@ export class BotUnreachableError extends Error {
 }
 
 /** Refuses a send from anyone but the owner to `record`, the bot `agentId` names: one that does not exist or is retired. */
-export function assertBotReachable(agentId: string, record: { readonly retired?: boolean } | undefined): void {
+export function assertBotReachable<T extends { readonly retired?: boolean }>(
+	agentId: string,
+	record: T | undefined,
+): asserts record is T {
 	if (record === undefined) throw new BotUnreachableError(agentId, "missing");
 	if (record.retired === true) throw new BotUnreachableError(agentId, "retired");
+}
+
+/** A linked peer has only a private conversation, with no isolated group history. */
+export function requireLocalGroupBot<T extends { readonly retired?: boolean; readonly remote?: boolean }>(
+	agentId: string,
+	record: T | undefined,
+): T {
+	assertBotReachable(agentId, record);
+	if (record.remote) throw new Error("A linked machine cannot join a local group conversation.");
+	return record;
 }

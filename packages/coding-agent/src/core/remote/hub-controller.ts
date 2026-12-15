@@ -19,12 +19,9 @@ import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { hostTransitionsFile } from "../agent-paths.ts";
+import { RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
 import type { ManagedLaneView } from "../delegation/managed-lane-views.ts";
-import {
-	type BotTeamChange,
-	type PersistentBotTeamStore,
-	RESERVED_BOT_CREATOR_IDS,
-} from "../delegation/persistent-bot-team-store.ts";
+import type { BotTeamChange, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import {
 	isFileLockContentionError,

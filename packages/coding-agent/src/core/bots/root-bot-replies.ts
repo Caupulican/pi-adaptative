@@ -220,12 +220,22 @@ function deliveryOf(deliveryId: string, message: ParentInputDelivery["message"],
  * The reply's parent input: its id is the reply's, so a delivery after a restart is the same input. A worker's reply comes
  * to the session only when that worker has ended, said before the reply.
  */
-function replyInput(entry: InboxEntry, envelope: ReplyEnvelope, origin: WorkerReceiptOrigin): ParentInputDelivery {
+function replyInput(
+	entry: InboxEntry,
+	envelope: ReplyEnvelope,
+	origin: WorkerReceiptOrigin,
+	route?: { closedGoal: string } | { goalUnknown: true },
+): ParentInputDelivery {
 	const { agentId, hop, thirdParty, worker } = envelope;
+	const closedGoal = route && "closedGoal" in route ? route.closedGoal : undefined;
 	const lead =
-		worker === undefined
-			? ""
-			: `Your worker ${worker} has ended, so this reply to the mail it sent comes to you.\n\n`;
+		closedGoal !== undefined
+			? `The goal ${closedGoal} has ended, so this reply to mail sent by worker ${worker} comes to you.\n\n`
+			: route && "goalUnknown" in route
+				? `The goal of the mail sent by worker ${worker} cannot be determined, so its reply comes to you.\n\n`
+				: worker === undefined
+					? ""
+					: `Your worker ${worker} has ended, so this reply to the mail it sent comes to you.\n\n`;
 	const wordsFrom = envelope.wordsFrom === undefined ? undefined : lead.length + envelope.wordsFrom;
 	return deliveryOf(
 		entry.id,
@@ -239,6 +249,7 @@ function replyInput(entry: InboxEntry, envelope: ReplyEnvelope, origin: WorkerRe
 					replyId: entry.id,
 					hop,
 					...(worker !== undefined ? { worker } : {}),
+					...(closedGoal !== undefined ? { objectiveId: closedGoal } : {}),
 					...(wordsFrom !== undefined ? { wordsFrom } : {}),
 				},
 				...(thirdParty ? { thirdParty: true } : {}),
@@ -282,7 +293,7 @@ export interface RootBotReplyPorts {
 	 * Hands a reply to the session's worker `runtime`: "taken" once its mailbox holds it (a reply taken before included),
 	 * "ended" when that worker no longer takes messages; throws when it cannot take it yet.
 	 */
-	toWorker(runtime: string, reply: WorkerBotReply): "taken" | "ended";
+	toWorker(runtime: string, reply: WorkerBotReply): "taken" | "ended" | { closedGoal: string } | { goalUnknown: true };
 	/**
 	 * The worker's mail `replyId` answers no longer holds its goal open (`LeaderController.mailEnded`): its reply was
 	 * handed on (its spend counted to the goal), or expired unread.
@@ -387,7 +398,8 @@ export class RootBotReplies {
 			for (const entry of this.read(inbox, () => inbox.pending(recipient))) {
 				const envelope = replyEnvelope(entry);
 				if (!envelope) continue;
-				if (!(await this.handOn(entry, envelope))) {
+				// A parent receipt wins even if the original goal's mail was pruned after the hand-on.
+				if (!this.ports.hasDelivered(entry.id) && !(await this.handOn(entry, envelope))) {
 					done = false;
 					continue;
 				}
@@ -420,10 +432,13 @@ export class RootBotReplies {
 	/** Whether the reply reached its asker: a worker's mailbox, else (the orchestrator's ask, an ended worker) the conversation. */
 	private async handOn(entry: InboxEntry, envelope: ReplyEnvelope): Promise<boolean> {
 		const { worker, agentId, thirdParty } = envelope;
+		let route: { closedGoal: string } | { goalUnknown: true } | undefined;
 		if (worker !== undefined) {
 			try {
 				const reply = { replyId: entry.id, agentId, text: entry.body, thirdParty, hop: envelope.hop };
-				if (this.ports.toWorker(worker, reply) === "taken") return true;
+				const result = this.ports.toWorker(worker, reply);
+				if (result === "taken") return true;
+				if (typeof result === "object") route = result;
 			} catch (error) {
 				harnessLog.warn("bots", "a bot's reply could not reach the worker that mailed it yet", () => ({
 					replyId: entry.id,
@@ -432,7 +447,7 @@ export class RootBotReplies {
 				return false;
 			}
 		}
-		return this.deliverOnce(replyInput(entry, envelope, this.ports.origin()));
+		return this.deliverOnce(replyInput(entry, envelope, this.ports.origin(), route));
 	}
 
 	/** Whether the conversation holds the input now; a failed delivery is tried again by a later pass. */

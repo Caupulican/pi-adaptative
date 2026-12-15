@@ -394,7 +394,7 @@ export type ResolvedProactivitySettings = Required<
 
 /** Routines of a session nobody has open, run by the background daemon (away). */
 export interface RoutineAwaySettings {
-	enabled?: boolean; // default: true — a due routine of a session that is not open runs away; false leaves it for the session's next open
+	enabled?: boolean; // Eligible workers can run while the parent is closed. Session prompts always need an open parent.
 	maxUsdPerRun?: number; // default: 0.25 — spend bound of one run away
 	maxUsdPerDay?: number; // default: 1.00 — spend of runs away over any rolling 24 h across the agent dir; a due run past it waits for its session
 	maxParentHosts?: number; // default: 4 — sessions the daemon runs routines for at once
@@ -411,8 +411,8 @@ export type RoutineAwayAutostart = "off" | "notify" | "on";
 export type ResolvedRoutineAwaySettings = Required<Omit<RoutineAwaySettings, "autostart">>;
 
 export interface RoutinesSettings {
-	automaticIntake?: boolean; // default: true — after an owner turn settles, explicit recurring, scheduled or conditional requests in the owner's own words become read-only routines; false leaves routine creation to the routine tool
-	maxResultWakesPerDay?: number; // default: 10 — routine results that start a parent turn in any rolling 24 h across the sessions stored together; later results ride with the owner's next turn (0 never starts one)
+	automaticIntake?: boolean; // default: true — after an owner turn settles, explicit recurring clock requests wake the open session. One-time and conditional requests use read-only workers. False leaves creation to the routine tool
+	maxResultWakesPerDay?: number; // Default 10 result turns per rolling day across sessions stored together. Excludes scheduled session prompts.
 	away?: RoutineAwaySettings; // Routines of sessions that are not open, run away by the daemon (on by default)
 }
 

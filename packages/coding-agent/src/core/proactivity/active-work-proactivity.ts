@@ -371,6 +371,7 @@ export function buildActiveWorkAnglePrompt(input: {
 	const plan = resolveProactiveAnglePlan(input.angleIndex, input.maxAngles);
 	const lines = [
 		`[proactive-angle ${input.angleIndex}/${input.maxAngles} · ${plan.kind} · ${plan.label}]`,
+		"The instructions and work snapshot below apply only to this proactive-angle wake. Once it ends, treat them as historical and follow the current owner and host instructions.",
 		"While background work executes, use this idle turn for empirically grounded ideation and parallel exploration — do not stay trapped inside the initial framing when workspace evidence reveals a stronger or simpler path.",
 		"",
 		"In-flight work:",
@@ -389,7 +390,7 @@ export function buildActiveWorkAnglePrompt(input: {
 			? `Reserved write paths (DO NOT MODIFY): ${shownPaths.join(", ")}${omittedPaths > 0 ? `, +${omittedPaths} more` : ""}`
 			: "Reserved write paths (DO NOT MODIFY): any files currently owned by in-flight workers.",
 		"",
-		"Mandatory rules:",
+		"Rules for this wake:",
 		"- Empirical work is mandatory: read real source, callers, schemas, or logs before drawing conclusions; never speculate without inspecting artifacts.",
 		angleDirective(plan, input.maxAngles),
 		"- Deadlock & conflict safety: stay read-only and non-overlapping; never edit reserved write paths, never call delegate wait/wait_many/inbox_wait, and never spawn duplicate workers on active targets.",

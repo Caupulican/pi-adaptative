@@ -1,8 +1,10 @@
 import type { Container, EditorComponent, EditorTextRange, TUI } from "@caupulican/pi-tui";
 import { isChatBot } from "../../core/bots/bot-roster.ts";
 import type { AwayChannelStatus } from "../../core/channels/away-channels.ts";
+import type { BotExecutionRoute } from "../../core/delegation/bot-creation.ts";
 import { type BotDaemonLaunchResult, describeBotDaemonLaunch } from "../../core/delegation/bot-daemon-launch.ts";
 import { type BotDaemonStopResult, describeBotDaemonStop } from "../../core/delegation/bot-daemon-stop.ts";
+import { teamIncarnation } from "../../core/delegation/bot-group-room.ts";
 import { displayNameFor } from "../../core/delegation/bot-naming.ts";
 import type { BotOperatorMessageDispatchResult } from "../../core/delegation/bot-operator-message-options.ts";
 import {
@@ -22,7 +24,6 @@ import {
 	parseDirectChatAddress,
 	parseDurationIntervalMs,
 	type TeamOperatorMessageDispatchResult,
-	teamIncarnation,
 	type UpsertPersistentBotInput,
 	type UpsertPersistentTeamInput,
 } from "../../core/delegation/persistent-bot-team-store.ts";
@@ -40,7 +41,7 @@ import { theme } from "../../presentation/theme-model.ts";
 import { describeBotDaemonStatusLines } from "./bot-daemon-status.ts";
 import { currentActivity, TargetChatViewRegistry } from "./bot-team-chat-target-view.ts";
 import { formatBotList, formatBotSend, formatRoutineList, formatTeamList, formatTeamSend } from "./bot-team-lines.ts";
-import { chatRoutine, routineScheduleLabel } from "./chat-routines.ts";
+import { chatRoutine, parseBotSchedule, routineScheduleLabel } from "./chat-routines.ts";
 import { type ChatBadgeSource, formatActiveChatTargetBadge, targetKey } from "./chat-target-badge.ts";
 import { botDisplayText, botStateGlyph, REMOTE_MARK } from "./components/bot-state-mark.ts";
 import { editorWords } from "./components/custom-editor.ts";
@@ -52,6 +53,7 @@ import { runRemoteCommand } from "./remote-commands.ts";
 
 export interface BotTeamChatSessionPort extends ChatBadgeSource {
 	getPersistentTeam(teamId: string): PersistentTeamRecord | undefined;
+	createPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord;
 	upsertPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord;
 	retirePersistentBot(agentId: string): { retired: boolean; detail: string };
 	stopPersistentBot(agentId: string): { stopped: boolean; detail: string };
@@ -79,6 +81,7 @@ export interface BotTeamChatSessionPort extends ChatBadgeSource {
 	/** The session's background lanes: the always-on service of its agent directory and its channels served away. */
 	readonly backgroundLanes: {
 		readonly chatTargetCount: number;
+		botExecutionRoute?(bot: PersistentBotRecord): BotExecutionRoute;
 		readonly botChat?: { viewBotChatMessages(agentId: string): readonly AgentMessage[] };
 		captureBotScheduleOrigin(): { receiptOrigin: WorkerReceiptOrigin; botProjectCwd: string };
 		routineAwayReader?(): (routine: RoutineDefinitionView) => string;
@@ -466,7 +469,12 @@ export class BotTeamChatController {
 					return this.host.showStatus(formatTeamList([]));
 				case "list":
 					return this.host.showStatus(
-						bot ? formatBotList(port.listPersistentBots()) : formatTeamList(port.listPersistentTeams()),
+						bot
+							? formatBotList(port.listPersistentBots(), (id) => {
+									const record = port.getBotTeamStore?.().getBot(id);
+									return record && port.backgroundLanes?.botExecutionRoute?.(record);
+								})
+							: formatTeamList(port.listPersistentTeams()),
 					);
 				case "create":
 				case "new":
@@ -519,6 +527,10 @@ export class BotTeamChatController {
 			switch (sub) {
 				case "spawn":
 					return await this.createBot(rest, port);
+				case "model":
+					return this.setBotModel(rest, port);
+				case "write":
+					return this.setBotWrite(rest, port);
 				case "soul":
 					return await this.editBotSoul(rest, port);
 				case "lead":
@@ -747,7 +759,7 @@ export class BotTeamChatController {
 		const hasModel = isModelReference(maybeModel, port.modelRegistry.getAll());
 		const modelSpec = port.resolveModelSpec(hasModel ? maybeModel : undefined);
 		const soul = (hasModel ? afterModel : afterId).trim();
-		const bot = port.upsertPersistentBot({
+		const bot = port.createPersistentBot({
 			agentId,
 			displayName: displayNameFor(agentId),
 			provider: modelSpec.provider,
@@ -801,7 +813,30 @@ export class BotTeamChatController {
 		);
 	}
 
-	/** `/bot soul <id>`: edit the bot's soul in a panel and store it through the same write path as `/bot new`. */
+	private setBotModel(rest: string, port: BotTeamChatSessionPort): void {
+		const [id, rawModel] = splitHead(rest);
+		const bot = this.namedPersistentBot(id, "/bot model <id> <provider/model>", port);
+		if (!bot) return;
+		const model = rawModel.trim();
+		if (!model || /\s/.test(model))
+			return void this.host.showWarning(interfaceText().botTeam.usage("/bot model <id> <provider/model>"));
+		const spec = port.resolveModelSpec(model);
+		const saved = port.upsertPersistentBot({ agentId: bot.agentId, ...spec });
+		this.host.showStatus(interfaceText().botTeam.botModelChanged(saved.agentId, saved.provider, saved.modelId));
+	}
+
+	private setBotWrite(rest: string, port: BotTeamChatSessionPort): void {
+		const [id, rawMode] = splitHead(rest);
+		const bot = this.namedPersistentBot(id, "/bot write <id> on|off", port);
+		if (!bot) return;
+		const mode = rawMode.trim();
+		if (mode !== "on" && mode !== "off")
+			return void this.host.showWarning(interfaceText().botTeam.usage("/bot write <id> on|off"));
+		port.upsertPersistentBot({ agentId: bot.agentId, canWrite: mode === "on" });
+		this.host.showStatus(interfaceText().botTeam.botWriteChanged(bot.agentId, mode === "on"));
+	}
+
+	/** `/bot soul <id>`: edit the bot's standing instructions in a panel. */
 	private async editBotSoul(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const bot = this.namedPersistentBot(rest, "/bot soul <id>", port);
 		if (!bot) return;
@@ -819,23 +854,11 @@ export class BotTeamChatController {
 		);
 	}
 
-	private ensureBots(ids: readonly string[], port: BotTeamChatSessionPort): string[] {
-		const memberAgentIds = normalizedMemberIds(ids);
-		if (!memberAgentIds.length) return memberAgentIds;
-		const missing = new Set(memberAgentIds);
-		for (const bot of port.listPersistentBots()) missing.delete(bot.agentId);
-		if (missing.size) {
-			const { provider, modelId, thinkingLevel } = port.resolveModelSpec();
-			for (const agentId of missing) port.upsertPersistentBot({ agentId, provider, modelId, thinkingLevel });
-		}
-		return memberAgentIds;
-	}
-
 	private async createTeam(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const [rawId, afterId] = splitHead(rest);
 		const teamId = normalizeBotOrTeamId(rawId, "teamId");
 		const [rawMembers, description] = splitHead(afterId);
-		const memberAgentIds = this.ensureBots(rawMembers.split(","), port);
+		const memberAgentIds = normalizedMemberIds(rawMembers.split(","));
 		const team = port.upsertPersistentTeam({
 			teamId,
 			description: description.trim().length > 0 ? description.trim() : undefined,
@@ -848,7 +871,7 @@ export class BotTeamChatController {
 	private async setTeamMembersFromCommand(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const [rawId, rawMembers] = splitHead(rest);
 		const teamId = normalizeBotOrTeamId(rawId, "teamId");
-		const memberAgentIds = this.ensureBots(rawMembers.split(","), port);
+		const memberAgentIds = normalizedMemberIds(rawMembers.split(","));
 		const team = port.setPersistentTeamMembers(teamId, memberAgentIds);
 		if (this.activeTarget.kind === "team" && this.activeTarget.teamId === team.teamId) {
 			await this.refreshActiveChatView();
@@ -937,10 +960,9 @@ export class BotTeamChatController {
 			const routines = store
 				.listRoutines()
 				.filter((r) => (kind === "team" ? r.target.kind === "team" : r.target.kind !== "session"));
-			const latest = store.latestBotOccurrenceIds();
 			this.host.showStatus(
 				formatRoutineList(routines, port.backgroundLanes?.routineAwayReader?.(), (routine) =>
-					routineJobStatusLines(store, routine, latest),
+					routineJobStatusLines(store, routine),
 				),
 			);
 			return;
@@ -976,22 +998,48 @@ export class BotTeamChatController {
 		if (sub === "add" || sub === "set") {
 			const [rawRoutineId, afterRoutineId] = splitHead(subRest);
 			const [rawTargetId, afterTargetId] = splitHead(afterRoutineId);
-			const [rawInterval, prompt] = splitHead(afterTargetId);
-			if (!rawRoutineId || !rawTargetId || !rawInterval || !prompt.trim()) {
+			const [rawInterval, remaining] = splitHead(afterTargetId);
+			if (!rawRoutineId || !rawTargetId || !rawInterval || !remaining.trim()) {
 				this.host.showWarning(interfaceText().botTeam.scheduleUsage(kind, kind));
 				return;
 			}
-			const intervalMs = parseDurationIntervalMs(rawInterval);
-			const existing = chatRoutine(store, normalizeBotOrTeamId(rawRoutineId, "routineId"));
+			const { schedule: clock, prompt } =
+				kind === "bot"
+					? parseBotSchedule(rawInterval, remaining)
+					: {
+							schedule: { kind: "interval" as const, intervalMs: parseDurationIntervalMs(rawInterval) },
+							prompt: remaining,
+						};
+			const routineId = normalizeBotOrTeamId(rawRoutineId, "routineId");
+			const targetId = normalizeBotOrTeamId(rawTargetId, kind === "bot" ? "agentId" : "teamId");
+			const existing = chatRoutine(store, routineId);
+			if (sub === "add" && existing)
+				return void this.host.showWarning(interfaceText().botTeam.routineAlreadyExists(routineId));
+			if (sub === "set" && !existing)
+				return void this.host.showWarning(interfaceText().botTeam.routineNotFound(routineId));
+			if (
+				existing &&
+				(existing.target.kind !== kind ||
+					(existing.target.kind === "bot"
+						? existing.target.agentId
+						: existing.target.kind === "team"
+							? existing.target.teamId
+							: undefined) !== targetId)
+			)
+				return void this.host.showWarning(interfaceText().botTeam.routineTargetUnchanged(routineId));
 			const schedule = {
-				...(existing ? { expectedRevision: existing.revision } : { createOnly: true as const }),
-				routineId: rawRoutineId,
-				schedule: { kind: "interval" as const, intervalMs },
+				...(sub === "add" ? { createOnly: true as const } : { expectedRevision: existing!.revision }),
+				routineId,
+				schedule: clock,
 				prompt,
 			};
 			if (kind === "bot") {
-				const agentId = normalizeBotOrTeamId(rawTargetId, "agentId");
-				this.ensureBots([agentId], port);
+				const agentId = targetId;
+				const bot = store.getBot(agentId);
+				if (!bot || bot.retired) {
+					this.host.showWarning(interfaceText().botTeam.botNotFound(agentId));
+					return;
+				}
 				if (!port.backgroundLanes) throw new Error("Save the bot schedule from its project session.");
 				const routine = store.upsertRoutine({
 					...schedule,
@@ -1007,7 +1055,7 @@ export class BotTeamChatController {
 					`${saved}\n${formatRoutineList([routine], port.backgroundLanes?.routineAwayReader?.())}`,
 				);
 			} else {
-				const teamId = normalizeBotOrTeamId(rawTargetId, "teamId");
+				const teamId = targetId;
 				if (!port.getPersistentTeam(teamId)) {
 					this.host.showWarning(interfaceText().botTeam.teamNotFoundSchedule(teamId));
 					return;
@@ -1025,7 +1073,7 @@ export class BotTeamChatController {
 		}
 		this.host.showWarning(
 			interfaceText().botTeam.usage(
-				`/${kind} schedule [list | add <routineId> <${kind}Id> <interval> <prompt...> | rm <routineId>${kind === "bot" ? " | run [routineId]" : ""}]`,
+				`/${kind} schedule [list | add|set <routineId> <${kind}Id> <interval> <prompt...> | rm <routineId>${kind === "bot" ? " | run [routineId]" : ""}]`,
 			),
 		);
 	}

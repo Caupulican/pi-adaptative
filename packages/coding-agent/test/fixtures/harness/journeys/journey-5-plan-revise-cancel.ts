@@ -35,6 +35,7 @@ export async function runJourney5PlanReviseCancelPhase(world: HarnessWorld, sess
 	// Never released: every reader is still waiting on its model when the plan drops or stops it.
 	const hold = createBarrier();
 	let cancelText = "";
+	let startText = "";
 	const mark = world.provider.reached.length;
 	for (const nodeId of READERS) {
 		enqueueStepWorker(
@@ -72,12 +73,16 @@ export async function runJourney5PlanReviseCancelPhase(world: HarnessWorld, sess
 				],
 			},
 			"PLAN_STARTED",
-			() => started.release(),
+			(text) => {
+				startText = text;
+				started.release();
+			},
 		),
 	);
 	world.systemOne.enterPhase("j5-revise-start", PLAN_CALL_JUDGMENTS);
 	await withDeadline(trace, "J5 revise: the start turn", session.prompt("Read three settings and list them."));
 	await withDeadline(trace, "J5 revise: the plan started", started.promise);
+	expect(startText).toContain("Continue independent work, or end the turn if none remains");
 	await withDeadline(
 		trace,
 		"J5 revise: three steps in flight",
@@ -169,9 +174,12 @@ export async function runJourney5PlanReviseCancelPhase(world: HarnessWorld, sess
 	expect(closedView.counts).toMatchObject({ settled: 3, accepted: 0, running: 0 });
 	expect(planInspectionText([closedView])).toContain("0 of 3 done");
 	expect(cancelText).toContain("0 running, 0 waiting, 0 held, 0 of 3 done.");
+	expect(cancelText).not.toContain("the plan wakes you");
 	expect(
 		{
-			told: cancelText.includes("The plan is cancelled; its running steps are stopped."),
+			told: cancelText.includes(
+				"The plan is cancelled. Cancellation was requested for its running steps; their terminal results confirm when they stop.",
+			),
 			closed: afterCancel.closed && { status: afterCancel.closed.status, reason: afterCancel.closed.reason },
 			listed: afterCancel.nodes.listing?.join !== undefined,
 			ends: ends(released),

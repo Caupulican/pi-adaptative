@@ -36,7 +36,7 @@ export const COMMANDS = {
 	task: "Manage native session task steps (/task to list; /task add <text>)",
 	steps: "Alias for /task",
 	chat: "Switch live chat view between Brain (root), a persistent bot, or a team (/chat [root|<bot>|team:<id>])",
-	bot: "Manage and message persistent bots directly (/bot [list|new <id> [--write] [model] [soul]|soul <id>|open <id>|msg <id> <text>|stop <id>|retire <id>])",
+	bot: "Manage and message persistent bots (/bot [list|new <id> [--write] [model] [soul]|model <id> <model>|write <id> on|off|soul <id>|open <id>|msg <id> <text>|stop <id>|retire <id>])",
 	lead: "See the goals handed to leaders, and cancel, pause or resume one (/lead [list|show <leader>|cancel <leader>|pause <leader>|resume <leader>])",
 	remote: "Pair another machine with /remote pair <name> <host:port>. The joining machine appears as a remote bot.",
 	bots: "Open live Bot & Team chat switcher (/bots or /bot)",

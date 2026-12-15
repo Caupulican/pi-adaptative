@@ -6,14 +6,17 @@
  * reach its own bots. The coordinator supplies the roster, the worker runtime and the leaders through its host port.
  */
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import { RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
 import { withBotMemoryBlock } from "./bot-chat-text.ts";
 import { type BotCreationRequest, type BotToolPort, type CreatedBotView, MAX_BOTS_PER_LEADER } from "./bot-creation.ts";
+import { ownerBotCreationGuard } from "./bot-creation-owner-guard.ts";
 import type { BotMessageDirectory, BotOwnedStartOutcome } from "./bot-message-contract.ts";
 import { createBotMessageDirectory, createSessionScopedBotMessageDirectory } from "./bot-message-directory.ts";
-import { displayNameFor, suggestBotId } from "./bot-naming.ts";
+import { botIdForDisplayName, displayNameFor, suggestBotId } from "./bot-naming.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { leaderOwnedBotRuntimeId } from "./bot-runtime-id.ts";
 import { botWorkerStart } from "./bot-worker-start.ts";
@@ -24,7 +27,6 @@ import {
 	normalizeBotSoul,
 	type PersistentBotRecord,
 	type PersistentBotTeamStore,
-	RESERVED_BOT_CREATOR_IDS,
 	type UpsertPersistentBotInput,
 } from "./persistent-bot-team-store.ts";
 import type {
@@ -83,14 +85,17 @@ export interface BotLifecycleHost {
 export class BotLifecycleController {
 	private readonly deps: Pick<
 		BackgroundLaneControllerDeps,
-		"getSessionManager" | "standing" | "isDisposed" | "getSettingsManager"
+		"getSessionManager" | "getOwnerEvidence" | "getModel" | "standing" | "isDisposed" | "getSettingsManager"
 	>;
 	private readonly botBindings: BotRuntimeBindings;
 	private readonly host: BotLifecycleHost;
 	private readonly ownedBotStarts = new Map<string, Promise<unknown>>();
 
 	constructor(
-		deps: Pick<BackgroundLaneControllerDeps, "getSessionManager" | "standing" | "isDisposed" | "getSettingsManager">,
+		deps: Pick<
+			BackgroundLaneControllerDeps,
+			"getSessionManager" | "getOwnerEvidence" | "getModel" | "standing" | "isDisposed" | "getSettingsManager"
+		>,
 		botBindings: BotRuntimeBindings,
 		host: BotLifecycleHost,
 	) {
@@ -236,6 +241,15 @@ export class BotLifecycleController {
 		return agents.filter((agent) => runtimes.has(agent.agentId));
 	}
 
+	/** Explicit owner creation must never replace an existing, including retired, bot. */
+	createPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
+		const agentId = normalizeBotOrTeamId(input.agentId, "agentId");
+		this.host.assertBotDispatchIdle(agentId);
+		const saved = this.host.getBotTeamStore().createBotIfAbsent({ ...input, agentId, createdBy: "owner" });
+		this.host.botSessions.recordChanged(saved);
+		return saved;
+	}
+
 	upsertPersistentBot(rawInput: UpsertPersistentBotInput): PersistentBotRecord {
 		const store = this.host.getBotTeamStore();
 		const agentId = normalizeBotOrTeamId(rawInput.agentId, "agentId");
@@ -244,6 +258,10 @@ export class BotLifecycleController {
 		this.host.assertBotDispatchIdle(agentId);
 		store.reload();
 		const existing = store.getBot(agentId);
+		if (input.leader === true && existing?.createdBy !== undefined && existing.createdBy !== "owner")
+			throw new Error(
+				`Bot ${agentId} is owned by ${existing.createdBy}; it cannot be promoted to an owner-appointed leader. Create a separate standing leader instead.`,
+			);
 		if (existing?.remote && input.canWrite) throw new Error("A linked bot works read-only on its own machine.");
 		const bindingFields = [
 			"provider",
@@ -296,7 +314,7 @@ export class BotLifecycleController {
 	 */
 	botToolLifecycle(): Pick<BotToolPort, "create" | "retire"> {
 		return {
-			create: (request, forLeader) => this.createBot(request, forLeader),
+			create: (request, forLeader, invocationId) => this.createBot(request, forLeader, invocationId),
 			retire: (agentId) => this.retire(agentId, englishText().botTeam),
 		};
 	}
@@ -306,25 +324,57 @@ export class BotLifecycleController {
 	 * it). The record names the leader as creator, so the leader's send starts it under the leader's goal; it writes only
 	 * when the leader can, and counts toward the bots the leader keeps.
 	 */
-	private createBot(request: BotCreationRequest, forLeader: string | undefined): CreatedBotView {
+	private createBot(request: BotCreationRequest, forLeader: string | undefined, invocationId: string): CreatedBotView {
+		if (!this.deps.standing.managesBots) throw new Error("Only the orchestrator creates bots.");
+		if (forLeader !== undefined && request.leader === true)
+			throw new Error("Only the owner appoints standing leaders; a leader's helper cannot be created as one.");
 		const store = this.host.getBotTeamStore();
-		store.reload();
-		if (forLeader === undefined) return this.saveNewBot(store, request, { createdBy: "root", mayWrite: true }, false);
-		const leader = store.getBot(normalizeBotOrTeamId(forLeader, "forLeader"));
-		if (leader?.remote)
-			throw new Error(
-				"Linked leaders request read-only helpers on their own machine. They cannot own bots on this machine.",
-			);
-		if (leader?.leader !== true || leader.retired === true)
-			throw new Error(
-				`${forLeader} is not a leader, so no bot is made for it: name a leader (bot list marks them), or leave forLeader out.`,
-			);
-		return this.saveNewBot(
-			store,
-			request,
-			{ createdBy: leader.agentId, mayWrite: leader.canWrite === true, max: MAX_BOTS_PER_LEADER },
-			false,
-		);
+		const sessionId = this.deps.getSessionManager().getSessionId();
+		const receipt = {
+			key: sha256Hex(JSON.stringify(["bot-create", sessionId, invocationId])),
+			intent: sha256Hex(
+				JSON.stringify([
+					request.agentId ?? null,
+					request.displayName ?? null,
+					request.soul ?? null,
+					request.description ?? null,
+					request.model ?? null,
+					request.thinkingLevel ?? null,
+					request.canWrite ?? null,
+					request.leader ?? null,
+					forLeader ?? null,
+				]),
+			),
+		};
+		const bot = store.createBotFromInvocation(receipt, () => {
+			let owner: { readonly createdBy: string; readonly mayWrite: boolean; readonly max?: number } = {
+				createdBy: forLeader === undefined && request.leader === true ? "owner" : "root",
+				mayWrite: true,
+			};
+			if (forLeader !== undefined) {
+				const leader = store.getBot(normalizeBotOrTeamId(forLeader, "forLeader"));
+				if (leader?.remote)
+					throw new Error(
+						"Linked leaders request read-only helpers on their own machine. They cannot own bots on this machine.",
+					);
+				if (leader?.leader !== true || leader.retired === true)
+					throw new Error(
+						`${forLeader} is not a leader, so no bot is made for it: name a leader (bot list marks them), or leave forLeader out.`,
+					);
+				owner = { createdBy: leader.agentId, mayWrite: leader.canWrite === true, max: MAX_BOTS_PER_LEADER };
+			}
+			const prepared = this.prepareNewBot(store, request, owner, false, forLeader === undefined);
+			// A helper's saved permission also applies to future direct asks, outside the leader's current goal.
+			const revalidate = ownerBotCreationGuard(this.deps.getOwnerEvidence(), { ...request, forLeader }, sessionId);
+			return {
+				...prepared,
+				...(revalidate ? { revalidate } : {}),
+				...(request.displayName !== undefined || request.agentId !== undefined
+					? { requestedName: prepared.input.displayName }
+					: {}),
+			};
+		});
+		return this.createdBot(bot);
 	}
 
 	/** The goal leader the orchestrator appoints for one goal (`bot lead` without agentId): a leader, for that goal only. */
@@ -347,9 +397,31 @@ export class BotLifecycleController {
 		goalLeader: boolean,
 	): CreatedBotView {
 		if (!this.deps.standing.managesBots) throw new Error("Only the orchestrator creates bots.");
+		const prepared = this.prepareNewBot(store, request, owner, goalLeader, false);
+		return this.createdBot(store.createBotIfAbsent(prepared.input, prepared.limit));
+	}
+
+	private prepareNewBot(
+		store: PersistentBotTeamStore,
+		request: BotCreationRequest,
+		owner: { readonly createdBy: string; readonly mayWrite: boolean; readonly max?: number },
+		goalLeader: boolean,
+		useCurrentModel: boolean,
+	): { input: UpsertPersistentBotInput; limit?: { createdBy: string; max: number } } {
 		const { createdBy } = owner;
+		if (
+			request.displayName !== undefined &&
+			(!request.displayName.trim() ||
+				request.displayName.length > 128 ||
+				/[\x00-\x1f\x7f]/u.test(request.displayName))
+		)
+			throw new Error(
+				"A bot's display name must be nonblank, at most 128 characters, and contain no control characters.",
+			);
+		if (request.model !== undefined && !request.model.trim()) throw new Error("A model name cannot be blank.");
 		const agentId = normalizeBotOrTeamId(
 			request.agentId ??
+				(request.displayName !== undefined ? botIdForDisplayName(request.displayName) : undefined) ??
 				suggestBotId(
 					request.description ?? request.soul,
 					new Set([
@@ -361,36 +433,50 @@ export class BotLifecycleController {
 		);
 		if (request.canWrite === true && !owner.mayWrite)
 			throw new Error(`${createdBy} cannot write, so a bot of its own cannot either; leave canWrite out.`);
-		const soul = request.soul === undefined ? undefined : normalizeBotSoul(request.soul);
-		const spec = this.host.resolveModelSpec(request.model);
+		const instructions =
+			useCurrentModel && request.soul && request.description && request.soul.trim() !== request.description.trim()
+				? `${request.description.trim()}\n\n${request.soul}`
+				: (request.soul ?? (useCurrentModel ? request.description : undefined));
+		const soul = instructions === undefined ? undefined : normalizeBotSoul(instructions);
+		const current = useCurrentModel && !request.model ? this.deps.getModel() : undefined;
+		if (useCurrentModel && !request.model && !current)
+			throw new Error("No model is selected: give the model as <provider>/<model>.");
+		const spec = current
+			? { provider: current.provider, modelId: current.id, thinkingLevel: undefined }
+			: this.host.resolveModelSpec(request.model);
 		const thinkingLevel = request.thinkingLevel ?? spec.thinkingLevel;
-		const bot = store.createBotIfAbsent(
-			{
+		return {
+			input: {
 				agentId,
-				displayName: displayNameFor(agentId),
+				displayName: request.displayName?.trim() || displayNameFor(agentId),
 				provider: spec.provider,
 				modelId: spec.modelId,
 				...(thinkingLevel ? { thinkingLevel } : {}),
 				...(soul ? { soul } : {}),
 				...(request.description ? { description: request.description } : {}),
 				canWrite: request.canWrite === true,
-				leader: goalLeader,
+				leader: goalLeader || request.leader === true,
 				createdBy,
 			},
-			owner.max === undefined ? undefined : { createdBy, max: owner.max },
-		);
+			...(owner.max === undefined ? {} : { limit: { createdBy, max: owner.max } }),
+		};
+	}
+
+	private createdBot(bot: PersistentBotRecord): CreatedBotView {
 		harnessLog.info("bots", "a bot was created", () => ({
 			agentId: bot.agentId,
-			by: createdBy,
+			by: bot.createdBy,
 			model: `${bot.provider}/${bot.modelId}`,
 			canWrite: bot.canWrite === true,
 			goalLeader: bot.leader === true,
 		}));
 		return {
 			agentId: bot.agentId,
+			displayName: bot.displayName,
 			modelRef: `${bot.provider}/${bot.modelId}`,
 			canWrite: bot.canWrite === true,
-			createdBy,
+			leader: bot.leader === true,
+			createdBy: bot.createdBy ?? "root",
 		};
 	}
 

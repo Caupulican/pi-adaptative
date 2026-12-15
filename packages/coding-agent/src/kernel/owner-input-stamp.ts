@@ -1,6 +1,7 @@
 /**
  * Stamps an agent message with the identity of the owner input it carries as a non-enumerable symbol property, and reads that identity back.
  */
+import { withMessageSource } from "./message-revision.ts";
 import type { AgentMessage } from "./types.ts";
 
 /**
@@ -34,4 +35,20 @@ export function stampOwnerInput(message: AgentMessage, id: OwnerInputId): void {
 export function ownerInputIdOf(message: AgentMessage): OwnerInputId | undefined {
 	const id: unknown = Reflect.get(message, OWNER_INPUT_ID);
 	return typeof id === "string" ? (id as OwnerInputId) : undefined;
+}
+
+/** A replay or checkpoint must recognize the same owner words as the original turn. */
+export function restoreOwnerInput(message: AgentMessage, id: string | undefined): AgentMessage {
+	if (message.role !== "user" || typeof id !== "string" || ownerInputIdOf(message) !== undefined) return message;
+	const restored = Object.isExtensible(message) ? message : copyMessageForStamping(message);
+	stampOwnerInput(restored, id as OwnerInputId);
+	return restored;
+}
+
+/** Preserve non-enumerable identities and source provenance when a frozen message needs another stamp. */
+export function copyMessageForStamping<T extends AgentMessage>(message: T): T {
+	return withMessageSource(
+		message,
+		Object.create(Object.getPrototypeOf(message), Object.getOwnPropertyDescriptors(message)) as T,
+	);
 }

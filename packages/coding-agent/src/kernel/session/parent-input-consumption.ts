@@ -3,6 +3,7 @@ import {
 	MAX_PARENT_WAKE_CHARS,
 	PARENT_INPUT_CONSUMED_CUSTOM_TYPE,
 	PARENT_INPUT_SETTLED_CUSTOM_TYPE,
+	PARENT_INPUT_SKIPPED_CUSTOM_TYPE,
 	PARENT_INPUT_WAKE_CUSTOM_TYPE,
 	PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE,
 	PARENT_NOTE_REQUEST_CUSTOM_TYPE,
@@ -13,9 +14,11 @@ import {
 	parentInputConsumptionOf,
 	parentInputOf,
 	parentInputRequestBindingOf,
+	parentInputSkipOf,
 	parentWakeOf,
 	parentWakeSettlementOf,
 } from "./parent-input-ledger.ts";
+import { canSkipScheduledWake } from "./parent-input-skip.ts";
 import type { SessionEntry } from "./session-entries.ts";
 
 const HARNESS_NOTICE_CUSTOM_TYPE = "harness-notice";
@@ -46,6 +49,54 @@ async function onlyAncestor(
 	const ids = await source.findAncestors(descendant, { ...query, limit: 2 }, signal);
 	if (ids.length !== 1) throw new Error("Parent input proof has missing or ambiguous predecessor evidence.");
 	return ids[0]!;
+}
+
+/** Prove the predecessor was retired before any request bound it, using its exact immutable input. */
+async function wasSkippedScheduledWake(
+	source: ParentInputConsumptionSource,
+	descendant: string,
+	wake: NonNullable<ReturnType<typeof parentWakeOf>>,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if (wake.inputs.length !== 1) return false;
+	const item = wake.inputs[0]!;
+	const skips = await source.findAncestors(
+		descendant,
+		{
+			type: "custom",
+			customType: PARENT_INPUT_SKIPPED_CUSTOM_TYPE,
+			deliveryId: item.deliveryId,
+			limit: 1,
+		},
+		signal,
+	);
+	if (!skips[0] || !(await source.isAncestor(wake.entryId, skips[0], signal))) return false;
+	const records = await read(source, [skips[0], item.entryId], signal);
+	const skipEntry = records.get(skips[0])!;
+	const skip = parentInputSkipOf(skipEntry);
+	const inputEntry = records.get(item.entryId)!;
+	const input = parentInputOf(inputEntry);
+	if (
+		!skip ||
+		!input ||
+		skip.deliveryId !== item.deliveryId ||
+		skip.entryId !== item.entryId ||
+		skip.payloadDigest !== item.payloadDigest ||
+		!canSkipScheduledWake(wake, input, inputEntry, skip.reason, false) ||
+		!skipEntry.parentId
+	)
+		return false;
+	const bound = await source.findAncestors(
+		skipEntry.parentId,
+		{
+			type: "custom",
+			customType: PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE,
+			wakeId: wake.wakeId,
+			limit: 1,
+		},
+		signal,
+	);
+	return bound.length === 0;
 }
 
 /** Old turn receipts are resolved from their settlement, without rewriting or trusting their bodies. */
@@ -327,6 +378,9 @@ async function resolveProjection(
 			await assertNoteWasPending(source, bindingEntry.parentId, input, allowToolUseNotice, signal);
 	} else {
 		const wake = parentWakeOf(authorization);
+		const scopedInput = wake?.scope && entries.get(wake.inputs[0]!.entryId);
+		if (wake?.scope && (scopedInput?.type !== "custom_message" || scopedInput.customType !== wake.scope))
+			throw new Error("Scheduled wake does not name a scheduled prompt.");
 		const settlementEntry = parentWakeSettlementOf(entry)
 			? entry
 			: entry.parentId
@@ -379,7 +433,11 @@ async function resolveProjection(
 						},
 						signal,
 					));
-				if (!settled?.length) throw new Error("Parent wake overlaps an unsettled predecessor.");
+				if (
+					!settled?.length &&
+					(!previousWake || !(await wasSkippedScheduledWake(source, authorization.parentId, previousWake, signal)))
+				)
+					throw new Error("Parent wake overlaps an unsettled predecessor.");
 			}
 			for (const input of consumption.inputs) {
 				const previousInput = await source.findAncestors(

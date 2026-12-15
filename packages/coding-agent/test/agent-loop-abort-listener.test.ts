@@ -150,3 +150,117 @@ it("keeps awaited listener changes out of the current event dispatch", async () 
 	await agent.prompt(prompt);
 	expect(delivered).toEqual(["first:user", "original:user", "first:assistant", "late:assistant"]);
 });
+
+it("returns a steer drained after an interrupt during its poll", async () => {
+	let releasePoll!: () => void;
+	let pollStarted!: () => void;
+	const polling = new Promise<void>((resolve) => (pollStarted = resolve));
+	const release = new Promise<void>((resolve) => (releasePoll = resolve));
+	const steer = { role: "user" as const, content: "Change direction.", timestamp: 3 };
+	let requests = 0;
+	const agent = new Agent({
+		initialState: { model },
+		beforeSteeringPoll: async () => {
+			pollStarted();
+			await release;
+		},
+		streamFn: () => {
+			requests++;
+			return responseStream();
+		},
+	});
+	agent.steer(steer);
+	const events: AgentEvent[] = [];
+	agent.subscribe((event) => {
+		events.push(event);
+	});
+	const run = agent.prompt(prompt);
+	await polling;
+	agent.abort("interrupted");
+	releasePoll();
+	await run;
+	expect(agent.state.messages).not.toContain(steer);
+	expect(agent.hasQueuedMessages()).toBe(true);
+	expect(requests).toBe(0);
+	expect(events.filter((event) => event.type === "turn_start")).toHaveLength(1);
+	expect(events.filter((event) => event.type === "turn_end")).toMatchObject([
+		{ message: { stopReason: "aborted", errorMessage: expect.stringContaining("interrupted") }, toolResults: [] },
+	]);
+	expect(events.at(-1)?.type).toBe("agent_end");
+	agent.beforeSteeringPoll = undefined;
+	await agent.continue();
+	expect(agent.state.messages.filter((message) => message === steer)).toHaveLength(1);
+	expect(requests).toBe(1);
+});
+
+it.each(["steer", "followUp"] as const)("returns an unstarted %s interrupted during admission", async (kind) => {
+	const queued = { role: "user" as const, content: "Next instruction.", timestamp: 3 };
+	let requests = 0;
+	const agent = new Agent({
+		initialState: { model },
+		streamFn: () => {
+			if (++requests === 1) agent[kind](queued);
+			return responseStream();
+		},
+	});
+	agent.admitQueuedInput = async (message) => {
+		if (message === queued) {
+			await Promise.resolve();
+			agent.abort("interrupted");
+		}
+		return true;
+	};
+	await agent.prompt(prompt);
+	expect(agent.state.messages).not.toContain(queued);
+	expect(agent.hasQueuedMessages()).toBe(true);
+	expect(requests).toBe(1);
+	agent.admitQueuedInput = undefined;
+	await agent.continue();
+	expect(agent.state.messages.filter((message) => message === queued)).toHaveLength(1);
+	expect(requests).toBe(2);
+});
+
+it("finishes a started queued message and returns the rest of its interrupted batch", async () => {
+	const first = { role: "user" as const, content: "First.", timestamp: 3 };
+	const second = { role: "user" as const, content: "Second.", timestamp: 4 };
+	const agent = new Agent({ initialState: { model }, steeringMode: "all", streamFn: responseStream });
+	agent.steer(first);
+	agent.steer(second);
+	agent.subscribe((event) => {
+		if (event.type === "message_start" && event.message === first) agent.abort("interrupted");
+	});
+	await agent.continue();
+	expect(agent.state.messages).toContain(first);
+	expect(agent.state.messages).not.toContain(second);
+	expect(agent.hasQueuedMessages()).toBe(true);
+	await agent.continue();
+	expect(agent.state.messages.filter((message) => message === first)).toHaveLength(1);
+	expect(agent.state.messages.filter((message) => message === second)).toHaveLength(1);
+});
+
+it.each(["steer", "followUp"] as const)("returns an initial queued %s interrupted at agent start", async (kind) => {
+	const queued = { role: "user" as const, content: "Queued instruction.", timestamp: 3 };
+	const agent = new Agent({ initialState: { model }, streamFn: responseStream });
+	agent[kind](queued);
+	const unsubscribe = agent.subscribe((event) => {
+		if (event.type === "agent_start") agent.abort("interrupted");
+	});
+	await agent.continue();
+	expect(agent.state.messages).not.toContain(queued);
+	expect(agent.hasQueuedMessages()).toBe(true);
+	unsubscribe();
+	await agent.continue();
+	expect(agent.state.messages.filter((message) => message === queued)).toHaveLength(1);
+});
+
+it.each([
+	{ role: "user" as const, content: "Fresh prompt.", timestamp: 3 },
+	{ role: "custom" as const, customType: "wake", content: "Wake.", display: true, timestamp: 4 },
+])("starts an unqueued $role prompt interrupted at agent start", async (message) => {
+	const agent = new Agent({ initialState: { model }, streamFn: responseStream });
+	agent.subscribe((event) => {
+		if (event.type === "agent_start") agent.abort("interrupted");
+	});
+	await agent.prompt(message);
+	expect(agent.state.messages.filter((entry) => entry === message)).toHaveLength(1);
+});

@@ -34,6 +34,22 @@ import { WIRE_ID } from "./protocol.ts";
 
 export const CAP_FEATURE = "cap/1";
 export const JOBS_FEATURE = "jobs/1";
+export const JOB_INVOICE_FEATURE = "job-invoice/1";
+
+/** A final monetary invoice, including a known zero share. */
+export type JobInvoiceUsage = UsageReceipt & { readonly costUsd: number; readonly meteredCostUsd: number };
+
+export function parseJobInvoiceUsage(value: unknown): JobInvoiceUsage | undefined {
+	if (!isPlainRecord(value)) return undefined;
+	try {
+		const usage = validUsageReceipt(value);
+		return usage.costUsd !== undefined && usage.meteredCostUsd !== undefined
+			? { ...usage, costUsd: usage.costUsd, meteredCostUsd: usage.meteredCostUsd }
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /** The longest job instruction, in UTF-8 bytes (the fleet's dispatch bound). */
 export const MAX_JOB_INSTRUCTIONS_BYTES = 16 * 1024;
@@ -269,7 +285,20 @@ export type JobFrame =
 			readonly cancel?: JobCancelReason;
 	  }
 	| ({ readonly t: "job.progress"; readonly jobId: string } & JobProgress)
-	| { readonly t: "job.outcome"; readonly jobId: string; readonly seq: number; readonly outcome: JobOutcome }
+	| {
+			readonly t: "job.outcome";
+			readonly jobId: string;
+			readonly seq: number;
+			readonly outcome: JobOutcome;
+			readonly invoicePending?: true;
+	  }
+	| {
+			readonly t: "job.invoice";
+			readonly jobId: string;
+			readonly seq: number;
+			readonly outcomeDigest: string;
+			readonly usage: JobInvoiceUsage;
+	  }
 	| { readonly t: "job.ack"; readonly jobId: string; readonly seq: number }
 	| { readonly t: "job.cancel"; readonly jobId: string; readonly reason: JobCancelReason }
 	| { readonly t: "job.resume"; readonly active: readonly JobResumeEntry[] };
@@ -294,8 +323,14 @@ export interface LinkPeerListener {
 }
 
 /** The feature a frame needs negotiated before either side may send or accept it. */
-export function featureOfJobFrame(frame: JobFrame): typeof CAP_FEATURE | typeof JOBS_FEATURE {
-	return frame.t === "cap" ? CAP_FEATURE : JOBS_FEATURE;
+export function featureOfJobFrame(
+	frame: JobFrame,
+): typeof CAP_FEATURE | typeof JOBS_FEATURE | typeof JOB_INVOICE_FEATURE {
+	return frame.t === "cap"
+		? CAP_FEATURE
+		: frame.t === "job.invoice" || (frame.t === "job.outcome" && frame.invoicePending)
+			? JOB_INVOICE_FEATURE
+			: JOBS_FEATURE;
 }
 
 function utf8Within(value: unknown, maxBytes: number, allowEmpty = false): value is string {
@@ -453,7 +488,17 @@ export function parseJobFrame(value: unknown): JobFrame | undefined {
 		}
 		case "job.outcome": {
 			const outcome = parseJobOutcome(value.outcome);
-			return isSeq(seq) && outcome ? { t, jobId, seq, outcome } : undefined;
+			if (value.invoicePending !== undefined && value.invoicePending !== true) return undefined;
+			if (value.invoicePending && outcome?.usage !== undefined) return undefined;
+			return isSeq(seq) && outcome
+				? { t, jobId, seq, outcome, ...(value.invoicePending === true ? { invoicePending: true } : {}) }
+				: undefined;
+		}
+		case "job.invoice": {
+			const usage = parseJobInvoiceUsage(value.usage);
+			return isSeq(seq) && isSha256Hex(value.outcomeDigest) && usage
+				? { t, jobId, seq, outcomeDigest: value.outcomeDigest, usage }
+				: undefined;
 		}
 		case "job.ack":
 			return isSeq(seq) ? { t, jobId, seq } : undefined;

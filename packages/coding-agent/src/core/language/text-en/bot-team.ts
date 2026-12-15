@@ -5,6 +5,7 @@
  * each language places them itself.
  */
 
+import type { NamedBotReceipt } from "../../bots/bot-schedule-outcome.ts";
 import type { BotPointerSetAsideReason } from "../../bots/bot-session-pointer.ts";
 import type { ChannelServedBy } from "../../channels/away-channels.ts";
 import type { HolderPlace } from "./sessions.ts";
@@ -26,14 +27,16 @@ export const BOT_TEAM = {
 	/** A rename whose name was too long or too short. */
 	usageLength: (line: string) => `Usage: ${line} (a name of 1 to 60 characters).`,
 	botUsage:
-		"Usage: /bot [list] | /bot new <id> [--write] [model] [soul...] | /bot soul <id> | /bot rename <id> <name...> | /bot lead|unlead <id> (a standing leader; its goals are /lead) | /bot open <id> | /bot msg|send|steer|queue <id> <text...> | /bot inbox [id] | /bot ack [id|all] | /bot schedule [list|add|rm|run] ... | /bot daemon [status|start|stop|tick|service] | /bot stop <id> | /bot retire <id>",
+		"Usage: /bot [list] | /bot new <id> [--write] [model] [soul...] | /bot model <id> <model> | /bot write <id> on|off | /bot soul <id> | /bot rename <id> <name...> | /bot lead|unlead <id> (a standing leader; its goals are /lead) | /bot open <id> | /bot msg|send|steer|queue <id> <text...> | /bot inbox [id] | /bot ack [id|all] | /bot schedule [list|add|set|rm|run] ... | /bot daemon [status|start|stop|tick|service] | /bot stop <id> | /bot retire <id>",
 	teamUsage:
-		"Usage: /team [list] | /team create <teamId> <bot1,bot2,...> [description...] | /team members <teamId> <bot1,bot2,...> | /team open <teamId> | /team msg <teamId> <text...> | /team inbox [teamId] | /team ack [teamId|all] | /team schedule [list|add|rm] ... | /team delete <teamId>",
+		"Usage: /team [list] | /team create <teamId> <bot1,bot2,...> [description...] | /team members <teamId> <bot1,bot2,...> | /team open <teamId> | /team msg <teamId> <text...> | /team inbox [teamId] | /team ack [teamId|all] | /team schedule [list|add|set|rm] ... | /team delete <teamId>",
 	botMessageUsage: "Usage: /bot msg|send|steer|queue <id> <text...>",
 	teamMessageUsage: "Usage: /team msg <teamId> <text...>",
 	renameUsage: "/bot rename <id> <name...>",
 	scheduleUsage: (kind: "bot" | "team", idKind: "bot" | "team") =>
-		`Usage: /${kind} schedule add <routineId> <${idKind}Id> <interval> <prompt...>`,
+		kind === "bot"
+			? "Usage: /bot schedule add|set <routineId> <botId> <interval> [from <time> to <time> only [in <IANA-zone>]] <prompt...>"
+			: `Usage: /${kind} schedule add|set <routineId> <${idKind}Id> <interval> <prompt...>`,
 	daemonUsage: "Usage: /bot daemon [status | start | stop | tick | service [status | install | uninstall]]",
 	daemonServiceUsage: "Usage: /bot daemon service [status | install | uninstall]",
 
@@ -42,6 +45,14 @@ export const BOT_TEAM = {
 
 	botCreated: (agentId: string, provider: string, modelId: string) =>
 		`Created bot ${agentId} on ${provider}/${modelId} and switched to its live chat.`,
+	botModelChanged: (agentId: string, provider: string, modelId: string) =>
+		`Bot ${agentId} now uses ${provider}/${modelId}.`,
+	botWriteChanged: (agentId: string, enabled: boolean) =>
+		`Bot ${agentId} is ${enabled ? "allowed to write" : "read-only"}.`,
+	executionRoute: (route: "session" | "worker" | "linked" | "retired") =>
+		({ session: "direct: session", worker: "direct: worker", linked: "direct: linked machine", retired: "retired" })[
+			route
+		],
 	botNotFound: (agentId: string) => `No bot named ${agentId}. Create it with /bot new ${agentId} <model>.`,
 	botNotFoundSoul: (agentId: string) =>
 		`No bot named ${agentId}. Create it with /bot new ${agentId} <model> [soul...].`,
@@ -274,6 +285,7 @@ export const BOT_TEAM = {
 	botInboxNotTaken: (agentId: string, reason: string) =>
 		`Bot ${agentId}: the messages sent from other sessions could not be taken (${reason}).`,
 	/** Why a waiting message was refused when the bot stopped running as a session. */
+	groupMailMoved: "This queued group message cannot enter a private chat. Please repost it in the group.",
 	botInboxReleased: (agentId: string) =>
 		`bot ${agentId} no longer runs as a session of its own (retired, or its messages now go to a worker); send it again`,
 	/** The bot's answer to another bot's mail did not reach that bot. */
@@ -512,10 +524,26 @@ export const BOT_TEAM = {
 	nextOnEvent: "on event",
 	nextComplete: "complete",
 	nextRun: (when: string) => `next=${when}`,
+	promptDelivered: "prompt delivered",
+	scheduledBotTurn: (status: NamedBotReceipt) =>
+		({
+			queued: "Prompt queued for the bot",
+			submitted: "Prompt submitted to the bot",
+			refused: "Bot refused the prompt",
+			answered: "Bot answered",
+			failed: "Bot turn failed",
+			interrupted: "Bot turn interrupted",
+			unanswered: "Bot turn ended without an answer",
+			expired: "Window closed before the bot could start",
+			unknown: "Bot turn outcome unknown",
+		})[status],
 	lastRun: (status: string) => ` · last=${status}`,
 	stood: (progress: string) => ` · where it stood: ${progress}`,
 	routineDeleted: (routineId: string) => `Deleted scheduled routine ${routineId}.`,
 	routineNotFound: (routineId: string) => `Routine not found: ${routineId}.`,
+	routineAlreadyExists: (routineId: string) => `Routine ${routineId} already exists. Use schedule set to update it.`,
+	routineTargetUnchanged: (routineId: string) =>
+		`Routine ${routineId} keeps its existing target; create a new schedule for another target.`,
 	routinesDispatched: (dispatched: string, failures: string) => `Routines dispatched: ${dispatched}${failures}.`,
 	routinesDispatchedFailures: (failed: string) => ` · failed: ${failed}`,
 	none: "none",

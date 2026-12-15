@@ -9,6 +9,7 @@ import { LaneToolAdmission } from "../src/core/autonomy/lane-tool-admission.ts";
 import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import { expandParams, type PathAliasTable } from "../src/core/context/path-alias-table.ts";
 import type { ExtensionRunner } from "../src/core/extensions/index.ts";
+import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
@@ -108,6 +109,59 @@ function makeAdmission(
 }
 
 describe("LaneToolAdmission health latches", () => {
+	it("does not open invoice evidence for a pre-effect denial", async () => {
+		const temp = mkdtempSync(join(tmpdir(), "pi-lane-denied-invoice-"));
+		writeFileSync(join(temp, "file"), "local");
+		const surface = createLaneToolSurface({
+			cwd: temp,
+			grant: makeGrant(temp, ["read"], 5),
+			toolManifests: [makeReadManifest()],
+			writeEnabled: false,
+			initialUsage: { ...EMPTY_ATTEMPT_USAGE, providerRequestsOpened: 0, providerRequestsClosed: 0 },
+			checkEdge: async () => ({ block: true, reason: "not permitted" }),
+		});
+		try {
+			await expect(
+				surface.tools.find((tool) => tool.name === "read")!.execute("denied", { path: "file" }),
+			).rejects.toThrow("not permitted");
+			expect(surface.gateway?.getUsage().providerRequestsOpened).toBe(0);
+		} finally {
+			await surface.dispose();
+			rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("settles the local lookup wrapper and its nested read", async () => {
+		const temp = mkdtempSync(join(tmpdir(), "pi-lane-lookup-invoice-"));
+		writeFileSync(join(temp, "a.txt"), "local file");
+		const lookup: ToolCapabilityManifest = {
+			toolName: "lookup",
+			moduleSpecifier: "builtin:lookup",
+			capabilities: ["filesystem.read"],
+			roles: ["implementer"],
+			enforcements: [],
+		};
+		const surface = createLaneToolSurface({
+			cwd: temp,
+			grant: makeGrant(temp, ["read", "lookup"], 5),
+			toolManifests: [makeReadManifest(), lookup],
+			writeEnabled: false,
+			initialUsage: { ...EMPTY_ATTEMPT_USAGE, providerRequestsOpened: 0, providerRequestsClosed: 0 },
+		});
+		try {
+			await surface.tools
+				.find((tool) => tool.name === "lookup")!
+				.execute("lookup-1", { requests: [{ read: { path: "a.txt" } }] });
+			surface.toolUsage.settle("lookup-1");
+			await surface.dispose();
+			const usage = surface.gateway!.getUsage();
+			expect(usage.providerRequestsOpened).toBe(2);
+			expect(usage.providerRequestsClosed).toBe(2);
+		} finally {
+			await surface.dispose();
+			rmSync(temp, { recursive: true, force: true });
+		}
+	});
 	it("separates budget exhaustion from fatal accounting failures", async () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-lane-admission-budget-"));
 		try {

@@ -28,9 +28,10 @@ import { withSessionBundleAdmission } from "../orchestration/session-bundle-life
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery } from "../parent-input-delivery.ts";
+import type { ParentInputDelivery, ParentInputDeliveryOptions } from "../parent-input-delivery.ts";
 import type { ProofStakesLevel } from "../proof/stakes-levels.ts";
 import { workerResultStakes } from "../proof/worker-proof-sheet.ts";
+import { DeliveryRetry } from "../retry-backoff.ts";
 import type { OperationEffectEngine } from "../system-one/operation-classifier.ts";
 import { judgeVoteStep } from "../system-one/plan-vote-rubric.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
@@ -78,6 +79,7 @@ import { placeHereNodes, resolveSince, verifyWrapNodes } from "./plan-revision.t
 import { planUpdateDelivery, planUpdateDeliveryId } from "./plan-update.ts";
 import {
 	activeRootPlan,
+	isActivePlanView,
 	type PlanView,
 	planNodeBrief,
 	planNodeOutcome,
@@ -105,7 +107,10 @@ export interface PlanExecutorDeps extends PlanReleasePorts {
 	 * step settles. Undefined when the attempt left no claim; the step's stakes then read from its outcome alone.
 	 */
 	readonly workerClaim: (taskId: string, attemptId: string) => WorkerClaim | undefined;
-	readonly deliver: (delivery: ParentInputDelivery, signal: AbortSignal) => Promise<unknown>;
+	readonly deliverParentInput: (
+		delivery: ParentInputDelivery,
+		options: ParentInputDeliveryOptions,
+	) => Promise<unknown>;
 	readonly isDelivered: (deliveryId: string) => boolean;
 	/** Acknowledges routed terminal notifications the plan consumed. */
 	readonly acknowledge: (notificationIds: readonly string[]) => void;
@@ -142,6 +147,9 @@ export class PlanExecutor implements PlanExecutorPort {
 	private readonly releases: PlanReleases;
 	private readonly pendingJoins = new Map<string, string>();
 	private readonly delivering = new Set<string>();
+	private readonly currentUpdates = new Set<string>();
+	/** After a failed preparation or join, retry only the hold write for this exact version. */
+	private readonly failedHolds = new Map<string, string>();
 	/** This executor's shadow of every plan step's state; listed in the session's status view while the executor lives. */
 	private readonly nodeMachine = observeMachine(PLAN_NODE_MACHINE, { entities: true });
 	private readonly unregisterMachine: () => void;
@@ -153,6 +161,9 @@ export class PlanExecutor implements PlanExecutorPort {
 		signal: this.abort.signal,
 		hold: (planId, nodeId, since, detail) => this.holdStep(planId, nodeId, since, detail),
 		drain: () => this.requestDrain(),
+		canHold: (key) => this.canRetry(key),
+		holdFailed: (key) => this.retryFailure(key),
+		holdSucceeded: (key) => this.retrySucceeded(key),
 	});
 	private readonly merges: MergeLandings;
 	/** A step's claim report, the source of its open items: the host's claim of that attempt. */
@@ -165,6 +176,8 @@ export class PlanExecutor implements PlanExecutorPort {
 	private draining = false;
 	private dirty = false;
 	private disposed = false;
+	private readonly retries = new Map<string, DeliveryRetry>();
+	private readonly liveRetries = new Set<string>();
 
 	constructor(deps: PlanExecutorDeps) {
 		this.deps = deps;
@@ -172,7 +185,7 @@ export class PlanExecutor implements PlanExecutorPort {
 			deps,
 			this.abort.signal,
 			() => this.requestDrain(),
-			(planId, nodeId, version, detail) => this.holdStep(planId, nodeId, version, detail),
+			(planId, nodeId, version, detail) => this.holdAfterOperation(planId, nodeId, version, detail),
 		);
 		this.merges = new MergeLandings(deps, () => this.requestDrain());
 		this.unregisterMachine = registerMachine(this.nodeMachine, deps.sessionId());
@@ -183,7 +196,10 @@ export class PlanExecutor implements PlanExecutorPort {
 		if (this.unsubscribeStore || this.disposed) return;
 		for (const notice of lostPlanNotices(this.deps.runtime().getSnapshot().plans))
 			this.deps.observeNotice(() => notice);
-		this.unsubscribeStore = this.deps.subscribeStore(() => this.requestDrain());
+		this.unsubscribeStore = this.deps.subscribeStore(() => {
+			this.resetExhaustedRetries();
+			this.requestDrain();
+		});
 		this.requestDrain();
 	}
 
@@ -191,6 +207,9 @@ export class PlanExecutor implements PlanExecutorPort {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.abort.abort();
+		for (const retry of this.retries.values()) retry.reset();
+		this.retries.clear();
+		this.failedHolds.clear();
 		this.unsubscribeStore?.();
 		this.releases.dispose();
 		this.merges.dispose();
@@ -200,6 +219,7 @@ export class PlanExecutor implements PlanExecutorPort {
 	/** Re-read requirements and wake parked work after a goal or plan change. */
 	reconsider(): void {
 		this.parked.clear();
+		this.resetExhaustedRetries();
 		this.releases.reconsider();
 		this.requestDrain();
 	}
@@ -211,6 +231,22 @@ export class PlanExecutor implements PlanExecutorPort {
 	cancelOpenPlans(reason: string, reasonCode: string, covers: (planId: string) => boolean): void {
 		for (const [planId, plan] of Object.entries(this.deps.runtime().getSnapshot().plans))
 			if (!plan.closed && covers(planId)) this.closePlan(planId, "cancelled", reason, reasonCode);
+	}
+
+	/** Whether a release, review, vote or landing for this step is executing now. */
+	hasActiveOperation(planId: string, nodeId: string): boolean {
+		if (this.disposed) return false;
+		const snapshot = this.deps.runtime().getSnapshot();
+		const plan = snapshot.plans[planId];
+		if (!plan || plan.closed || isPlanFromNewerBuild(plan.record)) return false;
+		const node = plan.nodes[nodeId];
+		if (!node || node.held || node.release || node.join) return false;
+		return (
+			this.releases.hasActiveOperation(planId, nodeId, node.since) ||
+			this.resultGates.hasActiveOperation(snapshot, planId, nodeId) ||
+			this.pendingJoins.get(`${planId}:${nodeId}`) === `${plan.record.version}:${node.since}` ||
+			this.merges.awaitingRetry(planId, nodeId, plan.record.version)
+		);
 	}
 
 	/** The terminal route's predicate: the task runs (or ran) a step of a retained plan. */
@@ -234,7 +270,13 @@ export class PlanExecutor implements PlanExecutorPort {
 			);
 			harnessLog.info("plan", "a plan is cancelled", { planId: active.planId });
 			await this.releaseNow();
-			return this.result(active.planId, ["PLAN_UPDATE"], ["The plan is cancelled; its running steps are stopped."]);
+			return this.result(
+				active.planId,
+				["PLAN_UPDATE"],
+				[
+					"The plan is cancelled. Cancellation was requested for its running steps; their terminal results confirm when they stop.",
+				],
+			);
 		}
 		if (input.action === "start" && active) {
 			return {
@@ -331,6 +373,27 @@ export class PlanExecutor implements PlanExecutorPort {
 		harnessLog.info("plan", "a plan step waits for re-planning", { planId, nodeId });
 	}
 
+	private holdAfterOperation(planId: string, nodeId: string, since: number, detail: string): void {
+		if (this.disposed) return;
+		const plan = this.deps.runtime().getSnapshot().plans[planId];
+		if (!plan || plan.closed || isPlanFromNewerBuild(plan.record)) return;
+		const key = this.operationHoldKey(planId, nodeId, since, plan.record.version);
+		try {
+			this.holdStep(planId, nodeId, since, detail);
+			this.failedHolds.delete(key);
+			this.retrySucceeded(key);
+		} catch (error) {
+			this.failedHolds.set(key, detail.slice(0, PLAN_LIMITS.detailChars));
+			this.liveRetries.add(key);
+			this.retryFailure(key);
+			harnessLog.warn("plan", "a step hold could not be recorded", { planId, nodeId, error: causeHeadline(error) });
+		}
+	}
+
+	private operationHoldKey(planId: string, nodeId: string, since: number, version: number): string {
+		return JSON.stringify(["operation-hold", planId, nodeId, since, version]);
+	}
+
 	/** Runs a drain now (parked work included) and waits for the releases it started. */
 	private async releaseNow(): Promise<void> {
 		this.reconsider();
@@ -355,7 +418,17 @@ export class PlanExecutor implements PlanExecutorPort {
 			),
 			...(view.rootOwned.length > 0 ? [`Requirements no step proves (yours): ${view.rootOwned.join(", ")}.`] : []),
 			...notes,
-			"You are woken once per combined result and when a step needs you; keep working meanwhile.",
+			...(!isActivePlanView(view)
+				? []
+				: view.counts.held > 0
+					? ["Address held steps within your authority; if no independent work remains, end the turn."]
+					: view.nodes.some(
+								(node) => node.state === "ready" || node.state === "admitted" || node.state === "running",
+							)
+						? [
+								"Continue independent work, or end the turn if none remains; the plan wakes you when a result or decision needs you.",
+							]
+						: ["If no independent work remains, end the turn."]),
 		];
 		return {
 			ok: true,
@@ -369,6 +442,44 @@ export class PlanExecutor implements PlanExecutorPort {
 	}
 
 	// ---- the drain ----
+
+	/** Retry state keeps only identity; each attempt is rebuilt from the latest projection. */
+	private canRetry(key: string): boolean {
+		this.liveRetries.add(key);
+		const retry = this.retries.get(key);
+		return !retry || (!retry.pending && !retry.exhausted);
+	}
+
+	private retryFailure(key: string): void {
+		if (this.disposed) return;
+		let retry = this.retries.get(key);
+		if (!retry) {
+			retry = new DeliveryRetry({
+				timers: this.deps.timers,
+				wake: () => this.requestDrain(),
+				onError: (error) =>
+					harnessLog.warn("plan", "a plan recovery timer failed", { error: causeHeadline(error) }),
+			});
+			this.retries.set(key, retry);
+		}
+		retry.schedule();
+	}
+
+	private retrySucceeded(key: string): void {
+		const state = this.retries.get(key);
+		if (!state) return;
+		this.retries.delete(key);
+		state.reset();
+	}
+
+	private resetExhaustedRetries(): void {
+		for (const [key, retry] of this.retries) if (retry.exhausted) this.retrySucceeded(key);
+	}
+
+	private pruneRetries(): void {
+		for (const key of this.retries.keys()) if (!this.liveRetries.has(key)) this.retrySucceeded(key);
+		for (const key of this.failedHolds.keys()) if (!this.liveRetries.has(key)) this.failedHolds.delete(key);
+	}
 
 	private requestDrain(): void {
 		this.dirty = true;
@@ -397,9 +508,12 @@ export class PlanExecutor implements PlanExecutorPort {
 	private pass(): void {
 		const runtime = this.deps.runtime();
 		const snapshot = runtime.getSnapshot();
+		this.liveRetries.clear();
 		this.releases.begin(snapshot);
 		if (Object.keys(snapshot.plans).length === 0) {
+			this.currentUpdates.clear();
 			this.releases.subscribe();
+			this.pruneRetries();
 			// A plan the snapshot dropped must still leave the panel, even when no plan is left to reconcile.
 			this.observe(snapshot);
 			return;
@@ -407,22 +521,60 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.resultGates.refresh(snapshot, this.reportOf);
 		const result = reconcilePlans(snapshot, this.deps.goal());
 		for (const action of result.actions) {
+			if (this.failedHolds.size && (action.kind === "release" || action.kind === "code_join")) {
+				const { planId, nodeId } = action;
+				const plan = snapshot.plans[planId];
+				const since = plan?.nodes[nodeId]?.since;
+				if (plan && since !== undefined) {
+					const key = this.operationHoldKey(planId, nodeId, since, plan.record.version);
+					const detail = this.failedHolds.get(key);
+					if (detail !== undefined) {
+						if (this.canRetry(key)) this.holdAfterOperation(planId, nodeId, since, detail);
+						continue;
+					}
+				}
+			}
 			const key = this.actionKey(action);
-			if (this.parked.has(key)) continue;
+			const durable = action.kind === "hold" || action.kind === "settle";
+			const retryKey = durable
+				? JSON.stringify([
+						"action",
+						action.kind,
+						action.planId,
+						action.nodeId,
+						snapshot.plans[action.planId]?.nodes[action.nodeId]?.since,
+						action.generation,
+					])
+				: undefined;
+			if (this.parked.has(key) || (retryKey !== undefined && !this.canRetry(retryKey))) continue;
 			try {
 				if (action.kind === "release") this.release(action, snapshot);
 				else this.apply(action);
+				if (retryKey !== undefined) this.retrySucceeded(retryKey);
 			} catch (error) {
-				this.parked.add(key);
-				harnessLog.warn("plan", "a plan action failed and waits for the next change", {
+				// A hold or settlement has a versioned journal key. Other effects can have partially run.
+				if (retryKey !== undefined) this.retryFailure(retryKey);
+				else this.parked.add(key);
+				harnessLog.warn("plan", "a plan action failed", {
 					action: action.kind,
 					planId: action.planId,
 					error: causeHeadline(error),
 				});
 			}
 		}
-		if (result.acknowledge.length > 0) this.deps.acknowledge(result.acknowledge);
+		for (const id of result.acknowledge) {
+			const key = JSON.stringify(["ack", id]);
+			if (!this.canRetry(key)) continue;
+			try {
+				this.deps.acknowledge([id]);
+				this.retrySucceeded(key);
+			} catch (error) {
+				this.retryFailure(key);
+				harnessLog.warn("plan", "a terminal acknowledgement failed", { error: causeHeadline(error) });
+			}
+		}
 		this.deliverUpdates(result.updates);
+		this.pruneRetries();
 		this.releases.subscribe();
 		this.observe(runtime.getSnapshot());
 	}
@@ -670,10 +822,15 @@ export class PlanExecutor implements PlanExecutorPort {
 			},
 			(error: unknown) => {
 				if (this.disposed || this.pendingJoins.get(key) !== version) return;
+				this.pendingJoins.delete(key);
 				try {
 					if (this.planOf(planId).record.version === record.version)
-						this.holdStep(planId, nodeId, node.since, `The join could not finish: ${causeHeadline(error)}`);
-					this.pendingJoins.delete(key);
+						this.holdAfterOperation(
+							planId,
+							nodeId,
+							node.since,
+							`The join could not finish: ${causeHeadline(error)}`,
+						);
 				} catch (holdError) {
 					harnessLog.warn("plan", "a failed join could not record its hold", {
 						planId,
@@ -754,7 +911,7 @@ export class PlanExecutor implements PlanExecutorPort {
 	/** Applies a landing's step to its merge join: settle, wait for a retry, add the merge worker, or hold with its words. */
 	private actOnMerge(planId: string, nodeId: string, since: number, step: MergeStep): void {
 		const { snapshot, plan, record } = this.planOf(planId);
-		if (step.kind === "hold") this.holdStep(planId, nodeId, since, step.detail);
+		if (step.kind === "hold") this.holdAfterOperation(planId, nodeId, since, step.detail);
 		else if (step.kind === "retry") this.merges.retry(planId, nodeId, step.afterMs);
 		else if (step.kind === "merge_worker")
 			this.hostRevision(planId, nodeId, since, "a merge worker", (fresh, version) =>
@@ -850,7 +1007,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		});
 		if (!built.ok || (node.kind === "verify" && built.dispatch.verification === undefined)) {
 			const reason = !built.ok ? built.reason : "a result or attempt needed for this review is missing";
-			this.holdStep(record.planId, node.id, node.since, reason);
+			this.holdAfterOperation(record.planId, node.id, node.since, reason);
 			return;
 		}
 		this.releases.start(node, built.dispatch);
@@ -859,11 +1016,18 @@ export class PlanExecutor implements PlanExecutorPort {
 	// ---- plan-updates and the machine shadow ----
 
 	private deliverUpdates(updates: readonly PlanUpdateIntent[]): void {
+		this.currentUpdates.clear();
 		if (updates.length === 0) return;
 		const snapshot = this.deps.runtime().getSnapshot();
 		for (const intent of updates) {
 			const deliveryId = planUpdateDeliveryId(intent.planId, intent.input);
-			if (this.delivering.has(deliveryId) || this.deps.isDelivered(deliveryId)) continue;
+			this.currentUpdates.add(deliveryId);
+			const retryKey = JSON.stringify(["update", deliveryId]);
+			if (this.deps.isDelivered(deliveryId)) {
+				this.retrySucceeded(retryKey);
+				continue;
+			}
+			if (!this.canRetry(retryKey) || this.delivering.has(deliveryId)) continue;
 			const view = planView(snapshot, intent.planId);
 			if (!view) continue;
 			const result = intent.artifact ? readJoinResult(intent.artifact) : undefined;
@@ -891,23 +1055,44 @@ export class PlanExecutor implements PlanExecutorPort {
 				this.deps.captureOrigin(),
 				snapshot,
 			);
-			this.delivering.add(deliveryId);
-			this.deps
-				.deliver(delivery, this.abort.signal)
-				.then(() =>
-					harnessLog.info("plan", "a plan update is delivered", {
-						planId: intent.planId,
-						kind: intent.input.kind,
-					}),
-				)
-				.catch((error: unknown) => {
-					if (!this.abort.signal.aborted)
-						harnessLog.warn("plan", "a plan update could not be delivered; the next change retries it", {
-							planId: intent.planId,
-							error: causeHeadline(error),
-						});
-				})
-				.finally(() => this.delivering.delete(deliveryId));
+			void this.deliverUpdate(deliveryId, retryKey, intent, delivery);
+		}
+	}
+
+	private async deliverUpdate(
+		deliveryId: string,
+		retryKey: string,
+		intent: PlanUpdateIntent,
+		delivery: ParentInputDelivery,
+	): Promise<void> {
+		this.delivering.add(deliveryId);
+		try {
+			await this.deps.deliverParentInput(delivery, {
+				signal: this.abort.signal,
+				withAppend: (append) => {
+					if (
+						this.disposed ||
+						!this.currentUpdates.has(deliveryId) ||
+						!reconcilePlans(this.deps.runtime().getSnapshot(), this.deps.goal()).updates.some(
+							(current) => planUpdateDeliveryId(current.planId, current.input) === deliveryId,
+						)
+					)
+						throw new Error("The plan update changed before delivery.");
+					return append();
+				},
+			});
+			this.retrySucceeded(retryKey);
+			harnessLog.info("plan", "a plan update is delivered", { planId: intent.planId, kind: intent.input.kind });
+		} catch (error) {
+			if (!this.disposed && this.currentUpdates.has(deliveryId)) {
+				this.retryFailure(retryKey);
+				harnessLog.warn("plan", "a plan update could not be delivered", {
+					planId: intent.planId,
+					error: causeHeadline(error),
+				});
+			}
+		} finally {
+			this.delivering.delete(deliveryId);
 		}
 	}
 

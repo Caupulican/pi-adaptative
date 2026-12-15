@@ -2,7 +2,9 @@
 
 import { isAbsolute } from "node:path";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
+import { englishText } from "../language/interface-text.ts";
 import { routineJobStatusLines } from "../remote/routine-job-results.ts";
+import { routineDeliverySummary, routinePromptDelivered } from "../routines/routine-bot-reference.ts";
 import {
 	isRoutineId,
 	MAX_ROUTINE_OCCURRENCES,
@@ -85,6 +87,7 @@ export function taskStatus(port: OwnerTaskPort, task: OwnerTask): string {
 	const routine = readOwnerTask(port.getBotTeamStore(), task.bot, task.routine, task.incarnation);
 	if (!routine) return OWNER_TASK_GONE;
 	const next = nextRoutineAt(routine.schedule, routine.cursor);
+	const summary = routineDeliverySummary(routine);
 	const when = !routine.enabled
 		? "Paused"
 		: routine.schedule.kind === "event"
@@ -96,9 +99,10 @@ export function taskStatus(port: OwnerTaskPort, task: OwnerTask): string {
 		`Bot ${task.bot} · task ${task.routine}`,
 		when,
 		port.routineAwayReader()(routine),
-		...routineJobStatusLines(port.getBotTeamStore(), routine),
-		routine.lastStatus && `Last run ${routine.lastStatus}`,
-		routine.lastSummary && cleanRedactBound(routine.lastSummary, 500),
+		routine.lastStatus &&
+			`Last run ${routinePromptDelivered(routine) ? englishText().botTeam.promptDelivered : routine.lastStatus}`,
+		...routineJobStatusLines(port.getBotTeamStore(), routine, englishText().botTeam),
+		summary && cleanRedactBound(summary, 500),
 	]
 		.filter(Boolean)
 		.join("\n");

@@ -1,7 +1,7 @@
 /** Deliver one advisory per streak of three completed turns with runnable steps and no active step. */
 import type { AgentSession } from "../agent-session.ts";
 import { observeSessionTurns } from "../session-turn-boundary.ts";
-import { findNextPendingStep } from "./task-state.ts";
+import { findNextPendingStep, TASK_STEPS_ACTIVE_GUIDANCE } from "./task-state.ts";
 
 const TASK_CONTRACT_VIOLATION_THRESHOLD = 3;
 
@@ -26,7 +26,7 @@ export function observeTaskStepsContract(session: AgentSession, isCurrent: () =>
 			if (++violations !== TASK_CONTRACT_VIOLATION_THRESHOLD) return;
 			const reason =
 				active > 1 ? `${active} steps are in_progress at once` : "pending task_steps have none in_progress";
-			const content = `Harness note: task_steps contract violated for ${violations} consecutive turns (${reason}) — set exactly one runnable step to in_progress before continuing.`;
+			const content = `Harness note: task_steps contract violated for ${violations} consecutive turns (${reason}). ${TASK_STEPS_ACTIVE_GUIDANCE}`;
 			void session
 				.sendCustomMessage(
 					{ customType: "task_contract_nudge", content, display: false },

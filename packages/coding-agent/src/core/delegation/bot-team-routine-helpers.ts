@@ -14,6 +14,7 @@ import {
 	routineEnded,
 	routineOpensAt,
 } from "../routines/routine-contract.ts";
+import { routineRunsWorkers } from "../routines/routine-save-origin.ts";
 import {
 	LOW_LATENCY_FILE_LOCK_OPTIONS,
 	readTextIfPresent,
@@ -21,13 +22,13 @@ import {
 	writeFileAtomicSync,
 } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
+import { teamIncarnation } from "./bot-group-room.ts";
 import { MAX_RECENT_OUTCOME_KEYS } from "./persistent-bot-team-codecs.ts";
-import {
-	type PersistentBotRecord,
-	type PersistentTeamMemberDelivery,
-	type PersistentTeamMessage,
-	type PersistentTeamRecord,
-	teamIncarnation,
+import type {
+	PersistentBotRecord,
+	PersistentTeamMemberDelivery,
+	PersistentTeamMessage,
+	PersistentTeamRecord,
 } from "./persistent-bot-team-store.ts";
 
 /** What the roster and the inbox keep of a bot's latest notice to the owner: when, and its words. */
@@ -945,7 +946,7 @@ function legacyDaemonClaimOf(
 }
 
 /**
- * The daemon lease's state and the store's routine counts. A clock routine is due once its run may be claimed: at its
+ * The daemon lease's state and the store's away-capable routine counts. A clock routine is due once its run may be claimed: at its
  * slot, or from its `readyBy` window's opening, which the unfinished `occurrences` of the routine hold shut as for the
  * claim ({@link routineOpensAt}).
  */
@@ -959,11 +960,9 @@ export function readDaemonLeaseStatus(
 	let dueRoutines = 0;
 	const awayRefusals: { routineId: string; reason: string; at: number }[] = [];
 	for (const r of routines) {
-		if (!r.enabled) continue;
+		if (!r.enabled || !routineRunsWorkers(r.schedule)) continue;
 		// An event routine has no slot: it stays active until it ends, and the daemon follows it for its closed session.
 		const next = nextRoutineAt(r.schedule, r.cursor);
-		// A watch is evaluated only while its session is open: the daemon has nothing to follow for it.
-		if (r.schedule.kind === "event" && r.schedule.source === "watch") continue;
 		if (r.schedule.kind === "event" ? routineEnded(r, nowMs) !== undefined : next === undefined) continue;
 		activeRoutines++;
 		if (next !== undefined && routineOpensAt(r, occurrences) <= nowMs) dueRoutines++;

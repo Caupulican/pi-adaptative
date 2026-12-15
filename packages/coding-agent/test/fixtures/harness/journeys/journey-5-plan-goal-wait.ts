@@ -37,11 +37,8 @@ const TIMEOUT_TURN_TOKENS = 2_000;
 const TEN_MINUTES_MS = 600_000;
 /** One step of the orchestration clock the wait runs out on, short enough for the worker's lease to stay live. */
 const CLOCK_STEP_MS = 60_000;
-/**
- * What a continuation turn tells the root beside the goal's record: to go on, and the standing rule for a wait that ran out.
- * The decision's own message is the owner's status text; the turn's words are the same on every continuation.
- */
-const GOAL_TURN_LINES = ["Continue objective.", "Recover/reassign timeouts; verify/reopen blocks."];
+const PLAN_TIMEOUT_INSTRUCTION =
+	"The plan stopped progressing. Inspect the named steps and their results, then replan only the work still stuck.";
 /**
  * What the plan's wait timeout is built from: one running step and the default worker wait. The same two numbers the
  * decision's own message reads.
@@ -301,7 +298,13 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 	const tokensUsed = session.getGoalStateSnapshot()?.tokensUsed ?? 0;
 	const edited = editPersistedGoal(session, { userGoal: GOAL, tokenBudget: tokensUsed + TIMEOUT_TURN_TOKENS });
 	expect(edited.ok, `${LABEL}: the owner's budget edit is applied`).toBe(true);
-	const passSeen: { action?: string; reasonCode?: string; message?: string; told: string[] } = { told: [] };
+	const passSeen: {
+		action?: string;
+		reasonCode?: string;
+		message?: string;
+		instruction?: string;
+		stepIds?: string[];
+	} = {};
 	const passReached = createBarrier();
 	enqueueRoot(world, {
 		name: `${LABEL}-timeout-pass`,
@@ -310,7 +313,10 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 			passSeen.action = current.action;
 			passSeen.reasonCode = current.reasonCode;
 			passSeen.message = current.message;
-			passSeen.told = deliveredLines(request).filter((line) => GOAL_TURN_LINES.includes(line));
+			const lines = deliveredLines(request);
+			passSeen.instruction = lines.find((line) => line === PLAN_TIMEOUT_INSTRUCTION);
+			const factsLine = lines.find((line) => line.startsWith('{"untrustedObjective":'));
+			passSeen.stepIds = factsLine ? JSON.parse(factsLine).timedOutPlanSteps : undefined;
 			passReached.release();
 		},
 		reply: {
@@ -333,7 +339,8 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 		action: "continue",
 		reasonCode: "worker_wait_timeout",
 		message: TIMEOUT_MESSAGE,
-		told: GOAL_TURN_LINES,
+		instruction: PLAN_TIMEOUT_INSTRUCTION,
+		stepIds: [SECOND],
 	});
 	expect(
 		world.provider.reached.slice(mark).filter((name) => name.startsWith(`${ROOT_TRACK}:${LABEL}-timeout`)),

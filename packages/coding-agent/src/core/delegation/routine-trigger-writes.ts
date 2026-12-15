@@ -6,6 +6,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
+import { sessionPromptWindowOpen } from "../routines/routine-clock-schedule.ts";
 import {
 	MAX_ROUTINE_COMMAND_ID_CHARS,
 	ROUTINE_JOURNAL_SHARE,
@@ -16,7 +17,7 @@ import {
 } from "../routines/routine-contract.ts";
 import { routineUnstartedMarker } from "../routines/routine-origin-reach.ts";
 import type { RoutineRetireInput } from "../routines/routine-retired.ts";
-import { routineReceiptOrigin } from "../routines/routine-save-origin.ts";
+import { isSessionPromptSchedule, routineReceiptOrigin } from "../routines/routine-save-origin.ts";
 import {
 	decideWatchObservation,
 	type RoutineWatchObservationInput,
@@ -34,7 +35,7 @@ import {
 	routineJournalHasRoom,
 	validRoutineLease,
 } from "./routine-occurrence-journal.ts";
-import { cancelUndispatchedRoutineOccurrences, withResult } from "./routine-result-writes.ts";
+import { cancelUndispatchedRoutineOccurrences, recordSessionPromptDue, withResult } from "./routine-result-writes.ts";
 import { assertRoutineRevision } from "./routine-revision.ts";
 import { withRoutineRunState } from "./routine-run-state.ts";
 
@@ -222,9 +223,23 @@ export function claimManualRoutineOccurrence(
 		throw new Error(
 			`Routine ${routine.routineId} already holds ${ROUTINE_JOURNAL_SHARE} unfinished, uncertain or undelivered runs; run it again once its results are delivered.`,
 		);
-	const occurrence = createRoutineOccurrence(state, routine, id, trigger, input.nowMs, origin, input);
-	state.occurrences.set(id, occurrence);
-	state.routines.set(routine.routineId, withRoutineRunState(routine, occurrence));
+	const direct = isSessionPromptSchedule(routine.schedule);
+	if (direct && !sessionPromptWindowOpen(routine.schedule, input.nowMs, input.nowMs, input.nowMs))
+		throw new Error("This session check is outside its saved hours or has expired.");
+	const created = createRoutineOccurrence(
+		state,
+		routine,
+		id,
+		trigger,
+		input.nowMs,
+		origin,
+		direct ? undefined : input,
+	);
+	const occurrence = direct ? recordSessionPromptDue(state, routine, created) : created;
+	if (!direct) {
+		state.routines.set(routine.routineId, withRoutineRunState(routine, created));
+		state.occurrences.set(id, created);
+	}
 	persist();
 	return structuredClone(occurrence);
 }

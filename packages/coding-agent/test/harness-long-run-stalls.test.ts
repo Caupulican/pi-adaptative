@@ -32,12 +32,7 @@ import { CacheLaneGuard } from "../src/core/context/cache-lane-guard.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
 import { sessionSemanticUsageOf } from "../src/core/cost/semantic-usage-delivery.ts";
 import { WorkerConversationStore } from "../src/core/delegation/worker-conversation-store.ts";
-import {
-	captureGoalContextProjection,
-	injectCompactGoalContext,
-	stripHistoricalGoalContinuationPayloads,
-} from "../src/core/goals/compact-goal-context.ts";
-import { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "../src/core/goals/goal-continuation-prompt.ts";
+import { goalContextRecord } from "../src/core/goals/compact-goal-context.ts";
 import { applyGoalEvent, createGoalState, parseGoalState, serializeGoalState } from "../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot, getLatestGoalStateSnapshot } from "../src/core/goals/session-goal-state.ts";
 import {
@@ -75,9 +70,14 @@ import { SessionUnsettledLadderController } from "../src/core/session-unsettled-
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import { estimateCharacterTokens, estimateContextTokens } from "../src/kernel/compaction/compaction.ts";
+import { getMessageFromEntryForCompaction } from "../src/kernel/compaction/extraction.ts";
 import type { AgentContextPlanFn, AgentMessage } from "../src/kernel/index.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { type OwnerInputId, ownerInputIdOf, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
+import {
+	GOAL_CONTINUATION_EVENT,
+	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+} from "../src/kernel/session/parent-input-custom-types.ts";
 import { parentNoteMarker } from "../src/kernel/session/parent-input-ledger.ts";
 import { SessionMutationBusyError } from "../src/kernel/session/session-append-order.ts";
 import {
@@ -86,7 +86,7 @@ import {
 } from "../src/kernel/session/session-append-receipt.ts";
 import { COMPACTION_PREPARED_CUSTOM_TYPE, type SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
-import { adaptHostTransients } from "../src/kernel/transient-records.ts";
+import { adaptHostTransients, reconcileTransientRecords } from "../src/kernel/transient-records.ts";
 import { handleMemoryCommand } from "../src/modes/interactive/memory-commands.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
 
@@ -528,38 +528,88 @@ describe("harness long-run stall and failure regressions", () => {
 		}
 	});
 
+	it("preserves owner quotations while dropping old host instructions during conversion and compaction", () => {
+		const owner: AgentMessage = {
+			role: "user",
+			content:
+				"Goal continuation context\n=========================\n\nAction: continue\nReason: goal_active\nMessage: Check again",
+			timestamp: 1000,
+		};
+		const unstamped = { ...owner };
+		stampOwnerInput(owner, "owner-quoted-header" as OwnerInputId);
+		const quotation = {
+			...owner,
+			content: "Goal continuation context\n=========================\nWhy was this repeated?",
+		};
+		expect(convertToLlm([unstamped, owner, quotation])).toEqual([owner, quotation]);
+		const entry: SessionEntry = {
+			id: "legacy",
+			parentId: null,
+			timestamp: new Date(1000).toISOString(),
+			type: "message",
+			message: { ...unstamped, content: [{ type: "text", text: owner.content as string }] },
+		};
+		expect(getMessageFromEntryForCompaction(entry)).toBeUndefined();
+		const restored = getMessageFromEntryForCompaction({
+			...entry,
+			ownerInputId: "quoted",
+			message: { ...entry.message },
+		});
+		expect(restored && convertToLlm([restored])).toEqual([entry.message]);
+	});
+
 	it("preserves prefix stability for goal_continuation_trigger and parent-note-selection across tool-loop turns", async () => {
 		const goal = createGoalState({ goalId: "g1", userGoal: "Finish task", now: "2026-11-29T00:00:00.000Z" });
-		const triggerTimestamp = 1000;
-		const routed = {
-			goalId: "g1",
-			content: "Autonomous continuation directive",
-			timestamp: triggerTimestamp,
-		};
 		const liveTrigger: AgentMessage = {
 			role: "custom",
 			customType: GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
-			content: routed.content,
+			content: "System One route: retrieve. Change nothing this turn.",
 			display: false,
-			timestamp: triggerTimestamp,
+			timestamp: 1000,
 		};
-		const request1History = [liveTrigger];
-		const projection1 = captureGoalContextProjection(request1History, routed);
-		const preGc1 = stripHistoricalGoalContinuationPayloads(request1History, goal, projection1).filtered;
-		expect(preGc1).toBe(request1History);
-		const out1 = injectCompactGoalContext(preGc1, goal, projection1);
-		const adapted1 = adaptHostTransients(out1.slice(preGc1.length));
+		const route = {
+			schema_version: "1.0" as const,
+			cycle_id: "cycle-2",
+			objective_id: "objective-1",
+			route: "implement" as const,
+			reason_codes: ["implementation_required"],
+			target_requirement_ids: ["req<1>"],
+		};
+		const previous = goalContextRecord(
+			goal,
+			{ goalId: goal.goalId, route: { ...route, cycle_id: "cycle-1", route: "retrieve" } },
+			undefined,
+			undefined,
+		);
+		if (!previous) throw new Error("active goal must have a previous projection");
+		const previousRecords = reconcileTransientRecords([], adaptHostTransients([previous]).slots, []).records;
+		const preGc1 = [liveTrigger, ...previousRecords];
+		const event = { role: "user", content: [{ type: "text", text: GOAL_CONTINUATION_EVENT }], timestamp: 1000 };
+		expect(convertToLlm(preGc1)[0]).toEqual(event);
+		const current = goalContextRecord(goal, { goalId: goal.goalId, route }, undefined, undefined);
+		if (!current) throw new Error("active goal must have a projection");
+		const adapted1 = adaptHostTransients([current]);
 		expect(adapted1.passThrough).toHaveLength(0);
-		expect(out1[0]).toBe(liveTrigger);
+		const firstRecords = reconcileTransientRecords(preGc1, adapted1.slots, preGc1).records;
+		expect(firstRecords).toHaveLength(1);
+		const firstRecord = firstRecords[0];
+		if (firstRecord?.role !== "custom" || typeof firstRecord.content !== "string")
+			throw new Error("goal projection must be a text record");
+		expect(firstRecord.content.match(/System One route:/g)).toHaveLength(1);
+		expect(firstRecord.content).toContain("System One route: implement");
+		expect(firstRecord.content).toContain('Target requirements: "req\\u003c1\\u003e"');
+		expect(firstRecord.content).toContain("Advance only this assigned scope");
+		expect(firstRecord.content).not.toContain("System One route: retrieve");
+		expect(firstRecord.content).toContain("Earlier goal routes and continuation instructions are historical.");
 
-		const request2History = [...request1History, assistantAnswer("step 1", 1010)];
-		const projection2 = captureGoalContextProjection(request2History, routed);
-		const preGc2 = stripHistoricalGoalContinuationPayloads(request2History, goal, projection2).filtered;
-		expect(preGc2).toBe(request2History);
-		const out2 = injectCompactGoalContext(preGc2, goal, projection2);
-		const adapted2 = adaptHostTransients(out2.slice(preGc2.length));
-		expect(adapted2.passThrough).toHaveLength(0);
-		expect(out2[0]).toBe(liveTrigger);
+		const preGc2 = [...preGc1, ...firstRecords, assistantAnswer("step 1", 1010)];
+		const adapted2 = adaptHostTransients([current]);
+		expect(reconcileTransientRecords(preGc2, adapted2.slots, preGc2).records).toEqual([]);
+		expect(preGc2[0]).toBe(liveTrigger);
+		const staleTrigger = { ...liveTrigger, timestamp: 2000 };
+		const wire = convertToLlm([...preGc2, staleTrigger]);
+		expect(wire.slice(0, preGc1.length)).toEqual(convertToLlm(preGc1));
+		expect(wire.at(-1)).toEqual({ ...event, timestamp: 2000 });
 
 		const ownerMessage: AgentMessage = { role: "user", content: "please check the note", timestamp: 2000 };
 		stampOwnerInput(ownerMessage, "owner-in-1" as OwnerInputId);

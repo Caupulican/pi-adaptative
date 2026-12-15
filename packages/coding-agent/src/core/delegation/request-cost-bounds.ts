@@ -400,7 +400,7 @@ export class RequestCostBounds {
 				});
 			}
 		}
-		return ports.reduce((folded, port) => boundedByRunBudget(folded, port), tree);
+		return { ...ports.reduce((folded, port) => boundedByRunBudget(folded, port), tree), admittedMetered: metered };
 	}
 
 	/**
@@ -419,9 +419,17 @@ export class RequestCostBounds {
 			attemptId: input.attemptId,
 			budget: { maxCostUsd },
 			pricesRequests: true,
-			seeds: seeds.filter((seed) => {
+			seeds: seeds.map((seed) => {
 				const attempt = input.snapshot.attempts[seed.attemptId];
-				return attempt === undefined || this.isMeteredAttempt(attempt);
+				return {
+					...seed,
+					usage: {
+						...seed.usage,
+						meteredCostUsd: attempt
+							? meteredAttemptCostUsd(attempt, this.isMeteredAttempt, input.snapshot.checkpoints)
+							: (seed.usage.meteredCostUsd ?? seed.usage.costUsd),
+					},
+				};
 			}),
 			initialUsage: input.initialUsage,
 		});

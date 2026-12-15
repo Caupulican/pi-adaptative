@@ -49,7 +49,11 @@ it("counts logical turns, including canceled retries, without leaking advisories
 	turn();
 	turn();
 	expect(sendCustomMessage).toHaveBeenCalledExactlyOnceWith(
-		expect.objectContaining({ customType: "task_contract_nudge", display: false }),
+		expect.objectContaining({
+			customType: "task_contract_nudge",
+			display: false,
+			content: expect.stringContaining("Defer checklist changes on read-only turns."),
+		}),
 		{ deliverAs: "nextTurn" },
 	);
 	current = false;

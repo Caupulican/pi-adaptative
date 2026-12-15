@@ -17,6 +17,7 @@ import {
 	normalizeTaskStepPipelineLink,
 	resolveTaskStepSelector,
 	setTaskSteps,
+	TASK_STEPS_ACTIVE_GUIDANCE,
 	type TaskStep,
 	type TaskStepInput,
 	TaskStepsError,
@@ -440,8 +441,7 @@ export function createTaskStepsToolDefinition(deps: TaskStepsToolDependencies): 
 	return {
 		name: "task_steps",
 		label: "Task Steps",
-		description:
-			"Track the session's ordered multi-step checklist with status, notes, and evidence. Keep one step in_progress while runnable work remains and leave blocked steps blocked until their condition changes. Completing the active step auto-starts the next pending one (advance does the same). Resolve or defer open steps before the final answer.",
+		description: `Track the session's ordered multi-step checklist with status, notes, and evidence. ${TASK_STEPS_ACTIVE_GUIDANCE} Leave blocked steps blocked until their condition changes. Completing the active step auto-starts the next pending one (advance does the same). Resolve or defer relevant open steps when the assignment permits.`,
 		promptSnippet: "Session step checklist",
 		neverDefer: true,
 		parameters: taskStepsSchema,

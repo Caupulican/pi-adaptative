@@ -57,6 +57,7 @@ import { OWNER_STOP_CLOCK, type TimerPort } from "../util/timer-port.ts";
 import { readSessionWatchWork, type SessionWatchWork } from "../watches/session-watch-ledger.ts";
 import { liveBotTranscript } from "./bot-chat-chronology.ts";
 import { errorText } from "./bot-error-text.ts";
+import { botMayRunAsSession } from "./bot-execution-policy.ts";
 import { botFailureText, inOwnerWords, logBotsFailure } from "./bot-failure-words.ts";
 import { BotHistory, type BotHistoryRead } from "./bot-history.ts";
 import { botHomeOf, ensureBotHome } from "./bot-home.ts";
@@ -70,12 +71,13 @@ import {
 	botInboxStopWaiting,
 	botInboxWaiting,
 	readBotInbox,
+	readBotInboxOwed,
 	readBotInboxRefusals,
 	restoreGivenBotInboxMail,
 	tellUnreadableInboxRecord,
 } from "./bot-inbox.ts";
 import { awaitBotPromptAcceptance, BotEntryGates, BotInboxDrain, type BotInboxGiven } from "./bot-inbox-drain.ts";
-import { BotSessionHeldError, queueInBotInbox, sendToBotHost } from "./bot-inbox-send.ts";
+import { BotSessionHeldError, queueBotReply, queueInBotInbox, sendToBotHost } from "./bot-inbox-send.ts";
 import { stopOperation } from "./bot-link-notices.ts";
 import { BotLoadedStops } from "./bot-loaded-stops.ts";
 import { BotMail, type BotMailSent, type ReturnedMail } from "./bot-mail.ts";
@@ -88,6 +90,7 @@ import { BotOwnerError } from "./bot-owner-error.ts";
 import { admitBotPhoneCommand } from "./bot-phone-command.ts";
 import { BotRelease } from "./bot-release.ts";
 import { BotRemoteView, remoteHostActive, savedSessionFile } from "./bot-remote-view.ts";
+import { requireOpenBotWindow, scheduledBotTurnOutcome } from "./bot-schedule-outcome.ts";
 import { BotSessionAdmission } from "./bot-session-admission.ts";
 import {
 	type BotHostProcessKeeps,
@@ -97,7 +100,7 @@ import {
 } from "./bot-session-host-ports.ts";
 import { type BotSessionEntry, BotSessionLoader, botWorkHoldsSession } from "./bot-session-load.ts";
 import { BotOwedWork, owesWatchWork } from "./bot-session-owed-work.ts";
-import { botMayRunAsSession, profileBotSession } from "./bot-session-profile.ts";
+import { profileBotSession } from "./bot-session-profile.ts";
 import type { BotMeteredRuns } from "./bot-spend-window.ts";
 import { endUnrecordedStopWork, writeOwnerStop } from "./bot-stop.ts";
 import { BotWatchExpiry } from "./bot-watch-expiry.ts";
@@ -169,7 +172,6 @@ export class BotSessionHost {
 	private readonly answers = new BotMailAnswering({
 		agentDir: () => this.ports.agentDir(),
 		now: () => this.ports.timers().port("bot-replies").now(),
-		store: () => this.ports.store(),
 		deliver: (agentId, message, options, origin, sender) => this.deliver(agentId, message, options, origin, sender),
 		warn: (message) => this.ports.warn(message),
 	});
@@ -228,6 +230,11 @@ export class BotSessionHost {
 			},
 			this.holder,
 		);
+		const warn = ports.warn.bind(ports);
+		const owedInbox = (agentId: string) =>
+			readBotInboxOwed(ports.agentDir(), agentId, warn, (origin, reason) => {
+				void this.answers.refuse(agentId, origin, reason);
+			});
 		this.owed = new BotOwedWork(
 			{
 				agentDir: () => ports.agentDir(),
@@ -239,7 +246,7 @@ export class BotSessionHost {
 				heldElsewhere: (agentId) => this.view.heldElsewhere(agentId),
 				hostOf: (agentId) => this.view.hostOf(agentId),
 				savedSessionOf: (agentId) => this.view.savedSessionOf(agentId),
-				waiting: (agentId) => this.readInbox(agentId).waiting,
+				waiting: owedInbox,
 				sessionBot: this.lookupSessionBot,
 				definedCwd: (record, sender) => this.admission.define(record, sender).cwd,
 				currentKey: (record, sender) => this.admission.currentKey(record, sender),
@@ -272,9 +279,13 @@ export class BotSessionHost {
 			watching: () => this.view.watching(),
 			hosted: () => [...this.entries.keys()],
 			give: (agentId, message) => this.giveRecord(agentId, message),
-			settleGiven: (agentId, message) => {
+			scheduledOutcome: (agentId, ref) => {
 				const entry = this.entries.get(agentId);
-				return entry !== undefined && this.answers.settle(entry, message.origin);
+				return entry ? scheduledBotTurnOutcome(entry.sessionManager.getBranch(), ref) : "unknown";
+			},
+			settleGiven: (agentId, item) => {
+				const entry = this.entries.get(agentId);
+				return entry !== undefined && this.answers.settle(entry, item.message.origin, item);
 			},
 			refuseMail: (agentId, origin, reason) => this.answers.refuse(agentId, origin, reason),
 			busy: (agentId) => {
@@ -298,10 +309,10 @@ export class BotSessionHost {
 				return entry && { session: entry.session, busy: this.holdsLoaded(entry) };
 			},
 			settling: (agentId) => this.loading.get(agentId) ?? this.closing.get(agentId),
-			// Read through a link: a release only reads, so a linked pointer or session file never keeps the bot.
 			savedSessionOf: (agentId) => savedSessionFile(ports.agentDir(), agentId, "follow"),
 			closedSessionOf: (agentId) => this.view.savedSessionOf(agentId),
-			waiting: (agentId) => this.readInbox(agentId).waiting,
+			waiting: owedInbox,
+			settleMail: (agentId, item, reason) => this.answers.release(agentId, item, reason),
 			sessionBot: this.lookupSessionBot,
 			hasHome: (agentId) => this.hasHome(agentId),
 			heldElsewhere: (agentId) => this.view.heldElsewhere(agentId),
@@ -349,7 +360,6 @@ export class BotSessionHost {
 		return entry !== undefined && this.stops.take(agentId, entry).failure === undefined;
 	}
 
-	/** Takes the messages written to the inbox of a bot this host runs; a failure reaches the owner as a warning. */
 	private takeInbox(agentId: string): void {
 		void this.inbox
 			.drain(agentId)
@@ -489,6 +499,23 @@ export class BotSessionHost {
 		origin: BotDeliveryOrigin,
 		sender: BotSender = this.ports.sender(),
 	): Promise<BotOperatorMessageDispatchResult> {
+		const reply = queueBotReply({
+			agentDir: this.ports.agentDir(),
+			agentId,
+			message,
+			mode,
+			origin,
+			sender,
+			stopped: this.stopped,
+			record: () => this.ports.store().getBot(agentId),
+			runsAsSession: (record) => this.runsAsSession(record, sender),
+			wake: () => {
+				this.changed(agentId);
+				if (this.entries.has(agentId)) this.takeInbox(agentId);
+				else this.owed.ask(agentId);
+			},
+		});
+		if (reply) return reply;
 		let entry: BotSessionEntry;
 		try {
 			entry = await this.open(agentId, sender);
@@ -523,7 +550,8 @@ export class BotSessionHost {
 		// The orchestrator's ask and a worker's mail always pass through the inbox, kept there until the turn that took them
 		// ends, so a host killed first gives them again and their sender is answered; admitted here first, so a refusal
 		// answers the send itself.
-		const returned = origin !== "owner" && returnedMailSender(origin) !== undefined;
+		const returned =
+			origin !== "owner" && (returnedMailSender(origin) !== undefined || origin.from?.startsWith("bot:") === true);
 		if (returned && !behindStop) this.admitNow(entry);
 		const waits =
 			origin === "owner"
@@ -547,15 +575,14 @@ export class BotSessionHost {
 		return result;
 	}
 
-	/**
-	 * Gives one inbox record to the bot's loaded session (`BotInboxDrain`): the owner's words at once, leaving the queue. A
-	 * mail record (words under a recorded origin) is given only to an idle session, never into its own queue, whose record
-	 * keeps no origin (a restored copy reads as the channel's third party): it waits while the session runs, and once given
-	 * it is kept as given until that turn ends, so a host killed before the turn's entry is written gives it again.
-	 */
+	/** Replay durable mail before giving fresh input. Only an idle session may take a recorded origin. */
 	private async giveRecord(agentId: string, message: BotInboxMessage): Promise<BotInboxGiven> {
 		const entry = this.entries.get(agentId);
 		if (!entry || this.stopped) return "gone";
+		const { origin } = message;
+		if (message.replySnapshot || (origin?.ref !== undefined && branchHoldsTurnRef(entry.sessionManager, origin.ref)))
+			return "given";
+		if (message.expiresAt !== undefined) requireOpenBotWindow(message.expiresAt, this.idleTimers().now());
 		if (message.projectBound && realPathIdentity(entry.cwd) !== realPathIdentity(message.from.cwd)) {
 			if (!this.isBusy(entry) && !unfinishedGoalProgress(entry.session.getGoalStateSnapshot()))
 				this.closeIfIdle(entry, true);
@@ -572,16 +599,8 @@ export class BotSessionHost {
 				() => this.settle(entry),
 				(message) => this.ports.warn(message),
 			);
-		const { origin } = message;
-		// Its transcript took it already: a returned mail whose turn ended where no answer was sent is answered now.
-		if (origin?.ref !== undefined && branchHoldsTurnRef(entry.sessionManager, origin.ref)) {
-			if (returnedMailSender(origin) === undefined) return "take";
-			if (this.isBusy(entry)) return "keep";
-			return this.answers.settle(entry, origin) ? "take" : "keep";
-		}
-
 		if (origin !== undefined && this.isBusy(entry)) return "keep";
-		await this.give(entry, message.text, message.mode, origin ?? "owner");
+		await this.give(entry, message.text, message.mode, origin ?? "owner", message.expiresAt);
 		return origin === undefined ? "take" : "given";
 	}
 
@@ -602,6 +621,7 @@ export class BotSessionHost {
 		message: string,
 		mode: BotOperatorMessageOptions["mode"],
 		origin: BotDeliveryOrigin,
+		expiresAt?: number,
 	): Promise<BotOperatorMessageDispatchResult> {
 		const { agentId } = entry;
 		const recorded = origin === "owner" ? undefined : origin;
@@ -618,6 +638,7 @@ export class BotSessionHost {
 			if (this.stopped || this.entries.get(agentId) !== entry || this.closing.has(agentId))
 				throw new BotOwnerError((t) => t.botTeam.botSessionsClosing(agentId));
 			if (gate.stops !== stopEpoch) throw new BotOwnerError((t) => t.botTeam.botMessageNotTaken(agentId));
+			if (expiresAt !== undefined) requireOpenBotWindow(expiresAt, this.idleTimers().now());
 			this.admitNow(entry);
 		} catch (error) {
 			entry.inFlight--;
@@ -631,7 +652,7 @@ export class BotSessionHost {
 		const continued = entry.session.messages.length > 0;
 		gate.submitted++;
 		const { accepted: ok, reason } = await awaitBotPromptAcceptance(
-			(preflight) => submitBotPrompt(this.ports.agentDir(), entry, message, mode === "queue", recorded, preflight),
+			(preflight) => submitBotPrompt(this.ports, entry, message, mode === "queue", recorded, preflight, expiresAt),
 			(error) => this.notify(agentId, interfaceText().botTeam.botTurnFailed(agentId, errorText(error))),
 			() => {
 				gate.submitted--;

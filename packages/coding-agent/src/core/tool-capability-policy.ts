@@ -243,21 +243,9 @@ export function toolUsesPathScope(toolName: string): boolean {
 	return getToolCapabilityPolicy(toolName)?.enforcements.includes("path-scope") ?? false;
 }
 
-/** Whether a routine tool call's schedule is a watch (an event routine on the watch source). */
-function argsSaveWatchSchedule(args: unknown): boolean {
-	const schedule = isNonNullObject(args) && "schedule" in args ? args.schedule : undefined;
-	return (
-		isNonNullObject(schedule) &&
-		"kind" in schedule &&
-		schedule.kind === "event" &&
-		"source" in schedule &&
-		schedule.source === "watch"
-	);
-}
-
 /**
- * What a routine's owner read in its store about the routine a call names: whether that routine, at the revision the
- * call expects, runs workers. A missing, foreign, changed or unreadable target reads as running them.
+ * Whether the routine's owner determined that the validated call runs workers. A missing, malformed, foreign,
+ * changed or unreadable target reads as running them.
  */
 export interface RoutineCallFacts {
 	readonly tool: typeof ROUTINE_TOOL_NAME;
@@ -284,16 +272,12 @@ export function toolCapabilityRequirementClauses(
 	const name = toolName.toLowerCase();
 	if (name === ROUTINE_TOOL_NAME && args !== undefined) {
 		const action = toolAction(args, isNonNullObject);
-		// A watch runs no worker: its firing wakes the agent that armed it, so saving or resuming one is planning, not
-		// delegation. Only the store knows what a resumed routine is, so resume relaxes on its owner's facts alone.
-		const savesWatch = (action === "create" || action === "update") && argsSaveWatchSchedule(args);
-		const resumesWatch = action === "resume" && facts?.tool === ROUTINE_TOOL_NAME && !facts.targetRunsWorkers;
-		return action === "list" ||
-			action === "get" ||
-			action === "pause" ||
-			action === "delete" ||
-			savesWatch ||
-			resumesWatch
+		// Only the routine owner can resolve the validated, effective execution mode and target revision.
+		const noWorker =
+			(action === "create" || action === "update" || action === "run" || action === "resume") &&
+			facts?.tool === ROUTINE_TOOL_NAME &&
+			facts.targetRunsWorkers === false;
+		return action === "list" || action === "get" || action === "pause" || action === "delete" || noWorker
 			? [["workflow.plan"]]
 			: [["workflow.plan"], ["workflow.delegate"]];
 	}

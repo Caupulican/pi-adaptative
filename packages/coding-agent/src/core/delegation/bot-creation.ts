@@ -6,6 +6,8 @@
  */
 
 import type { OrchestrationDelegationLimits } from "../orchestration/contracts.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
+import { botNameKey } from "./bot-naming.ts";
 import type { LeadRequest, LeadResult } from "./leader-delegation.ts";
 import type { PersistentBotRecord } from "./persistent-bot-team-store.ts";
 
@@ -27,40 +29,90 @@ export function leaderDelegationLimits(maxDepth: number): OrchestrationDelegatio
 export interface BotCreationRequest {
 	/** The bot's id; when left out the harness names the bot from its purpose and the answer says which id it chose. */
 	readonly agentId?: string;
+	/** The human-readable name; the stable id remains a separate handle. */
+	readonly displayName?: string;
 	/** The bot's standing instructions; it opens the bot's system prompt on every turn. */
 	readonly soul?: string;
 	readonly description?: string;
-	/** `<provider>/<model>`; the session's current model when omitted. */
+	/** `<provider>/<model>`; own bots default to the session model, leader helpers retain worker routing. */
 	readonly model?: string;
 	readonly thinkingLevel?: string;
-	/** A bot edits files only when asked to; a leader's bot is granted it only when that leader can write itself. */
+	/** The owner must grant persistent writes. Helpers also require a writable leader. */
 	readonly canWrite?: boolean;
+	/** Standing leader designation, only with the owner's explicit authorization. */
+	readonly leader?: boolean;
 }
 
 /** The creation fields a tool call carries, with the absent ones left out. */
-export function botCreationRequestFrom(input: {
-	readonly agentId?: string | undefined;
-	readonly soul?: string;
-	readonly description?: string;
-	readonly model?: string;
-	readonly thinkingLevel?: string;
-	readonly canWrite?: boolean;
-}): BotCreationRequest {
+export function botCreationRequestFrom(input: BotCreationRequest): BotCreationRequest {
 	return {
 		...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+		...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
 		...(input.soul !== undefined ? { soul: input.soul } : {}),
 		...(input.description !== undefined ? { description: input.description } : {}),
 		...(input.model !== undefined ? { model: input.model } : {}),
 		...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
 		...(input.canWrite !== undefined ? { canWrite: input.canWrite } : {}),
+		...(input.leader !== undefined ? { leader: input.leader } : {}),
 	};
 }
 
 export interface CreatedBotView {
 	readonly agentId: string;
+	readonly displayName: string;
 	readonly modelRef: string;
 	readonly canWrite: boolean;
+	readonly leader: boolean;
 	readonly createdBy: string;
+}
+
+/** Replay and collision decisions share the same roster snapshot held by the store's write lock. */
+export function existingBotCreation(
+	bots: ReadonlyMap<string, PersistentBotRecord>,
+	receipt: NonNullable<PersistentBotRecord["creationReceipt"]>,
+): PersistentBotRecord | undefined {
+	if (!isSha256Hex(receipt.key) || !isSha256Hex(receipt.intent)) throw new Error("Invalid bot creation receipt.");
+	const matching = [...bots.values()].filter((bot) => bot.creationReceipt?.key === receipt.key);
+	if (matching.length > 1) throw new Error("Bot creation receipt is ambiguous; refusing replay.");
+	const previous = matching[0];
+	if (!previous) return undefined;
+	if (previous.creationReceipt?.intent !== receipt.intent)
+		throw new Error("This bot creation was already used for a different request.");
+	if (previous.retired) throw new Error(`Bot ${previous.agentId} was retired; its creation cannot be replayed.`);
+	return { ...previous };
+}
+
+export function assertFreshBot(
+	bots: ReadonlyMap<string, PersistentBotRecord>,
+	agentId: string,
+	limit?: { readonly createdBy: string; readonly max: number },
+	requestedName?: string,
+): void {
+	if (bots.has(agentId)) throw new Error(`A bot named ${agentId} already exists.`);
+	if (requestedName !== undefined) {
+		const name = botNameKey(requestedName);
+		if ([...bots.values()].some((bot) => botNameKey(bot.displayName) === name))
+			throw new Error(`A bot named ${requestedName.trim()} already exists.`);
+	}
+	if (!limit) return;
+	const made = [...bots.values()].filter((bot) => bot.createdBy === limit.createdBy && !bot.retired).length;
+	if (made >= limit.max)
+		throw new Error(
+			`${limit.createdBy} already keeps ${made} bots of its own; retire one before creating another for it.`,
+		);
+}
+
+/** How a direct message reaches a bot, before its model and admission checks. */
+export type BotExecutionRoute = "session" | "worker" | "linked" | "retired";
+
+/** The direct-message route selected by the same session admission policy used by dispatch, not a readiness guarantee. */
+export function botExecutionRoute(
+	bot: PersistentBotRecord,
+	runsAsSession: (bot: PersistentBotRecord) => boolean,
+): BotExecutionRoute {
+	if (bot.retired) return "retired";
+	if (bot.remote) return "linked";
+	return runsAsSession(bot) ? "session" : "worker";
 }
 
 /** One bot as the `bot` tool's list shows it. */
@@ -71,10 +123,12 @@ export type BotToolListEntry = {
 	leader: boolean;
 	remote?: true;
 	retired: boolean;
+	/** Direct-message route; model, authentication and admission may still refuse a message. */
+	executionRoute: BotExecutionRoute;
 	createdBy?: string;
 };
 
-export function botToolListEntry(bot: PersistentBotRecord): BotToolListEntry {
+export function botToolListEntry(bot: PersistentBotRecord, executionRoute: BotExecutionRoute): BotToolListEntry {
 	return {
 		agentId: bot.agentId,
 		...(bot.displayName ? { displayName: bot.displayName } : {}),
@@ -82,6 +136,7 @@ export function botToolListEntry(bot: PersistentBotRecord): BotToolListEntry {
 		leader: bot.leader === true,
 		...(bot.remote ? { remote: true as const } : {}),
 		retired: bot.retired === true,
+		executionRoute,
 		...(bot.createdBy ? { createdBy: bot.createdBy } : {}),
 	};
 }
@@ -90,7 +145,7 @@ export interface BotToolPort {
 	/** Sends a message to a bot and returns at once; the bot's answer reaches the orchestrator as an event. */
 	ask(agentId: string, message: string, idempotencyKey?: string): Promise<void>;
 	/** Creates a bot: the orchestrator's own, or with `forLeader` that leader's own bot (the record names it as creator). */
-	create(request: BotCreationRequest, forLeader: string | undefined): CreatedBotView;
+	create(request: BotCreationRequest, forLeader: string | undefined, invocationId: string): CreatedBotView;
 	/** Hands a goal to a leader; its one Outcome reaches the orchestrator as an event when the goal ends. */
 	lead(request: LeadRequest): LeadResult;
 	/** The bots the roster holds, each by the id the caller asks it by and the name its record shows. */

@@ -1,4 +1,6 @@
+/** Accepts durable parent inputs and runs their selected batch under one foreground submission. */
 import type { Agent, AgentMessage, CustomMessage } from "../kernel/index.ts";
+import { ROUTINE_SESSION_PROMPT_TYPE } from "../kernel/session/parent-input-custom-types.ts";
 import {
 	type ParentInputAppendReceipt,
 	type ParentInputMode,
@@ -12,9 +14,12 @@ import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "./orchestration/worker-receipt-origin.ts";
 import { ParentInputSteerController, type ParentInputSteerDeps } from "./parent-input-steer.ts";
 import { batchCarriesProactiveAngle } from "./proactivity/active-work-proactivity.ts";
+import { DeliveryRetry } from "./retry-backoff.ts";
 import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
 import { isSessionAppendAnchorCurrent, persistedSessionFile } from "./session-snapshot.ts";
+import { isFileLockContentionError } from "./util/atomic-file.ts";
+import type { TimerPort } from "./util/timer-port.ts";
 
 /**
  * How an input reaches the session. `turn` starts a turn of its own and `next-owner-turn` rides with the owner's next turn
@@ -71,6 +76,8 @@ export interface ParentInputDeliveryDeps {
 	steer?: ParentInputSteerDeps["steer"];
 	commitRoutedMessages?(): void;
 	shouldSkipPendingTurnInput?(input: PersistedParentInput): boolean;
+	withScheduledPromptBinding?(action: () => void): void;
+	scheduledPromptTimers?(): TimerPort;
 	withWakeExecutionPolicy?<T>(inputs: readonly PersistedParentInput[], run: () => Promise<T>): Promise<T>;
 	hasActiveSelfCompaction?(): boolean;
 }
@@ -126,6 +133,7 @@ export class ParentInputDeliveryController {
 	private readonly unsubscribe: () => void;
 	private readonly steers: ParentInputSteerController | undefined;
 	private readonly abort = new AbortController();
+	private readonly bindingRetry: DeliveryRetry;
 	private active = false;
 	private readonly deliveries = new Set<Promise<ParentInputReceipt>>();
 	private closed = false;
@@ -147,6 +155,11 @@ export class ParentInputDeliveryController {
 		this.foreground = foreground;
 		this.goals = goals;
 		this.afterTurn = afterTurn;
+		this.bindingRetry = new DeliveryRetry({
+			timers: deps.scheduledPromptTimers,
+			wake: () => this.schedule(),
+			onError: (error) => this.fail(error),
+		});
 		const steer = deps.steer?.bind(deps);
 		this.steers = steer
 			? new ParentInputSteerController({
@@ -352,6 +365,7 @@ export class ParentInputDeliveryController {
 
 	shutdown(): void {
 		this.closed = true;
+		this.bindingRetry.reset();
 		this.deferredDisplays.clear();
 		this.steers?.shutdown();
 		this.abort.abort(new Error("Parent input delivery closed."));
@@ -359,7 +373,15 @@ export class ParentInputDeliveryController {
 	}
 
 	private schedule(): void {
-		if (!this.active || this.closed || this.blocked || this.wake || this.deps.hasActiveSelfCompaction?.()) return;
+		if (
+			!this.active ||
+			this.closed ||
+			this.blocked ||
+			this.wake ||
+			this.bindingRetry.pending ||
+			this.deps.hasActiveSelfCompaction?.()
+		)
+			return;
 		try {
 			if (this.deps.getSessionManager().getPendingParentInputs("turn").length === 0) return;
 		} catch (error) {
@@ -401,8 +423,21 @@ export class ParentInputDeliveryController {
 		return this.closed || (lease !== undefined && (lease.signal.aborted || !this.foreground.ownsSubmission(lease)));
 	}
 
+	/** Only an unbound scheduled singleton can be retired after its wake manifest has opened. */
+	private skipObsolete(manager: SessionManager, input: PersistedParentInput, opened: boolean): boolean {
+		const entry = manager.getEntry(input.entryId);
+		const scheduled = entry?.type === "custom_message" && entry.customType === ROUTINE_SESSION_PROMPT_TYPE;
+		if ((opened && !scheduled) || !this.deps.shouldSkipPendingTurnInput?.(input)) return false;
+		return manager.skipPendingParentInput(
+			input.metadata.deliveryId,
+			scheduled ? "obsolete_session_prompt" : "obsolete_angle",
+			{ allowUnopenedTurn: true },
+		);
+	}
+
 	private async drain(): Promise<void> {
 		const manager = this.deps.getSessionManager();
+		let contention: unknown;
 		let lease: ForegroundSubmissionLease;
 		try {
 			lease = await this.foreground.acquireSubmission(this.abort.signal);
@@ -415,14 +450,7 @@ export class ParentInputDeliveryController {
 			let skippedAny = false;
 			if (!manager.getParentInputWake() && this.deps.shouldSkipPendingTurnInput) {
 				for (const pendingTurn of manager.getPendingParentInputs("turn")) {
-					if (
-						this.deps.shouldSkipPendingTurnInput(pendingTurn) &&
-						manager.skipPendingParentInput(pendingTurn.metadata.deliveryId, "obsolete_angle", {
-							allowUnopenedTurn: true,
-						})
-					) {
-						skippedAny = true;
-					}
+					if (this.skipObsolete(manager, pendingTurn, false)) skippedAny = true;
 				}
 			}
 			if (skippedAny) {
@@ -455,15 +483,69 @@ export class ParentInputDeliveryController {
 			const opening = openings[0];
 			if (openings.length !== inputs.length || opening?.role !== "custom")
 				throw new Error("A parent input is missing from canonical history.");
+			let retired = false;
 			const runBatch = async (): Promise<void> => {
 				if (!manager.getParentInputWake()?.completed) {
+					// Preparing history or waiting on policy can cross a window boundary or an owner edit.
+					if (inputs.length === 1 && this.skipObsolete(manager, inputs[0]!, true)) {
+						retired = true;
+						syncSessionMessagesPreservingPrefix(agent, manager);
+						return;
+					}
 					// Only the run answering this batch binds its provider requests to the wake.
 					// Post-turn corrections hold the submission but answer a new prompt of their own.
-					const deactivate = manager.activateParentInputWake(wake.wakeId);
+					const scheduled = inputs.length === 1 && opening.customType === ROUTINE_SESSION_PROMPT_TYPE;
+					const stale = new Error("Scheduled session prompt became obsolete before its first request binding.");
+					let refused = false;
+					const deactivate = manager.activateParentInputWake(
+						wake.wakeId,
+						scheduled
+							? () => {
+									if (this.deps.shouldSkipPendingTurnInput?.(inputs[0]!)) {
+										refused = true;
+										throw stale;
+									}
+								}
+							: undefined,
+						scheduled
+							? (bind) => {
+									if (!this.deps.withScheduledPromptBinding)
+										throw new Error("Scheduled prompt binding guard is unavailable.");
+									// Only contention acquiring this lock is safe to retry. A write error inside
+									// the callback can mean an uncertain commit, even if it has the same errno.
+									let entered = false;
+									try {
+										this.deps.withScheduledPromptBinding(() => {
+											entered = true;
+											contention = undefined;
+											bind();
+										});
+									} catch (error) {
+										if (!entered && isFileLockContentionError(error)) contention = error;
+										throw error;
+									}
+								}
+							: undefined,
+					);
 					try {
 						await this.foreground.runCommittedHistory(openings, lease, this.abort.signal);
+					} catch (error) {
+						if (error !== stale) throw error;
 					} finally {
 						deactivate();
+					}
+					if (contention && !refused) throw contention;
+					if (refused) {
+						this.assertCurrent(manager, inputs[0]!, lease);
+						if (
+							!manager.skipPendingParentInput(inputs[0]!.metadata.deliveryId, "obsolete_session_prompt", {
+								allowUnopenedTurn: true,
+							})
+						)
+							throw stale;
+						retired = true;
+						syncSessionMessagesPreservingPrefix(agent, manager);
+						return;
 					}
 				}
 				for (const input of inputs) this.assertCurrent(manager, input, lease);
@@ -476,14 +558,20 @@ export class ParentInputDeliveryController {
 				}
 			};
 			await (this.deps.withWakeExecutionPolicy ? this.deps.withWakeExecutionPolicy(inputs, runBatch) : runBatch());
+			if (retired) return;
 			for (const input of inputs) this.assertCurrent(manager, input, lease);
 			manager.settleParentInputWake(wake.wakeId);
 		} catch (error) {
+			if (contention && error === contention && !this.wakeCut(lease)) {
+				this.bindingRetry.schedule();
+				if (this.bindingRetry.pending) return;
+			}
 			// Blocked until another submission's epoch either way: a cut wake waits for it rather than undoing the owner's abort.
 			this.blockedEpoch = lease.epoch;
 			this.blocked = true;
 			if (!this.wakeCut(lease)) throw error;
 		} finally {
+			if (!this.bindingRetry.pending) this.bindingRetry.reset();
 			if (this.foreground.ownsSubmission(lease)) this.foreground.releaseSubmission(lease);
 		}
 	}

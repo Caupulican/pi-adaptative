@@ -21,10 +21,6 @@ import type { CacheCustody } from "./context/cache-custody.ts";
 import type { CostGuardController } from "./cost-guard-controller.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
-import {
-	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
-	OBJECTIVE_ROUTE_PROMPT_PREFIX,
-} from "./goals/goal-continuation-prompt.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type ExplicitGoalStartAuthority, parseExplicitGoalStartAuthority } from "./goals/natural-language-goal.ts";
 import { OwnerGoalIntent, type OwnerGoalIntentPorts } from "./goals/owner-goal-intent.ts";
@@ -60,7 +56,6 @@ import { assistantAnswerText } from "./system-one/claim-delivery.ts";
 import { type SystemOneController, SystemOneStageInterruptedError } from "./system-one/controller.ts";
 import type { OwnerPolicyQueue } from "./system-one/owner-policy-queue.ts";
 import type { SystemPromptBuilder } from "./system-prompt-builder.ts";
-import { formatTaskStepsContext, type TaskStepsState } from "./tasks/task-state.ts";
 import type { ToolProtocolController } from "./tool-protocol-controller.ts";
 import { sendUserMessageOriginError, stampChannelInput } from "./turn-origin.ts";
 import { boundedLine } from "./util/bounded-line.ts";
@@ -195,7 +190,6 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	checkContextWindowUsageWarning(): void;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	checkCompaction(lastAssistant: AssistantMessage, continueAfter: boolean): Promise<boolean>;
-	getTaskStepsStateSnapshot(): TaskStepsState | undefined;
 	getMemorySystem(): MemorySystem;
 	getAgentDir(): string;
 	getCwd(): string;
@@ -996,7 +990,6 @@ export class PromptSubmissionController {
 				this.deps.emit({ type: "message_start", message: userMessage });
 			}
 
-			// Keep the UI busy through model readiness, authentication and compaction.
 			routingStarted = true;
 			this.deps.emit({ type: "routing_start" });
 
@@ -1085,21 +1078,6 @@ export class PromptSubmissionController {
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			stagedNextTurn = stageNextTurnMessages(this.deps, messages);
 
-			// Cheap task-step state must also reach internal continuations (turn-economics B6).
-			const taskStepsState = this.deps.getTaskStepsStateSnapshot();
-			const taskStepsContext = taskStepsState ? formatTaskStepsContext(taskStepsState, 12) : undefined;
-			if (taskStepsState && taskStepsContext) {
-				messages.push(
-					createCustomMessage(
-						"task_steps_context",
-						taskStepsContext,
-						false,
-						{ revision: taskStepsState.revision },
-						turnTimestamp,
-					),
-				);
-			}
-
 			const pipelineContextMessage =
 				options?.internalContextType && this.deps.getMemorySystem() !== "icm"
 					? undefined
@@ -1169,9 +1147,7 @@ export class PromptSubmissionController {
 			throw error;
 		}
 
-		// The routing/prep phase is over — either we're about to hand off into the turn (which emits
-		// its own agent_start/streaming events right after), or messages is unexpectedly unset and we
-		// bail below. Either way nothing is left "routing" past this point.
+		// End routing before either handing off the turn or returning without messages.
 		if (routingStarted) this.deps.emit({ type: "routing_end" });
 
 		if (!messages) return;
@@ -1193,16 +1169,10 @@ export class PromptSubmissionController {
 		let submissionFailure: { readonly error: unknown } | undefined;
 		try {
 			// Recheck ownership after hooks and before consuming the captured context.
+			options?.assertGoalExecutionCurrent?.();
 			this.deps.goals.beginExecution(admittedGoalId, {
 				adoptNewGoal: goalToolStartAuthority !== undefined,
 				provisionalTokenBudget: goalToolStartAuthority?.tokenBudget,
-				routedPrompt:
-					options?.internalContextType === GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE &&
-					promptMessage.role === "custom" &&
-					typeof promptMessage.content === "string" &&
-					promptMessage.content.startsWith(OBJECTIVE_ROUTE_PROMPT_PREFIX)
-						? { content: promptMessage.content, timestamp: promptMessage.timestamp }
-						: undefined,
 			});
 			this.deps.goals.setStartAuthority(goalToolStartAuthority);
 			// Messages added while hooks ran remain past this captured count for the following turn.
@@ -1263,6 +1233,8 @@ export class PromptSubmissionController {
 				submissionSignal,
 				options?.onDispatched,
 				isAuthorized,
+				undefined,
+				options?.beforePromptStart,
 			);
 			const presentation = this.deps.goals.getCompletionPresentationSignal();
 			const postflightSignal =

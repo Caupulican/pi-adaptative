@@ -1,6 +1,9 @@
 /** 0 means unbounded. Codex-style goals continue until a real terminal condition by default. */
 export const DEFAULT_GOAL_CONTINUE_MAX_TURNS = 0;
 export const DEFAULT_GOAL_CONTINUE_MAX_STALL_TURNS = 20;
+export const MIN_AGENT_BLOCK_STALL_TURNS = 3;
+/** Shared instruction for goal context, tool help and a refused agent block. */
+export const AGENT_BLOCK_GUIDANCE = `Block only when the same verified owner/approval boundary or capability impossibility persists for at least ${MIN_AGENT_BLOCK_STALL_TURNS} consecutive no-progress goal turns despite distinct recovery approaches, with no meaningful progress possible without owner input or external change.`;
 export const DEFAULT_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES = 0;
 export const DEFAULT_GOAL_AUTO_CONTINUE = true;
 export const DEFAULT_GOAL_AUTO_CONTINUE_DELAY_MS = 0;
@@ -23,3 +26,6 @@ export const MAX_GOAL_AUTO_CONTINUE_DELAY_MS = 60_000;
  * detection that runs on top of it) before the goal loop requires inspection and a different approach.
  */
 export const DEFAULT_GOAL_WORKER_WAIT_MS = 3_600_000; // 60 minutes
+
+/** An expired deadline prompts reconciliation. Work still held by a live owner gets a short recheck. */
+export const EXPIRED_WORKER_RECHECK_MS = 60_000;

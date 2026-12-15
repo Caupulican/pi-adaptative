@@ -321,6 +321,18 @@ function resolveWriteRoots(cwd: string, writePaths: readonly string[]): string[]
 	return writePaths.map((entry) => (path.isAbsolute(entry) ? path.resolve(entry) : path.resolve(cwd, entry)));
 }
 
+/** Host-built local readers, catalogs and lookup's independently accounted nested calls. */
+const UNMETERED_LOCAL_TOOLS = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"repo_read",
+	LOOKUP_TOOL_NAME,
+	"search",
+	TOOL_SCHEMA_SEARCH_NAME,
+]);
+
 function createLaneTools(
 	cwd: string,
 	names: readonly string[],
@@ -682,7 +694,11 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				...(scratchRoots.length > 0 ? { scratchReadPaths: scratchRoots } : {}),
 			})
 		: undefined;
-	const toolUsage = new LaneToolUsage(gateway ? (usage) => gateway.recordUsage(usage) : undefined);
+	const toolUsage = new LaneToolUsage(
+		gateway ? (usage) => gateway.recordUsage(usage) : undefined,
+		gateway ? () => gateway.providerRequest(true) : undefined,
+		gateway ? () => gateway.providerRequest(false) : undefined,
+	);
 	const deniedPaths = options.deniedPaths ? shellFacts.deniedPaths : undefined;
 	// The lane's grep tool skips every protected file a directory search reaches (`excludeFile` above), so the
 	// boundary admits such a search without a file filter; process lanes scope spills to their own scratch directory
@@ -969,44 +985,49 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	const admittedTools = watchedTools.map((tool) =>
 		wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
 			...executor,
-			execute: (toolCallId, args, signal, onUpdate) =>
-				toolUsage.run(toolCallId, async () => {
-					try {
-						const refused = await admission.admit(
-							{ toolCallId, toolName: tool.name, args, executionContext, pathAuthority },
-							signal,
-						);
-						signal?.throwIfAborted();
-						toolUsage.assertOpen();
-						admission.assertAdmittedHealthy();
-						if (refused?.block) {
-							throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
-						}
-						const observers = [...executionObservers];
-						let started = 0;
-						let result: Awaited<ReturnType<typeof executor.execute>> | undefined;
-						activeParentToolNames.set(toolCallId, tool.name);
-						try {
-							for (const observer of observers) {
-								started++;
-								observer.start(toolCallId, tool.name, args);
+			execute: async (toolCallId, args, signal, onUpdate) => {
+				try {
+					toolUsage.assertOpen();
+					const refused = await admission.admit(
+						{ toolCallId, toolName: tool.name, args, executionContext, pathAuthority },
+						signal,
+					);
+					signal?.throwIfAborted();
+					toolUsage.assertOpen();
+					admission.assertAdmittedHealthy();
+					if (refused?.block)
+						throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
+					return await toolUsage.run(
+						toolCallId,
+						async () => {
+							const observers = [...executionObservers];
+							let started = 0;
+							let result: Awaited<ReturnType<typeof executor.execute>> | undefined;
+							activeParentToolNames.set(toolCallId, tool.name);
+							try {
+								for (const observer of observers) {
+									started++;
+									observer.start(toolCallId, tool.name, args);
+								}
+								const rawResult = await executor.execute(toolCallId, args, signal, onUpdate);
+								const content = fenceToolOutput(tool.name, rawResult.content);
+								result = content === rawResult.content ? rawResult : { ...rawResult, content };
+								return result;
+							} catch (error) {
+								const { receipt } = describeThrownToolError(error);
+								if (receipt) result = { content: [], details: receipt, isError: true };
+								throw error;
+							} finally {
+								activeParentToolNames.delete(toolCallId);
+								for (let index = 0; index < started; index++) observers[index]!.end(toolCallId, result);
 							}
-							const rawResult = await executor.execute(toolCallId, args, signal, onUpdate);
-							const content = fenceToolOutput(tool.name, rawResult.content);
-							result = content === rawResult.content ? rawResult : { ...rawResult, content };
-							return result;
-						} catch (error) {
-							const { receipt } = describeThrownToolError(error);
-							if (receipt) result = { content: [], details: receipt, isError: true };
-							throw error;
-						} finally {
-							activeParentToolNames.delete(toolCallId);
-							for (let index = 0; index < started; index++) observers[index]!.end(toolCallId, result);
-						}
-					} finally {
-						pendingGrantCharges.delete(toolCallId);
-					}
-				}),
+						},
+						UNMETERED_LOCAL_TOOLS.has(tool.name),
+					);
+				} finally {
+					pendingGrantCharges.delete(toolCallId);
+				}
+			},
 		})),
 	);
 	const tools = getPathAliasTable
@@ -1026,7 +1047,8 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		.map((tool) =>
 			wrapToolExecution(tool, (executor) => ({
 				...executor,
-				execute: (id, ...args) => toolUsage.run(id, () => executor.execute(id, ...args)),
+				execute: (id, ...args) =>
+					toolUsage.run(id, () => executor.execute(id, ...args), UNMETERED_LOCAL_TOOLS.has(tool.name)),
 			})),
 		);
 	laneToolsByName = new Map(catalog.map((tool) => [tool.name, tool]));

@@ -13,7 +13,7 @@ import {
 } from "../autonomy/lane-tracker.ts";
 import { ProtectedPathWatch } from "../autonomy/protected-path-watch.ts";
 import { appendLaneRecordSnapshot, getLatestLaneRecordSnapshots } from "../autonomy/session-lane-record.ts";
-import { recordUsageReceipt, type UsageReceipt, validUsageReceipt } from "../cost/usage-receipt.ts";
+import { recordUsageReceipt, type UsageReceipt, usageReceiptOf, validUsageReceipt } from "../cost/usage-receipt.ts";
 import {
 	MAX_MANAGED_LANE_SUMMARY_BYTES,
 	type ManagedLaneDispatch,
@@ -28,7 +28,12 @@ import { EMPTY_ATTEMPT_USAGE, validateProviderUsage } from "../orchestration/att
 import { type ExecutionGrant, objectiveTakesNewWork } from "../orchestration/contracts.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
 import { type LeaderAction, parseLeaderAction } from "../orchestration/leader-action.ts";
-import { linkedMachineId, linkedTurnRole, remoteLeaderRole } from "../orchestration/linked-placement.ts";
+import {
+	linkedInvoiceOwner,
+	linkedMachineId,
+	linkedTurnRole,
+	remoteLeaderRole,
+} from "../orchestration/linked-placement.ts";
 import {
 	type AttemptRuntimeState,
 	attemptAwaitingLease,
@@ -272,6 +277,8 @@ export class ManagedLaneController {
 		this.ensureHydrated();
 		if (event.phase === "dispatch") {
 			let runtimeLease: RuntimeWorkLease | undefined;
+			if (event.dispatch.profileId === "remote-job" && host.linkedJob !== true)
+				throw new Error("A remote-job dispatch requires its host-owned linked-job placer.");
 			// The delegated lanes' grant parser: a malformed or oversized claim is refused before any durable state.
 			const knowledgeReferences = parseKnowledgeGrantReferences(event.dispatch.knowledgeReferences ?? []);
 			const delegationObjectiveId = host.delegationObjectiveId;
@@ -350,7 +357,10 @@ export class ManagedLaneController {
 				);
 				// Register the actual execution fence while live so a paid receipt can still reach this
 				// objective after cancellation. A replay preserves the existing generation and its counters.
-				if (linkedTurnRole(prepared.attempt.dispatch) && isLeasedOrRunningAttemptStatus(prepared.attempt.status))
+				if (
+					linkedInvoiceOwner(prepared.attempt.dispatch) &&
+					isLeasedOrRunningAttemptStatus(prepared.attempt.status)
+				)
 					this.lifecycle.ledger.runtime.beginAttemptUsage(
 						prepared.handle,
 						prepared.attempt.usageAccounting ? undefined : EMPTY_ATTEMPT_USAGE,
@@ -574,6 +584,7 @@ export class ManagedLaneController {
 	 * outcome the end already charged a second time.
 	 */
 	chargeLateReceipt(charge: PlacedLateReceipt): PlacedLateCharge {
+		if (charge.requireDurableMatch && !charge.attemptId) return "unattributed";
 		const attempts = this.lifecycle.getTaskRuntimeSnapshot().attempts;
 		const attemptId =
 			charge.attemptId ??
@@ -594,19 +605,39 @@ export class ManagedLaneController {
 		)
 			return "unattributed";
 		if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return "running";
-		this.chargeAttemptReceipt(attempt, validUsageReceipt(charge.receipt));
+		this.chargeAttemptReceipt(attempt, validUsageReceipt(charge.receipt), charge.requireDurableMatch === true);
 		return "charged";
 	}
 
 	/** The session receipt and the objective share the admitted attempt's accounting identity. */
-	private chargeAttemptReceipt(attempt: AttemptRuntimeState, receipt: UsageReceipt): UsageReceipt {
-		const { recorded, receipt: received } = recordUsageReceipt(this.deps.getSessionManager(), {
-			reportId: `managed-worker:${attempt.attemptId}`,
+	private chargeAttemptReceipt(
+		attempt: AttemptRuntimeState,
+		receipt: UsageReceipt,
+		requireDurableMatch = false,
+	): UsageReceipt {
+		if (requireDurableMatch && (!linkedInvoiceOwner(attempt.dispatch) || !attempt.lease || !attempt.usageAccounting))
+			throw new Error("The placed attempt has no durable invoice accounting generation.");
+		const manager = this.deps.getSessionManager();
+		const reportId = `managed-worker:${attempt.attemptId}`;
+		const { recorded, receipt: received } = recordUsageReceipt(manager, {
+			reportId,
 			label: "managed-worker",
 			...receipt,
 		});
+		if (requireDurableMatch) {
+			if (
+				received.costUsd !== receipt.costUsd ||
+				received.meteredCostUsd !== receipt.meteredCostUsd ||
+				received.totalTokens !== receipt.totalTokens
+			)
+				throw new Error("The attempt already holds a different usage receipt.");
+			const entry = manager.getEntries().find((candidate) => usageReceiptOf(candidate)?.reportId === reportId);
+			if (entry && manager.isPersisted() && !manager.isEntryPersisted(entry.id)) manager.flushBufferedEntries();
+			if (!entry || !manager.isEntryPersisted(entry.id))
+				throw new Error("The final invoice receipt is not yet persisted.");
+		}
 		if (recorded) this.deps.emit?.({ type: "usage_updated" });
-		if (linkedTurnRole(attempt.dispatch) && attempt.lease && attempt.usageAccounting) {
+		if (linkedInvoiceOwner(attempt.dispatch) && attempt.lease && attempt.usageAccounting) {
 			// An invoiced zero settles a hold even when the executor did not split its billing.
 			// An omitted amount, or a synthetic local terminal with no receipt, establishes nothing.
 			const meteredCostUsd = received.meteredCostUsd ?? (received.costUsd === 0 ? 0 : undefined);

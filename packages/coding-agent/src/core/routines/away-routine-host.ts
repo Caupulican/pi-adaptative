@@ -60,16 +60,19 @@ import {
 	routineAwaySpendRoom,
 } from "./routine-away-spend.ts";
 import {
+	MAX_ROUTINE_OCCURRENCES,
 	ROUTINE_AWAY_HELD_REASON,
 	RoutineAdmissionRefused,
 	type RoutineOccurrence,
 	routineAwayHeld,
 	routineEnded,
-	routineJournalRoom,
 	routineJournalShare,
 	routineOpensAt,
 } from "./routine-contract.ts";
-import { RoutineSchedulerController, routineHostEventFeed } from "./routine-scheduler-controller.ts";
+import { routineHostEventFeed } from "./routine-event-projection.ts";
+import { routineJournalRoom } from "./routine-journal-selection.ts";
+import { routineRunsWorkers } from "./routine-save-origin.ts";
+import { RoutineSchedulerController } from "./routine-scheduler-controller.ts";
 import type { RoutineStorePort } from "./routine-store-port.ts";
 import { RoutineWorkerExecutor } from "./routine-worker-executor.ts";
 
@@ -395,7 +398,7 @@ export class AwayRoutineSupervisor {
 		let waitingForRoom = false;
 
 		for (const routine of store.listRoutines()) {
-			if (!routine.enabled || routine.target.kind !== "session") continue;
+			if (!routine.enabled || routine.target.kind !== "session" || !routineRunsWorkers(routine.schedule)) continue;
 			if (routineEnded(routine, nowMs) !== undefined) continue;
 			const snapshot = routine.executionSnapshot;
 			const sessionFile = snapshot?.savedIntent.receiptOrigin.sessionFile;
@@ -403,8 +406,6 @@ export class AwayRoutineSupervisor {
 			// An event routine is due whenever its source delivers: its parent's feed decides it, no slot is due here. With
 			// no sources or CI events off (the owner's own switch, which stops CI in the session too) nothing is followed.
 			if (routine.schedule.kind === "event") {
-				// A watch is evaluated by its open session only; the away host has no condition to follow for it.
-				if (routine.schedule.source === "watch") continue;
 				if (!this.deps.eventSources || this.deps.ciEvents?.() === false) continue;
 				const entry = work(routine.target.parentSessionId);
 				const current = routine.awayRefusal?.reason;
@@ -455,7 +456,15 @@ export class AwayRoutineSupervisor {
 			if (!share.fits && share.exit !== undefined) next = Math.min(next, share.exit);
 		}
 		// A full journal makes room by time when an entry's retention or away charge ends; otherwise by a store change.
-		const journal = routineJournalRoom(occurrences, nowMs);
+		const roomOf = (current: readonly RoutineOccurrence[]) =>
+			current.length < MAX_ROUTINE_OCCURRENCES
+				? { room: true as const }
+				: routineJournalRoom(
+						current,
+						nowMs,
+						new Map(store.listRoutines().map((routine) => [routine.routineId, routine])),
+					);
+		const journal = roomOf(occurrences);
 		if (!journal.room && journal.exit !== undefined && [...parents.values()].some((entry) => entry.due.length > 0))
 			next = Math.min(next, journal.exit);
 		/**
@@ -467,7 +476,7 @@ export class AwayRoutineSupervisor {
 			const shareless = entry.dueRoutines.filter(
 				(routineId) => !routineJournalShare(current, routineId, nowMs).fits,
 			);
-			return `${fileStamp(entry.sessionFile)}|${modelsStamp}|${[...entry.due].sort().join(",")}|${routineJournalRoom(current, nowMs).room}|${shareless.sort().join(",")}`;
+			return `${fileStamp(entry.sessionFile)}|${modelsStamp}|${[...entry.due].sort().join(",")}|${roomOf(current).room}|${shareless.sort().join(",")}`;
 		};
 		for (const occurrence of occurrences) {
 			if (occurrence.target.kind !== "session") continue;

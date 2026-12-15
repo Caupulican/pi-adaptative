@@ -9,12 +9,12 @@ import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { unpricedModelWords } from "../cost/session-turn-spend-bound.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import type { ModelRegistry } from "../model-registry.ts";
+import { botMayRunAsSession } from "./bot-execution-policy.ts";
 import { type BotModelRefusal, BotModelRefusedError } from "./bot-model-refusal.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
 import type { BotSender } from "./bot-session-host-ports.ts";
 import {
 	type BotSessionDefinition,
-	botMayRunAsSession,
 	ownBotSession,
 	ownBotSessionKey,
 	profileBotSession,

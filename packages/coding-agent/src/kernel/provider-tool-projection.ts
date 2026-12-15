@@ -1,6 +1,10 @@
 import { isRecord, snapshotToolSchema, type Tool, type ToolActivationEvidence } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
-import { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE } from "./session/parent-input-custom-types.ts";
+import {
+	PARENT_INPUT_WAKE_CUSTOM_TYPE,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
+	TASK_STEPS_CONTEXT_CUSTOM_TYPE,
+} from "./session/parent-input-custom-types.ts";
 import type { AgentMessage } from "./types.ts";
 
 /**
@@ -27,7 +31,7 @@ const IN_WAKE_CUSTOM_TYPES = new Set([
 	"pi_tool_failure_ledger",
 	"context_visibility_projection",
 	"memory_context",
-	"task_steps_context",
+	TASK_STEPS_CONTEXT_CUSTOM_TYPE,
 	"active_pipeline_context",
 	"parent-note-selection",
 	"reflection_turn_cue",

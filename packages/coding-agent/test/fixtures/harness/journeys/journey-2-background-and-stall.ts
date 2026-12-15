@@ -572,7 +572,11 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 		const e9Session = e9Aux.session;
 		const e9InitialReached = createBarrier();
 		const e9Gate = createBarrier();
-		const e9Seen: { snapshot?: ReturnType<typeof e9Session.getGoalRuntimeSnapshot>; recovery?: boolean } = {};
+		const e9Seen: {
+			snapshot?: ReturnType<typeof e9Session.getGoalRuntimeSnapshot>;
+			recovery?: boolean;
+			stalledTurns?: number;
+		} = {};
 		world.provider.enqueue(
 			"root",
 			calls("e9-goal-start", [
@@ -605,9 +609,13 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 							name: "e9-continuation-21",
 							check: (request) => {
 								e9Seen.snapshot = e9Session.getGoalRuntimeSnapshot({ maxStallTurns: 20 });
-								e9Seen.recovery = requestTexts(request).some((value) =>
-									value.includes("RECOVERY REQUIRED: 20 turns"),
+								const goalRecord = requestTexts(request).findLast((value) =>
+									value.startsWith("ACTIVE GOAL — HOST-OWNED"),
 								);
+								e9Seen.recovery =
+									goalRecord?.includes("Inspect the blocker and challenge the assumption") ?? false;
+								const facts = goalRecord?.split("\n")[1];
+								e9Seen.stalledTurns = facts ? JSON.parse(facts).stalledTurns : undefined;
 							},
 							reply: { content: [{ type: "text", text: "No change yet." }] },
 						}
@@ -639,6 +647,7 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 			e9Before.continuation.openRequirementIds,
 		);
 		expect(e9Seen.recovery, "the twenty-first continuation carries the recovery instruction").toBe(true);
+		expect(e9Seen.stalledTurns, "the current projection carries the stall count").toBe(20);
 		expect(e9Result.stopReason, "the host invocation cap ends the loop after twenty-one turns").toBe(
 			"max_turns_reached",
 		);
@@ -1237,13 +1246,17 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 		`${label}: the budget edit leaves the deadline alarm as it was`,
 	).toEqual(armed);
 	const timeoutRead = createBarrier();
-	const seen: { action?: string; reasonCode?: string } = {};
+	const seen: { action?: string; reasonCode?: string; instruction?: string; requirementIds?: string[] } = {};
 	world.provider.enqueue("root", {
 		name: `${label}-timeout-pass`,
-		check: () => {
+		check: (request) => {
 			const decision = session.getGoalRuntimeSnapshot({ maxStallTurns }).continuation;
 			seen.action = decision.action;
 			seen.reasonCode = decision.reasonCode;
+			const record = requestTexts(request).findLast((value) => value.startsWith("ACTIVE GOAL — HOST-OWNED"));
+			seen.instruction = record?.split("\n").find((line) => line.startsWith("The worker wait expired."));
+			const facts = record?.split("\n")[1];
+			seen.requirementIds = facts ? JSON.parse(facts).timedOutWorkerRequirements : undefined;
 			timeoutRead.release();
 		},
 		reply: {
@@ -1261,6 +1274,9 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 	expect(seen, `${label}: the woken pass runs on the worker wait timeout`).toEqual({
 		action: "continue",
 		reasonCode: "worker_wait_timeout",
+		instruction:
+			"The worker wait expired. Inspect current status and results before recovering or reassigning unfinished work.",
+		requirementIds: [REQUIREMENT_ID],
 	});
 	expect(
 		world.provider.reached.filter((name) => name.startsWith(`root:${label}-timeout`)),

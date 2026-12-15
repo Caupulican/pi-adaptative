@@ -5,7 +5,11 @@ import type { RequestPreflightContext, RequestPreflightResult } from "../../kern
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
 import type { IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import { usageDeltaFromProviderUsage } from "../orchestration/attempt-usage.ts";
-import type { GatewayUsageDelta, ProviderBudgetReservation } from "../orchestration/capability-gateway.ts";
+import type {
+	CapabilityGateway,
+	GatewayUsageDelta,
+	ProviderBudgetReservation,
+} from "../orchestration/capability-gateway.ts";
 import type { WorkerTranscriptMessage } from "./worker-conversation-store.ts";
 import { equalWorkerTranscriptValues } from "./worker-transcript-equality.ts";
 
@@ -14,6 +18,22 @@ export class WorkerCompletionProtocolError extends Error {
 		super(message);
 		this.name = "WorkerCompletionProtocolError";
 	}
+}
+
+function settledResponse(reason: string): boolean {
+	return reason !== "error" && reason !== "aborted";
+}
+
+/** Connect one provider-turn receipt owner to the generation's usage gateway. */
+export function workerProviderBilling(gateway: CapabilityGateway | undefined) {
+	return gateway
+		? {
+				requestIsMetered: () => gateway.requestIsMetered(),
+				recordUsage: (delta: GatewayUsageDelta, metered: boolean) => gateway.recordUsage(delta, metered),
+				beginRequest: () => gateway.providerRequest(true),
+				closeRequest: () => gateway.providerRequest(false),
+			}
+		: {};
 }
 
 // Provider usage supplies cost components, while billing classification belongs to the host.
@@ -60,7 +80,10 @@ function hasUsage(delta: ChargedUsageDelta): boolean {
  */
 export class WorkerProviderTurnProtocol {
 	private readonly acquireReservation: (request?: RequestPreflightContext) => Promise<ProviderBudgetReservation>;
-	private readonly recordUsage: ((delta: GatewayUsageDelta) => void) | undefined;
+	private readonly recordUsage: ((delta: GatewayUsageDelta, metered: boolean) => void) | undefined;
+	private readonly requestIsMetered: () => boolean;
+	private readonly beginRequest: () => void;
+	private readonly closeRequest: () => void;
 	private readonly signal: AbortSignal;
 	private readonly onFailure: (error: unknown) => void;
 	private readonly callbackAccountedUsage = createEmptyUsage();
@@ -72,18 +95,32 @@ export class WorkerProviderTurnProtocol {
 	private generation = 0;
 	private closed = false;
 	private lateAssistantPending = false;
+	private heldMetered = true;
+	private lateMetered = true;
+	private heldUnpriced = false;
+	private lateUnpriced = false;
+	private heldMayCost = false;
+	private lateMayCost = false;
+	private meteredPreflights = 0;
+	private requestClosed = true;
 	private successfulPreflights = 0;
 	private consumedPreflights = 0;
 
 	constructor(options: {
 		/** `request`: the provider request about to be sent, offered to a budget that prices it. */
 		acquireReservation(request?: RequestPreflightContext): Promise<ProviderBudgetReservation>;
-		recordUsage?(delta: GatewayUsageDelta): void;
+		recordUsage?(delta: GatewayUsageDelta, metered: boolean): void;
+		requestIsMetered?(): boolean;
+		beginRequest?(): void;
+		closeRequest?(): void;
 		signal: AbortSignal;
 		onFailure(error: unknown): void;
 	}) {
 		this.acquireReservation = options.acquireReservation;
 		this.recordUsage = options.recordUsage;
+		this.requestIsMetered = options.requestIsMetered ?? (() => true);
+		this.beginRequest = options.beginRequest ?? (() => undefined);
+		this.closeRequest = options.closeRequest ?? (() => undefined);
 		this.signal = options.signal;
 		this.onFailure = options.onFailure;
 	}
@@ -112,7 +149,17 @@ export class WorkerProviderTurnProtocol {
 					"Worker completion provider preflight resolved after its ownership fence closed.",
 				);
 			}
+			const metered = this.requestIsMetered();
+			this.beginRequest();
+			this.requestClosed = false;
 			this.held = acquired;
+			this.heldMetered = metered;
+			this.heldUnpriced = metered && (request === undefined || request.model.costDefaulted === true);
+			this.heldMayCost =
+				metered &&
+				request !== undefined &&
+				Object.values(request.model.cost).some((rate) => typeof rate === "number" && rate > 0);
+			if (this.heldMetered) this.meteredPreflights += 1;
 			this.heldConsumed = false;
 			this.assistantUsageAccounted = false;
 			acquired = undefined;
@@ -137,10 +184,12 @@ export class WorkerProviderTurnProtocol {
 			);
 		this.generation += 1;
 		this.successfulPreflights -= 1;
+		if (this.heldMetered) this.meteredPreflights -= 1;
+		this.settleRequest();
 		this.releaseHeldReservation();
 	}
 
-	accountAssistantUsage(usage: Usage): void {
+	accountAssistantUsage(usage: Usage, settled = true): void {
 		this.assertOutstandingReservation();
 		if (this.assistantUsageAccounted) {
 			this.fail(
@@ -149,17 +198,27 @@ export class WorkerProviderTurnProtocol {
 				),
 			);
 		}
-		this.recordAssistantReceipt(usage);
+		this.recordAssistantReceipt(usage, this.heldMetered);
+		if (settled && this.hasFinalPricedUsage(usage, this.heldUnpriced, this.heldMayCost)) this.settleRequest();
 		this.assistantUsageAccounted = true;
 	}
 
+	accountAssistantMessage(message: { usage: Usage; stopReason: string }): void {
+		this.accountAssistantUsage(message.usage, settledResponse(message.stopReason));
+	}
+
 	/** Billing survives abort for the one admitted response that had not yet been accounted. */
-	accountLateAssistantUsage(usage: Usage): void {
+	accountLateAssistantUsage(usage: Usage, settled = true): void {
 		if (!this.closed || !this.signal.aborted || !this.lateAssistantPending) {
 			this.fail(new WorkerCompletionProtocolError("Worker completion has no pending late assistant receipt."));
 		}
-		this.recordAssistantReceipt(usage);
+		this.recordAssistantReceipt(usage, this.lateMetered);
+		if (settled && this.hasFinalPricedUsage(usage, this.lateUnpriced, this.lateMayCost)) this.settleRequest();
 		this.lateAssistantPending = false;
+	}
+
+	accountLateAssistantMessage(message: { usage: Usage; stopReason: string }): void {
+		this.accountLateAssistantUsage(message.usage, settledResponse(message.stopReason));
 	}
 
 	/** Account usage before releasing a tool-request turn for nested or subsequent provider work. */
@@ -207,21 +266,24 @@ export class WorkerProviderTurnProtocol {
 		return this.held !== undefined && !this.heldConsumed;
 	}
 
-	/** Conservatively charge only provider-result usage not already evidenced by assistant callbacks. */
+	/** shortcut: aggregate-only mixed-billing usage is metered; upgrade when results identify each request's usage. */
 	accountUnverifiedResultUsageDelta(reported: Usage): boolean {
-		return this.chargeCumulativeUsage(reported);
+		return this.chargeCumulativeUsage(reported, this.successfulPreflights === 0 || this.meteredPreflights > 0);
 	}
 
 	close(): void {
 		if (!this.closed) {
 			this.lateAssistantPending = this.hasOutstandingAssistantReservation() && !this.assistantUsageAccounted;
+			this.lateMetered = this.heldMetered;
+			this.lateUnpriced = this.heldUnpriced;
+			this.lateMayCost = this.heldMayCost;
 			this.closed = true;
 			this.generation += 1;
 		}
 		this.releaseHeldReservation();
 	}
 
-	private recordAssistantReceipt(usage: Usage): void {
+	private recordAssistantReceipt(usage: Usage, metered: boolean): void {
 		try {
 			usageDeltaFromProviderUsage(usage);
 		} catch (error) {
@@ -230,17 +292,29 @@ export class WorkerProviderTurnProtocol {
 		}
 		const cumulative = structuredClone(this.callbackAccountedUsage);
 		addUsage(cumulative, usage);
-		this.chargeCumulativeUsage(cumulative);
+		this.chargeCumulativeUsage(cumulative, metered);
 		addUsage(this.callbackAccountedUsage, usage);
 	}
 
+	private settleRequest(): void {
+		if (this.requestClosed) return;
+		this.requestClosed = true;
+		this.closeRequest();
+	}
+
+	private hasFinalPricedUsage(usage: Usage, unpriced: boolean, mayCost: boolean): boolean {
+		return (
+			!unpriced && hasUsage(positiveUsageDelta(usage, createEmptyUsage())) && !(mayCost && usage.cost.total === 0)
+		);
+	}
+
 	/** Callback sums and a returned aggregate describe the same spend, in either arrival order. */
-	private chargeCumulativeUsage(reported: Usage): boolean {
+	private chargeCumulativeUsage(reported: Usage, metered: boolean): boolean {
 		try {
 			usageDeltaFromProviderUsage(reported);
 			const delta = positiveUsageDelta(reported, this.chargedUsage);
 			if (!hasUsage(delta)) return false;
-			this.recordUsage?.(delta);
+			this.recordUsage?.(delta, metered);
 			addUsage(this.chargedUsage, {
 				input: delta.inputTokens,
 				output: delta.outputTokens,

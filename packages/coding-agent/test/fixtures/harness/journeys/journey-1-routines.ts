@@ -1908,6 +1908,7 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 	}
 	await runJourney1AwayService(world, profile);
 	await runJourney1RoutineIntake(world, profile);
+	await runJourney1SessionPromptIntake(world);
 }
 
 /**
@@ -2153,12 +2154,10 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 		expect(
 			routineScheduleInputOf(routine.schedule),
 			"the host compiles the stated part of the day to its fixed hour on every day, with a start window",
-		).toMatchObject({ kind: "calendar", cron: "0 9 * * *", maxLatenessMs: 1_800_000 });
+		).toMatchObject({ kind: "calendar", cron: "0 9 * * *", maxLatenessMs: 1_800_000, wakeSession: true });
 		expect(routine.origin?.defaults, "the origin records what the host chose").toEqual(hostDefaults);
-		expect(
-			routine.executionSnapshot?.savedIntent.executionContract.worker.profile.readOnly,
-			"intake grants no write authority",
-		).toBe(true);
+		expect(routine.executionSnapshot, "a same-session routine has no worker authority snapshot").toBeUndefined();
+		expect(routine.receiptOrigin?.sessionId, "the routine keeps the session it wakes").toBe(parentSessionId);
 		expect(
 			retained.batch?.requests?.map((request) => request.prompt),
 			"neither pasted request (quoted or undelimited) nor an hour the words read differently is retained",
@@ -2173,9 +2172,9 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 		);
 		const contentOf = (entry: ReturnType<typeof notices>[number] | undefined): string =>
 			entry?.type === "custom_message" && typeof entry.content === "string" ? entry.content : "";
-		const notice = notices().find((entry) => contentOf(entry).startsWith("Scheduled (read-only): "))!;
+		const notice = notices().find((entry) => contentOf(entry).startsWith("Scheduled (same session): "))!;
 		const content = contentOf(notice);
-		expect(content).toContain("Scheduled (read-only): every day at 09:00 (");
+		expect(content).toContain("Scheduled (same session): every day at 09:00 (");
 		expect(content).toContain(` - ${JSON.stringify(instruction)}\nRoutine ${routine.routineId} was created`);
 		expect(content, "the notice names every host choice").toContain(`so the host chose: ${hostDefaults.join("; ")}.`);
 		const droppedNotices = notices().filter((entry) => contentOf(entry).startsWith("Could not schedule "));
@@ -2234,7 +2233,9 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 			...text("routine-intake-unanswered-reply", "Noted."),
 			check: (request) => {
 				const context = JSON.stringify(request.context.messages);
-				expect(context, "the creation notice reaches the owner's next turn").toContain("Scheduled (read-only): ");
+				expect(context, "the creation notice reaches the owner's next turn").toContain(
+					"Scheduled (same session): ",
+				);
 				expect(context, "the drop notice reaches the owner's next turn").toContain(
 					"Could not schedule what reads as a request: ",
 				);
@@ -2630,6 +2631,10 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 			.find((entry) => entry.origin?.endCondition !== undefined);
 		expect(conditional, "the conditional request becomes a routine").toBeDefined();
 		const conditionalId = conditional!.routineId;
+		expect(
+			conditional!.executionSnapshot?.savedIntent.executionContract.worker.profile.readOnly,
+			"a conditional routine retains read-only worker authority",
+		).toBe(true);
 		const endCondition = conditional!.origin!.endCondition!;
 		expect(endCondition, "the host keeps the end the owner stated, from their own words").toBe(
 			"until the release ships",
@@ -2734,6 +2739,195 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 			open = false;
 			expect(await world.disposeSessionInBody(root.session)).toBeUndefined();
 		}
+		await world.provider.waitForProducers();
+		for (const track of tracks) world.provider.retireOptional(track);
+	}
+}
+
+/** A grounded recurring request wakes its original session at the due slot without dispatching a worker. */
+async function runJourney1SessionPromptIntake(world: HarnessWorld): Promise<void> {
+	const agentDir = `${world.agentDir}-routine-session-prompt`;
+	const manager = world.createSessionManager(agentDir);
+	const { session } = await world.createRootSession("root", {
+		agentDir,
+		sessionManager: manager,
+		settings: icmContinuousSettings("worker-c", {
+			autoLearn: { enabled: false },
+			proactivity: { enabled: false },
+			workerDelegation: {
+				modelPins: { default: { provider: HARNESS_PROVIDER, modelId: "worker-a", thinkingLevel: "off" } },
+			},
+		}),
+	});
+	const tracks = registerCompactionTracks(
+		world,
+		"session-prompt-intake-compaction",
+		12,
+		"Scheduled work in the original session.",
+	);
+	const store = () => session.backgroundLanes.getBotTeamStore();
+	const sessionId = manager.getSessionId();
+	const sourceText = "Check src/limits.ts every 30 minutes.";
+	const task = "Check src/limits.ts";
+	const workerRequests = () => world.provider.requests.filter((request) => request.model.id === "worker-a").length;
+	const ownerEntries = () =>
+		manager.getEntries().filter((entry) => entry.type === "message" && entry.message.role === "user");
+	try {
+		world.systemOne.enterPhase("session-prompt-owner", {});
+		world.provider.enqueue("root", text("session-prompt-owner-reply", "Noted."));
+		await withDeadline(world.trace, "session prompt owner request", session.prompt(sourceText));
+		const source = getOwnerEvidenceSnapshots(manager.getCustomEntriesOnBranch([OWNER_EVIDENCE_CUSTOM_TYPE])).at(-1)!;
+		expect(source.text).toBe(sourceText);
+		world.systemOne.enterPhase("session-prompt-intake", {
+			requests_automation: { kind: "noul", probability: 0.98 },
+			explicit: { kind: "noul", probability: 0.98 },
+			faithful: { kind: "noul", probability: 0.98 },
+		});
+		world.provider.enqueue(
+			"root",
+			{
+				name: "session-prompt-extraction",
+				check: (request) => {
+					expect(request.context.tools?.map((tool) => tool.name)).toEqual([ROUTINE_INTAKE_SUBMISSION_TOOL_NAME]);
+					expect(JSON.stringify(request.context.messages)).toContain(sourceText);
+				},
+				reply: {
+					content: [
+						{
+							type: "toolCall",
+							id: "session-prompt-extraction",
+							name: ROUTINE_INTAKE_SUBMISSION_TOOL_NAME,
+							arguments: {
+								messages: [
+									{
+										id: "m1",
+										requests: [
+											{
+												instruction: task,
+												when: "every 30 minutes",
+												timing: { kind: "interval", every: 30, unit: "minute" },
+											},
+										],
+									},
+								],
+							},
+						},
+					],
+					stopReason: "toolUse",
+				},
+			},
+			...(world.systemOne.enabled
+				? []
+				: [
+						knowledgeJudgment(
+							"session-prompt-intake-judgment",
+							"routine.intake",
+							[
+								{ id: "explicit", value: true, confidence: 0.98 },
+								{ id: "faithful", value: true, confidence: 0.98 },
+							],
+							() => task,
+						),
+					]),
+		);
+		const intakeDone = new Promise<void>((resolve) => {
+			const stops: Array<() => void> = [];
+			const check = () => {
+				if (
+					store()
+						.listRoutines()
+						.filter((entry) => entry.origin?.sourceId === source.sourceId).length !== 1 ||
+					store().getRoutineIntakeSession(sessionId)?.batch !== undefined ||
+					!manager
+						.getEntries()
+						.some((entry) => entry.type === "custom_message" && entry.customType === "routine-intake")
+				)
+					return;
+				for (const stop of stops.splice(0)) stop();
+				resolve();
+			};
+			stops.push(store().subscribe(check), manager.onEntriesPersisted(check));
+			check();
+		});
+		expect(
+			await withDeadline(world.trace, "session prompt intake alarm", world.timers.whenArmed("routine-intake")),
+		).toBe(2_000);
+		expect(world.timers.advance("routine-intake", 2_000)).toBe(1);
+		await withDeadline(world.trace, "session prompt saved from owner words", intakeDone);
+		expect(session.backgroundLanes.getRoutineIntakeStatus()).toMatchObject({
+			state: "active",
+			...(world.systemOne.enabled ? {} : { judge: `structured-llm (${HARNESS_PROVIDER}/root)` }),
+			last: { status: "completed", sources: 1, created: 1, refused: 0 },
+		});
+		const routine = store()
+			.listRoutines()
+			.find((entry) => entry.origin?.sourceId === source.sourceId)!;
+		expect(routine.prompt).toBe(task);
+		expect(routineScheduleInputOf(routine.schedule)).toMatchObject({
+			kind: "interval",
+			intervalMs: 1_800_000,
+			wakeSession: true,
+		});
+		expect(routine.receiptOrigin?.sessionId).toBe(sessionId);
+		expect(routine.executionSnapshot).toBeUndefined();
+		const ownersBeforeWake = ownerEntries().length;
+		const workersBeforeWake = workerRequests();
+		const attemptsBeforeWake = Object.keys(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).sort();
+		const wakeReached = createBarrier();
+		world.systemOne.enterPhase("session-prompt-due", {});
+		world.provider.enqueue(
+			"root",
+			{
+				...calls("session-prompt-read", [
+					{ id: "session-prompt-read", name: "read", arguments: { path: LIMITS_PATH } },
+				]),
+				check: (request) => {
+					expect(JSON.stringify(request.context.messages), "the due turn receives the saved task").toContain(task);
+					wakeReached.release();
+				},
+			},
+			text("session-prompt-answer", "Checked the requested file."),
+		);
+		const due = routine.nextRunAt;
+		expect(await withDeadline(world.trace, "session prompt clock armed", world.timers.whenArmed("routines"))).toBe(
+			20_000,
+		);
+		expect(due - world.timers.port("routines").now()).toBeGreaterThan(0);
+		expect(world.timers.advance("routines", due - world.timers.port("routines").now())).toBe(1);
+		await withDeadline(world.trace, "scheduled prompt wakes the same session", wakeReached.promise);
+		await withDeadline(world.trace, "scheduled prompt turn completes", session.waitForForegroundIdle());
+		const wakes = manager
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === "routine-session-prompt");
+		expect(wakes).toHaveLength(1);
+		const wake = wakes[0]!;
+		expect(wake.type === "custom_message" && typeof wake.content === "string" ? wake.content : "").toContain(
+			JSON.stringify(task),
+		);
+		expect(manager.getSessionId()).toBe(sessionId);
+		expect(ownerEntries()).toHaveLength(ownersBeforeWake);
+		expect(workerRequests()).toBe(workersBeforeWake);
+		expect(
+			Object.keys(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).sort(),
+			"the wake admitted no delegated attempt",
+		).toEqual(attemptsBeforeWake);
+		expect(
+			store()
+				.listRoutines()
+				.filter((entry) => entry.origin?.sourceId === source.sourceId),
+		).toHaveLength(1);
+		expect(
+			store()
+				.listRoutineOccurrences({ routineId: routine.routineId })
+				.filter((entry) => entry.trigger.kind === "schedule"),
+		).toHaveLength(1);
+		expect(
+			world.timers.armedDelays("routine-intake"),
+			"a routine wake is not another owner scheduling request",
+		).toEqual([]);
+		world.trace.mark("root", "routine.session-prompt-intake");
+	} finally {
+		expect(await world.disposeSessionInBody(session)).toBeUndefined();
 		await world.provider.waitForProducers();
 		for (const track of tracks) world.provider.retireOptional(track);
 	}

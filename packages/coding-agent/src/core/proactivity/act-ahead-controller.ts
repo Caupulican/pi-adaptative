@@ -25,6 +25,7 @@ import type { WorkerDelegationRequest } from "../delegation/worker-delegation-re
 import { projectWorkerLaneRecord } from "../delegation/worker-lane-projection.ts";
 import { type CiAttemptTerminalEvent, ciSubjectKey, ciThreadKey } from "../events/host-event-contract.ts";
 import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
+import { recordedAttemptMeteredCostUsd } from "../orchestration/attempt-usage.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { RoutineHostEventFact, RoutineHostEventFeed } from "../routines/routine-contract.ts";
@@ -402,11 +403,18 @@ export class ActAheadController {
 			if (notification.status === "pending") pending.push(notification.notificationId);
 		}
 		this.deps.workers.acknowledge(pending);
-		// The day's dollars are metered spend: an attempt on a subscription model spends none of them.
+		// The day's dollars are the attempt's recorded metered share, including any earlier model.
 		const spent = attempts.every((attempt) => attempt.usageAccounting)
-			? attempts
-					.filter((attempt) => this.deps.workers.isMeteredAttempt(attempt))
-					.reduce((sum, attempt) => sum + (attempt.usageAccounting?.total.costUsd ?? 0), 0)
+			? attempts.reduce(
+					(sum, attempt) =>
+						sum +
+						recordedAttemptMeteredCostUsd(
+							attempt,
+							this.deps.workers.isMeteredAttempt(attempt),
+							snapshot.checkpoints,
+						),
+					0,
+				)
 			: charge;
 		const outcome = VALIDATED_WORKER_STATUSES.has(record.status)
 			? await this.validate(base, lane, admitted)

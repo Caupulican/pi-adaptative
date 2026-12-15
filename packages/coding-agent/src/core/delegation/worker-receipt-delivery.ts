@@ -1,9 +1,11 @@
+/** Reconcile completed worker receipts with their parent journal before acknowledging delivery. */
 import { lstatSync } from "node:fs";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { OrchestrationEvent } from "../orchestration/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import { deliverableWorkerReceipt } from "../orchestration/worker-receipt-publication.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
+import type { TimerPort } from "../util/timer-port.ts";
 import { ReceiptDeliveryLoop } from "./receipt-delivery-loop.ts";
 import { WorkerReceiptParentLedger } from "./worker-receipt-parent-ledger.ts";
 
@@ -28,6 +30,7 @@ export function accessExistingWorkerStore(
 interface WorkerReceiptDeliveryDeps {
 	readonly runtime: Pick<DurableTaskRuntime, "getSnapshot" | "acknowledgeWorkerReceipts">;
 	getSessionManager(): SessionManager;
+	timers?(): TimerPort;
 	subscribe(listener: (event: OrchestrationEvent) => void): () => void;
 	isDisposed(): boolean;
 	warn(message: string): void;
@@ -50,7 +53,15 @@ export class WorkerReceiptDelivery {
 				deps.getSessionManager().onEntriesPersisted(signal),
 			],
 			isDisposed: () => deps.isDisposed(),
-			flush: () => this.flush(),
+			timers: deps.timers,
+			flush: () => {
+				try {
+					this.flush();
+				} catch (error) {
+					this.loop.retryFailure();
+					throw error;
+				}
+			},
 			warn: (message) => deps.warn(message),
 			failureMessage: "Worker receipt recovery remains pending",
 		});
@@ -83,6 +94,7 @@ export class WorkerReceiptDelivery {
 				this.deps.runtime.acknowledgeWorkerReceipts(attempt.attemptId, acknowledgement);
 				this.reported.delete(attempt.attemptId);
 			} catch (error) {
+				this.loop.retryFailure();
 				if (this.reported.has(attempt.attemptId)) continue;
 				this.reported.add(attempt.attemptId);
 				this.loop.warn(

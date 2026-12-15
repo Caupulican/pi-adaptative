@@ -25,7 +25,7 @@ import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import type { BotSessionCompilation } from "../delegation/bot-session-compile.ts";
-import { type PersistentBotRecord, RESERVED_BOT_CREATOR_IDS } from "../delegation/persistent-bot-team-store.ts";
+import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import {
 	type ContextFileReadScope,
 	READ_TOOL_NAMES,
@@ -108,15 +108,6 @@ export function botSessionToolNames(canWrite: boolean): string[] {
 	return canWrite
 		? [...reads, ...own, ...WRITE_TOOL_NAMES, "python", STABLE_SHELL_TOOL_NAME]
 		: [...[...reads, STABLE_SHELL_TOOL_NAME].filter(toolSurvivesReadOnly), ...own];
-}
-
-/**
- * Whether the record may answer in a session of its own at all: a leader and a bot a leader made (it works inside that
- * leader's tree and reaches its leader through `bot_message`, which a session lacks) run as workers until leaders fold
- * into ordinary bots (phase 4). A bot made from a profile also asks its profile (`profileBotSession`).
- */
-export function botMayRunAsSession(record: Pick<PersistentBotRecord, "leader" | "createdBy">): boolean {
-	return record.leader !== true && (record.createdBy === undefined || RESERVED_BOT_CREATOR_IDS.has(record.createdBy));
 }
 
 /**

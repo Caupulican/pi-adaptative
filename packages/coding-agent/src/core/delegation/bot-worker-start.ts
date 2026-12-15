@@ -4,6 +4,7 @@
  * by the same resolution (`bot-session-compile.ts`).
  */
 
+import { botModelChosenByOwner } from "../bots/bot-execution-policy.ts";
 import { isOrchestrationThinkingLevel } from "../orchestration/thinking-level-guard.ts";
 import { botStartModelStance, type WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
 import type { PersistentBotRecord } from "./persistent-bot-team-store.ts";
@@ -13,7 +14,15 @@ export function botWorkerStart(
 	policy: WorkerModelPinPolicy,
 	bot: Pick<
 		PersistentBotRecord,
-		"leader" | "profileId" | "soul" | "provider" | "modelId" | "createdBy" | "canWrite" | "thinkingLevel"
+		| "leader"
+		| "profileId"
+		| "soul"
+		| "provider"
+		| "modelId"
+		| "createdBy"
+		| "creationReceipt"
+		| "canWrite"
+		| "thinkingLevel"
 	>,
 ): Pick<WorkerDelegationRequest, "leaderRuntime" | "modelFromBotRecord" | "botSoul" | "profileId" | "authority"> {
 	const stance = botStartModelStance(policy, bot);
@@ -25,7 +34,7 @@ export function botWorkerStart(
 		authority: {
 			...(stance.ownModel ? { model: { provider: bot.provider, modelId: bot.modelId } } : {}),
 			// The owner's own choice of this bot's model is honoured as given; a root's or a leader's is held to the subscription rule.
-			...(bot.createdBy === "owner" ? { modelChosenBy: "owner" as const } : {}),
+			...(botModelChosenByOwner(bot) ? { modelChosenBy: "owner" as const } : {}),
 			// A chat bot answers in plain text, which only a read-only worker may do; a write-capable one reports in the claim envelope.
 			readOnly: bot.canWrite !== true,
 			...(stance.ownModel && isOrchestrationThinkingLevel(bot.thinkingLevel)

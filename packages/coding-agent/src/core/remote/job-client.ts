@@ -62,6 +62,7 @@ import {
 	type RecordRead,
 } from "./job-store.ts";
 import { placedJobTerminal } from "./outcome-adapter.ts";
+import { PlacedJobReceipts } from "./placed-job-receipts.ts";
 import { loadLinkSettings } from "./registry.ts";
 import { resolveRepoIdentity } from "./repo-identity.ts";
 import { DirectoryWatch } from "./store-watch.ts";
@@ -395,9 +396,8 @@ export class RemoteJobClient {
 	private readonly listeners = new Map<string, Set<(event: RemoteJobEvent) => void>>();
 	private readonly emittedSeq = new Map<string, number>();
 	private readonly applying = new Set<string>();
-	/** Applied jobs whose reported usage this process has sent to their lane (`chargeLateUsage`). */
-	private readonly usageSent = new Set<string>();
-	/** The retry alarm of a lane end that could not be recorded, and how many times it has failed so far, by job. */
+	private readonly receipts: PlacedJobReceipts;
+	/** Retry alarms and failure counts for lane ends and receipt settlement, by job. */
 	private readonly applyRetries = new Map<string, WallAlarm>();
 	private readonly applyAttempts = new Map<string, number>();
 	private started = false;
@@ -419,6 +419,14 @@ export class RemoteJobClient {
 		this.machines = options.machines;
 		this.timers = options.timers ?? SYSTEM_TIMER_PORT;
 		this.store = new JobStore(options.agentDir);
+		this.receipts = new PlacedJobReceipts({
+			session: this.session,
+			store: this.store,
+			now: () => this.timers.now(),
+			runtimeRetry,
+			retry: (jobId) => this.retryApply(jobId),
+			settled: (jobId) => this.clearApplyRetry(jobId),
+		});
 		this.watch = new DirectoryWatch([outDir(options.agentDir)], () => this.reconcile());
 	}
 
@@ -441,7 +449,7 @@ export class RemoteJobClient {
 		for (const alarm of this.applyRetries.values()) alarm.stop();
 		this.applyRetries.clear();
 		this.applyAttempts.clear();
-		this.usageSent.clear();
+		this.receipts.stop();
 		this.listeners.clear();
 	}
 
@@ -780,6 +788,7 @@ export class RemoteJobClient {
 				},
 			},
 			{
+				linkedJob: true,
 				// The key the record is written under: a plan's stop finds this job through its lane when the record cannot be read.
 				...(input.placement ? { placement: input.placement } : {}),
 				...(offer.leader ? { delegationObjectiveId: offer.leader.objectiveId } : {}),
@@ -1028,7 +1037,7 @@ export class RemoteJobClient {
 		for (const record of [...this.store.placedScan().valid.values()]) {
 			const owned = record.ownerSession === sessionId;
 			if (record.appliedAt !== undefined) {
-				if (owned) this.chargeLateUsage(record);
+				if (owned) this.receipts.charge(record);
 				continue;
 			}
 			if (owned && record.progress && record.progress.seq > (this.emittedSeq.get(record.jobId) ?? 0)) {
@@ -1068,8 +1077,8 @@ export class RemoteJobClient {
 	}
 
 	/**
-	 * Re-arms the apply of a lane end that could not be recorded: one alarm per job, at a capped doubling delay, and it is never dropped.
-	 * The alarm runs `reconcile`, which applies the end again while the record is unapplied.
+	 * Retries an unsettled lane end or receipt with one alarm per job and a capped doubling delay.
+	 * The alarm runs `reconcile`, which reads the current record again.
 	 */
 	private retryApply(jobId: string): void {
 		// A client that was disposed schedules nothing: its end is applied by the next session that starts the client.
@@ -1085,6 +1094,12 @@ export class RemoteJobClient {
 				this.reconcile();
 			}),
 		);
+	}
+
+	private clearApplyRetry(jobId: string): void {
+		this.applyRetries.get(jobId)?.stop();
+		this.applyRetries.delete(jobId);
+		this.applyAttempts.delete(jobId);
 	}
 
 	/** Reports `terminal` on the job's managed lane, with what the executor reported it spent, whichever way the job ended. */
@@ -1114,42 +1129,6 @@ export class RemoteJobClient {
 					: NO_MANAGED_LANE_HOST_FACTS,
 			),
 		);
-	}
-
-	/**
-	 * Charges the usage of an applied job's outcome to the attempt it ran as: an outcome the executor delivered after the lane ended
-	 * (at the deadline, the offline hold or a lost lease) was still run and paid for. The charge goes under that attempt's terminal
-	 * report id, so the outcome applied with the end, or this job charged again after a restart, records nothing more. A record that
-	 * names no attempt (an older build's, or a replayed dispatch's) is charged to the attempt its placement names, else to the lane's
-	 * selected attempt (`ManagedLaneController.chargeLateReceipt`). Once per job in this process once charged, or once nothing can
-	 * name its attempt; an attempt still running, or a charge that failed, is tried again at the next reconcile.
-	 */
-	private chargeLateUsage(record: PlacerJobRecord): void {
-		const usage = record.outcome?.usage;
-		if (!usage || this.usageSent.has(record.jobId)) return;
-		this.usageSent.add(record.jobId);
-		void runtimeRetry(() =>
-			this.session.chargeLateReceipt({
-				laneId: record.laneId,
-				attemptId: record.attemptId,
-				placement: record.placement,
-				receipt: usage,
-			}),
-		)
-			.then((charged) => {
-				if (charged === "running") this.usageSent.delete(record.jobId);
-				else if (charged === "unattributed")
-					harnessLog.warn("placement", "a placed job's reported usage names no attempt its lane holds", {
-						jobId: record.jobId,
-					});
-			})
-			.catch((error: unknown) => {
-				this.usageSent.delete(record.jobId);
-				harnessLog.warn("placement", "a placed job's reported usage could not be charged on its ended lane", {
-					jobId: record.jobId,
-					reason: error instanceof Error ? error.name : "unknown",
-				});
-			});
 	}
 
 	/** Records the end on the job's managed lane once; a lane that is gone or already ended takes nothing more. */
@@ -1188,10 +1167,9 @@ export class RemoteJobClient {
 					this.retryApply(record.jobId);
 					return;
 				}
-				this.applyRetries.get(record.jobId)?.stop();
-				this.applyRetries.delete(record.jobId);
-				this.applyAttempts.delete(record.jobId);
+				this.clearApplyRetry(record.jobId);
 				if (!applied) return;
+				this.receipts.charge(applied);
 				this.emit(record.jobId, { kind: "ended", record: applied });
 				this.listeners.delete(record.jobId);
 				this.emittedSeq.delete(record.jobId);

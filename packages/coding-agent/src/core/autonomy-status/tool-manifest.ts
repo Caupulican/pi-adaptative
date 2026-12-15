@@ -27,6 +27,8 @@ export type ToolDecisionCode =
 	| "read-only-lane"
 	/** A run carrying a third party's words reads none of the owner's memory. */
 	| "memory-withheld-third-party"
+	/** A group worker's conversation is isolated from owner memory and unscoped messaging. */
+	| "group-isolation"
 	/** The third-party gate's table of owner-only tools and actions (`ownerOnlyToolCallReason`). */
 	| "third-party-owner-only"
 	/** The third-party gate kept the outward operation as a draft for the owner. */

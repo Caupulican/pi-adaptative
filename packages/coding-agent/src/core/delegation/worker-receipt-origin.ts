@@ -1,6 +1,7 @@
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import {
 	retainWorkerReceiptAdmission,
+	type WorkerReceiptAdmission,
 	type WorkerReceiptAnchor,
 	type WorkerReceiptOrigin,
 	workerReceiptOriginFromValue,
@@ -27,7 +28,7 @@ export function isWorkerReceiptAnchorCurrent(
 /** Capture before admission can await. An empty branch gets an explicit, non-null lineage anchor. */
 export function captureWorkerReceiptOrigin(
 	manager: SessionManager,
-	assertOuterCurrent?: () => void,
+	assertOuterCurrent?: WorkerReceiptAdmission,
 	anchor: WorkerReceiptAnchor = captureWorkerReceiptAnchor(manager),
 ): WorkerReceiptOrigin {
 	assertOuterCurrent?.();
@@ -47,10 +48,10 @@ export function captureWorkerReceiptOrigin(
 	if (manager.isPersisted() && !manager.isEntryPersisted(leafId)) {
 		throw new Error("Worker receipt origin was not persisted before admission.");
 	}
-	retainWorkerReceiptAdmission(origin, () => {
-		assertOuterCurrent?.();
+	retainWorkerReceiptAdmission(origin, (enqueue) => {
 		assertCurrent();
 		if (manager.isPersistenceStateUncertain()) throw new Error("Worker receipt origin persistence is uncertain.");
+		assertOuterCurrent?.(enqueue);
 	});
 	return origin;
 }

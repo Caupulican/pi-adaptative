@@ -9,13 +9,15 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { isInterruptedAssistantStopReason } from "./agent-session-contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
+import type { RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
 import type { BackgroundToolTaskController } from "./background-tool-task-controller.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
-import { DEFAULT_GOAL_WORKER_WAIT_MS } from "./goals/goal-continuation-defaults.ts";
+import { DEFAULT_GOAL_WORKER_WAIT_MS, EXPIRED_WORKER_RECHECK_MS } from "./goals/goal-continuation-defaults.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import { getResumableHumanInputSnapshot } from "./human-input.ts";
 import { ObjectiveExecutionInterruptedError } from "./objective-execution/current-objective-execution.ts";
+import type { ObjectiveWaitContext } from "./objective-execution/objective-route-execution.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime.ts";
 import { isLeasedOrRunningAttemptStatus } from "./orchestration/task-runtime-state.ts";
@@ -224,21 +226,39 @@ export class AgentSessionWorkState {
 	 * "running", the goal's worker-wait bound elapses, the loop is cancelled or the session is disposed. Only a
 	 * captured terminal is observed; the loop re-reads readiness after a terminal or the bound, and stops on disposal.
 	 */
-	async waitForObjectiveWorkers(context: unknown, signal?: AbortSignal): Promise<void> {
-		const attempts =
-			context &&
-			typeof context === "object" &&
-			Array.isArray((context as { inFlightAttempts?: unknown }).inFlightAttempts)
-				? ((context as { inFlightAttempts: readonly { attemptId: string }[] }).inFlightAttempts ?? [])
-				: [];
-		if (!attempts.length) return;
-		const outcome = await this.ports.backgroundLanes().waitForRunningAttempts(
-			attempts.map((attempt) => attempt.attemptId),
-			{ timeoutMs: DEFAULT_GOAL_WORKER_WAIT_MS, ...(signal ? { signal } : {}) },
-		);
+	async waitForObjectiveWorkers(
+		context: ObjectiveWaitContext,
+		signal?: AbortSignal,
+	): Promise<RunningAttemptWaitOutcome | undefined> {
+		const assertCurrent = () => {
+			if (this.ports.isDisposed()) throw new ObjectiveExecutionInterruptedError("session_disposed");
+			signal?.throwIfAborted();
+		};
+		assertCurrent();
+		if (!("inFlightAttempts" in context) || !context.inFlightAttempts.length) return;
+		const { inFlightAttempts: attempts, recovery } = context;
+		const lanes = this.ports.backgroundLanes();
+		let outcome: RunningAttemptWaitOutcome;
+		try {
+			if (recovery) {
+				lanes.signalWorkerReceiptDelivery();
+				assertCurrent();
+			}
+			outcome = await lanes.waitForRunningAttempts(
+				attempts.map((attempt) => attempt.attemptId),
+				{
+					timeoutMs: recovery ? EXPIRED_WORKER_RECHECK_MS : DEFAULT_GOAL_WORKER_WAIT_MS,
+					...(signal ? { signal } : {}),
+				},
+			);
+		} catch (error) {
+			assertCurrent();
+			throw error;
+		}
 		// A disposed session ends the loop, whichever event settled the wait first.
-		if (outcome.kind === "disposed" || this.ports.isDisposed())
-			throw new ObjectiveExecutionInterruptedError("session_disposed");
+		if (outcome.kind === "disposed") throw new ObjectiveExecutionInterruptedError("session_disposed");
+		assertCurrent();
+		return outcome;
 	}
 }
 

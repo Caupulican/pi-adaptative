@@ -511,6 +511,14 @@ const EARLY_CLOSE: Readonly<
 		blocker: "budget_exhausted",
 		nextAction: { kind: "fix_request", remedy: "Lead it again once the subscription's usage window reopens." },
 	},
+	mail_timeout: {
+		status: "blocked",
+		blocker: "external_unavailable",
+		nextAction: {
+			kind: "fix_request",
+			remedy: "Investigate the outstanding bot mail and continue with its reply when it arrives.",
+		},
+	},
 	leader_unavailable: {
 		status: "failed",
 		blocker: "request_rejected",

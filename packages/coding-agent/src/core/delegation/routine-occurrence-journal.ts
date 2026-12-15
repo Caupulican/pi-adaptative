@@ -23,6 +23,7 @@ import {
 	routineJournalShare,
 	routineOccurrenceReplayKeys,
 } from "../routines/routine-contract.ts";
+import { routineLastRunGroups, routineOccurrenceAtLastRun } from "../routines/routine-journal-selection.ts";
 import {
 	MAX_RETIRED_ROUTINES,
 	type RetiredRoutineRecord,
@@ -224,12 +225,17 @@ export function routineHasJournalShare(state: RoutineStoreState, routineId: stri
  */
 export function routineJournalHasRoom(state: RoutineStoreState, nowMs: number): boolean {
 	if (state.occurrences.size < MAX_ROUTINE_OCCURRENCES) return true;
+	// The last admitted member of an equal-time group identifies the cached result. It must outlive every older member,
+	// or an older retained result would become the apparent latest one after pruning and reload.
+	const latest = routineLastRunGroups(state.occurrences.values(), state.routines);
 	const removable = Array.from(state.occurrences.values())
 		.filter((item) => routineJournalRemovable(item, nowMs))
 		.sort((a, b) => a.updatedAt - b.updatedAt);
 	while (state.occurrences.size >= MAX_ROUTINE_OCCURRENCES && removable.length > 0) {
 		const item = removable.shift();
 		if (!item) continue;
+		const group = latest.get(item.routineId);
+		if (group?.id === item.occurrenceId && group.count > 1) continue;
 		// Slot occurrences cannot recur behind their cursor, nor an end notice after its routine is removed; manual
 		// commands and host events can be re-presented. A GitHub run tombstones every occurrence it carried, or none.
 		if (item.trigger.kind === "manual" || item.trigger.kind === "event") {
@@ -238,6 +244,8 @@ export function routineJournalHasRoom(state: RoutineStoreState, nowMs: number): 
 			for (const key of keys) state.replayTombstones.add(key);
 		}
 		state.occurrences.delete(item.occurrenceId);
+		const routine = state.routines.get(item.routineId);
+		if (group && routine && routineOccurrenceAtLastRun(routine, item)) group.count--;
 	}
 	return state.occurrences.size < MAX_ROUTINE_OCCURRENCES;
 }

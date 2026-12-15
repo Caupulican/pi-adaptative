@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Added
+
+- Create a persistent bot in conversation with a name or purpose. Pi saves its instructions and uses your current model by default. New bots are read-only unless you explicitly request write access. A repeated creation call can recover the same bot.
+- Ask Pi to check something every 30 minutes and the model wakes in the same open session, day and night. Add “8am to 6pm only” for 20 daily slots from 08:00 through 17:30 in local time. You can also name a time zone.
+- Session checks use normal model and tool billing. A half-hour schedule allows 48 starts per day. Busy sessions keep the latest eligible slot and skip checks missed while closed. Saved worker routines keep their execution mode and result limits.
+- Named bot schedules accept an explicit daily window for eligible local bots. The schedule list and phone task status distinguish delivery from the bot's answer. `/bot list` shows how direct messages reach each bot.
+- Manage an existing bot with `/bot model <id> <model>` and `/bot write <id> on|off`. `/bot new` reserves a new name and refuses to overwrite a bot.
+
+### Fixed
+
+- New group conversations use separate workers and group memory. Linked machines remain available for direct chat. An existing private transcript can still contain older group turns.
+- A linked job rechecks cancellation and its deadline before it can start. Local reads no longer hold up billing. The Git reader uses only objects already present in the checkout.
+- Bot replies and refusals survive delivery failures. A leader waiting for mail reports a blocked goal after 30 minutes or at an earlier deadline. Late answers return to the parent without waking an unrelated goal.
+- An opted-in daemon can recover bot work after a host exits, even with no roster open. Bot budgets keep the metered share across model changes, long watch chains and linked jobs.
+- Long-running goals give the model one current assignment. The checklist shows progress, old continuation events carry no instructions, and steering replaces the previous assignment.
+- Goals wait for their active plans, workers and background tools before escalating a stall. When a worker times out, Pi checks the assignment again before recovery and pauses for one minute if recovery produced no new evidence.
+- Pi retries interrupted worker reports and plan updates after temporary delivery failures. An interrupted turn keeps queued input that had not started delivery.
+
+### Upgrade notes
+
+- Upgrade all desktops and daemons sharing a Pi directory together. New clocks and bot creation receipts can write shared store format 11. Older builds can reject migrated usage records and version 2 linked job records.
+- Upgrade both sides of a link to receive late final invoices. Unresolved invoices survive routine cleanup. Incomplete billing evidence can leave the budget reserved indefinitely.
+
 ## [0.105.34] - 2026-12-14
 
 This patch includes the changes from v0.105.33, which was tagged but never published.

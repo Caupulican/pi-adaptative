@@ -1,5 +1,8 @@
+/** Validate and update the foreground checklist and project bounded progress for the model. */
+import { quoted, tag } from "../../kernel/tagged-view.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import { MAX_PIPELINE_STAGE_ID_LENGTH } from "../pipelines/types.ts";
+import { boundedLine } from "../util/bounded-line.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 export const TASK_STEP_STATUSES = ["pending", "in_progress", "completed", "blocked", "cancelled"] as const;
@@ -402,6 +405,10 @@ export interface TaskStepSelectorContext {
 	nextStepNumber?: number;
 }
 
+function taskStepChoices(steps: readonly TaskStep[]): string {
+	return steps.map((step) => `${step.id} (${step.status})`).join(", ");
+}
+
 export function resolveTaskStepSelector(
 	steps: readonly TaskStep[],
 	selector: string,
@@ -421,7 +428,7 @@ export function resolveTaskStepSelector(
 			throw new TaskStepsError("No in_progress task step was found and there are no open steps to select.");
 		}
 		throw new TaskStepsError(
-			`No in_progress task step was found. Open steps: ${open.map((step) => `${step.id} (${step.status})`).join(", ")}. Specify id explicitly.`,
+			`No in_progress task step was found. Open steps: ${taskStepChoices(open)}. Specify id explicitly.`,
 		);
 	}
 
@@ -480,7 +487,7 @@ export function resolveTaskStepSelector(
 	throw new TaskStepsError(
 		`${compacted}Task step not found for selector: ${selector}. ${
 			choices.length > 0
-				? `${open.length > 0 ? "Open steps" : "Steps"}: ${choices.map((step) => `${step.id} (${step.status})`).join(", ")}. Use an id, a unique id prefix, an ordinal like 2, or current.`
+				? `${open.length > 0 ? "Open steps" : "Steps"}: ${taskStepChoices(choices)}. Use an id, a unique id prefix, an ordinal like 2, or current.`
 				: "There are no task steps yet; add one first."
 		}`,
 	);
@@ -573,6 +580,11 @@ export function formatTaskSteps(
 	return lines.join("\n");
 }
 
+export const TASK_STEPS_CONTEXT_CLEARED = "TASK STEPS: no open steps. Earlier task step context is no longer current.";
+export const TASK_STEPS_ACTIVE_GUIDANCE =
+	"When the current assignment permits checklist updates, keep one runnable step in_progress. Defer checklist changes on read-only turns.";
+
+/** This page reports progress. Only the live turn can assign work or override an existing assignment. */
 export function formatTaskStepsContext(state: TaskStepsState, maxItems = 12): string | undefined {
 	const open = state.steps.filter(isOpenTaskStep);
 	if (open.length === 0) return undefined;
@@ -583,34 +595,27 @@ export function formatTaskStepsContext(state: TaskStepsState, maxItems = 12): st
 	const visible = open.slice(0, limit);
 	if (selected && !visible.includes(selected)) visible[visible.length - 1] = selected;
 	const lines = [
-		"TASK STEPS",
+		"TASK STEPS — status only. The current turn determines what to do next.",
 		...visible.map((step) => {
-			const label = step.activeForm || step.content;
-			const requirementIds = step.requirementIds?.length ? ` requirements=${step.requirementIds.join(",")}` : "";
-			const pipeline =
-				step.pipelineRunId && step.pipelineStageId ? ` pipeline=${step.pipelineRunId}/${step.pipelineStageId}` : "";
-			const evidence = step.evidence?.length ? ` evidence=${step.evidence.join(",")}` : "";
-			// The id (mirrors formatTaskSteps' convention) lets update() target ANY listed step
-			// directly -- no separate `list` lookup needed just to learn an id.
-			return `- [${step.status}] ${step.id} ${label}${requirementIds}${pipeline}${evidence}`;
+			const fields = [`- [${step.status}] ${step.id}`, quoted(boundedLine(step.activeForm || step.content, 240))];
+			if (step.owner) fields.push(`owner=${tag(step.owner)}`);
+			if (step.requirementIds?.length) {
+				const shown = step.requirementIds.slice(0, 3).map((id) => tag(id));
+				const omitted = step.requirementIds.length - shown.length;
+				fields.push(`requirements=${shown.join(",")}${omitted ? ` (+${omitted} more)` : ""}`);
+			}
+			if (step.pipelineRunId && step.pipelineStageId)
+				fields.push(`pipeline=${tag(step.pipelineRunId)} stage=${tag(step.pipelineStageId)}`);
+			if (step.evidence.length) fields.push(`evidenceCount=${step.evidence.length}`);
+			return fields.join(" ");
 		}),
 	];
 	if (open.length > limit) lines.push(`- omitted=${open.length - limit}`);
-	lines.push(
-		active
-			? `FIRST: continue in_progress step: ${active.activeForm || active.content}. Evidence known: set completed/blocked/cancelled.`
-			: pending
-				? `No in_progress step. Start first: ${pending.activeForm || pending.content}.`
-				: "Remaining steps are blocked. Resume only when their blocking condition changes.",
-		"Keep task_steps current; no stale in_progress before final.",
-	);
+	if (!selected) lines.push("All open steps are blocked. Resume a step only when its blocking condition changes.");
+	lines.push(`Use task_steps for details and changes. ${TASK_STEPS_ACTIVE_GUIDANCE}`);
 	if (hasUnverifiedCompletedStep(state)) {
-		lines.push("Completed step lacks evidence; attach via task_steps before verified.");
+		lines.push("A completed step lacks evidence. Attach evidence before claiming verification.");
 	}
-	// Wrapped in a marker (mirrors the <memory_context> precedent) so context-gc's
-	// semantic-memory packer can recognize this as a deterministic, re-derivable context page and
-	// pack stale copies down to the most recent one instead of letting a full page accumulate every
-	// turn. The revision (monotonic per mutation) lets a reader tell which page is current.
 	return `<task_steps_context revision=${state.revision}>\n${lines.join("\n")}\n</task_steps_context>`;
 }
 

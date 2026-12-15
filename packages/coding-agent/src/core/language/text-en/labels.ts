@@ -18,6 +18,7 @@ export const LABELS = {
 		"team-message": "Group message",
 		"routine-intake": "Routine",
 		"routine-completion": "Routine result",
+		"routine-session-prompt": "Scheduled check",
 		parent_input_consumed: "Helper message read",
 		parent_input_skipped: "Helper message skipped",
 		parent_input_wake: "Helper message",

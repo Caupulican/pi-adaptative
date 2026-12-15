@@ -23,7 +23,11 @@ import {
 import type { ObjectiveRouteOrigin } from "../orchestration/dispatch-request-fields.ts";
 import type { ModelTransferDispatch } from "../orchestration/model-transfer.ts";
 import { parseRiskBudget } from "../orchestration/risk-budget.ts";
-import type { WorkerReceiptAnchor, WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
+import type {
+	WorkerReceiptAdmission,
+	WorkerReceiptAnchor,
+	WorkerReceiptOrigin,
+} from "../orchestration/worker-receipt-origin.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import type { ResolvedWorkerProfilePreset } from "./worker-profile-resolver.ts";
 import type { WorkerSavedIntent } from "./worker-saved-intent.ts";
@@ -288,7 +292,7 @@ export interface WorkerDelegationRequest {
 	/** Who wrote the words the task carries, when not the owner; see `OrchestrationDispatchRequest.turnOrigin`. */
 	turnOrigin?: TurnOriginRecord;
 	/** Process-local command fence, omitted from durable requests. */
-	assertReceiptAdmission?: () => void;
+	assertReceiptAdmission?: WorkerReceiptAdmission;
 	/** Storage-free original command position, before task-directory admission awaits. */
 	receiptOriginAnchor?: WorkerReceiptAnchor;
 	/** Host-owned objective; null explicitly detaches recovered work from a later foreground goal. */

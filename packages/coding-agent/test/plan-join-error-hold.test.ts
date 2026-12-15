@@ -30,7 +30,18 @@ it.each(["vote", "merge"] as const)("does not redrain %s when writing its failur
 	await checkErrorHold(kind, true);
 });
 
-async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promise<void> {
+it.each(["vote", "merge"] as const)(
+	"retries only the failed %s hold and records it after the cooldown",
+	async (kind) => {
+		await checkErrorHold(kind, true, "retry");
+	},
+);
+
+it.each(["vote", "merge"] as const)("cancels the failed %s hold retry on disposal", async (kind) => {
+	await checkErrorHold(kind, true, "dispose");
+});
+
+async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean, mode?: "retry" | "dispose"): Promise<void> {
 	const dir = mkdtempSync(join(tmpdir(), "pi-plan-join-hold-"));
 	const home = ownerOrchestrationHome(dir);
 	const store = new OrchestrationEventStore({ orchestrationHome: home, sessionId: "parent" });
@@ -154,6 +165,19 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 		generation: 1,
 	});
 	let candidateChange: (() => void) | undefined;
+	const alarms = new Map<number, () => void>();
+	let alarmId = 0;
+	const timers = {
+		now: () => 0,
+		setTimeout: vi.fn((callback: () => void) => {
+			const id = ++alarmId;
+			alarms.set(id, callback);
+			return id;
+		}),
+		clearTimeout: vi.fn((id: unknown) => {
+			alarms.delete(id as number);
+		}),
+	};
 	const unexpectedRelease = vi.fn((): never => {
 		throw new Error("No new worker belongs to a failed join");
 	});
@@ -194,12 +218,13 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 		rootEntries: () => [],
 		captureOrigin: () => ({ sessionId: "parent", leafId: "owner" }),
 		workerClaim: () => undefined,
-		deliver: async () => undefined,
+		deliverParentInput: async () => undefined,
 		isDelivered: () => true,
 		acknowledge: vi.fn(),
 		retireWorker: vi.fn(),
 		planChanged: vi.fn(),
 		observeNotice: vi.fn(),
+		timers: () => timers,
 	};
 	const executor = new PlanExecutor(deps);
 	let joins = 0;
@@ -215,9 +240,13 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 		nextAttempt();
 		throw new Error("scripted join commit failure");
 	});
+	const originalHold = runtime.holdPlanNode.bind(runtime);
+	let holdAttempts = 0;
 	const hold = holdFails
-		? vi.spyOn(runtime, "holdPlanNode").mockImplementation(() => {
-				throw new Error("scripted hold commit failure");
+		? vi.spyOn(runtime, "holdPlanNode").mockImplementation((input) => {
+				holdAttempts++;
+				if (mode !== "retry" || holdAttempts === 1) throw new Error("scripted hold commit failure");
+				return originalHold(input);
 			})
 		: undefined;
 	const landing =
@@ -237,6 +266,37 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 				reason: "replan",
 				detail: expect.stringContaining("scripted join commit failure"),
 			});
+		if (mode) {
+			expect(hold).toHaveBeenCalledTimes(1);
+			expect(timers.setTimeout).toHaveBeenCalledWith(expect.any(Function), 1_000);
+			expect(alarms.size).toBe(1);
+			const [id, callback] = [...alarms.entries()][0]!;
+			if (mode === "dispose") {
+				executor.dispose();
+				expect(timers.clearTimeout).toHaveBeenCalledWith(id);
+				expect(alarms.size).toBe(0);
+				callback();
+				await eventTurn();
+				expect(hold).toHaveBeenCalledTimes(1);
+				expect(joins).toBe(1);
+				return;
+			}
+			alarms.delete(id);
+			callback();
+			await eventTurn();
+			expect(hold).toHaveBeenCalledTimes(2);
+			expect(held()).toMatchObject({
+				reason: "replan",
+				detail: expect.stringContaining("scripted join commit failure"),
+			});
+			expect(joins).toBe(1);
+			expect(alarms.size).toBe(0);
+			if (landing) expect(landing).toHaveBeenCalledTimes(1);
+			callback();
+			await eventTurn();
+			expect(hold).toHaveBeenCalledTimes(2);
+			expect(joins).toBe(1);
+		}
 		for (let event = 0; event < 3; event++) {
 			runtime.recordPlan({ ...unrelated, version: event + 2 });
 			candidateChange?.();
@@ -250,6 +310,8 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 			});
 			expect(reopened.getSnapshot().plans[planId]?.nodes.combine?.held).toEqual(held());
 		}
+		const oldAlarm = holdFails && !mode ? [...alarms.keys()][0] : undefined;
+		if (holdFails && !mode) expect(oldAlarm).toBeDefined();
 		intendedVersion = 2;
 		pending = attempted();
 		runtime.recordPlan({
@@ -261,6 +323,10 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 		await pending;
 		await eventTurn();
 		expect(joins).toBe(2);
+		if (oldAlarm !== undefined) {
+			expect(timers.clearTimeout).toHaveBeenCalledWith(oldAlarm);
+			expect(alarms.has(oldAlarm)).toBe(false);
+		}
 		expect(unexpectedRelease).not.toHaveBeenCalled();
 	} finally {
 		executor.dispose();

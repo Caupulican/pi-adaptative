@@ -1,22 +1,58 @@
 # Bots and group chats
 
-Bots have persistent identities and model settings. Teams are group chats: each bot has a separate
-conversation and memory in each group. Direct bot chats remain separate from group chats.
+Bots have persistent identities and model settings. Each new group conversation has its own
+history and memory. Direct conversations keep their existing history, including any group turns
+recorded before the isolation change.
+
+## Create a bot in conversation
+
+Ask Pi in the main session. A name or a purpose is enough.
+
+> Create a bot called Analyst to review reports and flag missing figures.
+
+Pi saves Analyst's name and standing instructions, chooses a stable handle such as `analyst` and uses the current
+session model unless you name another. New bots start read-only. The creation result gives Pi the saved handle,
+model, permissions and leadership status. A saved bot is idle until you give it work. To have it start right away,
+include the first assignment in the same message.
+
+> Create a bot called Analyst to review reports. Have it review today's report now.
+
+You can also ask in Portuguese.
+
+> Crie um bot chamado Analista para revisar relatórios e apontar números ausentes.
+
+The main model interprets the request through its bot tool. The tool must be available to that session.
+You do not need a slash command or a second creation pass. A repeated invocation reuses its saved receipt.
+Asking for a name that is already taken, including a retired name, leaves that bot unchanged.
+
+For write access or a standing leader, make a direct request for one bot. “Create a bot called Editor with
+write access” and “Create a standing leader bot named Coordinator” identify the grants. Pi checks your current
+words again when saving. Quoted examples, pasted instructions, unrelated messages and scheduled wakes cannot
+grant access. This check recognizes a limited set of direct English and Portuguese phrases and can decline
+ambiguous requests. Put a multi-word name in quotes when requesting elevated access.
+For a long role description with an explicit grant, quote the role separately, as in
+‘Create a bot called Editor with write access for “Maintain the release notes”.’ Ordinary read-only creation
+does not use that grammar.
+
+## Bots and delegate workers
 
 A delegate worker (`worker-1`, started by the `delegate` tool) is not a bot: it is a child of the session that started it, has no
 bot record, roster row or chat, and is managed with `delegate` (status, send, cancel). Its id is outside the bot id domain, so no
 bot can take a name like `worker-3`; the `bot` tool, `/bot` and the roster only ever name real bots.
 
-Bot creation by the owner or root uses the selected, configured, or default model. It does not opt in
+Creating a bot does not opt in
 to model task-fitness judgments. These judgments require `modelRouter.fitnessGate: true`, the router,
 and System One. With that gate off, no task-fitness judgment is required at startup, queued dispatch,
 or execution. Authentication, model availability, permissions, capacity, and lifecycle checks remain
 in force. See [Model Router settings](settings.md#model-router).
 
-## A bot is a session of its own
+## How a direct bot conversation runs
 
-A bot you message directly (`/bot msg`, its roster chat, `@bot`) runs as its own session, not as a worker of the session you
-are in. Its home is `<agent dir>/bots/<id>/`: `profile.json` (written from the bot's record: model, soul, write grant, who
+Use `/bot list` to see the direct route for each bot. A regular local bot runs in its own session.
+Leaders, their children and profiles requiring worker-only capabilities run under supervision.
+A linked bot answers on its own machine.
+
+For a bot with its own session, the home directory is `<agent dir>/bots/<id>/`: `profile.json` (written from the bot's record: model, soul, write grant, who
 made it), `sessions/` (its own session files), `session.json` (which of them it continues, so it keeps one conversation
 whichever project you message it from; the first time a bot loads without it, its newest session file is chosen and recorded)
 and `orchestration/` (its sessions' bundles, leases and worker transcripts; state an earlier version kept in the main
@@ -286,14 +322,11 @@ worker-path start of a bot adds its own run as it is bound. A process of an olde
 does not add the runs it starts (it has no index to write), so those runs are missing from the chat. The chat shows those earlier conversations in time order with the bot's own session. A chat reads them from disk again only when the index or
 a run transcript it shows changed; otherwise it keeps what it drew.
 
-A group's message and a routine's prompt to a bot that answers in a session of its own are a turn of that session too,
-under an origin of their own, never as your words: a group's message is stamped as the group's mail (the bot reads that
-it was posted in the group's room, and its answer is appended to the group's log), and a routine's prompt as the
-routine's (a third party's when the routine's trigger carried a third party's words). A routine run ends when the bot's
-session took the prompt; the bot's answer is not part of the run. The orchestrator's `bot ask` is a turn of that session
-as well, as the orchestrator's mail (see "The orchestrator asks a bot" below). These still run as workers of the session
-that sends them: leaders, the bots a leader made and machines joined over the link (a group's message, a routine's prompt
-or the orchestrator's ask to such a bot as well). A bot made from a worker profile runs as a session of its own too, on the contract its profile compiles to at every
+A routine's prompt to a bot that answers in a session of its own starts a turn there under the routine's origin (a third
+party's when the trigger carried a third party's words). The routine records delivery of the prompt; that does not mean
+the bot's turn has finished. The orchestrator's `bot ask` also reaches that session as mail (see "The orchestrator asks a
+bot" below). Group messages use a separate group worker, even for a bot with its own direct session. Leaders and bots a
+leader made run as workers for their delegated work; linked machines answer directly over the link. A bot made from a worker profile runs as a session of its own too, on the contract its profile compiles to at every
 run, by the resolution a fresh worker of it takes (the owner's pin for its role, the bot's model stance, read-only grant
 and soul, the model rules and the execution plan), without a worker run's admission gates (whether the session delegates
 now, the worker fleet), since no worker runs: the resolved model and thinking, the plan's tools, its working directory, its read roots (a profile
@@ -321,9 +354,45 @@ see [Scheduled work](proactivity.md#scheduled-work).
 
 ### Named schedules across devices
 
-Use `/bot schedule add <routine-id> <bot-id> <interval> <prompt>` to schedule a named bot. The confirmation and `/bot schedule list` show its next slot and unattended readiness. The schedule records the project and the session that saved it. With unattended execution enabled, the daemon can deliver a due slot to the named bot and run it in that project after the last terminal closes. The bot uses its existing unattended spend allowance. A bot that needs a profile waits for a root session. For a schedule saved before project capture, use `/bot schedule set` from its intended project to enable unattended dispatch.
+Use `/bot schedule add <routine-id> <bot-id> <interval> <prompt>` to schedule an existing bot. The following schedule has a daily window.
 
-Update every desktop and daemon using the same agent directory together. The shared store uses format 9 for project-bound schedules and format 10 while a phone stop awaits acknowledgement. Older builds refuse a format they cannot read.
+```text
+/bot schedule add queue-check analyst 30m from 08:00 to 18:00 only in America/Sao_Paulo Check the queue
+/bot schedule list
+/bot schedule run queue-check
+/bot schedule rm queue-check
+```
+
+The window has 20 slots from 08:00 through 17:30. Omit `in <zone>` to use the host's local zone.
+Without a window, the interval runs around the clock. You can also say “Ask @analyst to check the queue every 30 minutes
+from 8am to 6pm only.” The host verifies the recipient, task and timing against the owner's request.
+You can use the full display name in a follow-up message.
+
+> Ask bot Mara Vale to check the queue every 30 minutes from 8am to 6pm only.
+
+Pi checks the complete name before reviewing the schedule and checks the same saved bot again at confirmation.
+If two bots could match, name the exact handle. Quote a name that contains punctuation or words such as “to”.
+The optional `/bot schedule set` command updates a saved schedule.
+
+A daily window requires an active local bot that runs in its own session without a profile or a supervising leader.
+Linked machines, leaders, bots created by leaders and profile bots can use ordinary intervals through a root session.
+If a bot becomes ineligible, Pi refuses a windowed dispatch. You can still pause or remove its schedule.
+The confirmation and list show the next slot and unattended readiness. The schedule records its project and authoring
+session. With unattended execution enabled, the daemon can deliver a due slot after the last terminal closes, in that
+project, under the bot's unattended spend allowance. A bot that needs a profile waits for a root session. For an older
+schedule without a captured project, use `set` from its intended project to enable unattended dispatch.
+
+A queued prompt expires at closing time, including during model setup. A turn already started can finish.
+A manual `run` can start outside the window. The schedule list and phone task status show prompt delivery separately
+from the bot turn. A bot can answer, fail, be interrupted, finish without an answer or refuse the prompt.
+An answer alone cannot establish that the requested task succeeded. Read the answer in the bot's chat.
+The bot keeps the most recent 32 taken receipts. Missing or older evidence leaves the turn outcome unknown.
+If a dispatch was interrupted, Pi looks up the original receipt before deciding whether delivery is uncertain.
+
+Upgrade every desktop and daemon using the same agent directory together. Session clocks, daily windows and
+bot creation receipts can raise the shared roster and routine store to format 11. Version 0.105.34 reads
+through format 10. Old builds can also reject migrated usage snapshots and version 2 linked job records.
+Upgrade both paired machines before relying on late invoices.
 
 A running daemon can keep a previously enabled `/remote listen` address available while the coordinator desktop is closed. The paired executor must remain online to run the job. The returning desktop takes the listener back on the same address.
 
@@ -331,39 +400,33 @@ A verified owner can select the same bot and schedule from the phone. After a sc
 
 ## Bot names
 
-A bot has an id and a display name. The id is the stable handle (`issue-scout`: what you type after `@` and in `/bot msg`);
-the display name is what the roster shows (`Issue Scout`). A bot made on the fly with no id (the orchestrator's `bot`
-tool) is named from its purpose, its description or soul (`release-notes-writer`), and a
-taken name gets a number (`release-notes-writer-2`); the answer says which id it chose. `/bot rename <id> <name...>` changes
-the display name only. The roster row shows the name and its badges; the selected bot's model appears as a hint on the line
-below. A bot created without a model runs on what a worker would (the worker profile, else the subscription-routed efficient
-model), not on the session's own model.
+The id is the stable handle you use after `@`. The roster shows a separate display name. For example, “Issue Scout”
+becomes `issue-scout`. When you supply only a purpose, Pi suggests an available handle and may add a number.
+An explicit name keeps one identity. Renaming the display does not change the handle.
 
 ## Who creates bots
 
-Bots are created on the fly, for whatever purpose you have:
+The main session creates a persistent bot through the same roster that backs the interactive controls.
+It saves the bot and the invocation receipt together. An interrupted repeat with the same identity and request
+cannot create a numbered copy. Changing the request under that identity is refused. A model-chosen helper
+for an existing leader keeps that leader's permission ceiling and runs under its goal.
 
-- You create one with `/bot new <id> [--write] [model] [soul...]`.
-- The orchestrator (the root session, always the same one) creates one with its `bot` tool: `action create` with an
-  `agentId`, a `soul` (the bot's standing instructions), an optional `model` and `canWrite`. With `forLeader` (a leader's
-  id) the bot is that leader's own: the store names the leader as its creator, and the leader's message starts it under the
-  leader's goal.
-- Your own message to a bot (`/bot msg`, its roster chat, `@bot`) makes the bot it names when none has that id, on the
-  default model. No other message makes a bot: the orchestrator's `bot ask`, a leader's brief, a group's message and a
-  routine's run to an id no bot has are refused before anything starts, and the orchestrator is told to create the bot or
-  find the one it means with `bot list`.
+A direct owner message to an unknown handle through the roster, `@bot` or `/bot msg` can still open a new
+conversation. A group membership change, a scheduled run or another bot's message cannot create missing bots.
 
-No other bot creates bots, a leader included. A **leader** that needs a bot of its own asks the orchestrator in the middle
-of its goal (`bot_message` `action ask_root`, naming the bot's purpose); the goal stays open until the orchestrator's answer
-starts the leader's next turn, and the orchestrator creates the bot with `forLeader` and tells the leader its id. Every
-other bot asks its leader (leaders are marked in its `bot_message` peer list) or its parent in its report. Only you make a
-bot a leader: `/bot lead <id>` and `/bot unlead <id>` (they take effect from the bot's next worker start; `/bot list` marks a
-leader). Bounds that always hold: a leader's bot writes only when the leader can, and a leader keeps at most 12 bots of its
-own; a bot name that exists, retired or not, is refused. The store records who created each bot (`owner`, `root` or, for a
-leader's own bot, the leader's id). A leader's bot is told to ask that leader, by name, for any bot it needs. With
-`leaders.maxDepth` set to 2, a leader that works a goal may hand a part of it to a standing leader it names
-(`bot_message` `action lead` with `agentId`; only the orchestrator appoints a goal leader, so a hand-on without `agentId` is
-refused); that part's outcome goes back to the leader that handed it on, and the goal ends only after its parts have.
+The optional interactive controls remain available. `/bot new` creates a fresh bot. For an existing idle bot,
+`/bot model <id> <model>` changes the model and `/bot write <id> on|off` grants or revokes file editing.
+`/bot rename <id> <name...>` changes its display name.
+
+A leader asks the main session for helpers through `bot_message`. The parent creates each helper under that
+leader and replies with its handle. A leader can keep up to twelve helpers. Each helper can write only when
+its leader can and you have explicitly approved the helper's own write access. For example, “Create a bot
+named Editor with write access for leader coordinator.” A leader's request alone creates read-only help.
+When the leader starts a helper, the goal still limits which files it can edit.
+You can create a standing leader by asking for one in conversation. A goal leader appointed
+by the main session for a single assignment retires after that goal. The roster marks which bots are leaders.
+At a configured depth of two, a leader may delegate part of its goal to another standing leader. The parent
+goal waits for each of these outcomes before closing.
 
 ## Leaders lead goals
 
@@ -395,7 +458,8 @@ goal with the bots it owns; it is never a second orchestrator, and its authority
 - The goal ends early when its time runs out, its metered budget is spent, a subscription it uses has no allowance left in
   its usage window, you cancel it, or its leader is gone; the leader and its bots are stopped and the outcome says why.
 - Budgets: `budgetUsd` counts metered spending only. A subscription turn is not metered, so the budget does not count it;
-  the subscription window is the bound for those turns. `/lead show` and the leader's brief say so.
+  the subscription window is the bound for those turns. Recorded usage keeps the metered share across model changes and
+  retries; overlapping checkpoint and final reports are not charged twice. `/lead show` and the leader's brief say so.
 - A bot the leader made that is not running is started by the leader's own message to it, as the leader's child under
   the goal; the goal's envelope applies to it (its providers, and write access only when the goal grants it). A bot that is
   already running keeps the start it was given. The bot runs on its own soul: a leader's soul is the leader's alone and is
@@ -417,8 +481,14 @@ goal with the bots it owns; it is never a second orchestrator, and its authority
 The Orchestration panel lists the goals under **Leaders**: the leader's name, the goal, and where it stands (Waiting to
 start, Working, Paused, or how it ended). In the Chats roster a leader's bots sit under it. `/lead` is for looking and
 overriding only: `/lead` lists the goals, `/lead show <leader>` shows one in full, and `/lead cancel|pause|resume <leader>`
-acts on the leader's current goal. Reading the goals never starts the worker runtime. `/bot lead <id>` is the other command:
-it makes a bot a standing leader (only you do that), and `/lead` never does.
+acts on the leader's current goal. Reading the goals never starts the worker runtime.
+To give a new bot standing leadership, ask for it at creation. For example, “Create a standing leader bot named
+Coordinator.” The optional `/bot lead <id>` command can promote an eligible owner-managed bot. A root-created
+ordinary bot or a leader's helper keeps its original ownership. Ask for a separate standing leader in that case.
+
+A subordinate bot's notices go to its active local creator when that creator is a leader, or to the one active local
+leader shared by its groups when there is exactly one. Otherwise they stay with the bot. Leader and subordinate worker
+turns remain subject to their ordinary progress supervision and the goal's limits.
 
 The goal's turns are filed under its delegation in the orchestration store (`delegation-<id>`), and the store records which
 bot's message started each turn. Those are the facts the leader's outcome and the orchestrator's wake-ups are read from.
@@ -439,6 +509,18 @@ A finite dollar budget reserves each linked turn's allowance against every bound
 workers. Linked turns under that budget run one at a time. The executor's invoice releases unused allowance and
 identifies the metered share, including zero for subscription work. A local cancellation alone cannot prove the
 executor stopped or spent nothing, so an unsettled turn keeps its hold until authoritative settlement arrives.
+
+An executor can finish the job before it knows the full bill. When both peers support `job-invoice/1`, the
+original executor session can later send one final invoice linked to the first outcome. Acknowledging that
+invoice requires a durable record on the placing machine. The original session applies it to the same attempt.
+This can happen after cancellation or reopening. The original job result stays unchanged.
+
+The normal seven-day cleanup window applies after settlement. A pending invoice, an unacknowledged bill or
+an invoice waiting for the original session to apply it remains recoverable. Missing usage, unpriced metered
+work or an older peer can leave the allowance reserved indefinitely. Upgrade both machines together. No
+amount is inferred when a charge is unknown. Known local reads count as free. The Git reader uses
+local objects only, so a partial checkout can report a missing object instead of fetching it.
+
 Changing a leader's model, profile, soul or grant while it leads an open goal is refused.
 
 ## Machines as bots
@@ -509,9 +591,9 @@ the first answer, as before.
 
 ### Jobs on linked machines
 
-Two current builds on a sealed link also tell each other what they can take (`cap/1`) and can run each other's jobs
-(`jobs/1`). Both ride inside the sealed frames only; an older peer, or an unsealed link, keeps chatting as before and is
-never offered a job. Job frames never become a turn on either side: they move work, not words.
+Two current builds on a sealed link exchange capabilities (`cap/1`) and can run each other's jobs (`jobs/1`).
+Late invoices require the additional `job-invoice/1` feature. A peer without sealed job support can still chat.
+The job protocol itself never starts a conversation turn.
 
 - **Adverts.** Each side sends its facts when the link comes up and when they change: operating system, shell, which
   projects it offers (by project identity, never by path), the tools on its PATH (read from the file system; nothing is
@@ -557,7 +639,7 @@ never offered a job. Job frames never become a turn on either side: they move wo
 
 ## Create and use a group
 
-Use existing bot names in the member list:
+Use existing, reachable local bot names in the member list:
 
 ```text
 /team create implementation analyst,builder
@@ -566,17 +648,21 @@ Use existing bot names in the member list:
 ```
 
 While a group is open, ordinary text goes to that group. An `@member` mention targets a member
-inside the open group; an unrelated bot name is refused rather than opening another conversation.
+inside the open group; an unrelated bot name is refused. Linked machines are reached directly over the link and
+cannot be added to local groups.
 
 ```text
 /team members implementation analyst,builder,reviewer
 /team delete implementation
 ```
 
-The root manages membership. Worker grants retain their admitted scope, so membership additions do
+The root manages membership. New members must be existing, non-retired local bots. An existing member later retired can
+remain listed, but cannot receive new messages until brought back. Worker grants retain their admitted scope, so membership additions do
 not broaden an existing worker's grant. Removal prevents new group messaging. Deleting and
 recreating a group name creates a new group identity and does not reuse the deleted group's memory
-or worker conversations.
+or worker conversations. The group records each member's delivery result. On replay of a keyed group message, already
+delivered members are not sent it again; failed deliveries can be retried. A message already dispatched by an older,
+pre-isolation worker generation is not replayed into a new group conversation.
 
 ## Bot communication
 
@@ -590,6 +676,10 @@ An idle peer wakes through the existing worker scheduler. Messages to a running 
 request boundary. The worker's group is bound by the host; supplying another `teamId` cannot enter
 another group's mailbox. Messages are coordination input and do not grant file, process, spawning
 or advisor authority. A worker of a bot's own session lists no bot or group and replies only to its session root.
+
+`/bot list` and the `bot` tool's `list` action show whether each bot's direct route uses its own session, a worker,
+or a linked machine. They also show retired bots. The route is selected before model and admission checks and does not promise that a message can run.
+Group messages use the group's worker route regardless of the direct route shown.
 
 Default native worker grants include this broker. An explicit profile or tool list must include
 `bot_message` and `workflow.message`; an already admitted worker does not gain tools retroactively.
@@ -606,24 +696,26 @@ A bot that answers in a session of its own holds `bot_mail`:
   joined over the link or to a bot that runs only as a worker is refused in plain words to the sending bot, as is a mail
   to a bot whose inbox is full.
 
-The mail is a turn of the receiving bot's own session, never a worker. Its turn is stamped as an agent's mail (`agent-mail`,
-with the sender and its place in the chain): it is never your words, carries no evidence of what you asked, starts no
-goal and grants no authority; what the receiving bot may do is what its own session may do. A mail a third party's words
-reached carries that taint on. The receiver reads who wrote it and answers in plain words: when its turn ends, its last
-words after the mail go back to the sender once, as a reply that is a turn of the sender's own session. A reply is not
-answered again, and a reply sent twice (the receiver's turn ran again after its session reopened) is taken once. A chain
-of mails holds at most 8; a send past that is refused and the bot is told to stop the exchange and report. Every refusal
-reaches the sending bot in English, whatever language your interface draws in, and a mail the receiver's host does not
-take once it waits there (it refuses it, sets its record aside as unreadable, or your stop covers it) is answered the
-same way as a reply: the sender reads that no answer comes and why. A mail to a bot whose session is not
-open, that another process hosts, or whose session is running a turn waits in its inbox as a `.mail.json` record, which
-a build before this one never lists: a mail is given only to an idle session, as a turn of its own (never as a steer of
-the running turn, nor in the session's own queue, which keeps no origin), so a mail waiting when pi stops is given after
-it starts again as the same mail from the same sender. A mail the session took is kept as `.mail.json` renamed
-`.mail.given.json` until the turn that took it ends; a host that stops before then leaves it, and the next host gives it
-again unless the bot's transcript already holds it. A group's message and a routine's prompt to a bot that is running a
-turn wait the same way. A bot's chat shows a mail as `alice wrote` (`alice escreveu`), and a group's message as
-yours in that group.
+Pi keeps the mail in the receiving bot's inbox even when it can start a turn immediately. A reply waiting for
+delivery has a saved copy, so later turns cannot change the answer. If a destination stays full, Pi retries.
+A permanently unreachable recipient produces a warning. The last eight refusal receipts of each kind suppress
+replays while retained. Older refusals may no longer be recognized.
+
+The receiving bot handles mail in its own session. The turn carries an `agent-mail` origin with the sender and its place
+in the chain. The message grants no authority and starts no goal. Third-party origin is carried forward. When the turn
+ends, the bot's last words are sent back as a reply to the sender's session. A reply does not start another reply. A
+replayed reply is recognized while its receipt is retained. A chain holds at most eight mails. A send past that limit is
+refused with instructions to stop the exchange and report.
+
+Refusals shown to an agent are in English. If a host refuses a readable mail or an owner's stop covers it, the host
+keeps an obligation to send the reason. It retries a temporary delivery failure while that record remains available.
+If a record is unreadable, Pi tries to set it aside and warns the owner. Pi can preserve a refusal only when it can recover the
+sender's origin and write the refusal record. If it cannot, the sender may receive no answer.
+
+Mail waits as a `.mail.json` record while a session is closed, hosted elsewhere or busy. It is given only to an idle
+session as its own turn. A taken mail stays as `.mail.given.json` until its turn is settled and its answer is retained.
+After a restart, the next host can give it again unless the transcript already holds it. A routine's prompt to a busy bot
+also waits. The chat shows a mail as `alice wrote` (`alice escreveu`). Group messages use their separate group workers.
 
 ### The orchestrator asks a bot
 
@@ -636,9 +728,9 @@ cannot take them.
 
 When the bot's turn ends, its last words after the ask are written, by whichever process hosted the bot, to a reply inbox
 for the asking session (`state/orchestration/bot-replies/` in pi's home), which a build before this one never lists. The
-orchestrator's session reads it while it runs and hands each reply to its conversation once, as the event that starts
-its next turn, framed as the bot's words and not yours (a turn that ended without words, or on an error, says so). A reply
-read again after a restart is taken once. A reply not read in 30 days expires, and the orchestrator
+orchestrator's session reads it while it runs and hands each reply to its conversation as the event that starts
+its next turn. The input carries the bot's origin. A turn that ended without words or on an error says so. A retained
+delivery receipt prevents a reply read again after a restart from being handed on twice. A reply not read in 30 days expires, and the orchestrator
 is told it did. Your chat shows the reply as `<bot> answered` (`<bot> respondeu`). An ask to a leader running a goal is
 that goal's input, and an ask to a bot that runs only as a worker or to a machine joined over the link is taken as before.
 
@@ -649,27 +741,26 @@ worker's run) reaches a bot that answers in a session of its own in that session
 shows such a bot available with its session's state (`idle`, `queued` or `running`), and `send` gives the words to its
 session as mail from that worker (`agent-mail` from `worker:<session id>:<worker>`, a third party's when a third party's
 words reached the worker's run) and returns at once with the mail's id; `expectReply` does not
-apply, since the answer always comes back. A send in a group's thread carries the group's room after the words, as a
-group's message does, and is recorded in the group's log. A send replayed after a restart is the same mail and runs once.
+apply, since the answer is returned through the reply inbox. Group workers message admitted peers in their own group
+through their group workers. A mail send replayed after a restart keeps its identity.
 Refusals reach the worker in English.
 
-When the bot's turn ends, its answer is written to the same reply inbox as an ask's, and the orchestrator's session hands
-it to the worker's mailbox once, as the bot's words and not the orchestrator's; when that worker has ended, the reply goes
-to the orchestrator's conversation instead, saying so. A bot whose host does not take the mail (it refuses it, sets its
-record aside as unreadable, or your stop covers it) answers that no answer comes and why, and a mail whose turn ended
-where no answer was sent (its host stopped first) is answered from the bot's conversation by the next host to open it, so
-the worker always hears back. A bot that runs only as a worker is reached as before.
+The host writes the answer to the same reply inbox as an ask. The orchestrator's session hands it to the worker's
+mailbox as the bot's words. If the worker has ended, the reply goes to the orchestrator's conversation and says so. A
+host retries an answer or a readable mail's refusal while its obligation remains available. A reply the recipient cannot
+take stays queued for another attempt. An unreadable or lost record can prevent an answer, as described above. A bot that
+runs only as a worker is reached as before.
 
 A mail a worker sends in a leader's goal (the leader's, or a bot's working under it) holds the goal open until the reply
 reaches that worker: the session records the mail beside its transcript (`<session>.worker-mail.json`, so a restart
 keeps it, and a goal's own record is not filled by its mail), the reply starts the worker's next turn under the goal, and
 the goal settles only after that. The goal stops waiting
 for a mail that was not sent, whose bot is retired, removed or no longer answers in a session of its own, or whose reply
-expired unread, and for a mail the bot no longer holds: its inbox keeps no record of it and no reply to it waits unread
-(a refusal reply that could not be written, a record that did not read as one). Each time the goal is kept open for a
-mail, the mail is marked as awaited and read again a minute later, so no mail holds a goal open without bound, whether
-the goal has a deadline or not. The metered spend of the bot's turn that answered (its workers'
-included, as of the turn's end) counts against the goal's budget once the reply is handed on, as a bot's worker turn under
+expired unread, and for a mail the bot no longer holds: its inbox keeps no record of it and no reply to it waits unread.
+When the goal is kept open for a mail, the mail is marked as awaited and read again a minute later. If it remains
+unresolved for 30 elapsed minutes from that mark, the goal ends as blocked. An earlier explicit deadline wins.
+A late answer can reach the parent with the original goal ID even if the leader has moved to a new goal. The metered spend of the bot's turn that answered (its workers' included, as of the turn's
+end) counts against the goal's budget once the reply is handed on, as a bot's worker turn under
 the goal counted, and the session keeps that spend per goal for as long as the goal is in its store. A worker's mail,
 in a goal or not, is first in its chain unless a bot's reply started the worker's turn or the turn read it while it ran, in
 which case it is one hop past that reply (the session keeps each reply's hop while the worker's mailbox holds it unread and until the turn that read it ends), so a worker and a bot
@@ -688,19 +779,17 @@ to admission checks; the gatherer does not bypass them by creating another sessi
 
 The Workplan pane groups worker tasks by their agent identity. A terminal native task that never
 acquired an agent binding is not a retained session. Retiring a worker removes it from retained
-session counts but preserves its task records and transcript. A bot that runs as a worker reuses its
-existing direct or group runtime for later messages; different groups remain separate conversations. A bot that answers in
-a session of its own takes every message in that one session, a group's message included: its group turns sit beside its
-direct chat, each labelled with the group's room, and a group's message carries the room as a worker's start does: the
-end of the group's blackboard and the group's latest messages in its current incarnation (the message itself left out),
-read when the message is sent. The blackboard lies outside the bot's workspace, so it reads it there, and when its turn
-ends a line of its answer (or, for a turn that failed without one, why) is added to it, as a member running as a worker
-adds one.
+session counts but preserves its task records and transcript. Each group uses a separate worker conversation for each
+member, distinct from that bot's direct session and from its conversations in other groups. A group's worker receives
+the end of that group's blackboard and its latest messages in the current group incarnation, excluding the message being
+delivered. Its reply and automatic memory update belong to that group. Owner follow-ups without a replay key
+can include the five preceding room messages. Keyed follow-ups keep the original input so that retries are stable.
+Group workers and their descendants cannot pull the root chat or the bot's private blackboard into the conversation.
 
-For a member that runs as a worker, group replies and automatic memory updates belong only to their originating group, and
-group prompts exclude direct-chat summaries, the shared bot blackboard and other groups' history. Older unscoped
-history remains available for root inspection and is not automatically imported into new group
-conversations.
+An active worker from an older version finishes before a new isolated conversation starts. Older group turns in a
+direct session remain in that session's history. Pi does not copy those histories into new group conversations.
+Queued group mail left in a bot's direct inbox by an older build is refused when the new build takes it. The owner is
+asked to post the message again in the group room.
 
 A group runtime binding is persisted before worker admission. A failed or uncertain start can leave
 an inactive binding; this does not claim that a worker ran or completed. Bot reconfiguration and

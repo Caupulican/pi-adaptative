@@ -18,6 +18,7 @@ import {
 } from "../provider-admission/subscription-allowance.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import type { TimerSource } from "../util/timer-port.ts";
+import { botModelChosenByOwner } from "./bot-execution-policy.ts";
 import type { BotModelRefusal } from "./bot-model-refusal.ts";
 
 /** What the rules read of the process hosting the bot. */
@@ -50,7 +51,7 @@ export function botModelRefusal(
 		authority: {
 			model: { provider: record.provider, modelId: record.modelId },
 			// The owner's own choice of this bot's model is honoured as given; a root's or a leader's is held to the subscription rule.
-			...(record.createdBy === "owner" ? { modelChosenBy: "owner" as const } : {}),
+			...(botModelChosenByOwner(record) ? { modelChosenBy: "owner" as const } : {}),
 		},
 		modelRegistry: facts.modelRegistry(),
 		foregroundModel: facts.foregroundModel(),

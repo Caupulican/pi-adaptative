@@ -13,6 +13,7 @@
 
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import type { BotToolPort } from "../delegation/bot-creation.ts";
 import type { BotOperatorMessageOptions } from "../delegation/bot-operator-message-options.ts";
@@ -129,6 +130,9 @@ export class RootBots {
 			}
 			await this.ports.send(agentId, message, {
 				fromRoot: true,
+				...(key === undefined
+					? {}
+					: { idempotencyKey: sha256Hex(JSON.stringify(["root", this.sessionId(), key])) }),
 				delegationObjectiveId: goal?.state === "running" ? goal.objectiveId : undefined,
 			});
 		} catch (error) {
@@ -144,18 +148,25 @@ export class RootBots {
 
 	/**
 	 * Hands a bot's reply to the worker that mailed it, once (keyed by the reply), as the bot's words, not the session's:
-	 * under the goal the mail was sent in while that goal is open (its turn is the goal's), else a leader's under the goal
-	 * it runs. The reply's hop is recorded first, under the mailbox message it is handed on as, so a mail of the turn that
+	 * under the goal the mail was sent in while that goal is open (its turn is the goal's). A reply to a closed goal goes to
+	 * the parent instead of entering a later goal. Mail with unknown goal provenance also goes to the parent when the worker
+	 * leads a goal. The reply's hop is
+	 * recorded first, under the mailbox message it is handed on as, so a mail of the turn that
 	 * message starts, or of the attempt that reads it (`WorkerMailLedger.messagesRead`), continues the chain. "ended" when
 	 * that worker takes no message any more.
 	 */
-	private toWorker(runtime: string, reply: WorkerBotReply): "taken" | "ended" {
+	private toWorker(
+		runtime: string,
+		reply: WorkerBotReply,
+	): "taken" | "ended" | { closedGoal: string } | { goalUnknown: true } {
+		const original = this.ports.leaders().goalOfMail(mailIdOfReply(reply.replyId));
+		if (original?.state === "closed") return { closedGoal: original.objectiveId };
 		const worker = this.ports.workers().find((agent) => agent.agentId === runtime);
 		if (!worker || worker.status === "retired") return "ended";
 		const alias = this.ports.botOf(runtime);
-		const goal =
-			this.ports.leaders().goalOfMail(mailIdOfReply(reply.replyId)) ??
-			(alias === undefined ? undefined : this.runningGoalOf(alias));
+		if (original === undefined && alias !== undefined && this.runningGoalOf(alias) !== undefined)
+			return { goalUnknown: true };
+		const goal = original?.objectiveId;
 		const idempotencyKey = botReplyMessageKey(reply.replyId);
 		const messageId = workerAgentMessageId(this.sessionId(), idempotencyKey);
 		try {

@@ -1,4 +1,6 @@
+/** Derive one action or wait for a goal from its lifecycle, live work and remaining requirements. */
 import { getUnprovenGoalRequirementIds } from "./goal-acceptance.ts";
+import { EXPIRED_WORKER_RECHECK_MS } from "./goal-continuation-defaults.ts";
 import { currentGoalExecutorRefusal, executorAdmissionExhausted } from "./goal-executor-refusal.ts";
 import { isSystemBlockedGoal } from "./goal-lifecycle.ts";
 import type { GoalState, Requirement } from "./goal-state.ts";
@@ -149,6 +151,7 @@ export type GoalContinuationReasonCode =
 	| "plan_in_flight"
 	| "watch_in_flight"
 	| "worker_wait_timeout"
+	| "worker_recovery_backoff"
 	| "lane_sync_conflict"
 	| "lane_sync_required"
 	| "verification_repair_required"
@@ -168,6 +171,17 @@ export interface GoalContinuationDecision {
 	blockedRequirementIds: readonly string[];
 	satisfiedRequirementIds: readonly string[];
 	runnableRequirementIds?: readonly string[];
+	readonly planStepIds?: readonly string[];
+	readonly timedOutRequirementIds?: readonly string[];
+	/** The exact plan revision or worker bindings that aged out. Replaced work must never inherit recovery. */
+	readonly timeoutIdentity?: {
+		readonly evidenceMarker: number;
+		readonly plan?: { id: string; version: number; activityAt?: number; stepIds: readonly string[] };
+		readonly workers: readonly { requirementId: string; laneId: string; boundAt?: string; attemptId?: string }[];
+	};
+	readonly syncRequirementIds?: readonly string[];
+	readonly endedWatches?: readonly GoalBoundWatch[];
+	readonly unwatchedRequirementIds?: readonly string[];
 }
 
 type GoalContinuationBaseDecision = Pick<
@@ -187,15 +201,24 @@ function boundWorkerContinuation(args: {
 	now: string | undefined;
 	maxWorkerWaitMs: number | undefined;
 	retryOffsetMs: ReadonlyMap<string, number> | undefined;
+	admissionPending?: ReadonlySet<string>;
 	waitingMessage: string;
 }): GoalContinuationDecision | undefined {
 	if (args.boundInFlightRequirements.length === 0) return undefined;
-	const timing = workerWaitTiming(args.boundInFlightRequirements, args.now, args.maxWorkerWaitMs, args.retryOffsetMs);
+	let timing = workerWaitTiming(args.boundInFlightRequirements, args.now, args.maxWorkerWaitMs, args.retryOffsetMs);
+	if (
+		timing.timedOut &&
+		args.boundInFlightRequirements.some(
+			({ boundLaneId }) => boundLaneId !== undefined && args.admissionPending?.has(boundLaneId),
+		)
+	)
+		timing = planWaitTiming(EXPIRED_WORKER_RECHECK_MS, args.now);
 	if (timing.timedOut && args.maxWorkerWaitMs !== undefined) {
 		return {
 			...args.baseDecision,
 			action: "continue",
 			reasonCode: "worker_wait_timeout",
+			timedOutRequirementIds: args.boundInFlightRequirements.map((requirement) => requirement.id),
 			message: `A dispatched worker has not completed within the maximum wait of ${args.maxWorkerWaitMs}ms. Inspect its authoritative status and evidence, then recover it, reassign the requirement, or use another approach without waiting indefinitely.`,
 		};
 	}
@@ -229,6 +252,7 @@ function planContinuation(args: {
 			...args.baseDecision,
 			action: "continue",
 			reasonCode: "worker_wait_timeout",
+			planStepIds: args.inFlightStepIds ?? [],
 			message: planWaitTimeoutMessage(steps, args.maxWorkerWaitMs, args.inFlightStepIds),
 		};
 	}
@@ -258,6 +282,8 @@ export function evaluateGoalContinuation(args: {
 	 * so every pre-existing (in-flight-unaware) caller keeps compiling and behaving unchanged.
 	 */
 	inFlightGoalLaneIds?: ReadonlySet<string>;
+	/** A queued, leased or suspended attempt still belongs to the scheduler or retry owner. */
+	admissionPendingLaneIds?: ReadonlySet<string>;
 	/**
 	 * Current time as an ISO string, paired with `maxWorkerWaitMs` to detect a bound in-flight
 	 * requirement that has hung past its deadline (see below). Optional so every pre-existing
@@ -424,6 +450,7 @@ export function evaluateGoalContinuation(args: {
 		const boundInFlightRequirements = getBoundInFlightRequirements(state.requirements, args.inFlightGoalLaneIds);
 		const blockedWorkerContinuation = boundWorkerContinuation({
 			boundInFlightRequirements,
+			admissionPending: args.admissionPendingLaneIds,
 			baseDecision,
 			now: args.now,
 			maxWorkerWaitMs: args.maxWorkerWaitMs,
@@ -498,109 +525,6 @@ export function evaluateGoalContinuation(args: {
 			resumeAt: objectiveRefusal.retryAt,
 		};
 
-	// Only active goals may recover repeated requirement blockers; lifecycle stops above retain
-	// authority over their preserved requirement history. Recovery is not permission to abandon work.
-	const MAX_REQUIREMENT_BLOCKS = 3;
-	const exhaustedIds = new Set(state.requirements.filter(executorAdmissionExhausted).map((item) => item.id));
-	for (const reqId of blockedRequirementIds) {
-		if (exhaustedIds.has(reqId)) continue;
-		const blockCount = state.events.filter((e) => e.type === "block_requirement" && e.id === reqId).length;
-
-		if (blockCount >= MAX_REQUIREMENT_BLOCKS) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "stall_limit_reached",
-				message: `Requirement '${reqId}' has been blocked ${blockCount} times. Inspect the blocker evidence and use a distinct recovery approach; ask the owner only when the blocker is a verified owner/approval boundary. ${SHARED_PREMISE_CHECK}`,
-			};
-		}
-	}
-
-	// A running plan under the goal holds the loop whether or not a requirement is open: a goal recorded without
-	// requirements, or one whose requirements are all closed, has put its remaining work into the plan just the same.
-	const planWait = planContinuation({
-		stepsInFlight: args.planStepsInFlight,
-		inFlightStepIds: args.planInFlightStepIds,
-		remainingMs: args.planRemainingMs,
-		baseDecision,
-		now: args.now,
-		maxWorkerWaitMs: args.maxWorkerWaitMs,
-	});
-
-	if (openRequirementIds.length === 0) {
-		if (blockedRequirementIds.length > 0 && blockedRequirementIds.every((id) => exhaustedIds.has(id))) {
-			if (planWait) return planWait;
-			if (args.inFlightToolTaskIds?.size)
-				return {
-					...baseDecision,
-					action: "waiting",
-					reasonCode: "tool_task_in_flight",
-					message: "Goal-owned tool work is still running.",
-				};
-			return {
-				...baseDecision,
-				action: "ask-user",
-				reasonCode: "executor_admission_exhausted",
-				message:
-					"Every remaining requirement exhausted its three executor admissions. Restore an eligible executor or revise its scope, then resume the goal.",
-			};
-		}
-		if (blockedRequirementIds.length > 0) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "blocked_requirements_present",
-				message:
-					"All remaining legacy goal requirements are blocked. Verify each blocker, reopen recoverable work, and ask the owner only for a proven owner/approval boundary.",
-			};
-		}
-		// Asked before every exit below: each of them prompts the root, and a prompt mid-plan is a turn with nothing to do.
-		if (planWait) return planWait;
-		if (state.requirements.length === 0) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "goal_active",
-				message: "The compact goal record is active.",
-			};
-		}
-		const unprovenRequirementIds = getUnprovenGoalRequirementIds(state);
-		if (unprovenRequirementIds.length > 0) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "acceptance_evidence_required",
-				message: `Requirement(s) ${unprovenRequirementIds.join(", ")} still need trusted acceptance evidence.`,
-			};
-		}
-		if (args.inFlightToolTaskIds && args.inFlightToolTaskIds.size > 0) {
-			return {
-				...baseDecision,
-				action: "waiting",
-				reasonCode: "tool_task_in_flight",
-				message: `Background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; wait once via tool_task before completing.`,
-			};
-		}
-		if (args.activeVerificationIds && args.activeVerificationIds.length > 0) {
-			// A red check is ordinary iteration, not a stopping point: compiles and tests fail many
-			// times before work lands. Asking the operator here threw away the autonomy the goal exists
-			// for. The loop keeps going; the runaway and stall guards bound it, and only an
-			// environment failure is the operator's to dismiss.
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "verification_repair_required",
-				message: `Verification obligation(s) ${args.activeVerificationIds.join(", ")} are red. Read the failing output, find why it broke, repair the owning code, then rerun the same check in the same directory; the goal completes only after it passes. If the failure is environmental (missing toolchain, package, network, permissions), attempt authorized recovery within granted capabilities first; ask the operator or request /verify dismissal only when authorized recovery is exhausted, ungranted, or requires a proven owner/approval boundary.`,
-			};
-		}
-		return {
-			...baseDecision,
-			action: "continue",
-			reasonCode: "goal_completion_required",
-			message: "All requirements are proven. Mark the goal complete only after confirming no required work remains.",
-		};
-	}
-
 	// Worktree-sync directives take precedence over the "waiting" branch below: a worker whose bound
 	// lane is conflicted or stale is NOT merely in-flight-and-quiet -- it needs an explicit directive
 	// (resolve conflicts, or sync) delivered through the continuation prompt, and a stalled-but-stale
@@ -623,6 +547,7 @@ export function evaluateGoalContinuation(args: {
 			...baseDecision,
 			action: "continue",
 			reasonCode: "lane_sync_conflict",
+			syncRequirementIds: conflictedRequirements.map((requirement) => requirement.id),
 			message: `Requirement(s) ${conflictedRequirements.map((requirement) => requirement.id).join(", ")} are bound to a worktree-sync lane with a rebase stopped on conflicts; resolve via worktree_sync action:"continue" (or "abort_sync") before this goal can progress further.`,
 		};
 	}
@@ -641,9 +566,21 @@ export function evaluateGoalContinuation(args: {
 			...baseDecision,
 			action: "continue",
 			reasonCode: "lane_sync_required",
+			syncRequirementIds: syncRequiredRequirements.map((requirement) => requirement.id),
 			message: `Requirement(s) ${syncRequiredRequirements.map((requirement) => requirement.id).join(", ")} are bound to a worktree-sync lane that must rebase current main before further work; deliver worktree_sync action:"sync" to the bound worker, or run it directly for an idle lane.`,
 		};
 	}
+
+	// A running plan under the goal holds the loop whether or not a requirement is open: a goal recorded without
+	// requirements, or one whose requirements are all closed, has put its remaining work into the plan just the same.
+	const planWait = planContinuation({
+		stepsInFlight: args.planStepsInFlight,
+		inFlightStepIds: args.planInFlightStepIds,
+		remainingMs: args.planRemainingMs,
+		baseDecision,
+		now: args.now,
+		maxWorkerWaitMs: args.maxWorkerWaitMs,
+	});
 
 	// A worker is dispatched (queued/running) against an open requirement this goal owns — wait
 	// for it rather than submit a hollow pass or let the stall counter judge the goal unproductive.
@@ -656,23 +593,103 @@ export function evaluateGoalContinuation(args: {
 	// requirement has individually timed out, so one fresh binding keeps the goal legitimately waiting.
 	const workerContinuation = boundWorkerContinuation({
 		boundInFlightRequirements,
+		admissionPending: args.admissionPendingLaneIds,
 		baseDecision,
 		now: args.now,
 		maxWorkerWaitMs: args.maxWorkerWaitMs,
 		retryOffsetMs: args.workerRetryOffsetMs,
 		waitingMessage: "A worker is dispatched against an open requirement; waiting for it to finish before continuing.",
 	});
-	if (workerContinuation) return workerContinuation;
 
-	if (planWait) return planWait;
-
-	if (args.inFlightToolTaskIds && args.inFlightToolTaskIds.size > 0) {
+	// Live work holds ordinary recovery; a timed-out peer is reconsidered once the live work settles.
+	if (
+		planWait?.action === "waiting" &&
+		!planWait.resumeAt &&
+		workerContinuation?.action === "waiting" &&
+		workerContinuation.resumeAt
+	)
+		return workerContinuation;
+	if (planWait?.action === "waiting") return planWait;
+	if (workerContinuation?.action === "waiting") return workerContinuation;
+	if (args.inFlightToolTaskIds?.size) {
 		return {
 			...baseDecision,
 			action: "waiting",
 			reasonCode: "tool_task_in_flight",
 			message: `Background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; wait once via tool_task before continuing or completing.`,
 		};
+	}
+	if (workerContinuation) return workerContinuation;
+	if (planWait) return planWait;
+
+	// Only active goals may recover repeated requirement blockers; lifecycle stops above retain
+	// authority over their preserved requirement history. Recovery is not permission to abandon work.
+	const MAX_REQUIREMENT_BLOCKS = 3;
+	const exhaustedIds = new Set(state.requirements.filter(executorAdmissionExhausted).map((item) => item.id));
+	for (const reqId of blockedRequirementIds) {
+		if (exhaustedIds.has(reqId)) continue;
+		const blockCount = state.events.filter((e) => e.type === "block_requirement" && e.id === reqId).length;
+
+		if (blockCount >= MAX_REQUIREMENT_BLOCKS) {
+			return {
+				...baseDecision,
+				action: "continue",
+				reasonCode: "stall_limit_reached",
+				message: `Requirement '${reqId}' has been blocked ${blockCount} times. Inspect the blocker evidence and use a distinct recovery approach; ask the owner only when the blocker is a verified owner/approval boundary. ${SHARED_PREMISE_CHECK}`,
+			};
+		}
+	}
+
+	if (openRequirementIds.length === 0) {
+		if (blockedRequirementIds.length > 0 && blockedRequirementIds.every((id) => exhaustedIds.has(id))) {
+			return {
+				...baseDecision,
+				action: "ask-user",
+				reasonCode: "executor_admission_exhausted",
+				message:
+					"Every remaining requirement exhausted its three executor admissions. Restore an eligible executor or revise its scope, then resume the goal.",
+			};
+		}
+		if (blockedRequirementIds.length > 0) {
+			return {
+				...baseDecision,
+				action: "continue",
+				reasonCode: "blocked_requirements_present",
+				message:
+					"All remaining legacy goal requirements are blocked. Verify each blocker, reopen recoverable work, and ask the owner only for a proven owner/approval boundary.",
+			};
+		}
+		const unprovenRequirementIds = getUnprovenGoalRequirementIds(state);
+		if (unprovenRequirementIds.length > 0) {
+			return {
+				...baseDecision,
+				action: "continue",
+				reasonCode: "acceptance_evidence_required",
+				message: `Requirement(s) ${unprovenRequirementIds.join(", ")} still need trusted acceptance evidence.`,
+			};
+		}
+
+		const activeVerificationIds = args.activeVerificationIds;
+		if (activeVerificationIds && activeVerificationIds.length > 0) {
+			// A red check is ordinary iteration, not a stopping point: compiles and tests fail many
+			// times before work lands. Asking the operator here threw away the autonomy the goal exists
+			// for. The loop keeps going; the runaway and stall guards bound it, and only an
+			// environment failure is the operator's to dismiss.
+			return {
+				...baseDecision,
+				action: "continue",
+				reasonCode: "verification_repair_required",
+				message: `Verification obligation(s) ${activeVerificationIds.join(", ")} are red. Read the failing output, find why it broke, repair the owning code, then rerun the same check in the same directory; the goal completes only after it passes. If the failure is environmental (missing toolchain, package, network, permissions), attempt authorized recovery within granted capabilities first; ask the operator or request /verify dismissal only when authorized recovery is exhausted, ungranted, or requires a proven owner/approval boundary.`,
+			};
+		}
+		if (state.requirements.length > 0)
+			return {
+				...baseDecision,
+				action: "continue",
+				reasonCode: "goal_completion_required",
+				message:
+					"All requirements are proven. Mark the goal complete only after confirming no required work remains.",
+			};
 	}
 
 	const heldIds = new Set([...waitingOnExecutor, ...waitingOnWatch]);
@@ -727,6 +744,7 @@ export function evaluateGoalContinuation(args: {
 			...baseDecision,
 			action: "continue",
 			reasonCode: "goal_active",
+			endedWatches: watched.ended,
 			message: `Watch(es) ${namedWatches(watched.ended)} ended while their requirement is still open. Act on each result: record the requirement's evidence when the outside work succeeded; repair it when it failed; when it is still pending, arm a new watch on it with forRequirement.`,
 		};
 	}
@@ -741,6 +759,7 @@ export function evaluateGoalContinuation(args: {
 			...baseDecision,
 			action: "continue",
 			reasonCode: "goal_active",
+			unwatchedRequirementIds: unwatched,
 			message: `Requirement(s) ${unwatched.join(", ")} wait on state outside the session, and no watch follows it. Read that state now; while it is still pending, arm a watch on it with forRequirement set to the requirement and end the turn instead of polling.`,
 		};
 	}
@@ -749,6 +768,8 @@ export function evaluateGoalContinuation(args: {
 		...baseDecision,
 		action: "continue",
 		reasonCode: "goal_active",
-		message: "The goal is active and making progress.",
+		message: state.requirements.length
+			? "The goal is active and making progress."
+			: "The compact goal record is active.",
 	};
 }

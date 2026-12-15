@@ -58,3 +58,15 @@ export function linkedTurnRole(dispatch: OrchestrationDispatchRequest, machineId
 		return undefined;
 	return remoteLeaderRole(dispatch.profileId);
 }
+
+/** A host-bound linked leader or ordinary placed job owns its executor's invoice. */
+export function linkedInvoiceOwner(dispatch: OrchestrationDispatchRequest): boolean {
+	return (
+		linkedTurnRole(dispatch) !== undefined ||
+		(dispatch.executionKind === "managed-process" &&
+			dispatch.provider === "link" &&
+			dispatch.profileId === "remote-job" &&
+			dispatch.logicalLaneId !== undefined &&
+			placedJobOfLane(dispatch.logicalLaneId, dispatch) !== undefined)
+	);
+}

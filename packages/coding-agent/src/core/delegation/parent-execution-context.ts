@@ -55,7 +55,11 @@ import type {
 	TaskRuntimeProjection,
 } from "../orchestration/task-runtime-state.ts";
 import type { WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
-import type { WorkerReceiptAnchor, WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
+import type {
+	WorkerReceiptAdmission,
+	WorkerReceiptAnchor,
+	WorkerReceiptOrigin,
+} from "../orchestration/worker-receipt-origin.ts";
 import type { ProfileRegistry } from "../profile-registry.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
 import type { TaskWatchPort } from "../routines/task-watch-tool.ts";
@@ -455,7 +459,7 @@ export interface ParentWritePort {
 	 * The lineage a parentless worker's receipts publish under, captured before admission can await. An empty branch
 	 * gets an explicit anchor entry; a dispatch whose origin is already pinned (a saved intent) never calls this.
 	 */
-	captureReceiptOrigin(assertOuterCurrent?: () => void, anchor?: WorkerReceiptAnchor): WorkerReceiptOrigin;
+	captureReceiptOrigin(assertOuterCurrent?: WorkerReceiptAdmission, anchor?: WorkerReceiptAnchor): WorkerReceiptOrigin;
 	/**
 	 * Present only on the host that owns the parent transcript: import one write another host recorded on `attemptId`,
 	 * exactly once. It runs before that attempt's terminal is published here, so the published terminal reads the

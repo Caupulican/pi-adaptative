@@ -1,11 +1,13 @@
 /** Chooses an eligible executor for an objective route and owns the worker admission and release. */
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { RunningAttemptWaitOutcome } from "../background-lane-deps.ts";
 import type { ResponsibilityStatement } from "../dedup/index.ts";
 import { type ExpertBinding, NoEligibleExpertError } from "../expert-routing/contracts.ts";
 import { buildWorkerCapabilityRequest } from "../expert-routing/request-builder.ts";
 import type { ExpertReservation } from "../expert-routing/service.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
 import type { ObjectiveExecutionControllerDeps } from "./objective-execution-controller.ts";
 import { completionFailuresToRepairWork } from "./objective-repair-work.ts";
 import {
@@ -18,6 +20,7 @@ import {
 } from "./objective-route.ts";
 import {
 	INDEPENDENT_VERIFICATION_REASON_CODE,
+	isWaitRecoveryRoute,
 	SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE,
 } from "./objective-route-policy.ts";
 
@@ -80,12 +83,68 @@ export function executeObjectiveWorker<T extends WorkerRouteAdmission | WorkerRe
 	}, note);
 }
 
-/** A dedicated, single-stage executor accepts the route when its execution method is invoked. */
-export function runAdmittedRoute<T>(run: () => Promise<T>, note: () => Promise<void>): Promise<T> {
-	return observeRouteSubmission((admit) => {
-		admit();
-		return run();
-	}, note);
+export type ObjectiveWaitContext =
+	| ObjectiveRoute
+	| { readonly inFlightAttempts: readonly Pick<AttemptRuntimeState, "attemptId">[]; readonly recovery?: boolean };
+
+/** A wait joins an exact attempt set or handles a route without worker attempts. */
+export interface ObjectiveWaiter {
+	// biome-ignore lint/suspicious/noConfusingVoidType: Existing SDK wait adapters may return Promise<void>.
+	wait(context: ObjectiveWaitContext, signal?: AbortSignal): Promise<RunningAttemptWaitOutcome | void>;
+}
+
+/** Retains timed-out attempt identities only within the current objective execution. */
+export class ObjectiveWorkerWait {
+	private objectiveId?: string;
+	private lifetime?: AbortSignal;
+	private readonly timedOut = new Set<string>();
+	private sequence = 0;
+
+	async wait(
+		waiter: ObjectiveWaiter,
+		route: ObjectiveRoute,
+		attempts: readonly AttemptRuntimeState[] | undefined,
+		signal: AbortSignal | undefined,
+		note: () => Promise<void>,
+		recovery = false,
+		lifetime?: AbortSignal,
+	): Promise<RunningAttemptWaitOutcome | undefined> {
+		signal?.throwIfAborted();
+		lifetime?.throwIfAborted();
+		if (this.objectiveId !== route.objective_id || this.lifetime !== lifetime) {
+			this.objectiveId = route.objective_id;
+			this.lifetime = lifetime;
+			this.timedOut.clear();
+		}
+		const sequence = ++this.sequence;
+		const ids = attempts ? [...new Set(attempts.map((attempt) => attempt.attemptId))] : undefined;
+		if (ids) {
+			const active = new Set(ids);
+			for (const id of this.timedOut) if (!active.has(id)) this.timedOut.delete(id);
+		}
+		const recovering = recovery || (ids?.some((id) => this.timedOut.has(id)) ?? false);
+		const context = attempts
+			? { inFlightAttempts: attempts, ...(recovering ? { recovery: true as const } : {}) }
+			: route;
+		const outcome = await observeRouteSubmission((admit) => {
+			admit();
+			signal?.throwIfAborted();
+			lifetime?.throwIfAborted();
+			return waiter.wait(context, signal);
+		}, note);
+		if (outcome && outcome.kind === "disposed") throw new ObjectiveExecutionInterruptedError("session_disposed");
+		signal?.throwIfAborted();
+		lifetime?.throwIfAborted();
+		if (sequence !== this.sequence) return outcome || undefined;
+		if (outcome && outcome.kind === "changed") for (const id of outcome.attemptIds) this.timedOut.delete(id);
+		if (outcome && outcome.kind === "timed_out" && ids) {
+			const newlyTimedOut = ids.filter((id) => !this.timedOut.has(id));
+			for (const id of ids) this.timedOut.add(id);
+			if (newlyTimedOut.length > 0)
+				harnessLog.warn("goals", "objective worker wait timed out", { attemptIds: newlyTimedOut });
+		}
+		return outcome || undefined;
+	}
 }
 
 export async function executeObjectiveSpecialist(
@@ -170,6 +229,18 @@ export async function dispatchObjectiveRoute(
 	const dispatcher = escalated
 		? ports.deps.workerDispatcher?.dispatchEscalated
 		: ports.deps.workerDispatcher?.dispatch;
+	const unavailable = async (reasonCodes: readonly string[]): Promise<ObjectiveTerminalResult | undefined> => {
+		ports.assertCurrent();
+		if (root) return runRoot(root);
+		const refused =
+			ports.deps.runtime.recordExecutorRefusal?.(objectiveId, route, reasonCodes) ??
+			(await ports.refuse(reasonCodes));
+		if (refused.reasonCodes.includes("executor_scope_replan_required") && ports.deps.rootExecutor)
+			await runRoot(ports.deps.rootExecutor, reasonCodes);
+		return refused;
+	};
+	if (isWaitRecoveryRoute(route))
+		return root ? runRoot(root) : unavailable(["missing_required_executor:rootExecutor"]);
 	if (
 		root &&
 		(!dispatcher ||
@@ -181,17 +252,6 @@ export async function dispatchObjectiveRoute(
 				: ports.deps.chooseExecutor(route) === "root"))
 	)
 		return runRoot(root);
-
-	const unavailable = async (reasonCodes: readonly string[]): Promise<ObjectiveTerminalResult | undefined> => {
-		ports.assertCurrent();
-		if (root) return runRoot(root);
-		const refused =
-			ports.deps.runtime.recordExecutorRefusal?.(objectiveId, route, reasonCodes) ??
-			(await ports.refuse(reasonCodes));
-		if (refused.reasonCodes.includes("executor_scope_replan_required") && ports.deps.rootExecutor)
-			await runRoot(ports.deps.rootExecutor, reasonCodes);
-		return refused;
-	};
 	if (!dispatcher)
 		return unavailable([
 			`missing_required_executor:workerDispatcher.${escalated ? "dispatchEscalated" : "dispatch"}`,

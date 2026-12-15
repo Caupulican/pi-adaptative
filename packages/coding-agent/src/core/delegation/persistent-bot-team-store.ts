@@ -1,14 +1,17 @@
+/** Atomic storage for bots, teams and the routine journal shared by their sessions. */
 import { randomUUID } from "node:crypto";
 import { type FSWatcher, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import type { ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
-import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { checkSoulText } from "../agent-identity.ts";
 import { botTeamStoreFile } from "../agent-paths.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { namedBotWindowRefusal, RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
+import { readBotScheduleStatus } from "../bots/bot-schedule-receipt.ts";
 import { defaultFallbackWorkhorseModelId } from "../models/latest-model-selector.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import {
@@ -55,10 +58,10 @@ import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "../routi
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { BOT_MEMORY_BLOCK_HEADER } from "./bot-chat-text.ts";
-import { groupRoomSections, readGroupRoom } from "./bot-group-room.ts";
-import { type BotMemoryRuntime, botMemoryClosingWords } from "./bot-memory-closing.ts";
-import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText, readMemoryExcerpt } from "./bot-memory-files.ts";
+import { assertFreshBot, existingBotCreation } from "./bot-creation.ts";
+import { isCurrentTeamMember, teamIncarnation } from "./bot-group-room.ts";
+import { type BotMemoryRuntime, botMemoryContext } from "./bot-memory-context.ts";
+import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText } from "./bot-memory-files.ts";
 import { assertBotId, isBotId } from "./bot-runtime-bindings.ts";
 import {
 	acceptsBotNotice,
@@ -102,7 +105,7 @@ import {
 	withTeamMessageDelivery,
 } from "./bot-team-routine-helpers.ts";
 import { type BotStoreRead, readBotTeamStore } from "./bot-team-store-file.ts";
-import { assertBotReachable } from "./bot-unreachable.ts";
+import { assertBotReachable, requireLocalGroupBot } from "./bot-unreachable.ts";
 import {
 	BOT_OR_TEAM_ID_REGEX,
 	parseBotRecord,
@@ -148,11 +151,12 @@ import { assertRoutineRevision } from "./routine-revision.ts";
 import {
 	awaySettlement,
 	desktopQueueAt,
-	latestBotOccurrenceIds,
 	listedRoutineOccurrences,
 	namedBotClockWork,
+	releasedRoutineClaim,
 } from "./routine-run-state.ts";
 import {
+	assertRoutineSaveWindow,
 	type RoutineSaveRevertInput,
 	revertRoutineSave,
 	routineViewAfterSave,
@@ -200,6 +204,8 @@ export interface PersistentBotRecord {
 	readonly leader?: boolean;
 	/** Who created the bot: `owner`, `root`, or the leader's agent id. Set once, when the bot is created. */
 	readonly createdBy?: string;
+	/** Immutable replay identity and request digest, recorded with model-authored creation. */
+	readonly creationReceipt?: { readonly key: string; readonly intent: string };
 	/** A machine joined to this hub: its messages travel over the link and its chat is the link's log, not a local worker. */
 	readonly remote?: boolean;
 	readonly createdAt: string;
@@ -298,26 +304,6 @@ export interface TeamOperatorMessageDispatchResult {
 }
 
 const MAX_TEAM_MESSAGES_PER_TEAM = 200;
-
-/** Legacy records retain a deterministic identity; every new group receives a fresh random identity. */
-export function teamIncarnation(team: PersistentTeamRecord): string {
-	return team.incarnationId ?? `legacy-${sha256Json([team.teamId, team.createdAt]).slice(0, 48)}`;
-}
-
-/** A previously admitted conversation must still belong to the same group generation. */
-export function isCurrentTeamMember(
-	team: PersistentTeamRecord | undefined,
-	agentId: string,
-	incarnation: string | undefined,
-): team is PersistentTeamRecord {
-	return team !== undefined && teamIncarnation(team) === incarnation && team.memberAgentIds.includes(agentId);
-}
-
-/**
- * The creator words `createdBy` stores besides a leader's id. A bot never takes one as its id, so "made by root" can never
- * read as "made by the bot named root".
- */
-export const RESERVED_BOT_CREATOR_IDS: ReadonlySet<string> = new Set(["root", "owner"]);
 
 /** A group's member ids as saved: each trimmed and normalized, blanks dropped, each id once. */
 export function normalizedMemberIds(ids: readonly string[]): string[] {
@@ -695,12 +681,16 @@ export class PersistentBotTeamStore {
 		const highestRoutineRevision = this.highestRoutineRevision();
 		if (!Number.isSafeInteger(this.routineRevisionCounter) || this.routineRevisionCounter < highestRoutineRevision)
 			throw new Error("Refusing to persist a stale routine revision counter.");
+		const intakeSessions = [...this.routineIntakeSessions.values()];
 		const data = {
-			// A build that predates a field the routines hold refuses the store rather than dropping what it cannot read.
-			version: routineStoreFormatVersion(
-				[...this.routines.values()],
-				[...this.routineOccurrences.values()],
-				this.taskStopWitnesses.length > 0,
+			version: Math.max(
+				this.bots.size && [...this.bots.values()].some((bot) => bot.creationReceipt) ? 11 : 3,
+				routineStoreFormatVersion(
+					[...this.routines.values()],
+					[...this.routineOccurrences.values()],
+					this.taskStopWitnesses.length > 0,
+					intakeSessions,
+				),
 			),
 			...(this.taskStopWitnesses.length ? { taskStopWitnesses: this.taskStopWitnesses } : {}),
 			routineRevisionCounter: this.routineRevisionCounter,
@@ -717,9 +707,7 @@ export class PersistentBotTeamStore {
 			...(this.routineIntakeOrigins.size > 0
 				? { routineIntakeOrigins: Array.from(this.routineIntakeOrigins.values()) }
 				: {}),
-			...(this.routineIntakeSessions.size > 0
-				? { routineIntakeSessions: Array.from(this.routineIntakeSessions.values()) }
-				: {}),
+			...(intakeSessions.length ? { routineIntakeSessions: intakeSessions } : {}),
 			// An earlier build ignores this key and drops it on its next write: the records are advisory, never schedule state.
 			...(this.retiredRoutines.size > 0 ? { routineRetired: Array.from(this.retiredRoutines.values()) } : {}),
 		};
@@ -735,21 +723,32 @@ export class PersistentBotTeamStore {
 	private mutate<T>(action: () => T): T {
 		this.mutationChanged = false;
 		try {
-			return withFileLockSync(
-				this.filePath,
-				() => {
+			return this.withLockedRoster(() => {
+				try {
+					return action();
+				} finally {
 					this.reload();
-					try {
-						return action();
-					} finally {
-						this.reload();
-					}
-				},
-				{ retries: 0 },
-			);
+				}
+			});
 		} finally {
 			if (this.mutationChanged) this.notify();
 		}
+	}
+
+	/** Hold the roster through the binding. Contention retries run after releasing the transcript and foreground. */
+	withRoutineReadLock<T>(action: () => T): T {
+		return this.withLockedRoster(action);
+	}
+
+	private withLockedRoster<T>(action: () => T): T {
+		return withFileLockSync(
+			this.filePath,
+			() => {
+				this.reload();
+				return action();
+			},
+			{ retries: 0 },
+		);
 	}
 
 	private _cachedTeamList?: PersistentTeamRecord[];
@@ -976,29 +975,44 @@ export class PersistentBotTeamStore {
 		});
 	}
 
-	/**
-	 * Creates a bot whose id is free (a retired bot keeps its id): the check and the write happen under the same lock, so two
-	 * creators of one id cannot both succeed. `limit` bounds how many live bots one creator has made.
-	 */
+	/** Create under the roster lock; retired ids stay reserved and the owner's live-bot limit still applies. */
 	createBotIfAbsent(
 		input: UpsertPersistentBotInput,
 		limit?: { readonly createdBy: string; readonly max: number },
 		nowIso?: string,
 	): PersistentBotRecord {
+		return this.mutate(() => this.createFreshBot(input, limit, nowIso));
+	}
+
+	/** The creation receipt and bot are saved together under the roster lock, including on replay after restart. */
+	createBotFromInvocation(
+		receipt: NonNullable<PersistentBotRecord["creationReceipt"]>,
+		prepare: () => {
+			input: UpsertPersistentBotInput;
+			limit?: { readonly createdBy: string; readonly max: number };
+			revalidate?: () => void;
+			requestedName?: string;
+		},
+	): PersistentBotRecord {
 		return this.mutate(() => {
-			const agentId = normalizeBotOrTeamId(input.agentId, "agentId");
-			if (this.bots.has(agentId)) throw new Error(`A bot named ${agentId} already exists.`);
-			if (limit) {
-				const made = Array.from(this.bots.values()).filter(
-					(bot) => bot.createdBy === limit.createdBy && !bot.retired,
-				).length;
-				if (made >= limit.max)
-					throw new Error(
-						`${limit.createdBy} already keeps ${made} bots of its own; retire one before creating another for it.`,
-					);
-			}
-			return this.writeBot({ ...input, agentId }, nowIso);
+			const previous = existingBotCreation(this.bots, receipt);
+			if (previous) return previous;
+			const { input, limit, revalidate, requestedName } = prepare();
+			revalidate?.();
+			return this.createFreshBot(input, limit, undefined, receipt, requestedName);
 		});
+	}
+
+	private createFreshBot(
+		input: UpsertPersistentBotInput,
+		limit?: { readonly createdBy: string; readonly max: number },
+		nowIso?: string,
+		receipt?: PersistentBotRecord["creationReceipt"],
+		requestedName?: string,
+	): PersistentBotRecord {
+		const agentId = normalizeBotOrTeamId(input.agentId, "agentId");
+		assertFreshBot(this.bots, agentId, limit, requestedName);
+		return this.writeBot({ ...input, agentId }, nowIso, receipt);
 	}
 
 	/**
@@ -1022,7 +1036,11 @@ export class PersistentBotTeamStore {
 	}
 
 	/** Update loaded state; callers own the single mutation transaction. */
-	private writeBot(input: UpsertPersistentBotInput, nowIso?: string): PersistentBotRecord {
+	private writeBot(
+		input: UpsertPersistentBotInput,
+		nowIso?: string,
+		creationReceipt?: PersistentBotRecord["creationReceipt"],
+	): PersistentBotRecord {
 		const agentId = normalizeBotOrTeamId(input.agentId, "agentId");
 		const existing = this.bots.get(agentId);
 		if (!existing && RESERVED_BOT_CREATOR_IDS.has(agentId.toLowerCase()))
@@ -1045,6 +1063,7 @@ export class PersistentBotTeamStore {
 			canWrite: input.canWrite ?? existing?.canWrite,
 			leader: input.leader ?? existing?.leader,
 			createdBy: existing?.createdBy ?? input.createdBy,
+			creationReceipt: existing?.creationReceipt ?? (creationReceipt && Object.freeze({ ...creationReceipt })),
 			remote: existing?.remote ?? (input.remote === true ? true : undefined),
 			createdAt: existing?.createdAt ?? now,
 			updatedAt: now,
@@ -1111,7 +1130,18 @@ export class PersistentBotTeamStore {
 		return team ? this.teamView(team) : undefined;
 	}
 
+	/** Check the current room and bot together without stamping a private conversation. */
+	requireGroupBot(agentId: string, teamId: string, incarnation: string): PersistentBotRecord {
+		return this.withLockedRoster(() => {
+			if (!isCurrentTeamMember(this.teams.get(teamId), agentId, incarnation))
+				throw new Error("Bot is not a member of this group generation.");
+			return requireLocalGroupBot(agentId, this.getBot(agentId));
+		});
+	}
+
 	private writeTeam(record: PersistentTeamRecord): PersistentTeamRecord {
+		const prior = new Set(this.teams.get(record.teamId)?.memberAgentIds);
+		for (const id of record.memberAgentIds) if (!prior.has(id)) requireLocalGroupBot(id, this.bots.get(id));
 		this.teams.set(record.teamId, record);
 		this.ensureTeamMemoryFile(record.teamId);
 		this.save();
@@ -1225,6 +1255,7 @@ export class PersistentBotTeamStore {
 	}
 
 	private writeRoutine(input: UpsertPersistentRoutineInput): RoutineDefinitionView {
+		input.requestGuard?.();
 		const normalizedId = normalizeBotOrTeamId(input.routineId, "routineId");
 		const existing = this.routines.get(normalizedId);
 		assertRoutineRevision(existing?.revision, input.expectedRevision);
@@ -1233,21 +1264,7 @@ export class PersistentBotTeamStore {
 		if (input.createOnly && existing) throw new Error("Routine already exists.");
 		const { schedule, scheduleChanged } = savedRoutineSchedule(input, existing, normalizedId, this.routines);
 		const cursor: RoutineCursor = scheduleChanged || !existing ? initialRoutineCursor(schedule) : existing.cursor;
-		if (
-			schedule.kind === "once" &&
-			schedule.notAfter !== undefined &&
-			schedule.notAfter < (input.nowMs ?? Date.now()) &&
-			!(existing?.schedule.kind === "once" && existing.schedule.notAfter === schedule.notAfter)
-		)
-			throw new Error("One-time routine start window has already closed.");
-		// An end time already reached is refused unless it is the saved one resubmitted (a pause or prompt edit).
-		if (
-			schedule.kind !== "once" &&
-			schedule.expiresAt !== undefined &&
-			schedule.expiresAt <= (input.nowMs ?? Date.now()) &&
-			!(existing && existing.schedule.kind !== "once" && existing.schedule.expiresAt === schedule.expiresAt)
-		)
-			throw new Error("Routine end time has already passed; send a later expiresAt.");
+		assertRoutineSaveWindow(schedule, existing, input.nowMs);
 		const nowIso = new Date(input.nowMs ?? Date.now()).toISOString();
 		if (this.routineRevisionCounter >= Number.MAX_SAFE_INTEGER)
 			throw new Error("Routine revision counter is exhausted.");
@@ -1271,6 +1288,12 @@ export class PersistentBotTeamStore {
 			throw new Error("Routine prompt is invalid.");
 		const originRefusal = routineSaveOriginRefusal(definition) ?? routineWakeRefusal(definition);
 		if (originRefusal) throw new Error(originRefusal);
+		if (definition.botProjectCwd && definition.target.kind === "bot" && (definition.enabled || !existing)) {
+			const bot = this.bots.get(definition.target.agentId);
+			const refusal = namedBotWindowRefusal(definition, bot);
+			if (refusal) throw new Error(refusal);
+			assertBotReachable(definition.target.agentId, bot);
+		}
 		const plannedRunAt = nextRoutineAt(schedule, cursor);
 		if (plannedRunAt === undefined && schedule.kind === "interval")
 			throw new Error("Routine interval has no representable future instant.");
@@ -1287,6 +1310,7 @@ export class PersistentBotTeamStore {
 				definition.target,
 				input.toolAnsweredSources,
 				input.nowMs ?? Date.now(),
+				definition.receiptOrigin,
 			);
 		if (!view.enabled)
 			cancelUndispatchedRoutineOccurrences(this.routineState, normalizedId, input.nowMs ?? Date.now());
@@ -1394,8 +1418,8 @@ export class PersistentBotTeamStore {
 		return listedRoutineOccurrences(this.routineOccurrences.values(), filter);
 	}
 
-	latestBotOccurrenceIds(): ReadonlyMap<string, string> {
-		return latestBotOccurrenceIds(this.routineOccurrences.values(), this.routines);
+	botScheduleStatus(routine: RoutineDefinitionView) {
+		return readBotScheduleStatus(this, routine);
 	}
 
 	markRoutineDispatching(input: Parameters<RoutineStorePort["markRoutineDispatching"]>[0]): void {
@@ -1415,7 +1439,7 @@ export class PersistentBotTeamStore {
 		this.updateClaimedOccurrence(input, (item) => {
 			if ((item.phase !== "dispatching" && item.phase !== "claimed") || item.executionRef || item.result)
 				throw new Error("Only an unadmitted routine dispatch can return to pending.");
-			const { claim: _claim, dispatchKey: _dispatchKey, executor: _executor, ...pending } = item;
+			const pending = releasedRoutineClaim(item);
 			const definition = this.routines.get(item.routineId);
 			if (
 				!definition ||
@@ -1460,12 +1484,13 @@ export class PersistentBotTeamStore {
 	}
 	finishRoutineOccurrence(input: Parameters<RoutineStorePort["finishRoutineOccurrence"]>[0]): void {
 		this.updateClaimedOccurrence(input, (item) => {
+			const admitted = item.phase === "claimed" && input.outcome === "cancelled" ? releasedRoutineClaim(item) : item;
 			const finished = withResult(
 				this.routineState,
 				{
-					...item,
+					...admitted,
 					phase: input.outcome === "uncertain" ? "uncertain" : "terminal",
-					...(input.outcome === "uncertain" ? {} : awaySettlement(item, input.nowMs, input.awaySpentUsd)),
+					...(input.outcome === "uncertain" ? {} : awaySettlement(admitted, input.nowMs, input.awaySpentUsd)),
 					updatedAt: input.nowMs,
 				},
 				input.outcome,
@@ -1989,43 +2014,16 @@ export class PersistentBotTeamStore {
 		teamId?: string,
 		teamIncarnationId?: string,
 		runtime: BotMemoryRuntime = "worker",
-	): {
-		promptBlock: string;
-		memoryDir: string;
-		memoryFiles: string[];
-	} {
-		const normId = normalizeBotOrTeamId(agentId, "agentId");
-		let path: string;
-		const lines = [
-			BOT_MEMORY_BLOCK_HEADER,
-			`You are persistent bot "${normId}". You have persistent memory files you can read; the host appends a line to them from each report you finish.`,
-		];
-		if (teamId) {
-			const team = this.teams.get(teamId);
-			if (!isCurrentTeamMember(team, normId, teamIncarnationId))
-				throw new Error("Bot is not a member of this group generation.");
-			const room = readGroupRoom(this, team);
-			path = room.path;
-			lines.push(
-				`- Group: ${teamId}. This conversation and its messages belong only to this group.`,
-				`- Member of teams: ${team.name ?? team.teamId} (${path})`,
-				...groupRoomSections(room),
-			);
-		} else {
-			const bot = this.bots.get(normId);
-			path = this.getBotMemoryFilePath(normId);
-			lines.push(`- Bot memory file: ${path}`);
-			if (bot?.lastTranscriptRef) lines.push(`- Prior transcript reference: ${bot.lastTranscriptRef}`);
-			if (bot?.lastSummary) lines.push(`- Prior turn summary: ${bot.lastSummary}`);
-			const excerpt = readMemoryExcerpt(path);
-			if (excerpt) lines.push(`\n#### Your Memory Blackboard Excerpt:\n${excerpt}`);
-		}
-		lines.push(botMemoryClosingWords(runtime));
-		return {
-			promptBlock: lines.join("\n"),
-			memoryDir: join(this.agentDir, "memory"),
-			memoryFiles: [path],
-		};
+		exceptMessageId?: string,
+	) {
+		return botMemoryContext(
+			this,
+			normalizeBotOrTeamId(agentId, "agentId"),
+			teamId,
+			teamIncarnationId,
+			runtime,
+			exceptMessageId,
+		);
 	}
 
 	listTeamMessages(teamId: string, limit?: number): PersistentTeamMessage[] {

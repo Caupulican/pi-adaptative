@@ -12,6 +12,9 @@ import { runReadProcess } from "./read-process.ts";
 import { toolTextResult } from "./render-utils.ts";
 import type { RepoReadAction, RepoReadToolInput } from "./repo-read.ts";
 
+/** Git read adapters never fetch missing objects or invoke a transport. */
+export const LOCAL_REPO_GIT_ENV = Object.freeze({ GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" });
+
 const OPTIONS: Partial<Record<RepoReadAction, readonly string[]>> = {
 	status: ["--short", "--porcelain", "--porcelain=v1", "--porcelain=v2"],
 	log: ["--oneline", "--stat", "--name-only", "--name-status"],
@@ -102,8 +105,7 @@ export async function executeBoundedRepoRead(operation: ReadOperation, input: Re
 		GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
 		GIT_TERMINAL_PROMPT: "0",
 		GIT_OPTIONAL_LOCKS: "0",
-		GIT_NO_LAZY_FETCH: "1",
-		GIT_ALLOW_PROTOCOL: "",
+		...LOCAL_REPO_GIT_ENV,
 		GIT_PAGER: "cat",
 		PAGER: "cat",
 		LC_ALL: "C",

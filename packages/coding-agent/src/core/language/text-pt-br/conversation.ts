@@ -98,6 +98,8 @@ export const CONVERSATION = {
 	activityCanceled: (count: number, noun: string) => `${count} ${noun} ${count === 1 ? "cancelado" : "cancelados"}`,
 
 	scheduledRoutine: (routineId: string) => `Rotina agendada: ${routineId}`,
+	scheduledCheckDue: (routineId: string | undefined) =>
+		`Verificação agendada pendente${routineId ? ` · ${routineId}` : ""}`,
 	scheduleOutcome: (refused: boolean, reason: string | undefined) =>
 		`${refused ? "Não agendada" : "Não foi possível agendar"}${reason ? `: ${reason}` : ""}`,
 	routineExpired: (routineId: string) => `A rotina ${routineId} chegou ao fim do prazo e foi removida`,

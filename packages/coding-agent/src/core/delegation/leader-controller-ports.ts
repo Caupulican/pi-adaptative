@@ -113,7 +113,7 @@ export interface LeaderControllerDeps {
 	 */
 	readonly mail: Pick<
 		WorkerMailLedger,
-		"subscribe" | "goalMails" | "openMail" | "goalSpentUsd" | "sent" | "awaited" | "ended" | "retainGoals"
+		"subscribe" | "goalMails" | "openMail" | "getMail" | "goalSpentUsd" | "sent" | "awaited" | "ended" | "retainGoals"
 	>;
 	/** Starts the messages the goal filed while it was paused, now that it runs again. */
 	reconcileDelegatedMessages(delegationObjectiveId: string): void;

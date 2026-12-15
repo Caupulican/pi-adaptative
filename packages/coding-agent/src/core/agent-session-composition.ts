@@ -23,7 +23,7 @@ import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
 import { formatForegroundEnvelopeObservation } from "./autonomy/foreground-envelope.ts";
 import type { LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
-import type { BackgroundLaneControllerDeps } from "./background-lane-deps.ts";
+import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
 import type { createRetentionDecisionEngine } from "./compaction/retention-decision-engine.ts";
 import type { SelfCompactionController } from "./compaction/self-compaction-controller.ts";
 import type { CurationTelemetrySnapshot } from "./context/brain-curator.ts";
@@ -92,6 +92,7 @@ import type {
 } from "./objective-execution/index.ts";
 import { LedgerRouteCheckpoints } from "./objective-execution/ledger-route-checkpoints.ts";
 import type { ObjectiveRoute, RetrievalDisposition } from "./objective-execution/objective-route.ts";
+import type { ObjectiveWaitContext } from "./objective-execution/objective-route-execution.ts";
 import {
 	createRepoReleaseDelivery,
 	type TrustedDeployAdapterRegistry,
@@ -134,6 +135,7 @@ import { SystemOneDisabledError } from "./system-one/access.ts";
 import { sameLaneVerificationDirective } from "./system-one/control-directive.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
 import type { SystemOneWorkerControl } from "./system-one/worker-control.ts";
+import { captureSessionTaskStepsContext } from "./tasks/session-task-state.ts";
 import { captureSessionTaskDirectoryContext } from "./tasks/task-directory-context.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
@@ -419,7 +421,10 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 		signal?: AbortSignal,
 		submitted?: (executor: "root" | "worker") => void,
 	): Promise<RetrievalDisposition | undefined>;
-	waitForObjectiveWorkers(context: unknown, signal?: AbortSignal): Promise<void>;
+	waitForObjectiveWorkers(
+		context: ObjectiveWaitContext,
+		signal?: AbortSignal,
+	): Promise<RunningAttemptWaitOutcome | undefined>;
 	readonly workerSupervision: Pick<
 		WorkerSupervisionCoordinator,
 		"getPendingRootRequests" | "consumePendingRootRequest"
@@ -832,7 +837,7 @@ export interface SessionProviderRequestContextOwners {
 	readonly pipeline: ContextPipeline;
 	readonly selfCompaction: Pick<SelfCompactionController, "guidance">;
 	readonly skillVault: SkillVaultController;
-	readonly goals: Pick<GoalSessionController, "getRoutedGoalContext" | "autoContinueNote">;
+	readonly goals: Pick<GoalSessionController, "getGoalTurnContext" | "autoContinueNote">;
 	readonly edgeIntent: Pick<SessionEdgeIntentController, "getRunEdgeGrants">;
 	readonly ownerInputs: Pick<OwnerInputLedger, "onDelivered">;
 	readonly modelRouter: () => Pick<ModelRouterController, "projectTurnContext">;
@@ -900,10 +905,11 @@ export function createSessionProviderRequestContext(
 		previewReturnBrief: () => returnBrief.previewReturnBrief(),
 		previewSelfCompactionGuidance: () => selfCompaction.guidance(),
 		getGoalState: owners.getGoalState,
+		previewTaskStepsContext: () => captureSessionTaskStepsContext(owners.sessionManager),
 		skillVault,
 		discoverTurnSkillHeaders: (prompt, signal) => skillVault.discoverForTurnPrompt(prompt, { signal }),
 		onSkillHeadersUpdated: owners.onSkillHeadersUpdated,
-		getRoutedGoalContext: () => goals.getRoutedGoalContext(),
+		getGoalTurnContext: () => goals.getGoalTurnContext(),
 		getGoalAutoContinueNote: () => goals.autoContinueNote(),
 		getEdgeGrants: () => edgeIntent.getRunEdgeGrants(),
 		applyPathAliases: (messages) => pipeline.applyPathAliases(messages),

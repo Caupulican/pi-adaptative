@@ -45,6 +45,10 @@ export interface PlanResultGatesDeps {
 	readonly hold: (planId: string, nodeId: string, since: number, detail: string) => void;
 	/** Asks for a drain: a settled review may release the step it gated. */
 	readonly drain: () => void;
+	/** Retry a failed hold write after a bounded delay. */
+	readonly canHold: (key: string) => boolean;
+	readonly holdFailed: (key: string) => void;
+	readonly holdSucceeded: (key: string) => void;
 }
 
 /** One dependent's review of one settled predecessor, asked about one outcome and one spec version. */
@@ -52,7 +56,6 @@ interface DependentGate {
 	readonly key: string;
 	readonly dependentId: string;
 	readonly predecessorId: string;
-	readonly since: number;
 	readonly basis: string;
 	reading?: DependentReview;
 }
@@ -76,6 +79,65 @@ function triggersReview(packet: ResultPacket): boolean {
 		(packet.status === "succeeded" || packet.status === "partial") &&
 		(packet.uncovered.length > 0 || packet.remaining.length > 0 || packet.findings.length > 0)
 	);
+}
+
+/** Identity only exists while the current predecessor and dependent still call for the review. */
+function dependentReviewBasis(
+	snapshot: TaskRuntimeProjection,
+	plan: PlanRuntimeState,
+	node: PlanNodeSpec,
+	predecessorId: string,
+): string | undefined {
+	const dependent = plan.nodes[node.id];
+	if (
+		node.kind !== "work" ||
+		!dependent ||
+		dependent.release ||
+		dependent.held ||
+		!plan.nodes[predecessorId]?.settled ||
+		!planNodeEdges(node).includes(predecessorId)
+	)
+		return undefined;
+	const outcome = planInputOutcome(snapshot, plan, predecessorId);
+	return outcome ? `${outcome.outcomeId}@${node.since}` : undefined;
+}
+
+/** The cap follows plan order in both the review issuer and its activity reader. */
+function reviewedDependents(
+	snapshot: TaskRuntimeProjection,
+	plan: PlanRuntimeState,
+	record: PlanRecord,
+	predecessorId: string,
+): PlanNodeSpec[] {
+	return record.nodes
+		.filter((node) => dependentReviewBasis(snapshot, plan, node, predecessorId) !== undefined)
+		.slice(0, PLAN_RESULT_REVIEW_CAP);
+}
+
+/** A finding review is current only while its whole input and ordering basis still admits it. */
+function findingReviewBasis(
+	snapshot: TaskRuntimeProjection,
+	plan: PlanRuntimeState,
+	record: PlanRecord,
+	node: PlanNodeSpec,
+): string | undefined {
+	const runtime = plan.nodes[node.id];
+	if (
+		node.kind !== "reduce" ||
+		!runtime ||
+		runtime.settled ||
+		runtime.held ||
+		runtime.release ||
+		!planNodeReleasable(snapshot, plan, record, node)
+	)
+		return undefined;
+	const ids: string[] = [];
+	for (const member of node.join?.members ?? []) {
+		const outcome = planInputOutcome(snapshot, plan, member);
+		if (!outcome) return undefined;
+		ids.push(outcome.outcomeId);
+	}
+	return `${ids.join(",")}@${node.since}`;
 }
 
 function plansMap<T>(all: Map<string, Map<string, T>>, planId: string): Map<string, T> {
@@ -129,6 +191,30 @@ export class PlanResultGates {
 		}
 	}
 
+	/** A review request currently awaits a result for this step. */
+	hasActiveOperation(snapshot: TaskRuntimeProjection, planId: string, nodeId: string): boolean {
+		const plan = snapshot.plans[planId];
+		if (!plan || plan.closed || isPlanFromNewerBuild(plan.record)) return false;
+		const node = plan.record.nodes.find((item) => item.id === nodeId);
+		const runtime = plan.nodes[nodeId];
+		if (!node || !runtime || runtime.held || runtime.release || runtime.join) return false;
+		for (const gate of this.dependentGates.get(planId)?.values() ?? []) {
+			if (gate.dependentId !== nodeId || gate.reading !== undefined) continue;
+			const basis = dependentReviewBasis(snapshot, plan, node, gate.predecessorId);
+			if (
+				basis === gate.basis &&
+				reviewedDependents(snapshot, plan, plan.record, gate.predecessorId).some((item) => item.id === nodeId)
+			)
+				return true;
+		}
+		const finding = this.findingGates.get(planId)?.get(nodeId);
+		return (
+			finding !== undefined &&
+			finding.readings === undefined &&
+			findingReviewBasis(snapshot, plan, plan.record, node) === finding.basis
+		);
+	}
+
 	/** Whether a step must not release yet: a review is pending, or a hold is decided and not yet recorded. */
 	waiting(planId: string, nodeId: string): boolean {
 		for (const gate of this.dependentGates.get(planId)?.values() ?? [])
@@ -162,28 +248,35 @@ export class PlanResultGates {
 
 	private refreshDependents(engine: OperationEffectEngine | undefined, scope: PlanScope, predecessorId: string): void {
 		const { snapshot, plan, record, planId, live } = scope;
-		const runtime = plan.nodes[predecessorId];
-		if (!runtime?.settled) return;
-		const dependents = record.nodes.filter(
-			(node) =>
-				node.kind === "work" &&
-				planNodeEdges(node).includes(predecessorId) &&
-				!plan.nodes[node.id]?.release &&
-				!plan.nodes[node.id]?.held,
-		);
-		if (dependents.length === 0) return;
+		const reviewed = reviewedDependents(snapshot, plan, record, predecessorId);
+		if (reviewed.length === 0) return;
 		const outcome = planInputOutcome(snapshot, plan, predecessorId);
 		if (!outcome) return;
 		const packet = this.packetOf(scope, predecessorId, outcome.outcomeId);
 		if (!packet) return;
-		const reviewed = dependents.slice(0, PLAN_RESULT_REVIEW_CAP);
 		const gates = plansMap(this.dependentGates, planId);
 		const group: { readonly node: PlanNodeSpec; readonly key: string; readonly basis: string }[] = [];
 		for (const node of reviewed) {
 			const key = `${node.id}|${predecessorId}`;
-			const basis = `${outcome.outcomeId}@${node.since}`;
+			const basis = dependentReviewBasis(snapshot, plan, node, predecessorId)!;
 			live.add(key);
-			if (gates.get(key)?.basis !== basis) group.push({ node, key, basis });
+			const existing = gates.get(key);
+			if (existing?.basis !== basis) group.push({ node, key, basis });
+			else if (existing.reading?.exit === "R3a_replan" && existing.reading.detail !== undefined) {
+				const retryKey = JSON.stringify(["review-hold", planId, node.id, predecessorId, basis]);
+				if (!this.deps.canHold(retryKey)) continue;
+				try {
+					this.deps.hold(planId, node.id, node.since, existing.reading.detail);
+					this.deps.holdSucceeded(retryKey);
+				} catch (error) {
+					harnessLog.warn("plan", "a result review hold could not be recorded", {
+						planId,
+						nodeId: node.id,
+						error: causeHeadline(error),
+					});
+					this.deps.holdFailed(retryKey);
+				}
+			}
 		}
 		if (group.length === 0) return;
 		// Without System One nothing is asked: a gate whose basis moved is dropped, so no superseded answer gates the step.
@@ -191,11 +284,13 @@ export class PlanResultGates {
 			for (const { key } of group) gates.delete(key);
 			return;
 		}
-		const capped = dependents.length - reviewed.length;
+		const capped =
+			record.nodes.filter((node) => dependentReviewBasis(snapshot, plan, node, predecessorId) !== undefined).length -
+			reviewed.length;
 		const facts =
 			capped > 0 ? [`review_cap: ${capped} more dependents of step ${predecessorId} released without review`] : [];
 		const issued = group.map(({ node, key, basis }) => {
-			const gate: DependentGate = { key, dependentId: node.id, predecessorId, since: node.since, basis };
+			const gate: DependentGate = { key, dependentId: node.id, predecessorId, basis };
 			gates.set(key, gate);
 			return gate;
 		});
@@ -231,8 +326,6 @@ export class PlanResultGates {
 			if (gates?.get(gate.key) !== gate) continue;
 			const review = reviews.get(gate.dependentId) ?? unaskedDependentReview("System One gave no answer");
 			gate.reading = review;
-			if (review.exit === "R3a_replan" && review.detail !== undefined)
-				this.deps.hold(planId, gate.dependentId, gate.since, review.detail);
 		}
 		this.deps.drain();
 	}
@@ -247,14 +340,8 @@ export class PlanResultGates {
 			if (gates.has(node.id)) live.add(node.id);
 			return;
 		}
-		if (!planNodeReleasable(snapshot, plan, record, node)) return;
-		const memberIds: string[] = [];
-		for (const member of node.join?.members ?? []) {
-			const outcome = planInputOutcome(snapshot, plan, member);
-			if (!outcome) return;
-			memberIds.push(outcome.outcomeId);
-		}
-		const basis = `${memberIds.join(",")}@${node.since}`;
+		const basis = findingReviewBasis(snapshot, plan, record, node);
+		if (basis === undefined) return;
 		live.add(node.id);
 		if (gates.get(node.id)?.basis === basis) return;
 		if (engine === undefined) {

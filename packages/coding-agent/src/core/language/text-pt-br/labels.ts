@@ -19,6 +19,7 @@ export const LABELS = {
 		"team-message": "Mensagem do grupo",
 		"routine-intake": "Rotina",
 		"routine-completion": "Resultado da rotina",
+		"routine-session-prompt": "Verificação agendada",
 		parent_input_consumed: "Mensagem do auxiliar lida",
 		parent_input_skipped: "Mensagem do auxiliar ignorada",
 		parent_input_wake: "Mensagem do auxiliar",

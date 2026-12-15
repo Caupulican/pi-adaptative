@@ -1,5 +1,7 @@
 /** Resolve or stop jobs for an exact bot schedule occurrence through their authoritative placer records. */
+
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
+import { interfaceText } from "../language/interface-text.ts";
 import type { RoutineDefinitionView, RoutineOccurrence } from "../routines/routine-contract.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { endPlacedRecord } from "./job-client.ts";
@@ -34,14 +36,17 @@ export function readRoutineBotJobResults(
 export function routineJobStatusLines(
 	store: PersistentBotTeamStore,
 	routine: RoutineDefinitionView,
-	latest?: ReadonlyMap<string, string>,
+	words = interfaceText().botTeam,
 ): string[] {
 	if (routine.target.kind !== "bot" || routine.lastRunAt === undefined) return [];
-	const occurrenceId = (latest ?? store.latestBotOccurrenceIds()).get(routine.incarnationId);
-	if (!occurrenceId) return [];
-	return readRoutineBotJobResults(store.getAgentDir(), { target: routine.target, occurrenceId }).map(
-		(job) => `${job.machine} · ${job.jobId} · ${job.status ?? job.state}${job.summary ? ` · ${job.summary}` : ""}`,
-	);
+	const { occurrenceId, turn } = store.botScheduleStatus(routine);
+	const lines = turn ? [words.scheduledBotTurn(turn)] : [];
+	if (occurrenceId)
+		for (const job of readRoutineBotJobResults(store.getAgentDir(), { target: routine.target, occurrenceId }))
+			lines.push(
+				`${job.machine} · ${job.jobId} · ${job.status ?? job.state}${job.summary ? ` · ${job.summary}` : ""}`,
+			);
+	return lines;
 }
 
 export function stopRoutineBotJobs(agentDir: string, bot: string, occurrenceIds: readonly string[]): number {

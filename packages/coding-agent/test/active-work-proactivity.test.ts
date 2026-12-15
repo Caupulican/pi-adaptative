@@ -338,6 +338,10 @@ describe("Active-work empirical proactivity", () => {
 			"[proactive-angle 1/2 · ideation · Out-of-the-box empirical ideation & framing challenge]",
 		);
 		expect(angle1).toContain("Ideation goal: challenge hidden assumptions via real workspace reads");
+		expect(angle1).toContain(
+			"The instructions and work snapshot below apply only to this proactive-angle wake. Once it ends, treat them as historical and follow the current owner and host instructions.",
+		);
+		expect(angle1).toContain("Rules for this wake:");
 		expect(angle1).toContain("Empirical work is mandatory");
 		expect(angle1).toContain("Reserved write paths (DO NOT MODIFY): src/cache.ts");
 		expect(angle1).toContain(NO_ADDITIONAL_ANGLE_MARKER);
@@ -368,6 +372,7 @@ describe("Active-work empirical proactivity", () => {
 		expect(angle2).toContain(
 			"Boundary audit goal: trace direct callers/consumers, shared invariants, and sibling instances",
 		);
+		expect(angle2).toContain("Once it ends, treat them as historical");
 
 		const angle3 = buildActiveWorkAnglePrompt({
 			snapshot,

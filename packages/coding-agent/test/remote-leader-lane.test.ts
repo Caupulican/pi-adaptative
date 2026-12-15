@@ -75,6 +75,7 @@ function dispatch(profileId = "remote-leader"): Extract<ManagedLaneEvent, { phas
 
 function host(): ManagedLaneHostFacts {
 	return {
+		linkedJob: true,
 		delegationObjectiveId: OBJECTIVE,
 		placement: { idempotencyKey: "remote-leader-turn-1" },
 		turnOrigin: placedJobTurnOrigin("linked-machine", "remote-turn"),
@@ -128,6 +129,12 @@ it("requires the trusted placer facts and refuses writable leader grants", () =>
 	const write = dispatch();
 	write.dispatch.allowedTools = ["edit"];
 	expect(() => controller.record(write, host())).toThrow("read-only execution grant");
+});
+
+it("refuses an extension's forged remote-job dispatch before creating an invoice owner", () => {
+	const ordinal = lifecycle.getTaskRuntimeSnapshot().lastOrdinal;
+	expect(() => controller.record(dispatch("remote-job"), {})).toThrow("host-owned linked-job placer");
+	expect(lifecycle.getTaskRuntimeSnapshot().lastOrdinal).toBe(ordinal);
 });
 
 it("persists only an accepted successful leader action, charges its receipt and ignores an exact terminal replay", () => {
@@ -231,8 +238,119 @@ it("keeps unknown receipt fields absent and refuses attribution to another manag
 	expect(lifecycle.getManagedAttempt("remote-turn")!.usageAccounting?.total.costUsd).toBe(0);
 });
 
-it("preserves a subscription usage estimate without charging it to the linked goal's metered budget", () => {
+it("does not confirm a final invoice against a token-only receipt", () => {
 	controller.record(dispatch(), host());
+	controller.record(
+		{ phase: "terminal", laneId: "remote-turn", dispatchSequence: 1, status: "succeeded" },
+		{ receipt: { totalTokens: 17 } },
+	);
+	const attempt = lifecycle.getManagedAttempt("remote-turn")!;
+	const invoice = { costUsd: 0.1, meteredCostUsd: 0.1, totalTokens: 17 };
+	expect(() =>
+		controller.chargeLateReceipt({
+			laneId: "remote-turn",
+			attemptId: attempt.attemptId,
+			placement: host().placement,
+			receipt: invoice,
+			requireDurableMatch: true,
+		}),
+	).toThrow("different usage receipt");
+	expect(lifecycle.getManagedAttempt("remote-turn")!.usageAccounting?.total.costUsd).toBe(0);
+});
+
+it("does not confirm a final invoice from an in-memory session", () => {
+	controller.record(dispatch(), host());
+	controller.record({ phase: "terminal", laneId: "remote-turn", dispatchSequence: 1, status: "canceled" }, {});
+	const attempt = lifecycle.getManagedAttempt("remote-turn")!;
+	expect(() =>
+		controller.chargeLateReceipt({
+			laneId: "remote-turn",
+			attemptId: attempt.attemptId,
+			placement: host().placement,
+			receipt: { costUsd: 0.1, meteredCostUsd: 0.1 },
+			requireDurableMatch: true,
+		}),
+	).toThrow("not yet persisted");
+	expect(lifecycle.getManagedAttempt("remote-turn")!.usageAccounting?.total.costUsd).toBe(0);
+});
+
+it("requires a physically persisted final invoice and replays the same charge", () => {
+	controller.release();
+	manager = SessionManager.create(root, ownerSessionStorageRoots(root));
+	lifecycle = new WorkerLifecycle({
+		orchestrationHome: ownerOrchestrationHome(root),
+		sessionId: manager.getSessionId(),
+	});
+	lifecycle.ledger.runtime.createObjective({
+		objectiveId: OBJECTIVE,
+		title: "Remote goal",
+		description: "Read-only goal",
+	});
+	controller = new ManagedLaneController(
+		{
+			isDisposed: () => false,
+			getAgentDir: () => root,
+			getCwd: () => root,
+			getSessionManager: () => manager,
+			getGoalStateSnapshot: foreground,
+			getCapabilityEnvelope: () => ({ id: "remote-leader-fixture", capabilities: [] }),
+			saveWorkerClaimSnapshot: vi.fn(),
+		},
+		lifecycle,
+		vi.fn(),
+	);
+	controller.record(dispatch(), host());
+	controller.record({ phase: "terminal", laneId: "remote-turn", dispatchSequence: 1, status: "canceled" }, {});
+	const attempt = lifecycle.getManagedAttempt("remote-turn")!;
+	const charge = {
+		laneId: "remote-turn",
+		attemptId: attempt.attemptId,
+		placement: host().placement,
+		receipt: { costUsd: 0.12, meteredCostUsd: 0, totalTokens: 19 },
+		requireDurableMatch: true,
+	};
+	expect(controller.chargeLateReceipt(charge)).toBe("charged");
+	const entry = manager
+		.getEntries()
+		.find((item) => usageReceiptOf(item)?.reportId === `managed-worker:${attempt.attemptId}`)!;
+	expect(manager.isEntryPersisted(entry.id)).toBe(true);
+	const ordinal = lifecycle.getTaskRuntimeSnapshot().lastOrdinal;
+	expect(controller.chargeLateReceipt(charge)).toBe("charged");
+	expect(lifecycle.getTaskRuntimeSnapshot().lastOrdinal).toBe(ordinal);
+	expect(() => controller.chargeLateReceipt({ ...charge, receipt: { ...charge.receipt, costUsd: 0.13 } })).toThrow(
+		"different usage receipt",
+	);
+	const sessionFile = manager.getSessionFile()!;
+	controller.release();
+	manager = SessionManager.open(sessionFile, ownerSessionStorageRoots(root));
+	lifecycle = new WorkerLifecycle({
+		orchestrationHome: ownerOrchestrationHome(root),
+		sessionId: manager.getSessionId(),
+	});
+	controller = new ManagedLaneController(
+		{
+			isDisposed: () => false,
+			getAgentDir: () => root,
+			getCwd: () => root,
+			getSessionManager: () => manager,
+			getGoalStateSnapshot: foreground,
+			getCapabilityEnvelope: () => ({ id: "remote-leader-fixture", capabilities: [] }),
+			saveWorkerClaimSnapshot: vi.fn(),
+		},
+		lifecycle,
+		vi.fn(),
+	);
+	expect(controller.chargeLateReceipt(charge)).toBe("charged");
+	expect(lifecycle.getTaskRuntimeSnapshot().lastOrdinal).toBe(ordinal);
+	expect(manager.getEntries().map(usageReceiptOf).filter(Boolean)).toHaveLength(1);
+});
+
+it.each(["remote-leader", "remote-job"])("preserves a subscription invoice on a %s managed lane", (profile) => {
+	const facts = host();
+	controller.record(
+		dispatch(profile),
+		profile === "remote-job" ? { ...facts, delegationObjectiveId: undefined } : facts,
+	);
 	const receipt = { costUsd: 0.12, meteredCostUsd: 0, totalTokens: 19 };
 	const terminal = { phase: "terminal", laneId: "remote-turn", dispatchSequence: 1, status: "succeeded" } as const;
 	controller.record(terminal, { receipt });
@@ -246,6 +364,26 @@ it("preserves a subscription usage estimate without charging it to the linked go
 	expect(controller.record(terminal, { receipt })).toBeUndefined();
 	expect(lifecycle.getTaskRuntimeSnapshot().lastOrdinal).toBe(ordinal);
 	expect(Object.keys(lifecycle.getManagedAttempt("remote-turn")!.usageReceipts ?? {})).toEqual([]);
+});
+
+it("keeps an ordinary linked job's unknown invoice unknown across a late receipt and replay", () => {
+	controller.record(dispatch("remote-job"), { linkedJob: true });
+	controller.record({ phase: "terminal", laneId: "remote-turn", dispatchSequence: 1, status: "canceled" }, {});
+	const attempt = lifecycle.getManagedAttempt("remote-turn")!;
+	const charge = {
+		laneId: "remote-turn",
+		attemptId: attempt.attemptId,
+		placement: undefined,
+		receipt: { costUsd: 0.12 },
+	};
+	expect(controller.chargeLateReceipt(charge)).toBe("charged");
+	const charged = lifecycle.getManagedAttempt("remote-turn")!;
+	expect(charged.usageAccounting?.total.costUsd).toBe(0.12);
+	expect(charged.usageAccounting?.total.meteredCostUsd).toBeUndefined();
+	expect(sumMeteredSpendUsd([charged], () => true)).toBe(0.12);
+	const ordinal = lifecycle.getTaskRuntimeSnapshot().lastOrdinal;
+	expect(controller.chargeLateReceipt(charge)).toBe("charged");
+	expect(lifecycle.getTaskRuntimeSnapshot().lastOrdinal).toBe(ordinal);
 });
 
 it.each([{ costUsd: 0, meteredCostUsd: 0, totalTokens: 0 }, { costUsd: 0 }])(
@@ -288,7 +426,9 @@ it.each(["remote-leader-helper", "remote-job"])("refuses action authority on a %
 	foreground.mockReturnValue(undefined);
 	controller.record(
 		dispatch(profile),
-		profile === "remote-job" ? { placement: host().placement, turnOrigin: host().turnOrigin } : host(),
+		profile === "remote-job"
+			? { linkedJob: true, placement: host().placement, turnOrigin: host().turnOrigin }
+			: host(),
 	);
 	expect(() =>
 		controller.record(

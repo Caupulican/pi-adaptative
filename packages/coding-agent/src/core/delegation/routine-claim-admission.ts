@@ -10,6 +10,7 @@ import {
 	countCalendarSlots,
 	latestCalendarSlotAtOrBefore,
 	MAX_CALENDAR_MISSED_COUNT,
+	nextCalendarSlotAfter,
 } from "../routines/calendar-schedule.ts";
 import {
 	type RoutineAwaySpendDefinition,
@@ -17,6 +18,7 @@ import {
 	routineAwaySpendRefusal,
 	routineAwaySpendRoom,
 } from "../routines/routine-away-spend.ts";
+import { botDailyWindowOpen, sessionPromptWindowOpen } from "../routines/routine-clock-schedule.ts";
 import {
 	type AwayEventDecisionInput,
 	type AwayEventDecisionResult,
@@ -45,7 +47,8 @@ import {
 	routineStartWindow,
 	routineZoneUnsupported,
 } from "../routines/routine-contract.ts";
-import { routineReceiptOrigin } from "../routines/routine-save-origin.ts";
+import { isSessionPromptSchedule, routineReceiptOrigin } from "../routines/routine-save-origin.ts";
+import { isEpochMillis } from "../util/value-guards.ts";
 import {
 	admitRoutineFiring,
 	createRoutineOccurrence,
@@ -56,8 +59,8 @@ import {
 	routineJournalHasRoom,
 	validRoutineLease,
 } from "./routine-occurrence-journal.ts";
-import { withResult } from "./routine-result-writes.ts";
-import { admittedProgressFields, withRoutineRunState } from "./routine-run-state.ts";
+import { recordSessionPromptDue, withResult } from "./routine-result-writes.ts";
+import { admittedProgressFields, releasedRoutineClaim, withRoutineRunState } from "./routine-run-state.ts";
 
 export function latestDueTrigger(
 	routine: RoutineDefinitionView,
@@ -112,10 +115,14 @@ export function admitClockRoutine(
 	readonly refused?: true;
 	readonly held?: true;
 	readonly shareFull?: true;
+	readonly sessionPrompt?: true;
 } {
 	const schedule = stored.schedule;
 	const unchanged = { changed: false, journalFull: false };
 	if (schedule.kind === "event") return unchanged;
+	const direct = isSessionPromptSchedule(schedule);
+	if (direct && (input.away || !isEpochMillis(input.sessionOpenedAt) || input.sessionOpenedAt > input.nowMs))
+		return unchanged;
 	const parentOrigin = routineReceiptOrigin(stored) ?? input.receiptOrigin;
 	if (!parentOrigin || (input.parentSessionId && parentOrigin.sessionId !== input.parentSessionId)) return unchanged;
 	const unsupported = routineZoneUnsupported(schedule);
@@ -166,7 +173,7 @@ export function admitClockRoutine(
 		(routineStartWindow(routine, routine.cursor, state.occurrences.values())?.opensAt ?? dueAt) > input.nowMs
 	)
 		return { changed, journalFull: false };
-	const trigger = latestDueTrigger(routine, dueAt, Math.max(input.nowMs, dueAt));
+	let trigger = latestDueTrigger(routine, dueAt, Math.max(input.nowMs, dueAt));
 	const occurrenceId = routineOccurrenceId(routine, trigger);
 	const after = routineCursorAfter(schedule, trigger.scheduledAt);
 	// A slot consumed before its time records when, so the clock restart does not read it as a clock fault.
@@ -180,8 +187,39 @@ export function admitClockRoutine(
 		});
 		return { changed: true, journalFull: false };
 	};
+	// A bot's daily window bounds dispatch as well as its slots. Do not replay yesterday's last slot after closing.
+	if (
+		routine.target.kind === "bot" &&
+		schedule.kind === "calendar" &&
+		schedule.dailyWindow &&
+		!botDailyWindowOpen(schedule, trigger.scheduledAt, input.nowMs)
+	)
+		return advance(routine, cursorAfter);
+	if (direct) {
+		const openedAt = input.sessionOpenedAt!;
+		if (!sessionPromptWindowOpen(schedule, trigger.scheduledAt, openedAt, input.nowMs))
+			return advance(routine, cursorAfter);
+		const firstActive =
+			schedule.kind === "calendar"
+				? Math.max(dueAt, nextCalendarSlotAfter(schedule, openedAt - 1) ?? trigger.scheduledAt)
+				: schedule.kind === "interval"
+					? Math.max(
+							dueAt,
+							schedule.anchorAt +
+								Math.ceil((openedAt - schedule.anchorAt) / schedule.intervalMs) * schedule.intervalMs,
+						)
+					: dueAt;
+		const missedCount =
+			schedule.kind === "calendar"
+				? countCalendarSlots(schedule, firstActive, trigger.scheduledAt, MAX_CALENDAR_MISSED_COUNT)
+				: schedule.kind === "interval"
+					? Math.max(0, Math.floor((trigger.scheduledAt - firstActive) / schedule.intervalMs))
+					: 0;
+		trigger = { ...trigger, missedCount };
+	}
 	// A restarted cursor reached a slot that already has its occurrence: that slot is consumed, never repeated.
-	if (state.occurrences.has(occurrenceId)) return advance(routine, cursorAfter);
+	if (state.occurrences.has(occurrenceId) || (direct && state.replayTombstones.has(occurrenceId)))
+		return advance(routine, cursorAfter);
 	const deadline = routineStartDeadline(schedule, trigger.scheduledAt);
 	const late = deadline !== undefined && input.nowMs > deadline;
 	if (late && schedule.kind === "calendar" && routine.cursor.kind === "calendar") {
@@ -231,7 +269,19 @@ export function admitClockRoutine(
 	if (input.away && routineAwayHeld(state.occurrences.values(), routine, input.nowMs))
 		return { changed, journalFull: false, held: true };
 	if (!admitRun(stored)) return { changed, journalFull: false, refused: true };
-	const created = createRoutineOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin, input);
+	const created = createRoutineOccurrence(
+		state,
+		routine,
+		occurrenceId,
+		trigger,
+		input.nowMs,
+		parentOrigin,
+		direct ? undefined : input,
+	);
+	if (direct) {
+		recordSessionPromptDue(state, routine, created);
+		return { ...advance(state.routines.get(id) ?? routine, cursorAfter), sessionPrompt: true };
+	}
 	const claimed: RoutineOccurrence = input.away ? { ...created, executor: "away" } : created;
 	state.occurrences.set(occurrenceId, claimed);
 	output.push(claimed);
@@ -251,7 +301,15 @@ export function recordRoutineNotice(
 	parentOrigin: WorkerReceiptOrigin,
 	summary: string,
 ): void {
-	const claimed = createRoutineOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin, input);
+	const claimed = createRoutineOccurrence(
+		state,
+		routine,
+		occurrenceId,
+		trigger,
+		input.nowMs,
+		parentOrigin,
+		isSessionPromptSchedule(routine.schedule) ? undefined : input,
+	);
 	state.routines.set(routine.routineId, withRoutineRunState(routine, claimed));
 	state.occurrences.set(
 		occurrenceId,
@@ -382,9 +440,8 @@ export function releaseLapsedAwayClaims(
 			(item.phase !== "pending" && (item.phase !== "claimed" || item.claim!.leaseUntil > input.nowMs))
 		)
 			continue;
-		const { claim: _claim, executor: _executor, ...pending } = item;
 		state.occurrences.set(item.occurrenceId, {
-			...pending,
+			...releasedRoutineClaim(item),
 			phase: "pending",
 			updatedAt: Math.max(item.updatedAt, input.nowMs),
 		});
@@ -402,6 +459,7 @@ export function claimDueRoutineOccurrences(
 	if (!validRoutineLease(input) || !Number.isSafeInteger(input.limit) || input.limit < 1)
 		throw new Error("Routine claim requires a valid owner, bounded count and positive lease.");
 	const output: RoutineOccurrence[] = [];
+	let sessionPrompts = 0;
 	let changed = false;
 	const limit = Math.min(input.limit, MAX_ROUTINE_OCCURRENCES);
 	const eligible = input.eligibleRoutineIds ? new Set(input.eligibleRoutineIds) : undefined;
@@ -429,8 +487,9 @@ export function claimDueRoutineOccurrences(
 	// Accepted work owns its original definition independently of the schedule cursor.
 	// Recover it first, including consumed one-offs and manual occurrences.
 	for (const [occurrenceId, occurrence] of state.occurrences) {
-		if (output.length >= limit) break;
+		if (output.length + sessionPrompts >= limit) break;
 		if (occurrence.phase !== "pending" && occurrence.phase !== "claimed") continue;
+		if (isSessionPromptSchedule(occurrence.definition.schedule)) continue;
 		if (input.nowMs < occurrence.updatedAt) continue;
 		if (occurrence.claim && occurrence.claim.leaseUntil > input.nowMs) continue;
 		if (input.routineId && occurrence.routineId !== input.routineId) continue;
@@ -458,7 +517,7 @@ export function claimDueRoutineOccurrences(
 				occurrenceId,
 				withResult(
 					state,
-					{ ...occurrence, phase: "terminal", updatedAt: input.nowMs },
+					{ ...releasedRoutineClaim(occurrence), phase: "terminal", updatedAt: input.nowMs },
 					"cancelled",
 					"Routine start window closed before dispatch; it was not run.",
 					occurrence.parentOrigin.sessionId,
@@ -495,7 +554,7 @@ export function claimDueRoutineOccurrences(
 	const journalShareFull: string[] = [];
 	const unschedulable: { routineId: string; reason: string }[] = [];
 	for (const [id, stored] of state.routines) {
-		if (output.length >= limit) break;
+		if (output.length + sessionPrompts >= limit) break;
 		if (!stored.enabled || (input.routineId && input.routineId !== id)) continue;
 		if (eligible && !eligible.has(id)) continue;
 		if (input.namedBotRevisions && input.namedBotRevisions.get(id) !== stored.revision) continue;
@@ -518,6 +577,7 @@ export function claimDueRoutineOccurrences(
 		// One routine whose slots cannot be computed here is skipped and reported; the others are still claimed.
 		try {
 			const admitted = admitClockRoutine(state, id, stored, input, output, admitAway);
+			if (admitted.sessionPrompt) sessionPrompts++;
 			if (admitted.changed) changed = true;
 			if (admitted.journalFull) journalFull = true;
 			if (admitted.refused) refuseAway(id, awaySpendRefusal, awayRefused);

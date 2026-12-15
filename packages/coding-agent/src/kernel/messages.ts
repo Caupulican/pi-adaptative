@@ -7,6 +7,8 @@
 
 import type { ImageContent, Message, TextContent } from "@caupulican/pi-ai";
 import { isSuppressedPathAliasLegend, sanitizeLegacyPathAliasLegends } from "./legacy-path-alias-legend.ts";
+import { ownerInputIdOf } from "./owner-input-stamp.ts";
+import { GOAL_CONTINUATION_EVENT, GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "./session/parent-input-custom-types.ts";
 import type { AgentMessage } from "./types.ts";
 
 /** Text typed by the sender, without adding separators between text parts or including image payloads. */
@@ -243,7 +245,27 @@ export function isWireNativeAgentMessage(message: AgentMessage): message is Mess
 	}
 }
 
+/**
+ * Old Pi wrote the entire continuation as a single user text block. Never consume a stamped owner quotation.
+ * @deprecated Use the typed continuation marker for new turns. Remove when saved text continuations cannot replay.
+ */
+export function isLegacyGoalContinuation(message: AgentMessage): boolean {
+	if (message.role !== "user") return false;
+	const text =
+		typeof message.content === "string"
+			? message.content
+			: message.content.length === 1 && message.content[0]?.type === "text"
+				? message.content[0].text
+				: undefined;
+	// comms-legacy-decoder: before typed triggers, this was the stored continuation envelope.
+	return (
+		text?.startsWith("Goal continuation context\n=========================\n\nAction: continue\nReason: ") === true &&
+		ownerInputIdOf(message) === undefined
+	);
+}
+
 export function convertMessage(m: AgentMessage): Message | undefined {
+	if (isLegacyGoalContinuation(m)) return undefined;
 	if (isWireNativeAgentMessage(m)) return m;
 	switch (m.role) {
 		case "bashExecution":
@@ -255,6 +277,10 @@ export function convertMessage(m: AgentMessage): Message | undefined {
 			};
 		case "custom": {
 			if (isSuppressedPathAliasLegend(m)) return undefined;
+			// Prefix marks count source rows, including rows omitted from a request. Project the same tiny event
+			// every time, even for an old routed trigger. Only the current goal record supplies the action.
+			if (m.customType === GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE)
+				return { role: "user", content: [{ type: "text", text: GOAL_CONTINUATION_EVENT }], timestamp: m.timestamp };
 			const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
 			return {
 				role: "user",

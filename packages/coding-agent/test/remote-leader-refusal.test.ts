@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { RemotePlacementSession } from "../src/core/remote/abandoned-placements.ts";
 import { FleetMachines } from "../src/core/remote/fleet-machines.ts";
 import { RemoteJobClient } from "../src/core/remote/job-client.ts";
-import { digestOffer, type JobOffer, type LinkPeer } from "../src/core/remote/job-protocol.ts";
+import { digestOffer, digestOutcome, type JobOffer, type LinkPeer } from "../src/core/remote/job-protocol.ts";
 import { JobStore, type PlacerJobRecord } from "../src/core/remote/job-store.ts";
 import { JobTransport } from "../src/core/remote/job-transport.ts";
 import { placedJobTerminal } from "../src/core/remote/outcome-adapter.ts";
@@ -48,6 +48,7 @@ function fixture(changes: Partial<PlacerJobRecord> = {}) {
 	const store = new JobStore(directory);
 	store.createPlaced(record);
 	const recordLane = vi.fn<RemotePlacementSession["recordManagedLane"]>();
+	const charge = vi.fn<RemotePlacementSession["chargeLateReceipt"]>(() => "unattributed");
 	const client = new RemoteJobClient({
 		agentDir: directory,
 		selfId: () => "hub",
@@ -56,7 +57,7 @@ function fixture(changes: Partial<PlacerJobRecord> = {}) {
 		session: {
 			managedLaneBindings: () => new Map(),
 			recordManagedLane: recordLane,
-			chargeLateReceipt: () => "unattributed",
+			chargeLateReceipt: charge,
 		},
 	});
 	const transport = new JobTransport({ agentDir: directory, selfId: "hub" });
@@ -72,6 +73,7 @@ function fixture(changes: Partial<PlacerJobRecord> = {}) {
 		transport,
 		client,
 		recordLane,
+		charge,
 		read() {
 			const saved = new JobStore(directory).placedState("joiner", offer.jobId);
 			if (saved.kind !== "valid") throw new Error("Expected the durable placed record.");
@@ -119,6 +121,99 @@ it("keeps accepted work uncertain when a later frame refuses admission", async (
 		expect(f.read().state).toBe("accepted");
 		expect(placedJobTerminal(f.read())).toBeUndefined();
 		expect(f.recordLane).not.toHaveBeenCalled();
+	} finally {
+		f.dispose();
+	}
+});
+
+it("settles a late final invoice on its original attempt after a retry", async () => {
+	const outcome = { status: "cancelled", summary: "Stopped after work." } as const;
+	const invoice = { costUsd: 0.07, meteredCostUsd: 0.04, totalTokens: 19 };
+	const f = fixture({
+		v: 2,
+		state: "ended",
+		ending: "owner_cancelled",
+		cancel: "owner",
+		outcome,
+		outcomeDigest: digestOutcome(outcome),
+		appliedAt: 2000,
+		finalInvoice: invoice,
+	});
+	try {
+		f.charge.mockReturnValueOnce("running").mockReturnValue("charged");
+		// A previous legacy usage check must not suppress the later invoice.
+		Reflect.get(Reflect.get(f.client, "receipts"), "usageSent").add(f.record.jobId);
+		Reflect.get(f.client, "receipts").charge(f.read());
+		await vi.waitFor(() => expect(f.charge).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() =>
+			expect(Reflect.get(Reflect.get(f.client, "receipts"), "invoiceApplying").has(f.record.jobId)).toBe(false),
+		);
+		expect(f.read().invoiceAppliedAt).toBeUndefined();
+		Reflect.get(f.client, "receipts").charge(f.read());
+		await vi.waitFor(() => expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number)));
+		expect(f.charge).toHaveBeenLastCalledWith({
+			laneId: f.record.laneId,
+			attemptId: "attempt-one",
+			placement: undefined,
+			receipt: invoice,
+			requireDurableMatch: true,
+		});
+		expect(f.read().outcome).toEqual(outcome);
+		expect(f.read().outcomeDigest).toBe(digestOutcome(outcome));
+	} finally {
+		f.dispose();
+	}
+});
+
+it("replays the charge if the invoice settlement could not be written", async () => {
+	const outcome = { status: "succeeded", summary: "Finished." } as const;
+	const f = fixture({
+		v: 2,
+		state: "terminal",
+		outcome,
+		outcomeDigest: digestOutcome(outcome),
+		appliedAt: 2000,
+		finalInvoice: { costUsd: 0.05, meteredCostUsd: 0.05 },
+	});
+	try {
+		f.charge.mockReturnValue("charged");
+		const store = Reflect.get(f.client, "store") as JobStore;
+		const update = store.updatePlaced.bind(store);
+		vi.spyOn(store, "updatePlaced")
+			.mockImplementationOnce(() => {
+				throw new Error("write interrupted");
+			})
+			.mockImplementation(update);
+		Reflect.get(f.client, "receipts").charge(f.read());
+		await vi.waitFor(() =>
+			expect(Reflect.get(Reflect.get(f.client, "receipts"), "invoiceApplying").has(f.record.jobId)).toBe(false),
+		);
+		expect(f.read().invoiceAppliedAt).toBeUndefined();
+		Reflect.get(f.client, "receipts").charge(f.read());
+		await vi.waitFor(() => expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number)));
+		expect(f.charge).toHaveBeenCalledTimes(2);
+	} finally {
+		f.dispose();
+	}
+});
+
+it("applies an invoice already present when the original end is recorded", async () => {
+	const outcome = { status: "succeeded", summary: "Finished." } as const;
+	const f = fixture({
+		v: 2,
+		state: "terminal",
+		outcome,
+		outcomeDigest: digestOutcome(outcome),
+		finalInvoice: { costUsd: 0.05, meteredCostUsd: 0.05 },
+	});
+	try {
+		f.charge.mockReturnValue("charged");
+		Reflect.get(f.client, "apply").call(f.client, f.read());
+		await vi.waitFor(() => expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number)));
+		expect(f.read().appliedAt).toEqual(expect.any(Number));
+		expect(f.recordLane).toHaveBeenCalledTimes(1);
+		expect(f.recordLane.mock.calls[0]?.[1]).not.toHaveProperty("receipt");
+		expect(f.charge).toHaveBeenCalledTimes(1);
 	} finally {
 		f.dispose();
 	}

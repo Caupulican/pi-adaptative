@@ -8,7 +8,6 @@
     "packages/coding-agent/src/core/context/path-alias-session.ts#loadPathAliasTableReadOnly",
     "packages/coding-agent/src/core/cost-guard.ts#evaluateCostGuard",
     "packages/coding-agent/src/core/default-tool-surface.ts#mapToolNamesForPlatform",
-    "packages/coding-agent/src/core/delegation/persistent-bot-team-store.ts#teamIncarnation",
     "packages/coding-agent/src/core/delegation/worker-agent-control.ts#WorkerAgentMessageEnvelope",
     "packages/coding-agent/src/core/delegation/worker-claim.ts#isVerificationPending",
     "packages/coding-agent/src/core/delegation/worker-disposition.ts#WorkerDispositionClaim",

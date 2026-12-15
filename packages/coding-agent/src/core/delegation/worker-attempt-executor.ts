@@ -53,6 +53,7 @@ import {
 	callbackEvidencedCompletion,
 	WorkerCompletionProtocolError,
 	WorkerProviderTurnProtocol,
+	workerProviderBilling,
 } from "./worker-provider-turn-protocol.ts";
 import { appendCommandReceipt, recordCommandReceipt } from "./worker-receipts.ts";
 import {
@@ -693,9 +694,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									preflightFailed = true;
 									preflightFailure = error;
 								},
-								...(options.toolSurface.gateway
-									? { recordUsage: (delta) => options.toolSurface.gateway?.recordUsage(delta) }
-									: {}),
+								...workerProviderBilling(options.toolSurface.gateway),
 							});
 							try {
 								let completion: IsolatedCompletionResult;
@@ -743,7 +742,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 								};
 								addUsage(compactionUsage, completion.usage);
 								if (providerTurn.hasOutstandingAssistantReservation()) {
-									providerTurn.accountAssistantUsage(completion.usage);
+									providerTurn.accountAssistantMessage(completion);
 								} else {
 									providerTurn.accountUnverifiedResultUsageDelta(completion.usage);
 								}
@@ -939,9 +938,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									),
 								signal,
 								onFailure: retainCallbackFailure,
-								...(options.toolSurface.gateway
-									? { recordUsage: (delta) => options.toolSurface.gateway?.recordUsage(delta) }
-									: {}),
+								...workerProviderBilling(options.toolSurface.gateway),
 							});
 							activeProviderTurn = providerTurn;
 							const assertProviderTurn = (): void => {
@@ -982,7 +979,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											"Worker tool request changed its already accounted provider usage.",
 										);
 									}
-								} else providerTurn.accountAssistantUsage(message.usage);
+								} else providerTurn.accountAssistantMessage(message);
 								options.toolSurface.gateway?.flushUsage();
 								options.conversation.appendMessage(message);
 								request.persisted = true;
@@ -1191,7 +1188,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											try {
 												if (signal.aborted && message.role === "assistant" && origin !== "local") {
 													providerTurn.close();
-													providerTurn.accountLateAssistantUsage(message.usage);
+													providerTurn.accountLateAssistantMessage(message);
 													options.toolSurface.gateway?.flushUsage();
 												}
 												if (signal.aborted && message.role === "toolResult") {
@@ -1205,7 +1202,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 														message.stopReason !== "error" && message.stopReason !== "aborted",
 													);
 													warmup = undefined;
-													providerTurn.accountAssistantUsage(message.usage);
+													providerTurn.accountAssistantMessage(message);
 													options.toolSurface.gateway?.flushUsage();
 													// Every provider response, tool use included, against the history its request carried
 													// (this response is not persisted yet).

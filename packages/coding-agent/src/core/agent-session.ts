@@ -1177,6 +1177,7 @@ export class AgentSession {
 			getModel,
 			completionSources: () => this._runtimeBuilder.goalCompletionSources(),
 			runtimeFacts: () => goalRuntimeFactsOf(this._backgroundLanes, this._backgroundToolTasks.list()),
+			waitForObjectiveWorkers: (context, signal) => this._workState.waitForObjectiveWorkers(context, signal),
 			getOwnerEvidence: () => this._reflection.ownerEvidence,
 			hasDurableGoalObjective: (id) => this._backgroundLanes.hasDurableGoalObjective(id),
 			synchronizeGoalState: (state) => {
@@ -1844,7 +1845,7 @@ export class AgentSession {
 					this._emit({ type: "message_end", message });
 				},
 				warn: (message) => this._emit({ type: "warning", message }),
-				shouldSkipPendingTurnInput: (input) => this._backgroundLanes.shouldSkipPendingTurnInput(input),
+				...this._backgroundLanes.parentInputPolicy,
 				withWakeExecutionPolicy: (inputs, run) =>
 					this._proactiveAngleWakePolicy.wrap(
 						inputs.map((input) => {
@@ -2477,14 +2478,15 @@ export class AgentSession {
 			},
 			repositoryObserver: this._repositoryObserver,
 			getObjectiveId: () => this.objectiveMutationId(),
-			deliveryActive: () =>
-				Boolean(
-					this._executionCharter?.git.commit ||
-						this._executionCharter?.git.push ||
-						this._executionCharter?.git.create_tag,
-				),
+			deliveryActive: () => {
+				const git = this._executionCharter?.git;
+				return Boolean(git?.commit || git?.push || git?.create_tag);
+			},
 			hostRepositoryEffect: (toolName) => this._runtimeBuilder.getToolDefinition(toolName)?.repositoryEffect,
-			toolCallFacts: (toolName, args) => this._backgroundLanes.toolCallFacts(toolName, args),
+			toolCallFacts: (toolName, args) =>
+				this._runtimeBuilder.getToolSourceInfo(toolName)?.source === "builtin"
+					? this._backgroundLanes.toolCallFacts(toolName, args)
+					: undefined,
 		});
 		this._promptSubmission = new PromptSubmissionController({
 			holdsGoalTools: () => this._runtimeBuilder.holdsGoalTools(),
@@ -2543,7 +2545,6 @@ export class AgentSession {
 			checkContextWindowUsageWarning: () => this._compaction.checkContextWindowUsageWarning(),
 			findLastAssistantMessage: () => this._findLastAssistantMessage(),
 			checkCompaction: (lastAssistant, continueAfter) => this._compaction.check(lastAssistant, continueAfter),
-			getTaskStepsStateSnapshot: () => this.getTaskStepsStateSnapshot(),
 			getMemorySystem: () => this.settingsManager.getMemorySystem(),
 			getAgentDir,
 			getCwd,
@@ -4337,16 +4338,10 @@ export class AgentSession {
 
 	private _refreshCurrentModelFromRegistry(): void {
 		const currentModel = this.model;
-		if (!currentModel) {
-			return;
-		}
+		if (!currentModel) return;
 
 		const refreshedModel = this._modelRegistry.find(currentModel.provider, currentModel.id);
-		if (!refreshedModel || refreshedModel === currentModel) {
-			return;
-		}
-
-		this.agent.state.model = refreshedModel;
+		if (refreshedModel && refreshedModel !== currentModel) this.agent.state.model = refreshedModel;
 	}
 
 	/** Register a memory provider contributed by an extension; applied on the next memory (re)init. */
@@ -4913,6 +4908,9 @@ export class AgentSession {
 	}
 	getPersistentTeam(teamId: string): PersistentTeamRecord | undefined {
 		return this._backgroundLanes.getPersistentTeam(teamId);
+	}
+	createPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
+		return this._backgroundLanes.createPersistentBot(input);
 	}
 	upsertPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
 		return this._backgroundLanes.upsertPersistentBot(input);

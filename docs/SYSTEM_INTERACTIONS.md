@@ -1,6 +1,6 @@
 # Harness interaction register and investigation ledger
 
-[Current scorecard](#working-tree-rating) · [Product rating](#product-rating-2026-11-20) · [Verification across checkpoints and goal completion](#verification-across-checkpoints-and-goal-completion)
+[Bot creation, delivery and settlement](#bot-creation-delivery-and-settlement) · [Open sessions, schedules and long goals](#open-sessions-schedules-and-long-goals) · [Current scorecard](#working-tree-rating) · [Product rating](#product-rating-2026-11-20) · [Verification across checkpoints and goal completion](#verification-across-checkpoints-and-goal-completion)
 
 ## Scope and evidence: 2026-11-11
 
@@ -2544,3 +2544,91 @@ coverage. This register does not claim an execution result.
 | Linked leader report to hub action | A report could direct another machine, exceed helper limits, replay after cancellation or treat remote text as owner authorization. | The typed leader action, durable delegation and installation binding own the transition. Only successful authorized reports can request same-machine read-only helpers or an answer from the root. [Linked goal sequence](../packages/coding-agent/test/linked-leader.test.ts) and [executor boundary](../packages/coding-agent/test/remote-leader-executor.test.ts) |
 | Linked execution to budget settlement | Siblings could reserve the same parent dollars. Cancellation could release money before a remote invoice, or a subscription estimate could consume a metered budget. | `core/delegation/request-cost-bounds.ts` shares reservations with native requests. `core/remote/leader-liabilities.ts` retains unknown liabilities, and managed receipt accounting preserves authoritative zero and metered shares. [Shared allowances](../packages/coding-agent/test/linked-turn-budget.test.ts), [late receipts](../packages/coding-agent/test/remote-leader-lane.test.ts) and [unused refusals](../packages/coding-agent/test/remote-leader-refusal.test.ts) |
 | Reopened bot to remote terminal | A bot with no new step to prepare could leave its placement listener stopped and wait forever for a saved result. | Session input recovery starts the placement client independently of plan resource subscriptions. The linked-machine journey covers daemon restart, remote acknowledgment and final plan delivery. [Linked-machine journey](../packages/coding-agent/test/fixtures/harness/journeys/journey-10-away-scheduled-job.ts) |
+
+## Open sessions, schedules and long goals
+
+### Interaction register
+
+An explicit half-hourly check can open 48 model turns in one day. The parent can also be
+working on a goal, waiting on its plan, handling a steering message or closing the session.
+Paths below start in `packages/coding-agent/src/`. The controls are test source and static
+evidence. End-to-end behavior, judgment accuracy, daily cost and field reliability remain
+unmeasured.
+
+| Shared state | Actions and competing readers | Authority, order and lifetime |
+| --- | --- | --- |
+| G1 · Current assignment | A goal route sets an assignment. A checklist edit changes progress. Steering, scheduled input or branch navigation changes the turn. | `core/goals/compact-goal-context.ts:88` renders one current instruction. `core/provider-request-context-controller.ts:568` projects the current record and clears obsolete state. A queued wake may explain its origin but cannot assign an old goal. |
+| G2 · Continuation deadline | A tool, worker, watch or plan can finish while the goal timer is firing. A manual pass can overlap the timer. | `core/goals/goal-continuation-controller.ts:272` orders live work before stall escalation. `core/objective-execution/objective-route-execution.ts:97` rechecks the selected worker. `core/goals/goal-auto-continue-controller.ts:392` replans a deferred wake after the current pass. Owner interruption and disabled continuation still prevail. |
+| G3 · Outstanding delivery | A terminal report can be appended before its acknowledgement. A plan hold can fail after a vote or merge. | `core/delegation/receipt-delivery-loop.ts:63` and `core/plan/plan-executor.ts:376` retry the pending transition under its original identity. `core/retry-backoff.ts:74` bounds retries and cancels timers on disposal. The caller must read the live revision before writing. |
+| G4 · Queue custody | Cancellation may arrive while polling, opening a turn or admitting one message of a batch. | `kernel/loop-input.ts:18` transfers each occurrence at message start. The queue keeps the unstarted suffix. Delivery of an already started message finishes before the turn closes. |
+| S1 · Owner request | Both the foreground tool and background intake can see the same request. An hours edit or cancellation can arrive during judgment. | `core/routines/routine-session-controller.ts:707` normalizes the requested action and `core/routines/routine-intake.ts:375` captures the owner's evidence in order. `core/delegation/persistent-bot-team-store.ts:1239` checks the captured request and revision under the save lock. The same source, task and clock cannot create a second live copy by changing its name. |
+| S2 · Clock cursor | The open session and the away host can see the same due routine. A busy session may span several slots. | `core/routines/calendar-schedule.ts:53` owns the local window. `core/delegation/routine-claim-admission.ts:105` moves the cursor and records one direct occurrence in the open session. A slot before opening or after closing cannot start a check. `core/delegation/bot-team-routine-helpers.ts:953` excludes session clocks from the daemon workload. Worker result throttling still applies to workers. |
+| S3 · Pending model request | A scheduled input can wait behind work, reopen after a crash, or become stale between history preparation and the provider request. | `core/routines/routine-parent-input.ts:275` checks the current incarnation, revision and slot. `core/parent-input-delivery.ts:438` drains a scheduled singleton. `kernel/session/session-manager.ts:2286` binds it with the transcript lock followed by the routine lock at `core/delegation/persistent-bot-team-store.ts:752`. A bound request keeps its identity until settlement. |
+
+### Investigation ledger and controls
+
+Each row records a sequence that the earlier handoff missed. The implementation addresses
+the sequence at the shared owner. All findings here have source-level evidence only.
+
+| ID and missed interaction | Trigger and consequence | Correction and negative control |
+| --- | --- | --- |
+| G1 · Competing instructions | Replay a continuation after steering changed the route. An old user-shaped instruction and the checklist could compete with the new assignment. | Project a neutral marker and the admitted turn's assignment. Preserve identical text typed by the owner. [Turn context](../packages/coding-agent/test/goal-turn-context.test.ts) · [Compaction](../packages/coding-agent/test/session-context-compaction-order.test.ts) · [Checklist](../packages/coding-agent/test/task-steps-context-projection.test.ts) |
+| G2 · Stale wait | An assignment expires, then a worker finishes or is replaced before recovery. A timer firing inside an explicit continuation could also disappear. | Reconcile identity at admission and give unchanged recovery a one-minute recheck. Manual interruption suppresses rescheduling. [Wait recovery](../packages/coding-agent/test/objective-wait-recovery.test.ts) · [Goal timer](../packages/coding-agent/test/goal-auto-continue-controller.test.ts) · [Long runs](../packages/coding-agent/test/harness-long-run-stalls.test.ts) |
+| G3 · Partial commit | A transient failure after a worker publishes, or after a join decides to hold, could leave the goal waiting or repeat the operation. | Retry publication or the outstanding write only. A changed plan invalidates the old hold. [Reports](../packages/coding-agent/test/worker-receipt-delivery-retry.test.ts) · [Plan updates](../packages/coding-agent/test/plan-update-recovery.test.ts) · [Join holds](../packages/coding-agent/test/plan-join-error-hold.test.ts) |
+| G4 · Interrupted handoff | Poll a batch, start one item and abort before the next. Reclaiming the entire batch repeats the first item. Discarding it loses the rest. | Track occurrences across message start, including repeated identical values. [Queue cancellation](../packages/coding-agent/test/agent-loop-abort-listener.test.ts) |
+| S1 · Obsolete authorization | An unrelated owner message could authorize a paid clock. A later cancellation on the same branch could also miss the decision. | Ground a new task and time, check later owner words and the prior definition on edits, then revalidate at save. Keep unrelated steering and distinct tasks in the same message separate. [Intent](../packages/coding-agent/test/session-prompt-intent.test.ts) · [Timing](../packages/coding-agent/test/session-prompt-timing.test.ts) · [Tool binding](../packages/coding-agent/test/session-routine-tool-binding.test.ts) |
+| S2 · Wrong executor | A periodic foreground request followed the worker path. Quiet results and the daily report limit could prevent the parent from running. | An open-session clock delivers one prompt per eligible slot. An existing worker keeps its original mode. Check the 48 half-hour slots and the 20 in an 08:00–18:00 window. [Claims](../packages/coding-agent/test/session-prompt-claim.test.ts) · [Calendar](../packages/coding-agent/test/session-prompt-calendar.test.ts) · [Ownership](../packages/coding-agent/test/session-prompt-scheduler.test.ts) · [Daemon status](../packages/coding-agent/test/session-prompt-daemon-status.test.ts) |
+| S3 · Check before use | Close a window or pause a routine after queueing while the parent prepares a model request. Checking only at enqueue would still let the old check start. | Retire an obsolete, unbound singleton. A started check can finish. An occupied roster schedules up to five retries after releasing the foreground. A failed binding write is never blindly repeated. [First request](../packages/coding-agent/test/session-prompt-delivery.test.ts) · [Replay](../packages/coding-agent/test/session-prompt-ledger.test.ts) · [Timer and foreground journey](../packages/coding-agent/test/fixtures/harness/journeys/journey-1-routines.ts) |
+
+The initial transcript append can race an edit. It records pending input and cannot by itself
+authorize a provider request. The binding check is decisive. The routine roster and transcript
+remain separate stores. A failed or uncertain binding remains pending for recovery. Foreground
+usage from a scheduled check is independent of a concurrent goal's allowance.
+
+## Bot creation, delivery and settlement
+
+The [conversation guide](../packages/coding-agent/docs/bots-and-groups.md#create-a-bot-in-conversation)
+starts with the owner's request. A single user message can request both a persistent role and a first
+assignment. The main model decides how to express them. The roster owns creation and the recipient
+owns the turn. These are source-level controls and regression cases. The cases have not been run
+locally for this change. Real model selection of tools, cross-process timing and actual charges remain unmeasured.
+
+| Interaction | Failure to prevent | Owner and evidence |
+| --- | --- | --- |
+| B1 · Returning mail | A crash between answering and sending loses the answer. A full destination could also turn a successful answer into a refusal. | [Mail replies](../packages/coding-agent/src/core/bots/bot-mail-replies.ts) retain the answer until delivery or an explicit unreachable outcome. [Recovery cases](../packages/coding-agent/test/bot-mail-durability.test.ts) cover release, retry and replay. |
+| B2 · Waiting for mail | Missing receipts can suspend a goal indefinitely. An answer can arrive after the same leader has a new assignment. | [Leader control](../packages/coding-agent/src/core/delegation/leader-controller.ts) uses the first recorded wait and the earlier of the goal deadline or 30 minutes. A late answer keeps its origin and goes back to the parent. [Timeout](../packages/coding-agent/test/leader-mail-timeout.test.ts) · [Reassignment](../packages/coding-agent/test/root-bot-late-goal-reply.test.ts) |
+| B3 · Asking a bot | Replaying a tool after restart can start the same work twice. Separate asks can contain identical words. | [Root dispatch](../packages/coding-agent/src/core/bots/root-bots.ts) carries the invocation identity through the chosen route. [Replay and distinct asks](../packages/coding-agent/test/root-bot-ask-identity.test.ts) |
+| B4 · Away ownership | A failed daemon or last host release can leave a bot without a host even though another project is open. | [The keeper](../packages/coding-agent/src/core/delegation/bot-daemon-keeper.ts) checks outstanding demand on host changes and reconciles unattended work when opted in. [Lost daemon and disabled mode](../packages/coding-agent/test/bot-daemon-keeper.test.ts) |
+| B5 · Metered spend | A model change or a nested watch can erase a metered request or charge subscription work. | [Spend windows](../packages/coding-agent/src/core/bots/bot-spend-window.ts) retain attribution through worker lineage. [Nested watches](../packages/coding-agent/test/bot-spend-window-lineage.test.ts) · [Changing billing classes](../packages/coding-agent/test/worker-knowledge-budget-currency.test.ts) |
+| B6 · Activity and history | A group can show a busy member as idle. Direct transcripts or a previous room with the same name can leak into group context. | [Room selection](../packages/coding-agent/src/core/delegation/bot-group-room.ts) scopes an isolated worker to the current generation. Descendants inherit that boundary. [Group isolation](../packages/coding-agent/test/bot-group-isolation.test.ts) · [Direct routes](../packages/coding-agent/test/bot-execution-route.test.ts) |
+| B7 · Peer discovery | A visible recipient can be unreachable or leave the group between listing and sending. | [The directory](../packages/coding-agent/src/core/delegation/bot-message-directory.ts) scopes discovery and sending by membership and checks the current sender. [Membership and admission](../packages/coding-agent/test/bot-roster-admission.test.ts) |
+| B8 · Bot identity | A collision can overwrite a bot. A replay can mint a second bot or change the saved request. | [Roster admission](../packages/coding-agent/src/core/delegation/persistent-bot-team-store.ts) checks identity and saves the receipt with the record under one lock. Explicit names include retired records. [Restart and collision](../packages/coding-agent/test/bot-natural-create.test.ts) |
+| B9 · Standing permission | A quoted example, future permission, scheduled wake or leader's helper request could be mistaken for a permanent write grant. | [Owner evidence](../packages/coding-agent/src/core/delegation/bot-creation-owner-guard.ts) checks the current direct request at creation. A writable helper needs its own grant naming its leader. A standing leader survives an individual goal. [Permission controls](../packages/coding-agent/test/bot-creation-owner-guard.test.ts) · [Conversation journey](../packages/coding-agent/test/fixtures/harness/journeys/journey-7-root-bot.ts) |
+| B10 · Scheduled bot turns | A short name can shadow a longer name. A waiting prompt can expire. A later unrelated response can look like the answer. | [Recipient selection](../packages/coding-agent/src/core/routines/routine-bot-recipient.ts) uses the complete name and rechecks the saved identity. [Turn evidence](../packages/coding-agent/src/core/bots/bot-turn-evidence.ts) bounds a response by its input and the next outside input. Delivery, answer and task success are separate. [Windows](../packages/coding-agent/test/named-bot-window.test.ts) · [Receipt attribution](../packages/coding-agent/test/bot-schedule-receipt.test.ts) |
+| B11 · Late linked charges | A runner can exit during admission. A terminal result can precede a final usage receipt, acknowledgement or application. | [The runner](../packages/coding-agent/src/core/remote/job-runner.ts) checks cancellations and the deadline while binding the executor session and attempt at enqueue. [The publisher](../packages/coding-agent/src/core/remote/job-invoice-publisher.ts) retries against that origin. [The placer](../packages/coding-agent/src/core/remote/placed-job-receipts.ts) applies the bill to that same job. [Enqueue](../packages/coding-agent/test/remote-leader-executor.test.ts) · [Proof](../packages/coding-agent/test/session-job-invoice.test.ts) · [Wire](../packages/coding-agent/test/remote-job-invoice.test.ts) · [Retention](../packages/coding-agent/test/remote-job-invoice-store.test.ts) |
+
+The group boundary applies to new conversations. Older direct transcripts can already contain group turns.
+Linked machines support direct conversations. Daily bot windows require a native local session bot.
+Update all readers of the shared roster and both ends of a link together. The roster can advance to
+format 11 and linked job records to version 2. The late-invoice path requires both peers to negotiate
+`job-invoice/1`. Unproved charges remain reserved, potentially indefinitely. An unresolved invoice
+survives ordinary cleanup. Settlement starts a fresh seven-day retention period. See the
+[upgrade and delivery notes](../packages/coding-agent/docs/bots-and-groups.md).
+
+### Static review on 2026-12-15
+
+The combined bot, scheduling and goal changes touched 207 surviving TypeScript production files.
+All 207 matched the scan manifest by content hash and received structural analysis. The repository
+scan covered 2,787 of 2,816 owned files at the five-line minimum and found zero textual clones.
+The largest file had 6,056 lines and 281,317 bytes, below both the 20,000-line and 2 MiB limits.
+Four changed files fell below the 50-token pass after normalization. Three define interfaces and
+types (`leader-controller-ports.ts`, `parent-execution-context.ts` and `routine-store-port.ts`).
+The fourth, `parent-input-custom-types.ts`, defines message constants.
+
+The four implementation matches that overlap edits are two sets of localized text, a short
+ID and status formatter for different records, and a sort comparison used in independent hashes.
+The workflow review kept admission separate from settlement, and kept live provider validation
+separate from reading stored accounting records. Mail handoff, tool settlement and exact saved
+recipient lookup each have a common owner. None of the 187 added static runtime import edges
+formed a cycle in the coding agent's TypeScript source graph. These checks leave runtime delivery,
+model decisions and billing behavior unverified.

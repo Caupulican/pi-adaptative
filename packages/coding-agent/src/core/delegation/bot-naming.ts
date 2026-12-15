@@ -4,6 +4,7 @@
  * invents one, and a name already taken gets a number.
  */
 
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { isGeneratedWorkerLaneId } from "./worker-lane-id.ts";
 
 const STOPWORDS = new Set([
@@ -45,6 +46,26 @@ const MAX_ID_CHARS = 28;
 const MAX_WORDS = 3;
 /** The id of a bot with nothing to name it by, numbered: `helper`, `helper-2`. */
 const FALLBACK_ID = "helper";
+
+/** Creation and schedule lookup use the same identity for human-readable names. */
+export function botNameKey(name: string): string {
+	return name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+/** A requested name determines one handle; a collision is never renamed behind the owner's back. */
+export function botIdForDisplayName(name: string): string {
+	const trimmed = name.trim();
+	if (!trimmed) throw new Error("A bot's name cannot be blank.");
+	const ascii = trimmed
+		.normalize("NFKD")
+		.replace(/\p{M}/gu, "")
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 128)
+		.replace(/-+$/, "");
+	return ascii || `bot-${sha256Hex(trimmed).slice(0, 16)}`;
+}
 
 function words(text: string): string[] {
 	return text

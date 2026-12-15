@@ -17,6 +17,8 @@ const BOT_UUID_RUNTIME_ID = /^bot-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 const BOT_DIGEST_RUNTIME_ID = /^bot-[0-9a-f]{32}$/;
 /** `group-<32 hex>`: the runtime of a bot in a group thread, named by the hash of the group's key. */
 const GROUP_DIGEST_RUNTIME_ID = /^group-[0-9a-f]{32}$/;
+/** Group workers born with isolated context; older group workers may contain the root's chat in their birth. */
+const ISOLATED_GROUP_RUNTIME_ID = /^group-v2-[0-9a-f]{32}$/;
 
 function digestId(prefix: "bot" | "group", material: string): string {
 	return `${prefix}-${sha256Hex(material).slice(0, DIGEST_CHARS)}`;
@@ -42,7 +44,21 @@ export function groupBotRuntimeId(groupKey: string): string {
 	return digestId("group", groupKey);
 }
 
+/** A fresh or replay-keyed group runtime, distinct from every pre-isolation worker generation. */
+export function isolatedGroupBotRuntimeId(material?: string): string {
+	return `group-v2-${material === undefined ? randomUUID().replaceAll("-", "") : sha256Hex(material).slice(0, DIGEST_CHARS)}`;
+}
+
+export function isIsolatedGroupBotRuntimeId(id: string): boolean {
+	return ISOLATED_GROUP_RUNTIME_ID.test(id);
+}
+
 /** Whether `id` is a runtime id the harness generated for a bot. A bot may not take that name. */
 export function isGeneratedBotRuntimeId(id: string): boolean {
-	return BOT_UUID_RUNTIME_ID.test(id) || BOT_DIGEST_RUNTIME_ID.test(id) || GROUP_DIGEST_RUNTIME_ID.test(id);
+	return (
+		BOT_UUID_RUNTIME_ID.test(id) ||
+		BOT_DIGEST_RUNTIME_ID.test(id) ||
+		GROUP_DIGEST_RUNTIME_ID.test(id) ||
+		ISOLATED_GROUP_RUNTIME_ID.test(id)
+	);
 }

@@ -33,7 +33,7 @@ type ReceiptModel = { readonly provider: string; readonly model: string } | "unk
  * it up: a receipt recorded while this owner watched, whose attempt did not move model before, was recorded on the model
  * the attempt runs on then; one of an attempt that never moved, on its contract's model. Any other (recorded before this
  * owner watched by an attempt that has moved since, or recorded and then moved before it was taken up) was recorded on a
- * model not known here: its report fixes all of its cost as metered (`meteredUsd`), which is never laxer.
+ * model not known here: a receipt's recorded metered share takes precedence; older receipts fix unknown cost as metered.
  */
 export class WorkerUsageReceiptDelivery {
 	private readonly deps: WorkerUsageReceiptDeliveryDeps;
@@ -126,7 +126,12 @@ export class WorkerUsageReceiptDelivery {
 						label: "worker-delegation",
 						...(objectiveId?.startsWith("goal:") ? { goalId: objectiveId.slice("goal:".length) } : {}),
 						...(assigned ? { provider: assigned.provider, model: assigned.modelId } : {}),
-						...(ranOn === "unknown" ? { meteredUsd: usage.cost.total } : ranOn ? { ranOn } : {}),
+						...(ranOn && ranOn !== "unknown" ? { ranOn } : {}),
+						...(receipt.usage.meteredCostUsd !== undefined
+							? { meteredUsd: Math.min(usage.cost.total, receipt.usage.meteredCostUsd) }
+							: ranOn === "unknown"
+								? { meteredUsd: usage.cost.total }
+								: {}),
 					});
 					if (disposition === "foreign_session") return;
 					// Never pass an unconfirmed baseline: its legacy report could already cover later usage.

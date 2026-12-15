@@ -1,3 +1,5 @@
+/** Coordinate the goal journal, admission, budget attribution and direct or routed turns in one session. */
+import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentRunawayStopInfo } from "../../kernel/index.ts";
@@ -26,12 +28,13 @@ import {
 } from "../objective-execution/current-objective-execution.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "../objective-execution/index.ts";
 import type { ObjectiveExecutionControllerDeps } from "../objective-execution/objective-execution-controller.ts";
+import { isWaitRecoveryRoute } from "../objective-execution/objective-route-policy.ts";
 import { budgetedTokens } from "../orchestration/capability-gateway.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import { isContinuationNotAdmitted } from "../run-admission.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { type ChatGoalAdmission, planExplicitChatGoal } from "./chat-goal-admission.ts";
-import type { RoutedGoalContext } from "./compact-goal-context.ts";
+import type { GoalTurnContext } from "./compact-goal-context.ts";
 import { getGoalCompletionRefusal, reopenUnprovenRequirements } from "./goal-acceptance.ts";
 import {
 	type GoalAutoContinueHold,
@@ -59,7 +62,7 @@ import {
 	reopenUnsupportedGoalCompletion,
 	stopGoalFromSystem,
 } from "./goal-lifecycle.ts";
-import { captureGoalBranch, createGoalTurns, runGoalPass } from "./goal-objective-root-turn.ts";
+import { captureGoalBranch, createGoalTurns, runGoalPass, waitAfterRecovery } from "./goal-objective-root-turn.ts";
 import {
 	type ObjectiveTerminalPort,
 	parkExhaustedExecutor,
@@ -104,6 +107,7 @@ export interface GoalSessionControllerDeps {
 	getModel(): GoalStopModel | undefined;
 	/** The live facts the runtime snapshot reads beside the branch: lanes, task runtime, tool tasks and bound watches. */
 	runtimeFacts(): GoalRuntimeFacts;
+	waitForObjectiveWorkers: import("../objective-execution/objective-route-execution.ts").ObjectiveWaiter["wait"];
 	completionSources?(): GoalCompletionSources;
 	currentWorkerEvidenceIds?(state: GoalState): ReadonlySet<string>;
 	/** The owner evidence a started goal records the owner source it came from in. */
@@ -149,7 +153,7 @@ export class ObjectivePrimaryBindingError extends Error {
 interface GoalExecutionLease {
 	readonly ownerEpoch: number;
 	goalId?: string;
-	routedContext?: RoutedGoalContext;
+	turnContext?: GoalTurnContext;
 	adoptNewGoal: boolean;
 	adoptionBaselineGoalId?: string;
 	provisionalTokenBudget?: number;
@@ -181,6 +185,8 @@ export class GoalSessionController {
 	private readonly turns: ReturnType<typeof createGoalTurns>;
 	readonly executionCustody = new GoalExecutionCustody();
 	private executionLease: GoalExecutionLease | undefined;
+	private waitRecheck?: ReturnType<typeof waitAfterRecovery>;
+	private ownerInputRevision = 0;
 	private startAuthority: ExplicitGoalStartAuthority | undefined;
 	private executorsBoundTo?: ObjectiveExecutionController;
 	private readonly queuedOwnerChatGoals = new WeakMap<AgentMessage, QueuedOwnerChatGoal>();
@@ -191,17 +197,22 @@ export class GoalSessionController {
 			deps,
 			this.executionCustody,
 			() => this.getState(),
-			(turn) => {
+			(decision) => this.isContinuationCurrent(decision),
+			(turn, decision) => {
 				// Extensions can intercept a prompt and accept it without starting a run.
 				if (!this.executionLease) return false;
 				this.executionLease.foreground = turn;
+				const { goalId } = this.executionLease;
+				if (goalId && (turn?.route || decision?.goalId === goalId)) {
+					this.executionLease.turnContext = Object.freeze({ goalId, route: turn?.route, decision });
+				}
 				return true;
 			},
 		);
 		this.loop = new GoalLoopController({
 			getGoalRuntimeSnapshot: (settings) => this.getRuntimeSnapshot(settings),
-			prompt: async (text, goal) => {
-				const pass = await this.runPass(goal, () => this.turns.submit(text, goal));
+			prompt: async (text, goal, decision) => {
+				const pass = await this.runPass(goal, decision, () => this.turns.submit(text, goal));
 				if ("error" in pass) throw pass.error;
 				return pass.value;
 			},
@@ -383,7 +394,9 @@ export class GoalSessionController {
 
 	/** A run read a user message: the routed instruction it ran under is no longer the newest instruction. */
 	noteUserMessageRead(): void {
-		if (this.executionLease) this.executionLease.routedContext = undefined;
+		this.ownerInputRevision++;
+		this.waitRecheck = undefined;
+		if (this.executionLease) this.executionLease.turnContext = undefined;
 	}
 
 	/** A queued request starts only when the owner message reaches the journal. */
@@ -494,10 +507,26 @@ export class GoalSessionController {
 	}
 
 	/** Only accepted prompts spend a continuation turn. The execution lease accounts for active time. */
-	private runPass<T>(goal: GoalState, run: () => Promise<T>) {
-		return runGoalPass(this.deps, run, (outcome) =>
+	private async runPass<T>(goal: GoalState, decision: GoalRuntimeSnapshot["continuation"], run: () => Promise<T>) {
+		const owner = this.ownerInputRevision;
+		const pass = await runGoalPass(this.deps, decision, run, (outcome) =>
 			this.persistContinuationPass({ turns: 1, wallClockMs: 0 }, goal, outcome),
 		);
+		if (
+			decision.reasonCode === "worker_wait_timeout" &&
+			decision.timeoutIdentity &&
+			owner === this.ownerInputRevision &&
+			!("error" in pass) &&
+			pass.turn?.recoveringWait &&
+			pass.turn.result?.outcome === "completed"
+		)
+			this.waitRecheck = waitAfterRecovery(
+				this.deps,
+				goal,
+				decision.timeoutIdentity,
+				this.deps.timers.port("goal-continuation").now(),
+			);
+		return pass;
 	}
 
 	private persistContinuationPass(
@@ -542,7 +571,6 @@ export class GoalSessionController {
 		options: {
 			adoptNewGoal?: boolean;
 			provisionalTokenBudget?: number;
-			routedPrompt?: Pick<RoutedGoalContext, "content" | "timestamp">;
 		} = {},
 	): void {
 		if (this.executionLease) throw new Error("Goal execution attribution is already active");
@@ -560,7 +588,6 @@ export class GoalSessionController {
 			goalId,
 			assertBranch: captureGoalBranch(this.deps),
 			onBranch: manager.captureBranchReturn(manager.getLeafId() ?? undefined),
-			routedContext: goalId && options.routedPrompt ? Object.freeze({ goalId, ...options.routedPrompt }) : undefined,
 			admittedWhileActive: false,
 			adoptNewGoal: options.adoptNewGoal === true,
 			adoptionBaselineGoalId: options.adoptNewGoal ? state?.goalId : undefined,
@@ -601,11 +628,38 @@ export class GoalSessionController {
 		);
 	}
 
-	/** Stable identity of the current routed instruction; no history replay or goal adoption. */
-	getRoutedGoalContext(): RoutedGoalContext | undefined {
+	/** Admission and follow-up requests compare the same facts. The display message never decides ownership. */
+	private isContinuationCurrent(decision: GoalRuntimeSnapshot["continuation"]): boolean {
+		const { maxStallTurns } = decision;
+		if (maxStallTurns === undefined) return false;
+		const { message: _old, ...expected } = decision;
+		const { message: _new, ...current } = this.getRuntimeSnapshot({ maxStallTurns }).continuation;
+		return isDeepStrictEqual(expected, current);
+	}
+
+	/** Only this admitted continuation can supply a next action. A steer, replacement or end retires it. */
+	getGoalTurnContext(): GoalTurnContext | undefined {
 		const lease = this.executionLease;
-		if (!lease?.routedContext || lease.goalId !== lease.routedContext.goalId) return undefined;
-		return this.getOwnershipGoalId() === lease.routedContext.goalId ? lease.routedContext : undefined;
+		if (!lease?.turnContext || lease.foreground?.signal.aborted || lease.goalId !== lease.turnContext.goalId)
+			return undefined;
+		const { goalId, route, decision } = lease.turnContext;
+		if (this.getOwnershipGoalId() !== goalId) return undefined;
+		// A tool can resolve the reason for waking within the turn. Retire that instruction permanently, even
+		// if a later assignment happens to reuse its IDs. An independent route retains its original scope.
+		if (
+			decision &&
+			decision.maxStallTurns !== undefined &&
+			(decision.reasonCode !== "goal_active" ||
+				decision.endedWatches ||
+				decision.unwatchedRequirementIds ||
+				decision.blockedRequirementIds.length ||
+				(decision.runnableRequirementIds &&
+					decision.runnableRequirementIds.length < decision.openRequirementIds.length)) &&
+			!this.isContinuationCurrent(decision)
+		) {
+			lease.turnContext = route && !isWaitRecoveryRoute(route) ? Object.freeze({ goalId, route }) : undefined;
+		}
+		return lease.turnContext;
 	}
 
 	/**
@@ -845,6 +899,11 @@ export class GoalSessionController {
 			planNow: () => planClock.now(),
 			...this.deps.runtimeFacts(),
 		});
+		if (this.waitRecheck) {
+			const waiting = this.waitRecheck(snapshot, continuationClock.now());
+			if (waiting) snapshot.continuation = waiting;
+			else this.waitRecheck = undefined;
+		}
 		const autoContinue = this.deps.describeAutoContinue?.(snapshot);
 		return autoContinue === undefined ? snapshot : { ...snapshot, autoContinue };
 	}
@@ -968,7 +1027,17 @@ export class GoalSessionController {
 			return { result: { submitted: false, snapshot: admission }, disposed: false };
 		const objectiveId = goalObjectiveId(state.goalId);
 		const signal = this.executionCustody.signalFor(objectiveId, state);
-		const pass = await this.runPass(state, () => controller.runCycles(objectiveId, 1, signal));
+		const { continuation } = admission;
+		const recovery =
+			continuation.reasonCode === "worker_wait_timeout"
+				? {
+						requirementIds: continuation.timedOutRequirementIds ?? [],
+						isCurrent: () => this.isContinuationCurrent(continuation),
+					}
+				: undefined;
+		const pass = await this.runPass(state, admission.continuation, () =>
+			controller.runCycles(objectiveId, 1, signal, recovery),
+		);
 		const { turn } = pass;
 		const submitted = turn !== undefined;
 		try {

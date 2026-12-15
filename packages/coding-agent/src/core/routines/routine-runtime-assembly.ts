@@ -14,6 +14,7 @@ import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import { namedBotSessionRefusal, namedBotWindowRefusal } from "../bots/bot-execution-policy.ts";
 import { botInboxStopWaiting } from "../bots/bot-inbox.ts";
 import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
 import type {
@@ -53,16 +54,18 @@ import {
 import { SessionWatchService } from "../watches/session-watch-service.ts";
 import type { AutoArmContext, SessionAutoWatchPort, WatchAutoArmPort } from "../watches/watch-auto-arm.ts";
 import type { SessionWatchPort } from "../watches/watch-tool.ts";
-import { namedBotSessionRefusal } from "./away-routine-admission.ts";
 import { botScheduleAccepted, NamedBotScheduleClock } from "./named-bot-schedule.ts";
 import { readRoutineAwayHost } from "./routine-away-host-facts.ts";
 import { describeRoutineAway, routineAwayReadiness } from "./routine-away-readiness.ts";
+import { scheduledBotId } from "./routine-bot-recipient.ts";
 import {
 	ROUTINE_FAILURE_PAUSE_THRESHOLD,
 	type RoutineDefinitionView,
 	type RoutineDelivery,
+	RoutineIntakeRefusal,
 	type RoutineOccurrence,
 } from "./routine-contract.ts";
+import { routineCiWorkflowPaths, routineEventAnchor } from "./routine-event-projection.ts";
 import type { RoutineScope } from "./routine-holder.ts";
 import { RoutineIntake } from "./routine-intake.ts";
 import { routineOriginReach } from "./routine-origin-reach.ts";
@@ -70,8 +73,10 @@ import {
 	deliverWhileOwed,
 	deliverWhilePending,
 	isCarriedRoutineCompletion,
+	obsoleteSessionPrompt,
 	ROUTINE_COMPLETION_TYPE,
 	ROUTINE_RESULT_WAKES_HOLD,
+	ROUTINE_SESSION_PROMPT_TYPE,
 	type RoutineDeliveryReceipt,
 	routineBotMessageOrigin,
 	routineParentInput,
@@ -79,12 +84,7 @@ import {
 	routineResultIsQuiet,
 	routineTurnOrigin,
 } from "./routine-parent-input.ts";
-import type { RoutineHostEventPort } from "./routine-scheduler-controller.ts";
-import {
-	RoutineSchedulerController,
-	routineCiWorkflowPaths,
-	routineEventAnchor,
-} from "./routine-scheduler-controller.ts";
+import { type RoutineHostEventPort, RoutineSchedulerController } from "./routine-scheduler-controller.ts";
 import { RoutineSessionController } from "./routine-session-controller.ts";
 import type { RoutineMessageResult } from "./routine-store-port.ts";
 import { TASK_WATCH_TOOL_NAME } from "./routine-tool-names.ts";
@@ -124,6 +124,8 @@ import type { WorkerWatchAuthority } from "./worker-watch-scope.ts";
 /** The routine runtime one session holds: built once, started with the session's inputs, closed when the session disposes. */
 export interface RoutineRuntime {
 	readonly scheduler: RoutineSchedulerController;
+	shouldSkipPrompt(entryId: string): boolean;
+	withPromptBinding<T>(action: () => T): T;
 	readonly session: RoutineSessionController;
 	/** Absent in a bot's own session: it holds only the watches it arms, so no owner words become routines there. */
 	readonly intake?: RoutineIntake;
@@ -200,12 +202,25 @@ export class RoutineRuntimeAssembly {
 	 * run failed, and the owner is told once, until a run reaches the bot again. A group run failed when no member took the
 	 * prompt. Any other error leaves the run uncertain.
 	 */
-	private async dispatchRoutineMessage(occurrence: RoutineOccurrence): Promise<RoutineMessageResult> {
+	private async dispatchRoutineMessage(
+		occurrence: RoutineOccurrence,
+		store: PersistentBotTeamStore,
+	): Promise<RoutineMessageResult> {
 		const { target, routineId } = occurrence;
 		const prompt = occurrence.definition.prompt;
 		// A bot that answers in a session of its own takes the prompt there as its turn, under the routine's origin.
 		const origin = routineBotMessageOrigin(occurrence, prompt);
 		if (target.kind === "bot") {
+			if (occurrence.trigger.kind === "schedule") {
+				store.reload(true);
+				const refusal = namedBotWindowRefusal(occurrence.definition, store.getBot(target.agentId));
+				if (refusal)
+					return {
+						outcome: "failed",
+						summary: refusal,
+						facts: { reasonCode: "bot_window_ineligible", step: "dispatch" },
+					};
+			}
 			const notice = (state: HarnessNotice | "clear") =>
 				this.deps.observeHarnessNotice?.("routine-bot-unreachable", () => ({ scope: routineId, state }));
 			try {
@@ -580,19 +595,22 @@ export class RoutineRuntimeAssembly {
 				? worker.notificationAttemptIds(routineWorkerRequest(occurrence, intent, occurrence.dispatchKey))
 				: undefined;
 		};
-		const scheduler = new RoutineSchedulerController({
+		const servesProject = (cwd: string) => realPathIdentity(cwd) === realPathIdentity(this.deps.getCwd());
+		const sessionClock = () => ({ now: this.routineNow, openedAt: scheduler.getSessionOpenedAt() });
+		const scheduler: RoutineSchedulerController = new RoutineSchedulerController({
 			...(scope === "session" && !this.deps.hostedChannels
 				? {
 						namedBotClock: new NamedBotScheduleClock({
 							agentDir: this.deps.getAgentDir(),
 							store,
 							now: this.routineNow,
-							serves: (cwd) => realPathIdentity(cwd) === realPathIdentity(this.deps.getCwd()),
+							serves: servesProject,
 						}),
 						projectBotFallback: (routine: RoutineDefinitionView) =>
 							routine.target.kind === "bot" &&
 							!!namedBotSessionRefusal(store.getBot(routine.target.agentId)) &&
-							realPathIdentity(routine.botProjectCwd!) === realPathIdentity(this.deps.getCwd()),
+							!!routine.botProjectCwd &&
+							servesProject(routine.botProjectCwd),
 					}
 				: {}),
 			store,
@@ -626,6 +644,7 @@ export class RoutineRuntimeAssembly {
 							input,
 							(next, options) => this.deps.deliverParentInput(next, options),
 							() => bot !== undefined && botInboxStopWaiting(this.deps.getAgentDir(), bot),
+							sessionClock(),
 						);
 					if (address?.kind === "worker") return this.deliverToWorker(address.runtimeId, delivery, send);
 					// An away run's parent claims must land before its result. Local runs already wrote their claims.
@@ -637,8 +656,12 @@ export class RoutineRuntimeAssembly {
 								throw new Error("Routine result is waiting for the claims its run recorded away to land.");
 					}
 					const input = routineParentInput(delivery);
-					// Deferred results do not wake the owner. One-shot watches have separate slot and deadline bounds.
-					if (input.mode === "next-owner-turn" || isOneShotWatch(occurrence.definition.schedule))
+					// The report limit is for unsolicited worker results. Owner-scheduled turns keep their own cadence.
+					if (
+						input.message.customType === ROUTINE_SESSION_PROMPT_TYPE ||
+						input.mode === "next-owner-turn" ||
+						isOneShotWatch(occurrence.definition.schedule)
+					)
 						return send(input);
 					const manager = this.deps.getSessionManager();
 					// A replay repeats the saved mode, so a saved or steered delivery is never measured again.
@@ -680,7 +703,7 @@ export class RoutineRuntimeAssembly {
 				noticeRoutineState: (kind, routineId, notice) =>
 					this.deps.observeHarnessNotice?.(kind, () => ({ scope: routineId, state: notice ?? "clear" })),
 			},
-			dispatchMessage: (occurrence) => this.dispatchRoutineMessage(occurrence),
+			dispatchMessage: (occurrence) => this.dispatchRoutineMessage(occurrence, store),
 			warn: this.warn,
 		});
 		// One admission serves a watch when it is saved and at every evaluation, so a saved watch never runs with more
@@ -759,22 +782,53 @@ export class RoutineRuntimeAssembly {
 			isDisposed: this.isDisposed,
 			warn: this.warn,
 		});
-		const session = new RoutineSessionController({
+		const resolveNamedBot = (name: string) => {
+			if (this.deps.hostedChannels || !persistedSessionFile(this.deps.getSessionManager()))
+				throw new Error("A named bot schedule needs a persisted project session.");
+			const projectCwd = this.deps.getCwd();
+			store.reload();
+			const resolve = () => scheduledBotId(name, store.listBots({ includeRetired: true }));
+			const agentId = resolve();
+			return {
+				agentId,
+				projectCwd,
+				guard: () => {
+					if (
+						resolve() !== agentId ||
+						!servesProject(projectCwd) ||
+						!persistedSessionFile(this.deps.getSessionManager())
+					)
+						throw new RoutineIntakeRefusal(
+							"admission",
+							"The named bot or project changed before the schedule was saved.",
+						);
+				},
+			};
+		};
+		const session: RoutineSessionController = new RoutineSessionController({
 			awayHost: () => readRoutineAwayHost(this.deps, store, bot),
 			store,
 			scheduler,
 			parentSessionId,
+			resolveNamedBot,
+			canUseOrigin,
+			servesProject,
+			namedBotFromSources: (sources) => intake?.namedBotFromSources(sources),
 			...checks,
 			capture: (request, signal) => this.host.workerController().captureSavedIntent(request, signal),
 			captureOrigin: this.captureOrigin,
 			invocationKey: (callId) => this.deps.getToolInvocationKey(callId, "routine"),
 			eventAnchor: () => routineEventAnchor(this.host.workerLifecycle().getTaskRuntimeSnapshot()),
 			ownerTurnSources: () => this.deps.getOwnerEvidence().currentTurnSources(),
+			admitSessionClock: (command, sources, signal) => {
+				if (!intake) throw new Error("Session checks need the parent session.");
+				return intake.admitSessionClock(command, sources, signal);
+			},
 			warnOwner: this.warn,
 			now: this.routineNow,
 			isDisposed: this.isDisposed,
 		});
-		const intake =
+		const intake: RoutineIntake | undefined =
 			scope !== "session"
 				? undefined
 				: new RoutineIntake({
@@ -889,6 +943,9 @@ export class RoutineRuntimeAssembly {
 		};
 		return {
 			scheduler,
+			shouldSkipPrompt: (entryId) =>
+				obsoleteSessionPrompt(store, this.deps.getSessionManager().getEntry(entryId), sessionClock()),
+			withPromptBinding: (action) => store.withRoutineReadLock(action),
 			session,
 			intake,
 			watches,

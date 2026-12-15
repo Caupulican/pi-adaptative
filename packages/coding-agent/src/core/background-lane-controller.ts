@@ -42,7 +42,7 @@ import { createLaneSessionChannels } from "./channels/lane-session-channels.ts";
 import type { SessionChannels } from "./channels/session-channels.ts";
 import { deliverSpawnedUsageReceipt } from "./cost/spawned-usage-receipt.ts";
 import { BotChatTranscript } from "./delegation/bot-chat-transcript.ts";
-import { botToolListEntry, leaderDelegationLimits } from "./delegation/bot-creation.ts";
+import { botExecutionRoute, botToolListEntry, leaderDelegationLimits } from "./delegation/bot-creation.ts";
 import { BotDaemonKeeper } from "./delegation/bot-daemon-keeper.ts";
 import type { BotDaemonLaunchResult } from "./delegation/bot-daemon-launch.ts";
 import type { BotDaemonStopResult } from "./delegation/bot-daemon-stop.ts";
@@ -86,7 +86,6 @@ import type {
 	SessionRootReplyWaitOptions,
 	SessionRootReplyWaitResult,
 } from "./delegation/session-root-mailbox.ts";
-import { readWorkerClaimSnapshotForAttempt } from "./delegation/session-worker-claim.ts";
 import { type TerminalRoute, type TerminalRouteOwner, TerminalRouting } from "./delegation/terminal-routing.ts";
 import type {
 	SessionRootWorkerAgentMessageOptions,
@@ -154,6 +153,7 @@ import { isOrchestrationThinkingLevel } from "./orchestration/thinking-level-gua
 import { ownerSteerWake } from "./pending-input-queue-controller.ts";
 import { PlanExecutor } from "./plan/plan-executor.ts";
 import type { PlanExecutorPort } from "./plan/plan-executor-port.ts";
+import { planSessionPorts } from "./plan/plan-session-ports.ts";
 import { ActAheadController } from "./proactivity/act-ahead-controller.ts";
 import type { CiFailureEvidenceReader } from "./proactivity/act-ahead-record.ts";
 import { collectInFlightWorkSnapshot } from "./proactivity/active-work-proactivity.ts";
@@ -170,7 +170,7 @@ import { RemoteHubController } from "./remote/hub-controller.ts";
 import { linkedLeaderPort } from "./remote/leader-placement.ts";
 import { PlacedJobTerminalAcks } from "./remote/placed-job-terminal-acks.ts";
 import { RemoteJobs } from "./remote/remote-jobs.ts";
-import { placedRoutineJobScope } from "./remote/routine-job-origin.ts";
+import { sessionJobPorts } from "./remote/session-job-ports.ts";
 import { LaneModelResolver } from "./research/lane-model-resolver.ts";
 import type { ModelFitnessReport } from "./research/model-fitness.ts";
 import { ModelFitnessController } from "./research/model-fitness-controller.ts";
@@ -179,10 +179,10 @@ import { awayMeteredRunReserved } from "./routines/away-metered-runs.ts";
 import { awayRunMetered } from "./routines/away-routine-admission.ts";
 import { AwayService } from "./routines/away-service.ts";
 import { readAwayCharges } from "./routines/away-spend-charges.ts";
+import { routineGithubInterests, routineHostEventFeed } from "./routines/routine-event-projection.ts";
 import type { RoutineScope } from "./routines/routine-holder.ts";
 import type { RoutineIntakeStatus } from "./routines/routine-intake.ts";
 import { RoutineRuntimeAssembly } from "./routines/routine-runtime-assembly.ts";
-import { routineGithubInterests, routineHostEventFeed } from "./routines/routine-scheduler-controller.ts";
 import type { RoutineToolFields, RoutineToolView } from "./routines/routine-tool.ts";
 import { SessionRoutines } from "./routines/session-routines.ts";
 import { joinShutdownOperations } from "./session-shutdown.ts";
@@ -322,6 +322,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			startWorkerDelegation: (request, signal) => this.startWorkerDelegation(request, signal),
 			leaderDelegationLimits: () => leaderDelegationLimits(deps.getSettingsManager().getLeaderSettings().maxDepth),
 			getWorkerAttemptResult: (attemptId) => this.getWorkerAttemptResult(attemptId),
+			getWorkerAttempt: (attemptId) => this._getWorkerLifecycle().getTaskRuntimeSnapshot().attempts[attemptId],
 			cancelWorkerAgent: (agentId, reasonCode, scope) => this.cancelWorkerAgent(agentId, reasonCode, scope),
 		});
 		this._botLifecycle = new BotLifecycleController(deps, this.botBindings, {
@@ -346,7 +347,10 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			tool: () => ({
 				...this._botLifecycle.botToolLifecycle(),
 				lead: (request) => this.getLeaders().delegate(request),
-				list: () => this.getBotTeamStore().listBots({ includeRetired: true }).map(botToolListEntry),
+				list: () =>
+					this.getBotTeamStore()
+						.listBots({ includeRetired: true })
+						.map((bot) => botToolListEntry(bot, this.botExecutionRoute(bot))),
 			}),
 			workers: () => this.listWorkerAgents(),
 			botOf: (runtime) => this.botOfRuntime(runtime)?.agentId,
@@ -546,6 +550,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				workerCeiling: () => workerCeilingOf(this.deps.standing, this.deps),
 				createBotMessageDirectory: (sender, attempt) =>
 					this._botLifecycle.createBotMessageDirectory(sender, attempt),
+				isGroupBotRuntime: (agentId) => this.botBindings.generationContext(agentId).teamId !== undefined,
 				// The worker's model decides the account the fleet's allowance term reads, not the foreground's.
 				fleetAllowance: subscriptionAllowancePort(() => this.deps.subscriptionAllowance),
 				taskWatches: this._routineAssembly.taskWatches(() => this._routines.current),
@@ -605,11 +610,11 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		});
 		this._workerReceipts = new WorkerReceiptDelivery({
 			...delivery,
+			timers: () => this.deps.getTimers().port("worker-notification"),
 			getSessionManager: () => this.deps.getSessionManager(),
 		});
 		this._parentWriteHolds = this._importParentWrites(lifecycle);
-		// A delegation's leader turns are its own input: the claim must stand before the outbox replays, and the controller
-		// adopts every open delegation the last process left once the replay is done.
+		// Claim leader turns before outbox replay. Adopt open delegations once replay finishes.
 		if (this.deps.standing.directsWorkers) this._composePlanExecutor(lifecycle);
 		const leaders = this.deps.standing.managesBots ? this._getLeaders() : undefined;
 		if (leaders) {
@@ -782,10 +787,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			);
 		});
 	};
-	/** Live lane registry — the real source for AutonomyStatusSnapshot.activeLaneCount. */
 	private readonly _laneTracker = new LaneTracker({ onChange: this._laneRecordsChanged });
 
-	/** Live lane records tracked by this process (running and terminal). */
 	getLaneRecords(live = false): LaneRecord[] {
 		this._hydrateManagedLanes();
 		if (live || !this._cachedLaneRecords) {
@@ -814,6 +817,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	getTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined {
 		return this._orchestrationCore.peek()?.lifecycle.getTaskRuntimeSnapshot();
 	}
+
+	readonly hasActivePlanOperation = (planId: string, nodeId: string): boolean =>
+		this._planExecutor?.hasActiveOperation(planId, nodeId) ?? false;
 
 	getHostEventSubjects() {
 		return this._workerLifecycle?.ledger.runtime.hostEvents.subscribedSubjects() ?? [];
@@ -996,15 +1002,14 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._runTeardownStep("stop acting ahead", () => {
 			actAheadShutdown = this._actAhead?.close() ?? Promise.resolve();
 		});
-		let awayServiceShutdown = Promise.resolve();
-		this._runTeardownStep("stop the always-on install", () => {
-			awayServiceShutdown = this._awayService?.close() ?? Promise.resolve();
-		});
 		this._runTeardownStep("stop reading the bots' replies", () => this._rootBots.replies.close());
 		let botSessionsShutdown = Promise.resolve();
 		this._runTeardownStep("leave the bot sessions' host", () => {
 			botSessionsShutdown = this._botHost.detach();
 		});
+		// The last bot handoff can start an opted-in always-on install; close its manager only after that handoff.
+		const closeAwayService = () => this._awayService?.closeAfterHandoff() ?? Promise.resolve();
+		const awayServiceShutdown = botSessionsShutdown.then(closeAwayService, closeAwayService);
 		const unsubscribeAwayChannelSettings = this._unsubscribeAwayChannelSettings;
 		this._unsubscribeAwayChannelSettings = undefined;
 		this._runTeardownStep("unsubscribe away channel settings", () => unsubscribeAwayChannelSettings?.());
@@ -1101,9 +1106,16 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._proactivity.getLastSkipReason();
 	}
 
-	shouldSkipPendingTurnInput(input: PersistedParentInput): boolean {
-		return this._proactivity.shouldSkipPendingTurnInput(input);
-	}
+	readonly parentInputPolicy = {
+		shouldSkipPendingTurnInput: (input: PersistedParentInput) =>
+			this._routines.current?.shouldSkipPrompt(input.entryId) || this._proactivity.shouldSkipPendingTurnInput(input),
+		withScheduledPromptBinding: (action: () => void) => {
+			const runtime = this._routines.current;
+			if (!runtime) throw new Error("Scheduled prompt routine state is unavailable.");
+			runtime.withPromptBinding(action);
+		},
+		scheduledPromptTimers: () => this.deps.getTimers().port("routines"),
+	};
 
 	/** The proactive topics the owner's replies set aside, each with when it ends; read-only. */
 	getProactivityFeedbackState(): ProactivityFeedbackView {
@@ -1670,6 +1682,11 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	private readonly _orchestrationStoreDir = () =>
 		orchestrationEventStoreDir(this.deps.getOrchestrationHome(), this.deps.getSessionId());
 
+	/** The route a direct message to this bot takes in this session, before model and admission checks. */
+	botExecutionRoute(bot: PersistentBotRecord) {
+		return botExecutionRoute(bot, (record) => this._botHost.delivery.runsAsSession(record));
+	}
+
 	/** The bot roster (see `BotRoster`): projected once, served until an input reports a change. */
 	listPersistentBots(defaultModelRef = this.getRootModelLabel(), teamId?: string): PersistentBotView[] {
 		return this._botRoster.list(defaultModelRef, teamId);
@@ -1744,11 +1761,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return m ? `${m.provider}/${m.id}` : "no-model";
 	}
 
-	/**
-	 * Store changes and lane changes: an open bot chat follows both, so it refreshes when a bot starts, finishes, fails or
-	 * takes a turn. A lane change names only the agents whose record differs from the last one this subscription saw, so an
-	 * event for another agent wakes nobody.
-	 */
+	/** Open chats follow store and lane changes. Only the agents with changed records wake their subscribers. */
 	subscribeBotTeamUpdates(listener: (change: BotTeamChange) => void): () => void {
 		return subscribeBotTeamUpdates(
 			{
@@ -1770,6 +1783,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this.getBotTeamStore().getTeam(teamId);
 	}
 
+	createPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
+		return this._botLifecycle.createPersistentBot(input);
+	}
 	upsertPersistentBot(rawInput: UpsertPersistentBotInput): PersistentBotRecord {
 		return this._botLifecycle.upsertPersistentBot(rawInput);
 	}
@@ -1783,22 +1799,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				agentDir: this.deps.getAgentDir(),
 				getStore: () => this.getBotTeamStore(),
 				timers: this.deps.getTimers().port("orchestration"),
-				jobs: {
-					session: this,
-					placementOnly: !this.deps.standing.ownsProcessSingletons || !!this.deps.hostedChannels,
-					routineJobScope: (receipt) => placedRoutineJobScope(this.deps.getSessionManager(), receipt),
-					sessionId: () => this.deps.getSessionId(),
-					cwd: () => this.deps.getCwd(),
-					models: () => this.deps.getModelRegistry().getAvailable(),
-					// The billing kind every dollar ceiling reads (`isMeteredSpend`), not the credential's OAuth form alone.
-					usesSubscription: (model) => !isMeteredSpend(model, this.deps.getModelRegistry()),
-					isMeteredAttempt: (id) => {
-						const attempt = this.getTaskRuntimeSnapshot()?.attempts[id];
-						return attempt && !attempt.runningModel ? this._workers?.attemptIsMetered(attempt) : undefined;
-					},
-					// A job another process ended is settled here too: each session holds its own worker terminals.
-					onJobsChanged: () => this._placedJobAcks.acknowledge(),
-				},
+				jobs: sessionJobPorts(this.deps, this, (attempt) => this._workers?.attemptIsMetered(attempt) ?? true),
 			});
 			this._remoteHub.subscribe(() => this._botRoster.invalidate());
 		}
@@ -1851,43 +1852,22 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._planExecutor;
 	}
 
-	/**
-	 * Composes the plan executor over the worker runtime. Its terminal claim stands before the outbox replays (plan-step
-	 * terminals are its input); its start tells the owner of each lost plan, and its first drain recovers every open one. */
+	/** Claim plan-step terminals before outbox replay. The initial drain recovers open plans. */
 	private _composePlanExecutor(lifecycle: WorkerLifecycle): void {
 		if (this._planExecutor) return;
 		const executor = new PlanExecutor({
-			runtime: () => lifecycle.ledger.runtime,
+			...planSessionPorts(this.deps, lifecycle),
 			subscribeStore: (listener) => this._orchestrationCore.subscribeWork(listener),
 			namedBot: this._planBots.namedBot,
 			fleet: this.workerFleet,
 			workerWrites: () => ({ ceiling: workerCeilingOf(this.deps.standing, this.deps), cwd: this.deps.getCwd() }),
-			engine: () => this.deps.systemOne.semanticDecisionEngine(),
-			goal: () => this.deps.getGoalStateSnapshot(),
-			sessionId: () => this.deps.getSessionId(),
-			orchestrationHome: () => this.deps.getOrchestrationHome(),
-			rootEntries: () => this.deps.getSessionManager().getBranch(),
-			// The claim an attempt holds: its outbox write while it is pending, else the transcript's saved claim.
-			workerClaim: (taskId, attemptId) =>
-				readWorkerClaimSnapshotForAttempt(
-					this.deps.getSessionManager().getBranch(),
-					lifecycle.ledger.runtime.getSnapshot().attempts[attemptId]?.parentWrites,
-					taskId,
-					attemptId,
-				)?.claim,
-			captureOrigin: () => captureWorkerReceiptOrigin(this.deps.getSessionManager()),
-			deliver: (delivery, signal) => this.deps.deliverParentInput(delivery, { signal }),
 			isDelivered: this.hasDelivered,
-			acknowledge: (notificationIds) => lifecycle.markNotificationsDelivered(notificationIds),
 			retireWorker: (agentId) => void this.retireWorkerAgent(agentId),
 			planChanged: () => {
 				for (const listener of this._planChangeListeners) listener();
 				this._goalAutoContinue.wakePlanWait();
 			},
-			observeNotice: (read) => this.deps.observeHarnessNotice?.("plan-lost", read),
-			timers: () => this.deps.getTimers().port("orchestration"),
 			lanes: () => this._worktreeLaneHostDeps(),
-			landGate: () => this.deps.getSettingsManager().getWorktreeSyncSettings(),
 		});
 		this._planExecutor = executor;
 		this._planRouteOff = this.registerTerminalRoute("plan_executor", (record) => executor.ownsTask(record.laneId));
@@ -1921,10 +1901,15 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	leaderDelegations(): DelegationRecord[] {
 		if (this._leaders) return this._leaders.snapshot();
 		if (!this.deps.standing.managesBots) return [];
-		const snapshot =
-			this.getTaskRuntimeSnapshot() ??
-			(this._hasWorkerState() ? readTaskRuntimeProjection(this._orchestrationCore.store) : undefined);
+		const snapshot = this.getStoredTaskRuntimeSnapshot();
 		return snapshot ? readDelegations(snapshot) : [];
+	}
+
+	getStoredTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined {
+		return (
+			this.getTaskRuntimeSnapshot() ??
+			(this._hasWorkerState() ? readTaskRuntimeProjection(this._orchestrationCore.store) : undefined)
+		);
 	}
 
 	/** Leaders panel rows, cached across orchestration commits and bot-store changes without building worker runtime. */
@@ -2035,7 +2020,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this.botChat.readTeamChatMessages(teamId);
 	}
 
-	subscribeOrchestrationStore(listener: () => void): () => void {
+	subscribeOrchestrationStore(listener: (event: OrchestrationEvent) => void): () => void {
 		return this._orchestrationCore.store.subscribe(listener);
 	}
 

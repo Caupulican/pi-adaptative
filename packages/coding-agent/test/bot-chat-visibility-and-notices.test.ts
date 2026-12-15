@@ -28,6 +28,7 @@ import {
 	readBotNotices,
 } from "../src/core/bots/bot-notices.ts";
 import { BotChatTranscript } from "../src/core/delegation/bot-chat-transcript.ts";
+import { teamIncarnation } from "../src/core/delegation/bot-group-room.ts";
 import { BotOperatorDispatch } from "../src/core/delegation/bot-operator-dispatch.ts";
 import {
 	botNoticeUnread,
@@ -36,7 +37,7 @@ import {
 	syntheticBotReplyId,
 } from "../src/core/delegation/bot-team-routine-helpers.ts";
 import { createForegroundTranscriptWrites } from "../src/core/delegation/foreground-parent-writes.ts";
-import { PersistentBotTeamStore, teamIncarnation } from "../src/core/delegation/persistent-bot-team-store.ts";
+import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { WorkerTerminalReport } from "../src/core/delegation/worker-terminal-report.ts";
 import { WorkerTranscriptProviderHistory } from "../src/core/delegation/worker-transcript-provider-history.ts";
 import {
@@ -158,7 +159,6 @@ describe("resolveBotLead and routeBotNotice", () => {
 		store.upsertBot({ agentId: "lead-alpha", leader: true });
 		store.upsertBot({ agentId: "lead-beta", leader: true });
 		store.upsertBot({ agentId: "lead-retired", leader: true });
-		store.retireBot("lead-retired");
 		store.upsertBot({ agentId: "worker-direct", createdBy: "lead-alpha" });
 		store.upsertBot({ agentId: "worker-team" });
 		store.upsertBot({ agentId: "worker-ambiguous" });
@@ -171,6 +171,7 @@ describe("resolveBotLead and routeBotNotice", () => {
 		store.upsertTeam({ teamId: "team-two", memberAgentIds: ["lead-beta", "worker-ambiguous"] });
 		store.upsertTeam({ teamId: "team-three", memberAgentIds: ["lead-alpha", "worker-ambiguous"] });
 		store.upsertTeam({ teamId: "team-retired", memberAgentIds: ["lead-retired", "worker-solo"] });
+		store.retireBot("lead-retired");
 
 		expect(resolveBotLead(store, "worker-direct")?.agentId).toBe("lead-alpha");
 		expect(resolveBotLead(store, "worker-team")?.agentId).toBe("lead-alpha");
@@ -1132,8 +1133,9 @@ describe("shouldDisplayCustomMessageInChat and ActivityLane root scoping", () =>
 describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController", () => {
 	it("keeps room chat and memory in the current generation, with legacy messages visible only to the owner", () => {
 		const { store } = createTempStore();
-		store.upsertBot({ agentId: "member", remote: true });
+		store.upsertBot({ agentId: "member" });
 		const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
+		store.upsertBot({ agentId: "member", remote: true });
 		const incarnation = teamIncarnation(team);
 		const current = store.appendScopedTeamMessage(
 			{
@@ -1180,7 +1182,8 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 		expect(memory.promptBlock).not.toMatch(/Replaced|Legacy/);
 		store.deleteTeam("room");
 		expect(transcript.readTeamChatMessages("room")).toEqual([]);
-		store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
+		store.upsertBot({ agentId: "replacement" });
+		store.upsertTeam({ teamId: "room", memberAgentIds: ["replacement"] });
 		expect(() => store.composeBotUnifiedMemoryContext("member", "room", incarnation)).toThrow(/generation/);
 	});
 
@@ -1213,6 +1216,7 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 
 	it("publishes due group messages and their queue markers once per daemon tick", () => {
 		const { store } = createTempStore();
+		store.upsertBot({ agentId: "member" });
 		const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
 		const nowMs = Date.now();
 		const at = nowMs + 60_000;

@@ -816,10 +816,12 @@ export class BotOwedWork {
 	 */
 	owedCount(goalsContinue: boolean): number {
 		const { ports } = this;
+		const bots = ports.store().listBots();
+		if (bots.length === 0) return 0;
 		this.rootHosts ??= new BotRootHostReader(ports.agentDir(), (message) => ports.warn(message));
 		const places = this.rootHosts.places();
 		let count = 0;
-		for (const { agentId } of ports.store().listBots())
+		for (const { agentId } of bots)
 			try {
 				if (this.owesDaemon(agentId, places, goalsContinue)) count++;
 			} catch (error) {

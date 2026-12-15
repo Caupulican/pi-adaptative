@@ -1,5 +1,5 @@
 /**
- * Calendar schedules: a five-field cron rule evaluated in one IANA time zone.
+ * Calendar schedules: a five-field cron rule or daily window in one IANA time zone.
  *
  * Pure. Wall-clock iteration runs on UTC day numbers; only matching
  * slots consult the zone through Intl. Every wall slot maps to at most one instant and the
@@ -9,6 +9,7 @@
  */
 
 import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
+import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 
 const SECOND_MS = 1_000;
 const MINUTE_MS = 60_000;
@@ -33,8 +34,37 @@ export const CALENDAR_SEARCH_HORIZON_DAYS = 146_097 + 1;
 export const MAX_CALENDAR_MISSED_COUNT = 1_000;
 
 export interface CalendarRule {
-	readonly cron: string;
+	readonly cron?: string;
+	readonly dailyWindow?: DailyWindow;
 	readonly timeZone: string;
+}
+
+export interface DailyWindow {
+	readonly start: string;
+	readonly end: string;
+	readonly everyMinutes: number;
+}
+
+function wallMinute(value: unknown): number | undefined {
+	if (typeof value !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(value)) return undefined;
+	return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
+}
+
+export function canonicalDailyWindow(value: unknown): DailyWindow {
+	if (!isPlainRecord(value) || Object.keys(value).some((key) => !["start", "end", "everyMinutes"].includes(key)))
+		throw new TypeError("Daily window must contain only start, end and everyMinutes.");
+	const start = wallMinute(value.start);
+	const end = wallMinute(value.end);
+	if (start === undefined || end === undefined || start === end)
+		throw new TypeError("Daily window requires distinct local HH:MM start and end times.");
+	if (
+		typeof value.everyMinutes !== "number" ||
+		!Number.isSafeInteger(value.everyMinutes) ||
+		value.everyMinutes < 1 ||
+		value.everyMinutes > 1440
+	)
+		throw new TypeError("Daily window interval must be whole minutes from 1 to 1440.");
+	return { start: value.start as string, end: value.end as string, everyMinutes: value.everyMinutes };
 }
 
 interface CompiledCron {
@@ -47,6 +77,58 @@ interface CompiledCron {
 	// too. Only when neither starts with `*` does a day match either field (`0 0 1-31/2 * 1`: odd days or Mondays);
 	// otherwise both must match (`0 0 */2 * 1`: odd days that are Mondays).
 	readonly eitherDay: boolean;
+}
+
+type CompiledSchedule = { readonly cron: CompiledCron } | { readonly minutesOfDay: readonly number[] };
+
+function compileSchedule(rule: CalendarRule): CompiledSchedule {
+	if ((rule.cron === undefined) === (rule.dailyWindow === undefined))
+		throw new TypeError("Calendar rule requires exactly one of cron or dailyWindow.");
+	if (rule.cron !== undefined) return { cron: compileCron(rule.cron) };
+	const window = canonicalDailyWindow(rule.dailyWindow);
+	const start = wallMinute(window.start)!;
+	const duration = (wallMinute(window.end)! - start + 1440) % 1440;
+	const minutesOfDay: number[] = [];
+	for (let offset = 0; offset < duration; offset += window.everyMinutes) minutesOfDay.push((start + offset) % 1440);
+	minutesOfDay.sort((a, b) => a - b);
+	return { minutesOfDay };
+}
+
+/** Shortest wall-clock interval on a matching day, including the transition back to the first daily slot. */
+export function calendarClockSpacingMs(rule: CalendarRule): number {
+	const compiled = compileSchedule(rule);
+	const minutes =
+		"cron" in compiled
+			? compiled.cron.hours.flatMap((hour) => compiled.cron.minutes.map((minute) => hour * 60 + minute))
+			: compiled.minutesOfDay;
+	let previous = minutes.at(-1)! - 1440;
+	let shortest = 1440;
+	for (const minute of minutes) {
+		shortest = Math.min(shortest, minute - previous);
+		previous = minute;
+	}
+	return shortest * MINUTE_MS;
+}
+
+/** End of the local window containing this instant, using the calendar's wall-time DST policy. */
+export function dailyWindowEndAt(window: DailyWindow, timeZone: string, scheduledAt: number): number | undefined {
+	try {
+		const valid = canonicalDailyWindow(window);
+		if (!Number.isFinite(scheduledAt) || Math.abs(scheduledAt) > MAX_DATE_EPOCH_MS - 2 * DAY_MS) return undefined;
+		const zone = zoneFormat(timeZone);
+		const start = wallMinute(valid.start)!;
+		const duration = (wallMinute(valid.end)! - start + 1440) % 1440;
+		const day = Math.floor(localWall(zone, scheduledAt) / DAY_MS);
+		for (const startDay of [day, day - 1]) {
+			const startWall = startDay * DAY_MS + start * MINUTE_MS;
+			const from = wallInstant(zone, startWall);
+			const end = wallInstant(zone, startWall + duration * MINUTE_MS);
+			if (from !== undefined && end !== undefined && scheduledAt >= from && scheduledAt < end) return end;
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
 }
 
 const compiledRules = new Map<string, CompiledCron>();
@@ -99,7 +181,7 @@ export function hostTimeZone(): string {
 
 /** First slot strictly after `afterMs` within the search horizon. */
 export function nextCalendarSlotAfter(rule: CalendarRule, afterMs: number): number | undefined {
-	const cron = compileCron(rule.cron);
+	const cron = compileSchedule(rule);
 	const zone = zoneFormat(rule.timeZone);
 	for (const wall of wallSlots(cron, localWall(zone, afterMs) - OVERLAP_MARGIN_MS, 1, CALENDAR_SEARCH_HORIZON_DAYS)) {
 		const instant = wallInstant(zone, wall);
@@ -113,7 +195,7 @@ export function nextCalendarSlotAfter(rule: CalendarRule, afterMs: number): numb
  * bounds the backward walk and is returned when current zone rules place no later slot.
  */
 export function latestCalendarSlotAtOrBefore(rule: CalendarRule, atMs: number, knownSlot: number): number {
-	const cron = compileCron(rule.cron);
+	const cron = compileSchedule(rule);
 	const zone = zoneFormat(rule.timeZone);
 	const days = Math.ceil((atMs - knownSlot) / DAY_MS) + 2;
 	for (const wall of wallSlots(cron, localWall(zone, atMs) + OVERLAP_MARGIN_MS, -1, days)) {
@@ -126,7 +208,7 @@ export function latestCalendarSlotAtOrBefore(rule: CalendarRule, atMs: number, k
 /** Distinct slots in `[fromMs, toMs)`, saturating at `cap`. */
 export function countCalendarSlots(rule: CalendarRule, fromMs: number, toMs: number, cap: number): number {
 	if (toMs <= fromMs || cap <= 0) return 0;
-	const cron = compileCron(rule.cron);
+	const cron = compileSchedule(rule);
 	const zone = zoneFormat(rule.timeZone);
 	const firstWall = localWall(zone, fromMs) - OVERLAP_MARGIN_MS;
 	const lastWall = localWall(zone, toMs) + OVERLAP_MARGIN_MS;
@@ -252,12 +334,25 @@ function wallInstant(zone: Intl.DateTimeFormat, wall: number): number | undefine
 }
 
 /** Matching wall slots from `fromWall`, ascending (1) or descending (-1), across `days` local days. */
-function* wallSlots(cron: CompiledCron, fromWall: number, direction: 1 | -1, days: number): Generator<number> {
+function* wallSlots(schedule: CompiledSchedule, fromWall: number, direction: 1 | -1, days: number): Generator<number> {
 	const firstDay = Math.floor(fromWall / DAY_MS);
 	for (let step = 0; step <= days; step++) {
 		const day = firstDay + direction * step;
 		const dayStart = day * DAY_MS;
 		if (dayStart < -MAX_DATE_EPOCH_MS + 2 * DAY_MS || dayStart > MAX_DATE_EPOCH_MS - 2 * DAY_MS) return;
+		if ("minutesOfDay" in schedule) {
+			const slots = schedule.minutesOfDay;
+			for (
+				let index = direction === 1 ? 0 : slots.length - 1;
+				index >= 0 && index < slots.length;
+				index += direction
+			) {
+				const wall = dayStart + slots[index]! * MINUTE_MS;
+				if (direction === 1 ? wall >= fromWall : wall <= fromWall) yield wall;
+			}
+			continue;
+		}
+		const cron = schedule.cron;
 		if (!dayMatches(cron, day)) continue;
 		const hours = direction === 1 ? cron.hours : [...cron.hours].reverse();
 		const minutes = direction === 1 ? cron.minutes : [...cron.minutes].reverse();

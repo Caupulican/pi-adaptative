@@ -12,10 +12,13 @@ export interface WorkerReceiptOrigin extends WorkerReceiptAnchor {
 	readonly leafId: string;
 }
 
-const admissions = new WeakMap<WorkerReceiptOrigin, () => void>();
+/** Only the final enqueue fence receives an identity. Earlier lineage checks are observation-only. */
+export type WorkerReceiptAdmission = (enqueue?: { readonly taskId: string; readonly attemptId: string }) => void;
+
+const admissions = new WeakMap<WorkerReceiptOrigin, WorkerReceiptAdmission>();
 
 /** Live admission fences are deliberately absent from serialized and recovered origins. */
-export function retainWorkerReceiptAdmission(origin: WorkerReceiptOrigin, assertCurrent: () => void): void {
+export function retainWorkerReceiptAdmission(origin: WorkerReceiptOrigin, assertCurrent: WorkerReceiptAdmission): void {
 	admissions.set(origin, assertCurrent);
 }
 
@@ -28,8 +31,11 @@ export function inheritWorkerReceiptAdmission(
 	if (guard) admissions.set(target, guard);
 }
 
-export function assertWorkerReceiptAdmission(origin: WorkerReceiptOrigin | undefined): void {
-	if (origin) admissions.get(origin)?.();
+export function assertWorkerReceiptAdmission(
+	origin: WorkerReceiptOrigin | undefined,
+	enqueue?: Parameters<WorkerReceiptAdmission>[0],
+): void {
+	if (origin) admissions.get(origin)?.(enqueue);
 }
 
 const ORIGIN_KEYS = new Set(["sessionId", "sessionFile", "leafId"]);

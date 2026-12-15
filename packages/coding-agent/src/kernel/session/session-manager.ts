@@ -52,15 +52,11 @@ import {
 	type ParentInputWake,
 	type ParentNoteSelection,
 	type PersistedParentInput,
-	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	parentCompactionInputs,
 	parentEntryAdmitted,
 	parentInputMetadataOfMessage,
 	parentNoteMarker,
-	parentWakeContent,
 	parentWakeInput,
-	parentWakeMarker,
-	parentWakeRequestWindow,
 	parentWakeSettlementEntries,
 } from "./parent-input-ledger.ts";
 import {
@@ -68,6 +64,13 @@ import {
 	ParentInputReceipts,
 	type ParentInputSessionView,
 } from "./parent-input-session-indexes.ts";
+import { parentInputSelected } from "./parent-input-skip.ts";
+import {
+	activeParentWake,
+	assertParentWakeVisible,
+	parentInputWakeManifest,
+	selectParentInputBatch,
+} from "./parent-input-wake.ts";
 import {
 	type AdjacentMutationReplacement,
 	finishSessionAppend,
@@ -383,9 +386,7 @@ export class SessionManager {
 	private parentInputCache:
 		| { byId: Map<string, SessionEntry>; leafId: string | null; index: ParentInputIndex }
 		| undefined;
-	private activeParentWake:
-		| { wakeId: string; assertCurrent: () => void; window: ReturnType<typeof parentWakeRequestWindow> }
-		| undefined;
+	private activeParentWake: ReturnType<typeof activeParentWake> | undefined;
 	private parentNoteAdmission:
 		| {
 				epoch: number;
@@ -1983,18 +1984,22 @@ export class SessionManager {
 			this.getPendingParentInputs(options?.allowUnopenedTurn ? undefined : "next-owner-turn").find(
 				(input) => input.metadata.deliveryId === deliveryId,
 			);
-		const selected = () =>
-			[
+		const selected = (input: PersistedParentInput) =>
+			parentInputSelected(
+				input,
 				this.plannedParentNotes,
-				...[...(this.parentNoteAdmission?.owners.values() ?? [])].map((owner) => owner.selection),
-			].some((selection) => selection?.inputs.some((input) => input.deliveryId === deliveryId)) ||
-			this._parentInputIndex().bound(deliveryId) ||
-			(this.getParentInputWake()?.inputs.some((input) => input.deliveryId === deliveryId) ?? false);
+				this.parentNoteAdmission?.owners.values() ?? [],
+				this.getParentInputWake(),
+				this.getEntry(input.entryId),
+				reason,
+				this._parentInputIndex().bound(deliveryId),
+				!!options?.allowUnopenedTurn && !this.activeParentWake,
+			);
 		const input = held();
-		if (!input || selected()) return false;
+		if (!input || selected(input)) return false;
 		return this._withParentInputMutation(input.metadata.origin, () => {
 			const current = held();
-			if (!current || selected()) return false;
+			if (!current || selected(current)) return false;
 			const id = this.appendCustomEntry(PARENT_INPUT_SKIPPED_CUSTOM_TYPE, {
 				version: 1,
 				deliveryId,
@@ -2006,28 +2011,18 @@ export class SessionManager {
 			return true;
 		});
 	}
-
 	/** Indexed canonical source for both live ingestion and the same proof used by historical imports. */
 	getParentInputConsumptionSource(): ParentInputConsumptionSource {
 		return this.parentEvidence.source();
 	}
-
 	private _pendingParentBatch(mode: ParentInputMode): readonly PersistedParentInput[] {
-		const selected: PersistedParentInput[] = [];
-		let chars = 0;
-		for (const input of this.getPendingParentInputs(mode)) {
-			const entry = this.getEntry(input.entryId);
-			if (entry?.type !== "custom_message" || typeof entry.content !== "string")
-				throw new Error("Parent input requires canonical text.");
-			if (selected.length > 0 && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) break;
-			if (selected.length >= MAX_PARENT_WAKE_INPUTS || chars + entry.content.length > MAX_PARENT_WAKE_CHARS) break;
-			chars += entry.content.length;
-			selected.push(input);
-			if (entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) break;
-		}
-		return selected;
+		return selectParentInputBatch(
+			this.getPendingParentInputs(mode),
+			(id) => this.getEntry(id),
+			MAX_PARENT_WAKE_INPUTS,
+			MAX_PARENT_WAKE_CHARS,
+		);
 	}
-
 	/** Only authenticated owner submission/handoff owners call this with their actual foreground epoch. */
 	authorizeParentNoteOwner(inputId: string, epoch: number): void {
 		if (!isParentNoteOwnerId(inputId) || !Number.isSafeInteger(epoch) || epoch < 1)
@@ -2178,7 +2173,6 @@ export class SessionManager {
 	getParentInputWake(): ParentInputWake | undefined {
 		return this._parentInputIndex().openWake();
 	}
-
 	/** Only the exact currently admitted detached manifest may expose its pending inputs. */
 	getActiveParentInputWake(): ParentInputWake | undefined {
 		const active = this.activeParentWake;
@@ -2188,11 +2182,9 @@ export class SessionManager {
 		if (wake?.wakeId !== active.wakeId) throw new Error("Active parent wake no longer matches its manifest.");
 		return { ...wake, window: active.window };
 	}
-
 	getActiveParentInputIds(): ReadonlySet<string> {
 		return new Set(this.getActiveParentInputWake()?.inputs.map((input) => input.deliveryId));
 	}
-
 	private _appendParentMessage(message: CustomMessage<unknown>): SessionAppendReceipt {
 		let receipt: SessionAppendReceipt | undefined;
 		try {
@@ -2210,7 +2202,6 @@ export class SessionManager {
 			throw new Error("Parent input did not reach physical session storage.");
 		return receipt;
 	}
-
 	/** The physical parent-input boundary; lookup and append share the canonical transcript lock. */
 	appendParentInput(message: CustomMessage<unknown>, withAppend?: ParentInputAppendGuard): ParentInputAppendReceipt {
 		this.assertMutationReady();
@@ -2254,7 +2245,6 @@ export class SessionManager {
 			return true;
 		});
 	}
-
 	/** One durable detached batch, reused after restart until its exact provider answer settles it. */
 	beginParentInputWake(): ParentInputWake | undefined {
 		this.assertMutationReady();
@@ -2265,45 +2255,54 @@ export class SessionManager {
 		return this._withParentInputMutation(pending[0]!.metadata.origin, () => {
 			const inputs = pending.map(parentWakeInput);
 			const wakeId = sha256Json(inputs);
-			const details = { version: 2, wakeId, inputs, detached: true };
+			const { details, content } = parentInputWakeManifest(wakeId, inputs, this.getEntry(inputs[0]!.entryId));
 			const now = new Date().toISOString();
-			this._appendParentMessage(
-				createCustomMessage(PARENT_INPUT_WAKE_CUSTOM_TYPE, parentWakeContent(wakeId, inputs), false, details, now),
-			);
+			this._appendParentMessage(createCustomMessage(PARENT_INPUT_WAKE_CUSTOM_TYPE, content, false, details, now));
 			return this.getParentInputWake()!;
 		});
 	}
-
-	activateParentInputWake(wakeId: string): () => void {
+	activateParentInputWake(
+		wakeId: string,
+		assertBeforeFirstBinding?: () => void,
+		withFirstBinding?: (bind: () => void) => void,
+	): () => void {
 		const wake = this.getParentInputWake();
 		if (this.activeParentWake || wake?.wakeId !== wakeId)
 			throw new Error("Parent wake is not available for execution.");
-		const active = {
-			wakeId,
-			assertCurrent: this.captureBranchContext(),
-			window: parentWakeRequestWindow(this.getBranch(), wake),
-		};
+		const active = activeParentWake(
+			wake,
+			this.getBranch(),
+			this.captureBranchContext(),
+			(id) => this._parentInputIndex().bound(id),
+			assertBeforeFirstBinding,
+			withFirstBinding,
+		);
 		this.activeParentWake = active;
 		return () => {
 			if (this.activeParentWake === active) this.activeParentWake = undefined;
 		};
 	}
-
 	/** Called at the actual provider boundary, after request_snapshot and before transport. */
 	recordParentInputWakeRequest(requestId: string, messages: readonly Message[]): void {
 		this.assertMutationReady();
 		const wake = this.getActiveParentInputWake();
 		if (!wake) return;
-		const contents = wake.inputs.map((input) => {
-			const entry = this.getEntry(input.entryId);
-			if (entry?.type !== "custom_message" || typeof entry.content !== "string")
-				throw new Error("An exact selected parent input is absent from the actual provider request.");
-			return entry.content;
-		});
-		assertParentInputVisible(messages, parentWakeMarker(wake.wakeId), contents);
-		const data = { version: 1, wakeId: wake.wakeId, requestId };
-		const id = this.appendCustomEntry(PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE, data);
-		if (!this.isEntryDurableForSession(id)) throw new Error("Parent wake request binding was not persisted.");
+		assertParentWakeVisible(wake, messages, (id) => this.getEntry(id));
+		const append = () => {
+			const data = { version: 1, wakeId: wake.wakeId, requestId };
+			const id = this.appendCustomEntry(PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE, data);
+			if (!this.isEntryDurableForSession(id)) throw new Error("Parent wake request binding was not persisted.");
+		};
+		const active = this.activeParentWake;
+		if (active?.withFirstBinding && !wake.inputs.some((input) => this._parentInputIndex().bound(input.deliveryId))) {
+			const origin = this._parentInputIndex().find(wake.inputs[0]!.deliveryId)!.metadata.origin;
+			this._withParentInputMutation(origin, () =>
+				active.withFirstBinding!(() => {
+					this.getActiveParentInputWake();
+					append();
+				}),
+			);
+		} else append();
 	}
 
 	settleParentInputWake(wakeId: string): void {

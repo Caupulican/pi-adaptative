@@ -77,6 +77,11 @@ interface TreeBudgetState {
 	waiters: ProviderBudgetWaiter[];
 }
 
+/** Priced pools bound metered dollars; older unsplit reports retain their conservative total. */
+function budgetCost(state: TreeBudgetState, usage: AttemptUsageSnapshot): number {
+	return state.pricesRequests ? (usage.meteredCostUsd ?? usage.costUsd) : usage.costUsd;
+}
+
 interface ProviderBudgetWaiter {
 	attemptId: string;
 	requestedMaxTokens: number;
@@ -295,7 +300,7 @@ export class WorkerTreeBudgetCoordinator {
 		const state = this.trees.get(treeKey);
 		if (!state || state.budget.maxCostUsd === undefined) throw new Error("Cost budget is unavailable.");
 		let spent = 0;
-		for (const usage of state.attempts.values()) spent += usage.costUsd;
+		for (const usage of state.attempts.values()) spent += budgetCost(state, usage);
 		const unspentUsd = Math.max(0, state.budget.maxCostUsd - spent);
 		return { unspentUsd, availableUsd: Math.max(0, unspentUsd - this.reservedCostUsd(state, reservationId)) };
 	}
@@ -380,7 +385,7 @@ export class WorkerTreeBudgetCoordinator {
 			// counted once, either as spend or as a reserved ceiling.
 			reservation.reservedUsd = Math.max(
 				0,
-				reservation.reservedUsd - Math.max(0, merged.costUsd - previous.costUsd),
+				reservation.reservedUsd - Math.max(0, budgetCost(state, merged) - budgetCost(state, previous)),
 			);
 		}
 		// Shrinking a reservation to match actual (rather than speculatively requested) usage frees the tree token
@@ -509,7 +514,7 @@ export class WorkerTreeBudgetCoordinator {
 				reasons.unpriced,
 				`The cost bound ${token} cannot be enforced for ${request.model.provider}/${request.model.id}: the model has no declared price. A cost bound needs a priced model.`,
 			);
-		const spentUsd = [...state.attempts.values()].reduce((total, usage) => total + usage.costUsd, 0);
+		const spentUsd = [...state.attempts.values()].reduce((total, usage) => total + budgetCost(state, usage), 0);
 		const remainingUsd = Math.max(0, maxCostUsd - spentUsd - this.reservedCostUsd(state));
 		const inputTokens = estimateProviderRequestTokens(request.context, request.model);
 		const cost = resolveModelCost(request.model, inputTokens);
@@ -569,7 +574,7 @@ export class WorkerTreeBudgetCoordinator {
 		}
 		if (
 			state.budget.maxCostUsd !== undefined &&
-			usages.reduce((total, usage) => total + usage.costUsd, 0) >= state.budget.maxCostUsd
+			usages.reduce((total, usage) => total + budgetCost(state, usage), 0) >= state.budget.maxCostUsd
 		) {
 			throw new WorkerTreeBudgetExceededError("maxCostUsd", subject);
 		}

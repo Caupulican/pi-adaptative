@@ -19,10 +19,12 @@ import {
 } from "../../../core/foreground-terminal-handoff-controller.ts";
 import { harnessNoticeHeadline } from "../../../core/harness-notice.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { isRoutineId } from "../../../core/routines/routine-contract.ts";
 import { describeWatchFired, parseWatchFiredLine } from "../../../core/routines/watch-contract.ts";
 import { isPlainRecord } from "../../../core/util/value-guards.ts";
 import { describeGithubWatchResult, parseGithubWatchWake } from "../../../core/watches/github-watch-source.ts";
 import type { CustomMessage } from "../../../kernel/index.ts";
+import { ROUTINE_SESSION_PROMPT_TYPE } from "../../../kernel/session/parent-input-custom-types.ts";
 import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.ts";
 import { getMarkdownTheme, theme } from "../../../presentation/theme-model.ts";
 import { beginNotice, noticeMarkdown } from "./expandable-markdown-message.ts";
@@ -252,7 +254,7 @@ function boundedIds(ids: readonly string[], totalCount: number): string {
 
 interface BackgroundActivitySummary {
 	text: string;
-	status: "success" | "warning" | "error";
+	status: "success" | "warning" | "error" | "muted";
 }
 
 class BackgroundActivitySummaryComponent implements Component {
@@ -384,6 +386,11 @@ function formatRoutineActivitySummary(message: CustomMessage<unknown>): Backgrou
 	const details = "parentInput" in raw && isPlainRecord(raw.originalDetails) ? raw.originalDetails : raw;
 	const routineId = typeof details.routineId === "string" ? details.routineId : undefined;
 	const text = interfaceText().conversation;
+	if (message.customType === ROUTINE_SESSION_PROMPT_TYPE)
+		return {
+			text: text.scheduledCheckDue(routineId && isRoutineId(routineId) ? routineId : undefined),
+			status: "muted",
+		};
 	const describeFired = (line: NonNullable<ReturnType<typeof parseWatchFiredLine>>): string =>
 		describeWatchFired(line, interfaceText().chat.watch.fired);
 	if (message.customType === "routine-intake") {

@@ -2,8 +2,13 @@
 import { ACTIVE_TASK_SOURCE_MAX_CHARS, clampText } from "../compaction/extraction.ts";
 import { projectCurrentActiveTask } from "../compaction/verification.ts";
 import { markCheckpointHistory, stampSessionMessageEntryId, withMessageSource } from "../message-revision.ts";
-import { createBranchSummaryMessage, createCompactionSummaryMessage, createCustomMessage } from "../messages.ts";
-import { type OwnerInputId, ownerInputIdOf, stampOwnerInput } from "../owner-input-stamp.ts";
+import {
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+	isLegacyGoalContinuation,
+} from "../messages.ts";
+import { copyMessageForStamping, restoreOwnerInput } from "../owner-input-stamp.ts";
 import { classifyTransientRecord } from "../transient-records.ts";
 import {
 	parseTurnOriginRecord,
@@ -20,6 +25,7 @@ import {
 	type CompactionEntry,
 	type CustomMessageEntry,
 	type SessionEntry,
+	type SessionMessageEntry,
 } from "./session-entries.ts";
 import type { SessionContext } from "./session-manager-types.ts";
 import { visitSessionAncestry } from "./session-tree.ts";
@@ -27,7 +33,7 @@ import { visitSessionAncestry } from "./session-tree.ts";
 /** Canonical entries behind model-facing rows reconstructed from durable fields. */
 export const sessionContextMessageEntries = new WeakMap<
 	object,
-	CustomMessageEntry | BranchSummaryEntry | CompactionEntry
+	CustomMessageEntry | BranchSummaryEntry | CompactionEntry | SessionMessageEntry
 >();
 
 function retainSynthesizedSessionContextMessage<T extends AgentMessage>(
@@ -67,7 +73,7 @@ export function cloneSessionContext(context: SessionContext): SessionContext {
 	return {
 		messages: context.messages.map((message) => {
 			const entry = sessionContextMessageEntries.get(message);
-			return entry
+			return entry && entry.type !== "message"
 				? retainSynthesizedSessionContextMessage(withMessageSource(message, { ...message }), entry)
 				: message;
 		}),
@@ -145,7 +151,8 @@ function latestUserText(entries: readonly SessionEntry[], anchorId: string | und
 	let text = "";
 	for (const entry of entries) {
 		if (!entry || (anchorId !== undefined && entry.id === anchorId) || entry.type !== "message") continue;
-		const next = userMessageText(entry.message);
+		const message = restoreOwnerInput(entry.message, entry.ownerInputId);
+		const next = isLegacyGoalContinuation(message) ? "" : userMessageText(message);
 		if (next) text = next;
 	}
 	return text;
@@ -519,35 +526,25 @@ export interface SessionContextItem {
 
 function sessionContextMessage(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
-		stampSessionMessageEntryId(entry.message, entry.id);
-		// A context rebuilt from persisted entries carries the identity the entry names, as a live message does.
+		let message = restoreOwnerInput(entry.message, entry.ownerInputId);
 		if (
-			entry.workerControl !== undefined &&
-			entry.message.role === "user" &&
-			Object.isExtensible(entry.message) &&
-			workerControlOf(entry.message) === undefined
-		) {
+			message.role === "user" &&
+			!Object.isExtensible(message) &&
+			((entry.workerControl !== undefined && workerControlOf(message) === undefined) ||
+				(entry.turnOrigin !== undefined && turnOriginStampOf(message) === undefined))
+		)
+			message = copyMessageForStamping(message);
+		stampSessionMessageEntryId(message, entry.id);
+		if (message !== entry.message) sessionContextMessageEntries.set(message, entry);
+		// A context rebuilt from persisted entries carries the identity the entry names, as a live message does.
+		if (entry.workerControl !== undefined && message.role === "user" && workerControlOf(message) === undefined) {
 			const record = parseWorkerControlRecord(entry.workerControl);
-			if (record) stampWorkerControl(entry.message, record);
+			if (record) stampWorkerControl(message, record);
 		}
 		// An origin that does not parse is third-party: an unreadable record never gains the owner's authority.
-		if (
-			entry.turnOrigin !== undefined &&
-			entry.message.role === "user" &&
-			Object.isExtensible(entry.message) &&
-			turnOriginStampOf(entry.message) === undefined
-		)
-			stampTurnOrigin(entry.message, parseTurnOriginRecord(entry.turnOrigin) ?? UNREADABLE_TURN_ORIGIN);
-		// The owner input the entry delivered, so a rebuilt context (resume, fork, tree, a parent's wake) names whose words
-		// it holds as the live message did.
-		if (
-			typeof entry.ownerInputId === "string" &&
-			entry.message.role === "user" &&
-			Object.isExtensible(entry.message) &&
-			ownerInputIdOf(entry.message) === undefined
-		)
-			stampOwnerInput(entry.message, entry.ownerInputId as OwnerInputId);
-		return entry.message;
+		if (entry.turnOrigin !== undefined && message.role === "user" && turnOriginStampOf(message) === undefined)
+			stampTurnOrigin(message, parseTurnOriginRecord(entry.turnOrigin) ?? UNREADABLE_TURN_ORIGIN);
+		return message;
 	}
 	if (entry.type === "custom_message") {
 		return retainSynthesizedSessionContextMessage(

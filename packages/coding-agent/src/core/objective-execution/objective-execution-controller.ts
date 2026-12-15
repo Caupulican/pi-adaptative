@@ -39,7 +39,6 @@ import {
 } from "../project-rules/types.ts";
 import {
 	type SteeringCertificate,
-	SteeringJudgmentUnavailableError,
 	SteeringSemanticFailedError,
 	type SystemOneSteeringPlane,
 } from "../steering/index.ts";
@@ -79,6 +78,7 @@ import type { ApprovedCandidateTree, DeliveryGitExecutor } from "./delivery-proo
 import { finalizeDelivery } from "./finalization-coordinator.ts";
 import { evaluateRouteHistory, LocalRouteHistory } from "./ledger-route-checkpoints.ts";
 import { applyLocalCommitCharter } from "./local-commit-delivery.ts";
+import { isReversibleDoubtOrOutage, requireObjectiveAdmission } from "./objective-admission.ts";
 import { objectiveJoinAttempts } from "./objective-readiness.ts";
 import { completionFailuresToRepairWork, type RepairWork } from "./objective-repair-work.ts";
 import {
@@ -98,12 +98,14 @@ import {
 	executeObjectiveSpecialist,
 	executeObjectiveWorker,
 	executeWithRouteAdmission,
-	runAdmittedRoute,
+	type ObjectiveWaiter,
+	ObjectiveWorkerWait,
 } from "./objective-route-execution.ts";
 import {
 	composeObjectiveRoute,
 	isSupervisionRouteAction,
 	matchesSupervisionRoute,
+	type ObjectiveWaitRecovery,
 	objectiveRoutePriority,
 	SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE,
 } from "./objective-route-policy.ts";
@@ -214,9 +216,7 @@ export interface ObjectiveExecutionControllerDeps {
 		reconcile?(objectiveId: string): Promise<void>;
 		ingestLatest?(objectiveId: string): Promise<void>;
 	};
-	waiter?: {
-		wait(waitContext: unknown, signal?: AbortSignal): Promise<void>;
-	};
+	waiter?: ObjectiveWaiter;
 	checkpoints?: {
 		recordRoute(route: ObjectiveRoute, evidenceMarker?: number): Promise<void>;
 		/** Who ran the route once it ran: root, worker, wait, terminal. */
@@ -332,7 +332,7 @@ export class ObjectiveExecutionController {
 	private readonly authorityBlockLedger: DurableAuthorityBlockLedger;
 	private readonly attemptBindings = new Map<string, { binding: ExpertBinding; route: ObjectiveRoute }>();
 	private readonly admittedObjectives = new Map<string, AbortSignal | undefined>();
-	private readonly admissionCerts = new Map<string, string[]>();
+	private readonly workerWait = new ObjectiveWorkerWait();
 	private readonly alternativesTried = new Set<string>();
 	private readonly routeAcknowledgments = new WeakMap<ObjectiveRoute, RouteAcknowledgment>();
 	/** The running attempts a decided `wait_for_worker` route waits on. */
@@ -562,7 +562,7 @@ export class ObjectiveExecutionController {
 
 	async evaluateRouteOnce(
 		objectiveId: string,
-		options?: { signal?: AbortSignal; legacyActionHint?: string },
+		options?: { signal?: AbortSignal; legacyActionHint?: string; recovery?: ObjectiveWaitRecovery },
 	): Promise<ObjectiveRoute> {
 		const signal = objectiveExecutionSignal(this.deps, objectiveId, options?.signal);
 		const routeSnapshot = await captureOptionalSnapshot(this.deps.repoRoot);
@@ -612,6 +612,7 @@ export class ObjectiveExecutionController {
 				cancelled,
 				budgetExhausted,
 				requiredWorkerInFlight: activeAttempts.length > 0,
+				expiredWaitRequirements: options?.recovery?.requirementIds,
 				ownerRequired: this.deps.ownerRequired?.(objectiveId) ?? false,
 				strategyRepetition: marker === judgedMarker && stall.repeatedWithoutNewEvidence,
 				systemOneDirective,
@@ -884,14 +885,16 @@ export class ObjectiveExecutionController {
 		objectiveId: string,
 		maxCycles: number,
 		signal?: AbortSignal,
+		recovery?: ObjectiveWaitRecovery,
 	): Promise<ObjectiveTerminalResult | undefined> {
-		return this.runLoop(objectiveId, signal, maxCycles);
+		return this.runLoop(objectiveId, signal, maxCycles, recovery);
 	}
 
 	private async runLoop(
 		objectiveId: string,
 		signal?: AbortSignal,
 		maxCycles?: number,
+		recovery?: ObjectiveWaitRecovery,
 	): Promise<ObjectiveTerminalResult | undefined> {
 		signal = objectiveExecutionSignal(this.deps, objectiveId, signal);
 		let cycles = 0;
@@ -928,36 +931,13 @@ export class ObjectiveExecutionController {
 				this.deps.steeringPlane &&
 				(!this.admittedObjectives.has(objectiveId) || this.admittedObjectives.get(objectiveId) !== lifetime)
 			) {
-				// One admission state for all three checkpoints: the objective as the runtime holds it.
-				const objective = runtime.objectives[objectiveId]?.objective;
-				const admissionState = {
-					objectiveId,
-					title: objective?.title ?? objectiveId,
-					request: objective?.description ?? objectiveId,
-					constraints: objective?.constraints ?? [],
-					acceptanceCriteria: objective?.acceptanceCriteria ?? [],
-				};
-				// Admission steers reversible work: an outage or an unsettled answer does not end the objective.
-				// The route's own evidence gathering answers what admission could not; a decisive failure
-				// (an incoherent objective) still stops here.
-				// The three are independent judgments of one state: one System One request asks them all,
-				// and each still settles as its own certificate.
-				const settled = await this.deps.steeringPlane.requireCertificates(
-					["JEV-001", "JEV-002", "JEV-003"],
-					admissionState,
-					{ objectiveId, signal },
-				);
-				const admitted: string[] = [];
-				for (const outcome of settled) {
-					if (outcome.status === "fulfilled") admitted.push(outcome.value.certificate_id);
-					else if (!isReversibleDoubtOrOutage(outcome.reason)) throw outcome.reason;
-				}
+				await requireObjectiveAdmission(this.deps.steeringPlane, runtime, objectiveId, signal);
 				this.assertExecutionCurrent(objectiveId, signal);
 				this.admittedObjectives.set(objectiveId, lifetime);
-				this.admissionCerts.set(objectiveId, admitted);
 			}
 			this.assertExecutionCurrent(objectiveId, signal);
 
+			if (recovery && !recovery.isCurrent()) return undefined;
 			// 2. Join this objective's in-flight workers and any running work that may mutate its repository.
 			// The join is a decided route: composed, checkpointed and current before the loop waits on it.
 			const activeAttempts = objectiveJoinAttempts(runtime, objectiveId, this.deps.repoRoot);
@@ -968,11 +948,17 @@ export class ObjectiveExecutionController {
 					requiredWorkerInFlight: true,
 				});
 				await this.deps.checkpoints?.recordRoute?.(waitRoute);
+				this.assertExecutionCurrent(objectiveId, signal);
+				if (recovery && !recovery.isCurrent()) return undefined;
 				this._lastRoute = waitRoute;
-				const waiter = this.deps.waiter;
-				await runAdmittedRoute(
-					() => waiter.wait({ inFlightAttempts: activeAttempts }, signal),
+				await this.workerWait.wait(
+					this.deps.waiter,
+					waitRoute,
+					activeAttempts,
+					signal,
 					() => this._noteExecutor(waitRoute, runtime, waitRoute.route),
+					!!recovery,
+					lifetime,
 				);
 				continue;
 			}
@@ -982,8 +968,9 @@ export class ObjectiveExecutionController {
 				this.assertExecutionCurrent(objectiveId, signal);
 			}
 			// 3. Evaluate route
-			const route = await this.evaluateRouteOnce(objectiveId, { signal });
+			const route = await this.evaluateRouteOnce(objectiveId, { signal, recovery });
 			this.assertExecutionCurrent(objectiveId, signal);
+			if (recovery && !recovery.isCurrent()) return undefined;
 			this._lastRoute = route;
 			const verificationRecovery = route.reason_codes.includes(SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE);
 			const recoveryFingerprint = verificationRecovery
@@ -1123,6 +1110,12 @@ export class ObjectiveExecutionController {
 
 			// 5. Dispatch based on route (FIN-051, FIN-052: Explicit failure if executor is missing)
 			this.assertExecutionCurrent(objectiveId, signal);
+			if (recovery && route.route !== "wait_for_worker" && route.route !== "wait_for_tool") {
+				const fresh = await this.deps.runtime.reconcileObjective(objectiveId);
+				this.assertExecutionCurrent(objectiveId, signal);
+				if (!recovery.isCurrent() || objectiveJoinAttempts(fresh, objectiveId, this.deps.repoRoot).length)
+					return undefined;
+			}
 			switch (route.route) {
 				case "retrieve":
 				case "deterministic_test": {
@@ -1756,11 +1749,14 @@ export class ObjectiveExecutionController {
 							deliveryBundle: bundle,
 						};
 					}
-					const inFlightAttempts = this.routeWaitAttempts.get(route);
-					const waiter = this.deps.waiter;
-					await runAdmittedRoute(
-						() => waiter.wait(inFlightAttempts ? { inFlightAttempts } : route, signal),
+					await this.workerWait.wait(
+						this.deps.waiter,
+						route,
+						this.routeWaitAttempts.get(route),
+						signal,
 						() => this._noteExecutor(route, runtime, route.route),
+						!!recovery,
+						lifetime,
 					);
 					break;
 				}
@@ -1976,10 +1972,4 @@ export class ObjectiveExecutionController {
 		}
 		return workerResult;
 	}
-}
-
-/** A judgment that reversible work may proceed past: an outage, or an ambiguous answer. */
-function isReversibleDoubtOrOutage(err: unknown): boolean {
-	if (err instanceof SteeringJudgmentUnavailableError) return err.authority === "reversible_work";
-	return err instanceof SteeringSemanticFailedError && err.outcome === "gather_more";
 }

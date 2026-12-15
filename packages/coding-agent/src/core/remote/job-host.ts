@@ -11,6 +11,8 @@ import { redactKnownSecrets } from "../security/secret-text.ts";
 import { type OfferedCheckout, offeredCheckouts } from "./capabilities.ts";
 import {
 	digestOffer,
+	JOB_INVOICE_FEATURE,
+	JOBS_FEATURE,
 	type JobCancelReason,
 	type JobOffer,
 	type JobRefusal,
@@ -174,15 +176,18 @@ export class JobHost {
 	ack(peer: LinkPeer, jobId: string, seq: number): void {
 		let trimmed = false;
 		const record = this.store.updateExecuted(peer.machineId, jobId, (current) => {
-			if (seq <= current.ackedSeq) return undefined;
+			const invoice = current.outbox.find((entry) => entry.frame.t === "job.invoice");
+			const canInvoice = peer.features.includes(JOBS_FEATURE) && peer.features.includes(JOB_INVOICE_FEATURE);
+			const accepted = invoice && !canInvoice ? Math.min(seq, invoice.seq - 1) : seq;
+			if (accepted <= current.ackedSeq) return undefined;
 			trimmed = true;
 			return {
 				...current,
-				ackedSeq: Math.min(seq, current.seq),
-				outbox: current.outbox.filter((entry) => entry.seq > seq),
+				ackedSeq: Math.min(accepted, current.seq),
+				outbox: current.outbox.filter((entry) => entry.seq > accepted),
 			};
 		});
-		if (trimmed && record?.state === "terminal" && record.outbox.length === 0)
+		if (trimmed && record?.state === "terminal" && record.outbox.length === 0 && !record.pendingInvoice)
 			journalJob(this.store.agentDir, { side: "executor", jobId, peer: peer.machineId, event: "delivered" });
 	}
 
@@ -253,7 +258,23 @@ export class JobHost {
 			let sent = Math.max(this.sent.get(name) ?? 0, record.ackedSeq);
 			for (const entry of record.outbox) {
 				if (entry.seq <= sent) continue;
-				if (!peer.send(entry.frame)) break;
+				if (
+					entry.frame.t === "job.invoice" &&
+					(!peer.features.includes(JOBS_FEATURE) || !peer.features.includes(JOB_INVOICE_FEATURE))
+				)
+					break;
+				let frame = entry.frame;
+				if (frame.t === "job.outcome") {
+					const { invoicePending: _pending, ...outcomeFrame } = frame;
+					frame =
+						outcomeFrame.outcome.usage === undefined &&
+						(record.pendingInvoice || record.invoiceRetainSince !== undefined) &&
+						peer.features.includes(JOBS_FEATURE) &&
+						peer.features.includes(JOB_INVOICE_FEATURE)
+							? { ...outcomeFrame, invoicePending: true }
+							: outcomeFrame;
+				}
+				if (!peer.send(frame)) break;
 				sent = entry.seq;
 			}
 			this.sent.set(name, sent);

@@ -2,7 +2,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
 import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
-import { collectCitedToolTasks } from "../background-tool-task-views.ts";
+import { collectGoalToolTasks } from "../background-tool-task-views.ts";
 import { MAX_ORCHESTRATION_ACCEPTANCE_CRITERIA as MAX_GOAL_REQUIREMENTS } from "../orchestration/contracts.ts";
 import { taskStepReferencesRequirement } from "../tasks/task-projection.ts";
 import {
@@ -13,6 +13,7 @@ import {
 	requirementKey,
 	requirementProofKey,
 } from "./goal-acceptance.ts";
+import { AGENT_BLOCK_GUIDANCE, MIN_AGENT_BLOCK_STALL_TURNS } from "./goal-continuation-defaults.ts";
 import { hasCurrentCorrectedOutcomeProof } from "./goal-correction-proof.ts";
 import { goalEvidenceHasRoom, MAX_GOAL_EVIDENCE } from "./goal-evidence-ledger.ts";
 import { currentExecutorRefusal } from "./goal-executor-refusal.ts";
@@ -43,7 +44,6 @@ export function goalRequirementId(text: string, dependencies: readonly string[] 
 
 const MAX_GOAL_LEDGER_TEXT_LENGTH = 4_000;
 const MAX_GOAL_URI_LENGTH = 4_096;
-const MIN_AGENT_BLOCK_STALL_TURNS = 3;
 
 /**
  * What the run a model's goal start executes in grants that start: the token budget it may carry (a number sets it, null
@@ -651,7 +651,7 @@ function toGoalEvent(
 			if (state.stallTurns < MIN_AGENT_BLOCK_STALL_TURNS) {
 				return {
 					ok: false,
-					error: `Cannot block goal: the host has recorded ${state.stallTurns}/${MIN_AGENT_BLOCK_STALL_TURNS} consecutive no-progress goal turns. Keep the goal active until the same verified owner/approval boundary or capability impossibility persists for at least three consecutive no-progress goal turns despite distinct recovery approaches, and no meaningful progress is possible without owner input or external change.`,
+					error: `Cannot block goal: the host has recorded ${state.stallTurns}/${MIN_AGENT_BLOCK_STALL_TURNS} consecutive no-progress goal turns. ${AGENT_BLOCK_GUIDANCE}`,
 				};
 			}
 			return { ok: true, event: { type: "block_goal", reason, now } };
@@ -724,9 +724,9 @@ function findBlockingToolTasks(state: GoalState, options?: ApplyGoalActionOption
 	const citedUris = state.evidence.flatMap((evidence) =>
 		(evidence.kind === "tool" || evidence.kind === "test") && evidence.uri ? [evidence.uri] : [],
 	);
-	const cited = collectCitedToolTasks(tasks, citedUris);
+	const selected = collectGoalToolTasks(tasks, state.goalId, citedUris);
 	for (const task of tasks) {
-		if (task.goalId !== state.goalId && !cited.has(task)) continue;
+		if (!selected.has(task)) continue;
 		if (task.status === "running") running.push(task.taskId);
 		// A wait can mark a record observed before its result reaches the transcript.
 		else if (

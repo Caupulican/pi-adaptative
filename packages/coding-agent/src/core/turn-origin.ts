@@ -11,6 +11,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
 import {
+	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+	TASK_STEPS_CONTEXT_CUSTOM_TYPE,
+} from "../kernel/session/parent-input-custom-types.ts";
+import {
 	PARENT_INPUT_CONSUMED_CUSTOM_TYPE,
 	PARENT_INPUT_SETTLED_CUSTOM_TYPE,
 	PARENT_INPUT_SKIPPED_CUSTOM_TYPE,
@@ -80,7 +84,6 @@ import { WORKER_RECEIPT_ORIGIN_CUSTOM_TYPE } from "./delegation/worker-receipt-o
 import { HOST_EVENT_CUSTOM_TYPE } from "./events/host-event-delivery.ts";
 import type { SendUserMessageOrigin } from "./extensions/types.ts";
 import { ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE } from "./goals/compact-goal-context.ts";
-import { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "./goals/goal-continuation-prompt.ts";
 import { GOAL_STATE_CUSTOM_TYPE } from "./goals/session-goal-state.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "./harness-notice.ts";
 import { HOST_TURN_CUSTOM_TYPES } from "./host-turn-reasoning.ts";
@@ -118,7 +121,11 @@ import {
 	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
 } from "./provider-request-context-controller.ts";
 import { CONVERSATION_TALKER_CUSTOM_TYPE, REPLY_ROUTE_CUSTOM_TYPE } from "./reply-route.ts";
-import { ROUTINE_COMPLETION_TYPE, ROUTINE_INTAKE_NOTICE_TYPE } from "./routines/routine-parent-input.ts";
+import {
+	ROUTINE_COMPLETION_TYPE,
+	ROUTINE_INTAKE_NOTICE_TYPE,
+	ROUTINE_SESSION_PROMPT_TYPE,
+} from "./routines/routine-parent-input.ts";
 import { SESSION_SKILL_POLICY_CUSTOM_TYPE } from "./session-skill-policy.ts";
 import { SESSION_SYSTEM_PROMPT_CUSTOM_TYPE } from "./session-system-prompt-override.ts";
 import { WORK_EVIDENCE_CUSTOM_TYPE } from "./system-one/session-work-diff.ts";
@@ -324,6 +331,7 @@ function customTurnOrigin(customType: string, wrapped: unknown): TurnOriginRecor
 			return isNonNullObject(details) && details.thirdParty === true
 				? { v: 1, k: "host-event", thirdParty: true }
 				: { v: 1, k: "routine" };
+		case ROUTINE_SESSION_PROMPT_TYPE:
 		case ROUTINE_INTAKE_NOTICE_TYPE:
 			return { v: 1, k: "routine" };
 		case PROACTIVE_NOTE_CUSTOM_TYPE:
@@ -435,6 +443,7 @@ function hostReservedCustomTypes(): ReadonlySet<string> {
 		HUMAN_INPUT_CUSTOM_TYPE,
 		HUMAN_INPUT_WORKER_RESPONSE_CUSTOM_TYPE,
 		ROUTINE_COMPLETION_TYPE,
+		ROUTINE_SESSION_PROMPT_TYPE,
 		ROUTINE_INTAKE_NOTICE_TYPE,
 		OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,
 		QUEUED_INPUT_CUSTOM_TYPE,
@@ -498,6 +507,7 @@ function hostReservedCustomTypes(): ReadonlySet<string> {
 		ACTIVE_SKILL_CONTEXT_CUSTOM_TYPE,
 		ACTIVE_SKILL_EXCLUSIONS_CUSTOM_TYPE,
 		ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE,
+		TASK_STEPS_CONTEXT_CUSTOM_TYPE,
 		TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE,
 		TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE,
 		SIDE_TRIP_CONTEXT_CUSTOM_TYPE,

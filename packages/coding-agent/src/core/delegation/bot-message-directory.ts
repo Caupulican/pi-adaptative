@@ -6,8 +6,8 @@
  * the coordinator's ports; the coordinator's private members are reached through arrow functions in its own method, never
  * through a cast. `createBotMessageBroker` turns the directory into the broker the bot_message tool calls.
  *
- * A bot that answers in a session of its own is reached there, never through a worker runtime: a send to it is mail from the
- * sending worker (`workerMail`), whose answer the orchestrator's session hands back to that worker (`RootBots`).
+ * A direct send to a bot that answers in a session of its own is mail from the sending worker (`workerMail`). Group sends
+ * use only the recipient's worker in that group and incarnation, even when it has a direct session of its own.
  *
  * A session that directs workers and manages no bots (a bot's own) gets `createSessionScopedBotMessageDirectory`: its
  * workers stay inside it, so they reach no bot and no group, and answer only their session root.
@@ -17,15 +17,16 @@ import type { SessionManager } from "../../kernel/node.ts";
 import { MAX_BOT_MAIL_HOPS, replayedMailId, workerMail } from "../bots/bot-mail.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
-import { groupMailRoomBlock, readGroupRoom } from "./bot-group-room.ts";
+import { isCurrentTeamMember } from "./bot-group-room.ts";
 import type { BotMessageBroker, BotMessageDirectory, BotOwnedStartOutcome } from "./bot-message-contract.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
+import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
+import { requireLocalGroupBot } from "./bot-unreachable.ts";
 import type { LeaderController } from "./leader-controller.ts";
 import type { LeadRequest } from "./leader-delegation.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";
 import { currentDelegationFor } from "./leader-view.ts";
 import {
-	isCurrentTeamMember,
 	normalizeBotOrTeamId,
 	type PersistentBotRecord,
 	type PersistentBotTeamStore,
@@ -144,6 +145,11 @@ export function createBotMessageDirectory(
 		if (teamId !== undefined && teamId !== context.teamId)
 			throw new Error("This bot conversation is not admitted to the requested group.");
 		if (!context.teamId) return undefined;
+		if (!isIsolatedGroupBotRuntimeId(sender))
+			throw new Error(
+				"This group worker predates conversation isolation; ask the parent to start a new group turn.",
+			);
+		requireLocalGroupBot(sourceAlias, store.getBot(sourceAlias));
 		const team = store.getTeam(context.teamId);
 		if (!isCurrentTeamMember(team, sourceAlias, context.teamIncarnationId) || !admittedMembers.has(sourceAlias))
 			throw new Error("This bot's group membership was removed or replaced.");
@@ -180,7 +186,7 @@ export function createBotMessageDirectory(
 	return {
 		assertCurrent,
 		ownLeader,
-		...(senderIsLeader && sourceAlias
+		...(senderIsLeader && sourceAlias && !context.teamId
 			? {
 					askRoot: (question: string, idempotencyKey?: string) =>
 						host.getLeaders().askRoot(sourceAlias, question, idempotencyKey),
@@ -206,6 +212,7 @@ export function createBotMessageDirectory(
 				group ? team.teamId === group.teamId : team.memberAgentIds.includes(sourceAlias),
 			);
 			const agents = new Map(host.listWorkerAgents().map((agent) => [agent.agentId, agent]));
+			const directSenderInGroup = !group && teams.some((team) => team.memberAgentIds.includes(sourceAlias));
 			const peers = store
 				.listBots({ includeRetired: true })
 				.filter(
@@ -213,19 +220,19 @@ export function createBotMessageDirectory(
 						bot.agentId !== sourceAlias &&
 						(group
 							? group.memberAgentIds.includes(bot.agentId) && admittedMembers.has(bot.agentId)
-							: !teams.some((team) => team.memberAgentIds.includes(bot.agentId))),
+							: !directSenderInGroup && !teams.some((team) => team.memberAgentIds.includes(bot.agentId))),
 				)
 				.map((bot) => {
-					if (!bot.retired && answersInSession(bot))
+					if (!group && !bot.retired && answersInSession(bot))
 						return {
 							agentId: bot.agentId,
 							displayName: bot.displayName,
 							state: host.botSessions.stateOf(bot.agentId) ?? "idle",
 							available: true,
 						};
-					const agent = agents.get(
-						host.botBindings.runtime(bot.agentId, context.teamId, context.teamIncarnationId),
-					);
+					const runtime = host.botBindings.runtime(bot.agentId, context.teamId, context.teamIncarnationId);
+					const agent =
+						group && (bot.remote || !isIsolatedGroupBotRuntimeId(runtime)) ? undefined : agents.get(runtime);
 					return {
 						agentId: bot.agentId,
 						displayName: bot.displayName,
@@ -252,13 +259,16 @@ export function createBotMessageDirectory(
 							.some((team) => team.memberAgentIds.includes(sourceAlias) || team.memberAgentIds.includes(alias))
 			)
 				throw new Error("Group messages require a conversation admitted to that group.");
-			const bot = store.getBot(alias);
+			const found = store.getBot(alias);
+			const bot = group ? requireLocalGroupBot(alias, found) : found;
 			if (!bot || bot.retired) throw new Error(`Bot ${alias} is missing or retired.`);
-			if (answersInSession(bot)) {
+			if (!group && answersInSession(bot)) {
 				if (alias === sourceAlias) throw new Error("A bot cannot message itself.");
 				return { kind: "session", agentId: alias };
 			}
 			const runtime = host.botBindings.runtime(alias, context.teamId, context.teamIncarnationId);
+			if (group && !isIsolatedGroupBotRuntimeId(runtime))
+				throw new Error(`Bot ${alias} has no isolated group worker; ask the parent to start it.`);
 			if (runtime === sender) throw new Error("A bot cannot message itself.");
 			const recipient = host.listWorkerAgents().find((agent) => agent.agentId === runtime);
 			if (!recipient || recipient.status === "retired")
@@ -266,8 +276,7 @@ export function createBotMessageDirectory(
 			return { kind: "worker", runtime };
 		},
 		mailSession: async ({ agentId: alias, message, replayKey, thirdParty, teamId, turn }) => {
-			// A worker in a group's thread gives the member its room, as its worker's start and the group's mail carry it.
-			const group = assertCurrent(teamId);
+			if (assertCurrent(teamId)) throw new Error("Group messages must use the group's worker conversation.");
 			const mailId = replayedMailId(replayKey);
 			const sessionId = manager.getSessionId();
 			// The mail continues the chain of a bot's reply that started the sender's turn or that the turn read, in a goal or not.
@@ -287,7 +296,6 @@ export function createBotMessageDirectory(
 				thirdParty,
 				mailId,
 				hop,
-				...(group ? { room: groupMailRoomBlock(readGroupRoom(store, group)) } : {}),
 			});
 			const held =
 				goal !== undefined && leaders?.mailSent(goal, { mailId, agentId: alias, worker: sender, hop }) === true;
@@ -302,8 +310,6 @@ export function createBotMessageDirectory(
 				// Sent or not, the goal now reads the mail where the bot holds it (`LeaderController.mailLeft`).
 				if (held) leaders?.mailLeft(mailId);
 			}
-			// The mail has left: the group's log records it without fencing again, so the model never sends it twice.
-			recordSent(mailId, alias, message);
 			return {
 				...sent,
 				messageId: mailId,
@@ -317,10 +323,15 @@ export function createBotMessageDirectory(
 		},
 		authorizeReply: (requestThread, requester, teamId) => {
 			const group = assertCurrent(teamId);
-			if (requester === sessionRootAddress(manager.getSessionId())) return;
+			if (requester === sessionRootAddress(manager.getSessionId())) {
+				if (group && requestThread !== thread) throw new Error("Reply belongs to another conversation group.");
+				return;
+			}
 			if (requestThread !== thread || !requester) throw new Error("Reply belongs to another conversation group.");
 			const peer = host.botBindings.generationContext(requester);
 			if (
+				(group && !isIsolatedGroupBotRuntimeId(requester)) ||
+				(group && host.botBindings.runtime(peer.agentId, peer.teamId, peer.teamIncarnationId) !== requester) ||
 				peer.teamId !== context.teamId ||
 				peer.teamIncarnationId !== context.teamIncarnationId ||
 				(group
@@ -328,6 +339,7 @@ export function createBotMessageDirectory(
 					: store.listTeams().some((team) => team.memberAgentIds.includes(peer.agentId)))
 			)
 				throw new Error("Reply requester is outside this conversation group.");
+			if (group) requireLocalGroupBot(peer.agentId, store.getBot(peer.agentId));
 		},
 		recordSent,
 	};

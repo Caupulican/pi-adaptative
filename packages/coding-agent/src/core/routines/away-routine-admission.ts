@@ -7,7 +7,7 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
-import { botMayRunAsSession } from "../bots/bot-session-profile.ts";
+import { namedBotSessionRefusal } from "../bots/bot-execution-policy.ts";
 import type { HarnessCapability } from "../capability-contract.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
@@ -94,14 +94,6 @@ export function awayRunRefusal(intent: WorkerSavedIntent, models?: AwayModelSour
 			if (!model || (model.costDefaulted && isMeteredSpend(model, models)))
 				return `its pinned model ${modelBinding.provider}/${modelBinding.modelId} is unknown here or has no declared prices, so its spend cannot be bounded away; it waits for the session to open.`;
 		}
-	return undefined;
-}
-
-/** A native named bot can read its project-bound inbox without a root compiling or routing its turn. */
-export function namedBotSessionRefusal(bot: PersistentBotRecord | undefined): string | undefined {
-	if (!bot || bot.retired) return "The scheduled bot is missing or retired.";
-	if (bot.profileId) return `A root session must open the bot's profile ${bot.profileId}.`;
-	if (bot.remote || !botMayRunAsSession(bot)) return "A root session must dispatch to this bot.";
 	return undefined;
 }
 

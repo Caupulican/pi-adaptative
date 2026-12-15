@@ -30,6 +30,17 @@ export function collectCitedToolTasks(records: readonly BackgroundToolTaskRef[],
 	return cited;
 }
 
+/** Tasks owned by this goal or explicitly cited by the caller's evidence. */
+export function collectGoalToolTasks(
+	records: readonly BackgroundToolTaskRef[],
+	goalId: string | undefined,
+	uris: readonly string[],
+) {
+	const selected = collectCitedToolTasks(records, uris);
+	if (goalId) for (const task of records) if (task.goalId === goalId) selected.add(task);
+	return selected;
+}
+
 interface BackgroundToolTaskStateView {
 	readonly record: {
 		readonly taskId: string;

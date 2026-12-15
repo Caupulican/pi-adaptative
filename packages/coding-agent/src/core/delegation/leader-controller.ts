@@ -35,6 +35,7 @@ import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import type { BotAskRootResult } from "./bot-message-contract.ts";
 import { delegationAttempts, delegationBudgetLeftUsd, delegationBudgetStop } from "./delegation-spend.ts";
+import { goalMailWait, MAIL_HOLD_RECHECK_MS } from "./goal-mail.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import {
 	admitChain,
@@ -82,13 +83,6 @@ import { type Outcome, sameOutcomeAttempt } from "./worker-outcome.ts";
 
 export const LEADER_OUTCOME_CUSTOM_TYPE = "leader-outcome";
 export const LEADER_QUESTION_CUSTOM_TYPE = "leader-question";
-
-/**
- * How long after a pass that kept a goal open for a bot's answer the next pass reads again whether the bot still holds
- * the mail: a mail its host dropped without a reply (one it could not write, a record that did not read) changes nothing
- * in this session's store, so no other pass may come to release it.
- */
-export const MAIL_HOLD_RECHECK_MS = 60_000;
 
 function iso(ms: number): string {
 	return new Date(ms).toISOString();
@@ -524,11 +518,12 @@ export class LeaderController {
 		this.deps.mail.ended(mailId, end);
 	}
 
-	/** The open goal whose worker sent the mail `mailId`, while the goal waits for it: the reply's turn is that goal's. */
-	goalOfMail(mailId: string): string | undefined {
-		const objectiveId = this.deps.mail.openMail(mailId)?.objectiveId;
-		const record = objectiveId === undefined ? undefined : this.ledger.get(objectiveId);
-		return record && isOpenDelegation(record) ? record.objectiveId : undefined;
+	/** The original goal of this mail, including a handed-on reply retried after its goal closed. */
+	goalOfMail(mailId: string): { objectiveId: string; state: "open" | "closed" } | undefined {
+		const objectiveId = this.deps.mail.getMail(mailId)?.objectiveId;
+		if (objectiveId === undefined) return undefined;
+		const record = this.ledger.get(objectiveId);
+		return { objectiveId, state: record && isOpenDelegation(record) ? "open" : "closed" };
 	}
 
 	/** The mail the goal's workers sent bots that answer in sessions of their own, open and recently ended. */
@@ -670,6 +665,7 @@ export class LeaderController {
 		this.deps.mail.retainGoals(
 			new Set(records.filter(isOpenDelegation).map((record) => record.objectiveId)),
 			retained,
+			new Set(records.filter((record) => record.closeReason === "mail_timeout").map((record) => record.objectiveId)),
 		);
 		if (records.length === 0) return;
 		const aliases = new Map<string, string | undefined>();
@@ -756,7 +752,27 @@ export class LeaderController {
 			// A message filed under this goal still waiting in a bot's mailbox is the goal's unfinished work; an owner's chat is not.
 			if (this.deps.hasPendingDelegatedMessage(record.objectiveId)) continue;
 			// A bot's answer to a worker's mail that has not reached that worker is the goal's unfinished work too.
-			if (this.awaitsMail(record, bots)) continue;
+			const mailWait = goalMailWait({
+				objectiveId: record.objectiveId,
+				bots,
+				mail: this.deps.mail,
+				inFlight: this.mailsInFlight,
+				now: nowMs,
+				answersInSession: (agentId) => this.deps.botAnswersInSession(agentId),
+				holdsMail: (agentId, mailId) => this.deps.botHoldsMail(agentId, mailId),
+			});
+			if (mailWait.waits) this.mailRecheckAt = nowMs + MAIL_HOLD_RECHECK_MS;
+			if (mailWait.timedOut) {
+				const { mail, cause } = mailWait.timedOut;
+				this.forceClose(
+					record,
+					"mail_timeout",
+					`Bot ${mail.agentId.slice(0, 32)} mail unresolved after 30 minutes (${cause}); inspect mail records. A late reply may still arrive.`,
+				);
+				changed = true;
+				continue;
+			}
+			if (mailWait.waits) continue;
 			// A question the leader asked in the middle of its goal waits for its answer: a leader turn that started after it.
 			const lastAsk = record.askedAt.at(-1);
 			if (!machine && lastAsk !== undefined && last.createdAt <= lastAsk) continue;
@@ -778,40 +794,6 @@ export class LeaderController {
 		if (this.passes.disposed) return;
 		changed = (await this.dispatchQueued(bots)) || changed;
 		if (changed) this.notifyListeners();
-	}
-
-	/**
-	 * Whether the goal, done but for them, still waits for a bot's reply to its workers' mail: each such mail is recorded as
-	 * awaited, and read again after `MAIL_HOLD_RECHECK_MS`. A mail waits while it is being sent, or while the bot's inbox
-	 * or this session's replies hold it (`botHoldsMail`); one neither holds, or whose bot is gone, retired or no longer
-	 * answers in a session of its own, gets no reply (its host dropped it without one), so the goal stops waiting for it.
-	 */
-	private awaitsMail(record: DelegationRecord, bots: ReadonlyMap<string, LeaderBotView>): boolean {
-		let waits = false;
-		for (const mail of this.deps.mail.goalMails(record.objectiveId)) {
-			if (mail.end) continue;
-			const bot = bots.get(mail.agentId);
-			const answers = bot !== undefined && !bot.retired && this.deps.botAnswersInSession(mail.agentId);
-			if (answers && (this.mailsInFlight.has(mail.mailId) || this.mailHeld(mail))) {
-				waits = true;
-				this.deps.mail.awaited(mail.mailId);
-			} else this.deps.mail.ended(mail.mailId, { how: "gone", meteredUsd: 0 });
-		}
-		if (waits) this.mailRecheckAt = this.deps.now() + MAIL_HOLD_RECHECK_MS;
-		return waits;
-	}
-
-	/** Whether the bot holds the mail (`botHoldsMail`); a read that fails holds it until a later pass reads it. */
-	private mailHeld(mail: GoalMail): boolean {
-		try {
-			return this.deps.botHoldsMail(mail.agentId, mail.mailId);
-		} catch (error) {
-			harnessLog.warn("leaders", "a goal's mail to a bot could not be read", () => ({
-				agentId: mail.agentId,
-				error: error instanceof Error ? error.message : String(error),
-			}));
-			return true;
-		}
 	}
 
 	/**
@@ -945,7 +927,13 @@ export class LeaderController {
 	 */
 	private forceClose(record: DelegationRecord, reason: DelegationCloseReason, remedy?: string): DelegationRecord {
 		for (const child of openDescendantsDeepestFirst(this.ledger.list(), record.objectiveId))
-			this.closeRecord(child, reason);
+			this.closeRecord(
+				child,
+				reason,
+				reason === "mail_timeout"
+					? "The parent goal is blocked by unresolved bot mail; inspect its mail and continue."
+					: undefined,
+			);
 		return this.closeRecord(record, reason, remedy);
 	}
 

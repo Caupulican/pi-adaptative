@@ -10,7 +10,6 @@
  * keeps a daemon; a worker process and a session whose channels the daemon serves never do.
  */
 
-import { harnessLog } from "../../kernel/harness-log.ts";
 import { errorText } from "../bots/bot-error-text.ts";
 import { botFailureCause } from "../bots/bot-failure-words.ts";
 import { awayChannels, awayChannelsKey } from "../channels/away-channels.ts";
@@ -106,12 +105,14 @@ export class BotDaemonKeeper {
 	 * `away-service.ts`), for the same work.
 	 *
 	 * Every ensure that finds away work arms one alarm at the instant the lease it saw (or its fresh claim) stops being
-	 * held; the alarm runs this again (`recheck`: without the always-on reconcile), so a daemon that died mid-session is
+	 * held; the alarm runs this again, so a daemon that died mid-session is
 	 * relaunched by that expiry instead of waiting for a save or settings change, and so does a host letting bots go
 	 * (`botsLetGo`). A failed ensure backs off on the same alarm, and so does an ensure whose bots owed work did not count
-	 * (`awayBots`), whatever else it found: the bots may be owed work, so they are counted again.
+	 * (`awayBots`), whatever else it found: the bots may be owed work, so they are counted again. While away work is on,
+	 * an otherwise idle keeper also checks once per lease period: a daemon-held bot is not counted as unhosted, and a
+	 * killed daemon need not change a watched file or have appeared in a roster.
 	 */
-	ensure(recheck = false): void {
+	ensure(): void {
 		const { ports } = this;
 		const store = ports.isDisposed() ? undefined : this.keptStore();
 		if (!store) return;
@@ -119,8 +120,18 @@ export class BotDaemonKeeper {
 		const clock = ports.clock();
 		const { awayWork, failure, botsUncounted, leaseHeldUntil } = this.bringUp(store, clock);
 		const failed = failure !== undefined || botsUncounted;
-		this.arm(awayWork > 0 || botsUncounted ? this.nextCheckAt(clock.now(), failed, leaseHeldUntil) : undefined);
-		if (recheck) return;
+		this.arm(
+			awayWork > 0 || botsUncounted || (failed && this.awayOn())
+				? this.nextCheckAt(clock.now(), failed, leaseHeldUntil)
+				: this.awayOn()
+					? clock.now() + DAEMON_STALE_MS
+					: undefined,
+		);
+		this.reconcile(awayWork);
+	}
+
+	private reconcile(awayWork: number): void {
+		const { ports } = this;
 		try {
 			if (ports.ownsHostDuties()) ports.awayService().reconcile(awayWork);
 		} catch (error) {
@@ -146,21 +157,21 @@ export class BotDaemonKeeper {
 
 	/**
 	 * Bots were let go. By another host, while this session runs: the daemon is ensured once for the whole batch, as a
-	 * re-ensure (no always-on reconcile). At this session's detach (`detaching`), its process's host stopped and let every
+	 * re-ensure. At this session's detach (`detaching`), its process's host stopped and let every
 	 * bot it hosted go: the daemon is brought up at once, with no re-ensure armed (the session is closing; a root that stays
 	 * keeps re-ensuring it). Never throws.
 	 */
 	botsLetGo(detaching: boolean): void {
 		if (detaching) {
 			const store = this.keptStore();
-			if (store) this.bringUp(store, this.ports.clock());
+			if (store) this.reconcile(this.bringUp(store, this.ports.clock()).awayWork);
 			return;
 		}
 		if (this.letGoQueued) return;
 		this.letGoQueued = true;
 		queueMicrotask(() => {
 			this.letGoQueued = false;
-			this.ensure(true);
+			this.ensure();
 		});
 	}
 
@@ -326,10 +337,7 @@ export class BotDaemonKeeper {
 		if (atMs === undefined || this.ports.isDisposed()) return;
 		this.recheck = alarmAt(this.ports.clock(), atMs, () => {
 			this.recheck = undefined;
-			harnessLog.info("bots", "the bot daemon lease expiry re-ensured the daemon", {
-				failures: this.ensureFailures,
-			});
-			this.ensure(true);
+			this.ensure();
 		});
 	}
 }

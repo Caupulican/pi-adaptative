@@ -1,27 +1,27 @@
 /**
  * Operator messages to a bot or a group: each send to a bot is ordered behind the earlier send to the same bot generation,
- * then goes to the bot's own session as its turn (the owner's word, a group's message, a routine's prompt, the
+ * then goes to the bot's own session as its turn (the owner's word, a routine's prompt, the
  * orchestrator's ask, to a bot that answers in a session of its own), or reaches the bot's live worker (a follow-up, a
  * queued message or a steer) or starts a fresh worker generation bound to the bot, and a group send fans out to its
  * members and records the group's message.
  * The branch and disposal guards are checked before each durable write. The coordinator supplies the lanes, workers and
  * roster through its host port.
  */
-import { randomUUID } from "node:crypto";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
-import { botMailAddressText, botMailPrompt, botMailRef, rootAskMail } from "../bots/bot-mail.ts";
+import { rootAskMail } from "../bots/bot-mail.ts";
 import type { BotSessionDelivery } from "../bots/bot-session-host.ts";
+import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orchestration/contracts.ts";
 import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";
+import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
-import { agentMailTurnOrigin } from "../turn-origin.ts";
-import { withBotMemoryBlock } from "./bot-chat-text.ts";
-import { groupMailRoomBlock, readGroupRoom } from "./bot-group-room.ts";
+import { BOT_MEMORY_BLOCK_HEADER, withBotMemoryBlock } from "./bot-chat-text.ts";
+import { isCurrentTeamMember, readGroupActivityBefore, teamIncarnation } from "./bot-group-room.ts";
 import {
 	type BotDeliveryOrigin,
 	type BotOperatorMessageDispatchResult,
@@ -29,29 +29,33 @@ import {
 	leaderMessageSource,
 } from "./bot-operator-message-options.ts";
 import { assertBotId, type BotRuntimeBindings, type BotRuntimeContext } from "./bot-runtime-bindings.ts";
-import { freshBotRuntimeId, keyedBotRuntimeId } from "./bot-runtime-id.ts";
-import { assertBotReachable } from "./bot-unreachable.ts";
+import {
+	freshBotRuntimeId,
+	isIsolatedGroupBotRuntimeId,
+	isolatedGroupBotRuntimeId,
+	keyedBotRuntimeId,
+} from "./bot-runtime-id.ts";
+import { assertBotReachable, requireLocalGroupBot } from "./bot-unreachable.ts";
 import { botWorkerStart } from "./bot-worker-start.ts";
 import {
-	isCurrentTeamMember,
 	normalizeBotOrTeamId,
 	type PersistentBotTeamStore,
 	type PersistentTeamMemberDelivery,
 	type PersistentTeamMessage,
 	type TeamOperatorMessageDispatchResult,
-	teamIncarnation,
 } from "./persistent-bot-team-store.ts";
 import type {
 	SessionRootWorkerAgentMessageOptions,
 	WorkerAgentControlScope,
 	WorkerAgentView,
 } from "./worker-agent-control.ts";
+import { workerAgentMessageId } from "./worker-agent-control.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 
 /** What a dispatch reads from and asks of the coordinator: the roster, the lanes and the worker runtime. */
 export interface BotOperatorDispatchHost {
 	/**
-	 * The bots that run as sessions of their own: the owner's direct words, a group's message and a routine's prompt to such
+	 * The bots that run as sessions of their own: the owner's direct words and a routine's prompt to such
 	 * a bot go to its session.
 	 */
 	readonly botSessions: BotSessionDelivery;
@@ -78,6 +82,7 @@ export interface BotOperatorDispatchHost {
 	): Promise<{ started: false; skipReason: string } | { started: true; record: LaneRecord }>;
 	leaderDelegationLimits(): OrchestrationDelegationLimits;
 	getWorkerAttemptResult(attemptId: string): WorkerResultContract | undefined;
+	getWorkerAttempt(attemptId: string): AttemptRuntimeState | undefined;
 	cancelWorkerAgent(agentId: string, reasonCode?: string, scope?: WorkerAgentControlScope): LaneRecord | undefined;
 }
 
@@ -86,49 +91,32 @@ export interface BotOperatorDispatchHost {
  * worker. Other sends can go to a bot's session with their own recorded origin.
  */
 function botMessageRoute(context: BotRuntimeContext, options: BotOperatorMessageOptions | undefined) {
-	if (options?.fromLeader !== undefined || options?.delegationObjectiveId !== undefined) return "worker";
+	if (
+		context.teamId !== undefined ||
+		options?.fromLeader !== undefined ||
+		options?.delegationObjectiveId !== undefined
+	)
+		return "worker";
 	return context.teamId === undefined && !options?.fromRoot && !options?.fromRoutine ? "owner" : "recorded";
 }
 
 /**
- * The words a group's message, a routine's prompt or the orchestrator's ask gives a bot's own session, and the origin its
- * turn is stamped with: a group's message is a mail from the group (`agent-mail`, its answer appended to the group's log),
- * the orchestrator's ask a mail from its session (`rootAskMail`, its answer written back for that session), and a
+ * The words a routine's prompt or the orchestrator's ask gives a bot's own session, and the origin its
+ * turn is stamped with: the orchestrator's ask is mail from its session (`rootAskMail`), and a
  * routine's prompt to the bot alone carries the routine's origin. Leaders always run as workers.
  */
 function sessionWords(
-	context: BotRuntimeContext,
 	message: string,
 	options: GroupMemberMessageOptions | undefined,
-	room: () => string,
 	asking: () => Pick<SessionManager, "getSessionId" | "getBranch">,
 ): { readonly message: string; readonly origin: BotDeliveryOrigin } {
-	const { teamId, teamIncarnationId } = context;
-	if (teamId === undefined || teamIncarnationId === undefined) {
-		if (options?.fromRoot) {
-			const manager = asking();
-			const mail = rootAskMail(manager.getSessionId(), manager.getBranch(), message, options.idempotencyKey);
-			return { message: mail.prompt, origin: mail.origin };
-		}
-		if (!options?.fromRoutine) throw new Error("Bot message has no recorded origin.");
-		return { message, origin: options.fromRoutine };
+	if (options?.fromRoot) {
+		const manager = asking();
+		const mail = rootAskMail(manager.getSessionId(), manager.getBranch(), message, options.idempotencyKey);
+		return { message: mail.prompt, origin: mail.origin };
 	}
-	const group = { kind: "group", teamId, incarnation: teamIncarnationId } as const;
-	// The group's message is the owner's room words or a routine's prompt: a third party's only when the routine's is.
-	const origin = agentMailTurnOrigin({
-		from: botMailAddressText(group),
-		hop: 1,
-		// A routine's occurrence names its mail, so an occurrence delivered again runs one turn of each member.
-		ref: botMailRef(
-			options?.idempotencyKey === undefined
-				? (options?.fromRoutine?.ref ?? randomUUID())
-				: dispatchIdentity(teamId, teamIncarnationId, context.agentId, options.idempotencyKey),
-		),
-		shown: message,
-		thirdParty: options?.fromRoutine?.thirdParty === true,
-	});
-	// The group's room (its blackboard and recent activity) follows the words, as a worker's start carries it.
-	return { message: withBotMemoryBlock(botMailPrompt(group, 1, message, false), room()), origin };
+	if (!options?.fromRoutine) throw new Error("Bot message has no recorded origin.");
+	return { message, origin: options.fromRoutine };
 }
 
 /** A send to one bot, and for a group member the group, its incarnation and the group's message it delivers. */
@@ -145,6 +133,14 @@ type BotDispatchBindings = Pick<BotRuntimeBindings, "runtime" | "bind"> &
 /** A bounded identifier scopes caller keys without leaking their content into persistent identities. */
 function dispatchIdentity(...scope: unknown[]): string {
 	return strictCanonicalDigest(withoutUndefinedMembers(scope.map((value) => value ?? null)));
+}
+
+/** The text of an owner group message after its optional member address. */
+function groupMessageBody(text: string): string {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("@")) return trimmed;
+	const space = trimmed.indexOf(" ");
+	return space < 0 ? "" : trimmed.slice(space + 1).trim();
 }
 
 /** Dispatches operator messages to bots and groups, one send at a time per bot generation. */
@@ -280,10 +276,24 @@ export class BotOperatorDispatch {
 		const ownerDirect = route === "owner";
 		const known = store.getBot(normId);
 		const idempotencyKey = options?.idempotencyKey;
-		const keyedRuntime = idempotencyKey === undefined ? undefined : keyedBotRuntimeId(normId, idempotencyKey);
+		if (
+			teamId &&
+			idempotencyKey !== undefined &&
+			this.findKeyedWorkerStart(context, keyedBotRuntimeId(normId, idempotencyKey))
+		)
+			throw new Error(
+				"This group message was already dispatched by an older worker generation; it cannot be replayed into a new conversation.",
+			);
+		const keyedRuntime =
+			idempotencyKey === undefined
+				? undefined
+				: teamId
+					? isolatedGroupBotRuntimeId(dispatchIdentity(normId, teamId, teamIncarnationId, idempotencyKey))
+					: keyedBotRuntimeId(normId, idempotencyKey);
 		let replayedStart = keyedRuntime === undefined ? undefined : this.findKeyedWorkerStart(context, keyedRuntime);
 		if (known?.remote && !replayedStart) {
 			if (!ownerDirect) assertBotReachable(normId, known);
+			if (teamId) requireLocalGroupBot(normId, known);
 			// A machine joined over the link answers on its own; nothing here starts a worker for it.
 			const hub = this.host.getRemoteHub();
 			// The orchestrator's turn is a lane, so its end notifies the asker; the owner's own words stay chat.
@@ -302,20 +312,16 @@ export class BotOperatorDispatch {
 					: hub.send(normId, message, remoteKey);
 			return { agentId: normId, mode: "queued", messageId, modelRef: "link/remote" };
 		}
-		// The owner's word, a group's message, a routine's prompt and the orchestrator's ask to a bot with a session of its own
+		// The owner's word, a routine's prompt and the orchestrator's ask to a bot with a session of its own
 		// never need the worker runtime: they are that session's turn, the owner's or under their own origin.
 		let bot =
 			!replayedStart && route !== "worker"
 				? store.ensureBotForDispatch(normId, ownerDirect ? () => this.host.resolveModelSpec() : undefined)
 				: undefined;
 		if (bot && this.host.botSessions.runsAsSession(bot)) {
-			const room = () => {
-				const team = this.assertMembership(store, context, "before dispatch");
-				return team ? groupMailRoomBlock(readGroupRoom(store, team, options?.teamMessageId)) : "";
-			};
 			const words = ownerDirect
 				? { message, origin: "owner" as const }
-				: sessionWords(context, message, options, room, () => this.deps.getSessionManager());
+				: sessionWords(message, options, () => this.deps.getSessionManager());
 			const wasRetired = bot.retired === true;
 			if (wasRetired) store.upsertBot({ agentId: normId, retired: false });
 			assertCurrentBranch();
@@ -333,7 +339,8 @@ export class BotOperatorDispatch {
 		let liveAgents: WorkerAgentView[] = [];
 		try {
 			liveAgents = this.host.listWorkerAgents();
-		} catch {
+		} catch (error) {
+			if (teamId) throw error;
 			liveAgents = [];
 		}
 		// A session candidate already recorded this send. Adopt concurrent edits without stamping it twice.
@@ -342,16 +349,32 @@ export class BotOperatorDispatch {
 			bot = store.getBot(normId);
 			if (!ownerDirect) assertBotReachable(normId, bot);
 		}
-		bot ??= store.ensureBotForDispatch(
-			normId,
-			ownerDirect
-				? () => this.host.resolveModelSpec(liveAgents.find((agent) => agent.agentId === runtime)?.modelRef)
-				: undefined,
-		);
+		bot ??=
+			teamId && teamIncarnationId
+				? store.requireGroupBot(normId, teamId, teamIncarnationId)
+				: store.ensureBotForDispatch(
+						normId,
+						ownerDirect
+							? () => this.host.resolveModelSpec(liveAgents.find((agent) => agent.agentId === runtime)?.modelRef)
+							: undefined,
+					);
 
 		const requestedMode = options?.mode ?? "follow_up";
 
-		const existingAgent = liveAgents.find((a) => a.agentId === runtime && a.status !== "retired");
+		let existingAgent = liveAgents.find((a) => a.agentId === runtime && a.status !== "retired");
+		if (teamId && existingAgent && !isIsolatedGroupBotRuntimeId(runtime)) {
+			if (
+				existingAgent.dispatch === "running" ||
+				existingAgent.dispatch === "queued" ||
+				existingAgent.activity === "active"
+			)
+				throw new Error(
+					"The previous group worker is still active; wait for it to finish before starting an isolated conversation.",
+				);
+			existingAgent = undefined;
+		}
+		if (teamId && existingAgent && requestedMode === "start")
+			throw new Error("This group already has a worker conversation; send a follow-up instead.");
 		if (
 			!replayedStart &&
 			keyedRuntime !== undefined &&
@@ -364,22 +387,30 @@ export class BotOperatorDispatch {
 		}
 
 		if (!replayedStart && existingAgent && (requestedMode === "follow_up" || requestedMode === "queue")) {
-			this.assertMembership(store, context, "before dispatch");
+			const group = this.assertMembership(store, context, "before dispatch");
+			// shortcut: keyed follow-ups retain their original payload on replay; store an immutable room snapshot if they need refresh.
+			const activity =
+				group && options?.teamMessageId && idempotencyKey === undefined
+					? readGroupActivityBefore(store, group, options.teamMessageId)
+					: [];
+			const words = withBotMemoryBlock(
+				message,
+				activity.length ? `${BOT_MEMORY_BLOCK_HEADER}\n\n#### Recent Team Activity:\n${activity.join("\n")}` : "",
+			);
 			const messageOptions = {
 				...(teamId ? { threadId: `team:${teamId}:${teamIncarnationId}` } : {}),
 				...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
 				...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
 				...leaderMessageSource(options, (alias) => this.botBindings.runtime(alias)),
+				...(teamId && options?.fromRoutine?.thirdParty ? { agentWords: { turnOrigin: options.fromRoutine } } : {}),
 				...(ownerDirect ? { ownerDirect: true as const } : {}),
 			};
-			// The bot received its memory block when it started and edits its blackboards directly; repeating the
-			// block in every operator message would bloat its transcript and the chat the operator reads.
 			const modelRef = existingAgent.modelRef ?? `${bot.provider}/${bot.modelId}`;
 			if (requestedMode === "queue") {
-				const res = this.host.sendSessionRootWorkerAgentMessage(runtime, message, messageOptions);
+				const res = this.host.sendSessionRootWorkerAgentMessage(runtime, words, messageOptions);
 				return { agentId: normId, mode: "queued", messageId: res.messageId, modelRef };
 			}
-			const res = this.host.followUpSessionRootWorkerAgent(runtime, message, messageOptions);
+			const res = this.host.followUpSessionRootWorkerAgent(runtime, words, messageOptions);
 			if (!res.started && !res.steering && !res.messageId) {
 				throw new Error(`Bot ${normId} could not accept the message (${res.skipReason ?? "refused"}).`);
 			}
@@ -399,10 +430,33 @@ export class BotOperatorDispatch {
 
 		// Fresh worker start with preferredAgentId so lane and worker identity match the persistent bot
 		// The memory block follows the task: the lane label, the roster line and the chat open on what the operator sent.
-		const fullInstructions = withBotMemoryBlock(
-			message,
-			store.composeBotUnifiedMemoryContext(normId, teamId, teamIncarnationId).promptBlock,
-		);
+		let fullInstructions: string;
+		if (replayedStart && teamId && teamIncarnationId && idempotencyKey && options?.teamMessageId) {
+			const original = store.listTeamMessages(teamId).find((entry) => entry.messageId === options.teamMessageId);
+			const attempt = replayedStart.attemptId ? this.host.getWorkerAttempt(replayedStart.attemptId) : undefined;
+			if (
+				!original ||
+				original.teamIncarnationId !== teamIncarnationId ||
+				original.sender.kind !== "operator" ||
+				!original.targetAgentIds.includes(normId) ||
+				groupMessageBody(original.text) !== message ||
+				idempotencyKey !== dispatchIdentity(teamId, teamIncarnationId, original.messageId, normId) ||
+				!attempt ||
+				attempt.taskId !== replayedStart.laneId ||
+				workerIdForAttempt(attempt) !== keyedRuntime ||
+				attempt.dispatch.controlMessageId !==
+					workerAgentMessageId(this.deps.getSessionManager().getSessionId(), idempotencyKey)
+			)
+				throw new Error("The original group dispatch cannot be verified for replay.");
+			fullInstructions = attempt.dispatch.instructions;
+		} else {
+			if (replayedStart && teamId) throw new Error("The original group message is required for replay.");
+			fullInstructions = withBotMemoryBlock(
+				message,
+				store.composeBotUnifiedMemoryContext(normId, teamId, teamIncarnationId, "worker", options?.teamMessageId)
+					.promptBlock,
+			);
+		}
 
 		const activeIds = Array.from(
 			new Set(
@@ -414,7 +468,7 @@ export class BotOperatorDispatch {
 			),
 		);
 
-		const preferredAgentId = keyedRuntime ?? freshBotRuntimeId();
+		const preferredAgentId = keyedRuntime ?? (teamId ? isolatedGroupBotRuntimeId() : freshBotRuntimeId());
 		assertCurrentBranch();
 		if (!replayedStart) {
 			// Publish the context before execution so recovery can identify the bot's group and history.
@@ -430,11 +484,13 @@ export class BotOperatorDispatch {
 			// The current record returned by the locked mutation, including another parent's edits.
 			...botWorkerStart(this.deps.getSettingsManager().getWorkerModelPinPolicy(), bot),
 			instructions: fullInstructions,
+			...(teamId ? { forkTurns: "none" } : {}),
 			preferredAgentId,
 			// A leader's brief to a bot that has no live worker starts it under the delegation, not the foreground goal.
 			...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
 			...(options?.idempotencyKey ? { messageReplayKey: options.idempotencyKey } : {}),
 			...(options?.thirdParty === true ? { turnOrigin: LINKED_WORKER_RESULT_ORIGIN } : {}),
+			...(teamId && options?.fromRoutine?.thirdParty ? { turnOrigin: options.fromRoutine } : {}),
 			...(ownerDirect ? { ownerDirect: true as const } : {}),
 			// A standing leader's runtime is granted the children it may start (`admitNested`); any other bot is a leaf.
 			...(bot.leader === true ? { delegationLimits: this.host.leaderDelegationLimits() } : {}),
@@ -574,7 +630,7 @@ export class BotOperatorDispatch {
 				: `team-msg-${dispatchIdentity(teamId, incarnation, idempotencyKey)}`;
 		const trimmedMessage = message.trim();
 		let targetAgentIds: string[] = [];
-		let contentForBots = trimmedMessage;
+		const contentForBots = groupMessageBody(message);
 
 		if (trimmedMessage.startsWith("@")) {
 			const spaceIdx = trimmedMessage.indexOf(" ");
@@ -585,7 +641,6 @@ export class BotOperatorDispatch {
 			const matched = members.find((m) => m.toLowerCase() === targetRaw.toLowerCase());
 			if (matched) {
 				targetAgentIds = [matched];
-				contentForBots = spaceIdx === -1 ? "" : trimmedMessage.slice(spaceIdx + 1).trim();
 			} else throw new Error(`Bot ${targetRaw} is not a member of group ${teamId}.`);
 		}
 

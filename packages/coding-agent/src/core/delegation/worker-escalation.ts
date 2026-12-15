@@ -47,6 +47,18 @@ import type { NextAction, Outcome, UncoveredReason } from "./worker-outcome-cont
 const MAX_LISTED_REQUIREMENT_CHARS = 400;
 const LOCAL_PLACEMENT: Placement = { kind: "local_worker" };
 
+/** A task and each successor placed after it, stopping if a task appears again. */
+export function taskAndSuccessors(projection: TaskRuntimeProjection, taskId: string): string[] {
+	const chain = [taskId];
+	for (
+		let next = successorOf(projection, taskId);
+		next !== undefined && !chain.includes(next);
+		next = successorOf(projection, next)
+	)
+		chain.push(next);
+	return chain;
+}
+
 /** The host's coverage reason selects the next approach. Worker prose never supplies instructions. */
 const REQUIREMENT_APPROACH: Readonly<Record<UncoveredReason, string>> = {
 	not_met: "Compare the current result with the requirement and correct the mismatch.",

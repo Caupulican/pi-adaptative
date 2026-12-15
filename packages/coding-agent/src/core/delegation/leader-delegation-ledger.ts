@@ -61,6 +61,7 @@ export const DELEGATION_CLOSE_REASONS = [
 	"deadline",
 	"budget",
 	"allowance",
+	"mail_timeout",
 	"leader_unavailable",
 ] as const;
 export type DelegationCloseReason = (typeof DELEGATION_CLOSE_REASONS)[number];

@@ -10,12 +10,20 @@ export class LaneToolUsage {
 	private readonly reported = new Map<string, BilledUsage>();
 	private readonly activeInvocations = new Set<string>();
 	private readonly pendingFinalReceipts = new Set<string>();
+	private readonly completedInvocations = new Set<string>();
+	private readonly knownLocalInvocations = new Set<string>();
+	private readonly unpricedInvocations = new Set<string>();
+	private settledInvocations = 0;
+	private readonly beginInvocation: () => void;
+	private readonly closeInvocation: () => void;
 	private checkpoint: (() => void) | undefined;
 	private checkpointPending = false;
 	private closed = false;
 
-	constructor(recordUsage?: (usage: BilledUsage) => void) {
+	constructor(recordUsage?: (usage: BilledUsage) => void, beginInvocation?: () => void, closeInvocation?: () => void) {
 		this.recordUsage = recordUsage;
+		this.beginInvocation = beginInvocation ?? (() => undefined);
+		this.closeInvocation = closeInvocation ?? (() => undefined);
 	}
 
 	bindCheckpoint(checkpoint: () => void): void {
@@ -28,7 +36,11 @@ export class LaneToolUsage {
 	}
 
 	/** Execution may stop awaiting a tool before its service response finishes decoding. */
-	async run<T extends AgentToolResult<unknown>>(toolCallId: string, invoke: () => Promise<T> | T): Promise<T> {
+	async run<T extends AgentToolResult<unknown>>(
+		toolCallId: string,
+		invoke: () => Promise<T> | T,
+		knownLocal = false,
+	): Promise<T> {
 		this.assertOpen();
 		if (
 			this.activeInvocations.has(toolCallId) ||
@@ -37,16 +49,26 @@ export class LaneToolUsage {
 		) {
 			throw new Error("Lane tool invocation identity is already active.");
 		}
+		this.beginInvocation();
+		if (knownLocal) this.knownLocalInvocations.add(toolCallId);
 		this.activeInvocations.add(toolCallId);
 		try {
 			const result = await invoke();
+			this.completedInvocations.add(toolCallId);
 			// A tool may declare its first receipt only in its final result. Keep that admitted
 			// identity until message settlement; accounting here could replace a valid result on error.
 			if (result.usage !== undefined) this.pendingFinalReceipts.add(toolCallId);
 			return result;
 		} finally {
 			this.activeInvocations.delete(toolCallId);
-			this.releaseSettledCheckpoint();
+			// If the lane stopped awaiting a local read, there may never be a transcript settlement.
+			// A real service receipt keeps its original billing path regardless of the tool name.
+			if (knownLocal && !this.pendingFinalReceipts.has(toolCallId) && !this.reported.has(toolCallId)) {
+				this.settledInvocations += 1;
+				this.knownLocalInvocations.delete(toolCallId);
+				this.completedInvocations.delete(toolCallId);
+			}
+			this.finishSettlement();
 		}
 	}
 
@@ -61,6 +83,9 @@ export class LaneToolUsage {
 			throw new Error("Lane tool usage owner is closed.");
 		}
 		const current = usageDeltaFromProviderUsage(usage);
+		if (current.costUsd === 0 && !this.knownLocalInvocations.has(toolCallId))
+			this.unpricedInvocations.add(toolCallId);
+		else this.unpricedInvocations.delete(toolCallId);
 		const previous = this.reported.get(toolCallId) ?? EMPTY_ATTEMPT_USAGE;
 		const delta = { ...current };
 		let changed = false;
@@ -80,9 +105,17 @@ export class LaneToolUsage {
 	settle(toolCallId: string, usage?: Usage): void {
 		if (usage) this.report(toolCallId, usage);
 		else this.flushCheckpoint();
+		if (
+			this.completedInvocations.delete(toolCallId) &&
+			!this.unpricedInvocations.has(toolCallId) &&
+			(this.knownLocalInvocations.has(toolCallId) || this.reported.has(toolCallId))
+		)
+			this.settledInvocations += 1;
+		this.knownLocalInvocations.delete(toolCallId);
+		this.unpricedInvocations.delete(toolCallId);
 		this.reported.delete(toolCallId);
 		this.pendingFinalReceipts.delete(toolCallId);
-		this.releaseSettledCheckpoint();
+		this.finishSettlement();
 	}
 
 	private flushCheckpoint(): void {
@@ -97,18 +130,23 @@ export class LaneToolUsage {
 		// Stop new execution immediately, but preserve billing for admitted asynchronous work.
 		// A failed flush must retain both the invocation baseline and its retry-capable owner.
 		this.flushCheckpoint();
-		this.releaseSettledCheckpoint();
+		this.finishSettlement();
 	}
 
-	private releaseSettledCheckpoint(): void {
+	/** No late receipt can follow a closed, drained owner with a durable last checkpoint. */
+	private finishSettlement(): void {
 		if (
-			this.closed &&
-			this.activeInvocations.size === 0 &&
-			this.pendingFinalReceipts.size === 0 &&
-			this.reported.size === 0 &&
-			!this.checkpointPending
-		) {
-			this.checkpoint = undefined;
+			!this.closed ||
+			this.activeInvocations.size ||
+			this.pendingFinalReceipts.size ||
+			this.reported.size ||
+			this.checkpointPending
+		)
+			return;
+		this.checkpoint = undefined;
+		while (this.settledInvocations > 0) {
+			this.settledInvocations -= 1;
+			this.closeInvocation();
 		}
 	}
 }

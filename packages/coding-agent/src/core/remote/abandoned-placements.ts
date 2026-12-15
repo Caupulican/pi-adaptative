@@ -43,6 +43,8 @@ export interface PlacedLateReceipt {
 	/** The placement the job was dispatched with; undefined on a record an older build wrote. */
 	readonly placement: ManagedLanePlacement | undefined;
 	readonly receipt: UsageReceipt;
+	/** A final invoice is settled only after its exact receipt is durable in the owning session. */
+	readonly requireDurableMatch?: boolean;
 }
 
 /** What charging a late receipt did: charged (or found it charged), found its attempt still running, or found no attempt to name. */

@@ -42,7 +42,7 @@ export const COMMANDS = {
 	task: "Gerenciar as etapas de tarefa da sessão (/task para listar; /task add <text>)",
 	steps: "Apelido de /task",
 	chat: "Trocar o chat ativo entre a Mente (raiz), um bot persistente ou uma equipe (/chat [root|<bot>|team:<id>])",
-	bot: "Gerenciar os bots persistentes e falar direto com eles (/bot [list|new <id> [--write] [model] [soul]|soul <id>|open <id>|msg <id> <text>|stop <id>|retire <id>])",
+	bot: "Gerenciar bots persistentes e falar com eles (/bot [list|new <id> [--write] [model] [soul]|model <id> <model>|write <id> on|off|soul <id>|open <id>|msg <id> <text>|stop <id>|retire <id>])",
 	lead: "Ver os objetivos entregues aos líderes, e cancelar, pausar ou retomar um (/lead [list|show <leader>|cancel <leader>|pause <leader>|resume <leader>])",
 	remote: "Pareie outra máquina com /remote pair <nome> <host:porta>. A máquina conectada aparece como um bot remoto.",
 	bots: "Abrir o seletor de chat de bots e equipes (/bots ou /bot)",

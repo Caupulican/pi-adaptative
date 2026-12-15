@@ -30,6 +30,7 @@ import { existsSync, type FSWatcher, mkdirSync, readFileSync, rmSync, writeFileS
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { APP_NAME } from "../../config.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { configFile, stateFile } from "../agent-paths.ts";
@@ -493,6 +494,8 @@ function uninstallCommands(spec: AwayServiceSpec, host: AwayServiceHost): Manage
 }
 
 const MANAGER_COMMAND_TIMEOUT_MS = 30_000;
+/** A closing session gives a handoff install time to finish, then cancels it. */
+const HANDOFF_INSTALL_GRACE_MS = 20_000;
 /** How long an install waits for a daemon to hold the lease after the manager started it. */
 const LEASE_WAIT_MS = 20_000;
 const MAX_MANAGER_TEXT = 400;
@@ -655,6 +658,7 @@ export async function installAwayService(
 		writeDefinition(spec);
 		const failed = await runInstallCommands(spec, deps, existed);
 		if (failed) return { ok: false, detail: interfaceText().botTeam.serviceRefused(failed) };
+		if (deps.signal?.aborted) return { ok: false, detail: "The always-on install was stopped." };
 		const record = readAwayServiceRecord(spec.agentDir);
 		writeAwayServiceRecord(spec.agentDir, {
 			...record,
@@ -895,6 +899,7 @@ export class AwayService {
 	private refused: string | undefined;
 	/** The install whose restart for a replacement failed in this runtime: later replacements launch detached. */
 	private restartFailed: string | undefined;
+	private closing = false;
 	private closed = false;
 
 	constructor(deps: AwayServiceDeps) {
@@ -922,7 +927,7 @@ export class AwayService {
 	 * missing or not current, `off` does nothing. Filesystem reads only, unless an install is due.
 	 */
 	reconcile(awayWork: number): void {
-		if (this.closed || awayWork === 0) return;
+		if (this.closed || this.closing || awayWork === 0) return;
 		const mode = this.deps.autostart();
 		if (mode === "off") return;
 		const service = this.resolve();
@@ -972,7 +977,7 @@ export class AwayService {
 	 * restart in flight already restarts the service. An explicit removal also takes precedence over replacement.
 	 */
 	replaceDaemon(fallback: (reason: string) => void): boolean {
-		if (this.closed) return false;
+		if (this.closed || this.closing) return false;
 		if (this.managing) return true;
 		const service = this.resolve();
 		const { host, resolution } = service;
@@ -994,12 +999,12 @@ export class AwayService {
 
 	/** Explicit commands ignore autostart. Callers waiting on the same operation must take turns. */
 	private async manage(action: "install" | "uninstall"): Promise<AwayServiceOutcome> {
-		while (!this.closed) {
+		while (!this.closed && !this.closing) {
 			await this.managing;
 			if (!this.managing) break;
 		}
 		const words = interfaceText().botTeam;
-		if (this.closed) return { ok: false, detail: words.serviceClosing };
+		if (this.closed || this.closing) return { ok: false, detail: words.serviceClosing };
 		const service = this.resolve();
 		const { resolution } = service;
 		if (!resolution.ok) {
@@ -1033,5 +1038,13 @@ export class AwayService {
 		this.closed = true;
 		this.abort.abort();
 		await this.managing;
+	}
+
+	/** Let a handoff reconciliation finish, within a bound, before cancelling and joining the manager. */
+	async closeAfterHandoff(): Promise<void> {
+		this.closing = true;
+		if (this.managing && !(await runSettlesWithin(this.managing, HANDOFF_INSTALL_GRACE_MS)))
+			this.deps.warn("The always-on service operation did not finish before shutdown; it was stopped.");
+		await this.close();
 	}
 }

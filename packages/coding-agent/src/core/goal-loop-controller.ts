@@ -33,7 +33,11 @@ export function goalBudgetExhaustion(state: GoalState): string | undefined {
 
 export interface GoalLoopControllerDeps {
 	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot;
-	prompt(text: string, goal: GoalState): Promise<GoalContinuationTurnOutcome | undefined>;
+	prompt(
+		text: string,
+		goal: GoalState,
+		decision: GoalRuntimeSnapshot["continuation"],
+	): Promise<GoalContinuationTurnOutcome | undefined>;
 	reopenUnsupportedCompletion?(): boolean;
 	recordGoalContinuationFailure(error: unknown, goal: GoalState): void;
 	markGoalBudgetLimited(reason: string): void;
@@ -79,8 +83,10 @@ export class GoalLoopController {
 		const prompt = buildGoalContinuationPrompt();
 		let turn: GoalContinuationTurnOutcome | undefined;
 		try {
-			turn = await this.deps.prompt(prompt.text, goal);
+			turn = await this.deps.prompt(prompt.text, goal, snapshot.continuation);
 		} catch (error) {
+			if (error instanceof ObjectiveExecutionInterruptedError && error.reason === "continuation_changed")
+				return { submitted: false, snapshot: this.deps.getGoalRuntimeSnapshot(options) };
 			if (
 				!(
 					isContinuationNotAdmitted(error) ||

@@ -475,6 +475,12 @@ export class MergeLandings {
 		this.wake = wake;
 	}
 
+	/** The landing still owns its next attempt during the scheduled backoff. */
+	awaitingRetry(planId: string, nodeId: string, version: number): boolean {
+		const state = this.joins.get(joinKey(planId, nodeId));
+		return state?.version === version && state.timer !== undefined;
+	}
+
 	start(
 		planId: string,
 		nodeId: string,

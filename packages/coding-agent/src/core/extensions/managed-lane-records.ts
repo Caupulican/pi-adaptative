@@ -67,6 +67,8 @@ export interface ManagedLaneDispatch {
  * `reportManagedLane` carries none (`NO_MANAGED_LANE_HOST_FACTS`), and only the host's own placer of a remote job supplies them.
  */
 export interface ManagedLaneHostFacts {
+	/** The host's linked-job placer owns this ordinary remote-job dispatch. Never an extension claim. */
+	readonly linkedJob?: true;
 	/** The existing hub-owned delegation this remote leader turn or helper serves. Never an extension claim. */
 	readonly delegationObjectiveId?: string;
 	/** A validated action from a successful remote leader report, supplied only by its trusted placer. */

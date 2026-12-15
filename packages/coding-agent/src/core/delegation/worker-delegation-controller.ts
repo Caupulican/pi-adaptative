@@ -102,7 +102,6 @@ import {
 	isLeasedOrRunningAttemptStatus,
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 } from "../orchestration/task-runtime-state.ts";
-import { successorOf } from "../orchestration/task-successor.ts";
 import { type VerifierVerdict, verdictOfReasonCode, verdictReasonCode } from "../orchestration/verification-verdict.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
@@ -140,9 +139,11 @@ import { executeToolkitScript } from "../toolkit/script-runner.ts";
 import { disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import { AsyncRetainedReleases, type ReleaseAttemptResult, RetainedReleases } from "../util/resource-release.ts";
+import { BotGroupWorkerIsolation } from "./bot-group-worker-isolation.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageDirectory } from "./bot-message-contract.ts";
 import { createBotMessageBroker } from "./bot-message-directory.ts";
 import type { PreparePlanBot } from "./bot-plan-target.ts";
+import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
 import { type BotSessionCompilation, compileBotSessionContract } from "./bot-session-compile.ts";
 import { importRecordedParentWrites } from "./foreground-parent-writes.ts";
 import { unmetGoalDependencyReason } from "./goal-dependency-gate.ts";
@@ -180,7 +181,7 @@ import {
 	isReadOnlySurveyClaim,
 	isVerificationPending,
 	MAX_WORKER_CLAIM_BLOCKER_CHARS,
-	reviewWorkerClaim,
+	rejudgedOutcome,
 	withoutVerificationPending,
 	withVerificationPending,
 } from "./worker-claim.ts";
@@ -214,7 +215,7 @@ import {
 import type { WorkerDelegationResourceSnapshot } from "./worker-delegation-resource-snapshot.ts";
 import { WorkerDirectoryAdmission, workerPreflightSignal } from "./worker-directory-admission.ts";
 import { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
-import { admittedRerunPlacement, lanePlacementAt } from "./worker-escalation.ts";
+import { admittedRerunPlacement, lanePlacementAt, taskAndSuccessors } from "./worker-escalation.ts";
 import {
 	buildWorkerExecutionPlan,
 	compileWorkerExecutionGrant,
@@ -342,6 +343,8 @@ export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
 	readonly prepareBot?: PreparePlanBot;
 	onBackgroundActivity?(): void;
 	createBotMessageDirectory?(senderAgentId: string, attemptId: string): BotMessageDirectory;
+	/** The session's durable bot binding identifies group runtimes, including follow-ups and recovered attempts. */
+	isGroupBotRuntime?(agentId: string): boolean;
 	isRecoveryReady?(): boolean;
 	/** The subscription allowance the fleet's room reads per worker account; absent leaves that term unbounded. */
 	fleetAllowance?: FleetAllowancePort;
@@ -418,19 +421,11 @@ function boundedReleaseCause(cause: string): string {
 	return boundedLine(cause, MAX_RETAINED_RELEASE_CAUSE_CHARS);
 }
 
-/** A task followed by each successor an escalation rung placed after it, in chain order; a task seen again ends the chain. */
-function taskAndSuccessors(projection: TaskRuntimeProjection, taskId: string): string[] {
-	const chain = [taskId];
-	for (
-		let next = successorOf(projection, taskId);
-		next !== undefined && !chain.includes(next);
-		next = successorOf(projection, next)
-	)
-		chain.push(next);
-	return chain;
-}
-
 export class WorkerDelegationController {
+	private readonly groupIsolation = new BotGroupWorkerIsolation(
+		(id) => this.deps.isGroupBotRuntime?.(id) === true,
+		(id) => this.lifecycle.getAgent(id)?.rootAgentId,
+	);
 	private readonly fitRoute = new WorkerFitRoute(this.fitRoutePort());
 	private readonly knowledgeGrants = new WeakMap<readonly KnowledgeGrantReference[], KnowledgeGrant>();
 	private readonly schedulerPreflight = Symbol("worker scheduler preflight");
@@ -2674,12 +2669,18 @@ export class WorkerDelegationController {
 		mode: SanitizedContextForkMode,
 		canZoom = true,
 	): { view: boolean; messages: SanitizedContextForkMessage[] } {
+		const groupRoot =
+			this.groupIsolation.root(request.reuseAgentId) ??
+			this.groupIsolation.root(request.preferredAgentId) ??
+			this.groupIsolation.root(request.parentAgentId);
+		if (groupRoot && !request.parentAgentId) return { view: false, messages: [] };
 		const forked =
 			mode.kind === "none"
 				? []
 				: request.parentAgentId
 					? selectSanitizedContextFork(this.workerParentForkMessages(request.parentAgentId), mode)
 					: sharedRootWorkerFork(this.deps.getSessionManager(), mode);
+		if (groupRoot) return { view: false, messages: forked };
 		const chat =
 			request.verificationOfTaskId || request.reviewOf ? undefined : this.deps.getContinuousChatBirthView?.();
 		if (!chat) return { view: false, messages: forked };
@@ -4703,8 +4704,15 @@ export class WorkerDelegationController {
 		const grantedMemory =
 			prepared.attempt.grant?.allowedTools.some((toolName) => WORKER_MEMORY_BROKER_TOOL_NAME_SET.has(toolName)) ===
 			true;
-		const executionPlan =
-			this.carriesThirdPartyWords(prepared.attempt.attemptId) && !grantedMemory
+		const runtimeId = workerIdForAttempt(prepared.attempt) ?? prepared.record.laneId;
+		const groupRoot =
+			this.groupIsolation.root(runtimeId) ?? this.groupIsolation.root(prepared.attempt.dispatch.parentAgentId);
+		const groupRuntime = groupRoot !== undefined;
+		if (groupRoot && !isIsolatedGroupBotRuntimeId(groupRoot))
+			return this.rejectPrepared(prepared, "group_worker_requires_isolated_generation");
+		const executionPlan = groupRoot
+			? this.groupIsolation.plan(admission.executionPlan, groupRoot !== runtimeId)
+			: this.carriesThirdPartyWords(prepared.attempt.attemptId) && !grantedMemory
 				? withoutOwnerMemory(admission.executionPlan)
 				: admission.executionPlan;
 		if (prepared.attempt.status === "queued") {
@@ -5159,9 +5167,11 @@ export class WorkerDelegationController {
 					.map(
 						(manifest): ToolDecision => ({
 							tool: manifest.toolName,
-							code: "memory-withheld-third-party",
+							code: groupRuntime ? "group-isolation" : "memory-withheld-third-party",
 							owner: "worker memory policy",
-							detail: "the attempt started carrying a third party's words",
+							detail: groupRuntime
+								? "the worker belongs to an isolated group"
+								: "the attempt started carrying a third party's words",
 						}),
 					),
 				...toolSurface.withheld,
@@ -5298,9 +5308,10 @@ export class WorkerDelegationController {
 			projectContextFiles: this.deps.getSettingsManager().getProjectContextFiles(),
 			...(() => {
 				// An attempt that carries a third party's words gets no owner preferences, as a root run on them gets no memory.
-				const personaGuidance = this.carriesThirdPartyWords(durableHandle.attemptId)
-					? undefined
-					: this.deps.getHandoffPersonaGuidance?.();
+				const personaGuidance =
+					groupRuntime || this.carriesThirdPartyWords(durableHandle.attemptId)
+						? undefined
+						: this.deps.getHandoffPersonaGuidance?.();
 				return personaGuidance ? { personaGuidance } : {};
 			})(),
 			...(verificationSubject ? { verificationSubjectTaskId: verificationSubject } : {}),
@@ -6040,20 +6051,6 @@ export class WorkerDelegationController {
 		this.scheduler.drain();
 		this.terminalHandoffs.signal();
 	}
-}
-
-/**
- * The same outcome with a host-revised claim, re-judged by the same gate that judged the original:
- * items System One settled no longer hold the claim in parent review, and an item still open does.
- */
-function rejudgedOutcome(
-	outcome: WorkerRunOutcome,
-	request: WorkerRequest,
-	cwd: string,
-	claim: WorkerClaim,
-	taskScope?: { requirementIds?: readonly string[]; acceptanceCriteria?: readonly string[] },
-) {
-	return { ...outcome, ...reviewWorkerClaim({ request, claim, cwd, ...taskScope }) };
 }
 
 export type { WorkerDelegationRequest } from "./worker-delegation-request.ts";

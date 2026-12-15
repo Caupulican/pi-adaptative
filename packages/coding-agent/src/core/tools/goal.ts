@@ -13,6 +13,7 @@ import {
 	goalCompletionKey,
 } from "../goals/goal-completion-admission.ts";
 import { completionGateSet, type GoalCompletionEvidence } from "../goals/goal-completion-record.ts";
+import { AGENT_BLOCK_GUIDANCE } from "../goals/goal-continuation-defaults.ts";
 import {
 	type GoalStateRevision,
 	getGoalStateRevision,
@@ -1501,8 +1502,7 @@ export function createGoalLifecycleToolDefinitions(
 	const updateGoal: ToolDefinition = {
 		name: GOAL_LIFECYCLE_TOOL_NAMES[2],
 		label: GOAL_LIFECYCLE_TOOL_NAMES[2],
-		description:
-			"Update the goal's status. active records progress after verifiable progress in the current turn; it never resumes a stopped goal. complete needs current evidence that proves the full objective, with no required work remaining. blocked needs the same verified owner/approval boundary or capability impossibility for three consecutive no-progress goal turns despite distinct recovery approaches, and no meaningful progress possible without owner input or external change; put the evidence and attempted approaches in reason; never use it because work is hard, slow, uncertain or would benefit from clarification. paused only when the owner explicitly asks to stop or pause this goal; then stop goal work (only the owner resumes it, with /goal resume).",
+		description: `Update the goal's status. active records progress after verifiable progress in the current turn; it never resumes a stopped goal. complete needs current evidence that proves the full objective, with no required work remaining. ${AGENT_BLOCK_GUIDANCE} Put the evidence and attempted approaches in reason; never block because work is hard, slow, uncertain or would benefit from clarification. paused only when the owner explicitly asks to stop or pause this goal; then stop goal work (only the owner resumes it, with /goal resume).`,
 		promptSnippet: "Update goal status",
 		neverDefer: true,
 		executionMode: (args) => (args?.status === "complete" ? "foreground_barrier" : "parallel"),

@@ -26,6 +26,7 @@ import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
 import type { ModelFact } from "./capabilities.ts";
 import { type HostLock, RUNNER_LOCK, takeHostLock, watchHostLockRelease } from "./host-lock.ts";
+import type { JobInvoiceReader } from "./job-invoice-publisher.ts";
 import {
 	bindJobOutcomeToOffer,
 	boundedJobSummary,
@@ -186,9 +187,12 @@ export class JobRunner {
 		string,
 		{ readonly record: ExecutorJobRecord; readonly outcome: JobOutcome; readonly workspace: string | undefined }
 	>();
+	private retryAlarm?: WallAlarm;
 	private published = "";
 	private disposed = false;
-	private readonly isMeteredAttempt?: (attemptId: string) => boolean | undefined;
+	private readonly attemptInvoice?: JobInvoiceReader;
+	private readonly sessionId?: () => string;
+	private readonly onPendingInvoice?: (record: ExecutorJobRecord) => void;
 	private retiring = false;
 
 	constructor(options: {
@@ -196,7 +200,9 @@ export class JobRunner {
 		session: JobRunnerSession;
 		models: () => ModelFact[];
 		room: () => number;
-		isMeteredAttempt?: (attemptId: string) => boolean | undefined;
+		attemptInvoice?: JobInvoiceReader;
+		sessionId?: () => string;
+		onPendingInvoice?: (record: ExecutorJobRecord) => void;
 		timers?: TimerPort;
 	}) {
 		this.agentDir = options.agentDir;
@@ -204,7 +210,9 @@ export class JobRunner {
 		this.session = options.session;
 		this.models = options.models;
 		this.room = options.room;
-		this.isMeteredAttempt = options.isMeteredAttempt;
+		this.attemptInvoice = options.attemptInvoice;
+		this.sessionId = options.sessionId;
+		this.onPendingInvoice = options.onPendingInvoice;
 		this.timers = options.timers ?? SYSTEM_TIMER_PORT;
 		this.watch = new DirectoryWatch([inDir(options.agentDir)], () => this.scan());
 	}
@@ -309,6 +317,7 @@ export class JobRunner {
 		this.stopWaitingForLock?.();
 		this.stopWaitingForLock = undefined;
 		this.watch.stop();
+		this.retryAlarm?.stop();
 		this.stopLaneRecords?.();
 		this.stopLaneRecords = undefined;
 		for (const tracked of this.tracked.values()) tracked.alarm?.stop();
@@ -337,9 +346,10 @@ export class JobRunner {
 		this.honorCancelMarks(this.store.in.scan().marks);
 		for (const record of this.store.in.list()) {
 			const name = remoteRecordName(record.placerId, record.jobId);
+			if (this.unsettled.has(name)) continue;
 			if (record.state === "admitted") {
 				// A job whose deadline passed while it waited for a runner is finished here, not started only to be cancelled.
-				const reason = record.cancel ?? (this.timers.now() >= record.deadlineAt ? "deadline" : undefined);
+				const reason = this.stopReason(record);
 				if (reason !== undefined)
 					this.finish(record, { ...this.cancelledOutcome(reason, ""), usage: neverStartedJobUsage(record.offer) });
 				else void this.claim(record);
@@ -358,6 +368,14 @@ export class JobRunner {
 		this.store.prune(this.timers.now(), (refs) => this.session.acknowledgePlacedJobTerminals(refs));
 	}
 
+	private scheduleRetry(): void {
+		if (this.retryAlarm || this.disposed) return;
+		this.retryAlarm = alarmAt(this.timers, this.timers.now() + 30_000, () => {
+			this.retryAlarm = undefined;
+			if (this.lock?.stillHeld()) this.retryUnsettled();
+		});
+	}
+
 	/**
 	 * Retries what an unreadable record held back: outcomes already computed, and lanes that ended while their record could not be read
 	 * (their outcome is read from the record once it reads again). Runs at the end of a scan, after the scan has read every record.
@@ -369,6 +387,60 @@ export class JobRunner {
 			tracked.record && isLaneTerminalStatus(tracked.record.status) ? [tracked.record] : [],
 		);
 		if (ended.length > 0) this.observe(ended);
+		else this.maybeRetire();
+	}
+
+	private stopReason(record: ExecutorJobRecord): JobCancelReason | undefined {
+		return (
+			record.cancel ??
+			this.store.in.cancelMarkOf(remoteRecordName(record.placerId, record.jobId)) ??
+			(this.timers.now() >= record.deadlineAt ? "deadline" : undefined)
+		);
+	}
+
+	/** Only an explicit refusal or an admission fence can establish that no worker ever ran. */
+	private finishRejectedStart(record: ExecutorJobRecord, workspace?: string, refusal?: string): void {
+		const current = this.store.in.read(remoteRecordName(record.placerId, record.jobId)) ?? record;
+		const reason = this.stopReason(current);
+		const outcome: JobOutcome = reason
+			? this.cancelledOutcome(reason, "")
+			: {
+					status: "failed",
+					blockerCode: "preflight_failed",
+					summary: boundedUtf8Text(redactKnownSecrets(refusal ?? ""), MAX_JOB_SUMMARY_BYTES),
+				};
+		const neverStarted = !current.laneId && (refusal !== undefined || !!record.cancel);
+		this.finish(
+			current,
+			neverStarted ? { ...outcome, usage: neverStartedJobUsage(current.offer) } : outcome,
+			workspace,
+		);
+	}
+
+	private bindLane(
+		record: ExecutorJobRecord,
+		laneId: string,
+		invoiceSource: ExecutorJobRecord["invoiceSource"],
+		phase: "enqueue" | "started",
+	): ExecutorJobRecord {
+		const saved = this.store.updateExecuted(record.placerId, record.jobId, (current) => {
+			if (
+				current.state !== "running" ||
+				!isSelf(current.runner, this.self) ||
+				(current.laneId && current.laneId !== laneId)
+			)
+				throw new Error("Job admission changed.");
+			const cancel = this.stopReason(current);
+			if (cancel && phase === "enqueue") return { ...current, cancel };
+			return {
+				...current,
+				...(cancel ? { cancel } : {}),
+				laneId,
+				...(invoiceSource ? { v: 2 as const, invoiceSource } : {}),
+			};
+		});
+		if (!saved) throw new Error("The job record is unavailable at admission.");
+		return saved;
 	}
 
 	private async claim(admitted: ExecutorJobRecord): Promise<void> {
@@ -380,47 +452,51 @@ export class JobRunner {
 			return { ...current, state: "running", runner: this.self };
 		});
 		if (!claimed || !record) return;
-		// An answer-only job starts in an empty directory of its own. The directory is recorded before the worker starts, so a
-		// runner that dies later leaves a record that names it: the next runner removes it. A runner that dies between making
-		// the directory and recording it leaves one no record names: the next runner's sweep removes it (`sweepOrphanWorkspaces`).
-		const workspace = record.checkout ?? mkdtempSync(join(tmpdir(), `${JOB_DIRECTORY_PREFIX}${process.pid}-`));
-		// Only an answer-only job's own directory is this runner's to remove: an offered checkout never is.
-		const ownWorkspace = record.checkout === undefined ? workspace : undefined;
-		if (ownWorkspace !== undefined)
-			this.store.updateExecuted(record.placerId, record.jobId, (current) => ({
-				...current,
-				workspace: ownWorkspace,
-			}));
+		let bound = record;
+		let ownWorkspace: string | undefined;
+		let startedLane: LaneRecord | undefined;
 		this.starting.add(name);
-		journalJob(this.agentDir, { side: "executor", jobId: record.jobId, peer: record.placerId, event: "running" });
-		this.store.appendOutbox(record.placerId, record.jobId, (seq) => ({
-			t: "job.progress",
-			jobId: record.jobId,
-			seq,
-			phase: "preparing",
-		}));
 		try {
-			const started = await this.session.startWorkerDelegation(
-				buildJobWorkerRequest(record, workspace, this.timers.now()),
-			);
+			// A checkout is never removed. Persist a private workspace before dispatch for crash cleanup.
+			const workspace = record.checkout ?? mkdtempSync(join(tmpdir(), `${JOB_DIRECTORY_PREFIX}${process.pid}-`));
+			ownWorkspace = record.checkout === undefined ? workspace : undefined;
+			if (ownWorkspace !== undefined)
+				this.store.updateExecuted(record.placerId, record.jobId, (current) => ({
+					...current,
+					workspace: ownWorkspace,
+				}));
+			journalJob(this.agentDir, { side: "executor", jobId: record.jobId, peer: record.placerId, event: "running" });
+			this.store.appendOutbox(record.placerId, record.jobId, (seq) => ({
+				t: "job.progress",
+				jobId: record.jobId,
+				seq,
+				phase: "preparing",
+			}));
+			const sessionId = this.sessionId?.();
+			const request = buildJobWorkerRequest(record, workspace, this.timers.now());
+			// Under the job lock, honor stops that arrived during preparation and retain the invoice
+			// source before an admitted attempt can run, even if the start response never arrives.
+			const sourceOf = (attemptId?: string) =>
+				sessionId && attemptId && this.attemptInvoice ? { sessionId, attemptId } : undefined;
+			request.assertReceiptAdmission = (enqueue) => {
+				if (this.disposed || this.sessionId?.() !== sessionId) throw new Error("Job runner session changed.");
+				if (!enqueue) return;
+				bound = this.bindLane(record, enqueue.taskId, sourceOf(enqueue.attemptId), "enqueue");
+				if (bound.cancel) throw new Error("Job stopped before admission.");
+			};
+			const started = await this.session.startWorkerDelegation(request);
 			if (!started.started) {
-				this.finish(
-					record,
-					{
-						status: "failed",
-						blockerCode: "preflight_failed",
-						summary: boundedUtf8Text(redactKnownSecrets(started.skipReason), MAX_JOB_SUMMARY_BYTES),
-						usage: neverStartedJobUsage(record.offer),
-					},
-					ownWorkspace,
-				);
+				this.finishRejectedStart(bound, ownWorkspace, started.skipReason);
 				return;
 			}
+			startedLane = started.record;
 			const laneId = started.record.laneId;
 			const tracked: Tracked = { placerId: record.placerId, jobId: record.jobId, record: started.record };
 			tracked.alarm = alarmAt(this.timers, record.deadlineAt, () => this.deadline(tracked));
 			this.tracked.set(laneId, tracked);
-			this.store.updateExecuted(record.placerId, record.jobId, (current) => ({ ...current, laneId }));
+			// Replays bypass enqueue, and a stop can also race the response to a fresh start.
+			bound = this.bindLane(record, laneId, sourceOf(started.record.attemptId), "started");
+			if (bound.cancel && !isLaneTerminalStatus(started.record.status)) this.cancelWorker(tracked, bound.cancel);
 			this.store.appendOutbox(record.placerId, record.jobId, (seq) => ({
 				t: "job.progress",
 				jobId: record.jobId,
@@ -429,11 +505,18 @@ export class JobRunner {
 			}));
 			if (isLaneTerminalStatus(started.record.status)) this.observe([started.record]);
 		} catch (error) {
-			harnessLog.warn("link", "a placed job's worker could not start", {
-				jobId: record.jobId,
-				reason: error instanceof Error ? error.name : "unknown",
-			});
-			this.finish(record, { status: "failed", blockerCode: "preflight_failed", summary: "" }, ownWorkspace);
+			if (startedLane) {
+				// A progress write cannot turn a started worker into a failed preflight or delete its workspace.
+				harnessLog.warn("link", "could not publish worker progress", { jobId: record.jobId });
+				if (isLaneTerminalStatus(startedLane.status)) this.observe([startedLane]);
+				return;
+			}
+			if (!bound.cancel)
+				harnessLog.warn("link", "a placed job's worker could not start", {
+					jobId: record.jobId,
+					reason: error instanceof Error ? error.name : "unknown",
+				});
+			this.finishRejectedStart(bound, ownWorkspace);
 		} finally {
 			this.starting.delete(name);
 			this.maybeRetire();
@@ -491,10 +574,22 @@ export class JobRunner {
 			// the placer's own, so it is released here.
 			if (state.kind === "unreadable") {
 				if (this.store.in.cancelMarkOf(name) !== undefined) this.tracked.delete(lane.laneId);
+				else this.scheduleRetry();
+				continue;
+			}
+			if (state.kind === "absent") {
+				this.tracked.delete(lane.laneId);
+				continue;
+			}
+			let outcome: JobOutcome;
+			try {
+				outcome = this.outcomeOf(state.record, lane, lane.status);
+			} catch {
+				this.scheduleRetry();
 				continue;
 			}
 			this.tracked.delete(lane.laneId);
-			if (state.kind === "valid") this.finish(state.record, this.outcomeOf(state.record, lane, lane.status));
+			this.finish(state.record, outcome);
 		}
 		this.maybeRetire();
 	}
@@ -518,18 +613,27 @@ export class JobRunner {
 				: status === "budget_exhausted"
 					? "budget_exhausted"
 					: ((reasonCode ? blockerForSourceCode(reasonCode) : undefined) ?? "unclassified");
-		const costUsd = result?.usage.costUsd ?? lane.costUsd;
-		const metered = record.offer.leader && lane.attemptId ? this.isMeteredAttempt?.(lane.attemptId) : undefined;
-		const meteredCostUsd = metered === false ? 0 : metered === true ? costUsd : undefined;
-		const totalTokens = result?.usage.totalTokens;
-		const usage =
-			costUsd !== undefined || meteredCostUsd !== undefined || totalTokens !== undefined
-				? {
-						...(costUsd !== undefined ? { costUsd } : {}),
-						...(meteredCostUsd !== undefined ? { meteredCostUsd } : {}),
-						...(totalTokens !== undefined ? { totalTokens } : {}),
-					}
-				: undefined;
+		// The cumulative lane/result estimate is not a final bill. The attempt owner checks every generation,
+		// including compaction, before the one receipt identity can be consumed.
+		const source = record.invoiceSource;
+		let invoice: JobOutcome["usage"];
+		if (
+			lane.attemptId &&
+			(!source || (source.sessionId === this.sessionId?.() && source.attemptId === lane.attemptId))
+		) {
+			try {
+				invoice = this.attemptInvoice?.(lane.attemptId, placedJobReference(record.placerId, record.jobId));
+			} catch {
+				// The outcome remains valid. The publisher will retry against the same retained source.
+				harnessLog.warn("link", "could not read a job invoice at completion", { jobId: record.jobId });
+			}
+		}
+		const usage = invoice && {
+			...invoice,
+			...(invoice.totalTokens === undefined && result?.usage.totalTokens !== undefined
+				? { totalTokens: result.usage.totalTokens }
+				: {}),
+		};
 		if (record.cancel) return { ...this.cancelledOutcome(record.cancel, summary), ...(usage ? { usage } : {}) };
 		return bindJobOutcomeToOffer(
 			{
@@ -555,14 +659,27 @@ export class JobRunner {
 		workspace: string | undefined = record.workspace,
 	): void {
 		const name = remoteRecordName(record.placerId, record.jobId);
-		const closed = this.store.appendOutbox(
-			record.placerId,
-			record.jobId,
-			(seq) => ({ t: "job.outcome", jobId: record.jobId, seq, outcome }),
-			"terminal",
-		);
-		if (this.store.in.inspect(name).kind === "unreadable") {
+		let closed: ExecutorJobRecord | undefined;
+		try {
+			closed = this.store.appendOutbox(
+				record.placerId,
+				record.jobId,
+				(seq) => ({ t: "job.outcome", jobId: record.jobId, seq, outcome }),
+				"terminal",
+				record.invoiceSource && outcome.usage === undefined
+					? { ...record.invoiceSource, since: this.timers.now() }
+					: undefined,
+			);
+		} catch (error) {
+			if (!this.unsettled.has(name))
+				harnessLog.warn("link", "could not persist a job outcome", {
+					jobId: record.jobId,
+					reason: error instanceof Error ? error.name : "unknown",
+				});
+		}
+		if (!closed && this.store.in.inspect(name).kind !== "absent") {
 			this.unsettled.set(name, { record, outcome, workspace });
+			this.scheduleRetry();
 			return;
 		}
 		this.unsettled.delete(name);
@@ -574,7 +691,9 @@ export class JobRunner {
 				event: "finished",
 				code: outcome.blockerCode ?? outcome.status,
 			});
-		this.session.acknowledgePlacedJobTerminals([placedJobReference(record.placerId, record.jobId)]);
+		if (closed?.pendingInvoice) this.onPendingInvoice?.(closed);
+		else if (closed?.state === "terminal")
+			this.session.acknowledgePlacedJobTerminals([placedJobReference(record.placerId, record.jobId)]);
 		// The empty directory of an answer-only job goes with the job, once its outcome is recorded.
 		if (workspace !== undefined) rmSync(workspace, { recursive: true, force: true });
 	}

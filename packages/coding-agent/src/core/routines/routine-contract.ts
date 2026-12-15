@@ -35,7 +35,7 @@ import {
 	isPositiveSafeInteger,
 	isSha256Hex,
 } from "../util/value-guards.ts";
-import { type RoutineAwayClaimGate, routineAwayCharge, routineAwayCharged } from "./routine-away-spend.ts";
+import { type RoutineAwayClaimGate, routineAwayCharged } from "./routine-away-spend.ts";
 
 /** Read here by the journeys that bound runs away; the bound itself lives in `routine-away-spend.ts`. */
 export { routineAwaySpendRoom } from "./routine-away-spend.ts";
@@ -43,6 +43,7 @@ export { routineAwaySpendRoom } from "./routine-away-spend.ts";
 import {
 	canonicalCalendarCron,
 	canonicalCalendarTimeZone,
+	canonicalDailyWindow,
 	isCalendarTimeZone,
 	isCalendarTimeZoneName,
 	latestCalendarSlotAtOrBefore,
@@ -51,10 +52,31 @@ import {
 	MAX_CALENDAR_TIME_ZONE_CHARS,
 	nextCalendarSlotAfter,
 } from "./calendar-schedule.ts";
+import {
+	hasSessionPromptWorkerFields,
+	MAX_ROUTINE_READY_LEAD_MS,
+	MIN_ROUTINE_START_WINDOW_MS,
+	readyWindowOf,
+	routineLongestReadyLead,
+	routineReadyLead,
+	sessionWakeOf,
+} from "./routine-clock-schedule.ts";
+
+export {
+	MAX_ROUTINE_DERIVED_READY_LEAD_MS,
+	MAX_ROUTINE_READY_LEAD_MS,
+	MIN_ROUTINE_START_WINDOW_MS,
+	ROUTINE_READY_LEAD_DEFAULT_MS,
+	routineLongestReadyLead,
+	routineReadyLead,
+	routineStartDeadline,
+} from "./routine-clock-schedule.ts";
+
 import { boundedRoutineText as boundedString } from "./routine-field-guards.ts";
 import { MAX_ROUTINE_PROGRESS_BRIEF_CHARS, parseRoutineProgress, type RoutineProgress } from "./routine-progress.ts";
 import { parseRoutineArmAuthority, type RoutineArmAuthority, routineWakeRefusal } from "./routine-provenance.ts";
 import {
+	isSessionPromptSchedule,
 	parseRoutineSaveOrigin,
 	type RoutineSaveOrigin,
 	routineReceiptOrigin,
@@ -97,15 +119,7 @@ export const MAX_ROUTINE_SUMMARY_CHARS = 1_000;
 /** `nextRunAt` of a routine with no slot left to place: an event routine, or a schedule that has run out of slots. It is not an instant. */
 export const ROUTINE_NO_NEXT_RUN_AT = Number.MAX_SAFE_INTEGER;
 export const MAX_ROUTINE_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$";
-/** Shortest start window: timer and claim latency must never close a window by themselves. */
-export const MIN_ROUTINE_START_WINDOW_MS = 60_000;
 export const MAX_ROUTINE_LATENESS_MS = 366 * 86_400_000;
-/** Longest explicit early-start lead of a `readyBy` schedule. */
-export const MAX_ROUTINE_READY_LEAD_MS = 12 * 3_600_000;
-/** Lead of a `readyBy` schedule without `readyLeadMs` and without a measured run yet. */
-export const ROUTINE_READY_LEAD_DEFAULT_MS = 15 * 60_000;
-/** Bound of a lead derived from measured runs. */
-export const MAX_ROUTINE_DERIVED_READY_LEAD_MS = 2 * 3_600_000;
 /** Measured run times a routine keeps for its derived lead, newest last. */
 export const MAX_ROUTINE_RUN_DURATIONS = 5;
 /** Consumed owner-intake origins kept after their routine is deleted, so a replay never recreates it. */
@@ -164,6 +178,7 @@ const intervalSchema = Type.Object(
 	{
 		kind: Type.Literal("interval"),
 		intervalMs: Type.Integer({ minimum: MIN_ROUTINE_INTERVAL_MS, maximum: MAX_DATE_EPOCH_MS }),
+		wakeSession: Type.Optional(Type.Boolean()),
 		expiresAt: expiresAtField,
 		...readyFields,
 	},
@@ -190,12 +205,25 @@ const onceSchema = Type.Object(
 const calendarSchema = Type.Object(
 	{
 		kind: Type.Literal("calendar"),
-		cron: Type.String({
-			minLength: 9,
-			maxLength: MAX_CALENDAR_CRON_CHARS,
-			description:
-				"Five fields: minute hour day-of-month month day-of-week (0 or 7 is Sunday). Numbers, *, ranges a-b, steps /n and comma lists only. A day field starting with * (including */n) is unrestricted; when neither day field starts with *, either may match, otherwise both must.",
-		}),
+		cron: Type.Optional(
+			Type.String({
+				minLength: 9,
+				maxLength: MAX_CALENDAR_CRON_CHARS,
+				description:
+					"Five fields: minute hour day-of-month month day-of-week (0 or 7 is Sunday). Numbers, *, ranges a-b, steps /n and comma lists only. A day field starting with * (including */n) is unrestricted; when neither day field starts with *, either may match, otherwise both must.",
+			}),
+		),
+		dailyWindow: Type.Optional(
+			Type.Object(
+				{
+					start: Type.String({ pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }),
+					end: Type.String({ pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }),
+					everyMinutes: Type.Integer({ minimum: 1, maximum: 1440 }),
+				},
+				{ additionalProperties: false },
+			),
+		),
+		wakeSession: Type.Optional(Type.Boolean()),
 		timeZone: Type.Optional(
 			Type.String({
 				minLength: 1,
@@ -390,7 +418,6 @@ export type PersistentRoutineTarget =
 	| { readonly kind: "team"; readonly teamId: string }
 	| { readonly kind: "session"; readonly parentSessionId: string };
 
-/** Session-only execution snapshot created by the host after authority and knowledge admission. */
 /** Explicit schedule. The cursor is mutable independently of immutable routine revision. */
 export type RoutineSchedule =
 	/**
@@ -541,7 +568,7 @@ export interface RoutineIntakeNoticeRecord {
 	/** Timing parts the host chose, told with a creation. */
 	readonly defaults?: readonly string[];
 	readonly outcome:
-		| { readonly kind: "created"; readonly routineId: string; readonly cadence: string }
+		| { readonly kind: "created"; readonly routineId: string; readonly cadence: string; readonly wakeSession?: true }
 		| { readonly kind: "refused" | "dropped"; readonly reason: string };
 }
 
@@ -601,7 +628,7 @@ export class RoutineIntakeBranchChanged extends Error {
 }
 
 /** Why the store refused a host intake creation; anything else thrown is not a refusal and may be retried. */
-export type RoutineIntakeRefusalReason = "consumed" | "window_cap" | "live_cap";
+export type RoutineIntakeRefusalReason = "consumed" | "window_cap" | "live_cap" | "admission";
 
 export class RoutineIntakeRefusal extends Error {
 	readonly reason: RoutineIntakeRefusalReason;
@@ -667,10 +694,10 @@ export interface UpsertPersistentRoutineInput extends RoutineSaveOrigin {
 	 */
 	readonly intakeOrigin?: RoutineIntakeOrigin;
 	/**
-	 * Run under the store lock before an intake creation writes anything; throws {@link RoutineIntakeBranchChanged}
-	 * when the owner's branch changed since the request was judged, so a request navigated away from creates nothing.
+	 * Revalidate the judged branch and owner evidence under the store lock. Automatic intake throws
+	 * {@link RoutineIntakeBranchChanged} when a later pass needs to reconsider the request.
 	 */
-	readonly intakeGuard?: () => void;
+	readonly requestGuard?: () => void;
 	/**
 	 * A routine tool save: the owner sources in the model's context when it ran, recorded on the session's intake state
 	 * in the same write so intake never reads them. Session targets only.
@@ -841,7 +868,7 @@ export function routineOccurrenceSettled(item: RoutineOccurrence, nowMs: number)
  * When an entry stops holding journal room by time alone: an uncertain run whose uncertainty was delivered, once the
  * uncertain retention passes. Undefined when it settles only with a store change, or already settled.
  */
-function routineSettlesAt(item: RoutineOccurrence, nowMs: number): number | undefined {
+export function routineSettlesAt(item: RoutineOccurrence, nowMs: number): number | undefined {
 	if (
 		item.phase !== "uncertain" ||
 		item.result?.delivery !== "acknowledged" ||
@@ -875,29 +902,6 @@ export function routineJournalShare(
 /** Whether the journal may drop the entry now: settled, and no longer charged to the away spend bound. */
 export function routineJournalRemovable(item: RoutineOccurrence, nowMs: number): boolean {
 	return routineOccurrenceSettled(item, nowMs) && !routineAwayCharged(item, nowMs);
-}
-
-/**
- * Whether the journal can take one more entry (it is below capacity, or holds an entry it may drop); when it cannot,
- * the earliest instant an entry becomes droppable by time alone: its uncertain retention or away charge ending
- * (undefined: only a store change makes room). Replay tombstone capacity is the store's own concern.
- */
-export function routineJournalRoom(
-	occurrences: readonly RoutineOccurrence[],
-	nowMs: number,
-): { readonly room: boolean; readonly exit?: number } {
-	if (occurrences.length < MAX_ROUTINE_OCCURRENCES) return { room: true };
-	let exit: number | undefined;
-	for (const item of occurrences) {
-		if (routineJournalRemovable(item, nowMs)) return { room: true };
-		const settledAt = routineOccurrenceSettled(item, nowMs) ? nowMs : routineSettlesAt(item, nowMs);
-		if (settledAt === undefined) continue;
-		const charge = routineAwayCharge(item, { maxUsdPerRun: 0 }, nowMs);
-		if (charge && charge.until === undefined) continue;
-		const at = Math.max(settledAt, charge?.until ?? settledAt);
-		if (at > nowMs) exit = Math.min(exit ?? Number.POSITIVE_INFINITY, at);
-	}
-	return { room: false, ...(exit === undefined ? {} : { exit }) };
 }
 
 export interface RoutineDelivery {
@@ -1046,6 +1050,8 @@ export function routineTriggerEvents(
 
 export interface RoutineOccurrenceClaimInput {
 	readonly nowMs: number;
+	/** Opening instant of the live session, for session-only clock slot eligibility. */
+	readonly sessionOpenedAt?: number;
 	readonly owner: string;
 	readonly leaseMs: number;
 	readonly limit: number;
@@ -1215,26 +1221,6 @@ export function parseRoutineAuthoringInput(value: unknown): RoutineAuthoringInpu
 	return { routineId: value.routineId, prompt: value.prompt.trim(), schedule };
 }
 
-/**
- * The early-start fields of an authored or stored clock schedule, in canonical form: `readyLeadMs` only with `readyBy`,
- * one minute to {@link MAX_ROUTINE_READY_LEAD_MS}, and shorter than an interval's period.
- */
-function readyWindowOf(value: Record<string, unknown>, intervalMs?: number): RoutineReadyWindow {
-	if (value.readyBy === undefined && value.readyLeadMs === undefined) return {};
-	if (value.readyBy !== true) throw new TypeError("Routine readyLeadMs needs readyBy: true.");
-	const lead = value.readyLeadMs;
-	if (lead === undefined) return { readyBy: true };
-	if (
-		typeof lead !== "number" ||
-		!Number.isSafeInteger(lead) ||
-		lead < MIN_ROUTINE_START_WINDOW_MS ||
-		lead > MAX_ROUTINE_READY_LEAD_MS ||
-		(intervalMs !== undefined && lead >= intervalMs)
-	)
-		throw new TypeError("Routine readyLeadMs must be one minute to 12 hours and shorter than its interval.");
-	return { readyBy: true, readyLeadMs: lead };
-}
-
 export function parseRoutineScheduleInput(
 	value: unknown,
 ): Exclude<RoutineScheduleInput, { source: "watch" }> | RoutineWatchSchedule {
@@ -1253,6 +1239,7 @@ export function parseRoutineScheduleInput(
 			kind: "interval",
 			intervalMs: value.intervalMs,
 			...expiry,
+			...sessionWakeOf(value),
 			...readyWindowOf(value, value.intervalMs),
 		};
 	if (
@@ -1269,7 +1256,12 @@ export function parseRoutineScheduleInput(
 			...readyWindowOf(value),
 		};
 	if (value.kind === "calendar" && hasOnlyKeys(value, scheduleInputFields.calendar)) {
-		const cron = canonicalCalendarCron(value.cron);
+		if ((value.cron === undefined) === (value.dailyWindow === undefined))
+			throw new TypeError("Calendar schedule requires exactly one of cron or dailyWindow.");
+		const rule =
+			value.dailyWindow === undefined
+				? { cron: canonicalCalendarCron(value.cron) }
+				: { dailyWindow: canonicalDailyWindow(value.dailyWindow) };
 		if (
 			value.maxLatenessMs !== undefined &&
 			(!Number.isSafeInteger(value.maxLatenessMs) ||
@@ -1279,7 +1271,8 @@ export function parseRoutineScheduleInput(
 			throw new TypeError("Calendar lateness bound must be between one minute and 366 days.");
 		return {
 			kind: "calendar",
-			cron,
+			...rule,
+			...sessionWakeOf(value, value.dailyWindow !== undefined),
 			...(value.timeZone === undefined ? {} : { timeZone: canonicalCalendarTimeZone(value.timeZone) }),
 			...(value.maxLatenessMs === undefined ? {} : { maxLatenessMs: value.maxLatenessMs as number }),
 			...expiry,
@@ -1395,7 +1388,7 @@ export function routineScheduleInputOf(schedule: RoutineSchedule): RoutineSchedu
 		if (value === undefined || (field === "readyLeadMs" && !("readyBy" in schedule && schedule.readyBy))) continue;
 		if (field === "readyBy" || field === "stopAfterFirstRun" || field === "ownPullRequests") {
 			if (value) input[field] = true;
-		} else input[field] = Array.isArray(value) ? [...value] : value;
+		} else input[field] = typeof value === "object" ? structuredClone(value) : value;
 	}
 	return input as RoutineScheduleInput;
 }
@@ -1413,7 +1406,8 @@ export function routineSlotRule(schedule: RoutineScheduleInput): RoutineSchedule
 		case "calendar":
 			return {
 				kind: "calendar",
-				cron: schedule.cron,
+				...(schedule.cron === undefined ? {} : { cron: schedule.cron }),
+				...(schedule.dailyWindow === undefined ? {} : { dailyWindow: { ...schedule.dailyWindow } }),
 				...(schedule.timeZone === undefined ? {} : { timeZone: schedule.timeZone }),
 			};
 		case "event":
@@ -1448,38 +1442,6 @@ export function routineSlotRule(schedule: RoutineScheduleInput): RoutineSchedule
 export function routineZoneUnsupported(schedule: RoutineSchedule): string | undefined {
 	if (schedule.kind !== "calendar" || isCalendarTimeZone(schedule.timeZone)) return undefined;
 	return `Calendar time zone "${schedule.timeZone}" is not supported by this runtime, so the routine's slots cannot be placed here.`;
-}
-
-/** Latest instant a scheduled occurrence may start; undefined when its schedule sets no window. */
-export function routineStartDeadline(schedule: RoutineSchedule, scheduledAt: number): number | undefined {
-	if (schedule.kind === "once") return schedule.notAfter;
-	if (schedule.kind === "calendar" && schedule.maxLatenessMs !== undefined)
-		return scheduledAt + schedule.maxLatenessMs;
-	return undefined;
-}
-
-/** The longest lead a schedule's `readyBy` window can take: its explicit lead or the derived bound; 0 without one. */
-export function routineLongestReadyLead(schedule: RoutineSchedule): number {
-	if (schedule.kind === "event" || !schedule.readyBy) return 0;
-	return schedule.readyLeadMs ?? MAX_ROUTINE_DERIVED_READY_LEAD_MS;
-}
-
-/**
- * How long before its slot a `readyBy` run may start: `readyLeadMs`, otherwise the slowest of the routine's measured
- * runs (`runDurations`) plus a quarter and one minute, kept between one minute and
- * {@link MAX_ROUTINE_DERIVED_READY_LEAD_MS}, or {@link ROUTINE_READY_LEAD_DEFAULT_MS} before any measured run.
- * Undefined without `readyBy`.
- */
-export function routineReadyLead(
-	routine: Pick<RoutineDefinitionView, "schedule" | "runDurations">,
-): number | undefined {
-	const schedule = routine.schedule;
-	if (schedule.kind === "event" || !schedule.readyBy) return undefined;
-	if (schedule.readyLeadMs !== undefined) return schedule.readyLeadMs;
-	const durations = routine.runDurations ?? [];
-	if (durations.length === 0) return ROUTINE_READY_LEAD_DEFAULT_MS;
-	const derived = Math.ceil(Math.max(...durations) * 1.25) + 60_000;
-	return Math.min(MAX_ROUTINE_DERIVED_READY_LEAD_MS, Math.max(MIN_ROUTINE_START_WINDOW_MS, derived));
 }
 
 /**
@@ -2054,6 +2016,9 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			};
 		}
 		const result = value.result === undefined ? undefined : parseRoutineResult(value.result, parentOrigin.sessionId);
+		const direct =
+			isSessionPromptSchedule(definition.schedule) && (trigger.kind === "schedule" || trigger.kind === "manual");
+		if (direct && hasSessionPromptWorkerFields(value, result)) return undefined;
 		const priorUncertaintyResult =
 			value.priorUncertaintyResult === undefined
 				? undefined
@@ -2083,7 +2048,8 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			result &&
 			!dispatchKey &&
 			(executionRef ||
-				(result.outcome !== "cancelled" && !(trigger.kind === "watch" && result.outcome === "succeeded")))
+				(result.outcome !== "cancelled" &&
+					!((trigger.kind === "watch" || direct) && result.outcome === "succeeded")))
 		)
 			return undefined;
 		// Only a dispatched run of a routine with a stated end can report that end met.
@@ -2262,6 +2228,8 @@ export function parseRoutineSchedule(value: unknown): RoutineSchedule {
 		if (
 			authored.kind === "calendar" &&
 			authored.cron === value.cron &&
+			isDeepStrictEqual(authored.dailyWindow, value.dailyWindow) &&
+			(value.dailyWindow === undefined || authored.wakeSession === value.wakeSession) &&
 			isCalendarTimeZoneName(timeZone) &&
 			isEpochMillis(anchorAt)
 		)
@@ -2527,11 +2495,16 @@ export function parseRoutineIntakeNoticeRecord(value: unknown): RoutineIntakeNot
 		throw new TypeError("Routine intake notice is invalid.");
 	const outcome = value.outcome;
 	let parsed: RoutineIntakeNoticeRecord["outcome"];
-	if (outcome.kind === "created" && hasOnlyKeys(outcome, ["kind", "routineId", "cadence"]))
+	if (
+		outcome.kind === "created" &&
+		hasOnlyKeys(outcome, ["kind", "routineId", "cadence", "wakeSession"]) &&
+		(outcome.wakeSession === undefined || outcome.wakeSession === true)
+	)
 		parsed = {
 			kind: "created",
 			routineId: boundedString(outcome.routineId, 128, "routine id"),
 			cadence: boundedString(outcome.cadence, MAX_ROUTINE_INTAKE_TEXT_CHARS, "cadence"),
+			...(outcome.wakeSession === true ? { wakeSession: true as const } : {}),
 		};
 	else if ((outcome.kind === "refused" || outcome.kind === "dropped") && hasOnlyKeys(outcome, ["kind", "reason"]))
 		parsed = {

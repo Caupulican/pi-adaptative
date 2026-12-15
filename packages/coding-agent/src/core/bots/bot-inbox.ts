@@ -53,6 +53,7 @@ import {
 	tellUnreadableHomeRecord,
 } from "./bot-home-records.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
+import { type BotTurnOutcome, type NamedBotReceipt, readBotTurnOutcome } from "./bot-schedule-outcome.ts";
 
 /** Most messages waiting at once: a host that does not take them is not given an unbounded queue. */
 export const MAX_BOT_INBOX_MESSAGES = 32;
@@ -72,6 +73,7 @@ const MAIL_REFUSED = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.mail\.refused\.json$/
 /** A mail record the bot's session took, kept until the turn that took it ends (`markBotInboxMailGiven`). */
 const PHONE_WAITING = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.phone\.json$/;
 const PHONE_REFUSED = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.phone\.refused\.json$/;
+const MAIL_REFUSING = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.mail\.refusing\.json$/;
 const MAIL_GIVEN = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.mail\.given\.json$/;
 /** Either kind of stop. */
 const ANY_STOP = /^\d{15}-[0-9a-f-]{36}\.(?:scoped\.)?stop\.json$/;
@@ -110,11 +112,15 @@ export interface BotInboxMessage {
 	readonly mode?: BotInboxMode;
 	/** A scheduled delivery that can run only in the sending project. */
 	readonly projectBound?: true;
+	/** Exclusive end of this scheduled slot's daily window, including while queued. */
+	readonly expiresAt?: number;
 	readonly phone?: BotPhoneCommand;
 	readonly at: number;
 	readonly from: BotInboxSender;
 	/** The origin the sending host recorded for the words (a `.mail.json` record); absent for the owner's words. */
 	readonly origin?: TurnOriginRecord;
+	/** Frozen before the first attempt to deliver a bot-to-bot answer. */
+	readonly replySnapshot?: { readonly answer: string; readonly thirdParty: boolean };
 }
 
 export interface BotInboxRefusal extends BotInboxMessage {
@@ -175,14 +181,48 @@ function parseMessage(
 	const bound = parsed.record.projectBound;
 	if (bound !== (boundFile ? true : undefined)) return undefined;
 	if (boundFile && !origin && !(phone && validPhoneCommand(command) && command.action === "steer")) return undefined;
+	const expiresAt = parsed.record.expiresAt;
+	if (expiresAt !== undefined && !validScheduledExpiry(expiresAt, boundFile, origin)) return undefined;
+	const replySnapshot = parsed.record.replySnapshot;
+	if (
+		replySnapshot !== undefined &&
+		(!origin?.from?.startsWith("bot:") ||
+			!origin.ref?.startsWith("mail:") ||
+			!isPlainRecord(replySnapshot) ||
+			typeof replySnapshot.answer !== "string" ||
+			typeof replySnapshot.thirdParty !== "boolean")
+	)
+		return undefined;
 	return {
 		...parsed.head,
 		...(phone ? { phone: command as BotPhoneCommand } : {}),
 		...(bound ? { projectBound: true as const } : {}),
+		...(expiresAt !== undefined ? { expiresAt } : {}),
 		from,
 		...(mode !== undefined ? { mode: mode as BotInboxMode } : {}),
 		...(origin ? { origin } : {}),
+		...(replySnapshot !== undefined
+			? { replySnapshot: replySnapshot as { answer: string; thirdParty: boolean } }
+			: {}),
 	};
+}
+
+function validScheduledExpiry(value: unknown, bound: boolean, origin?: TurnOriginRecord): value is number {
+	return (
+		bound &&
+		scheduledBotSourceRef(origin) !== undefined &&
+		typeof value === "number" &&
+		Number.isSafeInteger(value) &&
+		value > 0
+	);
+}
+
+/** Persist the reply before its first delivery so later turns cannot change a retry. */
+export function snapshotBotInboxReply(
+	item: BotInboxItem,
+	replySnapshot: NonNullable<BotInboxMessage["replySnapshot"]>,
+): void {
+	writeFileAtomicSync(item.file, `${JSON.stringify({ ...item.message, replySnapshot })}\n`, { mode: 0o600 });
 }
 
 function parseRefusal(
@@ -223,7 +263,6 @@ function parseScope(value: unknown): FleetStopScope | undefined {
 	return { kind: "scoped", attempts: value.attempts, plans: value.plans };
 }
 
-/** The messages waiting for the bot's session, the owner's words and mail together, oldest first. */
 /**
  * The owner told of an inbox record that did not read (`tellUnreadableHomeRecord`), and, for a record set aside that
  * still names a mail's origin, `setAsideMail` given that origin and the reason in English: the mail's sender is
@@ -246,7 +285,38 @@ export function tellUnreadableInboxRecord(
 			// Not JSON, or gone: it names no origin and gets no reply; a goal that waits for it reads that the inbox no longer
 			// holds it (`botInboxHoldsMail`) and stops waiting.
 		}
-		if (origin) setAsideMail(origin, `its record in the bot's inbox did not read (${reason}) and was set aside`);
+		if (origin) {
+			const why = `its record in the bot's inbox did not read (${reason}) and was set aside`;
+			const match = /^(\d{15})-([0-9a-f-]{36})(\.project)?\.mail(?:\.given|\.refusing)?\.json$/.exec(
+				file.slice(dirname(file).length + 1),
+			);
+			if (match) {
+				try {
+					const pending = join(dirname(file), `${match[1]}-${match[2]}${match[3] ?? ""}.mail.refusing.json`);
+					if (!existsSync(pending))
+						writeFileAtomicSync(
+							pending,
+							`${JSON.stringify({
+								version: 1,
+								id: match[2],
+								agentId,
+								text: "Unreadable mail",
+								at: Number(match[1]),
+								from: { pid: process.pid, cwd: process.cwd() },
+								origin,
+								reason: why,
+								refusedAt: Date.now(),
+								...(match[3] ? { projectBound: true } : {}),
+							})}\n`,
+							{ mode: 0o600 },
+						);
+					return;
+				} catch (error) {
+					warn(`Could not retain the unreadable mail's refusal: ${String(error)}`);
+				}
+			}
+			setAsideMail(origin, why);
+		}
 	};
 }
 
@@ -284,6 +354,7 @@ export function readBotInboxRefusals(
 	unreadable: (file: string, reason: string, setAside: boolean) => void,
 ): BotInboxItem<BotInboxRefusal>[] {
 	const dir = botInboxDir(agentDir, agentId);
+	// Older builds could settle a frozen answer under the refusal suffix; keep it for replay, not chat.
 	return [
 		...readHomeRecords(dir, REFUSED, (value) => parseRefusal(value, agentId, false), unreadable),
 		...readHomeRecords(
@@ -298,7 +369,9 @@ export function readBotInboxRefusals(
 			(value, name) => parseRefusal(value, agentId, true, false, name.includes(".project.mail.")),
 			unreadable,
 		),
-	].sort((a, b) => a.message.at - b.message.at);
+	]
+		.filter((item) => item.message.replySnapshot === undefined)
+		.sort((a, b) => a.message.at - b.message.at);
 }
 
 /** The file names of the messages waiting (both kinds) and of the mail given whose turn has not ended; from the names alone. */
@@ -308,6 +381,7 @@ function waitingNames(dir: string): string[] {
 		...homeRecordNames(dir, MAIL_WAITING),
 		...homeRecordNames(dir, PHONE_WAITING),
 		...homeRecordNames(dir, MAIL_GIVEN),
+		...homeRecordNames(dir, MAIL_REFUSING),
 	];
 }
 
@@ -336,12 +410,18 @@ export function botInboxHoldsMail(agentDir: string, agentId: string, ref: string
 	return findHeldMail(botInboxDir(agentDir, agentId), agentId, ref).state !== "absent";
 }
 
-function findHeldMail(dir: string, agentId: string, ref: string): HeldMailLookup {
+function findHeldMail(dir: string, agentId: string, ref: string, includeRefused = false): HeldMailLookup {
 	for (let pass = 0; pass < 3; pass++) {
 		let moved = false;
 		let names: string[];
 		try {
-			names = readdirSync(dir).filter((name) => MAIL_WAITING.test(name) || MAIL_GIVEN.test(name));
+			names = readdirSync(dir).filter(
+				(name) =>
+					MAIL_WAITING.test(name) ||
+					MAIL_GIVEN.test(name) ||
+					MAIL_REFUSING.test(name) ||
+					(includeRefused && MAIL_REFUSED.test(name)),
+			);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
 			throw error;
@@ -364,6 +444,20 @@ function findHeldMail(dir: string, agentId: string, ref: string): HeldMailLookup
 	}
 	// Still moving after three reads: it is in hand, and a later pass reads it again.
 	return { state: "moving" };
+}
+
+/** A replay must name the same words and origin; only project-bound mail pins its sending directory. */
+function assertMatchingMail(item: BotInboxItem, input: Parameters<typeof enqueueBotInbox>[1]): void {
+	const held = item.message;
+	if (
+		held.text !== input.text ||
+		held.mode !== input.mode ||
+		held.projectBound !== input.projectBound ||
+		(held.expiresAt !== undefined && held.expiresAt !== input.expiresAt) ||
+		JSON.stringify(held.origin) !== JSON.stringify(parseTurnOriginRecord(input.origin)) ||
+		(input.projectBound && held.from.cwd !== input.from.cwd)
+	)
+		throw new Error("The bot mail replay reference is already held for different input.");
 }
 
 /**
@@ -459,6 +553,7 @@ export function enqueueBotInbox(
 		text: string;
 		mode?: BotInboxMode;
 		projectBound?: true;
+		expiresAt?: number;
 		/** Occurrence creation time identifies its mailbox file; at remains the owner-stop clock. */
 		occurrenceCreatedAt?: number;
 		phone?: BotPhoneCommand;
@@ -482,12 +577,18 @@ function writeBotInboxMessage(agentDir: string, input: Parameters<typeof enqueue
 		input.phone?.command.slice(0, 32) ??
 		(input.projectBound ? input.origin?.ref?.match(/^routine:([a-f0-9]{32})$/)?.[1] : undefined);
 	if (input.projectBound && !key) throw new Error("A project-bound delivery requires a routine occurrence reference.");
+	if (
+		input.expiresAt !== undefined &&
+		!validScheduledExpiry(input.expiresAt, input.projectBound === true, input.origin)
+	)
+		throw new Error("Only a scheduled project delivery may have a daily window cutoff.");
 	const id = key ? messageIdFromKey(key) : randomUUID();
 	const message: BotInboxMessage = {
 		version: 1,
 		id,
 		...(input.phone ? { phone: input.phone } : {}),
 		...(input.projectBound ? { projectBound: true as const } : {}),
+		...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
 		agentId: input.agentId,
 		text: input.text,
 		at: input.at,
@@ -501,8 +602,11 @@ function writeBotInboxMessage(agentDir: string, input: Parameters<typeof enqueue
 	if (input.projectBound && !input.origin && input.phone?.action !== "steer")
 		throw new Error("A project-bound command must steer a task or deliver a scheduled prompt.");
 	if (input.origin?.ref !== undefined) {
-		const held = findHeldMail(dir, input.agentId, input.origin.ref);
-		if (held.state === "found") return held.item;
+		const held = findHeldMail(dir, input.agentId, input.origin.ref, true);
+		if (held.state === "found") {
+			assertMatchingMail(held.item, input);
+			return held.item;
+		}
 		if (held.state === "moving")
 			throw new Error("The bot inbox changed while checking for this mail. Retry the same delivery.");
 	}
@@ -527,39 +631,44 @@ function writeBotInboxMessage(agentDir: string, input: Parameters<typeof enqueue
 }
 
 /** Exact evidence that the inbox accepted one project-bound occurrence, including a turn refused or already taken. */
-export function hasNamedBotReceipt(
+export function readNamedBotReceipt(
 	agentDir: string,
 	agentId: string,
 	occurrenceId: string,
 	createdAt: number,
 	cwd: string,
-): boolean {
+): NamedBotReceipt | undefined {
 	const ref = routineBotOccurrenceRef(occurrenceId);
 	const id = messageIdFromKey(ref.slice("routine:".length));
 	const stem = join(botInboxDir(agentDir, agentId), `${messageStem(createdAt, id)}.project.mail`);
-	for (const status of ["", ".given", ".refused", ".taken"]) {
+	for (const suffix of ["", ".given", ".refusing", ".refused", ".taken"]) {
 		try {
-			const item = parseMessage(
-				JSON.parse(readFileSync(`${stem}${status}.json`, "utf8")),
-				agentId,
-				true,
-				false,
-				true,
-			);
-			if (item?.id === id && item.origin?.ref === ref && item.from.cwd === cwd) return true;
+			const raw: unknown = JSON.parse(readFileSync(`${stem}${suffix}.json`, "utf8"));
+			const item = parseMessage(raw, agentId, true, false, true);
+			if (item?.id !== id || scheduledBotSourceRef(item.origin) !== ref || item.from.cwd !== cwd) continue;
+			if (suffix === ".taken") return readBotTurnOutcome(isPlainRecord(raw) ? raw.turnOutcome : undefined);
+			if (suffix === ".given") return "submitted";
+			return suffix ? "refused" : "queued";
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 	}
-	return false;
+	return undefined;
+}
+
+export function hasNamedBotReceipt(...args: Parameters<typeof readNamedBotReceipt>): boolean {
+	return readNamedBotReceipt(...args) !== undefined;
 }
 
 /** The bot's session accepted the message: it leaves the queue. */
-export function takeBotInboxMessage(item: BotInboxItem): void {
+export function takeBotInboxMessage(item: BotInboxItem, turnOutcome?: BotTurnOutcome): void {
 	if (item.message.projectBound && !item.message.phone) {
 		// Retain a bounded receipt so a scheduler killed after enqueue can prove acceptance without repeating the turn.
 		const receipt = item.file.replace(/\.mail(?:\.given)?\.json$/, ".mail.taken.json");
 		renameSync(item.file, receipt);
+		// If the host exits between writes the receipt still proves delivery, with execution unknown.
+		if (turnOutcome !== undefined)
+			writeFileAtomicSync(receipt, `${JSON.stringify({ ...item.message, turnOutcome })}\n`, { mode: 0o600 });
 		keepNewestHomeRecords(dirname(item.file), PROJECT_TAKEN, MAX_BOT_INBOX_MESSAGES);
 		return;
 	}
@@ -589,6 +698,21 @@ export function readBotInboxGiven(
 	);
 }
 
+/** Input and unsettled replies that can require a closed bot's host to reopen. */
+export function readBotInboxOwed(
+	agentDir: string,
+	agentId: string,
+	warn: (message: string) => void,
+	refuse: (origin: TurnOriginRecord, reason: string) => void,
+): BotInboxItem[] {
+	const unreadable = tellUnreadableInboxRecord(agentId, warn, refuse);
+	return [
+		...readBotInbox(agentDir, agentId, unreadable),
+		...readBotInboxGiven(agentDir, agentId, unreadable),
+		...readBotInboxRefusing(agentDir, agentId, unreadable),
+	];
+}
+
 /**
  * Puts the given mail back in the queue, for the host that has just taken the bot's lock: the process that gave it is gone
  * (or closed the session before its turn ended), so whether its turn ran is read from the session's transcript when it
@@ -598,6 +722,51 @@ export function restoreGivenBotInboxMail(agentDir: string, agentId: string): voi
 	const dir = botInboxDir(agentDir, agentId);
 	for (const name of homeRecordNames(dir, MAIL_GIVEN))
 		renameSync(join(dir, name), join(dir, name.replace(/\.mail\.given\.json$/, ".mail.json")));
+}
+
+/** Moves a refused mail out of the runnable queue before delivering its negative answer. */
+export function holdBotInboxRefusal(item: BotInboxItem, reason: string, at: number): void {
+	if (!item.message.origin) throw new Error("A refusal obligation needs an origin.");
+	const file = item.file.replace(/\.mail(?:\.given)?\.json$/, ".mail.refusing.json");
+	if (file === item.file) throw new Error("Not a waiting mail record.");
+	renameSync(item.file, file);
+	// A crash before this write still leaves a non-runnable obligation, with a generic reason.
+	writeFileAtomicSync(file, `${JSON.stringify({ ...item.message, reason, refusedAt: at })}\n`, { mode: 0o600 });
+}
+
+/** Refusal obligations, including one interrupted immediately after its atomic rename. */
+export function readBotInboxRefusing(
+	agentDir: string,
+	agentId: string,
+	unreadable: (file: string, reason: string, setAside: boolean) => void,
+): BotInboxItem<BotInboxRefusal>[] {
+	return readHomeRecords(
+		botInboxDir(agentDir, agentId),
+		MAIL_REFUSING,
+		(value, name) => {
+			const message = parseMessage(value, agentId, true, false, name.includes(".project.mail."));
+			if (!message) return undefined;
+			const record = isPlainRecord(value) ? value : {};
+			return {
+				...message,
+				refusedAt: typeof record.refusedAt === "number" ? record.refusedAt : message.at,
+				reason: typeof record.reason === "string" ? record.reason : "The bot did not take this mail.",
+			};
+		},
+		unreadable,
+	);
+}
+
+/** Preserve a refusal for chat; a delivered frozen answer is no refusal and leaves no refusal receipt. */
+export function settleBotInboxRefusal(item: BotInboxItem<BotInboxRefusal>): void {
+	if (item.message.replySnapshot) {
+		rmSync(item.file, { force: true });
+		return;
+	}
+	const target = item.file.replace(/\.mail\.refusing\.json$/, ".mail.refused.json");
+	writeFileAtomicSync(target, `${JSON.stringify(item.message)}\n`, { mode: 0o600 });
+	rmSync(item.file, { force: true });
+	keepNewestHomeRecords(dirname(item.file), MAIL_REFUSED, MAX_REFUSED_KEPT);
 }
 
 /** The bot's session refused the message: it leaves the queue as a refused record with `reason`, and old records go. */

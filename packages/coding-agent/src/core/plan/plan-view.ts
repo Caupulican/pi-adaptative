@@ -327,20 +327,25 @@ export function activeRootPlan(projection: PlanProjection): PlanView | undefined
 
 /** The running root plan among `listPlanViews` output: active and not a leader's subgraph. */
 export function runningRootPlan(views: readonly PlanView[]): PlanView | undefined {
-	return views.find((view) => view.status === "active" && view.subgraphOf === undefined);
+	return views.find((view) => isActivePlanView(view) && view.subgraphOf === undefined);
+}
+
+/** Only an active plan can direct new work. Paused plans remain open for inspection. */
+export function isActivePlanView(view: PlanView): boolean {
+	return view.status === "active";
 }
 
 /** A plan the owner should look at: paused, or running with a step held for a re-plan or a decision. */
 export function planNeedsAttention(view: PlanView): boolean {
-	return view.status === "paused" || (view.status === "active" && view.counts.held > 0);
+	return view.status === "paused" || (isActivePlanView(view) && view.counts.held > 0);
 }
 
 /** A plan with a step running now. */
 export function planIsMoving(view: PlanView): boolean {
-	return view.status === "active" && view.counts.running > 0;
+	return isActivePlanView(view) && view.counts.running > 0;
 }
 
 /** A plan still being carried out: running or paused (a closed, unsupported or lost plan is history). */
 export function isOpenPlanView(view: PlanView): view is PlanView & { readonly status: "active" | "paused" } {
-	return view.status === "active" || view.status === "paused";
+	return isActivePlanView(view) || view.status === "paused";
 }

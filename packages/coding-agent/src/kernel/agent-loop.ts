@@ -32,6 +32,8 @@ import type {
 	ToolCallStartContext,
 	ToolCallStartReservation,
 } from "./loop-config.ts";
+import { abortedErrorMessage, createLoopFailureMessage, emitFailedTurn } from "./loop-failure.ts";
+import { admitLoopInputs } from "./loop-input.ts";
 import { advanceMessageContentRevision, messageHistoryVersion } from "./message-revision.ts";
 import {
 	startPlannedAgentProviderRequest,
@@ -132,19 +134,18 @@ import {
 	readAgentToolPolicyDeniedError,
 	safeErrorMessage,
 } from "./types.ts";
-import { createEmptyUsage } from "./usage.ts";
 import { isEnabledSwitch } from "./utils/environment-flags.ts";
 import { sanitizeBinaryOutput } from "./utils/shell-output.ts";
 import { isPlainRecord, isRecordObject } from "./utils/value-guards.ts";
 import { retainedVerificationDetails, VerificationObligationTracker } from "./verification-obligations.ts";
 import { isExternalEvidenceMessage } from "./worker-control-stamp.ts";
 
+export { abortedErrorMessage } from "./loop-failure.ts";
 export {
 	composeRequestSystemPrompt,
 	narrowRequestMaxTokens,
 	resolveRequestPreflightMaxTokens,
 } from "./provider-request-planner.ts";
-
 export { getToolCallRepairInfo } from "./tool-result-events.ts";
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
@@ -277,23 +278,22 @@ export async function runAgentLoop(
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
 	continuationState: AgentLoopContinuationState = createAgentLoopContinuationState(),
+	queuedPrompts = false,
 ): Promise<AgentMessage[]> {
-	const newMessages: AgentMessage[] = [];
 	const currentContext = snapshotRequestContext(context, config);
 	const atLimit = providerTurnLimitReached(config, continuationState);
-	let turnStarted = false;
 	await emit({ type: "agent_start" });
-	for (const prompt of prompts) {
-		if ((await config.admitQueuedInput?.(prompt, signal)) === false) continue;
-		if (!atLimit && !turnStarted) {
-			await emit({ type: "turn_start" });
-			turnStarted = true;
-			if ((await config.admitQueuedInput?.(prompt, signal)) === false) continue;
-		}
-		await emit({ type: "message_start", message: prompt });
-		await emit({ type: "message_end", message: prompt });
-		if ((await config.admitQueuedInput?.(prompt, signal)) === false) continue;
-		newMessages.push(prompt);
+	const { admitted: newMessages, started: turnStarted } = await admitLoopInputs(prompts, {
+		config,
+		emit,
+		signal,
+		queued: queuedPrompts,
+		beforeFirst: atLimit ? undefined : () => emit({ type: "turn_start" }),
+	});
+	if (queuedPrompts && signal?.aborted) {
+		if (turnStarted) await emitFailedTurn(config, signal, emit, newMessages);
+		await emit({ type: "agent_end", messages: newMessages });
+		return newMessages;
 	}
 	if (atLimit) {
 		await emitProviderTurnLimitStop(config, continuationState, newMessages, emit);
@@ -348,40 +348,6 @@ function assertContinuableContext(context: AgentContext): void {
 	if (context.messages[context.messages.length - 1].role === "assistant") {
 		throw new Error("Cannot continue from message role: assistant");
 	}
-}
-
-/**
- * A named abort (`agent.abort("send now")`) keeps its name in the aborted message so a transcript
- * can tell it from Escape. Unnamed aborts and non-abort failures keep their message as is.
- */
-export function abortedErrorMessage(
-	base: string | undefined,
-	aborted: boolean,
-	abortReason: unknown,
-): string | undefined {
-	if (!aborted || typeof abortReason !== "string" || abortReason.length === 0) return base;
-	const text = base ?? "Operation aborted";
-	return text === abortReason ? `Operation aborted (${abortReason})` : `${text} (${abortReason})`;
-}
-
-function createLoopFailureMessage(
-	error: unknown,
-	model: AgentLoopConfig["model"],
-	aborted: boolean,
-	abortReason?: unknown,
-): AssistantMessage {
-	const errorMessage = abortedErrorMessage(describeThrownToolError(error).message, aborted, abortReason);
-	return {
-		role: "assistant",
-		content: [{ type: "text", text: "" }],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: createEmptyUsage(),
-		stopReason: aborted ? "aborted" : "error",
-		errorMessage,
-		timestamp: Date.now(),
-	};
 }
 
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
@@ -521,23 +487,11 @@ async function runLoop(
 	let previousAssistantForDegenerateCollapse: AssistantMessage | undefined;
 	let openTurnStarted = true;
 	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingMessages: AgentMessage[] = signal?.aborted ? [] : (await config.getSteeringMessages?.()) || [];
 	const processPendingMessages = async (beforeFirst?: () => Promise<void>): Promise<boolean> => {
-		const admitted: AgentMessage[] = [];
-		let started = false;
-		// Only an owner/user turn can change authority or intent; custom steering/follow-ups must not re-admit
-		// unchanged operations. Count every owner message so live admission aligns with transcript restoration.
-		for (const message of pendingMessages) {
-			if ((await config.admitQueuedInput?.(message, signal)) === false) continue;
-			if (!started && beforeFirst) {
-				started = true;
-				await beforeFirst();
-				if ((await config.admitQueuedInput?.(message, signal)) === false) continue;
-			}
-			await emit({ type: "message_start", message });
-			await emit({ type: "message_end", message });
-			if ((await config.admitQueuedInput?.(message, signal)) === false) continue;
-			admitted.push(message);
+		const { admitted } = await admitLoopInputs(pendingMessages, { config, emit, signal, queued: true, beforeFirst });
+		// Advance authority only for owner input, in transcript order.
+		for (const message of admitted) {
 			if (message.role === "user" && !isExternalEvidenceMessage(message)) {
 				toolFailureRecoveryGate.noteWorldAdvance();
 				// Owner turn mid-run starts a new subject: earlier failures stay active, not unresolved (beginSubject).
@@ -567,9 +521,11 @@ async function runLoop(
 
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
+			if (signal?.aborted) break run;
 			if (providerTurnLimit > 0 && continuationState.providerTurns >= providerTurnLimit) {
 				// Preserve already-dequeued steering without announcing an unstarted assistant turn (1 response + tools).
 				await processPendingMessages();
+				if (signal?.aborted) break run;
 				await emitProviderTurnLimitStop(config, continuationState, newMessages, emit);
 				return;
 			}
@@ -579,6 +535,7 @@ async function runLoop(
 				// Find a retried halt before fresh steering can obscure the instruction from the previous attempt.
 				let haltMessage = previousHaltMessage(currentContext.messages, haltRequest);
 				await processPendingMessages();
+				if (signal?.aborted) break run;
 				if (!haltMessage) {
 					haltMessage = {
 						role: "user",
@@ -617,6 +574,7 @@ async function runLoop(
 			};
 			if (hasMoreToolCalls) await startTurn();
 			const admitted = await processPendingMessages(hasMoreToolCalls ? undefined : startTurn);
+			if (signal?.aborted) break run;
 			if (!hasMoreToolCalls && !admitted) break;
 			if (followsCanonicalHistory) refreshCanonicalHistory();
 			continuationState.providerTurns++;
@@ -687,16 +645,7 @@ async function runLoop(
 				}
 				verificationObligations.record(toolResults);
 				if (executedToolBatch.failure || signal?.aborted) {
-					const failure = createLoopFailureMessage(
-						executedToolBatch.failure?.cause ?? signal?.reason,
-						config.model,
-						signal?.aborted ?? false,
-						signal?.reason,
-					);
-					await emit({ type: "message_start", message: failure, origin: "local" });
-					await emit({ type: "message_end", message: failure, origin: "local" });
-					newMessages.push(failure);
-					await emit({ type: "turn_end", message: failure, toolResults });
+					await emitFailedTurn(config, signal, emit, newMessages, toolResults, executedToolBatch.failure?.cause);
 					openTurnStarted = false;
 					await emit({ type: "agent_end", messages: newMessages });
 					return;
@@ -882,6 +831,7 @@ async function runLoop(
 		break;
 	}
 
+	if (openTurnStarted && signal?.aborted) await emitFailedTurn(config, signal, emit, newMessages);
 	await emit({ type: "agent_end", messages: newMessages });
 }
 

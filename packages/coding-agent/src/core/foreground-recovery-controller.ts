@@ -793,24 +793,16 @@ export class ForegroundRecoveryController {
 	}
 
 	/** Run `messages` in the foreground, checking `signal` before every continuation or retry. */
-	async runAgentPrompt(
+	runAgentPrompt(
 		messages: AgentMessage | AgentMessage[],
-		submissionLease?: ForegroundSubmissionLease,
+		lease?: ForegroundSubmissionLease,
 		signal?: AbortSignal,
 		onDispatched?: () => void,
 		isAuthorized?: () => boolean,
-		inheritedOrigin?: TurnOriginRecord,
+		origin?: TurnOriginRecord,
+		beforeStart?: () => boolean,
 	): Promise<void> {
-		await this.runAgentExecution(
-			"prompt",
-			messages,
-			submissionLease,
-			signal,
-			undefined,
-			onDispatched,
-			isAuthorized,
-			inheritedOrigin,
-		);
+		return this.runAgentExecution("prompt", messages, lease, signal, beforeStart, onDispatched, isAuthorized, origin);
 	}
 
 	/** Continue from canonical history, running `beforeContinue` once before launch and `isAuthorized` across retries. */

@@ -114,6 +114,7 @@ export const CONVERSATION = {
 
 	/** A routine's intake, its end and its result, as the history reads them. */
 	scheduledRoutine: (routineId: string) => `Scheduled routine ${routineId}`,
+	scheduledCheckDue: (routineId: string | undefined) => `Scheduled check due${routineId ? ` · ${routineId}` : ""}`,
 	scheduleOutcome: (refused: boolean, reason: string | undefined) =>
 		`${refused ? "Not scheduled" : "Could not schedule"}${reason ? `: ${reason}` : ""}`,
 	routineExpired: (routineId: string) => `Routine ${routineId} reached its end time and was removed`,

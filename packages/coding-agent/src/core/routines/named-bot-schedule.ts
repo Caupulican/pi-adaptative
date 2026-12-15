@@ -1,12 +1,14 @@
 /** Delivery of a project-bound bot clock occurrence. Its bot session owns the model turn and its spend. */
 import { randomUUID } from "node:crypto";
+import { namedBotSessionRefusal } from "../bots/bot-execution-policy.ts";
 import { BotInboxFullError, enqueueBotInbox, hasNamedBotReceipt } from "../bots/bot-inbox.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { RoutineOccurrenceStopped } from "../remote/routine-job-index.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { OWNER_STOP_CLOCK } from "../util/timer-port.ts";
-import { awaySavedRoutineRefusal, namedBotSessionRefusal } from "./away-routine-admission.ts";
+import { awaySavedRoutineRefusal } from "./away-routine-admission.ts";
 import type { RoutineAwayClaimGate } from "./routine-away-spend.ts";
+import { botScheduleWindowEnd, botScheduleWindowOpen } from "./routine-clock-schedule.ts";
 import {
 	MAX_ROUTINE_SUMMARY_CHARS,
 	type PersistentRoutineDefinition,
@@ -31,6 +33,7 @@ export function queueNamedBotSchedule(agentDir: string, occurrence: RoutineOccur
 	const cwd = definition.botProjectCwd;
 	if (target.kind !== "bot" || !cwd || !definition.receiptOrigin)
 		throw new Error("A named bot schedule requires a pinned project and receipt origin.");
+	const expiresAt = botScheduleWindowEnd(occurrence);
 	try {
 		enqueueBotInbox(agentDir, {
 			agentId: target.agentId,
@@ -40,6 +43,7 @@ export function queueNamedBotSchedule(agentDir: string, occurrence: RoutineOccur
 			origin: routineBotMessageOrigin(occurrence, definition.prompt),
 			projectBound: true,
 			occurrenceCreatedAt: occurrence.createdAt,
+			...(expiresAt === undefined ? {} : { expiresAt }),
 		});
 	} catch (error) {
 		if (error instanceof RoutineOccurrenceStopped)
@@ -187,6 +191,18 @@ export class NamedBotScheduleClock {
 		const claimToken = run.claim!.token;
 		const id = { occurrenceId: run.occurrenceId, claimToken };
 		const recipient = run.parentOrigin.sessionId;
+		if (!botScheduleWindowOpen(run, nowMs)) {
+			store.finishRoutineOccurrence({
+				...id,
+				recipient,
+				nowMs,
+				outcome: "cancelled",
+				summary: "The scheduled bot window closed before dispatch.",
+				facts: { reasonCode: "window_closed", step: "dispatch" },
+				...(run.executor === "away" ? { awaySpentUsd: 0 } : {}),
+			});
+			return;
+		}
 		if (
 			run.target.kind !== "bot" ||
 			!run.definition.botProjectCwd ||

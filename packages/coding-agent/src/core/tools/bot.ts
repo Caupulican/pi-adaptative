@@ -65,28 +65,38 @@ const schema = Type.Object(
 				minLength: 1,
 				maxLength: 128,
 				description:
-					"The bot's id. For create, leave it out to have the harness name the bot from its purpose. For lead, the leader to use; leave it out to appoint a goal leader. For retire, the bot to retire.",
+					"The bot's id. For create, omit it to derive a handle from the name or purpose. For lead, omit it to appoint a temporary goal leader.",
 			}),
 		),
-		soul: Type.Optional(
-			Type.String({ minLength: 1, description: "The bot's standing instructions: its purpose, rules and tone." }),
+		soul: Type.Optional(Type.String({ minLength: 1, description: "The bot's standing purpose, rules and tone." })),
+		displayName: Type.Optional(
+			Type.String({
+				minLength: 1,
+				maxLength: 128,
+				description: "For create: the bot's human-readable name, separate from its id.",
+			}),
 		),
 		description: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "One line about the bot." })),
 		model: Type.Optional(
 			Type.String({
 				minLength: 1,
 				maxLength: 200,
-				description: "<provider>/<model>; the default worker model when omitted.",
+				description: "Use <provider>/<model> or omit it for the current session model on your own bot.",
 			}),
 		),
 		thinkingLevel: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
-		canWrite: Type.Optional(Type.Boolean({ description: "Let the bot edit files; read-only when omitted." })),
+		canWrite: Type.Optional(Type.Boolean({ description: "Let the bot edit files. Omit for read-only access." })),
+		leader: Type.Optional(
+			Type.Boolean({
+				description: "For create: make a standing leader only when the owner explicitly asks for it.",
+			}),
+		),
 		forLeader: Type.Optional(
 			Type.String({
 				minLength: 1,
 				maxLength: 128,
 				description:
-					"For create: the id of the leader that asked for the bot (bot list marks leaders). The new bot is that leader's own: its record names the leader as creator, it writes only when the leader can, and the leader's message to it starts it under the leader's goal. Leave it out for a bot of your own.",
+					"For create: the id of the leader that asked for the bot (bot list marks leaders). The helper belongs to that leader and starts under its goal. Create it read-only unless the owner explicitly names both the writable helper and the supervising leader in the grant. Leave it out for a bot of your own.",
 			}),
 		),
 		message: Type.Optional(Type.String({ minLength: 1, description: "For ask: what to tell the bot." })),
@@ -95,7 +105,16 @@ const schema = Type.Object(
 	{ additionalProperties: false },
 );
 
-const CREATE_FIELDS = ["soul", "description", "model", "thinkingLevel", "canWrite", "forLeader"] as const;
+const CREATE_FIELDS = [
+	"displayName",
+	"soul",
+	"description",
+	"model",
+	"thinkingLevel",
+	"canWrite",
+	"leader",
+	"forLeader",
+] as const;
 
 /** The orchestrator's tool for persistent bots on the fly, and for handing a whole goal to a leader. */
 export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeof schema> {
@@ -103,8 +122,12 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		name: BOT_TOOL_NAME,
 		label: "Bots",
 		description:
-			"Use list to find existing bots. Create makes an idle persistent bot from a purpose, agentId, soul and optional model. It is read-only unless canWrite. Only the owner appoints standing leaders. Only you create bots. When a local leader requests a bot, create it with forLeader and tell the leader its id with ask. Ask sends agentId a message or answers an open leader question. Replies arrive as events. Retire ends an idle bot's workers and session permanently. A working bot or one leading an open goal must finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
-		promptSnippet: "Create, list, message or retire bots, or hand a goal to a leader",
+			"Use list to find existing bots. For creation, preserve the requested name in displayName and standing instructions in soul. Omit agentId unless the owner specified a handle. The default is an idle, read-only bot on the current model. Only request canWrite or standing leadership with the owner's explicit grant for this bot. Report name collisions without changing the existing bot or inventing a new name. Only you create bots. When a local leader requests a bot, use forLeader and tell that leader its id with ask. Ask sends a message or answers an open leader question. Replies arrive as events. Retire ends an idle bot's workers and session permanently. A working bot or one leading an open goal must finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
+		promptSnippet:
+			"Create, list, message or retire bots, or hand a goal to a leader. List shows the direct route before model and admission checks",
+		promptGuidelines: [
+			"When asked to create a bot, save its name and role. Report its ID and access. Send a separate ask only for requested work.",
+		],
 		parameters: schema,
 		async execute(toolCallId, input, signal) {
 			if (signal?.aborted) throw signal.reason;
@@ -118,7 +141,8 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 					);
 				result = port.lead(leadRequestFrom(input));
 			} else if (input.action === "ask") {
-				if (!input.agentId || !input.message) throw new Error("Ask requires agentId and message.");
+				if (!input.agentId || !input.message || CREATE_FIELDS.some((field) => input[field] !== undefined))
+					throw new Error("Ask requires agentId and message. Creation options belong in a separate create call.");
 				harnessLog.info("bots", "the orchestrator asked a bot", {
 					agentId: input.agentId,
 					chars: input.message.length,
@@ -142,7 +166,11 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 				if (!retired.retired) throw new Error(retired.detail);
 				result = { retired: true, agentId: input.agentId, detail: retired.detail };
 			} else if (input.action === "list") {
-				if (input.agentId || input.soul || input.model || input.canWrite !== undefined || input.forLeader)
+				if (
+					input.agentId ||
+					CREATE_FIELDS.some((field) => input[field] !== undefined) ||
+					input.message !== undefined
+				)
 					throw new Error("List accepts only action.");
 				result = { bots: port.list() };
 			} else {
@@ -150,7 +178,7 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 					throw new Error(
 						"Create only creates an idle bot and does not accept message; call bot ask after create to send its first task (or bot lead for a goal).",
 					);
-				result = port.create(botCreationRequestFrom(input), input.forLeader);
+				result = port.create(botCreationRequestFrom(input), input.forLeader, toolCallId);
 			}
 			return operationJsonResult(result);
 		},

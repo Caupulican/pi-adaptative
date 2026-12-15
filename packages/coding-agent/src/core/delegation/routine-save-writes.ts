@@ -10,12 +10,14 @@ import {
 	parseRoutineScheduleInput,
 	type RoutineCursor,
 	type RoutineDefinitionView,
+	RoutineIntakeRefusal,
 	type RoutineSchedule,
 	routineScheduleInputOf,
 	routineSlotRule,
 	routineZoneUnsupported,
 	type UpsertPersistentRoutineInput,
 } from "../routines/routine-contract.ts";
+import { isSessionPromptSchedule } from "../routines/routine-save-origin.ts";
 import { parseWatchCondition } from "../routines/watch-contract.ts";
 import type { RoutineStoreState } from "./routine-occurrence-journal.ts";
 
@@ -26,6 +28,28 @@ export interface RoutineSaveRevertInput {
 	readonly savedRevision: number;
 	/** The routine as it stood just before the save (read with no wait before it); absent when the save created it. */
 	readonly prior?: RoutineDefinitionView;
+}
+
+/** Refuse newly authored clocks that have already expired, while preserving unchanged saved clocks. */
+export function assertRoutineSaveWindow(
+	schedule: RoutineSchedule,
+	existing: RoutineDefinitionView | undefined,
+	nowMs?: number,
+): void {
+	if (
+		schedule.kind === "once" &&
+		schedule.notAfter !== undefined &&
+		schedule.notAfter < (nowMs ?? Date.now()) &&
+		!(existing?.schedule.kind === "once" && existing.schedule.notAfter === schedule.notAfter)
+	)
+		throw new Error("One-time routine start window has already closed.");
+	if (
+		schedule.kind !== "once" &&
+		schedule.expiresAt !== undefined &&
+		schedule.expiresAt <= (nowMs ?? Date.now()) &&
+		!(existing && existing.schedule.kind !== "once" && existing.schedule.expiresAt === schedule.expiresAt)
+	)
+		throw new Error("Routine end time has already passed; send a later expiresAt.");
 }
 
 /**
@@ -97,6 +121,25 @@ export function savedRoutineSchedule(
 	const keepsSchedule = stored !== undefined && isDeepStrictEqual(input.schedule, stored);
 	const scheduleInput = keepsSchedule ? stored : parseRoutineScheduleInput(input.schedule);
 	const session = input.target.kind === "session";
+	// Two tool calls can choose different names for the same request. Check the live, locked roster,
+	// including a preceding automatic save, without collapsing distinct tasks from one owner message.
+	const source = input.intakeOrigin?.sourceId ?? input.toolAnsweredSources?.[0];
+	if (source && input.createOnly && session && isSessionPromptSchedule(scheduleInput)) {
+		const rule = routineSlotRule(scheduleInput);
+		for (const routine of routines.values()) {
+			if (
+				routine.target.kind !== "session" ||
+				routine.target.parentSessionId !== input.target.parentSessionId ||
+				!isSessionPromptSchedule(routine.schedule) ||
+				(routine.origin?.sourceId !== source &&
+					!(routine.armedBy?.kind === "owner" && routine.armedBy.sourceIds.includes(source))) ||
+				routine.prompt !== input.prompt.trim() ||
+				!isDeepStrictEqual(routineSlotRule(routineScheduleInputOf(routine.schedule)), rule)
+			)
+				continue;
+			throw new RoutineIntakeRefusal("consumed", `Session check already saved as ${routine.routineId}.`);
+		}
+	}
 	// The stored side is re-canonicalized: a runtime may spell a stored zone differently than when it was saved.
 	// A zone it cannot read at all is compared as saved; a valid new schedule never equals it.
 	const scheduleChanged =
@@ -116,6 +159,7 @@ export function savedRoutineSchedule(
 			kind: "interval",
 			intervalMs: scheduleInput.intervalMs,
 			anchorAt,
+			...(scheduleInput.wakeSession === undefined ? {} : { wakeSession: scheduleInput.wakeSession }),
 			...(scheduleInput.expiresAt === undefined ? {} : { expiresAt: scheduleInput.expiresAt }),
 			...(scheduleInput.readyBy ? { readyBy: true as const } : {}),
 			...(scheduleInput.readyLeadMs === undefined ? {} : { readyLeadMs: scheduleInput.readyLeadMs }),

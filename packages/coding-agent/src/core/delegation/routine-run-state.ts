@@ -9,10 +9,10 @@ import {
 	type RoutineDefinitionView,
 	type RoutineOccurrence,
 	type RoutineOccurrenceListFilter,
-	routineOwnsOccurrence,
 	routineTriggerAt,
 } from "../routines/routine-contract.ts";
 import { NO_SUMMARY_TEXT, renderRoutineProgressBrief } from "../routines/routine-progress.ts";
+import { isSessionPromptSchedule } from "../routines/routine-save-origin.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 
 /**
@@ -36,6 +36,12 @@ export function withRoutineRunState(
 	};
 }
 
+/** No executor took the work. Release its reservation together with the lease and dispatch key. */
+export function releasedRoutineClaim(occurrence: RoutineOccurrence): RoutineOccurrence {
+	const { claim: _claim, executor: _executor, dispatchKey: _key, ...unclaimed } = occurrence;
+	return unclaimed;
+}
+
 /** A dispatched run away's end, recorded in the write that makes it terminal; nothing for any other run. */
 export function awaySettlement(
 	occurrence: RoutineOccurrence,
@@ -47,9 +53,17 @@ export function awaySettlement(
 }
 
 /** Only an actual session worker can receive a progress brief and report progress back. */
-export function carriesRoutineProgress(occurrence: Pick<RoutineOccurrence, "target" | "trigger">): boolean {
+export function carriesRoutineProgress(
+	occurrence: Pick<RoutineOccurrence, "definition" | "target" | "trigger">,
+): boolean {
 	const { kind } = occurrence.trigger;
-	return occurrence.target.kind === "session" && kind !== "expiry" && kind !== "condition" && kind !== "watch";
+	return (
+		occurrence.target.kind === "session" &&
+		!isSessionPromptSchedule(occurrence.definition.schedule) &&
+		kind !== "expiry" &&
+		kind !== "condition" &&
+		kind !== "watch"
+	);
 }
 
 /**
@@ -95,26 +109,6 @@ export function listedRoutineOccurrences(
 		.map((item) => structuredClone(item));
 }
 
-/** Index only the identity of each bot's latest claimed occurrence. Ignore queued or replaced incarnations. */
-export function latestBotOccurrenceIds(
-	occurrences: Iterable<RoutineOccurrence>,
-	routines: ReadonlyMap<string, RoutineDefinitionView>,
-): ReadonlyMap<string, string> {
-	const result = new Map<string, string>();
-	for (const item of occurrences) {
-		const routine = routines.get(item.routineId);
-		if (
-			item.target.kind === "bot" &&
-			routine?.target.kind === "bot" &&
-			item.target.agentId === routine.target.agentId &&
-			routineOwnsOccurrence(routine, item) &&
-			routineTriggerAt(item.trigger) === routine.lastRunAt
-		)
-			result.set(routine.incarnationId, item.occurrenceId);
-	}
-	return result;
-}
-
 /** Bot and group schedules without a saved project are announced once when due, then wait for a root. */
 export function desktopQueueAt(routine: RoutineDefinitionView): number {
 	return routine.enabled &&
@@ -144,11 +138,10 @@ export function namedBotClockWork(
 	const open = new Map<string, RoutineOccurrence[]>();
 	const byBotTask = new Map<string, RoutineOccurrence[]>();
 	for (const item of journal) {
-		if (item.target.kind === "bot") {
-			const retained = byBotTask.get(item.definition.incarnationId);
-			if (retained) retained.push(item);
-			else byBotTask.set(item.definition.incarnationId, [item]);
-		}
+		// A task may have changed targets; status must first select the last admission, then check its bot.
+		const retained = byBotTask.get(item.definition.incarnationId);
+		if (retained) retained.push(item);
+		else byBotTask.set(item.definition.incarnationId, [item]);
 		if (!item.definition.botProjectCwd || item.phase === "terminal") continue;
 		const id = item.definition.incarnationId;
 		const list = open.get(id);

@@ -3,16 +3,13 @@ import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { WorkerTerminalHandoffRecord } from "../delegation/worker-notification-coordinator.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
-import { ciSubjectKey, hostEventHash, isCiEnvelope } from "../events/host-event-contract.ts";
-import type { GithubThreadInterest } from "../events/host-event-kinds.ts";
-import { ciRootSubjectApplies, hostEventIsCurrent } from "../events/host-event-reducer.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { boundedRedactedDiagnosticText, cleanRedactBound } from "../security/secret-text.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "../util/timer-port.ts";
 import { AWAY_OFF_BRANCH_REASON, AWAY_UNPINNED_REASON } from "./away-routine-admission.ts";
 import { type NamedBotScheduleClock, namedBotClockClaim } from "./named-bot-schedule.ts";
 import type { RoutineAwayClaimGate } from "./routine-away-spend.ts";
+import { botScheduleWindowOpen } from "./routine-clock-schedule.ts";
 import {
 	decideRoutineEvents,
 	MAX_ROUTINE_OCCURRENCES,
@@ -22,13 +19,10 @@ import {
 	RoutineAdmissionRefused,
 	type RoutineDefinitionView,
 	type RoutineDelivery,
-	type RoutineEventAnchor,
-	type RoutineHostEventFact,
 	type RoutineHostEventFeed,
 	type RoutineOccurrence,
 	rebasedRoutineCursor,
 	routineEnded,
-	routineGithubInterest,
 	routineJournalKeys,
 	routineOccurrencesSettled,
 	routineOpensAt,
@@ -40,7 +34,7 @@ import type { RoutineHolder, RoutineScope } from "./routine-holder.ts";
 import type { RoutineOriginLoss } from "./routine-origin-reach.ts";
 import { lostOriginRoutines, settleUndeliverableResults } from "./routine-origin-settlement.ts";
 import type { RoutineDeliveryReceipt } from "./routine-parent-input.ts";
-import { routineReceiptOrigin } from "./routine-save-origin.ts";
+import { isSessionPromptSchedule, routineReceiptOrigin } from "./routine-save-origin.ts";
 import { type RoutineNoticePort, RoutineStateNotices } from "./routine-state-notices.ts";
 import type { RoutineMessageResult, RoutineStorePort } from "./routine-store-port.ts";
 import { WATCH_WAKE_SUMMARY } from "./routine-watch-wake.ts";
@@ -55,101 +49,6 @@ import {
 const CLAIM_LEASE_MS = 120_000;
 const RETRY_DELAY_MS = 5_000;
 const CLAIM_BATCH_SIZE = 8;
-
-/**
- * Changes on a new replay gap and when a successor source replaces its store's earlier source. An ended source counts
- * through its successor, so removing its record later changes nothing.
- */
-function routineReplayGapDigest(state: TaskRuntimeProjection): string {
-	const gaps = Object.values(state.eventSources)
-		.filter((source) => !source.ended && (source.lastReplayGap !== undefined || source.replaced))
-		.map((source) =>
-			source.replaced
-				? [source.registration.sourceId, source.lastReplayGap ?? null, "replaced"]
-				: [source.registration.sourceId, source.lastReplayGap],
-		)
-		.sort(([left], [right]) => String(left).localeCompare(String(right)));
-	return hostEventHash("pi-routine-replay-gaps-v1", gaps);
-}
-
-/** Ledger position a new or changed event routine is anchored at: nothing accepted earlier can start it. */
-export function routineEventAnchor(state: TaskRuntimeProjection): RoutineEventAnchor {
-	return { ordinal: state.lastOrdinal, replayGaps: routineReplayGapDigest(state) };
-}
-
-/** Retained host events with the root note's eligibility facts; readiness is this live session's seal. */
-export function routineHostEventFeed(
-	state: TaskRuntimeProjection,
-	isSourceReady: (sourceId: string) => boolean,
-): RoutineHostEventFeed {
-	const ready = new Map<string, boolean>();
-	const events = Object.values(state.hostEvents).map((accepted): RoutineHostEventFact => {
-		const envelope = accepted.envelope;
-		const sourceId = envelope.sourceId;
-		if (!ready.has(sourceId)) ready.set(sourceId, isSourceReady(sourceId));
-		return {
-			acceptedOrdinal: accepted.acceptedOrdinal,
-			sourceSequence: envelope.sourceSequence,
-			event: envelope.event,
-			ready: ready.get(sourceId) === true,
-			current: hostEventIsCurrent(state, accepted),
-			// GitHub occurrences are repository-scoped. Only CI follows the root checkout's revision.
-			rootApplicable:
-				!isCiEnvelope(envelope) || ciRootSubjectApplies(state.eventSources[sourceId], ciSubjectKey(envelope.event)),
-		};
-	});
-	return { events, replayGaps: routineReplayGapDigest(state) };
-}
-
-/**
- * The workflow paths this session's live CI sources watch, read from the attempts they delivered to the ledger: an
- * attempt counts when its workflow is the one a live source watches for the current checkout (its root subjects).
- * Undefined while no source is live here; empty until a watched attempt was delivered.
- */
-export function routineCiWorkflowPaths(
-	state: TaskRuntimeProjection,
-	isSourceReady: (sourceId: string) => boolean,
-): readonly string[] | undefined {
-	const workflowKey = (host: string, repositoryId: number, workflowId: number) =>
-		JSON.stringify([host, repositoryId, workflowId]);
-	const watched = new Set<string>();
-	let live = false;
-	for (const source of Object.values(state.eventSources)) {
-		if (!isSourceReady(source.registration.sourceId)) continue;
-		live = true;
-		for (const subject of source.registration.rootSubjects)
-			watched.add(workflowKey(subject.host, subject.repositoryId, subject.workflowId));
-	}
-	if (!live) return undefined;
-	const paths = new Set<string>();
-	for (const accepted of Object.values(state.hostEvents)) {
-		if (!isCiEnvelope(accepted.envelope)) continue;
-		const { identity, workflowPath } = accepted.envelope.event;
-		if (watched.has(workflowKey(identity.host, identity.repositoryId, identity.workflowId))) paths.add(workflowPath);
-	}
-	return [...paths].sort();
-}
-
-/**
- * What this session's GitHub routines ask its CI source to collect: one interest per enabled, unended routine of the
- * session, at most {@link HOST_EVENT_LISTENER_LIMITS}.maxListenersPerSource (the store refuses more at save).
- */
-export function routineGithubInterests(
-	routines: readonly RoutineDefinitionView[],
-	parentSessionId: string,
-	nowMs: number,
-): readonly GithubThreadInterest[] {
-	return routines.flatMap((routine) =>
-		routine.enabled &&
-		routine.schedule.kind === "event" &&
-		routine.schedule.source === "github" &&
-		routine.target.kind === "session" &&
-		routine.target.parentSessionId === parentSessionId &&
-		routineEnded(routine, nowMs) === undefined
-			? [routineGithubInterest(routine.schedule)]
-			: [],
-	);
-}
 
 /** Read-only view of the session's host events; the scheduler never writes event custody. */
 export interface RoutineHostEventPort {
@@ -243,6 +142,7 @@ export class RoutineSchedulerController {
 	private dirty = false;
 	private disposed = false;
 	private started = false;
+	private sessionOpenedAt: number | undefined;
 	private readonly deliveries = new Map<string, Promise<void>>();
 	private capacityRevision = 0;
 	private readonly deferred = new Map<string, number>();
@@ -279,6 +179,7 @@ export class RoutineSchedulerController {
 
 	start(): void {
 		if (this.disposed || this.started) return;
+		this.sessionOpenedAt = this.deps.timers.now();
 		this.started = true;
 		this.wake();
 	}
@@ -320,6 +221,10 @@ export class RoutineSchedulerController {
 	 */
 	awaySpendWait(): { readonly retryAt?: number } | undefined {
 		return this.awayWait && (this.awayWait.retryAt === undefined ? {} : { retryAt: this.awayWait.retryAt });
+	}
+
+	getSessionOpenedAt(): number | undefined {
+		return this.sessionOpenedAt;
 	}
 
 	run(routineId: string, expectedRevision: number | undefined, commandId: string): string {
@@ -463,7 +368,12 @@ export class RoutineSchedulerController {
 		// Ending needs no dispatch: an ended routine is removed even while workers cannot start.
 		this.attempt("retire", () => this.retire());
 		this.attempt("worker-watches", () => this.dropWatchesOfEndedWorkers());
-		if (this.deps.canDispatch()) {
+		if (
+			this.deps.canDispatch() ||
+			this.deps.store
+				.listRoutines(this.holder)
+				.some((routine) => this.schedulable(routine) && this.canClaim(routine))
+		) {
 			this.attempt("claim", () => this.claim());
 			for (const occurrence of this.occurrences(["claimed"])) {
 				if (!this.active) return result;
@@ -472,6 +382,8 @@ export class RoutineSchedulerController {
 					occurrence.claim?.owner !== this.deps.owner ||
 					(!this.deps.canUseOrigin(occurrence.parentOrigin) && !this.claimedAway(occurrence))
 				)
+					continue;
+				if (!this.canClaim(occurrence.definition) || isSessionPromptSchedule(occurrence.definition.schedule))
 					continue;
 				const unit = `dispatch|${occurrence.occurrenceId}`;
 				try {
@@ -561,7 +473,7 @@ export class RoutineSchedulerController {
 		const nowMs = this.deps.timers.now();
 		const away = this.deps.away;
 		const routines = this.deps.store.listRoutines(this.holder);
-		const eligibleRoutines = routines.filter((routine) => this.schedulable(routine));
+		const eligibleRoutines = routines.filter((routine) => this.schedulable(routine) && this.canClaim(routine));
 		const eligibleRoutineIds = eligibleRoutines.map((routine) => routine.routineId);
 		if (away) {
 			// A due routine this host cannot run is recorded on the routine once, never held silently.
@@ -602,6 +514,8 @@ export class RoutineSchedulerController {
 		// runs it or releases it, so no run away is left holding its host and its charge.
 		const recoverable = this.occurrences(["pending", "claimed"]).filter(
 			(entry) =>
+				this.canClaim(entry.definition) &&
+				!isSessionPromptSchedule(entry.definition.schedule) &&
 				(!entry.definition.botProjectCwd ||
 					(!namedBotClockClaim(entry) && !this.deps.namedBotClock?.owns(entry.definition))) &&
 				this.deferred.get(entry.occurrenceId) !== this.capacityRevision &&
@@ -628,6 +542,7 @@ export class RoutineSchedulerController {
 		}
 		const claim = this.deps.store.claimDueRoutineOccurrences({
 			nowMs,
+			...(this.sessionOpenedAt !== undefined ? { sessionOpenedAt: this.sessionOpenedAt } : {}),
 			owner: this.deps.owner,
 			leaseMs: CLAIM_LEASE_MS,
 			limit: CLAIM_BATCH_SIZE,
@@ -819,11 +734,26 @@ export class RoutineSchedulerController {
 	}
 
 	private async dispatch(claimed: RoutineOccurrence, result: RoutineTickResult): Promise<void> {
+		const nowMs = this.deps.timers.now();
+		if (!botScheduleWindowOpen(claimed, nowMs)) {
+			this.deps.store.finishRoutineOccurrence({
+				occurrenceId: claimed.occurrenceId,
+				claimToken: claimed.claim!.token,
+				outcome: "cancelled",
+				summary: "The scheduled bot window closed before dispatch.",
+				recipient: claimed.parentOrigin.sessionId,
+				nowMs,
+				facts: { reasonCode: "window_closed", step: "dispatch" },
+			});
+			return;
+		}
 		const guard = this.deps.captureOriginGuard(claimed.parentOrigin);
 		// Every refusal of the host's guard is typed, wherever the worker layer calls it; the first one is kept.
 		const guarded: { refused?: RoutineAdmissionRefused } = {};
 		const assertOrigin = (): void => {
 			try {
+				if (!this.canClaim(claimed.definition))
+					throw new RoutineAdmissionRefused("Routine dispatch is no longer available.");
 				guard();
 			} catch (error) {
 				guarded.refused ??=
@@ -1047,6 +977,8 @@ export class RoutineSchedulerController {
 					occurrence.claim &&
 					(occurrence.phase === "dispatching" ||
 						(occurrence.phase === "claimed" &&
+							this.canClaim(occurrence.definition) &&
+							!isSessionPromptSchedule(occurrence.definition.schedule) &&
 							(this.deps.canUseOrigin(occurrence.parentOrigin) || this.claimedAway(occurrence))))
 				)
 					next = Math.min(next, occurrence.claim.leaseUntil);
@@ -1076,7 +1008,7 @@ export class RoutineSchedulerController {
 			if (!this.schedulable(routine)) {
 				// Away, a routine this host cannot run still wakes it once when due, so its refusal is recorded.
 				const reason = this.awayUnrunnable(routine);
-				if (reason !== undefined && routine.awayRefusal?.reason !== reason)
+				if (this.deps.canDispatch() && reason !== undefined && routine.awayRefusal?.reason !== reason)
 					next = Math.min(next, routineOpensAt(routine, unfinished));
 				continue;
 			}
@@ -1086,7 +1018,10 @@ export class RoutineSchedulerController {
 			if (routineEnded(routine, nowMs) !== undefined) continue;
 			let due: number | undefined;
 			try {
-				due = routine.enabled ? this.routineDueAt(routine, nowMs, previousSlots, unfinished) : undefined;
+				due =
+					routine.enabled && this.canClaim(routine)
+						? this.routineDueAt(routine, nowMs, previousSlots, unfinished)
+						: undefined;
 			} catch (error) {
 				// Only this routine is left out of the alarm; the claim skips and reports it the same way.
 				this.report(
@@ -1112,6 +1047,7 @@ export class RoutineSchedulerController {
 		const origin = routineReceiptOrigin(routine);
 		if (origin && !this.deps.canUseOrigin(origin)) return false;
 		const away = this.deps.away;
+		if (isSessionPromptSchedule(routine.schedule)) return this.canClaim(routine);
 		return (
 			!away ||
 			(routine.executionSnapshot !== undefined &&
@@ -1119,6 +1055,17 @@ export class RoutineSchedulerController {
 				routine.schedule.kind !== "event" &&
 				away.refusal(routine.executionSnapshot.savedIntent) === undefined)
 		);
+	}
+
+	/** Direct prompts need the open root session; all other claims need the dispatch capability. */
+	private canClaim(routine: Pick<RoutineDefinitionView, "schedule" | "target">): boolean {
+		return isSessionPromptSchedule(routine.schedule)
+			? this.sessionOpenedAt !== undefined &&
+					!this.deps.away &&
+					this.deps.scope === "session" &&
+					routine.target.kind === "session" &&
+					routine.target.parentSessionId === this.deps.parentSessionId
+			: this.deps.canDispatch();
 	}
 
 	/**
@@ -1129,6 +1076,7 @@ export class RoutineSchedulerController {
 		const away = this.deps.away;
 		if (
 			!away ||
+			isSessionPromptSchedule(routine.schedule) ||
 			!routine.enabled ||
 			routine.target.kind !== "session" ||
 			routine.target.parentSessionId !== this.deps.parentSessionId ||

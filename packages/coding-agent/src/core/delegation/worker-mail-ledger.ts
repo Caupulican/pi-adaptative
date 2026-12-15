@@ -2,8 +2,8 @@
  * The mail this session's workers send to bots that answer in sessions of their own, as the session keeps it beside its
  * transcript in `<session>.worker-mail.json`:
  * - each goal's mail, one entry updated in place: it holds the goal open until its answer is handed on or it is found
- *   gone (`LeaderController`), then stays among the newest ended ones (`MAX_ENDED_GOAL_MAILS`); an open mail of a goal
- *   no longer open is released, as nothing waits on it any more;
+ *   gone (`LeaderController`), then stays among the newest ended ones (`MAX_ENDED_GOAL_MAILS`); a mail whose goal timed
+ *   out remains open while that goal is retained, so its late answer and spend remain attributable;
  * - the metered spend those bots' turns made answering each goal's mail, which the goal's budget counts, kept while the
  *   goal's objective is in the session's store;
  * - the hop of each bot's reply handed to a worker's mailbox, and the worker attempt that read the reply into its turn,
@@ -229,7 +229,13 @@ export class WorkerMailLedger implements WorkerMailPort {
 
 	/** The open goal mail `mailId`; undefined when there is none or it ended. */
 	openMail(mailId: string): GoalMail | undefined {
-		return this.state().mails.find((mail) => mail.mailId === mailId && !mail.end);
+		const mail = this.getMail(mailId);
+		return mail?.end ? undefined : mail;
+	}
+
+	/** The goal a mail belongs to, including a reply already handed on but not yet removed from the reply inbox. */
+	getMail(mailId: string): GoalMail | undefined {
+		return this.state().mails.find((mail) => mail.mailId === mailId);
 	}
 
 	/** The metered spend bots answering in sessions of their own made for the goal's mail. */
@@ -301,16 +307,18 @@ export class WorkerMailLedger implements WorkerMailPort {
 	}
 
 	/**
-	 * Keeps what the goals still need: an open mail while its goal is `open`, an ended one and a goal's spend while the goal
-	 * is `known` to the session's store.
+	 * Keeps open mail for running goals and blocked mail-timeout goals, so a late reply can still be attributed and charged.
+	 * Ended mail and spend remain while the goal is known to the session's store.
 	 */
-	retainGoals(open: ReadonlySet<string>, known: ReadonlySet<string>): void {
+	retainGoals(open: ReadonlySet<string>, known: ReadonlySet<string>, timedOut: ReadonlySet<string> = new Set()): void {
 		this.change((state) => {
 			const entries = Object.entries(state.goalSpentUsd);
 			const kept = entries.filter(([objectiveId]) => known.has(objectiveId));
 			return {
 				...state,
-				mails: state.mails.filter((mail) => (mail.end ? known.has(mail.objectiveId) : open.has(mail.objectiveId))),
+				mails: state.mails.filter((mail) =>
+					mail.end ? known.has(mail.objectiveId) : open.has(mail.objectiveId) || timedOut.has(mail.objectiveId),
+				),
 				goalSpentUsd: kept.length === entries.length ? state.goalSpentUsd : Object.fromEntries(kept),
 			};
 		});

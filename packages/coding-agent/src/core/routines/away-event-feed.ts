@@ -29,7 +29,7 @@ import { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
 import { followedOrchestrationHome, sessionHomes } from "../orchestration-homes.ts";
 import type { TimerSource } from "../util/timer-port.ts";
-import { routineHostEventFeed } from "./routine-scheduler-controller.ts";
+import { routineHostEventFeed } from "./routine-event-projection.ts";
 import type { RoutineStorePort } from "./routine-store-port.ts";
 
 /** What the away host gives a source factory for one closed parent's checkout. */

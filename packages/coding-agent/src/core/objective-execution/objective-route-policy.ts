@@ -14,6 +14,17 @@ import type { SemanticRouteJudgments } from "./objective-route-projector.ts";
 
 export const INDEPENDENT_VERIFICATION_REASON_CODE = "independent_verification_required";
 export const SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE = "same_lane_verification_repeated_without_new_evidence";
+export const WORKER_WAIT_RECOVERY_REASON_CODE = "worker_wait_timeout";
+
+/** A timed-out plan has no requirement targets. Its named steps belong to the admitted goal context. */
+export interface ObjectiveWaitRecovery {
+	readonly requirementIds: readonly string[];
+	isCurrent(): boolean;
+}
+
+export function isWaitRecoveryRoute(route: Pick<ObjectiveRoute, "route" | "reason_codes">): boolean {
+	return route.route === "replan" && route.reason_codes[0] === WORKER_WAIT_RECOVERY_REASON_CODE;
+}
 
 export interface RouteCompositionInput {
 	readonly cycleId: string;
@@ -23,6 +34,7 @@ export interface RouteCompositionInput {
 	readonly unrecoverable?: boolean;
 	readonly requiredWorkerInFlight?: boolean;
 	readonly requiredToolInFlight?: boolean;
+	readonly expiredWaitRequirements?: readonly string[];
 	readonly externalBlocker?: boolean;
 	readonly ownerRequired?: boolean;
 	readonly strategyRepetition?: boolean;
@@ -93,6 +105,7 @@ export function objectiveRoutePriority(
 			return ["replan", [SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE, ...directive.reasonCodes]];
 		return [directive.objectiveRoute, [...directive.reasonCodes]];
 	}
+	if (input.expiredWaitRequirements) return ["replan", [WORKER_WAIT_RECOVERY_REASON_CODE]];
 	if (input.strategyRepetition || semantic?.strategyRepetition) return ["replan", ["strategy_repetition_detected"]];
 	// A pending strategy judgment could still win over a stale context.
 	if (!pending && (input.contextStale || semantic?.contextStale)) return ["replan", ["worker_context_stale"]];
@@ -183,6 +196,9 @@ function buildRoute(
 	reasonCodes: string[],
 	input: RouteCompositionInput,
 ): ObjectiveRoute {
+	const targets = isWaitRecoveryRoute({ route, reason_codes: reasonCodes })
+		? input.expiredWaitRequirements
+		: input.targetRequirementIds;
 	const out: ObjectiveRoute = {
 		schema_version: OBJECTIVE_ROUTE_SCHEMA_VERSION,
 		cycle_id: cycleId,
@@ -191,7 +207,7 @@ function buildRoute(
 		reason_codes: reasonCodes,
 		...(input.taskId ? { task_id: input.taskId } : {}),
 		...(input.attemptId ? { attempt_id: input.attemptId } : {}),
-		...(input.targetRequirementIds ? { target_requirement_ids: input.targetRequirementIds } : {}),
+		...(targets ? { target_requirement_ids: targets } : {}),
 		...(input.targetHypothesisIds ? { target_hypothesis_ids: input.targetHypothesisIds } : {}),
 	};
 	validateObjectiveRoute(out);

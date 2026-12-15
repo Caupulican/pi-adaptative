@@ -25,7 +25,7 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { RunCostBound } from "../delegation/parent-execution-context.ts";
-import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
+import { recordedAttemptCostUsd, recordedAttemptMeteredCostUsd } from "../orchestration/attempt-usage.ts";
 import {
 	type AttemptRuntimeState,
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
@@ -268,13 +268,13 @@ export class BotSpendWindows {
 			if (kind !== undefined && isOutsideInputKind(kind)) {
 				windowId =
 					message.role === "custom" && message.customType === ROUTINE_COMPLETION_TYPE
-						? this.windowOfServed(servedInput(message.details), snapshot, 0)?.windowId
+						? this.windowOfServed(servedInput(message.details), snapshot)?.windowId
 						: undefined;
 				if (windowId === undefined) return { usd: 0, meteredUsd: 0 };
 			} else if (kind === "worker-result" && message.role === "custom")
 				windowId = (
-					this.windowOfDelivered(deliveredAttemptIds(message.details), snapshot, 0) ??
-					this.windowOfServed(servedInput(message.details), snapshot, 0)
+					this.windowOfDelivered(deliveredAttemptIds(message.details), snapshot) ??
+					this.windowOfServed(servedInput(message.details), snapshot)
 				)?.windowId;
 		}
 		const leafId = this.transcript.getLeafId();
@@ -297,7 +297,7 @@ export class BotSpendWindows {
 			// A managed lane runs out of process and is metered by no generation: its cost is the one its terminal result reports.
 			const costUsd = recordedAttemptCostUsd(attempt, snapshot.checkpoints) ?? 0;
 			usd += costUsd;
-			if (this.ports.attemptMetered(attempt)) meteredUsd += costUsd;
+			meteredUsd += recordedAttemptMeteredCostUsd(attempt, this.ports.attemptMetered(attempt), snapshot.checkpoints);
 		}
 		return { usd, meteredUsd };
 	}
@@ -346,74 +346,146 @@ export class BotSpendWindows {
 	 * A settled answer is remembered for every entry the walk passed; an unsettled one (a handoff whose attempts the
 	 * projection does not hold yet was passed) only until the projection holds more attempts.
 	 */
-	private windowOfEntry(
-		entryId: string,
-		snapshot: TaskRuntimeProjection | undefined,
-		depth = 0,
-	): EntryWindow | undefined {
-		const attempts = attemptCount(snapshot);
-		const walked = new Set<string>();
-		let settled = true;
-		let windowId: string | undefined;
-		let id: string | null = entryId;
-		let last: SessionEntry | undefined;
-		while (id !== null && windowId === undefined) {
-			const remembered = this.entryWindows.get(id);
-			if (remembered !== undefined) {
-				windowId = remembered;
-				break;
-			}
-			const unsettled = this.unsettledWindows.get(id);
-			if (unsettled?.attempts === attempts) {
-				windowId = unsettled.windowId;
-				settled = false;
-				break;
-			}
-			const entry = this.transcript.getEntry(id);
-			if (!entry || walked.has(id)) break;
-			walked.add(id);
-			last = entry;
-			const kind = entryTurnOrigin(entry)?.k;
-			if (kind !== undefined && isOutsideInputKind(kind)) {
-				// A watch's wake belongs to the window of the entry it was armed at; any other outside input opens its own.
-				const armedAt =
-					entryCustomType(entry) === ROUTINE_COMPLETION_TYPE && depth < 8
-						? this.windowOfServed(servedInput(entryDetails(entry)), snapshot, depth)
-						: undefined;
-				windowId = armedAt?.windowId ?? this.windowIdOf(entry.id);
-				if (armedAt && !armedAt.settled) settled = false;
-			} else if (kind === "worker-result" && depth < 8) {
-				const details = entryDetails(entry);
-				const attemptIds = deliveredAttemptIds(details);
-				const delivered =
-					this.windowOfDelivered(attemptIds, snapshot, depth) ??
-					this.windowOfServed(servedInput(details), snapshot, depth);
-				windowId = delivered?.windowId;
-				// A window found is as settled as its answer; none found is unsettled while attempts it names are not placed yet.
-				if (delivered ? !delivered.settled : attemptIds.length > 0) settled = false;
-			}
-			id = entry.parentId;
+	private windowOfEntry(entryId: string, snapshot: TaskRuntimeProjection | undefined): EntryWindow | undefined {
+		interface Frame {
+			id: string | null;
+			walked: Set<string>;
+			last?: SessionEntry;
+			settled: boolean;
+			cycleAtStart: number;
+			pending?: {
+				entry: SessionEntry;
+				watch: boolean;
+				attemptIds: readonly string[];
+				candidates: Array<string | EntryWindow>;
+				next: number;
+			};
 		}
-		if (windowId === undefined && last) windowId = this.windowIdOf(last.id);
-		if (windowId === undefined) return undefined;
-		this.remember(walked, windowId, settled ? undefined : attempts);
-		return { windowId, settled };
+		const attempts = attemptCount(snapshot);
+		const active = new Set<string>();
+		let cycles = 0;
+		const frame = (id: string): Frame => ({ id, walked: new Set(), settled: true, cycleAtStart: cycles });
+		const stack = [frame(entryId)];
+		let answer: EntryWindow | undefined;
+		let returning = false;
+		while (stack.length > 0) {
+			const current = stack[stack.length - 1];
+			if (returning) {
+				const pending = current.pending!;
+				returning = false;
+				if (answer) {
+					if (!answer.settled) current.settled = false;
+					current.id = null;
+				} else if (pending.next < pending.candidates.length) {
+					const candidate = pending.candidates[pending.next++];
+					if (typeof candidate === "string") {
+						stack.push(frame(candidate));
+						continue;
+					}
+					answer = candidate;
+					returning = true;
+					continue;
+				} else {
+					if (pending.watch) {
+						answer = { windowId: this.windowIdOf(pending.entry.id), settled: true };
+						current.id = null;
+					} else {
+						if (pending.attemptIds.length > 0) current.settled = false;
+						current.id = pending.entry.parentId;
+						answer = undefined;
+					}
+				}
+				current.pending = undefined;
+			}
+			if (current.id !== null) {
+				const id = current.id;
+				const remembered = this.entryWindows.get(id);
+				const unsettled = this.unsettledWindows.get(id);
+				if (remembered !== undefined || unsettled?.attempts === attempts) {
+					answer =
+						remembered !== undefined
+							? { windowId: remembered, settled: true }
+							: { windowId: unsettled!.windowId, settled: false };
+					current.id = null;
+					continue;
+				}
+				if (active.has(id)) {
+					cycles++;
+					current.id = null;
+					answer = undefined;
+					continue;
+				}
+				const entry = this.transcript.getEntry(id);
+				if (!entry) {
+					current.id = null;
+					answer = undefined;
+					continue;
+				}
+				active.add(id);
+				current.walked.add(id);
+				current.last = entry;
+				const kind = entryTurnOrigin(entry)?.k;
+				const watch =
+					kind !== undefined && isOutsideInputKind(kind) && entryCustomType(entry) === ROUTINE_COMPLETION_TYPE;
+				if (kind !== undefined && isOutsideInputKind(kind) && !watch) {
+					answer = { windowId: this.windowIdOf(entry.id), settled: true };
+					current.id = null;
+					continue;
+				}
+				if (watch || kind === "worker-result") {
+					const details = entryDetails(entry);
+					const attemptIds = watch ? [] : deliveredAttemptIds(details);
+					const candidates = this.deliveredCandidates(attemptIds, snapshot);
+					const served = servedInput(details);
+					if (served?.sessionId === this.transcript.getSessionId()) candidates.push(served.leafId);
+					current.pending = { entry, watch, attemptIds, candidates, next: 0 };
+					answer = undefined;
+					returning = true;
+					continue;
+				}
+				current.id = entry.parentId;
+				continue;
+			}
+			if (!answer && current.last) answer = { windowId: this.windowIdOf(current.last.id), settled: true };
+			if (answer) {
+				answer = {
+					windowId: answer.windowId,
+					settled: answer.settled && current.settled && current.cycleAtStart === cycles,
+				};
+				this.remember(current.walked, answer.windowId, answer.settled ? undefined : attempts);
+			}
+			for (const id of current.walked) active.delete(id);
+			stack.pop();
+			returning = stack.length > 0;
+		}
+		return answer;
+	}
+
+	/** Candidate origins of delivered attempts in delivery order, including already settled windows. */
+	private deliveredCandidates(
+		attemptIds: readonly string[],
+		snapshot: TaskRuntimeProjection | undefined,
+	): Array<string | EntryWindow> {
+		const candidates: Array<string | EntryWindow> = [];
+		for (const attemptId of attemptIds) {
+			const known = this.attemptWindows.get(attemptId);
+			if (known === null) continue;
+			if (known !== undefined) candidates.push({ windowId: known, settled: true });
+			else {
+				const origin = snapshot?.attempts[attemptId]?.dispatch.receiptOrigin;
+				if (origin?.sessionId === this.transcript.getSessionId()) candidates.push(origin.leafId);
+			}
+		}
+		return candidates;
 	}
 
 	/** The window of the first delivered attempt that serves one of this session's. */
 	private windowOfDelivered(
 		attemptIds: readonly string[],
 		snapshot: TaskRuntimeProjection | undefined,
-		depth: number,
 	): EntryWindow | undefined {
-		for (const attemptId of attemptIds) {
-			const known = this.attemptWindows.get(attemptId);
-			if (known === null) continue;
-			if (known !== undefined) return { windowId: known, settled: true };
-			const attempt = snapshot?.attempts[attemptId];
-			const origin = attempt?.dispatch.receiptOrigin;
-			if (!origin || origin.sessionId !== this.transcript.getSessionId()) continue;
-			const found = this.windowOfEntry(origin.leafId, snapshot, depth + 1);
+		for (const candidate of this.deliveredCandidates(attemptIds, snapshot)) {
+			const found = typeof candidate === "string" ? this.windowOfEntry(candidate, snapshot) : candidate;
 			if (found !== undefined) return found;
 		}
 		return undefined;
@@ -423,10 +495,9 @@ export class BotSpendWindows {
 	private windowOfServed(
 		served: { readonly sessionId: string; readonly leafId: string } | undefined,
 		snapshot: TaskRuntimeProjection | undefined,
-		depth: number,
 	): EntryWindow | undefined {
 		if (!served || served.sessionId !== this.transcript.getSessionId()) return undefined;
-		return this.windowOfEntry(served.leafId, snapshot, depth + 1);
+		return this.windowOfEntry(served.leafId, snapshot);
 	}
 
 	/** Remembers `windowId` for each walked entry: settled, or unsettled at the projection's `attempts` count. */
@@ -434,6 +505,7 @@ export class BotSpendWindows {
 		const memory = attempts === undefined ? this.entryWindows : this.unsettledWindows;
 		if (memory.size + entryIds.size > MAX_ENTRIES_REMEMBERED) memory.clear();
 		for (const entryId of entryIds) {
+			if (memory.size >= MAX_ENTRIES_REMEMBERED) break;
 			if (attempts === undefined) this.entryWindows.set(entryId, windowId);
 			else this.unsettledWindows.set(entryId, { windowId, attempts });
 		}

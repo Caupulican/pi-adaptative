@@ -53,6 +53,7 @@ import {
 	routineEnded,
 	routineOpensAt,
 } from "../routines/routine-contract.ts";
+import { routineGithubInterests } from "../routines/routine-event-projection.ts";
 import type { RoutineIntakeStatus } from "../routines/routine-intake.ts";
 import {
 	latestRoutineOriginLoss,
@@ -64,7 +65,6 @@ import {
 	type RoutineProgressLine,
 	routineProgressLine,
 } from "../routines/routine-progress.ts";
-import { routineGithubInterests } from "../routines/routine-scheduler-controller.ts";
 import type { WatchCondition } from "../routines/watch-contract.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { SessionSemanticPlaneController } from "../session-semantic-plane-controller.ts";

@@ -1,3 +1,4 @@
+import type { BotScheduleStatus } from "../bots/bot-schedule-receipt.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type {
 	AwayEventDecisionInput,
@@ -35,6 +36,7 @@ export interface RoutineStorePort {
 	/** Every saved routine, or with `holder` only those its runtime holds (`routine-holder.ts`). */
 	listRoutines(holder?: RoutineHolder): readonly RoutineDefinitionView[];
 	getRoutine(routineId: string): RoutineDefinitionView | undefined;
+	botScheduleStatus(routine: RoutineDefinitionView): BotScheduleStatus;
 	upsertRoutine(input: UpsertPersistentRoutineInput): RoutineDefinitionView;
 	deleteRoutine(routineId: string, expectedRevision?: number, nowMs?: number): boolean;
 	/**

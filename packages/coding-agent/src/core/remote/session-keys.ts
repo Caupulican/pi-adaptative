@@ -10,7 +10,7 @@
 
 import { createCipheriv, createDecipheriv, hkdfSync } from "node:crypto";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { CAP_FEATURE, featureOfJobFrame, JOBS_FEATURE, parseJobFrame } from "./job-protocol.ts";
+import { CAP_FEATURE, featureOfJobFrame, JOB_INVOICE_FEATURE, JOBS_FEATURE, parseJobFrame } from "./job-protocol.ts";
 import {
 	commonFeatures,
 	encodeFrame,
@@ -23,9 +23,9 @@ import {
 
 export const SEALED_FEATURE = "sealed/1";
 /** What this build offers in `challenge` and `hello`. */
-export const LINK_FEATURES: readonly string[] = [SEALED_FEATURE, CAP_FEATURE, JOBS_FEATURE];
+export const LINK_FEATURES: readonly string[] = [SEALED_FEATURE, CAP_FEATURE, JOBS_FEATURE, JOB_INVOICE_FEATURE];
 /** Features that travel only inside sealed frames: without `sealed/1` they are never active. */
-const SEALED_ONLY: readonly string[] = [CAP_FEATURE, JOBS_FEATURE];
+const SEALED_ONLY: readonly string[] = [CAP_FEATURE, JOBS_FEATURE, JOB_INVOICE_FEATURE];
 
 /**
  * The features active on a connection: the ones both sides offered, less every feature that needs a sealed link when
@@ -33,7 +33,11 @@ const SEALED_ONLY: readonly string[] = [CAP_FEATURE, JOBS_FEATURE];
  */
 export function negotiateFeatures(ours: readonly string[], theirs: readonly string[]): string[] {
 	const common = commonFeatures(ours, theirs);
-	return common.includes(SEALED_FEATURE) ? common : common.filter((feature) => !SEALED_ONLY.includes(feature));
+	return common.filter(
+		(feature) =>
+			(!SEALED_ONLY.includes(feature) || common.includes(SEALED_FEATURE)) &&
+			(feature !== JOB_INVOICE_FEATURE || common.includes(JOBS_FEATURE)),
+	);
 }
 
 const KEY_BYTES = 32;
@@ -168,7 +172,11 @@ export class LinkFraming {
 
 	constructor(sealed: SealedLink | undefined, features: readonly string[] = []) {
 		this.sealed = sealed;
-		this.features = sealed ? features : features.filter((feature) => !SEALED_ONLY.includes(feature));
+		this.features = features.filter(
+			(feature) =>
+				(!SEALED_ONLY.includes(feature) || sealed !== undefined) &&
+				(feature !== JOB_INVOICE_FEATURE || features.includes(JOBS_FEATURE)),
+		);
 	}
 
 	get isSealed(): boolean {

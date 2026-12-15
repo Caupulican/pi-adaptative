@@ -1,4 +1,5 @@
-import { createBranchSummaryMessage, createCustomMessage } from "../messages.ts";
+import { createBranchSummaryMessage, createCustomMessage, isLegacyGoalContinuation } from "../messages.ts";
+import { restoreOwnerInput } from "../owner-input-stamp.ts";
 import type { SessionEntry } from "../session/session-entries.ts";
 import type { AgentMessage } from "../types.ts";
 import { isPlainRecord } from "../utils/value-guards.ts";
@@ -246,7 +247,10 @@ export function splitSentenceLines(text: string): string[] {
 
 /** Compaction reads the original conversation. Its previous summary is carried separately. */
 export function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "message") return entry.message;
+	if (entry.type === "message") {
+		const message = restoreOwnerInput(entry.message, entry.ownerInputId);
+		return isLegacyGoalContinuation(message) ? undefined : message;
+	}
 	if (entry.type === "custom_message")
 		return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
 	if (entry.type === "branch_summary") return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);

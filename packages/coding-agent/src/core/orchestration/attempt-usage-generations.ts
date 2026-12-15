@@ -1,6 +1,8 @@
 import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { isNonNegativeFinite } from "../util/value-guards.ts";
 import {
 	ATTEMPT_USAGE_COST_FIELDS,
+	ATTEMPT_USAGE_REQUEST_FIELDS,
 	addAttemptUsage,
 	attemptUsageIncrease,
 	EMPTY_ATTEMPT_USAGE,
@@ -18,7 +20,7 @@ import {
 	type OrchestrationEvent,
 	toJsonObject,
 } from "./contracts.ts";
-import { exactRecord } from "./task-runtime-projection.ts";
+import { exactRecord, record } from "./task-runtime-projection.ts";
 import type { AttemptUsageReceipt } from "./task-runtime-state.ts";
 
 export type AttemptUsageGenerationIdentity = Pick<AttemptLease, "leaseId" | "fencingToken">;
@@ -41,13 +43,51 @@ export interface AttemptUsageGeneration {
 export interface AttemptUsageAccounting {
 	readonly total: AttemptUsageSnapshot;
 	readonly generations: Readonly<Record<string, AttemptUsageGeneration>>;
+	/** Legacy costs frozen by generation, so independent late reports merge without duplication. */
+	readonly legacyMetered?: { readonly baselineUsd: number; readonly generations: Readonly<Record<string, number>> };
+}
+
+/**
+ * Read the per-generation attribution needed when an existing attempt first reports split usage.
+ * @deprecated New attempts report metered usage directly. Remove once retained snapshots no longer contain unsplit generations.
+ */
+export function legacyMeteredFromValue(value: unknown, label: string): AttemptUsageAccounting["legacyMetered"] {
+	if (value === undefined) return undefined;
+	const parsed = exactRecord(value, label, ["baselineUsd", "generations"]);
+	if (!isNonNegativeFinite(parsed.baselineUsd)) throw new Error(`${label}.baselineUsd is invalid.`);
+	const raw = record(parsed.generations, `${label}.generations`);
+	const generations: Record<string, number> = Object.create(null);
+	for (const [id, amount] of Object.entries(raw)) {
+		dispatchIdentifier(id, label);
+		if (!isNonNegativeFinite(amount)) throw new Error(`${label}.${id} is invalid.`);
+		generations[id] = amount;
+	}
+	return { baselineUsd: parsed.baselineUsd, generations };
 }
 
 export function sameAttemptUsage(left: AttemptUsageSnapshot, right: AttemptUsageSnapshot): boolean {
 	return (
 		REQUIRED_ATTEMPT_USAGE_FIELDS.every((key) => left[key] === right[key]) &&
-		ATTEMPT_USAGE_COST_FIELDS.every((key) => left[key] === right[key])
+		ATTEMPT_USAGE_COST_FIELDS.every((key) => left[key] === right[key]) &&
+		ATTEMPT_USAGE_REQUEST_FIELDS.every((key) => left[key] === right[key])
 	);
+}
+
+function assertRequestEvidence(generation: Pick<AttemptUsageGeneration, "baseline" | "reported">): void {
+	for (const usage of [generation.baseline, generation.reported]) {
+		if (
+			(usage.providerRequestsOpened === undefined) !== (usage.providerRequestsClosed === undefined) ||
+			(usage.providerRequestsOpened !== undefined && usage.providerRequestsClosed! > usage.providerRequestsOpened)
+		)
+			throw new Error("Invalid provider request settlement evidence.");
+	}
+	if (
+		generation.baseline.providerRequestsOpened !== undefined &&
+		generation.reported.providerRequestsOpened !== undefined &&
+		generation.reported.providerRequestsClosed! - generation.baseline.providerRequestsClosed! >
+			generation.reported.providerRequestsOpened - generation.baseline.providerRequestsOpened
+	)
+		throw new Error("A generation cannot close another generation's provider request.");
 }
 
 function findUsageGeneration(
@@ -65,18 +105,52 @@ function findUsageGeneration(
 /** Canonical projection from attributed counters, independent of report arrival order. */
 export function totalAttemptGenerationUsage(
 	generations: Readonly<Record<string, AttemptUsageGeneration>>,
+	legacyMetered?: AttemptUsageAccounting["legacyMetered"],
 ): AttemptUsageSnapshot {
 	const ordered = Object.values(generations).sort((left, right) => left.fencingToken - right.fencingToken);
 	if (ordered.length === 0) throw new Error("Usage accounting requires a registered generation.");
 	let total = validateAttemptUsageSnapshot(ordered[0].baseline);
 	for (const generation of ordered) {
+		assertRequestEvidence(generation);
 		total = addAttemptUsage(
 			total,
 			attemptUsageIncrease(generation.reported, generation.baseline),
 			"generation accounting",
 		);
 	}
-	return total;
+	if (legacyMetered !== undefined) {
+		const first = ordered[0]!.baseline;
+		if (
+			!isNonNegativeFinite(legacyMetered.baselineUsd) ||
+			legacyMetered.baselineUsd + (first.meteredCostUsd ?? 0) >
+				first.costUsd + Number.EPSILON * Math.max(1, first.costUsd)
+		)
+			throw new Error("Invalid legacy metered baseline.");
+		for (const [id, amount] of Object.entries(legacyMetered.generations)) {
+			const generation = Object.hasOwn(generations, id) ? generations[id] : undefined;
+			if (
+				!generation ||
+				!isNonNegativeFinite(amount) ||
+				amount + ((generation.reported.meteredCostUsd ?? 0) - (generation.baseline.meteredCostUsd ?? 0)) >
+					generation.reported.costUsd -
+						generation.baseline.costUsd +
+						Number.EPSILON * Math.max(1, generation.reported.costUsd)
+			)
+				throw new Error("Invalid legacy metered generation.");
+		}
+		total.meteredCostUsd =
+			(total.meteredCostUsd ?? 0) +
+			legacyMetered.baselineUsd +
+			Object.entries(legacyMetered.generations)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.reduce((sum, [, amount]) => sum + amount, 0);
+	}
+	if (
+		total.meteredCostUsd !== undefined &&
+		total.meteredCostUsd > total.costUsd + Number.EPSILON * Math.max(1, total.costUsd) * (ordered.length + 1)
+	)
+		throw new Error("Metered usage exceeds total usage.");
+	return validateAttemptUsageSnapshot(total);
 }
 
 /**
@@ -110,8 +184,10 @@ export function beginAttemptUsageGeneration(
 		throw new Error("Usage generation fence is already registered to another lease.");
 	}
 	const baseline = validateAttemptUsageSnapshot(accounting?.total ?? recoveryBaseline!, "usage generation baseline");
+	assertRequestEvidence({ baseline, reported: baseline });
 	return {
 		total: baseline,
+		...(accounting?.legacyMetered !== undefined ? { legacyMetered: accounting.legacyMetered } : {}),
 		generations: {
 			...accounting?.generations,
 			[identity.leaseId]: { fencingToken: identity.fencingToken, baseline, reported: baseline },
@@ -131,6 +207,7 @@ function resolveGenerationDelta(
 	const generation = findUsageGeneration(accounting, identity);
 	if (!generation) throw new Error("Usage generation is not registered.");
 	const reported = validateAttemptUsageSnapshot(usage, "generation usage report");
+	assertRequestEvidence({ baseline: generation.baseline, reported });
 	return { generation, reported, delta: attemptUsageIncrease(reported, generation.reported) };
 }
 
@@ -143,12 +220,53 @@ export function recordAttemptGenerationUsage(
 	accounting: AttemptUsageAccounting,
 	identity: AttemptUsageGenerationIdentity,
 	usage: AttemptUsageSnapshot,
+	managedInvoice = false,
 ): AttemptUsageAccounting {
 	const { generation, reported, delta } = resolveGenerationDelta(accounting, identity, usage);
 	if (Object.values(delta).every((value) => value === 0) && sameAttemptUsage(generation.reported, reported))
 		return accounting;
 	const generations = { ...accounting.generations, [identity.leaseId]: { ...generation, reported } };
-	return { total: totalAttemptGenerationUsage(generations), generations };
+	let legacy = accounting.legacyMetered;
+	if (
+		legacy === undefined &&
+		!managedInvoice &&
+		accounting.total.costUsd > 0 &&
+		accounting.total.meteredCostUsd === undefined &&
+		reported.meteredCostUsd !== undefined
+	) {
+		const ordered = Object.entries(accounting.generations).sort((a, b) => a[1].fencingToken - b[1].fencingToken);
+		legacy = {
+			baselineUsd: ordered[0]![1].baseline.costUsd,
+			generations: Object.fromEntries(
+				ordered.map(([id, item]) => [id, item.reported.costUsd - item.baseline.costUsd]),
+			),
+		};
+	} else if (
+		legacy !== undefined &&
+		generation.reported.meteredCostUsd === undefined &&
+		reported.meteredCostUsd === undefined
+	) {
+		legacy = {
+			...legacy,
+			generations: {
+				...legacy.generations,
+				[identity.leaseId]: (legacy.generations[identity.leaseId] ?? 0) + delta.costUsd,
+			},
+		};
+	} else if (
+		legacy === undefined &&
+		accounting.total.meteredCostUsd !== undefined &&
+		generation.reported.meteredCostUsd === undefined &&
+		reported.meteredCostUsd === undefined &&
+		delta.costUsd > 0
+	) {
+		legacy = { baselineUsd: 0, generations: { [identity.leaseId]: delta.costUsd } };
+	}
+	return {
+		total: totalAttemptGenerationUsage(generations, legacy),
+		generations,
+		...(legacy !== undefined ? { legacyMetered: legacy } : {}),
+	};
 }
 
 /** Replay an admitted usage fact. A report without prior registration has no projection. */
@@ -170,7 +288,12 @@ export function projectAttemptUsageEvent(
 		);
 	} else {
 		if (event.type !== "attempt.usage_recorded" || !previous) return undefined;
-		accounting = recordAttemptGenerationUsage(previous, identity, decode(event.payload.usage, "usage report"));
+		accounting = recordAttemptGenerationUsage(
+			previous,
+			identity,
+			decode(event.payload.usage, "usage report"),
+			event.payload.receiptOwner === "managed-worker",
+		);
 	}
 	const usage = attemptUsageIncrease(accounting.total, previous?.total ?? EMPTY_ATTEMPT_USAGE);
 	if (event.payload.receiptOwner !== undefined && event.payload.receiptOwner !== "managed-worker")
@@ -244,7 +367,7 @@ export function reconcileAttemptUsageAccounting(
 	const leasesByFence = new Map<number, string>();
 	for (const accounting of previous ? [previous, incoming] : [incoming]) {
 		const total = validateAttemptUsageSnapshot(accounting.total);
-		if (!sameAttemptUsage(total, totalAttemptGenerationUsage(accounting.generations))) {
+		if (!sameAttemptUsage(total, totalAttemptGenerationUsage(accounting.generations, accounting.legacyMetered))) {
 			throw new Error("Usage publication total does not match its generations.");
 		}
 		for (const [leaseId, generation] of Object.entries(accounting.generations)) {
@@ -278,5 +401,41 @@ export function reconcileAttemptUsageAccounting(
 			leasesByFence.set(generation.fencingToken, leaseId);
 		}
 	}
-	return { total: totalAttemptGenerationUsage(generations), generations };
+	const records = previous ? [previous, incoming] : [incoming];
+	const firstLegacy = records.find((item) => item.legacyMetered !== undefined)?.legacyMetered;
+	let legacy: AttemptUsageAccounting["legacyMetered"];
+	if (firstLegacy) {
+		const counts: Record<string, number> = Object.create(null);
+		for (const item of records) {
+			if (item.legacyMetered && item.legacyMetered.baselineUsd !== firstLegacy.baselineUsd)
+				throw new Error("Usage publications have conflicting legacy baselines.");
+			for (const [id, amount] of Object.entries(item.legacyMetered?.generations ?? {}))
+				counts[id] = Math.max(counts[id] ?? 0, amount);
+			if (!item.legacyMetered)
+				for (const [id, generation] of Object.entries(item.generations))
+					if (generation.reported.meteredCostUsd === undefined)
+						counts[id] = Math.max(counts[id] ?? 0, generation.reported.costUsd - generation.baseline.costUsd);
+		}
+		legacy = { baselineUsd: firstLegacy.baselineUsd, generations: counts };
+	} else if (previous) {
+		// A stale unsplit publication may race the very first split, before either held migration evidence.
+		const split = records.find((item) => item.total.meteredCostUsd !== undefined);
+		const unsplit = records.find((item) => item.total.meteredCostUsd === undefined);
+		if (split && unsplit) {
+			const counts: Record<string, number> = Object.create(null);
+			for (const [id, old] of Object.entries(unsplit.generations)) {
+				if (old.reported.meteredCostUsd !== undefined) continue;
+				const known = split.generations[id];
+				if (known?.reported.meteredCostUsd !== undefined) continue;
+				const additional = old.reported.costUsd - (known?.reported.costUsd ?? old.baseline.costUsd);
+				if (additional > 0) counts[id] = additional;
+			}
+			if (Object.keys(counts).length) legacy = { baselineUsd: 0, generations: counts };
+		}
+	}
+	return {
+		total: totalAttemptGenerationUsage(generations, legacy),
+		generations,
+		...(legacy !== undefined ? { legacyMetered: legacy } : {}),
+	};
 }

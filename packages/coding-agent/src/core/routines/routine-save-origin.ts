@@ -10,7 +10,13 @@ import { posix, win32 } from "node:path";
 import { parseWorkerSavedIntent, type WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
-import type { PersistentRoutineDefinition, RoutineSchedule, UpsertPersistentRoutineInput } from "./routine-contract.ts";
+import type {
+	PersistentRoutineDefinition,
+	RoutineOccurrence,
+	RoutineSchedule,
+	RoutineScheduleInput,
+	UpsertPersistentRoutineInput,
+} from "./routine-contract.ts";
 import { boundedRoutineText } from "./routine-field-guards.ts";
 
 export interface RoutineExecutionSnapshot {
@@ -69,9 +75,24 @@ export function parseRoutineSaveOrigin(value: {
 	};
 }
 
-/** Whether a routine of this schedule starts workers: every schedule but a watch, which wakes its armer instead. */
-export function routineRunsWorkers(schedule: RoutineSchedule): boolean {
-	return schedule.kind !== "event" || schedule.source !== "watch";
+/** Session-only clock schedules deliver their prompt to the session instead of starting a worker. */
+export function isSessionPromptSchedule(schedule: RoutineSchedule | RoutineScheduleInput): boolean {
+	return (schedule.kind === "interval" || schedule.kind === "calendar") && schedule.wakeSession === true;
+}
+
+export function isSessionPromptOccurrence(occurrence: RoutineOccurrence): boolean {
+	return (
+		occurrence.target.kind === "session" &&
+		isSessionPromptSchedule(occurrence.definition.schedule) &&
+		(occurrence.trigger.kind === "schedule" || occurrence.trigger.kind === "manual") &&
+		occurrence.phase === "terminal" &&
+		occurrence.result?.outcome === "succeeded"
+	);
+}
+
+/** Watches and session-prompt clocks wake the session; all other schedules start workers. */
+export function routineRunsWorkers(schedule: RoutineSchedule | RoutineScheduleInput): boolean {
+	return !isSessionPromptSchedule(schedule) && (schedule.kind !== "event" || schedule.source !== "watch");
 }
 
 /** The branch position pinned when a session routine or named bot schedule was saved. */
@@ -101,6 +122,28 @@ export function routineSaveOriginRefusal(
 	>,
 ): string | undefined {
 	const { target, executionSnapshot, receiptOrigin } = definition;
+	if (
+		definition.schedule.kind === "calendar" &&
+		definition.schedule.dailyWindow &&
+		definition.schedule.wakeSession === false &&
+		(target.kind !== "bot" || !receiptOrigin || !definition.botProjectCwd || executionSnapshot)
+	)
+		return "A non-session daily window requires a project-bound named bot.";
+	if (
+		definition.schedule.kind === "calendar" &&
+		definition.schedule.dailyWindow &&
+		definition.schedule.wakeSession === false &&
+		(definition.schedule.readyBy || definition.schedule.readyLeadMs !== undefined)
+	)
+		return "A named bot daily window cannot start before its scheduled slot.";
+	if (isSessionPromptSchedule(definition.schedule)) {
+		if (target.kind !== "session") return "A session wake must target a session.";
+		if (executionSnapshot || !receiptOrigin || definition.botProjectCwd)
+			return "A session wake requires only its saved session receipt origin.";
+		return receiptOrigin.sessionId === target.parentSessionId
+			? undefined
+			: "Routine snapshot does not match its session target.";
+	}
 	if (target.kind === "bot" && definition.schedule.kind !== "event" && !executionSnapshot)
 		return Boolean(receiptOrigin) === Boolean(definition.botProjectCwd)
 			? undefined

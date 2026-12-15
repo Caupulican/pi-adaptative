@@ -2,7 +2,19 @@ import type { Message } from "@caupulican/pi-ai/types";
 import type { CustomMessage } from "../messages.ts";
 import { sha256Json } from "../utils/sha256.ts";
 import { isPlainRecord, isSha256Hex, SHA256_HEX } from "../utils/value-guards.ts";
-import { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE } from "./parent-input-custom-types.ts";
+import {
+	PARENT_INPUT_WAKE_CUSTOM_TYPE,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
+	ROUTINE_SESSION_PROMPT_TYPE,
+} from "./parent-input-custom-types.ts";
+import { canSkipScheduledWake, parentInputSkipOf } from "./parent-input-skip.ts";
+
+export {
+	PARENT_INPUT_SKIPPED_CUSTOM_TYPE,
+	type ParentInputSkip,
+	parentInputSkipOf,
+} from "./parent-input-skip.ts";
+
 import type { SessionAppendReceipt } from "./session-append-receipt.ts";
 import type { CustomEntry, SessionEntry } from "./session-entries.ts";
 
@@ -324,46 +336,6 @@ export function parentInputRequestBindingOf(entry: SessionEntry): ParentInputReq
 	return { kind: "wake", requestId: data.requestId, wakeId: data.wakeId };
 }
 
-export const PARENT_INPUT_SKIPPED_CUSTOM_TYPE = "parent_input_skipped";
-
-/**
- * A held next-owner-turn input its producer proved stale before any owner turn selected it. It names the exact pending
- * input; the input leaves the pending set and never reaches the model.
- */
-export interface ParentInputSkip {
-	readonly version: 1;
-	readonly deliveryId: string;
-	readonly entryId: string;
-	readonly payloadDigest: string;
-	/** Stable producer reason, e.g. `superseded`. */
-	readonly reason: string;
-}
-
-export function parentInputSkipOf(entry: SessionEntry): ParentInputSkip | undefined {
-	if (entry.type !== "custom" || entry.customType !== PARENT_INPUT_SKIPPED_CUSTOM_TYPE) return undefined;
-	const data = entry.data;
-	if (
-		!isPlainRecord(data) ||
-		data.version !== 1 ||
-		typeof data.deliveryId !== "string" ||
-		!data.deliveryId ||
-		data.deliveryId.length > 256 ||
-		typeof data.entryId !== "string" ||
-		!data.entryId ||
-		!isSha256Hex(data.payloadDigest) ||
-		typeof data.reason !== "string" ||
-		!/^[a-z][a-z_-]{0,63}$/.test(data.reason)
-	)
-		throw new Error("Parent input skip is invalid.");
-	return {
-		version: 1,
-		deliveryId: data.deliveryId,
-		entryId: data.entryId,
-		payloadDigest: data.payloadDigest,
-		reason: data.reason,
-	};
-}
-
 export interface ParentWakeSettlement {
 	readonly wakeId: string;
 	readonly requestId: string;
@@ -392,6 +364,8 @@ export function parentInputEvidenceMetadata(entry: SessionEntry): readonly Paren
 		return [{ ...key, requestId: entry.requestId }];
 	if (entry.type !== "custom" && entry.type !== "custom_message") return [];
 	const base = { ...key, customType: entry.customType };
+	const skip = parentInputSkipOf(entry);
+	if (skip) return [{ ...base, deliveryId: skip.deliveryId }];
 	const wake = parentWakeOf(entry);
 	if (wake)
 		return [
@@ -525,6 +499,7 @@ export interface ParentInputWake {
 	readonly inputs: readonly ParentWakeInput[];
 	/** Exact accepted text, including for a wake recovered from an older transcript. */
 	readonly content: string;
+	readonly scope?: typeof ROUTINE_SESSION_PROMPT_TYPE;
 	/** Active request window reconstructed from the branch. */
 	readonly window?: ParentWakeRequestWindow;
 	readonly completed?: {
@@ -544,49 +519,12 @@ export function parentEntryAdmitted(window: ParentWakeRequestWindow | undefined,
 	return id === undefined || window?.admitsPriorEntry(id) !== false;
 }
 
-/** Retain the accepted manifest and previous exchanges bound to it, leaving earlier history available for recall. */
-export function parentWakeRequestWindow(
-	branch: readonly SessionEntry[],
-	wake: ParentInputWake,
-): ParentWakeRequestWindow {
-	const accepted = new Set<string>([wake.entryId, ...wake.inputs.map((input) => input.entryId)]);
-	const start = branch.findIndex((entry) => entry.id === wake.inputs[0]?.entryId);
-	if (start < 0) throw new Error("Parent wake request window has no canonical opening.");
-	const priorHistory = new Set<string>();
-	const bound = new Set<string>();
-	for (let index = start; index < branch.length; index++) {
-		const entry = branch[index]!;
-		if (
-			(entry.type === "message" && !(entry.message.role === "bashExecution" && entry.message.excludeFromContext)) ||
-			entry.type === "custom_message" ||
-			entry.type === "compaction" ||
-			(entry.type === "branch_summary" && entry.summary)
-		)
-			priorHistory.add(entry.id);
-		const binding = parentInputRequestBindingOf(entry);
-		if (binding?.kind === "wake" && binding.wakeId === wake.wakeId) bound.add(binding.requestId);
-	}
-	for (let index = start; index < branch.length; index++) {
-		const entry = branch[index]!;
-		if (
-			entry.type === "provider_request_terminal" &&
-			bound.has(entry.requestId) &&
-			entry.outcome === "completed" &&
-			entry.assistantMessageEntryId
-		)
-			accepted.add(entry.assistantMessageEntryId);
-		if (
-			entry.type === "foreground_tool_terminal" &&
-			bound.has(entry.requestId) &&
-			accepted.has(entry.assistantMessageEntryId)
-		)
-			accepted.add(entry.resultMessageEntryId);
-	}
-	for (const id of accepted) priorHistory.delete(id);
-	return { admitsPriorEntry: (id) => !priorHistory.has(id), hasExcludedHistory: priorHistory.size > 0 };
-}
-
-export function parentWakeContent(wakeId: string, inputs: readonly ParentWakeInput[]): string {
+export function parentWakeContent(
+	wakeId: string,
+	inputs: readonly ParentWakeInput[],
+	scope?: ParentInputWake["scope"],
+): string {
+	if (scope === ROUTINE_SESSION_PROMPT_TYPE) return `${parentWakeMarker(wakeId)}\n[Scheduled check]`;
 	return `${parentWakeMarker(wakeId)}\nRespond to these background deliveries above without continuing a goal: ${JSON.stringify(inputs.map(({ deliveryId }) => deliveryId))}`;
 }
 
@@ -599,10 +537,11 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 	const data = entry.details;
 	if (
 		!isPlainRecord(data) ||
-		(data.version !== 1 && data.version !== 2) ||
+		(data.version !== 1 && data.version !== 2 && data.version !== 3) ||
 		data.detached !== true ||
 		!isSha256Hex(data.wakeId) ||
 		!Array.isArray(data.inputs) ||
+		(data.version === 3 && (data.scope !== ROUTINE_SESSION_PROMPT_TYPE || data.inputs.length !== 1)) ||
 		!data.inputs.length ||
 		data.inputs.length > MAX_PARENT_WAKE_INPUTS
 	)
@@ -611,10 +550,22 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 	const expected =
 		data.version === 1
 			? `${parentWakeMarker(data.wakeId)}\nRespond to this detached batch of background inputs in the preceding canonical history. It does not continue any active goal.\n${JSON.stringify(inputs)}`
-			: parentWakeContent(data.wakeId, inputs);
+			: parentWakeContent(data.wakeId, inputs, data.version === 3 ? ROUTINE_SESSION_PROMPT_TYPE : undefined);
 	if (sha256Json(inputs) !== data.wakeId || entry.content !== expected)
 		throw new Error("Parent wake content does not match its manifest.");
-	return { entryId: entry.id, wakeId: data.wakeId, inputs, content: entry.content };
+	return {
+		entryId: entry.id,
+		wakeId: data.wakeId,
+		inputs,
+		content: entry.content,
+		...(data.version === 3 ? { scope: ROUTINE_SESSION_PROMPT_TYPE } : {}),
+	};
+}
+
+/** A retired singleton manifest carries no instruction into future requests or checkpoints. */
+export function isSkippedScheduledWake(entry: SessionEntry, skipped: ReadonlySet<string>): boolean {
+	const wake = parentWakeOf(entry);
+	return wake?.scope === ROUTINE_SESSION_PROMPT_TYPE && skipped.has(wake.inputs[0]!.deliveryId);
 }
 
 /** SessionManager owns this incremental projection; encoded bodies are verified once per append/load. */
@@ -840,17 +791,21 @@ export class ParentInputIndex {
 				return;
 			}
 			const held = this.pending.get(skip.deliveryId);
-			const inOpenWake = this.openWake()?.inputs.some((item) => item.deliveryId === skip.deliveryId) ?? false;
+			const wake = this.openWake();
+			const inOpenWake = wake?.inputs.some((item) => item.deliveryId === skip.deliveryId) ?? false;
+			const retireWake =
+				held && canSkipScheduledWake(wake, held, lookup(held.entryId), skip.reason, this.bound(skip.deliveryId));
 			if (
 				!held ||
 				(held.metadata.mode !== "next-owner-turn" && held.metadata.mode !== "turn") ||
 				held.entryId !== skip.entryId ||
 				held.metadata.payloadDigest !== skip.payloadDigest ||
 				this.bound(skip.deliveryId) ||
-				inOpenWake
+				(inOpenWake && !retireWake)
 			)
 				throw new Error("Parent input skip does not name an exact unselected held input.");
 			this.pending.delete(skip.deliveryId);
+			if (retireWake) this.currentWakeId = undefined;
 			this.skipped.add(skip.deliveryId);
 			return;
 		}
@@ -870,6 +825,9 @@ export class ParentInputIndex {
 		}
 		const wake = parentWakeOf(entry);
 		if (wake) {
+			const scopedInput = wake.scope && lookup(wake.inputs[0]!.entryId);
+			if (wake.scope && (scopedInput?.type !== "custom_message" || scopedInput.customType !== wake.scope))
+				throw new Error("Scheduled wake does not name a scheduled prompt.");
 			const hasForeignInput = wake.inputs.some((item) => this.isForeignDelivery(item.deliveryId));
 			const isAngleWake = wake.inputs.some((item) => this.angleInputIds.has(item.entryId));
 			if (hasForeignInput) {
@@ -1100,7 +1058,12 @@ export class ParentInputIndex {
 	}
 	/** A provider request on this branch carries the input and has not reached its terminal record. */
 	bound(deliveryId: string): boolean {
-		return [...this.requestNotes.values()].some((inputs) => inputs.some((item) => item.deliveryId === deliveryId));
+		return (
+			[...this.requestNotes.values()].some((inputs) => inputs.some((item) => item.deliveryId === deliveryId)) ||
+			[...this.requestWakes.values()].some((id) =>
+				this.wakes.get(id)?.inputs.some((item) => item.deliveryId === deliveryId),
+			)
+		);
 	}
 	hasActiveOwnerNoteBinding(ownerEntryId: string, inputs: readonly ParentWakeInput[]): boolean {
 		return (
@@ -1183,7 +1146,11 @@ export function parentCompactionInputs(
 		/** A body hidden from the summarizer still anchors checkpoint scopes and covered-through boundaries. */
 		project(entry: SessionEntry): SessionEntry {
 			const input = hiddenIds.size && entry.type === "custom_message" && parentInputOf(entry);
-			if (!input || !hiddenIds.has(input.metadata.deliveryId)) return entry;
+			if (
+				(!input || !hiddenIds.has(input.metadata.deliveryId)) &&
+				!isSkippedScheduledWake(entry, ledger.skippedInputs())
+			)
+				return entry;
 			return {
 				type: "custom",
 				customType: "withheld-parent-input",

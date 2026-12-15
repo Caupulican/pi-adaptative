@@ -204,11 +204,13 @@ const MAX_DELIVERED_TERMINAL_IDENTITIES = 512;
 const ATTENTION_CLAIM_STATUSES: ReadonlySet<LaneTerminalStatus> = new Set(["blocked", "partial"]);
 const MAX_ATTENTION_CLAIM_SUMMARY_BYTES = 16 * 1024;
 
-/** The reading guidance for a woken parent: each lane's own Next line carries its step, so one fixed line follows. */
-function workerHandoffGuidanceLine(records: readonly { nextStep?: WorkerNextStep }[]): string {
-	return records.some((record) => record.nextStep !== undefined)
-		? "Read each lane with delegate status and verify the claim before acting. Each Next line is advice; you decide. Then continue or replan the parent task."
-		: "Read each lane with delegate status, verify the claim, then continue or replan the parent task.";
+/** The reading guidance for a woken parent: each lane's own Next line carries its step. */
+function workerHandoffGuidanceLine(records: readonly { nextStep?: WorkerNextStep }[], omitted: number): string {
+	const advice = records.some((record) => record.nextStep !== undefined)
+		? " Each Next line is advice; you decide."
+		: "";
+	const missing = omitted > 0 ? " Inspect the omitted terminal results before relying on them." : "";
+	return `Review the supplied outcomes and verify any claims before acting. Use delegate { action: "status", laneId } if more detail is needed.${missing}${advice} Continue or replan the parent task.`;
 }
 
 /** `Next: <plain step>; <how to act on the worker>. <reason>` -- one line per lane, chosen from the typed next action. */
@@ -323,15 +325,13 @@ export function buildForegroundWorkerTerminalHandoffContent(
 		...(omitted > 0 ? [`- ${omitted} additional terminal worker(s) omitted.`] : []),
 		"h DELIVERED",
 		...(wakeParent
-			? [workerHandoffGuidanceLine(included)]
+			? [workerHandoffGuidanceLine(included, omitted)]
 			: [
 					"The owning parent is no longer eligible for automatic continuation. Persist this handoff, but do not continue or replan automatically.",
 				]),
-		...(wakeParent
-			? [
-					'Parent woke. Evaluated terminal claim payload above. Use delegate { action: "status", laneId } for deep view if needed.',
-				]
-			: ["Parent was not woken. Wait for explicit user input before reading a lane or starting more work."]),
+		...(!wakeParent
+			? ["Parent was not woken. Wait for explicit user input before reading a lane or starting more work."]
+			: []),
 	].join("\n");
 }
 

@@ -28,6 +28,7 @@ import {
 	boundedJobSummary,
 	CAP_FEATURE,
 	digestOutcome,
+	JOB_INVOICE_FEATURE,
 	JOBS_FEATURE,
 	type JobFrame,
 	type JobOutcome,
@@ -145,6 +146,11 @@ export class JobTransport implements LinkPeerListener {
 	}
 
 	private handle(peer: LinkPeer, frame: JobFrame): void | Promise<void> {
+		if (
+			(frame.t === "job.invoice" || (frame.t === "job.outcome" && frame.invoicePending)) &&
+			(!peer.features.includes(JOBS_FEATURE) || !peer.features.includes(JOB_INVOICE_FEATURE))
+		)
+			return;
 		switch (frame.t) {
 			case "cap":
 				recordPeerFacts(this.agentDir, peer.machineId, frame.facts);
@@ -187,33 +193,55 @@ export class JobTransport implements LinkPeerListener {
 				);
 				return;
 			case "job.progress": {
-				const placed = this.placerFrame(peer, frame.jobId, (record) =>
-					frame.seq <= record.lastSeq || record.state === "terminal" || record.state === "ended"
-						? undefined
-						: {
-								...record,
-								state: record.state === "pending" ? "accepted" : record.state,
-								lastSeq: frame.seq,
-								progress: { seq: frame.seq, phase: frame.phase, ...(frame.line ? { line: frame.line } : {}) },
-							},
-				);
+				let ack = false;
+				const placed = this.placerFrame(peer, frame.jobId, (record) => {
+					if (frame.seq <= record.lastSeq || record.state === "terminal" || record.state === "ended") {
+						ack = frame.seq <= record.lastSeq;
+						return undefined;
+					}
+					ack = true;
+					return {
+						...record,
+						state: record.state === "pending" ? "accepted" : record.state,
+						lastSeq: frame.seq,
+						progress: { seq: frame.seq, phase: frame.phase, ...(frame.line ? { line: frame.line } : {}) },
+					};
+				});
 				// An unreadable record is not an absent one: its frame is neither applied nor acknowledged, so the executor keeps it.
-				if (placed !== "unreadable") peer.send({ t: "job.ack", jobId: frame.jobId, seq: frame.seq });
+				if (placed === "absent" || (placed === "applied" && ack))
+					peer.send({ t: "job.ack", jobId: frame.jobId, seq: frame.seq });
 				return;
 			}
 			case "job.outcome": {
+				if (frame.invoicePending && frame.outcome.usage !== undefined) return;
+				let ack = false;
 				const placed = this.placerFrame(peer, frame.jobId, (record) => {
 					const outcome = bindJobOutcomeToOffer(frame.outcome, record.offer);
 					const digest = digestOutcome(outcome);
-					if (!record.outcome)
+					if (!record.outcome && frame.seq > record.lastSeq) {
+						ack = true;
 						return {
 							...record,
 							state: record.state === "ended" ? record.state : "terminal",
 							outcome,
 							outcomeDigest: digest,
+							...(frame.invoicePending ? { awaitingInvoice: true as const } : {}),
 							lastSeq: Math.max(record.lastSeq, frame.seq),
 						};
-					if (record.outcomeDigest === digest || record.conflict) return undefined;
+					}
+					if (record.outcomeDigest === digest) {
+						ack = frame.seq <= record.lastSeq;
+						if (
+							ack &&
+							frame.invoicePending &&
+							!record.conflict &&
+							!record.finalInvoice &&
+							!record.awaitingInvoice
+						)
+							return { ...record, awaitingInvoice: true };
+						return undefined;
+					}
+					if (!record.outcome || record.conflict) return undefined;
 					harnessLog.warn("link", "a second, different outcome for a placed job was kept out", {
 						peer: peer.machineId,
 						jobId: frame.jobId,
@@ -235,7 +263,31 @@ export class JobTransport implements LinkPeerListener {
 						peer: peer.machineId,
 						jobId: frame.jobId,
 					});
-				peer.send({ t: "job.ack", jobId: frame.jobId, seq: frame.seq });
+				if (placed === "absent" || ack) peer.send({ t: "job.ack", jobId: frame.jobId, seq: frame.seq });
+				return;
+			}
+			case "job.invoice": {
+				let ack = false;
+				this.placerFrame(peer, frame.jobId, (record) => {
+					if (
+						!record.outcome ||
+						record.conflict ||
+						record.outcome.usage !== undefined ||
+						record.outcomeDigest !== frame.outcomeDigest
+					)
+						return undefined;
+					if (record.finalInvoice) {
+						ack =
+							frame.seq === record.lastSeq &&
+							JSON.stringify(record.finalInvoice) === JSON.stringify(frame.usage);
+						return undefined;
+					}
+					if (frame.seq !== record.lastSeq + 1) return undefined;
+					ack = true;
+					const { awaitingInvoice: _awaiting, ...rest } = record;
+					return { ...rest, finalInvoice: frame.usage, lastSeq: frame.seq };
+				});
+				if (ack) peer.send({ t: "job.ack", jobId: frame.jobId, seq: frame.seq });
 				return;
 			}
 		}
@@ -331,8 +383,7 @@ export class JobTransport implements LinkPeerListener {
 		if (state.kind === "unreadable") return;
 		const record = state.kind === "valid" ? state.record : undefined;
 		if (!record || record.appliedAt !== undefined || record.state === "ended") {
-			if (record?.outcome)
-				peer.send({ t: "job.ack", jobId: entry.jobId, seq: Math.max(record.lastSeq, entry.lastAckedSeq, 1) });
+			if (record?.outcome) peer.send({ t: "job.ack", jobId: entry.jobId, seq: Math.max(record.lastSeq, 1) });
 			// The refusal carries the stop this record holds, so the executor records that reason rather than the owner's.
 			else
 				peer.send({

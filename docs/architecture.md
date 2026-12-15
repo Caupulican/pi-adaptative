@@ -56,6 +56,8 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/index.ts` | (no header comment) |
 | `kernel/legacy-path-alias-legend.ts` | Sanitizes retained legacy (pre-`excludesLocalShell`) `path_alias_legend` records across every model-facing transcript reader so alias entries backed solely by excluded local-only `!!` shell rows (`excludeFromContext: true`) or bare assistant alias echoes never leak onto the wire. |
 | `kernel/loop-config.ts` | (no header comment) |
+| `kernel/loop-failure.ts` | Creates local failure messages and closes a started turn when no provider reply can close it. |
+| `kernel/loop-input.ts` | Admits a batch of foreground or queued input and transfers each occurrence at its message_start event. |
 | `kernel/machine-model-explore.ts` | Bounded, exhaustive exploration of a model. |
 | `kernel/machine-model-liveness.ts` | Liveness over an explored model graph, for the kernel model checker. |
 | `kernel/machine-model.ts` | The vocabulary of the kernel model checker. |
@@ -100,6 +102,8 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/session/parent-input-custom-types.ts` | Browser-safe custom message type constants shared between parent-input wake custody and provider tool projection. |
 | `kernel/session/parent-input-ledger.ts` | (no header comment) |
 | `kernel/session/parent-input-session-indexes.ts` | The indexes a session keeps over every entry it holds, on any branch, for its parent inputs: the saved input of each delivery (`ParentInputReceipts`), and the source its parent-input consumption reads, live and for historical imports alike (`ParentInputConsumptionSources`): its entries by id, durable for the session, a |
+| `kernel/session/parent-input-skip.ts` | Parse durable parent input skips and protect selected or already-bound inputs from retirement. |
+| `kernel/session/parent-input-wake.ts` | Select a foreground wake, construct its manifest and bind the exact batch to a provider request. |
 | `kernel/session/session-append-disk.ts` | Executes the admitted physical phase of an ordered transcript append. |
 | `kernel/session/session-append-order.ts` | Orders session append preparation, the disk receipt, and publication for both call styles. |
 | `kernel/session/session-append-receipt.ts` | (no header comment) |
@@ -187,7 +191,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-153 kernel modules, 96 with a header comment.
+157 kernel modules, 100 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 
@@ -231,7 +235,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `pending-input-queue-controller.ts` | no | (no header comment) |
 | `profile-filter-controller.ts` | no | Resource-profile tool/extension gating + reload-time profile model re-application. |
 | `prompt-submission-controller.ts` | no | Foreground prompt submission, slash-command and template expansion, queued-submission serialization, foreground preflight/postflight, and post-turn recall scoring. |
-| `provider-request-context-controller.ts` | no | (no header comment) |
+| `provider-request-context-controller.ts` | no | Assemble the request view and check that the context still applies before committing and dispatching it. |
 | `provider-request-runtime-controller.ts` | no | (no header comment) |
 | `queued-input-persistence-controller.ts` | no | Queued owner-input admission, held-input warnings, durable session-entry persistence and image pinning for undelivered steering/follow-up messages, and resume-time restoration notices. |
 | `reflection-controller.ts` | no | Root reflection cues and explicit durable learning; memory owns collection, and admitted effects use canonical storage. |

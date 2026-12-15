@@ -390,6 +390,8 @@ export interface PromptOptions {
 	 * with the reason); a hidden internal turn carries no input and reports none.
 	 */
 	preflightResult?: (success: boolean, ended?: OwnerInputEnd) => void;
+	/** @internal Last synchronous admission of an own-turn prompt, after asynchronous preparation and before first launch. */
+	beforePromptStart?: () => boolean;
 	/** Called once the submission is handed off for delivery (agent.prompt(), an admitted live-consumer queue, or a handling extension). */
 	onDispatched?: () => void;
 	/** Called if this submission ends with an uncertain commit outcome (must not be re-drafted as unsent). */
@@ -415,6 +417,8 @@ export interface PromptOptions {
 	signal?: AbortSignal;
 	/** Active goal whose autonomous foreground execution owns this internal turn's provider usage. */
 	goalExecutionId?: string;
+	/** @internal Check a recovery after asynchronous preparation, before taking a turn or consuming staged input. */
+	assertGoalExecutionCurrent?: () => void;
 	/** @internal Only an admitted foreground run takes a goal turn. Handled or queued input does not. */
 	onGoalExecutionStart?: () => void;
 	/**

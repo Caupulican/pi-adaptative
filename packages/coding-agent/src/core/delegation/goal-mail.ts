@@ -3,16 +3,72 @@
  * worker's words come from (`senderTurn`: its running attempt, the mailbox message that started it, and the goal it is
  * filed under), the mailbox key a bot's reply reaches that worker under (`botReplyMessageKey`), and whether a turn of the
  * worker still reads, or can yet read, a reply handed to it (`replyTurnOver`), which ends what the session keeps of the
- * reply's hop (`WorkerMailLedger`). Pure over the projection and what the worker's mailbox holds; the leader controller and the bot
- * messaging directory decide with these.
+ * reply's hop (`WorkerMailLedger`). It also reconciles a leader goal's waiting mail and identifies a bounded unresolved
+ * wait; the controller owns the resulting goal transition.
  */
 
+import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 	type TaskRuntimeProjection,
 } from "../orchestration/task-runtime-state.ts";
 import { attemptDelegationObjectiveId } from "./delegation-spend.ts";
-import type { ReplyTurn, WorkerMailTurn } from "./worker-mail-ledger.ts";
+import type { LeaderBotView } from "./leader-delegation.ts";
+import type { GoalMail, ReplyTurn, WorkerMailLedger, WorkerMailTurn } from "./worker-mail-ledger.ts";
+
+/** A minute limits detection latency; the persisted first wait separately bounds the goal's wait. */
+export const MAIL_HOLD_RECHECK_MS = 60_000;
+export const MAIL_HOLD_LIMIT_MS = 30 * 60_000;
+
+/** Reconcile one goal's mail without treating unreadable custody as a completed reply. */
+export function goalMailWait(input: {
+	readonly objectiveId: string;
+	readonly bots: ReadonlyMap<string, LeaderBotView>;
+	readonly mail: Pick<WorkerMailLedger, "goalMails" | "awaited" | "ended">;
+	readonly inFlight: ReadonlySet<string>;
+	readonly now: number;
+	readonly answersInSession: (agentId: string) => boolean;
+	readonly holdsMail: (agentId: string, mailId: string) => boolean;
+}): { waits: boolean; timedOut?: { mail: GoalMail; cause: string } } {
+	let waits = false;
+	let timedOut: { mail: GoalMail; cause: string } | undefined;
+	for (const mail of input.mail.goalMails(input.objectiveId)) {
+		if (mail.end) continue;
+		const bot = input.bots.get(mail.agentId);
+		let holding: "held" | "gone" | "sending" | "unreadable" = "gone";
+		if (bot && !bot.retired && input.answersInSession(mail.agentId)) {
+			if (input.inFlight.has(mail.mailId)) holding = "sending";
+			else {
+				try {
+					holding = input.holdsMail(mail.agentId, mail.mailId) ? "held" : "gone";
+				} catch (error) {
+					harnessLog.warn("leaders", "a goal's mail to a bot could not be read", () => ({
+						agentId: mail.agentId,
+						error: error instanceof Error ? error.message : String(error),
+					}));
+					holding = "unreadable";
+				}
+			}
+		}
+		if (holding === "gone") {
+			input.mail.ended(mail.mailId, { how: "gone", meteredUsd: 0 });
+			continue;
+		}
+		waits = true;
+		input.mail.awaited(mail.mailId);
+		if (mail.awaitedAt !== undefined && input.now - mail.awaitedAt >= MAIL_HOLD_LIMIT_MS)
+			timedOut ??= {
+				mail,
+				cause:
+					holding === "unreadable"
+						? "mail could not be read"
+						: holding === "sending"
+							? "the send has not returned"
+							: "the reply has not arrived",
+			};
+	}
+	return { waits, ...(timedOut ? { timedOut } : {}) };
+}
 
 /** The running turn of a worker: its attempt, the mailbox message that started it, and the leader goal it is filed under. */
 export interface SenderTurn extends WorkerMailTurn {

@@ -3,7 +3,7 @@ import { goalObjectiveId } from "./goal-objective-id.ts";
 export { goalObjectiveId, isGoalObjectiveId } from "./goal-objective-id.ts";
 
 import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
-import { collectCitedToolTasks } from "../background-tool-task-views.ts";
+import { collectGoalToolTasks } from "../background-tool-task-views.ts";
 import { getTrustedRequirementEvidence } from "../goals/goal-acceptance.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import {
@@ -35,7 +35,7 @@ export interface SessionWorkStateProjection {
 	unlinkedOpenTaskStepIds: readonly string[];
 	unknownRequirementIds: readonly string[];
 	unboundDelegatedTaskIds: readonly string[];
-	/** Background tool_task ids still running and cited by the goal or an open step. */
+	/** Running tool tasks owned by the goal or cited by the goal or an open step. */
 	runningToolTaskIds: readonly string[];
 }
 
@@ -101,7 +101,9 @@ export function projectSessionWorkState(args: {
 		...(args.goalState?.evidence.map((evidence) => evidence.uri).filter((uri): uri is string => Boolean(uri)) ?? []),
 		...openTaskSteps.flatMap((step) => step.evidence ?? []),
 	];
-	const runningToolTaskIds = [...collectCitedToolTasks(args.backgroundToolTasks ?? [], citedUris)]
+	const runningToolTaskIds = [
+		...collectGoalToolTasks(args.backgroundToolTasks ?? [], args.goalState?.goalId, citedUris),
+	]
 		.filter((task) => task.status === "running")
 		.map((task) => task.taskId);
 	const goal = args.goalState;

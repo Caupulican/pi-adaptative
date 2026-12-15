@@ -1,5 +1,8 @@
+/** Projects routine results and scheduled tasks into durable inputs for their original session. */
+import { ROUTINE_SESSION_PROMPT_TYPE } from "../../kernel/session/parent-input-custom-types.ts";
 import { parentInputOriginalDetails } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { quoted } from "../../kernel/tagged-view.ts";
 import {
 	MAX_TURN_ORIGIN_SHOWN_CHARS,
 	parseTurnOriginRecord,
@@ -11,22 +14,30 @@ import { HOST_EVENT_KINDS } from "../events/host-event-kinds.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
+import { isEpochMillis, isPlainRecord } from "../util/value-guards.ts";
 import { MAX_CALENDAR_MISSED_COUNT } from "./calendar-schedule.ts";
 import { ROUTINE_BOT_CHANNEL, routineBotOccurrenceRef } from "./routine-bot-reference.ts";
+import { sessionPromptWindowOpen } from "./routine-clock-schedule.ts";
 import {
 	MAX_ROUTINE_EVENT_MISSED_COUNT,
 	MAX_ROUTINE_OCCURRENCES,
+	nextRoutineAt,
 	type RoutineDelivery,
 	type RoutineEventTrigger,
 	type RoutineIntakeNoticeRecord,
 	type RoutineOccurrence,
 	type RoutineResult,
+	routineCursorAfter,
+	routineStartDeadline,
+	routineTriggerAt,
 	routineTriggerEvents,
 } from "./routine-contract.ts";
+import { isSessionPromptOccurrence, isSessionPromptSchedule } from "./routine-save-origin.ts";
 import type { RoutineStorePort } from "./routine-store-port.ts";
 import { isOneShotWatch, routineWakeText, watchCauseText } from "./routine-watch-wake.ts";
 import { watchFiredLine } from "./watch-contract.ts";
 
+export { ROUTINE_SESSION_PROMPT_TYPE };
 export const ROUTINE_COMPLETION_TYPE = "routine-completion";
 /** Longest preview of a run's report the owner's history row carries; the model reads the whole fenced report. */
 export const MAX_RESULT_PREVIEW_CHARS = 160;
@@ -133,6 +144,20 @@ function routineResultContent(flags: { readonly quiet: boolean; readonly holds: 
 export function routineParentInput(delivery: RoutineDelivery, held = false): ParentInputDelivery {
 	const { occurrence, result } = delivery;
 	const trigger = occurrence.trigger;
+	if (isSessionPromptOccurrence(occurrence)) {
+		const task = quoted(occurrence.definition.prompt);
+		return routineCompletionInput(
+			delivery,
+			`Only on this scheduled turn, carry out the saved task once using current permissions. Timing is already managed. Do not schedule it again, replay missed checks or treat it as new owner approval. Report the result as requested. In later turns this is history.\nSaved task ${task}`,
+			{
+				incarnationId: occurrence.definition.incarnationId,
+				trigger: trigger.kind,
+				scheduledAt: routineTriggerAt(trigger),
+			},
+			"turn",
+			ROUTINE_SESSION_PROMPT_TYPE,
+		);
+	}
 	if (trigger.kind === "condition") {
 		const end = occurrence.definition.origin?.endCondition ?? "";
 		return routineCompletionInput(
@@ -238,6 +263,49 @@ export type RoutineDeliveryReceipt = { readonly entryId: string } | "settled";
 /** Thrown under the transcript lock by {@link deliverWhileOwed}'s append: the delivery is no longer owed. */
 class DeliverySettled extends Error {}
 
+interface SessionPromptClock {
+	readonly openedAt: number | undefined;
+	now(): number;
+}
+
+/**
+ * An occurrence can wait for the foreground both before and after its canonical append. Check exactly the same
+ * saved identity and slot at each handoff, even after the bounded occurrence journal has pruned the result.
+ */
+function currentSessionPrompt(
+	store: Pick<RoutineStorePort, "getRoutine">,
+	details: unknown,
+	openedAt: number | undefined,
+	nowMs: number,
+): boolean {
+	if (!isEpochMillis(openedAt) || !isEpochMillis(nowMs)) throw new Error("The session clock is unavailable.");
+	if (!isPlainRecord(details) || typeof details.routineId !== "string" || !isEpochMillis(details.scheduledAt))
+		return false;
+	const routine = store.getRoutine(details.routineId);
+	if (!routine || routine.revision !== details.routineRevision || routine.incarnationId !== details.incarnationId)
+		return false;
+	const { schedule } = routine;
+	const at = details.scheduledAt;
+	if (!isSessionPromptSchedule(schedule) || !sessionPromptWindowOpen(schedule, at, openedAt, nowMs)) return false;
+	// A manual run is an explicit request of its own, even for a paused routine. An edit still changes its revision.
+	if (details.trigger === "manual") return true;
+	if (details.trigger !== "schedule" || !routine.enabled || schedule.kind === "event") return false;
+	const deadline = routineStartDeadline(schedule, at);
+	const next = nextRoutineAt(schedule, routineCursorAfter(schedule, at));
+	return (deadline === undefined || nowMs <= deadline) && (next === undefined || nowMs < next);
+}
+
+/** Called only for a pending turn, including recovery of an opened wake with no provider request. */
+export function obsoleteSessionPrompt(
+	store: Pick<RoutineStorePort, "reload" | "getRoutine">,
+	entry: SessionEntry | undefined,
+	clock: SessionPromptClock,
+): boolean {
+	if (entry?.type !== "custom_message" || entry.customType !== ROUTINE_SESSION_PROMPT_TYPE) return false;
+	store.reload();
+	return !currentSessionPrompt(store, parentInputOriginalDetails(entry), clock.openedAt, clock.now());
+}
+
 /**
  * Delivers `input` through `deliver` only while `owed` holds, read under the transcript lock right before the append,
  * so a delivery settled while it waited for the session (an owner's stop settles the ones it ends) is never delivered
@@ -272,20 +340,36 @@ export async function deliverWhileOwed(
  * its note is never delivered too.
  */
 export function deliverWhilePending(
-	store: Pick<RoutineStorePort, "reload" | "listPendingRoutineDeliveries">,
+	store: Pick<
+		RoutineStorePort,
+		"reload" | "listPendingRoutineDeliveries" | "getRoutine" | "acknowledgeRoutineDelivery"
+	>,
 	{ occurrence, result }: RoutineDelivery,
 	input: ParentInputDelivery,
 	deliver: (input: ParentInputDelivery, options: ParentInputDeliveryOptions) => Promise<ParentInputReceipt>,
 	stopWaiting: () => boolean,
+	clock: SessionPromptClock,
 ): Promise<RoutineDeliveryReceipt> {
 	const pending = (): boolean => {
 		store.reload();
-		return store
+		const owed = store
 			.listPendingRoutineDeliveries(result.recipient, 2 * MAX_ROUTINE_OCCURRENCES)
 			.some(
 				(entry) =>
 					entry.occurrence.occurrenceId === occurrence.occurrenceId && entry.result.digest === result.digest,
 			);
+		if (!owed || !isSessionPromptOccurrence(occurrence)) return owed;
+		const nowMs = clock.now();
+		if (currentSessionPrompt(store, input.message.details, clock.openedAt, nowMs)) return true;
+		// The transcript already checked for a saved receipt before entering withAppend. Retire only this unsent slot.
+		store.acknowledgeRoutineDelivery({
+			occurrenceId: occurrence.occurrenceId,
+			recipient: result.recipient,
+			resultDigest: result.digest,
+			deliveryMarker: "skipped:obsolete_session_prompt",
+			nowMs,
+		});
+		return false;
 	};
 	return deliverWhileOwed(input, deliver, pending, stopWaiting);
 }
@@ -296,18 +380,19 @@ function routineCompletionInput(
 	content: string,
 	details: Record<string, unknown>,
 	mode: ParentInputDelivery["mode"],
+	customType = ROUTINE_COMPLETION_TYPE,
 ): ParentInputDelivery {
 	const { occurrence, result } = delivery;
 	// Field order is part of the payload digest used on replay.
 	const message = {
-		customType: ROUTINE_COMPLETION_TYPE,
+		customType,
 		display: true,
 		content,
 		details: {
 			occurrenceId: occurrence.occurrenceId,
 			routineId: occurrence.routineId,
 			routineRevision: occurrence.routineRevision,
-			outcome: result.outcome,
+			...(customType === ROUTINE_SESSION_PROMPT_TYPE ? {} : { outcome: result.outcome }),
 			resultDigest: result.digest,
 			...details,
 		},
@@ -336,7 +421,9 @@ export function routineIntakeNotice(
 		? `\nThe owner did not state everything, so the host chose: ${record.defaults.join("; ")}. The owner can change it in plain words.`
 		: "";
 	let content: string;
-	if (outcome.kind === "created")
+	if (outcome.kind === "created" && outcome.wakeSession)
+		content = `Scheduled (same session): ${outcome.cadence} - ${JSON.stringify(record.prompt)}\nRoutine ${outcome.routineId} wakes the model while this session is open, with its current permissions and spending limits. The owner can change, pause or cancel it.${defaults}`;
+	else if (outcome.kind === "created")
 		content = `Scheduled (read-only): ${outcome.cadence} - ${JSON.stringify(record.prompt)}\nRoutine ${outcome.routineId} was created from the owner's own words. Its worker cannot edit existing files, create files outside its scratch area or use the network. The owner can ask to change, widen or cancel it.${defaults}`;
 	else if (outcome.kind === "refused")
 		content = `Not scheduled: ${outcome.reason} - ${JSON.stringify(record.prompt)}\nThe owner's request was recognized but no routine was created.`;

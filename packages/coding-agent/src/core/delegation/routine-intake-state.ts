@@ -20,10 +20,11 @@ import {
 	type RoutineIntakeSession,
 	type UpsertPersistentRoutineInput,
 } from "../routines/routine-contract.ts";
+import type { RoutineSaveOrigin } from "../routines/routine-save-origin.ts";
 import type { RoutineStoreState } from "./routine-occurrence-journal.ts";
 
 /**
- * Admits one host intake creation under the store lock: create-only and session-targeted, refused when its
+ * Admits one host intake creation under the store lock: create-only and session-anchored, refused when its
  * origin is consumed, when the session created {@link ROUTINE_INTAKE_WINDOW_CAP} routines within the cap
  * window, or when it holds {@link ROUTINE_INTAKE_LIVE_CAP} live intake routines.
  */
@@ -31,13 +32,19 @@ export function admitRoutineIntake(
 	state: RoutineStoreState,
 	input: UpsertPersistentRoutineInput,
 ): RoutineIntakeOrigin & { parentSessionId: string } {
-	// The owner's branch is checked first, under the lock: a request navigated away from writes nothing.
-	input.intakeGuard?.();
 	const origin = parseRoutineIntakeOrigin(input.intakeOrigin);
-	if (input.target.kind !== "session" || !input.createOnly || input.expectedRevision !== undefined)
-		throw new Error("A routine intake creation is a create-only session routine.");
-	const parentSessionId = input.target.parentSessionId;
-	if (state.intakeOrigins.has(origin.key))
+	const parentSessionId =
+		input.target.kind === "session"
+			? input.target.parentSessionId
+			: input.target.kind === "bot" && input.botProjectCwd
+				? input.receiptOrigin?.sessionId
+				: undefined;
+	if (!parentSessionId || !input.createOnly || input.expectedRevision !== undefined)
+		throw new Error("A routine intake creation needs a create-only, session-anchored target.");
+	if (
+		state.intakeOrigins.has(origin.key) ||
+		state.intakeSessions.get(parentSessionId)?.answered?.includes(origin.sourceId)
+	)
 		throw new RoutineIntakeRefusal("consumed", "This owner request was already turned into a routine.");
 	const nowMs = input.nowMs ?? Date.now();
 	let recent = 0;
@@ -51,7 +58,14 @@ export function admitRoutineIntake(
 		);
 	let live = 0;
 	for (const routine of state.routines.values())
-		if (routine.origin && routine.target.kind === "session" && routine.target.parentSessionId === parentSessionId)
+		if (
+			routine.origin &&
+			(routine.target.kind === "session"
+				? routine.target.parentSessionId === parentSessionId
+				: routine.target.kind === "bot" &&
+					!!routine.botProjectCwd &&
+					routine.receiptOrigin?.sessionId === parentSessionId)
+		)
 			live++;
 	if (live >= ROUTINE_INTAKE_LIVE_CAP)
 		throw new RoutineIntakeRefusal("live_cap", "This session already holds its limit of automatic routines.");
@@ -110,15 +124,18 @@ export function consumeRoutineIntake(
 	writeRoutineIntakeSession(state, intake.parentSessionId, at, () => ({ batch: { ...batch, requests } }));
 }
 
-/** A routine tool save of a session marks the owner sources in its model's context as answered, in the same write. */
+/** A routine tool save marks its originating session's owner sources as answered in the same write. */
 export function recordRoutineToolAnswers(
 	state: RoutineStoreState,
 	target: PersistentRoutineTarget,
 	sourceIds: readonly string[],
 	at: number,
+	receiptOrigin?: RoutineSaveOrigin["receiptOrigin"],
 ): void {
-	if (target.kind !== "session") throw new Error("Only a session routine records the owner sources it answered.");
-	writeRoutineIntakeSession(state, target.parentSessionId, at, (current) => {
+	const parentSessionId =
+		target.kind === "session" ? target.parentSessionId : target.kind === "bot" ? receiptOrigin?.sessionId : undefined;
+	if (!parentSessionId) throw new Error("Routine answers need a session-anchored target.");
+	writeRoutineIntakeSession(state, parentSessionId, at, (current) => {
 		const fresh = new Set(sourceIds);
 		const answered = [...(current?.answered ?? []).filter((sourceId) => !fresh.has(sourceId)), ...fresh].slice(
 			-MAX_ROUTINE_INTAKE_ANSWERED,

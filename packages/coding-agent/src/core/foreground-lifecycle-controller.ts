@@ -253,6 +253,7 @@ export class ForegroundLifecycleController {
 	): Promise<void> {
 		await this.deps.sessionManager.queueMutation(() => {
 			signal?.throwIfAborted();
+			this.deps.sessionManager.getActiveParentInputWake();
 			this.commitRoutedMessages("prefix");
 			const requestId = context.requestId;
 			this.lastRequestId = requestId;

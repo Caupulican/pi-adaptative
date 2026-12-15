@@ -13,13 +13,50 @@ import type {
 	BotOperatorMessageDispatchResult,
 	BotOperatorMessageOptions,
 } from "../delegation/bot-operator-message-options.ts";
-import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
+import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { OWNER_STOP_CLOCK } from "../util/timer-port.ts";
 import { readRemoteBotHost } from "./bot-host-state.ts";
-import { enqueueBotInbox, takeBotInboxMessage } from "./bot-inbox.ts";
+import { botInboxStopWaiting, enqueueBotInbox, takeBotInboxMessage } from "./bot-inbox.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
+import { type BotSender, inboxSender } from "./bot-session-host-ports.ts";
 import type { BotOwedWork } from "./bot-session-owed-work.ts";
+
+/** A reply's destination no longer has a session that can ever take this delivery. */
+export class BotReplyUndeliverable extends BotOwnerError {}
+
+/** Queue a bot reply without awaiting a loader or drain, which may itself owe the sender a reply. */
+export function queueBotReply(input: {
+	agentDir: string;
+	agentId: string;
+	message: string;
+	mode: BotOperatorMessageOptions["mode"];
+	origin: BotDeliveryOrigin;
+	sender: BotSender;
+	stopped: boolean;
+	record(): PersistentBotRecord | undefined;
+	runsAsSession(record: PersistentBotRecord): boolean;
+	wake(): void;
+}): BotOperatorMessageDispatchResult | undefined {
+	const { agentId, origin } = input;
+	if (origin === "owner" || !origin.from?.startsWith("bot:") || !origin.ref?.startsWith("reply:")) return undefined;
+	if (input.stopped) throw new BotOwnerError((text) => text.botTeam.botSessionsClosing(agentId));
+	const record = input.record();
+	if (!record || record.retired) throw new BotReplyUndeliverable((text) => text.botTeam.botMissing(agentId));
+	if (!input.runsAsSession(record)) throw new BotReplyUndeliverable((text) => text.botTeam.botRunsAsWorker(agentId));
+	const result = queueInBotInbox(
+		input.agentDir,
+		agentId,
+		input.message,
+		input.mode,
+		inboxSender(input.sender),
+		`${record.provider}/${record.modelId}`,
+		botInboxStopWaiting(input.agentDir, agentId),
+		origin,
+	);
+	input.wake();
+	return result;
+}
 
 /** Another host holds the bot's lock: a message goes to the bot's inbox for it instead (`sendToBotHost`). */
 export class BotSessionHeldError extends BotOwnerError {
@@ -108,6 +145,9 @@ export async function sendToBotHost(
 	const record = ports.store().getBot(agentId);
 	const modelRef = record ? `${record.provider}/${record.modelId}` : "";
 	const item = enqueueWords(agentDir, agentId, message, mode, from, origin);
+	// A retained refusal is the outcome of this replay, not a new message to take back on an open failure.
+	if (item.file.endsWith(".mail.refused.json"))
+		return { agentId, mode: "queued", messageId: item.message.id, modelRef };
 	ports.changed(agentId);
 	let host = readRemoteBotHost(agentDir, agentId, holder);
 	let waitsFor: string | undefined;

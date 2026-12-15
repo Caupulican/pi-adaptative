@@ -545,6 +545,9 @@ export interface AttemptUsageSnapshot {
 	outputCostUsd?: number;
 	cacheReadCostUsd?: number;
 	cacheWriteCostUsd?: number;
+	/** Linked-executor provider requests and tool invocations recorded before effects and conclusively closed. */
+	providerRequestsOpened?: number;
+	providerRequestsClosed?: number;
 	activeWallClockMs: number;
 }
 

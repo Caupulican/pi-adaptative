@@ -24,8 +24,20 @@ import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 import { WORKER_DECLARABLE_BLOCKERS } from "./worker-outcome-contract.ts";
 import { optionalWorkerReportProgress } from "./worker-report-progress.ts";
+import type { WorkerRunOutcome } from "./worker-runner.ts";
 
 export const MAX_WORKER_CLAIM_SUMMARY_CHARS = DEFAULT_MAX_BYTES;
+
+/** Rejudge a host-revised claim through the same gate as the original outcome. */
+export function rejudgedOutcome(
+	outcome: WorkerRunOutcome,
+	request: WorkerRequest,
+	cwd: string,
+	claim: WorkerClaim,
+	taskScope?: { requirementIds?: readonly string[]; acceptanceCriteria?: readonly string[] },
+) {
+	return { ...outcome, ...reviewWorkerClaim({ request, claim, cwd, ...taskScope }) };
+}
 export const MAX_WORKER_CLAIM_SUMMARY_BYTES = DEFAULT_MAX_BYTES;
 export const MAX_WORKER_CLAIM_BLOCKERS = 32;
 export const MAX_WORKER_CLAIM_BLOCKER_CHARS = 1_000;

@@ -907,7 +907,9 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 			const closedCancelPlan = planTitled(sessionHub, cancelPlanTitle);
 			const cancelledAttempt = latestAttemptOf(sessionHub, remoteTaskId);
 			expect({
-				told: cancelReceiptText.includes("The plan is cancelled; its running steps are stopped."),
+				told: cancelReceiptText.includes(
+					"The plan is cancelled. Cancellation was requested for its running steps; their terminal results confirm when they stop.",
+				),
 				closed: closedCancelPlan.closed && {
 					status: closedCancelPlan.closed.status,
 					reason: closedCancelPlan.closed.reason,

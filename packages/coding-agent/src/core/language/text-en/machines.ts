@@ -115,6 +115,7 @@ export const MACHINES = {
 			deadline: "its time ran out",
 			budget: "its budget ran out",
 			allowance: "a subscription in use had no allowance left",
+			mail_timeout: "a bot's reply remained unresolved",
 			leader_unavailable: "its leader was not available",
 		},
 		noSuchBot: (alias: string) => `There is no bot named ${alias}. Bot names are in /bot list.`,
