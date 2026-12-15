@@ -1688,7 +1688,11 @@ Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/te
 for requests. Logout shows the saved credential it would remove. A refused renewal leaves an
 unexpired access token usable until expiry. Expired credentials stay available for on-demand
 renewal only when the adapter and a usable renewal grant are present. An unusable stored login
-blocks lower-priority fallback keys. Credentials with no expiry have no synthetic date. Status
+blocks lower-priority fallback keys. If the credential store cannot be reloaded, requests and
+listings stop using cached OAuth state until recovery, including requests prepared before the
+failure. Recovery reconciles the full store and preserves newer local changes, including removals.
+Runtime overrides and usable session-only credentials remain available. Credentials with no
+expiry have no synthetic date. Status
 checks keep account metadata freshness separate from access rotation, re-read the active identity
 after asynchronous work and never expose credential values.
 Enforced by: packages/coding-agent/test/auth-check-catalog.test.ts; packages/coding-agent/test/auth-command-persistence.test.ts; packages/coding-agent/test/list-models-scope.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/settings-router-selector.test.ts

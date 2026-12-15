@@ -32,7 +32,12 @@ import {
 	InMemoryAuthStorageBackend,
 	type ProviderRefreshLease,
 } from "./auth-storage-backend.ts";
-import { hasLocalOAuthAccess, type StoredOAuthStatus, storedOAuthStatus } from "./oauth-credential-status.ts";
+import {
+	hasLocalOAuthAccess,
+	oauthMaterialError,
+	type StoredOAuthStatus,
+	storedOAuthStatus,
+} from "./oauth-credential-status.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { resolveConfigValue } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
@@ -163,7 +168,8 @@ export class AuthStorage {
 	private readonly staleRefreshAttempted = new Map<string, string>();
 	private readonly refusedRefreshTokens = new Map<string, string>();
 	private fallbackResolver?: (provider: string) => string | undefined;
-	private loadError: Error | null = null;
+	/** A locked read must be at least as recent as the last failed reload or full recovery. */
+	private reloadState = { readable: true, revision: 0 };
 	private errors: Error[] = [];
 	private storage: AuthStorageBackend;
 
@@ -266,14 +272,20 @@ export class AuthStorage {
 			this.staleRefreshAttempted.clear();
 			this.refusedRefreshTokens.clear();
 			for (const [providerId, cred] of Object.entries(this.data)) this.syncRefreshRefusal(providerId, cred);
-			this.reloadRevision = ++this.dataRevision;
-			this.providerRevisions.clear();
-			this.loadError = null;
+			this.acceptReload();
 			this.notifyChange();
 		} catch (error) {
-			this.loadError = error as Error;
+			const { readable } = this.reloadState;
+			this.reloadState = { readable: false, revision: ++this.dataRevision };
 			this.recordError(error);
+			if (readable) this.notifyChange();
 		}
+	}
+
+	private acceptReload(): void {
+		this.reloadRevision = ++this.dataRevision;
+		this.providerRevisions.clear();
+		this.reloadState = { readable: true, revision: this.reloadRevision };
 	}
 
 	private persistProviderChange(provider: string, credential: AuthCredential | undefined): boolean {
@@ -288,11 +300,9 @@ export class AuthStorage {
 				}
 				return { result: merged, next: JSON.stringify(merged, null, 2) };
 			});
-			if (this.loadError) {
+			if (!this.reloadState.readable) {
 				this.importDurableSnapshot(committed);
-				this.reloadRevision = ++this.dataRevision;
-				this.providerRevisions.clear();
-				this.loadError = null;
+				this.acceptReload();
 			}
 			return true;
 		} catch (error) {
@@ -301,10 +311,17 @@ export class AuthStorage {
 		}
 	}
 
-	private importDurableSnapshot(data: AuthStorageData): void {
-		for (const provider of this.unpersistedChanges.keys()) {
+	private importDurableSnapshot(data: AuthStorageData, readRevision = this.dataRevision): void {
+		const retain = (provider: string) => {
 			if (this.data[provider]) data[provider] = this.data[provider];
 			else delete data[provider];
+		};
+		for (const provider of this.unpersistedChanges.keys()) retain(provider);
+		// A local save or removal may have completed while the backend released its lock.
+		if (readRevision < this.dataRevision) {
+			for (const [provider, changedAt] of this.providerRevisions) {
+				if (changedAt > readRevision) retain(provider);
+			}
 		}
 		this.data = data;
 	}
@@ -332,7 +349,7 @@ export class AuthStorage {
 		if (credential) this.data[provider] = credential;
 		else delete this.data[provider];
 		this.providerRevisions.set(provider, ++this.dataRevision);
-		const recovering = this.loadError !== null;
+		const recovering = !this.reloadState.readable;
 		const persisted = this.persistProviderChange(provider, credential);
 		if (persisted) this.unpersistedChanges.delete(provider);
 		else if (type) this.unpersistedChanges.set(provider, type);
@@ -393,9 +410,16 @@ export class AuthStorage {
 		return revision === this.authRevision && !this.fallbackResolver && this.data[provider]?.type !== "oauth";
 	}
 
+	/** A failed reload leaves the previous snapshot in memory. Only a session-only login remains usable. */
+	private oauthStorageError(provider: string): string | undefined {
+		return !this.reloadState.readable && !this.unpersistedChanges.has(provider)
+			? "Cannot read saved OAuth credentials"
+			: undefined;
+	}
+
 	private canRenew(provider: string, credential: OAuthCredential): boolean {
 		return (
-			!this.loadError &&
+			this.reloadState.readable &&
 			!this.unpersistedChanges.has(provider) &&
 			credential.expires !== OAUTH_NO_EXPIRY &&
 			typeof credential.refresh === "string" &&
@@ -410,7 +434,11 @@ export class AuthStorage {
 		const cred = this.get(provider);
 		// getApiKey never falls through a stored OAuth credential to an unrelated environment key.
 		if (cred?.type === "oauth") {
-			return !!getOAuthProvider(provider) && hasLocalOAuthAccess(cred, this.canRenew(provider, cred));
+			return (
+				!this.oauthStorageError(provider) &&
+				!!getOAuthProvider(provider) &&
+				hasLocalOAuthAccess(cred, this.canRenew(provider, cred))
+			);
 		}
 		if (cred) return true;
 		if (getEnvAuthHeaders(provider)) return true;
@@ -428,12 +456,11 @@ export class AuthStorage {
 			source: this.unpersistedChanges.has(provider) ? "session" : "stored",
 		};
 		if (credential.type === "oauth") {
-			status.oauth = storedOAuthStatus(
-				credential,
-				getOAuthProvider(provider),
-				this.canRenew(provider, credential),
-				this.refreshRefused(provider, credential),
-			);
+			status.oauth = storedOAuthStatus(credential, getOAuthProvider(provider), {
+				refreshable: this.canRenew(provider, credential),
+				refreshRefused: this.refreshRefused(provider, credential),
+				storageError: this.oauthStorageError(provider),
+			});
 		}
 		return status;
 	}
@@ -560,27 +587,29 @@ export class AuthStorage {
 		revision = this.captureOAuthStorageRevision(providerId),
 	): Promise<T | undefined> {
 		if (this.captureOAuthStorageRevision(providerId).provider !== revision.provider) return undefined;
-		const committed = await this.storage.withLockAsync<{ result: T; data: AuthStorageData } | undefined>(
-			async (current) => {
-				if (this.captureOAuthStorageRevision(providerId).provider !== revision.provider)
-					return { result: undefined };
-				const currentData = this.parseStorageData(current);
-				const update = await fn(currentData);
-				if (this.captureOAuthStorageRevision(providerId).provider !== revision.provider)
-					return { result: undefined };
-				return {
-					result: { result: update.result, data: update.nextData ?? currentData },
-					next: update.nextData === undefined ? undefined : JSON.stringify(update.nextData, null, 2),
-				};
-			},
-		);
+		const committed = await this.storage.withLockAsync<
+			{ result: T; data: AuthStorageData; readRevision: number } | undefined
+		>(async (current) => {
+			if (this.captureOAuthStorageRevision(providerId).provider !== revision.provider) return { result: undefined };
+			const currentData = this.parseStorageData(current);
+			const readRevision = this.dataRevision;
+			const update = await fn(currentData);
+			if (this.captureOAuthStorageRevision(providerId).provider !== revision.provider) return { result: undefined };
+			return {
+				result: { result: update.result, data: update.nextData ?? currentData, readRevision },
+				next: update.nextData === undefined ? undefined : JSON.stringify(update.nextData, null, 2),
+			};
+		});
 		// Fence the returned key as well as the cache: a superseded rotation must not
 		// authorize a pending request after a local logout, replacement or reload.
 		if (!committed || this.captureOAuthStorageRevision(providerId).provider !== revision.provider) return undefined;
+		// Keep the boundary after recovery too. An older sibling read may still be returning from unlock.
+		if (committed.readRevision < this.reloadState.revision) return undefined;
+		const recovered = !this.reloadState.readable;
 		const previous = this.data;
 		const previousCredential = previous[providerId];
-		if (this.dataRevision === revision.data) {
-			this.importDurableSnapshot(committed.data);
+		if (recovered || this.dataRevision === revision.data) {
+			this.importDurableSnapshot(committed.data, committed.readRevision);
 		} else {
 			// Other providers may change independently while this backend releases its lock.
 			const credential = committed.data[providerId];
@@ -591,8 +620,10 @@ export class AuthStorage {
 			}
 		}
 		this.providerRevisions.set(providerId, ++this.dataRevision);
-		this.loadError = null;
-		if (previous !== this.data) {
+		if (recovered) {
+			this.reloadState = { readable: true, revision: this.dataRevision };
+			this.notifyChange();
+		} else if (previous !== this.data) {
 			if (!isDeepStrictEqual(previous, this.data)) this.notifyChange();
 		} else if (!isDeepStrictEqual(previousCredential, this.data[providerId])) {
 			this.notifyChange(providerId);
@@ -646,7 +677,7 @@ export class AuthStorage {
 			};
 			let commitRevision = revision;
 			let fallbackCandidate: OAuthCredential | undefined;
-			let fallbackRevision: number | undefined;
+			let fallbackRevision: OAuthStorageRevision | undefined;
 			let readCommitSnapshot = false;
 
 			const commit = async () => {
@@ -662,7 +693,9 @@ export class AuthStorage {
 					if (!fallbackCandidate && !provider.mergeRefreshCommit && isDeepStrictEqual(localCredential, posted)) {
 						fallbackCandidate = finalReceived;
 					}
-					fallbackRevision = fallbackCandidate ? commitRevision.provider : undefined;
+					fallbackRevision = fallbackCandidate
+						? { provider: commitRevision.provider, data: this.dataRevision }
+						: undefined;
 				}
 				return this.withOAuthStorageLock(
 					providerId,
@@ -678,7 +711,7 @@ export class AuthStorage {
 						}
 						const next = reconciled ?? finalReceived;
 						fallbackCandidate = next;
-						fallbackRevision = commitRevision.provider;
+						fallbackRevision = { provider: commitRevision.provider, data: this.dataRevision };
 						return {
 							result: next.refreshRefused ? undefined : next,
 							...(isDeepStrictEqual(credential, next) ? {} : { nextData: { ...current, [providerId]: next } }),
@@ -706,8 +739,12 @@ export class AuthStorage {
 					!retryCommitted &&
 					!this.unpersistedChanges.has(providerId) &&
 					fallbackCandidate &&
+					(!this.oauthStorageError(providerId) ||
+						fallbackCandidate.access !== posted.access ||
+						fallbackCandidate.refresh !== posted.refresh) &&
 					fallbackRevision !== undefined &&
-					this.captureOAuthStorageRevision(providerId).provider === fallbackRevision
+					fallbackRevision.data >= this.reloadState.revision &&
+					this.captureOAuthStorageRevision(providerId).provider === fallbackRevision.provider
 				) {
 					// Match the native saving token source: a save failure is recorded, but the freshly
 					// reconciled token remains authoritative for this process instead of being discarded.
@@ -786,8 +823,8 @@ export class AuthStorage {
 		providerId: string,
 		provider: OAuthProviderInterface,
 		intent: { rejectedApiKey: string } | { onStaleUpgrade: () => void },
-	): Promise<string | undefined> {
-		const refreshed = await this.withOAuthRefreshLock(providerId, provider, async (cred, signal) => {
+	): Promise<OAuthCredentials | undefined> {
+		return this.withOAuthRefreshLock(providerId, provider, async (cred, signal) => {
 			if ("rejectedApiKey" in intent) {
 				if (provider.getApiKey(cred) !== intent.rejectedApiKey && Date.now() < cred.expires) return cred;
 				if (this.refreshRefused(providerId, cred)) return undefined;
@@ -812,17 +849,35 @@ export class AuthStorage {
 				return undefined;
 			}
 		});
-		const key = refreshed ? provider.getApiKey(refreshed) : undefined;
-		// A concurrent metadata edit can retain the key that triggered recovery.
-		return "rejectedApiKey" in intent && key === intent.rejectedApiKey ? undefined : key;
+	}
+
+	/** After asynchronous work, only project an unexpired key that is still selected and readable. */
+	private resolvedOAuthKey(
+		providerId: string,
+		provider: OAuthProviderInterface,
+		credential: OAuthCredentials | undefined,
+	): string | undefined {
+		if (
+			!credential ||
+			this.oauthStorageError(providerId) ||
+			provider !== getOAuthProvider(providerId) ||
+			!hasLocalOAuthAccess(credential, false) ||
+			!isDeepStrictEqual(credential, this.data[providerId])
+		)
+			return undefined;
+		return provider.getApiKey(credential);
 	}
 
 	/** Recover a rejected stored key without rotating a concurrent replacement. */
 	async recoverRejectedOAuthApiKey(providerId: string, rejectedApiKey: string): Promise<string | undefined> {
-		if (this.runtimeOverrides.has(providerId)) return undefined;
+		if (this.runtimeOverrides.has(providerId) || this.oauthStorageError(providerId)) return undefined;
 		const provider = getOAuthProvider(providerId);
 		if (!provider) return undefined;
-		return this.refreshOAuthTokenWithLock(providerId, provider, { rejectedApiKey });
+		const refreshed = await this.refreshOAuthTokenWithLock(providerId, provider, { rejectedApiKey });
+		if (this.runtimeOverrides.has(providerId)) return undefined;
+		const key = this.resolvedOAuthKey(providerId, provider, refreshed);
+		// A concurrent metadata edit can retain the key that triggered recovery.
+		return key === rejectedApiKey ? undefined : key;
 	}
 
 	/**
@@ -847,7 +902,13 @@ export class AuthStorage {
 	} {
 		const credential = this.data[providerId];
 		const provider = getOAuthProvider(providerId);
-		if (this.runtimeOverrides.has(providerId) || credential?.type !== "oauth" || !provider) return {};
+		if (
+			this.runtimeOverrides.has(providerId) ||
+			this.oauthStorageError(providerId) ||
+			credential?.type !== "oauth" ||
+			!provider
+		)
+			return {};
 		if (provider.getApiKey(credential) !== apiKey) return {};
 		const credentialHeaders = provider.getRequestHeaders?.(credential);
 		const context = provider.getRequestContext?.(credential);
@@ -866,7 +927,12 @@ export class AuthStorage {
 	async getOAuthApiKey(providerId: string): Promise<string | undefined> {
 		const cred = this.data[providerId];
 		const provider = getOAuthProvider(providerId);
-		if (cred?.type !== "oauth" || !provider) return undefined;
+		if (cred?.type !== "oauth" || !provider || this.oauthStorageError(providerId)) return undefined;
+		const invalid = oauthMaterialError(cred, this.canRenew(providerId, cred));
+		if (invalid) {
+			if (Date.now() >= cred.expires) throw new OAuthCredentialUnusableError(providerId, cred.expires, invalid);
+			return undefined;
+		}
 		if (this.unpersistedChanges.has(providerId)) {
 			if (Date.now() < cred.expires) return provider.getApiKey(cred);
 			throw new OAuthCredentialUnusableError(
@@ -875,8 +941,15 @@ export class AuthStorage {
 				"the session-only credential could not be saved",
 			);
 		}
-		if (this.loadError) return undefined;
 		if (!this.needsOAuthRefresh(providerId, provider, cred)) return provider.getApiKey(cred);
+		return this.resolvedOAuthKey(providerId, provider, await this.renewOAuthCredential(providerId, provider, cred));
+	}
+
+	private async renewOAuthCredential(
+		providerId: string,
+		provider: OAuthProviderInterface,
+		cred: OAuthCredential,
+	): Promise<OAuthCredentials | undefined> {
 		let staleOnlyUpgrade = false;
 		const revision = this.captureOAuthStorageRevision(providerId);
 		try {
@@ -890,7 +963,7 @@ export class AuthStorage {
 			// logged out — then there genuinely is no credential) or it is still the expired one.
 			const current = this.data[providerId];
 			if (current?.type !== "oauth") return undefined;
-			if (Date.now() < current.expires) return provider.getApiKey(current);
+			if (Date.now() < current.expires) return current;
 			throw new OAuthCredentialUnusableError(
 				providerId,
 				current.expires,
@@ -903,9 +976,7 @@ export class AuthStorage {
 				// A stale-only upgrade already persisted the rotated token and recorded the
 				// discovery error; keep the still-valid credential in use.
 				const current = this.data[providerId];
-				if (current?.type === "oauth" && Date.now() < current.expires) {
-					return provider.getApiKey(current);
-				}
+				if (current?.type === "oauth" && Date.now() < current.expires) return current;
 				throw error;
 			}
 			this.recordError(error);
@@ -935,18 +1006,14 @@ export class AuthStorage {
 					if (this.captureOAuthStorageRevision(providerId).provider !== revision.provider) {
 						return undefined;
 					}
-					if (staleOnlyUpgrade && Date.now() < cred.expires) {
-						return provider.getApiKey(cred);
-					}
+					if (staleOnlyUpgrade && Date.now() < cred.expires) return cred;
 					throw new OAuthCredentialUnusableError(providerId, cred.expires, redactRefreshFailureReason(error));
 				}
 			}
 			// An explicit local intent or a removed stored OAuth credential wins over
 			// failure recovery too. Recovery must never replace the whole cache blindly.
 			if (updated?.type !== "oauth") return undefined;
-			if (Date.now() < updated.expires) {
-				return provider.getApiKey(updated);
-			}
+			if (Date.now() < updated.expires) return updated;
 			throw new OAuthCredentialUnusableError(providerId, updated.expires, redactRefreshFailureReason(error));
 		}
 	}

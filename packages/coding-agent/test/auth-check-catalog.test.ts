@@ -4,7 +4,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { ANTIGRAVITY_CLIENT_CONFIG } from "../../ai/src/providers/antigravity-client-config.generated.ts";
 import { ANTIGRAVITY_CATALOG_VERSION } from "../../ai/src/utils/antigravity.ts";
 import { checkProviderAuth, refreshStaleModelCatalogs, runAuthCheck } from "../src/cli/auth-check.ts";
-import { AuthStorage, OAuthCredentialUnusableError } from "../src/core/auth-storage.ts";
+import { AuthStorage, InMemoryAuthStorageBackend, OAuthCredentialUnusableError } from "../src/core/auth-storage.ts";
 import { isOAuthCredentialUnusableText } from "../src/core/delegation/worker-credential-health.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { requestAuthOrThrow } from "../src/core/model-registry-contract.ts";
@@ -446,4 +446,61 @@ it("allows a renewable expired grant to recover when its provider cleared access
 	expect(refresh).not.toHaveBeenCalled();
 	expect(await checkProviderAuth(id, storage)).toMatchObject({ status: "valid", tokenRefreshed: true });
 	expect(refresh).toHaveBeenCalledOnce();
+});
+
+it("invalidates cached OAuth availability on read failure and restores it with a successful reload", async () => {
+	const id = "command-code";
+	const backend = new InMemoryAuthStorageBackend();
+	const storage = AuthStorage.fromStorage(backend);
+	const credential = { type: "oauth" as const, access: "synthetic-saved", refresh: "", expires: OAUTH_NO_EXPIRY };
+	expect(storage.set(id, credential)).toBe(true);
+	expect(storage.hasAuth(id)).toBe(true);
+	const registry = ModelRegistry.inMemory(storage);
+	const model = registry.find(id, "claude-sonnet-4-6")!;
+	const prepared = await requestAuthOrThrow(registry, model);
+	const send = () => prepared.requestGuard!(prepared.model, undefined, prepared.apiKey);
+	expect(send).not.toThrow();
+	const changed = vi.fn();
+	storage.onDidChange(changed);
+	const replace = (next: string) => backend.withLock(() => ({ result: undefined, next }));
+	replace("{broken-secret");
+	storage.reload();
+	storage.reload();
+	expect(changed).toHaveBeenCalledOnce();
+	expect(storage.hasAuth(id)).toBe(false);
+	expect(send).toThrow("Model or credentials changed before sending");
+	const report = await checkProviderAuth(id, storage);
+	expect(report).toMatchObject({ status: "error", source: "stored", error: "Cannot read saved OAuth credentials" });
+	expect(JSON.stringify(report)).not.toContain("broken-secret");
+	await expect(storage.getOAuthApiKey(id)).resolves.toBeUndefined();
+	storage.setRuntimeApiKey(id, "temporary");
+	expect(await checkProviderAuth(id, storage)).toMatchObject({ status: "valid", source: "runtime" });
+	storage.removeRuntimeApiKey(id);
+	expect(storage.set(id, { ...credential, access: "session-only" })).toBe(false);
+	expect(storage.hasAuth(id)).toBe(true);
+	expect(await checkProviderAuth(id, storage)).toMatchObject({ status: "valid", source: "session" });
+	await expect(storage.getOAuthApiKey(id)).resolves.toBe("session-only");
+	replace(JSON.stringify({ [id]: credential }));
+	storage.reload();
+	expect(storage.hasAuth(id)).toBe(true);
+	expect(await checkProviderAuth(id, storage)).toMatchObject({ status: "valid", source: "stored" });
+	await expect(storage.getOAuthApiKey(id)).resolves.toBe(credential.access);
+	const restored = await requestAuthOrThrow(registry, model);
+	expect(restored.requestGuard!(restored.model, undefined, restored.apiKey)).toBeUndefined();
+});
+
+it("never resolves malformed local OAuth access for direct requests", async () => {
+	const id = registerCatalogFixture();
+	const storage = AuthStorage.inMemory();
+	for (const credential of [
+		{ access: " ", expires: OAUTH_NO_EXPIRY },
+		{ access: "fixture", expires: OAUTH_NO_EXPIRY - 1 },
+	]) {
+		storage.set(id, { type: "oauth", refresh: "", ...credential });
+		expect(storage.hasAuth(id)).toBe(false);
+		expect((await checkProviderAuth(id, storage)).status).toBe("error");
+		await expect(storage.getApiKey(id)).rejects.toThrow("OAuth login is unavailable");
+	}
+	storage.set(id, { type: "oauth", access: "", refresh: "", expires: 0 });
+	await expect(storage.getApiKey(id)).rejects.toBeInstanceOf(OAuthCredentialUnusableError);
 });

@@ -32,10 +32,20 @@ function hasValidExpiry(expires: number): boolean {
 	return expires === OAUTH_NO_EXPIRY || (Number.isFinite(expires) && Math.abs(expires) <= 8_640_000_000_000_000);
 }
 
+/** A provider may clear expired access while retaining a grant that can renew it. */
+export function oauthMaterialError(
+	credential: OAuthCredentials,
+	refreshable: boolean,
+	now = Date.now(),
+): string | undefined {
+	if (!hasValidExpiry(credential.expires)) return "Invalid OAuth credential expiry";
+	if (!hasAccess(credential) && !(refreshable && credential.expires <= now)) return "Missing OAuth access credential";
+	return undefined;
+}
+
 /** A model listing checks each OAuth credential live, without allocating dates or invoking provider hooks. */
 export function hasLocalOAuthAccess(credential: OAuthCredentials, refreshable: boolean, now = Date.now()): boolean {
-	if (!hasValidExpiry(credential.expires)) return false;
-	return credential.expires > now ? hasAccess(credential) : refreshable;
+	return !oauthMaterialError(credential, refreshable, now) && (credential.expires > now || refreshable);
 }
 
 export function oauthCredentialStatus(
@@ -44,14 +54,9 @@ export function oauthCredentialStatus(
 	refreshable = false,
 ): OAuthCredentialStatus {
 	const permanent = credential.expires === OAUTH_NO_EXPIRY;
-	// A provider may deliberately clear expired access while retaining the renewable grant.
-	if (!hasAccess(credential) && !(refreshable && credential.expires <= now)) {
-		return { status: "error", error: "Missing OAuth access credential", permanent };
-	}
+	const error = oauthMaterialError(credential, refreshable, now);
+	if (error) return { status: "error", error, permanent };
 	if (permanent) return { status: "valid", permanent };
-	if (!hasValidExpiry(credential.expires)) {
-		return { status: "error", error: "Invalid OAuth credential expiry", permanent };
-	}
 	const expiresAt = new Date(credential.expires).toISOString();
 	const expiresInMs = credential.expires - now;
 	return {
@@ -66,9 +71,19 @@ export function oauthCredentialStatus(
 export function storedOAuthStatus(
 	credential: OAuthCredentials,
 	provider: OAuthProviderInterface | undefined,
-	refreshable: boolean,
-	refreshRefused: boolean,
+	{
+		refreshable,
+		refreshRefused,
+		storageError,
+	}: { refreshable: boolean; refreshRefused: boolean; storageError?: string },
 ): StoredOAuthStatus {
+	if (storageError)
+		return {
+			status: "error",
+			error: storageError,
+			permanent: credential.expires === OAUTH_NO_EXPIRY,
+			refreshable: false,
+		};
 	const local: StoredOAuthStatus = {
 		...oauthCredentialStatus(credential, Date.now(), refreshable),
 		refreshable: refreshable && !!provider,

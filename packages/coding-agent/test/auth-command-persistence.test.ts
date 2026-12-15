@@ -5,6 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	anthropicOAuthProvider,
 	OAUTH_NO_EXPIRY,
+	type OAuthCredentials,
 	registerOAuthProvider,
 	unregisterOAuthProviders,
 } from "@caupulican/pi-ai/oauth";
@@ -437,6 +438,175 @@ describe("OAuth selector credential state", () => {
 });
 
 describe("OAuth refresh lock ownership", () => {
+	class InterleavedBackend extends InMemoryAuthStorageBackend {
+		afterRead?: () => void | Promise<void>;
+		override async withLockAsync<T>(fn: (current: string | undefined) => Promise<LockResult<T>>): Promise<T> {
+			const result = await super.withLockAsync(fn);
+			const afterRead = this.afterRead;
+			this.afterRead = undefined;
+			await afterRead?.();
+			return result;
+		}
+	}
+
+	function registerMetadataUpdate(
+		updateCredentials: (saved: OAuthCredentials) => Promise<OAuthCredentials>,
+		id = oauthId,
+	) {
+		registerOAuthProvider(
+			{
+				id,
+				name: id,
+				login: async () => credentials,
+				refreshToken: async () => {
+					throw new Error("Unexpected rotation");
+				},
+				needsCredentialUpdate: () => true,
+				updateCredentials,
+				getApiKey: (saved) => saved.access,
+			},
+			source,
+		);
+	}
+
+	function failReload(storage: AuthStorage, backend: AuthStorageBackend) {
+		vi.spyOn(backend, "withLock").mockImplementationOnce(() => {
+			throw new Error("Temporary read failure");
+		});
+		storage.reload();
+	}
+
+	it.each(["update failed", "metadata changed"])(
+		"does not reuse stale saved access when the store stays unreadable and %s",
+		async (outcome) => {
+			const backend = new InMemoryAuthStorageBackend();
+			const storage = AuthStorage.fromStorage(backend);
+			registerMetadataUpdate(async (saved) => {
+				backend.withLock(() => ({ result: undefined, next: "{unreadable" }));
+				storage.reload();
+				if (outcome === "update failed") throw new Error("Metadata update failed");
+				return { ...saved, catalogRevision: 2 };
+			});
+			storage.set(oauthId, { type: "oauth", ...credentials });
+			await expect(storage.getOAuthApiKey(oauthId)).resolves.toBeUndefined();
+			expect(storage.getStoredAuthStatus(oauthId)).toMatchObject({ source: "stored", oauth: { status: "error" } });
+			await expect(storage.recoverRejectedOAuthApiKey(oauthId, credentials.access)).resolves.toBeUndefined();
+		},
+	);
+
+	it("keeps a reload failure that happened after the last locked read", async () => {
+		const backend = new InterleavedBackend();
+		const storage = AuthStorage.fromStorage(backend);
+		registerMetadataUpdate(async (saved) => {
+			backend.afterRead = () => failReload(storage, backend);
+			return { ...saved, catalogRevision: 2 };
+		});
+		storage.set(oauthId, { type: "oauth", ...credentials });
+		await expect(storage.getOAuthApiKey(oauthId)).resolves.toBeUndefined();
+		expect(storage.hasAuth(oauthId)).toBe(false);
+		storage.reload();
+		expect(storage.hasAuth(oauthId)).toBe(true);
+		expect(storage.get(oauthId)).toMatchObject({ catalogRevision: 2 });
+	});
+
+	it.each(["success", "error"])(
+		"rejects a late unlock %s after a sibling recovers an external removal",
+		async (outcome) => {
+			const backend = new InterleavedBackend();
+			const storage = AuthStorage.fromStorage(backend);
+			const otherId = "fixture-sibling-oauth";
+			const other = { ...credentials, access: "synthetic-sibling-access", refresh: "synthetic-sibling-refresh" };
+			const siblingStarted = Promise.withResolvers<void>();
+			const siblingUpdate = Promise.withResolvers<OAuthCredentials>();
+			const olderUnlocked = Promise.withResolvers<void>();
+			const resumeOlder = Promise.withResolvers<void>();
+			registerMetadataUpdate(async () => {
+				siblingStarted.resolve();
+				return siblingUpdate.promise;
+			}, otherId);
+			registerMetadataUpdate(async (saved) => {
+				backend.afterRead = async () => {
+					olderUnlocked.resolve();
+					await resumeOlder.promise;
+					if (outcome === "error") throw new Error("Backend failure after unlock");
+				};
+				return { ...saved, catalogRevision: 2 };
+			});
+			storage.set(oauthId, { type: "oauth", ...credentials });
+			storage.set(otherId, { type: "oauth", ...other });
+			const external = AuthStorage.fromStorage(backend);
+			const sibling = storage.getOAuthApiKey(otherId);
+			await siblingStarted.promise;
+			const older = storage.getOAuthApiKey(oauthId);
+			await olderUnlocked.promise;
+			expect(external.remove(oauthId)).toBe(true);
+			failReload(storage, backend);
+			siblingUpdate.resolve({ ...other, catalogRevision: 3 });
+			await expect(sibling).resolves.toBe(other.access);
+			expect(storage.get(oauthId)).toBeUndefined();
+			expect(storage.get(otherId)).toMatchObject({ catalogRevision: 3 });
+			resumeOlder.resolve();
+			await expect(older).resolves.toBeUndefined();
+			expect(storage.get(oauthId)).toBeUndefined();
+			expect(AuthStorage.fromStorage(backend).get(oauthId)).toBeUndefined();
+		},
+	);
+
+	it("reconciles an external removal after a failed reload without losing concurrent local changes", async () => {
+		const backend = new FailingBackend();
+		const storage = AuthStorage.fromStorage(backend);
+		const removedId = "command-code";
+		const sessionId = "fixture-session-removal";
+		const oldKey = { type: "api_key" as const, key: "synthetic-old-key" };
+		const newKey = { type: "api_key" as const, key: "synthetic-new-key" };
+		const started = Promise.withResolvers<void>();
+		const updated = Promise.withResolvers<typeof credentials & { catalogRevision: number }>();
+		registerMetadataUpdate(async () => {
+			started.resolve();
+			return updated.promise;
+		});
+		storage.set(oauthId, { type: "oauth", ...credentials });
+		storage.set(keyId, oldKey);
+		storage.set(removedId, { type: "oauth", ...credentials, expires: OAUTH_NO_EXPIRY });
+		expect(storage.hasAuth(removedId)).toBe(true);
+		storage.set(sessionId, oldKey);
+		const external = AuthStorage.fromStorage(backend);
+		const pending = storage.getOAuthApiKey(oauthId);
+		await started.promise;
+		expect(storage.set(keyId, newKey)).toBe(true);
+		expect(external.remove(removedId)).toBe(true);
+		backend.failWrites = true;
+		expect(storage.remove(sessionId)).toBe(false);
+		backend.failWrites = false;
+		failReload(storage, backend);
+		updated.resolve({ ...credentials, catalogRevision: 2 });
+		await expect(pending).resolves.toBe(credentials.access);
+		expect(storage.get(oauthId)).toEqual({ type: "oauth", ...credentials, catalogRevision: 2 });
+		expect(storage.get(keyId)).toEqual(newKey);
+		expect(storage.get(removedId)).toBeUndefined();
+		await expect(storage.getOAuthApiKey(removedId)).resolves.toBeUndefined();
+		expect(storage.get(sessionId)).toBeUndefined();
+		const durable = AuthStorage.fromStorage(backend);
+		expect(durable.get(oauthId)).toEqual({ type: "oauth", ...credentials, catalogRevision: 2 });
+		expect(durable.get(keyId)).toEqual(newKey);
+		expect(durable.get(removedId)).toBeUndefined();
+		expect(durable.get(sessionId)).toEqual(oldKey);
+	});
+
+	it("publishes recovery after a failed reload even when an in-flight update preserves the credential", async () => {
+		const backend = new InMemoryAuthStorageBackend();
+		const storage = AuthStorage.fromStorage(backend);
+		const states: boolean[] = [];
+		registerMetadataUpdate(async (saved) => {
+			failReload(storage, backend);
+			return saved;
+		});
+		storage.set(oauthId, { type: "oauth", ...credentials });
+		storage.onDidChange(() => states.push(storage.hasAuth(oauthId)));
+		await expect(storage.getOAuthApiKey(oauthId)).resolves.toBe(credentials.access);
+		expect(states).toEqual([false, true]);
+	});
+
 	it("releases a provider lock after a nested auth-file transaction", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "pi-auth-refresh-lock-"));
 		try {

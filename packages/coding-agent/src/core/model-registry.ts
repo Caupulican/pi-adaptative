@@ -36,6 +36,7 @@ import {
 	type ResolvedRequestAuth,
 } from "./model-registry-contract.ts";
 import { findProviderModelReplacement } from "./models/catalog-reference.ts";
+import { modelIdentityKey } from "./models/model-identity.ts";
 import {
 	type ModelOverride,
 	type ModelsConfig,
@@ -822,10 +823,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		return auth.ok && (hasUsableRequestAuth(auth) || (!this.isUsingOAuth(model) && this.hasConfiguredAuth(model)));
 	}
 
-	private getModelRequestKey(provider: string, modelId: string): string {
-		return `${provider}:${modelId}`;
-	}
-
 	private storeProviderRequestConfig(
 		providerName: string,
 		config: {
@@ -844,7 +841,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	}
 
 	private storeModelHeaders(providerName: string, modelId: string, headers?: Record<string, string>): void {
-		const key = this.getModelRequestKey(providerName, modelId);
+		const key = modelIdentityKey(providerName, modelId);
 		if (!headers || Object.keys(headers).length === 0) {
 			this.modelRequestHeaders.delete(key);
 			return;
@@ -893,7 +890,7 @@ export class ModelRegistry implements ModelRegistryContract {
 			}
 			const requestModel = this.requestModels.resolve(model, catalog, oauthProvider, oauthCredential);
 
-			const headersFor = (id: string) => this.modelRequestHeaders.get(this.getModelRequestKey(model.provider, id));
+			const headersFor = (id: string) => this.modelRequestHeaders.get(modelIdentityKey(model.provider, id));
 			const configuredHeaders = headersFor(model.id);
 			const requestHeaders = bindRegistryRequestHeaders(
 				requestModel,
@@ -950,7 +947,10 @@ export class ModelRegistry implements ModelRegistryContract {
 					if (
 						(!runtimeApiKey && !credential && getEnvApiKey(model.provider) !== apiKeyFromAuthStorage) ||
 						!isDeepStrictEqual(capturedCredential, this.authStorage.get(model.provider)) ||
-						(oauthCredential !== undefined && Date.now() >= oauthCredential.expires)
+						(oauthCredential !== undefined &&
+							(Date.now() >= oauthCredential.expires ||
+								oauthProvider !== getOAuthProvider(model.provider) ||
+								!this.authStorage.hasAuth(model.provider)))
 					)
 						throw new Error(staleMsg);
 					return undefined;
@@ -1021,12 +1021,11 @@ export class ModelRegistry implements ModelRegistryContract {
 	/** Get display name for a provider. */
 	getProviderDisplayName(provider: string): string {
 		const registeredProvider = this.registeredProviders.get(provider);
-		const oauthProvider = this.authStorage.getOAuthProviders().find((p) => p.id === provider);
 
 		return (
 			registeredProvider?.name ??
 			registeredProvider?.oauth?.name ??
-			oauthProvider?.name ??
+			getOAuthProvider(provider)?.name ??
 			BUILT_IN_PROVIDER_DISPLAY_NAMES[provider] ??
 			provider
 		);
@@ -1067,9 +1066,7 @@ export class ModelRegistry implements ModelRegistryContract {
 
 	/** Check if a model uses OAuth backed by a real subscription rather than an API-key mint. */
 	isUsingSubscription(model: Model<Api>): boolean {
-		if (!this.isUsingOAuth(model)) return false;
-		const oauthProvider = this.authStorage.getOAuthProviders().find((p) => p.id === model.provider);
-		return oauthProvider?.isSubscription === true;
+		return this.isUsingOAuth(model) && getOAuthProvider(model.provider)?.isSubscription === true;
 	}
 
 	/** Dynamically register/override models, endpoints, or OAuth providers. */

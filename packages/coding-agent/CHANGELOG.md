@@ -21,6 +21,7 @@
 ### Fixed
 
 - Sign-in checks and model pickers distinguish permanent keys, pending renewal, refused refreshes and stale account metadata. A runtime override no longer hides the saved sign-in during logout.
+- Pi stops using cached OAuth logins if it cannot reload the credential file. A late refresh can no longer bring back a login removed during recovery.
 - Bots can recover unanswered questions after Pi summarizes a long thread. They see a short count in the next request and can look up the original sender, words and reply ID. Questions with replies in flight stay off the list.
 - Local bot handoffs show the sender’s bot name to a busy or newly awakened worker. A reply keeps the original thread and routing identity. Pi treats the message as peer input even when it starts a new turn.
 - Leaders can start a helper while Pi verifies the sender and goal under the orchestration lock. An idle helper from a finished goal no longer strands its leader after Pi trims the history.
