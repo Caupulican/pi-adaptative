@@ -403,12 +403,8 @@ export class ModelRegistry implements ModelRegistryContract {
 		synced: Map<string, OAuthCredential | undefined>,
 		modifiers: Map<string, OAuthModifier>,
 	): void {
-		const group = (list: readonly Model<Api>[]) => {
-			const map = new Map<string, Model<Api>[]>();
-			for (const m of list) (map.get(m.provider) ?? map.set(m.provider, []).get(m.provider)!).push(m);
-			return map;
-		};
-		const [previous, next] = [group(this.models), group(models)];
+		const previous = Map.groupBy(this.models, (model) => model.provider);
+		const next = Map.groupBy(models, (model) => model.provider);
 		for (const p of new Set([...previous.keys(), ...next.keys()])) {
 			if (!isDeepStrictEqual(previous.get(p), next.get(p)))
 				this.providerCatalogGenerations.set(p, (this.providerCatalogGenerations.get(p) ?? 0) + 1);

@@ -2194,7 +2194,7 @@ export class AgentSession {
 			getExtensionErrorListener: () => this._extensionErrorListener,
 			// Stop any pi-spawned local runtime the just-committed reload no longer routes to.
 			reconcileLocalRuntimes: () => {
-				this._localRuntimeController.reconcile(this._collectEligibleLocalModelsForReconcile());
+				this._localRuntimeController.reconcile(this._modelAccess.modelsForRuntimeReconcile());
 			},
 		});
 		this._extensionBinding = new ExtensionBindingController({
@@ -3838,26 +3838,6 @@ export class AgentSession {
 	 * readiness gate share the SAME cached instance, same contract as getLocalRuntime above. */
 	getPrismLlamaCppRuntime(): PrismLlamaCppRuntime {
 		return this._localRuntimeController.getPrismLlamaCppRuntime();
-	}
-
-	/**
-	 * Every local model the CURRENT (post-reload) configuration could still route a turn to —
-	 * the foreground model plus any router tier (cheap/medium/expensive) that still resolves to a
-	 * real, authed, non-exhausted model. Fed to {@link LocalRuntimeController.reconcile} via the
-	 * `reconcileLocalRuntimes` hook above, ONLY after a reload generation has fully committed, so a
-	 * local model dropped from the live configuration has its pi-spawned runtime stopped instead of
-	 * leaking a child process, while one still referenced here is left untouched. Read-only — never
-	 * used for routing itself.
-	 */
-	private _collectEligibleLocalModelsForReconcile(): Model<Api>[] {
-		const models: Model<Api>[] = [];
-		const foregroundModel = this.agent.state.model;
-		if (foregroundModel) models.push(foregroundModel);
-		for (const tier of ["cheap", "medium", "expensive"] as const) {
-			const resolved = this._modelRouter.resolveConfiguredTierModel(tier);
-			if (resolved) models.push(resolved);
-		}
-		return models;
 	}
 
 	getModelRouterStatus(formatLabel?: (label: string) => string): string {

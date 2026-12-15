@@ -81,6 +81,17 @@ export class AgentSessionModelAccess {
 		);
 	}
 
+	/** After a committed reload, keep local runtimes for the foreground model and every still-resolvable tier. */
+	modelsForRuntimeReconcile(): Model<Api>[] {
+		const foreground = this.ports.agent().state.model;
+		const models = foreground ? [foreground] : [];
+		for (const tier of ["cheap", "medium", "expensive"] as const) {
+			const resolved = this.ports.modelRouter().resolveConfiguredTierModel(tier);
+			if (resolved) models.push(resolved);
+		}
+		return models;
+	}
+
 	/** Why a model cannot take work now: its quota is exhausted, or the owner's account does not offer it. */
 	unusableCause(model: Model<Api>): OrchestrationModelUnusableCause | undefined {
 		if (this.ports.foregroundRecovery().isModelExhausted(formatModelRef(model))) return "model_quota_exhausted";

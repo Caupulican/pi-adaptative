@@ -1,10 +1,5 @@
 import type * as NodeOs from "node:os";
-import type {
-	Tool as OpenAITool,
-	ResponseInput,
-	ResponseInputItem,
-	ResponseStreamEvent,
-} from "openai/resources/responses/responses.js";
+import type { ResponseInput, ResponseStreamEvent } from "openai/resources/responses/responses.js";
 import { providerInputPrefix, providerMessagePrefix } from "../history-work.ts";
 
 // NEVER convert to top-level runtime imports - breaks browser/Vite builds
@@ -43,8 +38,6 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 	StreamFunction,
-	StreamOptions,
-	ThinkingLevel,
 } from "../types.ts";
 import { abortableSleep } from "../utils/abort-signals.ts";
 import {
@@ -69,8 +62,13 @@ import {
 	DEFAULT_OPENAI_CODEX_BASE_URL,
 	requireOpenAICodexAccountId,
 } from "./openai-codex-auth.ts";
-import { withCodexLitePreamble } from "./openai-codex-lite-input.ts";
-import { type CodexToolSurface, captureCodexToolSurface, convertCodexTools } from "./openai-codex-tool-surface.ts";
+import {
+	buildRequestBody,
+	CODEX_TOOL_CALL_PROVIDERS,
+	type OpenAICodexResponsesOptions,
+	type RequestBody,
+} from "./openai-codex-request.ts";
+import { type CodexToolSurface, captureCodexToolSurface } from "./openai-codex-tool-surface.ts";
 import {
 	acquireWebSocket,
 	type CachedWebSocketConnection,
@@ -96,7 +94,6 @@ import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import {
 	applyOpenAIServiceTierPricing,
 	buildResponsesHistory,
-	buildResponsesInstructions,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
 import {
@@ -110,7 +107,6 @@ import {
 
 const DEFAULT_MAX_RETRIES = 0;
 const BASE_DELAY_MS = 1000;
-const CODEX_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 const WEBSOCKET_CONNECTION_LIMIT_ERROR_CODE = "websocket_connection_limit_reached";
 const WEBSOCKET_CONNECTION_LIMIT_RETRIES = 1;
 const PREVIOUS_RESPONSE_NOT_FOUND_ERROR_CODE = "previous_response_not_found";
@@ -137,14 +133,7 @@ const CODEX_RESPONSE_STATUSES = new Set<CodexResponseStatus>([
 	"in_progress",
 ]);
 
-// Types
-
-export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoningEffort?: "none" | ThinkingLevel;
-	reasoningSummary?: "auto" | "concise" | "detailed" | "off" | "on" | null;
-	textVerbosity?: "low" | "medium" | "high";
-	toolChoice?: "auto" | "none" | "required";
-}
+export type { OpenAICodexResponsesOptions } from "./openai-codex-request.ts";
 
 type CodexResponseStatus = "completed" | "incomplete" | "failed" | "cancelled" | "queued" | "in_progress";
 
@@ -163,27 +152,6 @@ type CodexRateLimitSnapshot = {
 };
 
 type CodexCreditsSnapshot = { hasCredits: boolean; unlimited: boolean; balance?: string };
-
-interface RequestBody {
-	model: string;
-	store?: boolean;
-	stream?: boolean;
-	instructions?: string;
-	previous_response_id?: string;
-	input?: ResponseInput;
-	tools?: OpenAITool[];
-	tool_choice?: OpenAICodexResponsesOptions["toolChoice"];
-	parallel_tool_calls?: boolean;
-	temperature?: number;
-	reasoning?: { effort?: string; summary?: string; context?: "auto" | "current_turn" | "all_turns" };
-	service_tier?: ServiceTier;
-	text?: { verbosity?: string };
-	include?: string[];
-	prompt_cache_key?: string;
-	client_metadata?: Record<string, string>;
-	access_programs?: { cyber: NonNullable<Model<Api>["openaiCodexAccessProgram"]> };
-	[key: string]: unknown;
-}
 
 // Retry Helpers
 
@@ -788,102 +756,6 @@ function appendToolSearchDiagnostic(
 			providerResponseMs: Math.max(0, Date.now() - startedAt),
 		},
 	});
-}
-
-function buildRequestBody(
-	model: Model<"openai-codex-responses">,
-	context: Context,
-	toolSurface: CodexToolSurface,
-	options: OpenAICodexResponsesOptions | undefined,
-	cacheSessionId: string | undefined,
-): RequestBody {
-	const lite = model.openaiResponsesLite === true;
-	const { toolNameMap, toolSearch } = toolSurface;
-	const messages = buildResponsesHistory(model, context, CODEX_TOOL_CALL_PROVIDERS, toolNameMap, options?.onPayload, {
-		imageDetail: lite ? null : "auto",
-		includeMessageType: lite,
-		toolSearch,
-	});
-	const configuredInstructions = buildResponsesInstructions(context);
-	const instructions = configuredInstructions || "You are a helpful assistant.";
-	const tools = convertCodexTools(toolSurface, lite);
-	const input: ResponseInput = lite
-		? withCodexLitePreamble(messages, [
-				{
-					type: "additional_tools",
-					role: "developer",
-					tools,
-				} satisfies ResponseInputItem.AdditionalTools,
-				...(configuredInstructions
-					? [
-							{
-								type: "message" as const,
-								role: "developer" as const,
-								content: [{ type: "input_text" as const, text: configuredInstructions }],
-							} satisfies ResponseInputItem.Message,
-						]
-					: []),
-			])
-		: messages;
-
-	const body: RequestBody = {
-		model: model.id,
-		store: false,
-		stream: true,
-		...(lite ? {} : { instructions }),
-		input,
-		text: { verbosity: options?.textVerbosity || "low" },
-		include: ["reasoning.encrypted_content"],
-		prompt_cache_key:
-			options?.cacheRetention === "none"
-				? undefined
-				: (clampOpenAIPromptCacheKey(options?.promptCacheKey) ?? cacheSessionId),
-		tool_choice: options?.toolChoice ?? "auto",
-		parallel_tool_calls: !lite,
-		...(model.openaiCodexAccessProgram ? { access_programs: { cyber: model.openaiCodexAccessProgram } } : {}),
-	};
-
-	if (options?.temperature !== undefined) {
-		body.temperature = options.temperature;
-	}
-
-	// "default" is the explicit standard choice, not a tier the backend knows: standard is the absence of the field, as in Codex.
-	if (options?.serviceTier !== undefined && options.serviceTier !== "default") {
-		body.service_tier = options.serviceTier;
-	}
-
-	if (!lite && tools.length > 0) {
-		body.tools = tools;
-	}
-
-	const requestedEffort =
-		options?.reasoningEffort ??
-		(lite && model.defaultThinkingLevel !== "persistent" ? model.defaultThinkingLevel : undefined);
-	if (requestedEffort !== undefined) {
-		const reasoningDisabled = requestedEffort === "none";
-		const effort = reasoningDisabled
-			? (model.thinkingLevelMap?.off ?? "none")
-			: (model.thinkingLevelMap?.[requestedEffort] ?? requestedEffort);
-		if (effort !== null) {
-			body.reasoning = {
-				effort,
-				...(!reasoningDisabled && options?.reasoningSummary !== null
-					? { summary: options?.reasoningSummary ?? "auto" }
-					: {}),
-				...(lite ? { context: options?.reasoningContext ?? "all_turns" } : {}),
-			};
-		}
-	} else if (model.reasoning && model.thinkingLevelMap?.off !== null) {
-		// No effort requested: say "off" explicitly. Left unset, the Codex backend applies its own
-		// default effort (medium), so a request nobody asked to reason on paid for reasoning anyway.
-		// Hand-ported from upstream e86102f18 (#9191).
-		body.reasoning = {
-			effort: model.thinkingLevelMap?.off ?? "none",
-			...(lite ? { context: options?.reasoningContext ?? "all_turns" } : {}),
-		};
-	}
-
-	return body;
 }
 
 function resolveCodexServiceTier(
