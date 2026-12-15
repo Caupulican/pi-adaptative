@@ -97,8 +97,6 @@ export class LeaderController {
 	private readonly passes: LeaderReconciliation;
 	/** When the next pass reads again the mail a goal waits for (`MAIL_HOLD_RECHECK_MS`); undefined when none waits. */
 	private mailRecheckAt: number | undefined;
-	/** The mail of this process's workers being sent now: recorded on its goal, not yet in the bot's inbox. */
-	private readonly mailsInFlight = new Set<string>();
 	private closing = false;
 	private readonly linkedStops: LinkedLeaderStops;
 	/** Deliveries this process saw land; the session's parent-input ledger is the durable answer. */
@@ -501,23 +499,6 @@ export class LeaderController {
 	/** The spend bots answering in sessions of their own made for a goal's mail, which its budget counts. */
 	private readonly mailSpent = (objectiveId: string): number => this.deps.mail.goalSpentUsd(objectiveId);
 
-	/**
-	 * Records, before it is sent, that a worker of the open goal `objectiveId` mailed a bot that answers in a session of
-	 * its own: the goal stays open until the reply reaches that worker (`mailEnded`). False when the goal is not open.
-	 */
-	mailSent(objectiveId: string, mail: Omit<GoalMail, "objectiveId" | "sentAt" | "awaitedAt" | "end">): boolean {
-		const record = this.ledger.get(objectiveId);
-		if (record === undefined || !isOpenDelegation(record)) return false;
-		this.deps.mail.sent({ ...mail, objectiveId });
-		this.mailsInFlight.add(mail.mailId);
-		return true;
-	}
-
-	/** The send of the mail `mailId` (`mailSent`) returned: the bot's inbox holds it now, or it was not sent. */
-	mailLeft(mailId: string): void {
-		this.mailsInFlight.delete(mailId);
-	}
-
 	/** The goal no longer waits for the mail `mailId`: its reply was handed on, it was not sent, or it expired unread. */
 	mailEnded(mailId: string, end: GoalMailEnd): void {
 		this.deps.mail.ended(mailId, end);
@@ -761,7 +742,6 @@ export class LeaderController {
 				objectiveId: record.objectiveId,
 				bots,
 				mail: this.deps.mail,
-				inFlight: this.mailsInFlight,
 				now: nowMs,
 				answersInSession: (agentId) => this.deps.botAnswersInSession(agentId),
 				holdsMail: (agentId, mailId) => this.deps.botHoldsMail(agentId, mailId),

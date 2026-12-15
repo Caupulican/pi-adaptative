@@ -33,7 +33,7 @@
 		"packages/coding-agent/src/core/orchestration/task-runtime-codecs.ts": 1805,
 		"packages/coding-agent/src/core/memory/transcript-summary-scheduler.ts": 2025,
 		"packages/coding-agent/src/kernel/tool-failure-memory.ts": 1959,
-		"packages/coding-agent/src/core/orchestration/task-runtime-reducer.ts": 1712,
+		"packages/coding-agent/src/core/orchestration/task-runtime-reducer.ts": 1690,
 		"packages/coding-agent/src/core/extensions/types.ts": 1984,
 		"packages/coding-agent/src/core/resource-loader.ts": 1685,
 		"packages/coding-agent/src/kernel/compaction/compaction.ts": 1704,

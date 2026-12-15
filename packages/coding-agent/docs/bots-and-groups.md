@@ -780,14 +780,15 @@ that goal's input, and an ask to a bot that runs only as a worker or to a machin
 
 ### A worker messages a bot
 
-A worker of the orchestrator's session that holds `bot_message` (a leader, a bot a leader made, a bot whose profile needs a
-worker's run) reaches a bot that answers in a session of its own in that session, never through a worker for it. `list`
-shows such a bot available with its session's state (`idle`, `queued` or `running`), and `send` gives the words to its
-session as mail from that worker (`agent-mail` from `worker:<session id>:<worker>`, a third party's when a third party's
-words reached the worker's run) and returns at once with the mail's id; `expectReply` does not
-apply, since the answer is returned through the reply inbox. Group workers message admitted peers in their own group
-through their group workers. A mail send replayed after a restart keeps its identity.
-Refusals reach the worker in English.
+An ordinary worker can mail a bot that runs in its own session. The worker's `bot_message list`
+shows each bot's state and availability. During a delegated goal, that separate session cannot
+enforce the goal's permissions or budget. Pi marks it unavailable for that turn and refuses a send
+before filing any mail. The leader can use a supervised helper within the goal or ask the root
+for help. Group members reach their peers through the workers in the same room.
+
+An accepted session message returns its mail ID immediately. Pi labels it as mail from the
+orchestrator's worker and preserves third-party attribution. The reply comes back automatically,
+so `expectReply` does not apply. Replays keep the original mail ID across a restart.
 
 The host writes the answer to the same reply inbox as an ask. The orchestrator's session hands it to the worker's
 mailbox as the bot's words. If the worker has ended, the reply goes to the orchestrator's conversation and says so. A
@@ -795,10 +796,9 @@ host retries an answer or a readable mail's refusal while its obligation remains
 take stays queued for another attempt. An unreadable or lost record can prevent an answer, as described above. A bot that
 runs only as a worker is reached as before.
 
-A mail a worker sends in a leader's goal (the leader's, or a bot's working under it) holds the goal open until the reply
-reaches that worker: the session records the mail beside its transcript (`<session>.worker-mail.json`, so a restart
-keeps it, and a goal's own record is not filled by its mail), the reply starts the worker's next turn under the goal, and
-the goal settles only after that. The goal stops waiting
+A previous Pi version may have left mail pending under a leader's goal. Pi still reads that mail
+from `<session>.worker-mail.json` after a restart and keeps the original goal open until the reply
+reaches that worker and its turn finishes. The goal stops waiting
 for a mail that was not sent, whose bot is retired, removed or no longer answers in a session of its own, or whose reply
 expired unread, and for a mail the bot no longer holds: its inbox keeps no record of it and no reply to it waits unread.
 When the goal is kept open for a mail, the mail is marked as awaited and read again a minute later. If it remains

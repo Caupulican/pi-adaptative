@@ -467,7 +467,7 @@ export interface WorkerAgentControlPort extends Partial<HostEventControlPort>, P
 	 */
 	hasPendingDelegatedMessage(delegationObjectiveId: string): boolean;
 	/** Whether any message waits in this agent's mailbox (retiring the agent would discard it). */
-	hasPendingControlMessages(agentId: string): boolean;
+	hasOpenControlObligations(agentId: string): boolean;
 	/** Starts the messages a delegation filed while it was paused, once it runs again. */
 	reconcileDelegatedMessages(delegationObjectiveId: string): void;
 	/** Session-root read receipt for exact terminal generations; distinct from mutation review. */

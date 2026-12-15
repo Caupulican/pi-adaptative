@@ -99,6 +99,7 @@
 		"packages/coding-agent/test/process-termination-protection.test.ts",
 		"packages/coding-agent/test/provider-request-secrets.test.ts",
 		"packages/coding-agent/test/provider-stream-watchdog.test.ts",
+		"packages/coding-agent/test/provider-turn-skill-discovery.test.ts",
 		"packages/coding-agent/test/publication-secrets.test.ts",
 		"packages/coding-agent/test/queued-message-send-now.test.ts",
 		"packages/coding-agent/test/receipt-delivery-retry.test.ts",

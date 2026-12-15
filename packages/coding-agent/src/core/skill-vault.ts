@@ -750,11 +750,8 @@ export class SkillVaultController {
 		const next = new Map(this.slots);
 		const preparedNames = new Set(prepared.keys());
 		const evicted: string[] = [];
-		// Replacement is atomic with successful admission. A deliberate batch, owner load or pin keeps its scope.
-		const changesWorkflow = [...prepared].some(
-			([name, slot]) => slot.skill.triggers !== undefined && !this.slots.has(name),
-		);
-		if (changesWorkflow) {
+		// The admitted batch sets the workflow even when it selects one already loaded member of a previous batch.
+		if ([...prepared.values()].some((slot) => slot.skill.triggers !== undefined)) {
 			for (const [name, slot] of next) {
 				if (
 					slot.requester !== "model" ||

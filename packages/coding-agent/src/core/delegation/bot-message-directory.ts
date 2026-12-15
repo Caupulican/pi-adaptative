@@ -22,6 +22,7 @@ import type {
 	BotMessageBroker,
 	BotMessageDirectory,
 	BotOwnedStartOutcome,
+	BotSessionMailInput,
 	GroupPeerSend,
 } from "./bot-message-contract.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
@@ -75,6 +76,13 @@ export interface BotMessageDirectoryHost {
 		peer: GroupPeerSend,
 		assertCurrent: () => void,
 	): Promise<ReturnType<WorkerAgentControlCoordinator["messageWorkerPeer"]>>;
+}
+
+/** A separate bot session cannot enforce the file and spending limits of a delegated turn. */
+function sessionMailRefusal(turn: BotSessionMailInput["turn"]): string | undefined {
+	return turn?.objectiveId === undefined
+		? undefined
+		: "A goal cannot send to a bot session without its authority ceiling. Use a supervised helper for this goal.";
 }
 
 function directBotPairAllowed(members: ReadonlySet<string>, sender: string, target: string): boolean {
@@ -284,8 +292,9 @@ export function createBotMessageDirectory(
 					},
 				}
 			: {}),
-		list: (teamId) => {
+		list: (teamId, turn) => {
 			const group = assertCurrent(teamId);
+			const refusal = sessionMailRefusal(turn);
 			const teams = store.listTeams();
 			const members = groupMemberIds(teams);
 			const mayStartOwned = !group && isCurrentLeaderGoal() && host.canStartOwnedBot(sender);
@@ -308,7 +317,8 @@ export function createBotMessageDirectory(
 							agentId: bot.agentId,
 							displayName: bot.displayName,
 							state: host.botSessions.stateOf(bot.agentId) ?? "idle",
-							available: true,
+							available: refusal === undefined,
+							...(refusal ? { reason: refusal } : {}),
 						};
 					const runtime = host.botBindings.runtime(bot.agentId, context.teamId, context.teamIncarnationId);
 					const agent =
@@ -377,13 +387,12 @@ export function createBotMessageDirectory(
 		},
 		mailSession: async ({ agentId: alias, message, replayKey, thirdParty, teamId, turn }) => {
 			if (assertCurrent(teamId)) throw new Error("Group messages must use the group's worker conversation.");
+			const refusal = sessionMailRefusal(turn);
+			if (refusal) throw new Error(refusal);
 			const mailId = replayedMailId(replayKey);
 			const sessionId = manager.getSessionId();
 			// The mail continues the chain of a bot's reply that started the sender's turn or that the turn read, in a goal or not.
 			const hop = host.workerMail().hopAfter(sender, turn);
-			// Sent in a goal's turn, the goal waits for the answer (`LeaderController.mailSent`).
-			const goal = turn?.objectiveId;
-			const leaders = goal === undefined ? undefined : host.getLeaders();
 			if (hop > MAX_BOT_MAIL_HOPS)
 				throw new Error(
 					`Not sent: this would be mail ${hop} in one chain of mails, past the bound of ${MAX_BOT_MAIL_HOPS}. Stop the exchange and report what you have in your answer.`,
@@ -397,19 +406,7 @@ export function createBotMessageDirectory(
 				mailId,
 				hop,
 			});
-			const held =
-				goal !== undefined && leaders?.mailSent(goal, { mailId, agentId: alias, worker: sender, hop }) === true;
-			let sent: Awaited<ReturnType<typeof host.botSessions.mailFromWorker>>;
-			try {
-				sent = await host.botSessions.mailFromWorker(sourceAlias, alias, mail);
-			} catch (error) {
-				// Not sent: no answer comes, so the goal no longer waits for one.
-				if (held) leaders?.mailEnded(mailId, { how: "unsent", meteredUsd: 0 });
-				throw error;
-			} finally {
-				// Sent or not, the goal now reads the mail where the bot holds it (`LeaderController.mailLeft`).
-				if (held) leaders?.mailLeft(mailId);
-			}
+			const sent = await host.botSessions.mailFromWorker(sourceAlias, alias, mail);
 			return {
 				...sent,
 				messageId: mailId,
@@ -471,15 +468,13 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 	const { askRoot, startOwnedBot, lead, sendToSubLeader, sessionRootOnly } = directory;
 	return {
 		...(sessionRootOnly ? { sessionRootOnly } : {}),
-		list: (teamId) => directory.list(teamId),
+		list: (teamId) => directory.list(teamId, ports.control.senderTurn(ports.senderAgentId)),
 		send: async (target, message, expectReply, invocationId, teamId) => {
 			const resolved = directory.resolve(target, teamId);
 			const turn = ports.control.senderTurn(ports.senderAgentId);
 			// A bot with a session of its own takes the words as mail, carrying the sender's third party's taint; its answer
 			// always comes back, so expectReply does not apply.
 			if (resolved.kind === "session") {
-				if (turn?.objectiveId)
-					throw new Error("A goal cannot send to a bot session without its authority ceiling.");
 				return directory.mailSession({
 					agentId: resolved.agentId,
 					message,

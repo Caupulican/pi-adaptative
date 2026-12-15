@@ -10,13 +10,13 @@ import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.t
 import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { applyHostEvent, replaceHostEventSubscriptions } from "../events/host-event-reducer.ts";
 import { reducePlanEvent } from "../plan/plan-reducer.ts";
-import { assertAgentHasNoLiveDescendant } from "./agent-retirement-lineage.ts";
+import { assertAgentHasNoLiveDescendant, retirementWorkBlocker } from "./agent-retirement-lineage.ts";
 import {
 	assertApprovalRequestTransition,
 	assertApprovalResolutionTransition,
 	assertAttemptApprovals,
 } from "./approval-transitions.ts";
-import { assertAttemptAgentBinding, nativeAgentIdForAttempt } from "./attempt-agent-identity.ts";
+import { assertAttemptAgentBinding } from "./attempt-agent-identity.ts";
 import { latestAgentAttemptByDurableOrder, selectedTaskAttempt } from "./attempt-ordering.ts";
 import { nextRetryStateFromValue } from "./attempt-retry-state.ts";
 import { projectAttemptUsageEvent } from "./attempt-usage-generations.ts";
@@ -104,7 +104,6 @@ import {
 	isLeasedOrRunningAttemptStatus,
 	MAX_TASK_ESCALATIONS,
 	missingTrustedCriteria,
-	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 	type ObjectiveRuntimeState,
 	requireAttempt,
 	requireObjective,
@@ -246,29 +245,8 @@ export function assertAgentRetirementEligible(state: TaskRuntimeProjection, agen
 	const agent = state.agents[agentId];
 	if (!agent) throw new DurableTaskRuntimeError(`Unknown agent '${agentId}'.`);
 	if (agent.status === "retired") return agent;
-	if (agent.status !== "registered") {
-		throw new DurableTaskRuntimeError(`Agent '${agentId}' cannot retire from '${agent.status}'.`);
-	}
-	if (agent.activeAttemptId) {
-		throw new DurableTaskRuntimeError(`Agent '${agentId}' still owns active attempt '${agent.activeAttemptId}'.`);
-	}
-	const blockingAttempt = Object.values(state.attempts).find(
-		(attempt) =>
-			nativeAgentIdForAttempt(attempt) === agentId && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status),
-	);
-	if (blockingAttempt) {
-		throw new DurableTaskRuntimeError(
-			`Agent '${agentId}' owns active '${blockingAttempt.status}' attempt '${blockingAttempt.attemptId}'.`,
-		);
-	}
-	const transferBeforeSuccessorStart = Object.values(state.attempts).some(
-		({ modelTransfer }) =>
-			modelTransfer?.sourceAgentId === agentId &&
-			modelTransferIsPending(modelTransfer) &&
-			!modelTransfer.successorStarted,
-	);
-	if (transferBeforeSuccessorStart)
-		throw new DurableTaskRuntimeError(`Agent '${agentId}' has a model transfer whose successor has not started.`);
+	const blocker = retirementWorkBlocker(state, new Set([agentId]));
+	if (blocker) throw new DurableTaskRuntimeError(blocker);
 	assertAgentHasNoLiveDescendant(state, agentId);
 	return agent;
 }

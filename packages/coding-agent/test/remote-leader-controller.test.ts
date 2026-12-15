@@ -86,7 +86,6 @@ function fixture() {
 			openMail: () => undefined,
 			getMail: () => undefined,
 			goalSpentUsd: () => 0,
-			sent: vi.fn(),
 			awaited: vi.fn(),
 			ended: vi.fn(),
 			retainGoals: vi.fn(),

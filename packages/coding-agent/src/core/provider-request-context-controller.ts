@@ -384,6 +384,9 @@ export class ProviderRequestContextController {
 	 */
 	private readonly carryOrder: string[] = [];
 	private lastDiscoveredUserTurnKey: string | undefined;
+	private turnDiscovery: AbortController | undefined;
+	private planSequence = 0;
+	private discoverySequence = 0;
 
 	constructor(deps: ProviderRequestContextControllerDeps) {
 		this.deps = deps;
@@ -422,6 +425,7 @@ export class ProviderRequestContextController {
 		wire: AgentContextWire = {},
 		modelScope?: string,
 	): Promise<AgentContextPlan> {
+		const planSequence = ++this.planSequence;
 		const transformed = this.deps.transformBase ? await this.deps.transformBase(messages, signal) : messages;
 		const extensionPlan = this.deps.transformExtensions
 			? await this.deps.transformExtensions(transformed)
@@ -591,11 +595,27 @@ export class ProviderRequestContextController {
 				const text = collectWireTexts(userMessage).join("\n").trim();
 				const digest = sha256Hex(text).slice(0, 16);
 				const turnKey = `${lastUserIndex}:${String((userMessage as { timestamp?: unknown }).timestamp ?? "")}:${digest}`;
+				if (text && planSequence < this.discoverySequence)
+					throw new DOMException("Superseded skill discovery", "AbortError");
+				if (text) {
+					signal?.throwIfAborted();
+					this.discoverySequence = planSequence;
+				}
 				if (text && turnKey !== this.lastDiscoveredUserTurnKey) {
-					this.lastDiscoveredUserTurnKey = turnKey;
-					const discovery = await this.deps.discoverTurnSkillHeaders(text, signal);
-					if (discovery.changed && wire.carry !== true) {
-						this.deps.onSkillHeadersUpdated?.("turn-start automatic skill discovery", modelScope);
+					this.turnDiscovery?.abort();
+					this.lastDiscoveredUserTurnKey = undefined;
+					const attempt = new AbortController();
+					this.turnDiscovery = attempt;
+					const discoverySignal = signal ? AbortSignal.any([signal, attempt.signal]) : attempt.signal;
+					try {
+						const discovery = await this.deps.discoverTurnSkillHeaders(text, discoverySignal);
+						discoverySignal.throwIfAborted();
+						this.lastDiscoveredUserTurnKey = turnKey;
+						if (discovery.changed && wire.carry !== true) {
+							this.deps.onSkillHeadersUpdated?.("turn-start automatic skill discovery", modelScope);
+						}
+					} finally {
+						if (this.turnDiscovery === attempt) this.turnDiscovery = undefined;
 					}
 				}
 			}

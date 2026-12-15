@@ -13,8 +13,8 @@
 
 ### Changed
 
-- Consolidated seven overlapping skills into existing guides. The 28 core skills and the optional Pi Chat skill have narrower automatic triggers. New workflow loads replace old unpinned model choices while preserving explicit batches. See [skill changes](docs/skills.md#bundled-workflows) for the name changes.
-- A leader goal now limits the worker to the files granted for that goal. Pi rotates incompatible idle workers and refuses unsafe handoffs. A separately hosted bot session cannot accept a goal-scoped handoff unless it can enforce that scope.
+- Consolidated seven overlapping skills into existing guides. The 28 core skills and the optional Pi Chat skill have narrower automatic triggers. Selecting one workflow from a batch releases superseded unpinned model choices. Interrupted lookups can retry. See [skill changes](docs/skills.md#bundled-workflows) for the name changes.
+- A leader goal now limits the worker to the files granted for that goal. Pi retires obsolete idle helpers ahead of their leader and keeps independent group conversations open. A separately hosted bot session cannot accept a goal-scoped handoff unless it can enforce that scope.
 
 ### Fixed
 

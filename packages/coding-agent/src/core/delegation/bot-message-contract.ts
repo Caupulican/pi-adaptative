@@ -36,6 +36,8 @@ export interface BotMessagePeer {
 	displayName: string;
 	state: string;
 	available: boolean;
+	/** Present when the current turn cannot use this bot's otherwise available route. */
+	reason?: string;
 	/** Set on a bot the owner made a leader: the one to ask for a new bot. */
 	leader?: true;
 }
@@ -61,10 +63,7 @@ export interface BotSessionMailInput {
 	/** A third party's words reached the sender's run. */
 	readonly thirdParty: boolean;
 	readonly teamId?: string;
-	/**
-	 * The turn the sender runs (`senderTurn`): the mail continues the chain of a bot's reply that started or joined it,
-	 * and a goal it is filed under waits for the bot's answer.
-	 */
+	/** The live turn determines the reply chain and whether a separate session can accept the words. */
 	readonly turn?: SenderTurn;
 }
 
@@ -73,7 +72,10 @@ export interface BotMessageDirectory {
 	/** Set where the sender reaches no bot or group and only replies to its own session root. */
 	readonly sessionRootOnly?: true;
 	assertCurrent(): void;
-	list(teamId?: string): {
+	list(
+		teamId?: string,
+		turn?: SenderTurn,
+	): {
 		groups: { teamId: string; name: string }[];
 		totalGroups: number;
 		peers: BotMessagePeer[];
@@ -82,7 +84,7 @@ export interface BotMessageDirectory {
 	resolve(agentId: string, teamId?: string): BotMessageTarget;
 	/**
 	 * Mails the words to a bot that answers in a session of its own, as the sender's (`workerMail`): a third party's when
-	 * `thirdParty`, under the mail id its replay key derives. Sent in a goal's turn, the goal waits for the answer.
+	 * `thirdParty`, under the mail id its replay key derives. A leader goal cannot delegate to a separate session.
 	 */
 	mailSession(input: BotSessionMailInput): Promise<BotSessionMailSent>;
 	startGroupPeer?(

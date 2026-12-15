@@ -362,6 +362,49 @@ it("reuses frontmatter by file version and still rediscovers changes under curre
 	}
 });
 
+it("keeps team intake across follow-ups and clears superseded workflow records on the wire", async () => {
+	const skills = loadSkillsFromDir({ dir: getBundledSkillsDir(), source: "user" }).skills;
+	const vault = new SkillVaultController({ getSkills: () => skills });
+	const planner = new ProviderRequestContextController({
+		skillVault: vault,
+		applyContextGc: (messages) => applyContextGc(messages, { enabled: false }),
+		applyPathAliases: (messages) => ({ messages }),
+	});
+	const first = "long-run-discipline";
+	const team = "design-bot-team";
+	expect(vault.loadMany([first, team], "model").ok).toBe(true);
+	const plan = await planner.plan([], 0);
+	const initial = adaptHostTransients(plan.transientMessages ?? []).slots;
+	const { records } = reconcileTransientRecords([], initial, []);
+	expect(plan.prepareCommit?.()).toBe(true);
+	plan.commit?.();
+	expect(records.map((row) => row.role === "custom" && row.customType)).toEqual([
+		ACTIVE_SKILL_RECORD_KIND_PREFIX + first,
+		ACTIVE_SKILL_RECORD_KIND_PREFIX + team,
+	]);
+	for (const answer of ["I do support, two hours per week.", "Go ahead with this team."]) {
+		await vault.discoverForTurnPrompt(answer);
+		expect(vault.previewSkillSections().map(({ name }) => name)).toEqual([first, team]);
+	}
+	expect(vault.load(team, "model")).toMatchObject({ ok: true, evicted: [first] });
+	const narrowed = await planner.plan(records, records.length);
+	const slots = adaptHostTransients(narrowed.transientMessages ?? []).slots;
+	const delta = reconcileTransientRecords(records, slots, records).records;
+	expect(delta.map((row) => row.role === "custom" && row.customType)).toEqual([
+		ACTIVE_SKILL_RECORD_KIND_PREFIX + first,
+	]);
+	expect(slots).toContainEqual(
+		expect.objectContaining({ kind: ACTIVE_SKILL_RECORD_KIND_PREFIX + first, content: undefined }),
+	);
+	vault.unload(team);
+	const history = [...records, ...delta];
+	const withdrawn = await planner.plan(history, history.length);
+	const cleared = adaptHostTransients(withdrawn.transientMessages ?? []).slots;
+	expect(cleared).toContainEqual(
+		expect.objectContaining({ kind: ACTIVE_SKILL_RECORD_KIND_PREFIX + team, content: undefined }),
+	);
+});
+
 it("reuses the request projection and its records while checking the file at dispatch", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-projection-"));
 	try {

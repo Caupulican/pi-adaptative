@@ -21,7 +21,6 @@ import {
 	modelOf,
 	offeredActions,
 	offeredTools,
-	onlyAgentOn,
 	opensLeaderOutcome,
 	PHASE_JUDGMENTS,
 	reached,
@@ -49,7 +48,7 @@ const HELPER_SECOND_TASK = "Ask the leader for a bot that reads time zones.";
 const HELPER_ASK = "Can I have a bot that reads time zones?";
 /** What the owner writes the leader before its bot calls: it keeps the leader's runtime live for the bot's message. */
 const LEADER_AWAKE = "Stay with your bot's questions.";
-/** What the bot_message tool tells a bot that is not a leader about new bots: the exact sentence, naming its leader. */
+/** An owned helper gets an escalation route only while its leader's goal is running. */
 const ASK_YOUR_LEADER = `You cannot create bots. Ask your leader ${LEADER} for a new one with bot_message.`;
 
 const WAITING = "Waiting.";
@@ -60,8 +59,8 @@ const LEADER_NOTED = "The question is noted.";
  * Legs 3, 4 and 5a: the owner marks a bot a standing leader, the root hands it a goal, and the leader asks the root for a
  * bot with ask_root and ends its turn; the goal stays open, the root creates the bot for the leader (`bot create`
  * forLeader) and tells it so, and the leader runs that bot under the goal while the root hears nothing more. At the end
- * the root is told once, by the goal's outcome notice. Then the leader's bot, which is offered no way to create a bot and
- * is told to ask its leader, tells its leader instead.
+ * the root is told once, by the goal's outcome notice. After the goal ends the helper still reaches the standing leader as
+ * an ordinary peer, without acting on behalf of the closed goal.
  */
 export async function runJourney7LeaderPhase(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
@@ -209,6 +208,8 @@ async function runLeg(world: HarnessWorld, session: AgentSession, manager: Sessi
 			name: "j7-helper-first",
 			check: (request) => {
 				const prompt = request.context.systemPrompt ?? "";
+				const tool = (request.context.tools ?? []).find((candidate) => candidate.name === "bot_message");
+				seen.helperToldToAskLeader = tool?.description.includes(ASK_YOUR_LEADER) === true;
 				seen.helperCreated = {
 					...seen.helperCreated,
 					firstTask: carries(request, HELPER_TASK),
@@ -221,10 +222,11 @@ async function runLeg(world: HarnessWorld, session: AgentSession, manager: Sessi
 		{
 			name: "j7-helper-send-ask",
 			check: (request) => {
-				// A bot that is not a leader is offered no way to make a bot, and its tool names the leader it asks instead.
+				// The closed goal no longer directs the helper to a particular leader for new bots.
 				const tool = (request.context.tools ?? []).find((candidate) => candidate.name === "bot_message");
 				seen.helperActions = offeredActions(request, "bot_message");
-				seen.helperToldToAskLeader = tool?.description.includes(ASK_YOUR_LEADER) === true;
+				expect(tool?.description).not.toContain(ASK_YOUR_LEADER);
+				expect(tool?.description).toContain("Ask an available leader or name the need in your result.");
 			},
 			reply: {
 				content: [
@@ -517,10 +519,12 @@ async function runLeg(world: HarnessWorld, session: AgentSession, manager: Sessi
 		"the objective the goal ran under is closed as settled",
 	).toEqual({ state: "closed", closeReason: "settled" });
 
-	// Leg 4: the leader's bot wants a bot of its own. It is offered no way to make one and is told to ask its leader, so its
-	// message reaches the leader's next turn. The owner wakes the leader first, so the bot's message has a live peer to reach.
-	const leaderRuntime = onlyAgentOn(session, MODEL_ID.leader).agentId;
-	await session.sendOperatorMessageToBot(LEADER, LEADER_AWAKE);
+	// Leg 4: owner chat after the goal gets a fresh generation. Wait for the worker that actually took this message.
+	const wake = await session.sendOperatorMessageToBot(LEADER, LEADER_AWAKE);
+	expect(wake.mode).toBe("started");
+	const leaderRuntime = session.backgroundLanes.getLaneRecords().find((lane) => lane.laneId === wake.laneId)?.agentId;
+	if (!leaderRuntime) throw new Error("The owner message did not bind a leader worker.");
+	expect(session.backgroundLanes.botOfRuntime(leaderRuntime)?.agentId).toBe(LEADER);
 	await withDeadline(
 		trace,
 		"J7 leg 4: the leader is idle again",
@@ -537,7 +541,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession, manager: Sessi
 	await withDeadline(trace, "J7 leg 4: the root is idle", session.waitForForegroundIdle());
 	assertSeen(
 		{ actions: seen.helperActions, toldToAskLeader: seen.helperToldToAskLeader, helperId: seen.helperId },
-		"a helper sees only peer actions, and its tool names the leader it asks for another bot",
+		"the helper gets its named leader during the goal and only peer actions after closure",
 		{ actions: ["list", "send", "reply"], toldToAskLeader: true, helperId: HELPER },
 	);
 	expect(

@@ -285,7 +285,12 @@ describe("bot group isolation", () => {
 		const broker = createBotMessageBroker(direct, {
 			senderAgentId: "direct-alice",
 			idempotencyKey: () => "invocation",
-			control: { senderTurn: () => ({ objectiveId: "delegation-one" }) } as never,
+			control: { senderTurn: () => ({ objectiveId: "delegation-one" }), senderTurnOrigin: () => undefined } as never,
+		});
+		expect(direct.list().peers.find((bot) => bot.agentId === "carol")?.available).toBe(true);
+		expect(broker.list().peers.find((bot) => bot.agentId === "carol")).toMatchObject({
+			available: false,
+			reason: expect.stringContaining("authority ceiling"),
 		});
 		await expect(broker.send("carol", "work", false, "call")).rejects.toThrow(/authority ceiling/);
 	});

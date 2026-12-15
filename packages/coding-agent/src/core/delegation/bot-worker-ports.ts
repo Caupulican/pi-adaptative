@@ -20,7 +20,7 @@ type WorkerCommands = Pick<
 
 export function botWorkerPorts(
 	commands: WorkerCommands &
-		Pick<WorkerAgentControlPort, "hasPendingControlMessages" | "retireWorkerAgent"> & {
+		Pick<WorkerAgentControlPort, "hasOpenControlObligations" | "retireWorkerAgent"> & {
 			getLeaders(): Pick<LeaderController, "leadsOpenDelegation">;
 		},
 	getWorkerController: () => Pick<WorkerDelegationController, "getAgentControl" | "getFleet" | "goalLanes">,

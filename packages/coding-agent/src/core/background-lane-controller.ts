@@ -1182,8 +1182,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getWorkerController().getAgentControl().hasPendingDelegatedMessage(delegationObjectiveId);
 	}
 
-	hasPendingControlMessages(agentId: string): boolean {
-		return this._getWorkerController().getAgentControl().hasPendingControlMessages(agentId);
+	hasOpenControlObligations(agentId: string): boolean {
+		return this._getWorkerController().getAgentControl().hasOpenControlObligations(agentId);
 	}
 
 	reconcileDelegatedMessages(delegationObjectiveId: string): void {

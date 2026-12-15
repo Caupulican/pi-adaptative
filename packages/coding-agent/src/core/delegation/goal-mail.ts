@@ -25,7 +25,6 @@ export function goalMailWait(input: {
 	readonly objectiveId: string;
 	readonly bots: ReadonlyMap<string, LeaderBotView>;
 	readonly mail: Pick<WorkerMailLedger, "goalMails" | "awaited" | "ended">;
-	readonly inFlight: ReadonlySet<string>;
 	readonly now: number;
 	readonly answersInSession: (agentId: string) => boolean;
 	readonly holdsMail: (agentId: string, mailId: string) => boolean;
@@ -41,19 +40,16 @@ export function goalMailWait(input: {
 	for (const mail of input.mail.goalMails(input.objectiveId)) {
 		if (mail.end) continue;
 		const bot = input.bots.get(mail.agentId);
-		let holding: "held" | "gone" | "sending" | "unreadable" = "gone";
+		let holding: "held" | "gone" | "unreadable" = "gone";
 		if (bot && !bot.retired && input.answersInSession(mail.agentId)) {
-			if (input.inFlight.has(mail.mailId)) holding = "sending";
-			else {
-				try {
-					holding = input.holdsMail(mail.agentId, mail.mailId) ? "held" : "gone";
-				} catch (error) {
-					harnessLog.warn("leaders", "a goal's mail to a bot could not be read", () => ({
-						agentId: mail.agentId,
-						error: error instanceof Error ? error.message : String(error),
-					}));
-					holding = "unreadable";
-				}
+			try {
+				holding = input.holdsMail(mail.agentId, mail.mailId) ? "held" : "gone";
+			} catch (error) {
+				harnessLog.warn("leaders", "a goal's mail to a bot could not be read", () => ({
+					agentId: mail.agentId,
+					error: error instanceof Error ? error.message : String(error),
+				}));
+				holding = "unreadable";
 			}
 		}
 		if (holding === "gone") {
@@ -84,9 +80,7 @@ export function goalMailWait(input: {
 							? "active mail wait reached its maximum duration"
 							: holding === "unreadable"
 								? "mail could not be read"
-								: holding === "sending"
-									? "the send has not returned"
-									: "the reply has not arrived",
+								: "the reply has not arrived",
 			};
 		}
 	}

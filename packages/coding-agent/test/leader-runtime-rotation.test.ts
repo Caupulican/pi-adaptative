@@ -1,7 +1,13 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { goalWorkerDispatchCompatible } from "../src/core/delegation/goal-worker-ceiling.ts";
 import { LeaderController } from "../src/core/delegation/leader-controller.ts";
 import { leaderRuntimePorts } from "../src/core/delegation/leader-runtime.ts";
+import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
+import { assertAgentHasNoLiveDescendant } from "../src/core/orchestration/agent-retirement-lineage.ts";
 
 vi.mock("../src/core/delegation/goal-worker-ceiling.ts", () => ({ goalWorkerDispatchCompatible: vi.fn() }));
 vi.mock("../src/core/delegation/worker-nested-start.ts", () => ({ contractGrantsChildren: () => true }));
@@ -12,15 +18,25 @@ function fixture() {
 	let objective = "delegation-old";
 	const retire = vi.fn();
 	const ports = leaderRuntimePorts({
-		bindings: { runtime: () => "runtime", runtimes: () => ["runtime"], botOf: () => undefined },
+		bindings: {
+			runtime: () => "runtime",
+			runtimes: () => ["runtime"],
+			botOf: () => ({ agentId: "leader" }),
+			generationContext: (id: string) => ({ agentId: id }),
+		},
 		fleet: () => ({ openShare: vi.fn(), closeShare: vi.fn() }),
 		control: {
 			listWorkerAgents: () => [agent],
-			hasPendingControlMessages: () => pending,
+			hasOpenControlObligations: () => pending,
 			retireWorkerAgent: retire,
 		},
 		dispatch: () => ({ taskId: "task", executionContract: {} }),
-		snapshot: () => ({ tasks: { task: { task: { objectiveId: objective } } } }),
+		snapshot: () => ({
+			agents: { runtime: { agentId: "runtime", status: "registered" } },
+			attempts: {},
+			objectives: {},
+			tasks: { task: { task: { objectiveId: objective } } },
+		}),
 		cwd: () => "/project",
 	} as never);
 	return {
@@ -81,4 +97,127 @@ it("refuses a goal update before it can reach an incompatible worker", async () 
 	await expect(sendToLeader("leader", "update", "delegation-goal")).rejects.toThrow(/busy|unread/);
 	expect(send).not.toHaveBeenCalled();
 	controller.dispose();
+});
+
+function lineageFixture() {
+	const group = `group-v2-${"a".repeat(32)}`;
+	const agents: Record<string, { agentId: string; parentAgentId?: string; status: string }> = {
+		runtime: { agentId: "runtime", status: "registered" },
+		child: { agentId: "child", parentAgentId: "runtime", status: "registered" },
+		grandchild: { agentId: "grandchild", parentAgentId: "child", status: "registered" },
+		unrelated: { agentId: "unrelated", status: "registered" },
+		[group]: { agentId: group, status: "registered" },
+	};
+	const views = Object.values(agents).map((agent) => ({
+		agentId: agent.agentId,
+		status: "registered",
+		activity: "idle",
+		dispatch: "completed",
+	}));
+	const tasks: Record<string, { task: { objectiveId: string } }> = Object.fromEntries(
+		Object.keys(agents).map((id) => [id, { task: { objectiveId: "delegation-old" } }]),
+	);
+	const objectives = { "delegation-old": { objective: { status: "completed" } } };
+	const attempts: Record<string, { agentId: string; status: string; dispatch: object; modelTransfer?: object }> = {};
+	const obligations = new Set<string>();
+	const mailboxes = new Map<string, () => WorkerAgentMailbox>();
+	const retired = vi.fn((id: string) => {
+		assertAgentHasNoLiveDescendant({ agents } as never, id);
+		agents[id]!.status = "retired";
+	});
+	const ports = leaderRuntimePorts({
+		bindings: {
+			runtime: () => "runtime",
+			runtimes: () => ["runtime", group],
+			botOf: (id: string) =>
+				id === "runtime" ? { agentId: "leader" } : id === "child" ? { agentId: "helper" } : undefined,
+			generationContext: (id: string) => (id === group ? { agentId: "leader", teamId: "room" } : { agentId: id }),
+		},
+		fleet: () => ({ openShare: vi.fn(), closeShare: vi.fn() }),
+		control: {
+			listWorkerAgents: () => views,
+			hasOpenControlObligations: (id: string) =>
+				obligations.has(id) || mailboxes.get(id)?.().getResourceSnapshot().hasOpenObligation === true,
+			retireWorkerAgent: retired,
+		},
+		dispatch: (id: string) => ({ taskId: id, executionContract: {} }),
+		snapshot: () => ({ agents, attempts, objectives, tasks }),
+		cwd: () => "/project",
+	} as never);
+	return { ports, agents, views, tasks, attempts, objectives, obligations, mailboxes, retired, group };
+}
+
+it("rotates only a drained old-goal lineage from leaves to its direct leader", () => {
+	vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+	const f = lineageFixture();
+	expect(f.ports.runtimesOf("leader")).toEqual(["runtime"]);
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(true);
+	expect(f.retired.mock.calls.map(([id]) => id)).toEqual(["grandchild", "child", "runtime"]);
+	expect(f.agents.unrelated?.status).toBe("registered");
+	expect(f.agents[f.group]?.status).toBe("registered");
+});
+
+it.each(["active", "suspended", "transfer", "pending", "open-reply", "new-work", "open-goal", "group-child"])(
+	"defers the entire rotation when a descendant has %s",
+	(kind) => {
+		vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+		const f = lineageFixture();
+		if (kind === "active") f.views.find((view) => view.agentId === "grandchild")!.activity = "active";
+		if (kind === "suspended") f.attempts.retry = { agentId: "grandchild", status: "suspended", dispatch: {} };
+		if (kind === "transfer")
+			f.attempts.transfer = {
+				agentId: "child",
+				status: "completed",
+				dispatch: {},
+				modelTransfer: { sourceAgentId: "child", status: "successor_admitted" },
+			};
+		if (kind === "pending" || kind === "open-reply") f.obligations.add("child");
+		if (kind === "new-work") f.tasks.child!.task.objectiveId = "session-other";
+		if (kind === "open-goal") f.objectives["delegation-old"].objective.status = "active";
+		if (kind === "group-child") f.agents[f.group]!.parentAgentId = "child";
+		expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+		expect(f.retired).not.toHaveBeenCalled();
+	},
+);
+
+it("resumes a partially retired goal at the remaining leaves", () => {
+	vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+	const f = lineageFixture();
+	f.agents.grandchild!.status = "retired";
+	expect(f.ports.prepareLeaderRuntime("leader")).toBe(true);
+	expect(f.retired.mock.calls.map(([id]) => id)).toEqual(["child", "runtime"]);
+});
+
+it("defers across mailbox reopen until both pending messages and reply acknowledgements drain", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "leader-rotation-mail-"));
+	try {
+		vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+		const f = lineageFixture();
+		const options = {
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "child",
+		};
+		const reopen = () => new WorkerAgentMailbox(options);
+		f.mailboxes.set("child", reopen);
+		const request = reopen().enqueue({
+			kind: "follow_up",
+			content: "Question",
+			senderAgentId: "peer",
+			expectReply: true,
+		});
+		const pending = reopen().enqueue({ kind: "follow_up", content: "Another message" });
+		reopen().acknowledgeDelivered(request.messageId);
+		expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+		expect(reopen().beginReplyAcknowledgement(request.messageId, "reply", "Answer")).toBe(true);
+		expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+		expect(reopen().commitReplyAcknowledgement(request.messageId, "reply")).toBe(true);
+		expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+		reopen().acknowledgeDelivered(pending.messageId);
+		expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(true);
+		expect(f.retired.mock.calls.map(([id]) => id)).toEqual(["grandchild", "child", "runtime"]);
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
 });

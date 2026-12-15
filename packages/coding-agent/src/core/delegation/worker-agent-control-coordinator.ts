@@ -1632,9 +1632,9 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		return admission.ok ? undefined : admission.reasonCode;
 	}
 
-	hasPendingControlMessages(agentId: string): boolean {
+	hasOpenControlObligations(agentId: string): boolean {
 		this.requireControl();
-		return this.getMailbox(agentId).pending().length > 0;
+		return this.getMailbox(agentId).getResourceSnapshot().hasOpenObligation;
 	}
 
 	hasPendingDelegatedMessage(delegationObjectiveId: string): boolean {

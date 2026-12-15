@@ -1190,7 +1190,9 @@ Enforced by: scripts/check-outbox-sites.mjs, packages/coding-agent/test/outbox-s
 **A delegated goal is an upper bound on worker authority.** Match the saved task and objective,
 intersect write roots with the current grant, and keep the shell read-only. A goal without files
 grants no writes. Never steer work into a generation with broader authority. Rotate only when
-safe and keep owner-direct permissions separate. A repeated invocation must have the same charter.
+safe and keep owner-direct permissions separate. Retire a completed goal's idle descendants before
+the leader, preserving independent group conversations. Active turns, unreconciled transfers,
+unanswered messages or unrelated descendants defer rotation. A repeated invocation must have the same charter.
 Match the delegation identity on replay and before reading queued instructions, including after
 reopening the session. Never move a closed goal’s work into an ordinary session turn. When
 retention removes a task, its last turn still identifies the transcript’s original scope. Only a
@@ -1205,7 +1207,9 @@ An older worker cannot supply a new room's conversation. A keyed start reuses th
 Creation refuses an existing ID. An owner can deliberately edit a bot or resume a retired conversation.
 Enforced by: packages/coding-agent/test/bot-execution-route.test.ts, packages/coding-agent/test/bot-group-isolation.test.ts, packages/coding-agent/test/bot-roster-admission.test.ts, packages/coding-agent/test/bot-chat-visibility-and-notices.test.ts
 
-**Keep mail until a reply or refusal has a destination.** Root asks keep their invocation
+**Keep mail until a reply or refusal has a destination.** A bot session that cannot enforce a leader
+goal's authority is unavailable for that goal. Reject the send before filing mail. Reconcile prior
+receipts against the original goal through completion or timeout. Root asks keep their invocation
 identity. Bot replies survive a full destination or a host exit. Permanently unreachable recipients
 produce an owner-visible outcome. A leader waiting for mail blocks at the earlier of its deadline
 or 30 minutes from its first recorded wait. Only an unbudgeted goal with a live lease for that exact
@@ -1745,11 +1749,13 @@ intent instead of ranking a workflow on its exclusion prose. Exact lookup and ex
 retain their normal eligibility checks. Unconfigured resources share the remaining turn slots.
 Pi-chat only suggests its local peer guide for mesh requests. Mere references to a team or
 worker mailbox do not select it. Keep effectful guides out of workers.
-On an accepted switch, retire superseded model-selected workflow bodies while retaining deliberate
-batches, user choices and pins subject to the ordinary budget. Evict unpinned model choices before owner selections. Read bodies only under the same identity and policy as the catalog. A missing file stops contributing
+Cache turn discovery only after it succeeds. A failed lookup can retry and a superseded lookup
+cannot replace a newer selection. An accepted workflow load replaces unpinned model-selected
+workflows outside the current batch, including when it narrows a previous batch. Keep owner
+choices and pins subject to the ordinary budget. Evict unpinned model choices before owner selections. Read bodies only under the same identity and policy as the catalog. A missing file stops contributing
 immediately, including when an inventory refresh is deferred. Refresh the bundled inventory
 without changing profile exclusions or precedence.
-Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/skill-vault.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts, packages/coding-agent/test/skill-vault-sticky-load.test.ts, packages/coding-agent/test/bundled-skill-refresh.test.ts, packages/coding-agent/test/bundled-skills-superiority.test.ts
+Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/skill-vault.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts, packages/coding-agent/test/skill-vault-sticky-load.test.ts, packages/coding-agent/test/provider-turn-skill-discovery.test.ts, packages/coding-agent/test/bundled-skill-refresh.test.ts, packages/coding-agent/test/bundled-skills-superiority.test.ts
 
 **Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes
 expired or excess rows and reclaims free pages outside the write transaction with vacuum and WAL

@@ -194,6 +194,10 @@ it("switches an unpinned model workflow only after a successful replacement whil
 		vault.unload();
 		expect(vault.loadMany(["first", "second"], "model").ok).toBe(true);
 		expect(names()).toEqual(["first", "second"]);
+		const pair = vault.commitSkillSections();
+		expect(vault.load("second", "model")).toMatchObject({ ok: true, evicted: ["first"] });
+		expect(names()).toEqual(["second"]);
+		expect(vault.previewSkillSections()[0]).toBe(pair[1]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
