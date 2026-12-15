@@ -48,6 +48,68 @@ it("shows a localized scheduled check without exposing its prompt or parent meta
 	}
 });
 
+it("keeps mailbox IDs and quoted claims in the model handoff, not the agent notification", async () => {
+	const previous = interfaceLanguage();
+	const laneId = `mailbox-turn-${"a".repeat(64)}`;
+	const message = {
+		role: "custom" as const,
+		customType: "background-worker-completion",
+		content: `Model handoff: ${laneId}`,
+		display: true,
+		timestamp: 1,
+		details: { records: [{ laneId, status: "succeeded", modelRef: "provider/model", claim: { summary: laneId } }] },
+	};
+	const row = (component: CustomMessageComponent) =>
+		component.render(300).map(stripVTControlCharacters).join("").trim();
+	try {
+		for (const [language, expected] of [
+			["pt-BR", "Um agente enviou uma mensagem"],
+			["en", "An agent sent a message"],
+		] as const) {
+			await setInterfaceLanguage(language);
+			const component = new CustomMessageComponent(message);
+			expect(row(component)).toBe(`• ${expected}`);
+			component.setExpanded(true);
+			expect(row(component)).toBe(`• ${expected}`);
+			const replay = new CustomMessageComponent({
+				...message,
+				details: { parentInput: { deliveryId: laneId }, originalDetails: message.details },
+			});
+			expect(row(replay)).toBe(`• ${expected}`);
+		}
+		expect(message.details.records[0].laneId).toBe(laneId);
+		expect(message.content).toContain(laneId);
+		const batch = new CustomMessageComponent({
+			...message,
+			details: {
+				records: [
+					...message.details.records,
+					{ laneId: "second", status: "succeeded", claim: { parentReviewRequired: true } },
+					{ laneId: "third", status: "timeout" },
+					{ laneId: "fourth", status: "canceled" },
+				],
+				summary: { kind: "agent", totalCount: 12, attentionCount: 1, failedCount: 1, canceledCount: 1 },
+			},
+		});
+		expect(row(batch)).toBe(
+			"• 9 agents sent messages | 1 agent needs verification | 1 agent failed | 1 agent canceled",
+		);
+		const malformed = new CustomMessageComponent({
+			...message,
+			details: { ...message.details, summary: { kind: "agent", totalCount: -1 } },
+		});
+		expect(row(malformed)).toBe("• Background agent activity unavailable");
+		const tool = new CustomMessageComponent({
+			...message,
+			customType: "background-tool-completion",
+			details: { records: [{ taskId: "build", status: "completed" }] },
+		});
+		expect(row(tool)).toBe("• 1 background task succeeded [build]");
+	} finally {
+		await setInterfaceLanguage(previous);
+	}
+});
+
 it("keeps ordinary routine result summaries", async () => {
 	const previous = interfaceLanguage();
 	try {

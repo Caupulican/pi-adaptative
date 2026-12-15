@@ -89,6 +89,8 @@ export const CONVERSATION = {
 
 	backgroundActivityUnavailable: (kind: string) =>
 		kind === "agent" ? "Atividade de agentes indisponível" : "Atividade de tarefas em segundo plano indisponível",
+	agentMessage: (count: number) =>
+		count === 1 ? "Um agente enviou uma mensagem" : `${count} agentes enviaram mensagens`,
 	agentNoun: (count: number) => (count === 1 ? "agente" : "agentes"),
 	taskNoun: (count: number) => (count === 1 ? "tarefa em segundo plano" : "tarefas em segundo plano"),
 	activitySucceeded: (count: number, noun: string) => `${count} ${noun} ${count === 1 ? "concluído" : "concluídos"}`,

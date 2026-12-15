@@ -101,9 +101,10 @@ export const CONVERSATION = {
 	skillLabel: "Skill",
 	toExpandParen: " to expand)",
 
-	/** What a background agent or a background task did, counted, with the ids that did it. */
+	/** Agent messages and background task outcomes. Only tool tasks show their IDs. */
 	backgroundActivityUnavailable: (kind: string) =>
 		`Background ${kind === "agent" ? "agent" : "task"} activity unavailable`,
+	agentMessage: (count: number) => (count === 1 ? "An agent sent a message" : `${count} agents sent messages`),
 	agentNoun: (count: number): string => (count === 1 ? "agent" : "agents"),
 	taskNoun: (count: number): string => (count === 1 ? "background task" : "background tasks"),
 	activitySucceeded: (count: number, noun: string) => `${count} ${noun} succeeded`,

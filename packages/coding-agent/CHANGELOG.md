@@ -4,6 +4,10 @@
 
 - Use `/daybreak [on|off|status]` with a supported ChatGPT Codex model. Pi saves the choice for the conversation branch and resolves the program from the active account instead of switching models.
 
+### Changed
+
+- The TUI shows short agent notifications instead of mailbox IDs. Failures, cancellations and results that need review still have distinct labels.
+
 ## [0.105.35] - 2026-12-15
 
 ### Added

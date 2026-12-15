@@ -394,7 +394,7 @@ export class WorkerNotificationCoordinator {
 				afterMs: HANDOFF_DEADLINE_MS,
 			});
 			this.warn(
-				`Background worker handoff has not settled after ${HANDOFF_DEADLINE_MS}ms for lane(s): ${laneIds.join(", ")}. It stays outstanding without a second delivery; later handoffs continue.`,
+				`Background worker handoff has not settled after ${HANDOFF_DEADLINE_MS}ms. It stays outstanding without a second delivery; later handoffs continue.`,
 			);
 			expired.resolve(HANDOFF_RETAINED);
 		});
@@ -479,11 +479,11 @@ export class WorkerNotificationCoordinator {
 			try {
 				notification.durableNotificationId = this.options.ensureDurableNotification?.(notification.record);
 			} catch (error) {
-				this.warn(
-					`Failed to durably back the worker terminal notification for ${notification.record.laneId}: ${
-						error instanceof Error ? error.message : String(error)
-					}`,
-				);
+				harnessLog.warn("workers", "a worker notification could not be saved", {
+					lane: notification.record.laneId,
+					reason: error instanceof Error ? error.message : String(error),
+				});
+				this.warn("Could not save an agent notification for recovery. See the log for details.");
 			}
 		}
 		if (this.disposed) return;

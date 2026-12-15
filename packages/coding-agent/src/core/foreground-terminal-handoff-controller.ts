@@ -60,7 +60,7 @@ import { buildWorkerProofSheet } from "./proof/worker-proof-sheet.ts";
 import type { CommsStateCode } from "./provider-prompt-contracts.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "./util/bounded-line.ts";
-import { isRecordObject } from "./util/value-guards.ts";
+import { isPlainRecord, isRecordObject } from "./util/value-guards.ts";
 
 export type BackgroundActivitySummaryKind = "agent" | "task";
 export type BackgroundActivitySummaryStatus = "success" | "attention" | "failed" | "canceled";
@@ -111,16 +111,15 @@ export function isBackgroundActivitySummaryContract(value: unknown): value is Ba
 	);
 }
 
-function workerSummaryStatus(
-	record: Pick<WorkerTerminalHandoffRecord, "status">,
-	claimNeedsReview: boolean,
-): BackgroundActivitySummaryStatus {
-	if (record.status === "failed" || record.status === "timeout" || record.status === "budget_exhausted") {
-		return "failed";
-	}
-	if (record.status === "canceled") return "canceled";
-	if (claimNeedsReview || record.status === "partial" || record.status === "blocked") return "attention";
-	return "success";
+/** The same terminal result must have the same meaning on live delivery and history replay. */
+export function workerSummaryStatus(status: LaneTerminalStatus, claim: unknown): BackgroundActivitySummaryStatus {
+	if (status === "failed" || status === "timeout" || status === "budget_exhausted") return "failed";
+	if (status === "canceled") return "canceled";
+	const needsReview =
+		isPlainRecord(claim) &&
+		(claim.parentReviewRequired === true ||
+			(isPlainRecord(claim.verification) && claim.verification.verdict === "rejected"));
+	return needsReview || status === "partial" || status === "blocked" ? "attention" : "success";
 }
 
 interface ForegroundTerminalHandoffControllerDeps {
@@ -559,10 +558,7 @@ export class ForegroundTerminalHandoffController {
 			return {
 				summaryItem: {
 					id: record.laneId,
-					status: workerSummaryStatus(
-						record,
-						claim?.parentReviewRequired === true || claim?.verification?.verdict === "rejected",
-					),
+					status: workerSummaryStatus(record.status, claim),
 				},
 				laneId: record.laneId,
 				...(record.attemptId ? { attemptId: record.attemptId } : {}),

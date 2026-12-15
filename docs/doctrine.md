@@ -1104,6 +1104,12 @@ a saved binding. Synthetic foreground and worker response scripts are independen
 order.
 Enforced by: prose only
 
+**Agent notifications show outcomes, not mailbox IDs.** The model needs the full ID to track
+the handoff. The TUI uses structured counts for live and replayed messages so a quoted report
+cannot expose the ID. Failures, cancellations and results that need review remain distinct.
+Background tool tasks keep their task IDs.
+Enforced by: packages/coding-agent/test/session-prompt-tui.test.ts
+
 **A foreground call is handed off only on the model's request, a call that only waits on outside state, or the operator's clock.** A tool
 declares which calls are foreground waits (never handed off) and which start as a background task
 up front (`backgroundArguments`: the model's `background: true`, or a bash call that leaves

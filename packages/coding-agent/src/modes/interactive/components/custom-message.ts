@@ -9,6 +9,7 @@ import {
 	Text,
 	truncateToWidth,
 } from "@caupulican/pi-tui";
+import { isLaneTerminalStatus } from "../../../core/autonomy/lane-tracker.ts";
 import { type BotReplyView, botReplyView } from "../../../core/bots/root-bot-replies.ts";
 import type { MessageRenderer } from "../../../core/extensions/types.ts";
 import {
@@ -16,6 +17,7 @@ import {
 	type BackgroundActivitySummaryItem,
 	createBackgroundActivitySummaryContract,
 	isBackgroundActivitySummaryContract,
+	workerSummaryStatus,
 } from "../../../core/foreground-terminal-handoff-controller.ts";
 import { harnessNoticeHeadline } from "../../../core/harness-notice.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
@@ -299,22 +301,8 @@ function recordSummaryItems(
 		const id = kind === "agent" ? record.laneId : record.taskId;
 		if (typeof id !== "string" || id.length === 0 || typeof record.status !== "string") return undefined;
 		if (kind === "agent") {
-			const claimNeedsReview =
-				isPlainRecord(record.claim) &&
-				(record.claim.parentReviewRequired === true ||
-					(isPlainRecord(record.claim.verification) && record.claim.verification.verdict === "rejected"));
-			const status =
-				record.status === "failed" || record.status === "timeout" || record.status === "budget_exhausted"
-					? "failed"
-					: record.status === "canceled"
-						? "canceled"
-						: claimNeedsReview || record.status === "partial" || record.status === "blocked"
-							? "attention"
-							: record.status === "succeeded"
-								? "success"
-								: undefined;
-			if (!status) return undefined;
-			items.push({ id, status });
+			if (!isLaneTerminalStatus(record.status)) return undefined;
+			items.push({ id, status: workerSummaryStatus(record.status, record.claim) });
 			continue;
 		}
 		if (record.status !== "completed" && record.status !== "failed" && record.status !== "canceled") return undefined;
@@ -327,25 +315,21 @@ function recordSummaryItems(
 }
 
 function readSummaryContract(
-	message: CustomMessage<unknown>,
+	value: unknown,
 	kind: "agent" | "task",
 	items: readonly BackgroundActivitySummaryItem[] | undefined,
 ): BackgroundActivitySummaryContract | undefined {
-	if (isPlainRecord(message.details) && isBackgroundActivitySummaryContract(message.details.summary)) {
-		const summary = message.details.summary;
+	if (value !== undefined) {
+		if (!isBackgroundActivitySummaryContract(value)) return undefined;
+		const summary = value;
 		if (summary.kind !== kind || !items || summary.totalCount < items.length) return undefined;
-		const includedCounts = {
-			success: items.filter((item) => item.status === "success").length,
-			attention: items.filter((item) => item.status === "attention").length,
-			failed: items.filter((item) => item.status === "failed").length,
-			canceled: items.filter((item) => item.status === "canceled").length,
-		};
+		const included = createBackgroundActivitySummaryContract(kind, items);
 		const successCount = summary.totalCount - summary.attentionCount - summary.failedCount - summary.canceledCount;
 		if (
-			successCount < includedCounts.success ||
-			summary.attentionCount < includedCounts.attention ||
-			summary.failedCount < includedCounts.failed ||
-			summary.canceledCount < includedCounts.canceled
+			successCount < included.totalCount - included.attentionCount - included.failedCount - included.canceledCount ||
+			summary.attentionCount < included.attentionCount ||
+			summary.failedCount < included.failedCount ||
+			summary.canceledCount < included.canceledCount
 		) {
 			return undefined;
 		}
@@ -355,35 +339,14 @@ function readSummaryContract(
 }
 
 /**
- * Which model ran and what it did, in a few words, so a subagent completion says more than a count. Both
- * facts come from the record's own fields (`modelRef`, `claim.summary`); the rendered message text is never read.
- */
-function agentDetailSuffix(records: readonly Record<string, unknown>[]): string | undefined {
-	const models: string[] = [];
-	for (const record of records.slice(0, 2)) {
-		if (typeof record.modelRef !== "string") continue;
-		const model = record.modelRef.split("/").pop();
-		if (model && !models.includes(model)) models.push(model);
-	}
-	const firstClaim = records[0]?.claim;
-	const claimSummary = isPlainRecord(firstClaim) && typeof firstClaim.summary === "string" ? firstClaim.summary : "";
-	const snippet = claimSummary.replace(/[\p{Cc}\s]+/gu, " ").trim();
-	const capped = snippet.length > 90 ? `${snippet.slice(0, 89)}…` : snippet;
-	const parts = [models.length > 0 ? models.join(" · ") : undefined, capped || undefined].filter(
-		(part): part is string => part !== undefined,
-	);
-	return parts.length > 0 ? parts.join(" — ") : undefined;
-}
-
-/**
  * A routine's result, expiry or end, and the host's intake notice, are durable model input: their content is the fenced
  * report and instructions for the model. The owner's history reads one line built from the message's own fields; the
  * rendered content is never shown or parsed.
  */
-function formatRoutineActivitySummary(message: CustomMessage<unknown>): BackgroundActivitySummary | undefined {
-	// A message the host delivered as parent input keeps the fields it was built with beside the ledger's own.
-	const raw = isPlainRecord(message.details) ? message.details : {};
-	const details = "parentInput" in raw && isPlainRecord(raw.originalDetails) ? raw.originalDetails : raw;
+function formatRoutineActivitySummary(
+	message: CustomMessage<unknown>,
+	details: Record<string, unknown>,
+): BackgroundActivitySummary | undefined {
 	const routineId = typeof details.routineId === "string" ? details.routineId : undefined;
 	const text = interfaceText().conversation;
 	if (message.customType === ROUTINE_SESSION_PROMPT_TYPE)
@@ -447,7 +410,10 @@ function formatRoutineActivitySummary(message: CustomMessage<unknown>): Backgrou
 function formatBackgroundActivitySummary(message: CustomMessage<unknown>): BackgroundActivitySummary | undefined {
 	const supervisionSummary = formatSupervisionActivitySummary(message);
 	if (supervisionSummary) return supervisionSummary;
-	const routineSummary = formatRoutineActivitySummary(message);
+	// A message the host delivered as parent input keeps the fields it was built with beside the ledger's own.
+	const raw = isPlainRecord(message.details) ? message.details : {};
+	const details = "parentInput" in raw && isPlainRecord(raw.originalDetails) ? raw.originalDetails : raw;
+	const routineSummary = formatRoutineActivitySummary(message, details);
 	if (routineSummary) return routineSummary;
 	const kind =
 		message.customType === "background-worker-completion"
@@ -456,31 +422,32 @@ function formatBackgroundActivitySummary(message: CustomMessage<unknown>): Backg
 				? "task"
 				: undefined;
 	if (!kind) return undefined;
-	if (!isPlainRecord(message.details) || !Array.isArray(message.details.records))
+	if (!Array.isArray(details.records) || details.records.some((record) => !isPlainRecord(record)))
 		return fallbackBackgroundActivitySummary(kind);
-	if (message.details.records.some((record) => !isPlainRecord(record))) return fallbackBackgroundActivitySummary(kind);
-	const records = message.details.records as Record<string, unknown>[];
-	const items = recordSummaryItems(kind, records);
-	const summary = readSummaryContract(message, kind, items);
+	const items = recordSummaryItems(kind, details.records);
+	const summary = readSummaryContract(details.summary, kind, items);
 	if (!summary || !items) return fallbackBackgroundActivitySummary(kind);
 	const words = interfaceText().conversation;
 	const noun = kind === "agent" ? words.agentNoun : words.taskNoun;
-	const successIds = items.filter((item) => item.status === "success").map((item) => item.id);
-	const attentionIds = items.filter((item) => item.status === "attention").map((item) => item.id);
-	const failedIds = items.filter((item) => item.status === "failed").map((item) => item.id);
-	const canceledIds = items.filter((item) => item.status === "canceled").map((item) => item.id);
+	// Lane IDs and claim text belong to the model handoff, not the live or replayed history row.
+	const taskIds = (status: BackgroundActivitySummaryItem["status"]) =>
+		kind === "task" ? items.filter((item) => item.status === status).map((item) => item.id) : [];
 	const successCount = summary.totalCount - summary.attentionCount - summary.failedCount - summary.canceledCount;
 	const text = [
-		formatCountedStatus(successCount, noun, words.activitySucceeded, successIds),
-		formatCountedStatus(summary.attentionCount, noun, words.activityNeedsVerification, attentionIds),
-		formatCountedStatus(summary.failedCount, noun, words.activityFailed, failedIds),
-		formatCountedStatus(summary.canceledCount, noun, words.activityCanceled, canceledIds),
+		formatCountedStatus(
+			successCount,
+			noun,
+			kind === "agent" ? words.agentMessage : words.activitySucceeded,
+			taskIds("success"),
+		),
+		formatCountedStatus(summary.attentionCount, noun, words.activityNeedsVerification, taskIds("attention")),
+		formatCountedStatus(summary.failedCount, noun, words.activityFailed, taskIds("failed")),
+		formatCountedStatus(summary.canceledCount, noun, words.activityCanceled, taskIds("canceled")),
 	]
 		.filter((part): part is string => part !== undefined)
 		.join(" | ");
-	const detail = kind === "agent" ? agentDetailSuffix(records) : undefined;
 	return {
-		text: detail ? `${text} · ${detail}` : text,
+		text,
 		status:
 			summary.failedCount > 0 ? "error" : summary.attentionCount + summary.canceledCount > 0 ? "warning" : "success",
 	};
