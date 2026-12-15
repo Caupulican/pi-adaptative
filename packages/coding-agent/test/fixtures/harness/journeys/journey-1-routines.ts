@@ -65,6 +65,7 @@ import {
 	knowledgeJudgment,
 	LIMITS_PATH,
 	latestBatchResults,
+	NO_DELIVERY_CLAIMS,
 	registerCompactionTracks,
 } from "./shared.ts";
 
@@ -2876,7 +2877,10 @@ async function runJourney1SessionPromptIntake(world: HarnessWorld): Promise<void
 		const workersBeforeWake = workerRequests();
 		const attemptsBeforeWake = Object.keys(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).sort();
 		const wakeReached = createBarrier();
-		world.systemOne.enterPhase("session-prompt-due", {});
+		world.systemOne.enterPhase("session-prompt-due", {
+			...ICM_INTAKE_JUDGMENTS,
+			...NO_DELIVERY_CLAIMS,
+		});
 		world.provider.enqueue(
 			"root",
 			{
@@ -2895,7 +2899,8 @@ async function runJourney1SessionPromptIntake(world: HarnessWorld): Promise<void
 			20_000,
 		);
 		expect(due - world.timers.port("routines").now()).toBeGreaterThan(0);
-		expect(world.timers.advance("routines", due - world.timers.port("routines").now())).toBe(1);
+		// The scheduler and other routine owners share this clock, so more than one alarm can become due.
+		expect(world.timers.advance("routines", due - world.timers.port("routines").now())).toBeGreaterThanOrEqual(1);
 		await withDeadline(world.trace, "scheduled prompt wakes the same session", wakeReached.promise);
 		await withDeadline(world.trace, "scheduled prompt turn completes", session.waitForForegroundIdle());
 		const wakes = manager

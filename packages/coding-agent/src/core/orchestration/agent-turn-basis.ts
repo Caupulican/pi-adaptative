@@ -21,6 +21,8 @@ export interface AgentTurnBasis {
 	readonly attempt?: AttemptRuntimeState;
 	readonly attemptId: string;
 	readonly taskId: string;
+	/** Original scope for provenance checks, even after pruning. Never use this to resume a deleted objective. */
+	readonly sourceObjectiveId: string | undefined;
 	/** Undefined when the objective is gone, which is always the case after an objective prune. */
 	readonly objectiveId: string | undefined;
 	readonly status: AttemptStatus;
@@ -39,6 +41,7 @@ export function agentTurnBasis(state: AgentTurnProjection, agentId: string): Age
 			attempt: latest,
 			attemptId: latest.attemptId,
 			taskId: latest.taskId,
+			sourceObjectiveId: task?.objectiveId,
 			objectiveId: task && state.objectives[task.objectiveId] ? task.objectiveId : undefined,
 			status: latest.status,
 			dispatch: latest.dispatch,
@@ -51,6 +54,7 @@ export function agentTurnBasis(state: AgentTurnProjection, agentId: string): Age
 		live: false,
 		attemptId: last.attemptId,
 		taskId: last.taskId,
+		sourceObjectiveId: last.objectiveId,
 		objectiveId: state.objectives[last.objectiveId] ? last.objectiveId : undefined,
 		status: last.status,
 		dispatch: last.dispatch,

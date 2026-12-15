@@ -14,7 +14,12 @@ import type {
 	ResourcePointer,
 	WorkerExecutionContract,
 } from "../orchestration/contracts.ts";
-import type { WorkerDelegationAuthorityRequest } from "./worker-delegation-request.ts";
+import {
+	retainWorkerReceiptAdmission,
+	type WorkerReceiptAdmission,
+	type WorkerReceiptOrigin,
+} from "../orchestration/worker-receipt-origin.ts";
+import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { intersectWorkerDelegationLimits, resolveWorkerFleetLimits } from "./worker-fleet-limits.ts";
 import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";
 
@@ -27,6 +32,8 @@ export interface NestedWorkerStart {
 	readonly parentAgentId: string;
 	/** The leader's delegation objective the child's task belongs to (never the foreground goal). */
 	readonly delegationObjectiveId: string;
+	/** This exact leader, goal and recipient must still be current at the final enqueue. */
+	readonly assertAdmission: () => void;
 	readonly instructions: string;
 	/** Write roots the child may add beside the leader's own; each must lie inside the leader's write roots. */
 	readonly writePaths?: readonly string[];
@@ -51,6 +58,39 @@ export interface NestedBotStart {
 	readonly leaderRuntime?: boolean;
 	/** The explicit `authority.model` is the bot record's own; the default pin steps aside for it. */
 	readonly modelFromBotRecord?: boolean;
+}
+
+/** Project only the bot fields that a nested start may choose. */
+export function nestedWorkerRequest(start: NestedWorkerStart): WorkerDelegationRequest {
+	const bot = start.bot;
+	const authority = { ...bot?.authority, ...(start.writePaths ? { writePaths: [...start.writePaths] } : {}) };
+	return {
+		instructions: start.instructions,
+		parentAgentId: start.parentAgentId,
+		assertReceiptAdmission: start.assertAdmission,
+		delegationObjectiveId: start.delegationObjectiveId,
+		...(bot?.botSoul !== undefined ? { botSoul: bot.botSoul } : {}),
+		...(bot?.profileId !== undefined ? { profileId: bot.profileId } : {}),
+		...(bot?.preferredAgentId !== undefined ? { preferredAgentId: bot.preferredAgentId } : {}),
+		...(bot?.forkTurns !== undefined ? { forkTurns: bot.forkTurns } : {}),
+		...(bot?.leaderRuntime === true ? { leaderRuntime: true } : {}),
+		...(bot?.modelFromBotRecord === true ? { modelFromBotRecord: true } : {}),
+		...(Object.keys(authority).length > 0 ? { authority } : {}),
+		...(start.messageReplayKey ? { messageReplayKey: start.messageReplayKey } : {}),
+	};
+}
+
+/** Guard the child's copy alone. A sibling must never replace a pending start's admission fence. */
+export function nestedWorkerOrigin(
+	parent: WorkerReceiptOrigin | undefined,
+	assertCurrent: WorkerReceiptAdmission | undefined,
+): WorkerReceiptOrigin | undefined {
+	if (!assertCurrent) return parent;
+	assertCurrent();
+	if (!parent) throw new Error("A brokered child requires its leader's receipt origin.");
+	const origin = { ...parent };
+	retainWorkerReceiptAdmission(origin, assertCurrent);
+	return origin;
 }
 
 /** The controller's answer for one nested start: started (queued or running) with its lane, or refused with a reason. */

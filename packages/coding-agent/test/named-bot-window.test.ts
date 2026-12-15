@@ -8,6 +8,7 @@ import { NamedBotScheduleClock } from "../src/core/routines/named-bot-schedule.t
 import { botScheduleWindowEnd, botScheduleWindowOpen } from "../src/core/routines/routine-clock-schedule.ts";
 import {
 	MAX_ROUTINE_OCCURRENCES,
+	parseRoutineOccurrence,
 	parseRoutineSchedule,
 	parseRoutineScheduleInput,
 	type RoutineOccurrence,
@@ -93,9 +94,28 @@ it("refuses an ineligible scheduled window before sending while leaving a manual
 		nowMs: start + 8 * 3_600_000,
 		leaseMs: 120_000,
 	});
+	store.markRoutineDispatching({
+		occurrenceId: manual.occurrenceId,
+		claimToken: manual.claim!.token,
+		dispatchKey: `routine:${manual.occurrenceId}`,
+		nowMs: start + 8 * 3_600_000,
+	});
+	expect(
+		parseRoutineOccurrence({ ...manual, definition: { ...manual.definition, botProjectCwd: undefined } }),
+	).toBeUndefined();
 	store.upsertBot({ agentId: "analyst", profileId: "review" });
-	const send = vi.fn(async () => ({ mode: "started" }));
-	const assembly = new RoutineRuntimeAssembly({} as never, { sendOperatorMessageToBot: send } as never);
+	const send = vi.fn(async (_agent: string, _prompt: string, _options: unknown, beforeAccept?: () => void) => {
+		beforeAccept?.();
+		return { mode: "started" };
+	});
+	const assembly = new RoutineRuntimeAssembly(
+		{
+			getCwd: () => dir,
+			isDisposed: () => false,
+			getTimers: () => ({ port: () => ({ now: () => start + 8 * 3_600_000 + 1 }) }),
+		} as never,
+		{ sendOperatorMessageToBot: send } as never,
+	);
 	const dispatch = assembly as unknown as {
 		dispatchRoutineMessage(
 			run: RoutineOccurrence,
@@ -107,6 +127,39 @@ it("refuses an ineligible scheduled window before sending while leaving a manual
 	expect(refused.summary).toContain("daily window requires an active local bot");
 	expect(send).not.toHaveBeenCalled();
 	expect(await dispatch.dispatchRoutineMessage(manual, store)).toMatchObject({ outcome: "succeeded" });
+	expect(send).toHaveBeenCalledOnce();
+	let liveProject = dir;
+	const accepted = vi.fn();
+	const delayed = new RoutineRuntimeAssembly(
+		{
+			getCwd: () => liveProject,
+			isDisposed: () => false,
+			getTimers: () => ({ port: () => ({ now: () => start + 8 * 3_600_000 + 1 }) }),
+		} as never,
+		{
+			sendOperatorMessageToBot: async (
+				_agent: string,
+				_prompt: string,
+				_options: unknown,
+				beforeAccept: () => void,
+			) => {
+				liveProject = tmpdir();
+				beforeAccept();
+				accepted();
+				return { mode: "started" };
+			},
+		} as never,
+	) as unknown as typeof dispatch;
+	await expect(delayed.dispatchRoutineMessage(manual, store)).rejects.toThrow(/saved project/);
+	expect(accepted).not.toHaveBeenCalled();
+	const otherProject = new RoutineRuntimeAssembly(
+		{ getCwd: () => tmpdir() } as never,
+		{ sendOperatorMessageToBot: send } as never,
+	) as unknown as typeof dispatch;
+	expect(await otherProject.dispatchRoutineMessage(manual, store)).toMatchObject({
+		outcome: "cancelled",
+		facts: { reasonCode: "bot_project_changed" },
+	});
 	expect(send).toHaveBeenCalledOnce();
 });
 

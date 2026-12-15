@@ -190,6 +190,7 @@ export function createRoutineOccurrence(
 		...(definition.executionSnapshot ? { executionSnapshot: definition.executionSnapshot } : {}),
 		...(definition.receiptOrigin ? { receiptOrigin: definition.receiptOrigin } : {}),
 		...(definition.botProjectCwd ? { botProjectCwd: definition.botProjectCwd } : {}),
+		...(definition.teamProjectCwd ? { teamProjectCwd: definition.teamProjectCwd } : {}),
 		...(definition.origin ? { origin: definition.origin } : {}),
 		...(definition.armedBy ? { armedBy: definition.armedBy } : {}),
 		...(definition.wake ? { wake: definition.wake } : {}),

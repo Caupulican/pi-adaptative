@@ -3,6 +3,7 @@
  * slots that were not run, and the away refusals a host records for routines it cannot run. The functions change the routine state
  * they are given; `persist` is the store's save, called where the write is made.
  */
+import { isDeepStrictEqual } from "node:util";
 import { isCiAttemptEvent } from "../events/host-event-contract.ts";
 import { HOST_EVENT_LISTENER_LIMITS } from "../events/host-event-kinds.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
@@ -42,6 +43,7 @@ import {
 	routineEnded,
 	routineOccurrenceId,
 	routineOpensAt,
+	routineOwnsOccurrence,
 	routinePreviousSlot,
 	routineStartDeadline,
 	routineStartWindow,
@@ -63,35 +65,33 @@ import {
 import { recordSessionPromptDue, withResult } from "./routine-result-writes.ts";
 import { admittedProgressFields, releasedRoutineClaim, withRoutineRunState } from "./routine-run-state.ts";
 
-/** Revalidate a team dispatch by id against the current definition and live claim. */
-export function assertTeamRoutineDispatch(
+/** Recheck the pinned recipient, project and live lease at the last admission point of a bot or team send. */
+export function assertRoutineMessageDispatch(
 	state: RoutineStoreState,
 	occurrence: RoutineOccurrence,
 	nowMs: number,
 ): void {
 	const current = state.routines.get(occurrence.routineId);
 	const run = state.occurrences.get(occurrence.occurrenceId);
-	const target = occurrence.target;
+	const { target, definition } = occurrence;
 	if (
-		target.kind !== "team" ||
-		!target.teamIncarnationId ||
 		!current ||
-		(!current.enabled && run?.trigger.kind !== "manual") ||
-		current.revision !== occurrence.definition.revision ||
-		current.incarnationId !== occurrence.definition.incarnationId ||
-		current.target.kind !== "team" ||
-		current.target.teamId !== target.teamId ||
-		current.target.teamIncarnationId !== target.teamIncarnationId ||
-		current.teamProjectCwd !== occurrence.definition.teamProjectCwd ||
 		run?.phase !== "dispatching" ||
-		run.routineId !== occurrence.routineId ||
-		run.definition.revision !== occurrence.definition.revision ||
+		!routineOwnsOccurrence(current, run) ||
+		(!current.enabled && run.trigger.kind !== "manual") ||
+		current.revision !== definition.revision ||
+		current.incarnationId !== definition.incarnationId ||
+		!isDeepStrictEqual(run.definition, definition) ||
+		!isDeepStrictEqual(run.target, target) ||
+		!isDeepStrictEqual(current.target, target) ||
+		!(target.kind === "team"
+			? target.teamIncarnationId && current.teamProjectCwd && current.teamProjectCwd === definition.teamProjectCwd
+			: target.kind === "bot" && current.botProjectCwd && current.botProjectCwd === definition.botProjectCwd) ||
 		!run.claim ||
-		!occurrence.claim ||
-		run.claim.token !== occurrence.claim.token ||
+		run.claim.token !== occurrence.claim?.token ||
 		run.claim.leaseUntil <= nowMs
 	)
-		throw new Error("The team schedule or its dispatch claim changed before delivery.");
+		throw new Error("The schedule or its dispatch claim changed before delivery.");
 }
 
 export function latestDueTrigger(

@@ -77,7 +77,7 @@ export interface BotLifecycleHost {
 	/** The session's record of its workers' mail to bots that answer in sessions of their own. */
 	workerMail(): Pick<WorkerMailLedger, "hopAfter">;
 	leaderDelegations(): DelegationRecord[];
-	workerLifecycle(): Pick<WorkerLifecycle, "getAgentTurnDispatch">;
+	workerLifecycle(): Pick<WorkerLifecycle, "getAgentTurnDispatch" | "getAgentTurnBasis">;
 	workerController(): Pick<WorkerDelegationController, "admitNested">;
 	startGroupPeer(
 		agentId: string,
@@ -114,6 +114,9 @@ export class BotLifecycleController {
 		this.host = host;
 	}
 
+	private readonly canStartOwnedBot = (agentId: string) =>
+		contractGrantsChildren(this.host.workerLifecycle().getAgentTurnDispatch(agentId)?.executionContract);
+
 	/**
 	 * A leader's send to one of its own bots that has no live runtime: the bot starts as the leader's child under the goal
 	 * running now, and is held to that goal's envelope (its providers; its write paths only when the goal grants them). A
@@ -125,13 +128,16 @@ export class BotLifecycleController {
 		alias: string,
 		message: string,
 		invocationId: string,
+		assertCurrent: () => void,
 	): Promise<BotOwnedStartOutcome> {
 		const sessionId = this.deps.getSessionManager()?.getSessionId() ?? "";
 		const key = `${sessionId}\0${alias}`;
 		const prior = this.ownedBotStarts.get(key) ?? Promise.resolve();
 		const run = prior
 			.catch(() => undefined)
-			.then(() => this.runOwnedBotChildStart(leaderAgentId, leaderAlias, alias, message, invocationId));
+			.then(() =>
+				this.runOwnedBotChildStart(leaderAgentId, leaderAlias, alias, message, invocationId, assertCurrent),
+			);
 		const settled = run.then(
 			() => undefined,
 			() => undefined,
@@ -149,7 +155,9 @@ export class BotLifecycleController {
 		alias: string,
 		message: string,
 		invocationId: string,
+		assertCurrent: () => void,
 	): Promise<BotOwnedStartOutcome> {
+		assertCurrent();
 		const store = this.host.getBotTeamStore();
 		const bot = store.getBot(alias);
 		if (!bot || bot.retired || bot.remote === true || bot.createdBy !== leaderAlias) return { handled: false };
@@ -163,8 +171,7 @@ export class BotLifecycleController {
 				accepted: false,
 				detail: `${leaderAlias} has no goal running, so ${alias} is not started.`,
 			};
-		const leaderContract = this.host.workerLifecycle().getAgentTurnDispatch(leaderAgentId)?.executionContract;
-		if (!contractGrantsChildren(leaderContract))
+		if (!this.canStartOwnedBot(leaderAgentId))
 			return {
 				handled: true,
 				accepted: false,
@@ -189,11 +196,32 @@ export class BotLifecycleController {
 		// one built before it would not know which bot it is. After a refused start the binding names a runtime that never
 		// existed, which reads everywhere as a bot that is not running.
 		this.botBindings.bind(alias, preferredAgentId);
+		const assertAdmission = () => {
+			assertCurrent();
+			const current = store.getBot(alias);
+			if (
+				!current ||
+				current.retired ||
+				current.remote ||
+				current.createdBy !== leaderAlias ||
+				current.createdAt !== bot.createdAt ||
+				current.provider !== bot.provider ||
+				current.modelId !== bot.modelId ||
+				current.thinkingLevel !== bot.thinkingLevel ||
+				current.soul !== bot.soul ||
+				current.profileId !== bot.profileId ||
+				current.canWrite !== bot.canWrite ||
+				current.leader !== bot.leader ||
+				this.botBindings.runtime(alias) !== preferredAgentId
+			)
+				throw new Error("The owned bot changed before its start was admitted.");
+		};
 		// The run joins the bot's history in its home, as an owner's start does, so every process reads its conversation.
 		this.host.botSessions.noteHistoryRun(alias, this.deps.getSessionManager().getSessionId(), preferredAgentId);
 		const outcome = await this.host.workerController().admitNested({
 			parentAgentId: leaderAgentId,
 			delegationObjectiveId: goal.objectiveId,
+			assertAdmission,
 			instructions,
 			...(writable ? { writePaths: [...envelope.writePaths] } : {}),
 			messageReplayKey: `leader-owned-start:${invocationId}:${alias}`,
@@ -238,8 +266,13 @@ export class BotLifecycleController {
 				getLeaders: () => this.host.getLeaders(),
 				workerMail: () => this.host.workerMail(),
 				leaderDelegations: () => this.host.leaderDelegations(),
-				startOwnedBotAsChild: (leaderAgentId, leaderAlias, alias, message, invocationId) =>
-					this.startOwnedBotAsChild(leaderAgentId, leaderAlias, alias, message, invocationId),
+				senderGoal: (agentId, attemptId) => {
+					const basis = this.host.workerLifecycle().getAgentTurnBasis(agentId);
+					return basis?.live && basis.attemptId === attemptId ? basis.objectiveId : undefined;
+				},
+				canStartOwnedBot: this.canStartOwnedBot,
+				startOwnedBotAsChild: (leaderAgentId, leaderAlias, alias, message, invocationId, assertCurrent) =>
+					this.startOwnedBotAsChild(leaderAgentId, leaderAlias, alias, message, invocationId, assertCurrent),
 				startGroupPeer: (agentId, teamId, incarnation, message, peer, assertCurrent) =>
 					this.host.startGroupPeer(agentId, teamId, incarnation, message, peer, assertCurrent),
 			},

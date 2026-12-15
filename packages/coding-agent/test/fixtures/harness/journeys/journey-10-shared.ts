@@ -4,11 +4,51 @@ import { hostTransitionsFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { LaneRecord } from "../../../../src/core/autonomy/lane-tracker.ts";
 import type { FleetMachine } from "../../../../src/core/remote/fleet-machines.ts";
+import { JobStore, outDir, type PlacerJobRecord } from "../../../../src/core/remote/job-store.ts";
 import type { RemoteJobs } from "../../../../src/core/remote/remote-jobs.ts";
+import { DirectoryWatch } from "../../../../src/core/remote/store-watch.ts";
 import { withHostFileWrite } from "../../../../src/utils/host-write-transition.ts";
 import type { ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
-import type { HarnessWorld } from "../session-fixture.ts";
+import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { currentRequestCarries, ICM_INTAKE_JUDGMENTS, latestBatchResults } from "./shared.ts";
+
+/** A final bill can arrive with the outcome or separately after the executor closes its last tool. */
+export function hasAppliedUsage(record: PlacerJobRecord): boolean {
+	return (
+		record.appliedAt !== undefined &&
+		(record.outcome?.usage !== undefined ||
+			(record.finalInvoice !== undefined && record.invoiceAppliedAt !== undefined))
+	);
+}
+
+export async function waitForPlacerJob(
+	trace: HarnessWorld["trace"],
+	label: string,
+	agentDir: string,
+	predicate: (record: PlacerJobRecord) => boolean,
+): Promise<PlacerJobRecord> {
+	const store = new JobStore(agentDir);
+	const initial = store.out.list().find(predicate);
+	if (initial) return initial;
+	let watch: DirectoryWatch | undefined;
+	try {
+		return await withDeadline(
+			trace,
+			label,
+			new Promise<PlacerJobRecord>((resolve) => {
+				watch = new DirectoryWatch([outDir(agentDir)], () => {
+					const matched = store.out.list().find(predicate);
+					if (matched) resolve(matched);
+				});
+				watch.start();
+				const raced = store.out.list().find(predicate);
+				if (raced) resolve(raced);
+			}),
+		);
+	} finally {
+		watch?.stop();
+	}
+}
 
 const { capabilities_authorized: _capabilities, ...intake } = ICM_INTAKE_JUDGMENTS;
 

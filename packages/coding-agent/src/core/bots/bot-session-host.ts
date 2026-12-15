@@ -495,7 +495,7 @@ export class BotSessionHost {
 	async deliver(
 		agentId: string,
 		message: string,
-		{ mode, showsWaits }: BotDeliveryOptions,
+		{ mode, showsWaits, beforeAccept }: BotDeliveryOptions,
 		origin: BotDeliveryOrigin,
 		sender: BotSender = this.ports.sender(),
 	): Promise<BotOperatorMessageDispatchResult> {
@@ -524,6 +524,7 @@ export class BotSessionHost {
 			// in its inbox, taken by that host or by this one's next open, which the send arms (`BotOwedWork.openLater`).
 			if (!(error instanceof BotSessionHeldError) && botOpenFailure(error) === undefined)
 				throw inOwnerWords(agentId, error);
+			beforeAccept?.();
 			return sendToBotHost(
 				{
 					agentDir: this.ports.agentDir(),
@@ -557,7 +558,8 @@ export class BotSessionHost {
 			origin === "owner"
 				? botInboxOwnerWordsWaiting(agentDir, agentId)
 				: returned || botInboxWaiting(agentDir, agentId) || this.isBusy(entry);
-		if (!behindStop && !waits) return this.give(entry, message, mode, origin);
+		if (!behindStop && !waits) return this.give(entry, message, mode, origin, undefined, beforeAccept);
+		beforeAccept?.();
 		const result = queueInBotInbox(
 			agentDir,
 			agentId,
@@ -622,6 +624,7 @@ export class BotSessionHost {
 		mode: BotOperatorMessageOptions["mode"],
 		origin: BotDeliveryOrigin,
 		expiresAt?: number,
+		beforeAccept?: () => void,
 	): Promise<BotOperatorMessageDispatchResult> {
 		const { agentId } = entry;
 		const recorded = origin === "owner" ? undefined : origin;
@@ -652,7 +655,8 @@ export class BotSessionHost {
 		const continued = entry.session.messages.length > 0;
 		gate.submitted++;
 		const { accepted: ok, reason } = await awaitBotPromptAcceptance(
-			(preflight) => submitBotPrompt(this.ports, entry, message, mode === "queue", recorded, preflight, expiresAt),
+			(preflight) =>
+				submitBotPrompt(this.ports, entry, message, mode === "queue", recorded, preflight, expiresAt, beforeAccept),
 			(error) => this.notify(agentId, interfaceText().botTeam.botTurnFailed(agentId, errorText(error))),
 			() => {
 				gate.submitted--;

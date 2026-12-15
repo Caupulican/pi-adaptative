@@ -42,7 +42,10 @@ export interface BotOperatorMessageOptions {
 }
 
 /** What the bot's own session host reads of a send: the kind of turn, and whether the sender shows why it waits. */
-export type BotDeliveryOptions = Pick<BotOperatorMessageOptions, "mode" | "showsWaits">;
+export type BotDeliveryOptions = Pick<BotOperatorMessageOptions, "mode" | "showsWaits"> & {
+	/** A live sender guard. Never persist this function with already accepted inbox words. */
+	readonly beforeAccept?: () => void;
+};
 
 /** Linked words enter an existing worker as third-party input. Only local leaders have a native sender. */
 export function leaderMessageSource(

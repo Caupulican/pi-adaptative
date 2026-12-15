@@ -356,6 +356,7 @@ export class BotOperatorDispatch {
 							teamIncarnationId,
 							idempotencyKey,
 						);
+			assertAdmission();
 			const messageId =
 				options?.fromRoot || options?.answerInSession
 					? await hub.ask(normId, message, remoteKey)
@@ -374,9 +375,14 @@ export class BotOperatorDispatch {
 				: sessionWords(message, options, () => this.deps.getSessionManager());
 			const wasRetired = bot.retired === true;
 			if (wasRetired) store.upsertBot({ agentId: normId, retired: false });
-			assertCurrentBranch();
+			assertAdmission();
 			try {
-				const delivered = await this.host.botSessions.deliver(normId, words.message, options ?? {}, words.origin);
+				const delivered = await this.host.botSessions.deliver(
+					normId,
+					words.message,
+					beforeAccept ? { ...options, beforeAccept: assertAdmission } : (options ?? {}),
+					words.origin,
+				);
 				this.host.invalidateBotViews();
 				return delivered;
 			} catch (error) {
@@ -579,7 +585,8 @@ export class BotOperatorDispatch {
 						...(options.peer.turnOrigin ? { turnOrigin: options.peer.turnOrigin } : {}),
 					}
 				: {}),
-			...(teamId ? { forkTurns: "none", assertReceiptAdmission: assertAdmission } : {}),
+			...(teamId ? { forkTurns: "none" } : {}),
+			...(teamId || beforeAccept ? { assertReceiptAdmission: assertAdmission } : {}),
 			preferredAgentId,
 			// A leader's brief to a bot that has no live worker starts it under the delegation, not the foreground goal.
 			...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),

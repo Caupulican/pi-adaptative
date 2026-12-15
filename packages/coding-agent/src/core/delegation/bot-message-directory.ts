@@ -57,12 +57,15 @@ export interface BotMessageDirectoryHost {
 	workerMail(): Pick<WorkerMailLedger, "hopAfter">;
 	/** Every delegation to a leader, read without building the leader controller. */
 	leaderDelegations(): DelegationRecord[];
+	senderGoal(sender: string, attemptId: string): string | undefined;
+	canStartOwnedBot(sender: string): boolean;
 	startOwnedBotAsChild(
 		leaderAgentId: string,
 		leaderAlias: string,
 		alias: string,
 		message: string,
 		invocationId: string,
+		assertCurrent: () => void,
 	): Promise<BotOwnedStartOutcome>;
 	startGroupPeer(
 		agentId: string,
@@ -72,6 +75,19 @@ export interface BotMessageDirectoryHost {
 		peer: GroupPeerSend,
 		assertCurrent: () => void,
 	): Promise<ReturnType<WorkerAgentControlCoordinator["messageWorkerPeer"]>>;
+}
+
+function directBotPairAllowed(members: ReadonlySet<string>, sender: string, target: string): boolean {
+	return !members.has(sender) && !members.has(target);
+}
+
+function groupMemberIds(teams: readonly { readonly memberAgentIds: readonly string[] }[]): Set<string> {
+	return new Set(teams.flatMap((team) => team.memberAgentIds));
+}
+
+function assertDirectBotPair(store: PersistentBotTeamStore, sender: string, target: string): void {
+	if (!directBotPairAllowed(groupMemberIds(store.listTeams()), sender, target))
+		throw new Error("Group messages require a conversation admitted to that group.");
 }
 
 /** Whether `sender`'s attempt `attemptId` still runs on the session and branch the directory was built on; throws otherwise. */
@@ -191,30 +207,79 @@ export function createBotMessageDirectory(
 	// A leader hands a part of its goal on only while that goal runs and its envelope still allows a nested leader.
 	const ownGoal =
 		senderIsLeader && sourceAlias ? currentDelegationFor(host.leaderDelegations(), sourceAlias) : undefined;
-	const mayLead = ownGoal?.state === "running" && ownGoal.charter.envelope.capabilities.includes("delegate");
+	const activeGoal =
+		ownGoal?.state === "running" && host.senderGoal(sender, attemptId) === ownGoal.objectiveId ? ownGoal : undefined;
+	const mayLead = activeGoal?.charter.envelope.capabilities.includes("delegate") === true;
+	const isCurrentLeaderGoal = () => {
+		if (!activeGoal) return false;
+		const current = currentDelegationFor(host.leaderDelegations(), sourceAlias);
+		const leader = store.getBot(sourceAlias);
+		return (
+			leader?.leader === true &&
+			!leader.retired &&
+			current?.state === "running" &&
+			current.objectiveId === activeGoal.objectiveId &&
+			host.senderGoal(sender, attemptId) === activeGoal.objectiveId
+		);
+	};
+	const assertLeaderGoal = () => {
+		assertCurrent();
+		if (!isCurrentLeaderGoal()) throw new Error("This leader turn no longer belongs to its running goal.");
+	};
+	const assertDirectTarget = (target: string) => {
+		assertLeaderGoal();
+		const alias = normalizeBotOrTeamId(target, "agentId");
+		assertDirectBotPair(store, sourceAlias, alias);
+		return alias;
+	};
 	// A bot a leader made asks that leader for more bots, while the leader still leads.
 	const ownLeader = () => {
 		const creator = senderRecord?.createdBy ? store.getBot(senderRecord.createdBy) : undefined;
-		return creator?.leader === true && creator.retired !== true ? creator.agentId : undefined;
+		if (
+			!creator?.leader ||
+			creator.retired ||
+			currentDelegationFor(host.leaderDelegations(), creator.agentId)?.state !== "running"
+		)
+			return undefined;
+		if (context.teamId) {
+			const team = store.getTeam(context.teamId);
+			return isCurrentTeamMember(team, creator.agentId, context.teamIncarnationId) &&
+				admittedMembers.has(creator.agentId)
+				? creator.agentId
+				: undefined;
+		}
+		return directBotPairAllowed(groupMemberIds(store.listTeams()), sourceAlias, creator.agentId)
+			? creator.agentId
+			: undefined;
 	};
 	return {
 		assertCurrent,
 		ownLeader,
-		...(senderIsLeader && sourceAlias && !context.teamId
+		...(activeGoal && !context.teamId
 			? {
-					askRoot: (question: string, idempotencyKey?: string) =>
-						host.getLeaders().askRoot(sourceAlias, question, idempotencyKey),
-					startOwnedBot: (agentId: string, message: string, invocationId: string) =>
-						host.startOwnedBotAsChild(sender, sourceAlias, agentId, message, invocationId),
+					askRoot: (question: string, idempotencyKey?: string) => {
+						assertLeaderGoal();
+						return host.getLeaders().askRoot(sourceAlias, question, idempotencyKey);
+					},
+					startOwnedBot: (agentId: string, message: string, invocationId: string) => {
+						const alias = assertDirectTarget(agentId);
+						return host.startOwnedBotAsChild(sender, sourceAlias, alias, message, invocationId, () => {
+							assertDirectTarget(alias);
+						});
+					},
 					...(mayLead
 						? {
-								lead: (request: LeadRequest, idempotencyKey?: string) =>
-									host.getLeaders().delegateFrom(sourceAlias, request, idempotencyKey),
+								lead: (request: LeadRequest, idempotencyKey?: string) => {
+									if (request.agentId === undefined) assertLeaderGoal();
+									else assertDirectTarget(request.agentId);
+									return host.getLeaders().delegateFrom(sourceAlias, request, idempotencyKey);
+								},
 							}
 						: {}),
 					sendToSubLeader: async (agentId: string, message: string, idempotencyKey?: string) => {
-						if (!leadsGoalHandedBy(host.leaderDelegations(), sourceAlias, agentId)) return false;
-						await host.getLeaders().update(agentId, message, sourceAlias, idempotencyKey);
+						const alias = assertDirectTarget(agentId);
+						if (!leadsGoalHandedBy(host.leaderDelegations(), sourceAlias, alias)) return false;
+						await host.getLeaders().update(alias, message, sourceAlias, idempotencyKey);
 						return true;
 					},
 				}
@@ -222,11 +287,12 @@ export function createBotMessageDirectory(
 		list: (teamId) => {
 			const group = assertCurrent(teamId);
 			const teams = store.listTeams();
+			const members = groupMemberIds(teams);
+			const mayStartOwned = !group && isCurrentLeaderGoal() && host.canStartOwnedBot(sender);
 			const groups = teams.filter((team) =>
 				group ? team.teamId === group.teamId : team.memberAgentIds.includes(sourceAlias),
 			);
 			const agents = new Map(host.listWorkerAgents().map((agent) => [agent.agentId, agent]));
-			const directSenderInGroup = !group && teams.some((team) => team.memberAgentIds.includes(sourceAlias));
 			const peers = store
 				.listBots({ includeRetired: true })
 				.filter(
@@ -234,7 +300,7 @@ export function createBotMessageDirectory(
 						bot.agentId !== sourceAlias &&
 						(group
 							? group.memberAgentIds.includes(bot.agentId) && admittedMembers.has(bot.agentId)
-							: !directSenderInGroup && !teams.some((team) => team.memberAgentIds.includes(bot.agentId))),
+							: directBotPairAllowed(members, sourceAlias, bot.agentId)),
 				)
 				.map((bot) => {
 					if (!group && !bot.retired && answersInSession(bot))
@@ -247,16 +313,19 @@ export function createBotMessageDirectory(
 					const runtime = host.botBindings.runtime(bot.agentId, context.teamId, context.teamIncarnationId);
 					const agent =
 						group && (bot.remote || !isIsolatedGroupBotRuntimeId(runtime)) ? undefined : agents.get(runtime);
+					const startable = mayStartOwned && bot.remote !== true && bot.createdBy === sourceAlias;
 					return {
 						agentId: bot.agentId,
 						displayName: bot.displayName,
 						state:
-							bot.retired || (!group && agent?.status === "retired")
+							bot.retired || (!group && agent?.status === "retired" && !startable)
 								? "retired"
 								: agent?.status === "retired"
 									? "inactive"
 									: (agent?.activity ?? "inactive"),
-						available: !bot.retired && (group ? !bot.remote : agent !== undefined && agent.status !== "retired"),
+						available:
+							!bot.retired &&
+							(group ? !bot.remote : (agent !== undefined && agent.status !== "retired") || startable),
 						...(bot.leader ? { leader: true as const } : {}),
 					};
 				});
@@ -270,14 +339,9 @@ export function createBotMessageDirectory(
 		resolve: (target, teamId) => {
 			const group = assertCurrent(teamId);
 			const alias = normalizeBotOrTeamId(target, "agentId");
-			if (
-				group
-					? !group.memberAgentIds.includes(alias) || !admittedMembers.has(alias)
-					: store
-							.listTeams()
-							.some((team) => team.memberAgentIds.includes(sourceAlias) || team.memberAgentIds.includes(alias))
-			)
+			if (group && (!group.memberAgentIds.includes(alias) || !admittedMembers.has(alias)))
 				throw new Error("Group messages require a conversation admitted to that group.");
+			if (!group) assertDirectBotPair(store, sourceAlias, alias);
 			const found = store.getBot(alias);
 			const bot = group ? requireLocalGroupBot(alias, found) : found;
 			if (!bot || bot.retired) throw new Error(`Bot ${alias} is missing or retired.`);

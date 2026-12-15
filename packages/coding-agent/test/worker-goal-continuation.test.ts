@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 import { goalWorkerDispatchCompatible } from "../src/core/delegation/goal-worker-ceiling.ts";
 import { WorkerAgentControlCoordinator } from "../src/core/delegation/worker-agent-control-coordinator.ts";
+import { canUseUnscopedWorkerTranscript } from "../src/core/delegation/worker-control-mailbox-admission.ts";
+import type { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
+import { type AgentTurnProjection, agentTurnBasis } from "../src/core/orchestration/agent-turn-basis.ts";
 
 vi.mock("../src/core/delegation/goal-worker-ceiling.ts", () => ({ goalWorkerDispatchCompatible: vi.fn() }));
 
@@ -84,4 +87,42 @@ it("keeps the sender's goal in the replay intent instead of dropping it", () => 
 		idempotencyKey: "key",
 	});
 	expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ delegationObjectiveId: "delegation-a" }));
+});
+
+it("keeps transcript provenance after retention without authorizing a pruned objective", () => {
+	const last = {
+		attemptId: "old",
+		taskId: "past",
+		status: "completed",
+		dispatch: { taskId: "past" },
+		acceptanceCriterionIds: [],
+		objectiveId: "session:parent",
+	};
+	const snapshot = {
+		agents: { worker: { agentId: "worker", prunedTurns: { count: 1, last } } },
+		attempts: {} as Record<string, unknown>,
+		tasks: {} as Record<string, unknown>,
+		objectives: {},
+	};
+	const getAgentTurnBasis = (id: string) => agentTurnBasis(snapshot as unknown as AgentTurnProjection, id);
+	const options = { getLifecycle: () => ({ getAgentTurnBasis }) as WorkerLifecycle };
+	const allowed = () => canUseUnscopedWorkerTranscript(options, "worker");
+	expect(getAgentTurnBasis("worker")?.objectiveId).toBeUndefined();
+	expect(allowed()).toBe(true);
+	last.objectiveId = "delegation-pruned";
+	expect(getAgentTurnBasis("worker")?.objectiveId).toBeUndefined();
+	expect(allowed()).toBe(false);
+	last.objectiveId = "session:parent";
+	snapshot.attempts.latest = {
+		taskId: "current",
+		attemptId: "latest",
+		agentId: "worker",
+		dispatch: { taskId: "current" },
+	};
+	expect(allowed(), "a live turn with a missing task must not borrow the old identity").toBe(false);
+	snapshot.tasks.current = { task: { objectiveId: "delegation-current" } };
+	expect(allowed()).toBe(false);
+	snapshot.tasks.current = { task: { objectiveId: "session:parent" } };
+	expect(allowed()).toBe(true);
+	expect(canUseUnscopedWorkerTranscript(options, "unknown")).toBe(false);
 });

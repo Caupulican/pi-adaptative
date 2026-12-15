@@ -13,7 +13,6 @@ import {
 	type ExecutorJobRecord,
 	inDir,
 	JobStore,
-	outDir,
 	type PlacerJobRecord,
 } from "../../../../src/core/remote/job-store.ts";
 import { JobTransport } from "../../../../src/core/remote/job-transport.ts";
@@ -52,6 +51,7 @@ import {
 	enqueueJoinerJob,
 	HUB_MACHINE_NAME,
 	HUB_ROOT_TRACK,
+	hasAppliedUsage,
 	INTAKE_JUDGMENTS,
 	JOINER_CHANNEL_TRACK,
 	JOINER_MACHINE_NAME,
@@ -68,6 +68,7 @@ import {
 	reportStep,
 	SERVICE_DOC_CONTENT,
 	SERVICE_DOC_REL_PATH,
+	waitForPlacerJob,
 	whenLaneRecords,
 	whenMachine,
 	writeRemoteSettings,
@@ -95,35 +96,6 @@ async function waitForExecutorJob(
 				});
 				watch.start();
 				const raced = store.in.list().find(predicate);
-				if (raced) resolve(raced);
-			}),
-		);
-	} finally {
-		watch?.stop();
-	}
-}
-
-async function waitForPlacerJob(
-	trace: HarnessWorld["trace"],
-	label: string,
-	agentDir: string,
-	predicate: (record: PlacerJobRecord) => boolean,
-): Promise<PlacerJobRecord> {
-	const store = new JobStore(agentDir);
-	const initial = store.out.list().find(predicate);
-	if (initial) return initial;
-	let watch: DirectoryWatch | undefined;
-	try {
-		return await withDeadline(
-			trace,
-			label,
-			new Promise<PlacerJobRecord>((resolve) => {
-				watch = new DirectoryWatch([outDir(agentDir)], () => {
-					const matched = store.out.list().find(predicate);
-					if (matched) resolve(matched);
-				});
-				watch.start();
-				const raced = store.out.list().find(predicate);
 				if (raced) resolve(raced);
 			}),
 		);
@@ -626,10 +598,7 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 			trace,
 			"J10 leg 2: direct job's final usage is applied",
 			agentDirHub,
-			(record) =>
-				record.jobId === directPlacerRecord?.jobId &&
-				(record.outcome?.usage !== undefined ||
-					(record.finalInvoice !== undefined && record.invoiceAppliedAt !== undefined)),
+			(record) => record.jobId === directPlacerRecord?.jobId && hasAppliedUsage(record),
 		);
 		const directUsage = billedDirect.outcome?.usage ?? billedDirect.finalInvoice;
 		expect(directUsage?.totalTokens, "the executor reports the placed job's usage").toBeGreaterThan(0);

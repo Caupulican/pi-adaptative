@@ -21,10 +21,8 @@ type GoalContinuationOptions = Pick<WorkerAgentControlCoordinatorOptions, "getLi
 
 /** An unscoped transcript fallback is safe only when the worker's durable basis is also unscoped. */
 export function canUseUnscopedWorkerTranscript(options: GoalContinuationOptions, agentId: string): boolean {
-	const lifecycle = options.getLifecycle();
-	const dispatch = lifecycle.getAgentTurnDispatch(agentId);
-	const objective = dispatch && lifecycle.getTaskRuntimeSnapshot().tasks[dispatch.taskId]?.task.objectiveId;
-	return objective !== undefined && !isLeaderDelegationObjectiveId(objective);
+	const source = options.getLifecycle().getAgentTurnBasis(agentId)?.sourceObjectiveId;
+	return !!source && !isLeaderDelegationObjectiveId(source);
 }
 
 export function goalWorkerContinuationAllowed(

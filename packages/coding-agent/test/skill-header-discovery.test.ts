@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { getBundledSkillsDir } from "../src/config.ts";
+import { getBundledExtensionsDir, getBundledSkillsDir } from "../src/config.ts";
 import { applyContextGc } from "../src/core/context-gc.ts";
 import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
 import {
@@ -114,6 +114,23 @@ it("discovers team formation in English and Portuguese without routing ordinary 
 		candidates: [{ name: "design-bot-team" }],
 	});
 	expect(evaluate).not.toHaveBeenCalled();
+});
+
+it("separates local pi-chat peers from bot groups and task workers across turns", async () => {
+	const core = loadSkillsFromDir({ dir: getBundledSkillsDir(), source: "user" });
+	const chat = loadSkillsFromDir({ dir: join(getBundledExtensionsDir(), "pi-chat", "skills"), source: "user" });
+	expect(chat.diagnostics).toEqual([]);
+	const skills = [...core.skills, ...chat.skills];
+	const vault = new SkillVaultController({ getSkills: () => skills });
+	const suggestions = async (query: string) =>
+		(await vault.discoverForTurnPrompt(query)).headers.map(({ name }) => name);
+	expect(await suggestions("List my pi-chat peers")).toEqual(["pi-chat"]);
+	expect(await suggestions("Build my first full team of AI agents")).toEqual(["design-bot-team"]);
+	expect(await suggestions("Ask the support team about today's queue")).toEqual([]);
+	expect(await suggestions("Check the worker mailbox for replies")).toEqual([]);
+	expect(await suggestions("Liste os pares do pi-chat")).toEqual(["pi-chat"]);
+	expect(await vault.createWorkerDiscovery().discoverTopK("list pi-chat peers")).toEqual([]);
+	expect(vault.read("pi-chat", "model", true).ok).toBe(false);
 });
 
 it("arbitrates literal opt-in triggers while leaving unconfigured skills and explicit search available", async () => {

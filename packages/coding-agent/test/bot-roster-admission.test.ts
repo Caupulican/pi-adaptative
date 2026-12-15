@@ -8,6 +8,7 @@ import { BotOperatorDispatch } from "../src/core/delegation/bot-operator-dispatc
 import { isIsolatedGroupBotRuntimeId } from "../src/core/delegation/bot-runtime-id.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { workerAgentMessageId } from "../src/core/delegation/worker-agent-control.ts";
+import { routineBotMessageOrigin } from "../src/core/routines/routine-parent-input.ts";
 
 it("rechecks membership under the store lock and keeps existing retired and linked members", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-team-admission-"));
@@ -249,6 +250,84 @@ it("replays a keyed group start with its admitted room snapshot and rejects mism
 		const replay = await dispatcher().sendOperatorMessageToTeam("room", "Original question", undefined, "key");
 		expect(replay.deliveries[0]?.outcome).toBe("started");
 		expect(starts[1]!.instructions).toBe(originalInstructions);
+	} finally {
+		store.dispose();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it.each(["worker", "session"])("rejects an edited bot schedule at final %s admission", async (route) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-bot-run-admission-"));
+	const store = new PersistentBotTeamStore(dir);
+	try {
+		store.upsertBot({ agentId: "member" });
+		const input = {
+			routineId: "check",
+			target: { kind: "bot" as const, agentId: "member" },
+			prompt: "Check the queue",
+			schedule: { kind: "interval" as const, intervalMs: 60_000 },
+			receiptOrigin: { sessionId: "root", leafId: "owner" },
+			botProjectCwd: dir,
+			nowMs: 1_000,
+		};
+		const saved = store.upsertRoutine(input);
+		const run = store.claimManualRoutineOccurrence({
+			routineId: saved.routineId,
+			expectedRevision: saved.revision,
+			parentSessionId: "root",
+			receiptOrigin: input.receiptOrigin,
+			commandId: "manual",
+			owner: "root",
+			nowMs: 2_000,
+			leaseMs: 120_000,
+		});
+		store.markRoutineDispatching({
+			occurrenceId: run.occurrenceId,
+			claimToken: run.claim!.token,
+			dispatchKey: "routine:" + run.occurrenceId,
+			nowMs: 2_000,
+		});
+		const guard = () => store.assertRoutineMessageDispatch(run, 2_001);
+		guard();
+		expect(() =>
+			store.assertRoutineMessageDispatch({ ...run, target: { kind: "bot", agentId: "other" } }, 2_001),
+		).toThrow();
+		expect(() => store.assertRoutineMessageDispatch(run, 122_000)).toThrow();
+		const accept = vi.fn();
+		const prepare = async (admit: () => void) => {
+			await Promise.resolve();
+			store.upsertRoutine({ ...input, expectedRevision: saved.revision, prompt: "Changed", nowMs: 2_001 });
+			admit();
+			accept();
+		};
+		const manager = { getSessionId: () => "root", captureBranchContext: () => () => {} };
+		const dispatch = new BotOperatorDispatch(
+			{
+				getSessionManager: () => manager,
+				isDisposed: () => false,
+				getSettingsManager: () => ({ getWorkerModelPinPolicy: () => ({ status: "absent" }) }),
+			} as never,
+			{ runtime: () => "member", bind: vi.fn() } as never,
+			{
+				getBotTeamStore: () => store,
+				invalidateBotViews: vi.fn(),
+				listWorkerAgents: () => [],
+				getLaneRecords: () => [],
+				botSessions: {
+					runsAsSession: () => route === "session",
+					noteHistoryRun: vi.fn(),
+					deliver: (_id: string, _message: string, options: { beforeAccept: () => void }) =>
+						prepare(options.beforeAccept),
+				},
+				startWorkerDelegation: (request: { assertReceiptAdmission: () => void }) =>
+					prepare(request.assertReceiptAdmission),
+			} as never,
+		);
+		const fromRoutine = routineBotMessageOrigin(run, input.prompt);
+		await expect(dispatch.sendOperatorMessageToBot("member", input.prompt, { fromRoutine }, guard)).rejects.toThrow(
+			/dispatch claim changed/,
+		);
+		expect(accept).not.toHaveBeenCalled();
 	} finally {
 		store.dispose();
 		rmSync(dir, { recursive: true, force: true });

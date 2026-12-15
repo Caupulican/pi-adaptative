@@ -140,7 +140,7 @@ import {
 	workerLaneByAgentId,
 } from "./persistent-bot-view-state.ts";
 import {
-	assertTeamRoutineDispatch,
+	assertRoutineMessageDispatch,
 	claimDueRoutineOccurrences,
 	clearRoutineAwayRefusals,
 	decideAwayEventRoutines,
@@ -1342,9 +1342,9 @@ export class PersistentBotTeamStore {
 		return listedRoutineOccurrences(this.routineOccurrences.values(), filter);
 	}
 
-	assertTeamRoutineDispatch(occurrence: RoutineOccurrence, nowMs: number): void {
+	assertRoutineMessageDispatch(occurrence: RoutineOccurrence, nowMs: number): void {
 		this.reload(true);
-		assertTeamRoutineDispatch(this.routineState, occurrence, nowMs);
+		assertRoutineMessageDispatch(this.routineState, occurrence, nowMs);
 	}
 
 	botScheduleStatus(routine: RoutineDefinitionView) {

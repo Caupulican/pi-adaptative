@@ -62,7 +62,10 @@ async function verifyStaleRecoveryDuringPreflight(world: HarnessWorld): Promise<
 			{ deliverAs: "nextTurn" },
 		);
 		const before = world.provider.requests.length;
-		world.systemOne.enterPhase(label, NEUTRAL_TURN);
+		const beforeJudgments = world.systemOne.decoded.length;
+		expect(session.getGoalStateSnapshot(), `${label}: the auxiliary session has no active goal`).toBeUndefined();
+		// This is a direct prompt-admission fence, not a goal continuation that evaluates route or stage judgments.
+		world.systemOne.enterPhase(label, {});
 		stale = session.prompt("Continue active goal.", {
 			internalContextType: "goal_continuation_trigger",
 			autoContinueGoal: false,
@@ -82,13 +85,20 @@ async function verifyStaleRecoveryDuringPreflight(world: HarnessWorld): Promise<
 		expect(admitted).toBe(false);
 		expect(world.provider.requests).toHaveLength(before);
 
-		world.systemOne.enterPhase(`${label}-next`, FIRST_TURN);
+		world.systemOne.enterPhase(`${label}-next`, {});
 		world.provider.enqueue("root", text(`${label}-next`, "The next turn received its context."));
 		await withDeadline(world.trace, `${label}: next turn`, session.prompt("Continue with the retained context."));
 		await withDeadline(world.trace, `${label}: foreground idle`, session.waitForForegroundIdle());
 		const request = world.provider.requests[before];
 		expect(request).toBeDefined();
 		expect(JSON.stringify(request?.context.messages).split(pending).length - 1).toBe(1);
+		expect(session.getGoalStateSnapshot(), `${label}: the control remains outside a goal`).toBeUndefined();
+		expect(
+			world.systemOne.decoded
+				.slice(beforeJudgments)
+				.filter(({ phase }) => phase === label || phase === `${label}-next`),
+			`${label}: neither direct prompt requests goal judgments`,
+		).toEqual([]);
 	} finally {
 		release.release();
 		if (stale) await stale.catch(() => {});

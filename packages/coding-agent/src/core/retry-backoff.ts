@@ -4,7 +4,7 @@ import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
 /** The first retry waits this long; each further failure doubles the wait. */
 const RETRY_BASE_MS = 1_000;
 /** No retry waits longer than this. */
-const RETRY_MAX_MS = 60_000;
+export const RETRY_MAX_MS = 60_000;
 
 /** The wait after `failures` failures in a row: one second doubling to at most one minute. */
 export function retryDelayMs(failures: number): number {

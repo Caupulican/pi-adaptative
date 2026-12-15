@@ -19,16 +19,20 @@ export async function submitBotPrompt(
 	origin: TurnOriginRecord | undefined,
 	preflightResult: NonNullable<PromptOptions["preflightResult"]>,
 	expiresAt?: number,
+	beforeAccept?: () => void,
 ): Promise<void> {
 	// Older hosts queued room posts as mail. They have no isolated room worker to resume here.
 	if (origin?.from?.startsWith("group:")) throw new BotOwnerError((t) => t.botTeam.groupMailMoved);
 	// A guarded prompt must own its turn. Streaming would lose the deadline in the session queue.
 	const beforePromptStart = () => {
-		const store = ports.store();
-		store.reload();
-		const reason = namedBotSessionRefusal(store.getBot(entry.agentId));
-		if (reason) throw new Error(reason);
-		if (expiresAt !== undefined) requireOpenBotWindow(expiresAt, ports.timers().port("bot-sessions").now());
+		if (expiresAt !== undefined) {
+			const store = ports.store();
+			store.reload();
+			const reason = namedBotSessionRefusal(store.getBot(entry.agentId));
+			if (reason) throw new Error(reason);
+			requireOpenBotWindow(expiresAt, ports.timers().port("bot-sessions").now());
+		}
+		beforeAccept?.();
 		preflightResult(true);
 		return true;
 	};
@@ -36,7 +40,7 @@ export async function submitBotPrompt(
 		entry.session.prompt(text, {
 			expandPromptTemplates: false,
 			processSlashCommands: false,
-			...(expiresAt === undefined
+			...(expiresAt === undefined && !beforeAccept
 				? { streamingBehavior: queued ? ("followUp" as const) : ("steer" as const), preflightResult }
 				: { beforePromptStart }),
 			...(origin ? { source: "extension" as const, origin: recordedMessageOrigin(origin) } : {}),

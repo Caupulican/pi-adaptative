@@ -50,7 +50,7 @@ const HELPER_ASK = "Can I have a bot that reads time zones?";
 /** What the owner writes the leader before its bot calls: it keeps the leader's runtime live for the bot's message. */
 const LEADER_AWAKE = "Stay with your bot's questions.";
 /** What the bot_message tool tells a bot that is not a leader about new bots: the exact sentence, naming its leader. */
-const ASK_YOUR_LEADER = `You cannot create bots: for a new one, ask your leader ${LEADER} with bot_message.`;
+const ASK_YOUR_LEADER = `You cannot create bots. Ask your leader ${LEADER} for a new one with bot_message.`;
 
 const WAITING = "Waiting.";
 /** What the leader answers its bot's question with; the root reads it in the handoff of that turn. */
@@ -537,8 +537,8 @@ async function runLeg(world: HarnessWorld, session: AgentSession, manager: Sessi
 	await withDeadline(trace, "J7 leg 4: the root is idle", session.waitForForegroundIdle());
 	assertSeen(
 		{ actions: seen.helperActions, toldToAskLeader: seen.helperToldToAskLeader, helperId: seen.helperId },
-		"a bot that is not a leader is offered no bot creation, and its tool names the leader it asks for one",
-		{ actions: ["list", "send", "reply", "ask_root"], toldToAskLeader: true, helperId: HELPER },
+		"a helper sees only peer actions, and its tool names the leader it asks for another bot",
+		{ actions: ["list", "send", "reply"], toldToAskLeader: true, helperId: HELPER },
 	);
 	expect(
 		seen.helperSent,

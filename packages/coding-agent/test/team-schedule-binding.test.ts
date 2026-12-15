@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { captureTeamScheduleTarget } from "../src/core/delegation/bot-group-room.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
-import type { RoutineOccurrence } from "../src/core/routines/routine-contract.ts";
+import { parseRoutineOccurrence, type RoutineOccurrence } from "../src/core/routines/routine-contract.ts";
 import { RoutineRuntimeAssembly } from "../src/core/routines/routine-runtime-assembly.ts";
 
 it("pins team schedules and admits claims only against the saved revision", () => {
@@ -36,10 +36,25 @@ it("pins team schedules and admits claims only against the saved revision", () =
 			store.claimDueRoutineOccurrences({ ...claim, teamScheduleRevisions: new Map([["check", saved.revision + 1]]) })
 				.claimed,
 		).toHaveLength(0);
+		const claims = store.claimDueRoutineOccurrences({
+			...claim,
+			teamScheduleRevisions: new Map([["check", saved.revision]]),
+		}).claimed;
+		expect(claims).toHaveLength(1);
+		const claimed = claims[0]!;
+		expect(claimed?.definition).toMatchObject({ target: input.target, teamProjectCwd: dir });
+		expect(parseRoutineOccurrence(claimed)).toBeDefined();
 		expect(
-			store.claimDueRoutineOccurrences({ ...claim, teamScheduleRevisions: new Map([["check", saved.revision]]) })
-				.claimed,
-		).toHaveLength(1);
+			parseRoutineOccurrence({
+				...claimed,
+				definition: { ...claimed!.definition, teamProjectCwd: undefined },
+			}),
+		).toBeUndefined();
+		store.reload(true);
+		expect(store.listRoutineOccurrences({ routineId: "check" })[0]?.definition).toMatchObject({
+			target: input.target,
+			teamProjectCwd: dir,
+		});
 		store.deleteTeam("room");
 		store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
 		expect(() => store.upsertRoutine(input)).toThrow(/removed or replaced/u);
@@ -86,6 +101,8 @@ it("dispatches a paused team's manual claim and reports partial member delivery"
 			nowMs: 61_000,
 			leaseMs: 120_000,
 		});
+		expect(run.definition).toMatchObject({ target: input.target, teamProjectCwd: dir });
+		expect(parseRoutineOccurrence(run)).toBeDefined();
 		store.markRoutineDispatching({
 			occurrenceId: run.occurrenceId,
 			claimToken: run.claim!.token,
@@ -129,12 +146,12 @@ it("dispatches a paused team's manual claim and reports partial member delivery"
 		expect(result.summary).toContain("one: started");
 		expect(result.summary).toContain("two: failed (offline)");
 		expect(send).toHaveBeenCalledOnce();
-		expect(() => store.assertTeamRoutineDispatch(run, 181_000)).toThrow();
+		expect(() => store.assertRoutineMessageDispatch(run, 181_000)).toThrow();
 		const fakeScheduled = { ...run, trigger: { kind: "schedule" as const, scheduledAt: 61_000, missedCount: 0 } };
 		// The authoritative stored trigger, not the caller's copy, decides paused eligibility.
-		expect(() => store.assertTeamRoutineDispatch(fakeScheduled, 61_001)).not.toThrow();
+		expect(() => store.assertRoutineMessageDispatch(fakeScheduled, 61_001)).not.toThrow();
 		const enabled = store.upsertRoutine({ ...input, enabled: true, expectedRevision: saved.revision });
-		expect(() => store.assertTeamRoutineDispatch(run, 61_001)).toThrow();
+		expect(() => store.assertRoutineMessageDispatch(run, 61_001)).toThrow();
 		expect(enabled.enabled).toBe(true);
 		const scheduled = store.upsertRoutine({ ...input, routineId: "scheduled", enabled: true });
 		const due = store.claimDueRoutineOccurrences({
@@ -153,7 +170,7 @@ it("dispatches a paused team's manual claim and reports partial member delivery"
 			nowMs: 61_000,
 		});
 		store.upsertRoutine({ ...input, routineId: "scheduled", expectedRevision: scheduled.revision });
-		expect(() => store.assertTeamRoutineDispatch(due, 61_001)).toThrow();
+		expect(() => store.assertRoutineMessageDispatch(due, 61_001)).toThrow();
 	} finally {
 		store.dispose();
 		rmSync(dir, { recursive: true, force: true });

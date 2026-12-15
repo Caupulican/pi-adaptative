@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Bundled-skill check, run over every packages/coding-agent/src/bundled-resources/skills/*\/SKILL.md:
+ * Check core and extension-provided skills shipped in the bundled resources tree.
  *
  *   1. The skill validator (skill-creator/scripts/validate-skill.mjs) passes for each skill directory.
  *      Every bundled skill declares triggers. Literal trigger phrases have one owner in the bundle.
  *   2. Every backticked tool name that a skill tells the agent to call (`call `x``, `invoke `x``, or
  *      `` `x` tool ``) outside fenced code blocks exists in the harness tool registry. The registry is
  *      read statically from the source: every exported *TOOL_NAME / *TOOL_NAMES constant, the default
- *      active tool list, and the core tool-definition name set.
+ *      active tool list, and literal registrations of extension tools.
  *   3. Numeric claims that mirror a code constant match it. Today: the fan-out limits for `delegate`
  *      slices and race, read from core/delegation/worker-fanout-header.ts. A claim such as "slices 2-8"
  *      or "race up to 4" fails when the constant says otherwise.
@@ -18,14 +18,14 @@ import { validateSkill } from "../packages/coding-agent/src/bundled-resources/sk
 import { parseSkillTriggers, triggerWords } from "../packages/coding-agent/src/core/skill-triggers.ts";
 import { parseFrontmatter } from "../packages/coding-agent/src/utils/frontmatter.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, globSync, readdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { repoRoot as root } from "./lib/cli-flags.mjs";
 import { readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 
-const skillsRoot = join(root, "packages/coding-agent/src/bundled-resources/skills");
-const promptsRoot = join(root, "packages/coding-agent/src/bundled-resources/prompts");
 const sourceRoot = join(root, "packages/coding-agent/src");
+const bundle = join(sourceRoot, "bundled-resources");
+const promptsRoot = join(bundle, "prompts");
 const fanoutHeader = join(sourceRoot, "core/delegation/worker-fanout-header.ts");
 const literal = /"([a-z][a-z0-9_]*)"/g;
 
@@ -35,6 +35,7 @@ function toolRegistry() {
 	const declaration = /export const [A-Za-z0-9_]*(?:TOOL_NAME|TOOL_NAMES|ToolName|ToolNames)\b[^=]*=\s*([\s\S]*?)(?:;\n|\n\n)/g;
 	for (const path of walkTypeScriptFiles(sourceRoot)) {
 		const text = readText(path);
+		for (const match of text.matchAll(/\.registerTool\(\s*\{\s*name:\s*"([a-z][a-z0-9_]*)"/g)) names.add(match[1]);
 		for (const match of text.matchAll(declaration)) {
 			for (const name of match[1].matchAll(literal)) names.add(name[1]);
 		}
@@ -96,9 +97,8 @@ const seenNames = new Map();
 const seenDescriptions = new Map();
 const seenTriggers = new Map();
 
-const skillDirectories = readdirSync(skillsRoot)
-	.map((name) => join(skillsRoot, name))
-	.filter((path) => statSync(path).isDirectory() && existsSync(join(path, "SKILL.md")))
+const skillDirectories = globSync(["skills/*/SKILL.md", "extensions/*/skills/*/SKILL.md"], { cwd: bundle })
+	.map((path) => join(bundle, dirname(path)))
 	.sort();
 
 for (const directory of skillDirectories) {

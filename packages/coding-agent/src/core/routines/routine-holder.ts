@@ -3,13 +3,13 @@
  * monitor samples, and what its watch slots count. The store reads routines by holder, so a runtime never sees another
  * session's routines and ownership is a property of the read, not of each caller's filter.
  *
- * A root session ("session") holds the routines that target it and the bot and team routines. Team dispatch also requires
+ * A root session ("session") holds the routines that target it and the bot and team routines. A pinned bot or team run requires
  * the captured project to match the root. A bot's own session ("own-watches") holds only the watches it armed: its
  * runtime samples them and wakes it, and no root runtime ever does. Interval, calendar and event routines of a bot
  * session are not held by anyone.
  */
 import type { RoutineDefinitionView } from "./routine-contract.ts";
-import { routineParentId } from "./routine-save-origin.ts";
+import { isSessionPromptSchedule, routineParentId } from "./routine-save-origin.ts";
 import { isWatchSchedule, liveWatches } from "./routine-watch-arming.ts";
 
 export type RoutineScope = "session" | "own-watches";
@@ -19,17 +19,51 @@ export interface RoutineHolder {
 	readonly scope: RoutineScope;
 }
 
-/** Team schedules can only be claimed by an open root in the captured project. */
-export function servesTeamRoutine(
-	routine: Pick<RoutineDefinitionView, "target" | "teamProjectCwd">,
+/** A named project-bound manual claim must use the revision the caller just read. */
+export function manualRoutineRevision(
+	routine: RoutineDefinitionView | undefined,
+	requested: number | undefined,
+): number | undefined {
+	return routine && (routine.target.kind === "team" || routine.botProjectCwd)
+		? (requested ?? routine.revision)
+		: requested;
+}
+
+/** Team runs require a bound room. Older unpinned bot schedules keep their original session scope. */
+export function servesRoutineProject(
+	routine: Pick<RoutineDefinitionView, "target" | "botProjectCwd" | "teamProjectCwd">,
 	servesProject: ((cwd: string) => boolean) | undefined,
 ): boolean {
-	return (
-		routine.target.kind === "team" &&
-		!!routine.target.teamIncarnationId &&
-		!!routine.teamProjectCwd &&
-		servesProject?.(routine.teamProjectCwd) === true
-	);
+	if (routine.target.kind === "team")
+		return (
+			!!routine.target.teamIncarnationId &&
+			!!routine.teamProjectCwd &&
+			servesProject?.(routine.teamProjectCwd) === true
+		);
+	return !routine.botProjectCwd || servesProject?.(routine.botProjectCwd) === true;
+}
+
+/** Whether this host may claim a routine under its session, project, and dispatch scope. */
+export function canClaimRoutine(
+	routine: Pick<RoutineDefinitionView, "schedule" | "target" | "teamProjectCwd" | "botProjectCwd">,
+	host: {
+		readonly away?: unknown;
+		readonly scope: RoutineScope;
+		readonly parentSessionId: string;
+		servesProject?(cwd: string): boolean;
+		canDispatch(): boolean;
+	},
+	sessionOpenedAt: number | undefined,
+): boolean {
+	if (!servesRoutineProject(routine, host.servesProject)) return false;
+	if (routine.target.kind === "team") return !host.away && host.scope === "session" && host.canDispatch();
+	return isSessionPromptSchedule(routine.schedule)
+		? sessionOpenedAt !== undefined &&
+				!host.away &&
+				host.scope === "session" &&
+				routine.target.kind === "session" &&
+				routine.target.parentSessionId === host.parentSessionId
+		: host.canDispatch();
 }
 
 /** Whether `holder`'s runtime holds `routine` (see the module comment). */

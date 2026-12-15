@@ -301,7 +301,7 @@ describe("worker lane lookup from a nested workspace", () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-worker-lane-lookup-"));
 		try {
 			const hub = join(temp, "hub");
-			const laneRoot = join(temp, "lanes", "lane-a");
+			const laneRoot = join(temp, "lanes", "repo", "lane-a");
 			const nested = join(laneRoot, "src");
 			const common = join(hub, ".git");
 			mkdirSync(nested, { recursive: true });

@@ -5,17 +5,20 @@ import { leadRequestFrom } from "../../../../src/core/delegation/leader-delegati
 import type { DelegationRecord } from "../../../../src/core/delegation/leader-delegation-ledger.ts";
 import type { RemoteHubController } from "../../../../src/core/remote/hub-controller.ts";
 import { JobStore } from "../../../../src/core/remote/job-store.ts";
+import { RETRY_MAX_MS } from "../../../../src/core/retry-backoff.ts";
 import { calls, createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { acceptedJson, loadBotToolStep, offeredTools, refusedResult } from "./journey-7-shared.ts";
 import {
 	batchResultById,
 	enqueueHubRoot,
+	hasAppliedUsage,
 	INTAKE_JUDGMENTS,
 	isJoinerPlacedJob,
 	JOINER_MACHINE_NAME,
 	JOINER_OWNER_SECRET_MEMORY,
 	reportStep,
+	waitForPlacerJob,
 } from "./journey-10-shared.ts";
 import { currentRequestCarries } from "./shared.ts";
 
@@ -69,6 +72,32 @@ async function whenDelegation(
 	}
 }
 
+/** The helper's report may arrive before its bill. Drive only the admitted retry after billing.
+ * The five-minute goal deadline is longer than every retry and remains on the virtual clock.
+ */
+async function waitForLinkedQuestion(world: HarnessWorld, question: Promise<void>): Promise<void> {
+	const controller = new AbortController();
+	const afterRetry = async () => {
+		for (;;) {
+			const retry = world.timers.armedSnapshot("leaders").find(({ delayMs }) => delayMs <= RETRY_MAX_MS);
+			if (retry) {
+				expect(world.timers.advance("leaders", retry.remainingMs), "one pending continuation retry").toBe(1);
+				return question;
+			}
+			await world.timers.nextArmed("leaders", controller.signal);
+		}
+	};
+	try {
+		await withDeadline(
+			world.trace,
+			"linked leader's question reaches the hub",
+			Promise.race([question, afterRetry()]),
+		);
+	} finally {
+		controller.abort();
+	}
+}
+
 export async function linkedLeaderGoal(
 	world: HarnessWorld,
 	root: AgentSession,
@@ -83,7 +112,9 @@ export async function linkedLeaderGoal(
 	const outcomeSeen = createBarrier();
 	const rootRequests = () => world.provider.requests.filter((request) => request.model.id === "root").length;
 	const rootRequestsBefore = rootRequests();
-	const placedBefore = new JobStore(root.backgroundLanes.getBotTeamStore().getAgentDir()).out.list().length;
+	const agentDir = root.backgroundLanes.getBotTeamStore().getAgentDir();
+	const store = new JobStore(agentDir);
+	const placedBefore = store.out.list().length;
 	root.upsertPersistentBot({ agentId: JOINER_MACHINE_NAME, leader: true });
 	expect(hub.jobs?.machines.byName(JOINER_MACHINE_NAME)?.machineId).toBe(machineId);
 
@@ -225,7 +256,23 @@ export async function linkedLeaderGoal(
 		await withDeadline(world.trace, "linked leader's helper started", helperStarted.promise);
 		expect(rootRequests(), "leader dispatch and helper work stay silent in the foreground").toBe(rootRequestsBefore);
 		releaseHelper.release();
-		await withDeadline(world.trace, "linked leader's question reaches the hub", questionSeen.promise);
+		const billedHelper = await waitForPlacerJob(
+			world.trace,
+			"linked helper's usage is applied on the hub",
+			agentDir,
+			(job) =>
+				job.offer.leader?.objectiveId === record.objectiveId &&
+				job.offer.leader.role === "helper" &&
+				hasAppliedUsage(job),
+		);
+		expect(billedHelper.outcome?.status).toBe("succeeded");
+		expect((billedHelper.outcome?.usage ?? billedHelper.finalInvoice)?.totalTokens).toBeGreaterThan(0);
+		expect(
+			root.backgroundLanes.getTaskRuntimeSnapshot()?.attempts[billedHelper.attemptId!]?.usageAccounting?.total
+				.meteredCostUsd,
+			"the hub recorded the helper's actual zero charge before releasing its budget",
+		).toBe(0);
+		await waitForLinkedQuestion(world, questionSeen.promise);
 		await whenDelegation(
 			world,
 			root,
@@ -259,7 +306,7 @@ export async function linkedLeaderGoal(
 			"question, tool load, refusal, owner answer, receipt and final result",
 		).toBe(6);
 
-		const jobs = new JobStore(root.backgroundLanes.getBotTeamStore().getAgentDir()).out.list();
+		const jobs = store.out.list();
 		expect(jobs.length - placedBefore, "one initial leader, one helper, question and answer continuations").toBe(4);
 		const turns = jobs.filter((job) => job.offer.leader?.objectiveId === record.objectiveId);
 		expect(turns.map((job) => job.offer.leader!.role).sort()).toEqual(["helper", "leader", "leader", "leader"]);
@@ -270,7 +317,16 @@ export async function linkedLeaderGoal(
 			expect(turn.offer.leader?.budgetUsd).toBeGreaterThan(0);
 			expect(turn.offer.leader?.budgetUsd).toBeLessThanOrEqual(1);
 			expect(turn.outcome?.status).toBe("succeeded");
-			expect(turn.outcome?.usage?.totalTokens, "each turn reports actual provider usage").toBeGreaterThan(0);
+			const billed = await waitForPlacerJob(
+				world.trace,
+				"linked turn reports actual usage",
+				agentDir,
+				(job) => job.jobId === turn.jobId && hasAppliedUsage(job),
+			);
+			expect(
+				(billed.outcome?.usage ?? billed.finalInvoice)?.totalTokens,
+				"each turn reports actual provider usage",
+			).toBeGreaterThan(0);
 			const attempt = snapshot.attempts[turn.attemptId!];
 			expect(attempt?.agentId, "linked jobs never acquire a native bot identity").toBeUndefined();
 			expect(attempt?.dispatch.turnOrigin?.thirdParty).toBe(true);

@@ -4,14 +4,20 @@ import { BotGroupWorkerIsolation } from "../src/core/delegation/bot-group-worker
 import { createBotMessageBroker, createBotMessageDirectory } from "../src/core/delegation/bot-message-directory.ts";
 import { assertBotId } from "../src/core/delegation/bot-runtime-bindings.ts";
 import { isolatedGroupBotRuntimeId } from "../src/core/delegation/bot-runtime-id.ts";
+import { leadRequestFrom } from "../src/core/delegation/leader-delegation.ts";
 import { sessionRootAddress } from "../src/core/delegation/session-root-mailbox.ts";
+import { createBotMessageToolDefinition } from "../src/core/tools/bot-message.ts";
 
 const aliceRuntime = `group-v2-${"a".repeat(32)}`;
 const bobRuntime = `group-v2-${"b".repeat(32)}`;
 
 function directory(group: boolean, bobActive = true) {
 	const team = { teamId: "room", name: "Room", incarnationId: "one", memberAgentIds: ["alice", "bob"] };
-	const bots = ["alice", "bob", "carol"].map((agentId) => ({ agentId, displayName: agentId }));
+	const bots: Array<{ agentId: string; displayName: string; leader?: boolean; createdBy?: string }> = [
+		"alice",
+		"bob",
+		"carol",
+	].map((agentId) => ({ agentId, displayName: agentId }));
 	const sender = group ? aliceRuntime : "direct-alice";
 	const manager = { getSessionId: () => "root", captureBranchContext: () => () => {} };
 	const store = {
@@ -38,6 +44,30 @@ function directory(group: boolean, bobActive = true) {
 				teamId ? (id === "alice" ? aliceRuntime : bobRuntime) : `direct-${id}`,
 		},
 		botSessions: { runsAsSession: () => true, stateOf: () => "running" },
+		leaderDelegations: vi.fn(
+			() =>
+				[] as Array<{
+					objectiveId: string;
+					state: string;
+					charter: { leader: string; envelope: { capabilities: string[] } };
+				}>,
+		),
+		senderGoal: vi.fn((): string | undefined => undefined),
+		canStartOwnedBot: vi.fn(() => true),
+		getLeaders: vi.fn(() => ({ askRoot: vi.fn(), update: vi.fn(), delegateFrom: vi.fn() })),
+		startOwnedBotAsChild: vi.fn(
+			async (
+				_sender: string,
+				_leader: string,
+				_target: string,
+				_message: string,
+				_call: string,
+				assertCurrent: () => void,
+			) => {
+				assertCurrent();
+				return { handled: true, accepted: true };
+			},
+		),
 		listWorkerAgents: () => [
 			{ agentId: sender, attemptId: "attempt", dispatch: "running", status: "registered" },
 			...(bobActive ? [{ agentId: bobRuntime, dispatch: "running", status: "registered", activity: "active" }] : []),
@@ -56,10 +86,71 @@ function directory(group: boolean, bobActive = true) {
 			},
 		),
 	};
-	return { directory: createBotMessageDirectory(host as never, sender, "attempt"), team, host, store };
+	return { directory: createBotMessageDirectory(host as never, sender, "attempt"), team, host, store, bots };
 }
 
 describe("bot group isolation", () => {
+	it("fences leader moves to the sender goal and enforces direct pair isolation", async () => {
+		const { host, team, bots } = directory(false);
+		bots[0]!.leader = true;
+		bots[1]!.createdBy = "alice";
+		host.leaderDelegations.mockReturnValue([
+			{
+				objectiveId: "goal-one",
+				state: "running",
+				charter: { leader: "alice", envelope: { capabilities: ["delegate"] } },
+			},
+		]);
+		host.senderGoal.mockReturnValue("goal-one");
+		const leader = createBotMessageDirectory(host as never, "direct-alice", "attempt");
+		expect(leader.askRoot).toBeDefined();
+		expect(() => leader.startOwnedBot!("bob", "work", "call")).toThrow(/conversation admitted/);
+		await expect(leader.sendToSubLeader!("bob", "update")).rejects.toThrow(/conversation admitted/);
+		const nested = leadRequestFrom({ agentId: "carol", goal: "Read the brief" });
+		bots[2]!.leader = true;
+		team.memberAgentIds = ["carol"];
+		expect(() => leader.lead!(nested, "nested")).toThrow(/conversation admitted/);
+		expect(host.getLeaders).not.toHaveBeenCalled();
+		team.memberAgentIds = [];
+		leader.lead!(nested, "nested");
+		expect(host.getLeaders.mock.results[0]!.value.delegateFrom).toHaveBeenCalledWith("alice", nested, "nested");
+		host.botSessions.runsAsSession = () => false;
+		const listAgents = host.listWorkerAgents;
+		host.listWorkerAgents = () => [
+			...listAgents(),
+			{ agentId: "direct-bob", attemptId: "old", dispatch: "idle", status: "retired" },
+		];
+		expect(leader.list().peers.find((peer) => peer.agentId === "bob")).toMatchObject({
+			available: true,
+			state: "inactive",
+		});
+		host.canStartOwnedBot.mockReturnValue(false);
+		expect(leader.list().peers.find((peer) => peer.agentId === "bob")?.available).toBe(false);
+		host.canStartOwnedBot.mockReturnValue(true);
+		await expect(leader.startOwnedBot!("bob", "work", "call")).resolves.toMatchObject({ accepted: true });
+		const admission = host.startOwnedBotAsChild.mock.calls[0]![5];
+		team.memberAgentIds = ["bob"];
+		expect(() => admission()).toThrow(/conversation admitted/);
+		team.memberAgentIds = [];
+		host.senderGoal.mockReturnValue("goal-two");
+		expect(() => admission()).toThrow(/running goal/);
+		expect(leader.list().peers.find((peer) => peer.agentId === "bob")?.available).toBe(false);
+		expect(() => leader.askRoot!("question")).toThrow(/running goal/);
+		const stale = createBotMessageDirectory(host as never, "direct-alice", "attempt");
+		expect(stale.askRoot).toBeUndefined();
+		expect(stale.lead).toBeUndefined();
+	});
+
+	it("does not reveal a helper's leader outside its group", () => {
+		const { host, bots } = directory(true);
+		bots[0]!.createdBy = "carol";
+		bots[2]!.leader = true;
+		host.leaderDelegations.mockReturnValue([
+			{ objectiveId: "goal-one", state: "running", charter: { leader: "carol", envelope: { capabilities: [] } } },
+		]);
+		const group = createBotMessageDirectory(host as never, aliceRuntime, "attempt");
+		expect(group.ownLeader()).toBeUndefined();
+	});
 	it("refreshes only activity before the current message in the same room incarnation", () => {
 		const team = { teamId: "room", incarnationId: "one", memberAgentIds: [] };
 		const message = (messageId: string, incarnation: string, timestamp: number) => ({
@@ -144,6 +235,9 @@ describe("bot group isolation", () => {
 				senderReceiptOrigin: () => ({ sessionId: "root", leafId: "leaf" }),
 			} as never,
 		});
+		const tool = createBotMessageToolDefinition(broker);
+		expect(tool.description).toContain("start an inactive group member");
+		expect(JSON.stringify(tool.parameters)).not.toContain("ask_root");
 		expect(group.resolve("bob")).toEqual({ kind: "group-inactive", agentId: "bob" });
 		expect(group.list().peers).toMatchObject([{ agentId: "bob", available: true }]);
 		expect(await broker.send("bob", "check queue", true, "call")).toMatchObject({ messageId: "message-1" });

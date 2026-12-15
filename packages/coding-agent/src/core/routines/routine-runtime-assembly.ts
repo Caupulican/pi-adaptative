@@ -68,7 +68,7 @@ import {
 	routineEnded,
 } from "./routine-contract.ts";
 import { routineCiWorkflowPaths, routineEventAnchor } from "./routine-event-projection.ts";
-import { type RoutineScope, servesTeamRoutine } from "./routine-holder.ts";
+import { type RoutineScope, servesRoutineProject } from "./routine-holder.ts";
 import { RoutineIntake } from "./routine-intake.ts";
 import { routineOriginReach } from "./routine-origin-reach.ts";
 import {
@@ -167,6 +167,7 @@ export interface RoutineAssemblyHost {
 		agentId: string,
 		message: string,
 		options: BotOperatorMessageOptions,
+		beforeAccept?: () => void,
 	): Promise<BotOperatorMessageDispatchResult>;
 	sendOperatorMessageToTeam(
 		teamId: string,
@@ -219,7 +220,18 @@ export class RoutineRuntimeAssembly {
 		const prompt = occurrence.definition.prompt;
 		// A bot that answers in a session of its own takes the prompt there as its turn, under the routine's origin.
 		const origin = routineBotMessageOrigin(occurrence, prompt);
+		const guard = () => {
+			if (this.isDisposed() || !servesRoutineProject(occurrence.definition, this.servesProject))
+				throw new Error("The schedule's saved project is no longer served by this session.");
+			store.assertRoutineMessageDispatch(occurrence, this.routineNow());
+		};
 		if (target.kind === "bot") {
+			if (!servesRoutineProject(occurrence.definition, this.servesProject))
+				return {
+					outcome: "cancelled",
+					summary: "The bot schedule's saved project is no longer served by this session.",
+					facts: { reasonCode: "bot_project_changed", step: "dispatch" },
+				};
 			if (occurrence.trigger.kind === "schedule") {
 				store.reload(true);
 				const refusal = namedBotWindowRefusal(occurrence.definition, store.getBot(target.agentId));
@@ -232,11 +244,15 @@ export class RoutineRuntimeAssembly {
 			}
 			const notice = (state: HarnessNotice | "clear") =>
 				this.deps.observeHarnessNotice?.("routine-bot-unreachable", () => ({ scope: routineId, state }));
+			const beforeAccept = occurrence.definition.botProjectCwd ? guard : undefined;
 			try {
-				const result = await this.host.sendOperatorMessageToBot(target.agentId, prompt, {
-					fromRoutine: origin,
-					idempotencyKey: origin.ref,
-				});
+				beforeAccept?.();
+				const result = await this.host.sendOperatorMessageToBot(
+					target.agentId,
+					prompt,
+					{ fromRoutine: origin, idempotencyKey: origin.ref },
+					beforeAccept,
+				);
 				notice("clear");
 				return botScheduleAccepted(target.agentId, result.mode);
 			} catch (error) {
@@ -260,11 +276,6 @@ export class RoutineRuntimeAssembly {
 			}
 		}
 		if (target.kind === "team") {
-			const guard = () => {
-				if (this.isDisposed() || !servesTeamRoutine(occurrence.definition, this.servesProject))
-					throw new Error("The team schedule or its dispatch claim changed before delivery.");
-				store.assertTeamRoutineDispatch(occurrence, this.routineNow());
-			};
 			guard();
 			const { deliveries } = await this.host.sendOperatorMessageToTeam(
 				target.teamId,
@@ -685,7 +696,7 @@ export class RoutineRuntimeAssembly {
 		const scheduler: RoutineSchedulerController = new RoutineSchedulerController({
 			...(scope === "session" && !this.deps.hostedChannels
 				? {
-						servesTeamProject: servesProject,
+						servesProject,
 						namedBotClock: new NamedBotScheduleClock({
 							agentDir: this.deps.getAgentDir(),
 							store,
@@ -693,10 +704,7 @@ export class RoutineRuntimeAssembly {
 							serves: servesProject,
 						}),
 						projectBotFallback: (routine: RoutineDefinitionView) =>
-							routine.target.kind === "bot" &&
-							!!namedBotSessionRefusal(store.getBot(routine.target.agentId)) &&
-							!!routine.botProjectCwd &&
-							servesProject(routine.botProjectCwd),
+							routine.target.kind === "bot" && !!namedBotSessionRefusal(store.getBot(routine.target.agentId)),
 					}
 				: {}),
 			store,

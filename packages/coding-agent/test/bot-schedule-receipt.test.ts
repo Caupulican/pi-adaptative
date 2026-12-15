@@ -241,3 +241,33 @@ it("rechecks an expiring prompt while the bot stays busy and its healthy watch s
 		drain.stop();
 	}
 });
+
+it("checks the sending root again at bot prompt start even without a daily window", async () => {
+	const { dir, store, item } = delivery();
+	const accepted = vi.fn();
+	const entry = {
+		agentId,
+		session: {
+			prompt: async (_text: string, options: PromptOptions) => {
+				expect(options.streamingBehavior).toBeUndefined();
+				await Promise.resolve();
+				options.beforePromptStart?.();
+			},
+		},
+	} as unknown as BotSessionEntry;
+	await expect(
+		submitBotPrompt(
+			{ agentDir: () => dir, store: () => store, timers: vi.fn() },
+			entry,
+			item.message.text,
+			false,
+			item.message.origin,
+			accepted,
+			undefined,
+			() => {
+				throw new Error("Project changed");
+			},
+		),
+	).rejects.toThrow("Project changed");
+	expect(accepted).not.toHaveBeenCalled();
+});

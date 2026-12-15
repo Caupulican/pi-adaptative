@@ -714,7 +714,7 @@ Native workers use `bot_message` through the existing durable mailbox:
 - `send` delivers to an existing peer and can request a reply with `expectReply`.
 - `reply` uses the original message ID; the mailbox selects its recipient, including the parent.
 
-An idle group peer can be started for the message under the worker's bounded execution. Messages to a running peer arrive at a
+An available group member can be started by a message even when its state is inactive. Only a leader working on its own active goal can use `ask_root`. A leader's helper starts, nested delegations and updates obey the same group boundaries as other peer messages. Messages to a running peer arrive at a
 request boundary. The worker's group is bound by the host; supplying another `teamId` cannot enter
 another group's mailbox. Messages are coordination input and do not grant file, process, spawning
 or advisor authority. A worker of a bot's own session lists no bot or group and replies only to its session root.

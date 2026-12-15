@@ -133,7 +133,7 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	// The packaged resource directory the extension points the loader at: the world has a virtual tree, so it holds the skill too.
 	world.io.seed(
 		join(getBundledResourcesDir(), "extensions", "pi-chat", "skills", "pi-chat", "SKILL.md"),
-		'---\nname: pi-chat\ndescription: "Use when coordinating with other pi agents over pi-chat."\n---\n\n# Pi Chat\n',
+		'---\nname: pi-chat\ndescription: "Contact a local pi-chat session."\ntriggers: ["pi chat peers"]\neffects: [external-write]\n---\n\n# Pi Chat\n',
 	);
 	const meshIdA = sessionMeshId(managerA.getSessionId());
 	const meshIdB = sessionMeshId(managerB.getSessionId());

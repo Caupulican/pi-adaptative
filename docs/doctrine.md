@@ -1173,7 +1173,10 @@ invocation identity. Resolve the current membership and incarnation at assignmen
 message addresses one member in the shared room. An empty message wakes nobody. A group worker
 receives a bounded, untrusted snapshot of the activity before the message. Replays reuse that
 snapshot. Preserve each member delivery separately from a verified result. The first peer contact
-and a live follow-up share a single mailbox identity and reply obligation.
+and a live follow-up share a single mailbox identity and reply obligation. Advertise peer actions to
+ordinary group members. Restrict `ask_root` to a leader’s own live goal turn. When a leader starts
+a helper or delegates to or updates another leader, apply the same reachability rules as a peer send. Check
+the intended recipient again after any delay and before a child starts.
 Enforced by: packages/coding-agent/test/bot-natural-team.test.ts, packages/coding-agent/test/bot-group-context-snapshot.test.ts, packages/coding-agent/test/worker-initial-peer-codec.test.ts, packages/coding-agent/test/worker-mailbox-long-content.test.ts
 
 **Declared delivery sites stay visible when source formatting changes.** Count pinned calls
@@ -1186,7 +1189,9 @@ intersect write roots with the current grant, and keep the shell read-only. A go
 grants no writes. Never steer work into a generation with broader authority. Rotate only when
 safe and keep owner-direct permissions separate. A repeated invocation must have the same charter.
 Match the delegation identity on replay and before reading queued instructions, including after
-reopening the session. Never move a closed goal’s work into an ordinary session turn.
+reopening the session. Never move a closed goal’s work into an ordinary session turn. When
+retention removes a task, its last turn still identifies the transcript’s original scope. Only a
+known ordinary turn can receive an unscoped fallback. This identity cannot reopen a pruned goal.
 Enforced by: packages/coding-agent/test/leader-delegation-replay.test.ts, packages/coding-agent/test/leader-runtime-rotation.test.ts, packages/coding-agent/test/goal-worker-ceiling.test.ts, packages/coding-agent/test/worker-goal-continuation.test.ts, packages/coding-agent/test/worker-mailbox-goal-scope.test.ts, packages/coding-agent/test/worker-goal-mail-recovery.test.ts, packages/coding-agent/test/worker-tree-attempt-admission.test.ts
 
 **A bot's execution route follows its authority and conversation.** Leaders and their children
@@ -1207,7 +1212,8 @@ with the original attribution. Reusing the leader never transfers the reply to a
 Enforced by: packages/coding-agent/test/root-bot-ask-identity.test.ts, packages/coding-agent/test/bot-mail-durability.test.ts, packages/coding-agent/test/leader-mail-timeout.test.ts, packages/coding-agent/test/root-bot-late-goal-reply.test.ts
 
 **A team clock stays bound to its original project and room generation.** A due interval
-requires an eligible project root. Recheck the occurrence, trigger, revision, lease, schedule
+requires an eligible project root. Keep the project and room identity on each frozen occurrence.
+Recheck the occurrence, trigger, revision, lease, schedule
 and membership before accepting work. Pausing prevents new scheduled admissions. It does not
 cancel work already admitted or prohibit an explicitly requested manual run.
 Enforced by: packages/coding-agent/test/team-schedule-binding.test.ts, packages/coding-agent/test/session-prompt-authoring.test.ts
@@ -1219,7 +1225,8 @@ live branch before recording either a queued parent input or a foreground steer.
 Enforced by: packages/coding-agent/test/objective-verification-recovery.test.ts, packages/coding-agent/test/parent-input-steer-cancellation.test.ts, packages/coding-agent/test/routine-watch-failure-notice.test.ts, packages/coding-agent/test/watch-failing-delivery.test.ts
 
 **A named bot clock and the bot's turn have separate evidence.** Pin the host project, receipt
-origin and requested bot. The clock records prompt delivery. Only the corresponding turn can
+origin and requested bot. Recheck the project, revision and live claim when a root recovers
+work or accepts a queued send, including after worker preparation. The clock records prompt delivery. Only the corresponding turn can
 establish an answer. Bind the whole recipient name and recheck the same bot when saving. An explicit
 `@handle` identifies only that ID. A daily window requires a native local session bot and applies
 until the first run starts. A manual run stays explicit. Away supervision requires the owner's opt-in.
@@ -1731,6 +1738,8 @@ Clear that suggestion on a turn with no match. Keep explicitly loaded bodies und
 retention rules. A body-only edit can refresh at dispatch, a policy edit requires current metadata. Use positive
 intent instead of ranking a workflow on its exclusion prose. Exact lookup and explicit search
 retain their normal eligibility checks. Unconfigured resources share the remaining turn slots.
+Pi-chat only suggests its local peer guide for mesh requests. Mere references to a team or
+worker mailbox do not select it. Keep effectful guides out of workers.
 On an accepted switch, retire superseded model-selected workflow bodies while retaining deliberate
 batches, user choices and pins subject to the ordinary budget. Evict unpinned model choices before owner selections. Read bodies only under the same identity and policy as the catalog. A missing file stops contributing
 immediately, including when an inventory refresh is deferred. Refresh the bundled inventory

@@ -377,8 +377,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			tellOwner: (key, text) => this.channels.ownerPush.tell(key, text),
 			subscribeStateChanges: (listener) => this.subscribeStateChanges(listener),
 			subscribeOrchestrationStore: (listener) => this.subscribeOrchestrationStore(listener),
-			sendOperatorMessageToBot: (agentId, message, options) =>
-				this.sendOperatorMessageToBot(agentId, message, options),
+			sendOperatorMessageToBot: this._botDispatch.sendOperatorMessageToBot.bind(this._botDispatch),
 			sendOperatorMessageToTeam: sendToTeam,
 			resolveLaneModel: (configuredPattern) => this.resolveLaneModel(configuredPattern),
 			warn: this._warn,

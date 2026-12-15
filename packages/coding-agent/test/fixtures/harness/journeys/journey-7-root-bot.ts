@@ -360,7 +360,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 	).toEqual({ head: REPLY_HEAD, answer: [ANSWER], replies: 1 });
 	expect(
 		seen.list,
-		"bot list answers with the one bot the root made: its id, the name its record shows, its model, leadership and creator",
+		"bot list shows the one bot the root made, its model and creator, and an empty team roster",
 	).toEqual({
 		bots: [
 			{
@@ -373,6 +373,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 				createdBy: "root",
 			},
 		],
+		teams: [],
 	});
 	expect(
 		allBots(session).map((bot) => bot.agentId),

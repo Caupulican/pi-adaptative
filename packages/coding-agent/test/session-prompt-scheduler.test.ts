@@ -1,5 +1,9 @@
 import { expect, it, vi } from "vitest";
-import type { RoutineDefinitionView, RoutineOccurrence } from "../src/core/routines/routine-contract.ts";
+import type {
+	RoutineDefinitionView,
+	RoutineOccurrence,
+	RoutineOccurrenceClaimInput,
+} from "../src/core/routines/routine-contract.ts";
 import { RoutineSchedulerController } from "../src/core/routines/routine-scheduler-controller.ts";
 
 const origin = { sessionId: "parent", leafId: "anchor" };
@@ -31,7 +35,13 @@ function routine(id: string, direct: boolean): RoutineDefinitionView {
 	};
 }
 
-function fixture(options: { canDispatch: boolean; away?: boolean; scope?: "session" | "own-watches" }) {
+function fixture(options: {
+	canDispatch: boolean;
+	away?: boolean;
+	scope?: "session" | "own-watches";
+	botProject?: string;
+	cwd?: string;
+}) {
 	const direct = routine("direct", true);
 	const worker =
 		options.scope === "own-watches"
@@ -65,7 +75,23 @@ function fixture(options: { canDispatch: boolean; away?: boolean; scope?: "sessi
 		phase: "claimed",
 		claim: { owner: "owner", token: "token", leaseUntil: now - 1 },
 	} satisfies RoutineOccurrence;
-	const claim = vi.fn(() => ({
+	const botPending: RoutineOccurrence | undefined = options.botProject
+		? {
+				...pending,
+				occurrenceId: "bot-pending",
+				routineId: "bot",
+				target: { kind: "bot", agentId: "analyst" },
+				definition: {
+					...worker,
+					routineId: "bot",
+					target: { kind: "bot", agentId: "analyst" },
+					executionSnapshot: undefined,
+					receiptOrigin: origin,
+					botProjectCwd: options.botProject,
+				},
+			}
+		: undefined;
+	const claim = vi.fn((_input: RoutineOccurrenceClaimInput) => ({
 		claimed: [],
 		journalFull: false,
 		journalShareFull: [],
@@ -74,16 +100,19 @@ function fixture(options: { canDispatch: boolean; away?: boolean; scope?: "sessi
 		awayHeld: [],
 	}));
 	const timeout = vi.fn(() => ({}));
+	const manual = vi.fn((_input: unknown) => ({ occurrenceId: "manual-bot" }));
 	const store = {
 		reload: vi.fn(),
 		subscribe: () => () => {},
 		listRoutines: () => (options.scope === "own-watches" ? [worker] : [direct, worker]),
 		listRoutineOccurrences: (filter?: { phases?: readonly string[] }) =>
-			[pending, ...(!options.canDispatch ? [claimed] : [])].filter(
+			[pending, ...(!options.canDispatch ? [claimed] : []), ...(botPending ? [botPending] : [])].filter(
 				(item) => !filter?.phases || filter.phases.includes(item.phase),
 			),
 		claimDueRoutineOccurrences: claim,
-		getRoutine: (id: string) => [direct, worker].find((item) => item.routineId === id),
+		getRoutine: (id: string) =>
+			id === "bot" ? botPending?.definition : [direct, worker].find((item) => item.routineId === id),
+		claimManualRoutineOccurrence: manual,
 		recordRoutineAwayRefusals: vi.fn(),
 	};
 	const startWorker = vi.fn();
@@ -96,6 +125,7 @@ function fixture(options: { canDispatch: boolean; away?: boolean; scope?: "sessi
 		owner: "owner",
 		isDisposed: () => false,
 		canDispatch: () => options.canDispatch,
+		servesProject: (cwd) => cwd === options.cwd,
 		getReceiptOrigin: () => origin,
 		canUseOrigin: () => true,
 		captureOriginGuard: () => () => {},
@@ -109,7 +139,7 @@ function fixture(options: { canDispatch: boolean; away?: boolean; scope?: "sessi
 		dispatchMessage: vi.fn(),
 		warn: vi.fn(),
 	});
-	return { scheduler, claim, startWorker, timeout };
+	return { scheduler, claim, manual, startWorker, timeout };
 }
 
 it("claims only direct session clocks with delegation disabled, without recovering worker claims", async () => {
@@ -125,6 +155,28 @@ it("claims only direct session clocks with delegation disabled, without recoveri
 		}),
 	);
 	expect(startWorker).not.toHaveBeenCalled();
+	await scheduler.close();
+});
+
+it("recovers a named bot fallback only in its saved project", async () => {
+	for (const [cwd, expected] of [
+		["/other", []],
+		["/saved", ["bot-pending"]],
+	] as const) {
+		const { scheduler, claim } = fixture({ canDispatch: true, botProject: "/saved", cwd });
+		scheduler.start();
+		await scheduler.tick();
+		const occurrences = claim.mock.calls[0]![0].eligibleOccurrenceIds as string[];
+		expect(occurrences.filter((id) => id === "bot-pending")).toEqual(expected);
+		await scheduler.close();
+	}
+});
+
+it("pins a named bot fallback manual claim to the revision it read", async () => {
+	const { scheduler, manual } = fixture({ canDispatch: true, botProject: "/saved", cwd: "/saved" });
+	scheduler.start();
+	expect(scheduler.run("bot", undefined, "manual")).toBe("manual-bot");
+	expect(manual).toHaveBeenCalledWith(expect.objectContaining({ routineId: "bot", expectedRevision: 1 }));
 	await scheduler.close();
 });
 

@@ -270,6 +270,8 @@ import {
 	type NestedWorkerStart,
 	type NestedWorkerStartOutcome,
 	narrowWorkerShipmentContext,
+	nestedWorkerOrigin,
+	nestedWorkerRequest,
 } from "./worker-nested-start.ts";
 import type { WorkerNotificationCoordinator } from "./worker-notification-coordinator.ts";
 import { WorkerOutcomeFollowUp } from "./worker-outcome-follow-up.ts";
@@ -4201,7 +4203,10 @@ export class WorkerDelegationController {
 			const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
 			const parentAttemptId = snapshot.agents[request.parentAgentId]?.activeAttemptId;
 			const parentAttempt = parentAttemptId ? snapshot.attempts[parentAttemptId] : undefined;
-			capturedRequest.receiptOrigin = parentAttempt?.dispatch.receiptOrigin;
+			capturedRequest.receiptOrigin = nestedWorkerOrigin(
+				parentAttempt?.dispatch.receiptOrigin,
+				assertReceiptAdmission,
+			);
 			capturedRequest.turnOrigin ??= parentAttempt ? conversationTurnOrigin(snapshot, parentAttempt) : undefined;
 		} else {
 			assertReceiptAdmission?.();
@@ -4300,24 +4305,7 @@ export class WorkerDelegationController {
 	admitNested(start: NestedWorkerStart, signal?: AbortSignal): Promise<NestedWorkerStartOutcome> {
 		const parent = this.lifecycle.getAgent(start.parentAgentId);
 		if (!parent) return Promise.resolve({ started: false, skipReason: "orchestration_parent_agent_unknown" });
-		const bot = start.bot;
-		const authority = { ...bot?.authority, ...(start.writePaths ? { writePaths: [...start.writePaths] } : {}) };
-		return this.start(
-			{
-				instructions: start.instructions,
-				parentAgentId: parent.agentId,
-				delegationObjectiveId: start.delegationObjectiveId,
-				...(bot?.botSoul !== undefined ? { botSoul: bot.botSoul } : {}),
-				...(bot?.profileId !== undefined ? { profileId: bot.profileId } : {}),
-				...(bot?.preferredAgentId !== undefined ? { preferredAgentId: bot.preferredAgentId } : {}),
-				...(bot?.forkTurns !== undefined ? { forkTurns: bot.forkTurns } : {}),
-				...(bot?.leaderRuntime === true ? { leaderRuntime: true } : {}),
-				...(bot?.modelFromBotRecord === true ? { modelFromBotRecord: true } : {}),
-				...(Object.keys(authority).length > 0 ? { authority } : {}),
-				...(start.messageReplayKey ? { messageReplayKey: start.messageReplayKey } : {}),
-			},
-			signal,
-		).then(
+		return this.start(nestedWorkerRequest(start), signal).then(
 			(outcome): NestedWorkerStartOutcome =>
 				outcome.started
 					? { started: true, laneId: outcome.record.laneId, queued: outcome.record.status === "queued" }

@@ -14,7 +14,11 @@ import { leadRequestFrom, rootLeaderEnvelope } from "../src/core/delegation/lead
 import { LeaderDelegationLedger } from "../src/core/delegation/leader-delegation-ledger.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
 import { relocatedInto } from "../src/core/delegation/worker-lane-isolation.ts";
-import { childWriteRoots } from "../src/core/delegation/worker-nested-start.ts";
+import {
+	childWriteRoots,
+	nestedWorkerOrigin,
+	nestedWorkerRequest,
+} from "../src/core/delegation/worker-nested-start.ts";
 import type { ResolvedWorkerProfile } from "../src/core/delegation/worker-profile-resolver.ts";
 import {
 	ORCHESTRATION_SCHEMA_VERSION,
@@ -24,11 +28,15 @@ import {
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
+import { assertWorkerReceiptAdmission } from "../src/core/orchestration/worker-receipt-origin.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
 
 const goalId = "delegation-ceiling";
 const at = "2026-01-01T00:00:00.000Z";
-const cwd = "/project";
+const cwd = join(tmpdir(), "pi-goal-project");
+const goalFile = join(cwd, "src", "a.ts");
+const laneRoot = join(tmpdir(), "pi-goal-lane");
+const laneFile = join(laneRoot, "src", "a.ts");
 
 function fixture(directory: string) {
 	const runtime = new DurableTaskRuntime({
@@ -63,7 +71,7 @@ it("compiles exact goal files, reserves them and keeps the shell read-only in no
 		modelPolicy: { mode: "fixed", candidates: [{ provider: "openai", modelId: "model", thinkingLevel: "off" }] },
 		capabilityCeiling: ["filesystem.read", "filesystem.write", "process.exec"],
 		toolNames: ["read", "write", "edit", "bash"],
-		writePaths: ["/outside"],
+		writePaths: [join(tmpdir(), "pi-goal-outside")],
 		resourceProfileNames: [],
 		dispatchProfileIds: [],
 		budget: {},
@@ -73,7 +81,7 @@ it("compiles exact goal files, reserves them and keeps the shell read-only in no
 		createdAt: at,
 		updatedAt: at,
 	};
-	const shipment = goalScopedShipment({ profile } as ResolvedWorkerProfile, ["/project/src/a.ts"], cwd);
+	const shipment = goalScopedShipment({ profile } as ResolvedWorkerProfile, [goalFile], cwd);
 	for (const yolo of [false, true]) {
 		const plan = buildWorkerExecutionPlan({
 			profile: shipment.profile,
@@ -82,10 +90,10 @@ it("compiles exact goal files, reserves them and keeps the shell read-only in no
 			yolo,
 			deniedPaths: [],
 			memoryEnabled: false,
-			parentCeiling: goalWorkerCeiling("unbounded", ["/project/src/a.ts"]),
+			parentCeiling: goalWorkerCeiling("unbounded", [goalFile]),
 		});
-		expect(plan.writePaths).toEqual(["/project/src/a.ts"]);
-		expect(plan.writeReservationPaths).toEqual(["/project/src/a.ts"]);
+		expect(plan.writePaths).toEqual([goalFile]);
+		expect(plan.writeReservationPaths).toEqual([goalFile]);
 		expect(plan.shellReadOnly).toBe(true);
 	}
 	const readOnly = goalScopedShipment({ profile } as ResolvedWorkerProfile, [], cwd);
@@ -119,13 +127,13 @@ it("requires a running durable goal for admission and exact task plus contract f
 				authority: {
 					cwd,
 					toolNames: ["write"],
-					writePaths: ["/project/src/a.ts"],
+					writePaths: [goalFile],
 					capabilities: ["filesystem.write"],
 				},
 			},
 		},
 	} as unknown as OrchestrationDispatchRequest;
-	expect(goalWorkerWriteRoots(snapshot, goalId, cwd)).toEqual(["/project/src/a.ts"]);
+	expect(goalWorkerWriteRoots(snapshot, goalId, cwd)).toEqual([goalFile]);
 	expect(goalWorkerDispatchCompatible(snapshot, goalId, cwd, dispatch)).toBe(true);
 	expect(goalWorkerDispatchCompatible(snapshot, "delegation-other", cwd, dispatch)).toBe(false);
 	expect(goalWorkerDispatchCompatible(snapshot, goalId, cwd, { ...dispatch, executionContract: undefined })).toBe(
@@ -142,7 +150,7 @@ it("requires a running durable goal for admission and exact task plus contract f
 		},
 	};
 	expect(goalWorkerDispatchCompatible(snapshot, goalId, cwd, widened)).toBe(false);
-	const lanes = { goalLaneOf: () => (entry: string) => relocatedInto(cwd, "/lane", entry) };
+	const lanes = { goalLaneOf: () => (entry: string) => relocatedInto(cwd, laneRoot, entry) };
 	const inLane = {
 		...dispatch,
 		executionContract: {
@@ -151,8 +159,8 @@ it("requires a running durable goal for admission and exact task plus contract f
 				...dispatch.executionContract!.worker,
 				authority: {
 					...dispatch.executionContract!.worker.authority,
-					cwd: "/lane",
-					writePaths: ["/lane/src/a.ts"],
+					cwd: laneRoot,
+					writePaths: [laneFile],
 				},
 			},
 		},
@@ -169,10 +177,10 @@ it("requires a running durable goal for admission and exact task plus contract f
 			snapshot,
 			cwd,
 			undefined,
-			"/lane",
+			laneRoot,
 			lanes,
 		),
-	).toEqual({ ok: true, roots: ["/lane/src/a.ts"] });
+	).toEqual({ ok: true, roots: [laneFile] });
 	expect(
 		goalWorkerAdmission(
 			{ instructions: "lane", delegationObjectiveId: goalId },
@@ -180,7 +188,7 @@ it("requires a running durable goal for admission and exact task plus contract f
 			snapshot,
 			cwd,
 			inLane.executionContract,
-			"/lane",
+			laneRoot,
 			lanes,
 		).ok,
 	).toBe(true);
@@ -207,9 +215,9 @@ it("requires a running durable goal for admission and exact task plus contract f
 	expect(
 		childWriteRoots({
 			profile: { writePaths: [cwd] },
-			authority: { cwd, writePaths: ["/project/src/a.ts"] },
+			authority: { cwd, writePaths: [goalFile] },
 		} as never),
-	).toEqual(["/project/src/a.ts"]);
+	).toEqual([goalFile]);
 	expect(
 		goalWorkerAdmission(
 			{ instructions: "x", delegationObjectiveId: "delegation-missing" },
@@ -221,4 +229,30 @@ it("requires a running durable goal for admission and exact task plus contract f
 	).toBe(false);
 	ledger.pause(goalId);
 	expect(goalWorkerWriteRoots(runtime.getSnapshot(), goalId, cwd)).toBeUndefined();
+});
+
+it("keeps the final admission of each pending helper independent from its siblings", () => {
+	const parent = { sessionId: "parent", leafId: "anchor" };
+	const current = new Set(["one", "two"]);
+	const start = (id: string) => {
+		const request = nestedWorkerRequest({
+			parentAgentId: "leader",
+			delegationObjectiveId: goalId,
+			instructions: "Review",
+			assertAdmission: () => {
+				if (!current.has(id)) throw new Error("Recipient changed");
+			},
+		});
+		expect(request.delegationObjectiveId).toBe(goalId);
+		return nestedWorkerOrigin(parent, request.assertReceiptAdmission);
+	};
+	const one = start("one");
+	const two = start("two");
+	expect(one).toEqual(parent);
+	expect(one).not.toBe(parent);
+	current.delete("one");
+	expect(() => assertWorkerReceiptAdmission(one, { taskId: "one", attemptId: "first" })).toThrow("Recipient changed");
+	expect(() => assertWorkerReceiptAdmission(two, { taskId: "two", attemptId: "second" })).not.toThrow();
+	expect(() => assertWorkerReceiptAdmission(parent)).not.toThrow();
+	expect(() => nestedWorkerOrigin(undefined, () => {})).toThrow(/receipt origin/);
 });
