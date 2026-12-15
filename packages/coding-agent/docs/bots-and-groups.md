@@ -412,7 +412,9 @@ If a dispatch was interrupted, Pi looks up the original receipt before deciding 
 Upgrade every desktop and daemon using the same agent directory together. Session clocks, daily windows and
 bot creation receipts can raise the shared roster and routine store to format 11. Team schedule bindings and retained
 recipient notices can require format 12. A team with a saved coordinator requires format 13. Version 0.105.34 reads
-through format 10. Old builds can also reject migrated usage snapshots, version 2 linked job records, version 2 mailbox envelopes and version 3 replay receipts. Pi can replay an old message while the original record still proves its goal. If only an older receipt remains, Pi refuses the retry because it cannot verify which goal owned the message. Check the saved result before issuing fresh work.
+through format 10. Old builds can also reject migrated usage snapshots, version 2 linked job records, mailbox
+envelopes through version 3 and replay receipts through version 4. New bot handoffs record the two local
+bot names on the message and on any worker turn it starts. Pi can replay an old message while the original record still proves its goal. If only an older receipt remains, Pi refuses the retry because it cannot verify which goal owned the message. Check the saved result before issuing fresh work.
 Upgrade both paired machines before relying on late invoices.
 
 A running daemon can keep a previously enabled `/remote listen` address available while the coordinator desktop is closed. The paired executor must remain online to run the job. The returning desktop takes the listener back on the same address.
@@ -727,6 +729,11 @@ Native workers use `bot_message` through the existing durable mailbox:
 - `list` discovers peers in the worker's admitted conversation.
 - `send` delivers to an existing peer and can request a reply with `expectReply`.
 - `reply` uses the original message ID; the mailbox selects its recipient, including the parent.
+
+When a local bot sends another worker-backed bot a message, Pi shows the sender’s bot name alongside the
+worker ID. The same name appears whether the recipient is busy or wakes up to answer. Pi saves the names
+when it accepts the message. It routes a reply using the original message ID, even if the sender signs the
+message with a different name. Older messages can still show only the worker ID.
 
 An available group member can be started by a message even when its state is inactive. Only a leader working on its own active goal can use `ask_root`. A leader's helper starts, nested delegations and updates obey the same group boundaries as other peer messages. Messages to a running peer arrive at a
 request boundary. The worker's group is bound by the host; supplying another `teamId` cannot enter

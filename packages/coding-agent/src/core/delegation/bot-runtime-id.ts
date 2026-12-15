@@ -9,6 +9,9 @@
 import { randomUUID } from "node:crypto";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
+/** Syntax shared by saved bot and team handles and their runtime bindings. */
+export const BOT_OR_TEAM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
 const DIGEST_CHARS = 32;
 
 /** `bot-<uuid>`: a runtime started without a replay key. */

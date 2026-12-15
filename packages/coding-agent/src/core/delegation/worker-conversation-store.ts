@@ -133,6 +133,7 @@ import {
 	projectWorkerTranscriptForInspection,
 	reconcileWorkerTaskContext,
 	type WorkerControlTranscriptExpectation,
+	type WorkerTaskControl,
 	workerControlTranscriptExpectations,
 	workerControlTranscriptMessageId,
 	workerRecoveryEntryCharge,
@@ -1273,7 +1274,7 @@ export class WorkerConversation {
 		prompt: string,
 		body?: WorkerControlBody,
 		taskContext?: string,
-		control?: Pick<WorkerControlRecord, "externalEvidence" | "mailboxId" | "from" | "th" | "reply">,
+		control?: WorkerTaskControl,
 	): boolean {
 		const normalizedAttemptId = assertAttemptUsageId(attemptId);
 		if (!prompt.trim()) throw new TypeError("Worker attempt prompt is required.");
@@ -1419,19 +1420,18 @@ export class WorkerConversation {
 		message: Message,
 		appendIfMissing: boolean,
 	): WorkerControlTranscriptReconciliation {
-		if (workerControlOf(message)?.k === "host_event")
-			throw new TypeError("Host events require guarded transcript consumption.");
+		const control = workerControlOf(message);
+		if (control?.k === "host_event") throw new TypeError("Host events require guarded transcript consumption.");
 		if (message.role !== "user" || typeof message.content !== "string" || message.content !== expectation.content) {
 			throw new TypeError("Worker control transcript message does not match its expectation.");
 		}
-		if (expectation.externalEvidence === true && workerControlOf(message)?.externalEvidence !== true) {
+		if (expectation.externalEvidence === true && control?.externalEvidence !== true) {
 			throw new TypeError("Worker control transcript message does not carry its evidence provenance.");
 		}
 		return this.withCanonicalSessionLock(
 			(sessionManager) => {
 				const delivered = scanWorkerControlTranscript(sessionManager, [expectation]).has(expectation.messageId);
 				if (delivered || !appendIfMissing) return { delivered, appended: false };
-				const control = workerControlOf(message);
 				this.appendSessionEntryLocked(sessionManager, workerMessageAppend(message, control));
 				return { delivered: true, appended: true };
 			},

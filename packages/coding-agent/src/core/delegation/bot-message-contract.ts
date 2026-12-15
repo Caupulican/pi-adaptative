@@ -1,5 +1,6 @@
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { BotMailSent } from "../bots/bot-mail.ts";
+import type { BotPeerIdentity } from "../orchestration/bot-peer.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { SenderTurn } from "./goal-mail.ts";
 import type { LeadRequest, LeadResult } from "./leader-delegation.ts";
@@ -7,6 +8,7 @@ import type { WorkerAgentControlPort, WorkerAgentReplyResult } from "./worker-ag
 
 /** Trusted peer send, captured before asynchronous group worker admission. */
 export interface GroupPeerSend {
+	readonly botPeer?: BotPeerIdentity;
 	readonly senderAgentId: string;
 	readonly threadId: string;
 	readonly expectReply: boolean;
@@ -44,8 +46,8 @@ export interface BotMessagePeer {
 
 /** Where a send to a bot goes: its live worker runtime, or the session of a bot that answers in one of its own. */
 export type BotMessageTarget =
-	| { readonly kind: "worker"; readonly runtime: string }
-	| { readonly kind: "group-inactive"; readonly agentId: string }
+	| { readonly kind: "worker"; readonly runtime: string; readonly botPeer?: BotPeerIdentity }
+	| { readonly kind: "group-inactive"; readonly agentId: string; readonly botPeer?: BotPeerIdentity }
 	| { readonly kind: "session"; readonly agentId: string };
 
 /** A send mailed to a bot's own session (`messageId`: the mail's id); the bot's answer comes back to the sender on its own. */

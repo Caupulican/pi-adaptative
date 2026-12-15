@@ -1,21 +1,18 @@
 /**
  * The bot record, the team record and the group message as the store persists them, decoded from what this build and older
- * builds wrote: a stored value that cannot be trusted is rejected here, not repaired. The identifier pattern the three
- * records share lives here too, because a stored identifier is read here first. The store holds the live state, the file
+ * builds wrote: a stored value that cannot be trusted is rejected here, not repaired. The store holds the live state, the file
  * and every mutation; this module only reads a value out of the file.
  */
 import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 import type { RosterCreationReceipt } from "./bot-creation.ts";
 import { MAX_GROUP_ROOM_CONTEXT_BYTES } from "./bot-group-room.ts";
+import { BOT_OR_TEAM_ID_REGEX } from "./bot-runtime-id.ts";
 import type {
 	PersistentBotRecord,
 	PersistentTeamMemberDelivery,
 	PersistentTeamMessage,
 	PersistentTeamRecord,
 } from "./persistent-bot-team-store.ts";
-
-/** The identifier domain bots, teams and their stored records share. */
-export const BOT_OR_TEAM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
 /** An optional coordinator must be an exact member handle, including its canonical spelling. */
 export function validTeamCoordinator(value: unknown, members: readonly string[]): boolean {

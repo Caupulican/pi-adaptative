@@ -1185,6 +1185,14 @@ a helper or delegates to or updates another leader, apply the same reachability 
 the intended recipient again after any delay and before a child starts.
 Enforced by: packages/coding-agent/test/team-coordinator-store.test.ts, packages/coding-agent/test/team-coordinator-dispatch.test.ts, packages/coding-agent/test/bot-natural-team.test.ts, packages/coding-agent/test/bot-group-context-snapshot.test.ts, packages/coding-agent/test/worker-initial-peer-codec.test.ts, packages/coding-agent/test/worker-mailbox-long-content.test.ts
 
+**A worker can tell who handed it a task.** Resolve both bot handles from the admitted local
+conversation when accepting mail. Keep the runtime sender and original message ID for routing.
+Render the sender on the first turn, on a live interruption and after an idle worker wakes. Keep
+the actual words, reply destination and task limits intact. Attribute those words as peer evidence
+even if they resemble instructions from the owner. A reply reverses the admitted pair. Retries retain
+the original names, including their absence on older mail. Never apply them to an unrelated turn.
+Enforced by: packages/coding-agent/test/bot-peer-dispatch-codec.test.ts, packages/coding-agent/test/worker-bot-peer-mailbox.test.ts, packages/coding-agent/test/worker-bot-peer-prompt.test.ts, packages/coding-agent/test/worker-bot-peer-routing.test.ts
+
 **Admission checks read the committed state protected by the current lock.** Validate the ordinal
 and the proposed change before running final receipt checks. They can inspect the immutable state
 before admission, including the sender and its current goal. They cannot trigger refresh, compaction
@@ -1754,6 +1762,9 @@ Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; pa
 
 **Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS` (3) non-duplicate headers (Jaccard overlap `< 0.7`) once per new user turn within the `MAX_DISCOVERED_SKILL_HEADERS` (8) session LRU capacity and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
 Keep at most one workflow header with declared triggers, including when restoring a session.
+When the owner disables skill discovery, only explicitly supplied skill paths remain available
+to the model, the profile editor and worker resource catalogs. Loading an extension package
+does not grant its accompanying skills. Ordinary profile filters still allow editing withheld paths.
 Clear that suggestion on a turn with no match. Keep explicitly loaded bodies under their separate
 retention rules. A body-only edit can refresh at dispatch, a policy edit requires current metadata. Use positive
 intent instead of ranking a workflow on its exclusion prose. Exact lookup and explicit search

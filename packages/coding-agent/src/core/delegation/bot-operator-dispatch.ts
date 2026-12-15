@@ -13,6 +13,7 @@ import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { rootAskMail } from "../bots/bot-mail.ts";
 import type { BotSessionDelivery } from "../bots/bot-session-host.ts";
 import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
+import { isSameBotPeer } from "../orchestration/bot-peer.ts";
 import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orchestration/contracts.ts";
 import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
@@ -563,6 +564,12 @@ export class BotOperatorDispatch {
 					: store.composeBotUnifiedMemoryContext(normId, teamId, teamIncarnationId, "worker").promptBlock ||
 						undefined
 				: undefined;
+		const originalPeer = replayedStart?.attemptId
+			? this.host.getWorkerAttempt(replayedStart.attemptId)?.dispatch.initialPeer
+			: undefined;
+		if (originalPeer?.botPeer && !isSameBotPeer(originalPeer.botPeer, options?.peer?.botPeer))
+			throw new Error("The original group peer identity cannot be verified for replay.");
+		const botPeer = replayedStart ? originalPeer?.botPeer : options?.peer?.botPeer;
 		const started = await this.host.startWorkerDelegation({
 			// The current record returned by the locked mutation, including another parent's edits.
 			...botWorkerStart(this.deps.getSettingsManager().getWorkerModelPinPolicy(), bot),
@@ -571,6 +578,7 @@ export class BotOperatorDispatch {
 				? {
 						initialPeer: {
 							senderAgentId: options.peer.senderAgentId,
+							...(botPeer ? { botPeer } : {}),
 							threadId: options.peer.threadId,
 							expectReply: options.peer.expectReply,
 							replayKey: options.peer.replayKey,

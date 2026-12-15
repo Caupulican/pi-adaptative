@@ -19,9 +19,10 @@
 
 ### Fixed
 
+- Local bot handoffs show the sender’s bot name to a busy or newly awakened worker. A reply keeps the original thread and routing identity. Pi treats the message as peer input even when it starts a new turn.
 - Leaders can start a helper while Pi verifies the sender and goal under the orchestration lock. An idle helper from a finished goal no longer strands its leader after Pi trims the history.
 - Saving a named bot schedule no longer attaches a session-only arming record. A paused team schedule can run on explicit manual request. The scheduler carries the saved project through recovery and checks the live assignment before delivery to a bot or team member.
-- Disabling skill discovery also excludes extension-provided skills. Explicit skill paths remain available.
+- Disabling skill discovery also excludes extension-provided skills and removes default skill paths from the profile editor and worker catalogs. Explicit skill paths remain available.
 - Failed watch notices retry under the same identity on the arming branch. Unrelated activity no longer resets a stalled goal's recovery limit.
 - New group conversations use separate workers and group memory. Linked machines remain available for direct chat. An existing private transcript can still contain older group turns.
 - A linked job rechecks cancellation and its deadline before it can start. Local reads no longer hold up billing. The Git reader uses only objects already present in the checkout.
@@ -33,7 +34,7 @@
 
 ### Upgrade notes
 
-- Upgrade all desktops and daemons sharing a Pi directory together. New session clocks and bot creation receipts can write shared store format 11. Team creation receipts, room snapshots and project-bound team schedules can write format 12. Teams with a saved coordinator require format 13. Version 0.105.34 reads through format 10. Older builds can reject migrated usage records, version 2 linked jobs and mailbox envelopes, and version 3 replay receipts. If only an older mailbox receipt remains, Pi refuses a retry whose original goal it cannot verify.
+- Upgrade all desktops and daemons sharing a Pi directory together. New session clocks and bot creation receipts can write shared store format 11. Team creation receipts, room snapshots and project-bound team schedules can write format 12. Teams with a saved coordinator require format 13. Version 0.105.34 reads through format 10. Older builds can reject migrated usage records, version 2 linked jobs, peer dispatches, mailbox envelopes through version 3 and replay receipts through version 4. If only an older mailbox receipt remains, Pi refuses a retry whose original goal it cannot verify.
 - Upgrade both sides of a link to receive late final invoices. Unresolved invoices survive routine cleanup. Incomplete billing evidence can leave the budget reserved indefinitely.
 
 ## [0.105.34] - 2026-12-14

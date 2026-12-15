@@ -222,6 +222,16 @@ export class WorkerTaskReconciler {
 							agentId: agent.agentId,
 							instructions: message.content,
 							controlMessageId: message.messageId,
+							...(message.botPeer
+								? {
+										botControl: {
+											botPeer: message.botPeer,
+											...(message.threadId ? { threadId: message.threadId } : {}),
+											...(message.expectReply ? { expectReply: true as const } : {}),
+											...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
+										},
+									}
+								: {}),
 							...(message.receiptOrigin ? { receiptOrigin: message.receiptOrigin } : {}),
 							...(senderOrigin?.thirdParty ? { turnOrigin: senderOrigin } : {}),
 							...(message.ownerDirect === true ? { ownerDirect: true as const } : {}),

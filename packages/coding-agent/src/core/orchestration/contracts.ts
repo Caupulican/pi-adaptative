@@ -1,6 +1,7 @@
 import type { AgentIdentityContract, ResourcePointer } from "../../kernel/session/agent-identity.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
+import type { BotPeerIdentity } from "./bot-peer.ts";
 import type { ObjectiveRouteOrigin } from "./dispatch-request-fields.ts";
 import type { LeaderAction } from "./leader-action.ts";
 import type { WorkerReceiptOrigin } from "./worker-receipt-origin.ts";
@@ -415,6 +416,14 @@ export interface OrchestrationDispatchRequest {
 		readonly expectReply: boolean;
 		readonly replayKey: string;
 		readonly room?: string;
+		readonly botPeer?: BotPeerIdentity;
+	};
+	/** Host-admitted peer metadata for this mailbox turn, never inherited from a prior turn. */
+	botControl?: {
+		readonly botPeer: BotPeerIdentity;
+		readonly threadId?: string;
+		readonly expectReply?: true;
+		readonly replyToMessageId?: string;
 	};
 	readonly objectiveRouteOrigin?: ObjectiveRouteOrigin;
 	taskId: string;

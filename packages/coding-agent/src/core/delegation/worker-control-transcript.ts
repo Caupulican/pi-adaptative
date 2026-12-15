@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { UserMessage } from "@caupulican/pi-ai";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import { stampWorkerControl } from "../../kernel/worker-control-stamp.ts";
-import type { AgentBindingContract } from "../orchestration/contracts.ts";
+import { type BotPeerIdentity, isSameBotPeer } from "../orchestration/bot-peer.ts";
+import type { AgentBindingContract, OrchestrationDispatchRequest } from "../orchestration/contracts.ts";
 import type { SpecialistContextClaim } from "../orchestration/specialist-context-ownership.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import {
@@ -21,6 +22,7 @@ export type MandatoryTranscriptControlInput = {
 	idempotencyKey: string;
 	content: string;
 	senderAgentId: string;
+	botPeer?: BotPeerIdentity;
 	externalEvidence?: true;
 	threadId?: string;
 	replyToMessageId?: string;
@@ -45,6 +47,7 @@ export function mailboxMessage(message: WorkerAgentMessage): UserMessage {
 	if (message.task?.kind === "host_event") return workerHostEventMessage(message.task.binding, message.content);
 	const metadata = [
 		message.senderAgentId ? `from=${message.senderAgentId}` : undefined,
+		message.botPeer ? `bot=${message.botPeer.sender}` : undefined,
 		message.threadId ? `thread=${message.threadId}` : undefined,
 		message.replyToMessageId ? `replyTo=${message.replyToMessageId}` : undefined,
 		message.expectReply ? "replyExpected=true" : undefined,
@@ -70,7 +73,34 @@ export function mailboxMessage(message: WorkerAgentMessage): UserMessage {
 	return projected;
 }
 
-/** Bind the projected control to the durable first-peer dispatch, if this message started one. */
+export type WorkerPeerDispatch = Pick<
+	OrchestrationDispatchRequest,
+	"initialPeer" | "botControl" | "senderAgentId" | "controlMessageId" | "instructions"
+>;
+
+/** Both a new group peer and an idle bot resume from the identity captured on this dispatch. */
+export function dispatchPeerMessage(dispatch: WorkerPeerDispatch): WorkerAgentMessage | undefined {
+	const { initialPeer, botControl, controlMessageId: messageId } = dispatch;
+	const peer = initialPeer ?? botControl;
+	if (!peer) return undefined;
+	const senderAgentId = initialPeer?.senderAgentId ?? dispatch.senderAgentId;
+	if (!senderAgentId || !messageId || (initialPeer && botControl))
+		throw new Error("Peer task has no unique mailbox identity.");
+	return {
+		messageId,
+		senderAgentId,
+		kind: "follow_up",
+		content: dispatch.instructions,
+		...(peer.botPeer ? { botPeer: peer.botPeer } : {}),
+		...(peer.threadId ? { threadId: peer.threadId } : {}),
+		...(peer.expectReply ? { expectReply: true } : {}),
+		...(botControl?.replyToMessageId ? { replyToMessageId: botControl.replyToMessageId } : {}),
+		externalEvidence: true,
+		createdAt: new Date().toISOString(),
+	};
+}
+
+/** Bind the projected control to its durable dispatch, if this message started one. */
 export function workerControlTranscriptExpectation(
 	message: WorkerAgentMessage,
 	projected: UserMessage,
@@ -83,32 +113,38 @@ export function workerControlTranscriptExpectation(
 		content: projected.content,
 		...(message.externalEvidence ? { externalEvidence: true as const } : {}),
 	};
-	const peer = attempt?.dispatch.initialPeer;
-	if (!peer) {
+	const peer = attempt && dispatchPeerMessage(attempt.dispatch);
+	if (!peer || !attempt) {
 		// A first-peer mailbox entry has no independent task intent. Its dispatch is the only authority to deliver it.
 		if (message.externalEvidence && message.task === undefined)
 			throw new Error("First peer mailbox dispatch is unavailable.");
+		if (attempt && message.botPeer) throw new Error("Bot mailbox dispatch has no peer identity.");
 		return base;
 	}
+	const initial = attempt.dispatch.initialPeer;
 	if (
-		attempt.dispatch.controlMessageId !== message.messageId ||
-		workerAgentMessageId(parentSessionId, peer.replayKey) !== message.messageId ||
-		attempt.dispatch.instructions !== message.content ||
+		peer.messageId !== message.messageId ||
+		peer.content !== message.content ||
 		message.externalEvidence !== true ||
 		peer.senderAgentId !== message.senderAgentId ||
+		!isSameBotPeer(peer.botPeer, message.botPeer) ||
 		peer.threadId !== message.threadId ||
-		peer.expectReply !== (message.expectReply === true) ||
-		message.replyToMessageId !== undefined ||
-		message.task !== undefined ||
-		!isDeepStrictEqual(attempt.dispatch.receiptOrigin, message.receiptOrigin) ||
-		!isDeepStrictEqual(attempt.dispatch.turnOrigin, message.turnOrigin)
+		peer.expectReply !== (message.expectReply || undefined) ||
+		peer.replyToMessageId !== message.replyToMessageId ||
+		(initial
+			? workerAgentMessageId(parentSessionId, initial.replayKey) !== message.messageId ||
+				message.task !== undefined ||
+				!isDeepStrictEqual(attempt.dispatch.receiptOrigin, message.receiptOrigin) ||
+				!isDeepStrictEqual(attempt.dispatch.turnOrigin, message.turnOrigin)
+			: message.task?.kind !== "agent_turn")
 	)
-		throw new Error("First peer mailbox identity conflicts with its durable dispatch.");
+		throw new Error("Peer mailbox identity conflicts with its durable dispatch.");
 	return {
 		...base,
-		body: attempt.dispatch.instructions,
+		body: peer.content,
 		from: peer.senderAgentId,
-		th: peer.threadId,
+		...(peer.threadId ? { th: peer.threadId } : {}),
+		...(peer.replyToMessageId ? { to: peer.replyToMessageId } : {}),
 		...(peer.expectReply ? { reply: true as const } : {}),
 		attemptId: attempt.attemptId,
 	};
@@ -162,6 +198,7 @@ export class WorkerControlTranscript {
 				content: input.content,
 				...(input.externalEvidence ? { externalEvidence: true as const } : {}),
 				senderAgentId: input.senderAgentId,
+				...(input.botPeer ? { botPeer: input.botPeer } : {}),
 				...(input.threadId ? { threadId: input.threadId } : {}),
 				...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
 				task: input.task,
@@ -185,7 +222,7 @@ export class WorkerControlTranscript {
 		}
 		const projected = mailboxMessage(message);
 		const expectation = this.expectation(target.agentId, message, projected);
-		const mayAppend = appendIfMissing && expectation.attemptId === undefined;
+		const mayAppend = appendIfMissing && (expectation.attemptId === undefined || message.task?.kind === "agent_turn");
 		const conversation = this.open(target, mayAppend ? "write" : "inspect");
 		// A first-peer turn owns one task row. Only its attempt executor may write that row.
 		const reconciliation = conversation.reconcileWorkerControlMessage(expectation, projected, mayAppend);

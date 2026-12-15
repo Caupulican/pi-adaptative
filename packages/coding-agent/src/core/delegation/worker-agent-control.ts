@@ -74,7 +74,11 @@ import {
 	controlReplayReceipt,
 	messageDigestVersion,
 	messageReplayReceipt,
+	normalizeControlBotPeer,
+	parseControlEnvelope,
+	parseControlReplayReceipt,
 	receiptRecordsIntent,
+	validateControlBotPeer,
 	type WorkerControlReplayReceipt,
 } from "./worker-control-replay.ts";
 import { type WorkerConversationRoots, WorkerConversationStore } from "./worker-conversation-store.ts";
@@ -130,7 +134,6 @@ const MAX_REPLAY_EVIDENCE_SLOTS = MAX_ORDINARY_RETAINED_MESSAGES * 4;
 const MAX_MAILBOX_REPLAY_RECEIPTS = MAX_REPLAY_EVIDENCE_SLOTS + MAX_ORDINARY_RETAINED_MESSAGES;
 const REPLY_RECEIPT_FIELDS = ["replyMessageId", "requestSenderId", "contentDigest"];
 const REPLY_REPLAY_FIELDS = ["kind", "messageId", ...REPLY_RECEIPT_FIELDS];
-const CONTROL_REPLAY_FIELDS = ["kind", "messageId", "intentDigest", "digestVersion", "deliveredAt", "failed"];
 const assertWorkerAgentMailboxBounds = createReplaySafeMailboxBounder(
 	"Worker agent mailbox",
 	MAX_MAILBOX_RETAINED_MESSAGES,
@@ -140,9 +143,9 @@ const assertWorkerAgentMailboxBounds = createReplaySafeMailboxBounder(
 
 export type WorkerAgentMessageKind = "steer" | "follow_up";
 
-/** Envelope v1 uses digest v2, v2 uses digest v3; no envelope uses digest v1. `k` retains the first delivery mode. */
+/** Envelopes bind progressively newer intent fields; `k` retains the first delivery mode. */
 export interface WorkerAgentMessageEnvelope {
-	readonly v: 1 | 2;
+	readonly v: 1 | 2 | 3;
 	readonly k: WorkerAgentMessageKind;
 }
 
@@ -753,19 +756,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 		) {
 			throw new Error("Worker agent mailbox contains an invalid message.");
 		}
-		let env: WorkerAgentMessageEnvelope | undefined;
-		if (message.env !== undefined) {
-			const candidate = message.env as unknown as Record<string, unknown> | null;
-			if (
-				!isRecordObject(candidate) ||
-				!Object.keys(candidate).every((field) => field === "v" || field === "k") ||
-				(candidate.v !== 1 && candidate.v !== 2) ||
-				candidate.k !== message.kind
-			) {
-				throw new Error("Worker agent mailbox contains an invalid message envelope.");
-			}
-			env = { v: candidate.v, k: message.kind };
-		}
+		const env = parseControlEnvelope(message.env, message.kind);
 		const receiptOrigin =
 			message.receiptOrigin === undefined ? undefined : workerReceiptOriginFromValue(message.receiptOrigin);
 		const { turnOrigin, ownerDirect } = parseThirdPartyTurnAndOwnerDirect(
@@ -773,6 +764,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			message.ownerDirect,
 			"mailbox",
 		);
+		const botPeer = validateControlBotPeer({ ...message, env, ownerDirect }, parentSessionId);
 		const delegationObjectiveId = parseDelegationObjectiveId(message.delegationObjectiveId);
 		const createdAt = readMailboxTimestamp(message.createdAt, "Worker agent mailbox message creation");
 		const deliveredAt = readMailboxTransition(
@@ -812,6 +804,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			...(receiptOrigin ? { receiptOrigin } : {}),
 			...(turnOrigin ? { turnOrigin } : {}),
 			...(ownerDirect ? { ownerDirect: true as const } : {}),
+			...(botPeer ? { botPeer } : {}),
 			...(delegationObjectiveId ? { delegationObjectiveId } : {}),
 			createdAt,
 			...(deliveredAt ? { deliveredAt } : {}),
@@ -892,24 +885,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			throw new Error("Worker agent mailbox contains duplicate replay receipt identities.");
 		}
 		replayIdentities.add(replayIdentity);
-		if (receipt.kind === "control") {
-			if (
-				!isSha256Hex(receipt.intentDigest) ||
-				!hasOnlyKeys(receipt, CONTROL_REPLAY_FIELDS) ||
-				(receipt.digestVersion !== undefined && receipt.digestVersion !== 2 && receipt.digestVersion !== 3) ||
-				(receipt.failed !== undefined && (receipt.failed !== true || receipt.deliveredAt !== undefined))
-			) {
-				throw new Error("Worker agent mailbox contains invalid control replay receipt state.");
-			}
-			const deliveredAt = readMailboxTransition(receipt.deliveredAt, "Worker agent mailbox message replay delivery");
-			return controlReplayReceipt(
-				receipt.messageId,
-				receipt.intentDigest,
-				deliveredAt,
-				receipt.failed === true ? true : undefined,
-				receipt.digestVersion === 2 || receipt.digestVersion === 3 ? receipt.digestVersion : undefined,
-			);
-		}
+		if (receipt.kind === "control") return parseControlReplayReceipt(receipt, receipt.messageId);
 		if (receipt.kind !== "reply" || !hasOnlyKeys(receipt, REPLY_REPLAY_FIELDS)) {
 			throw new Error("Worker agent mailbox contains invalid reply replay receipt state.");
 		}
@@ -1077,10 +1053,12 @@ function normalizeControlIntent(input: ControlIntent): ControlIntent {
 	const threadId = normalizeOptionalIdentity(input.threadId, "thread id");
 	const replyToMessageId = normalizeOptionalIdentity(input.replyToMessageId, "reply message id");
 	const delegationObjectiveId = parseDelegationObjectiveId(input.delegationObjectiveId);
+	const botPeer = normalizeControlBotPeer(input.botPeer, senderAgentId, input.externalEvidence);
 	return {
 		content,
 		...(delegationObjectiveId ? { delegationObjectiveId } : {}),
 		...(input.externalEvidence === true ? { externalEvidence: true as const } : {}),
+		...(botPeer ? { botPeer } : {}),
 		...(senderAgentId ? { senderAgentId } : {}),
 		...(threadId ? { threadId } : {}),
 		...(replyToMessageId ? { replyToMessageId } : {}),
@@ -1363,6 +1341,13 @@ export class WorkerAgentMailbox {
 			input.ownerDirect,
 			"enqueue",
 		);
+		normalizeControlBotPeer(
+			intent.botPeer,
+			intent.senderAgentId,
+			intent.externalEvidence,
+			ownerDirect,
+			this.parentSessionId,
+		);
 		const message: WorkerAgentMessage = {
 			messageId:
 				hostEvent?.binding.messageId ??
@@ -1370,7 +1355,7 @@ export class WorkerAgentMailbox {
 					? workerAgentMessageId(this.parentSessionId, idempotencyKey)
 					: `worker-message-${randomUUID()}`),
 			kind: input.kind,
-			env: { v: 2, k: input.kind },
+			env: { v: intent.botPeer ? 3 : 2, k: input.kind },
 			...intent,
 			...(input.receiptOrigin ? { receiptOrigin: workerReceiptOriginFromValue(input.receiptOrigin) } : {}),
 			...(turnOrigin ? { turnOrigin } : {}),
@@ -1406,6 +1391,7 @@ export class WorkerAgentMailbox {
 						existing.expectReply !== message.expectReply ||
 						existing.delegationObjectiveId !== message.delegationObjectiveId ||
 						existing.externalEvidence !== message.externalEvidence ||
+						!isDeepStrictEqual(existing.botPeer, message.botPeer) ||
 						!isDeepStrictEqual(existing.task, message.task))
 				) {
 					throw new WorkerControlIdentityConflictError(
@@ -1415,7 +1401,7 @@ export class WorkerAgentMailbox {
 				if (
 					replayReceipt &&
 					(replayKeyed
-						? (!existing && replayReceipt.digestVersion !== 3) ||
+						? (!existing && replayReceipt.digestVersion !== 3 && replayReceipt.digestVersion !== 4) ||
 							!receiptRecordsIntent(replayReceipt, message.messageId, message)
 						: !existing)
 				) {
@@ -1594,9 +1580,13 @@ export class WorkerAgentMailbox {
 		if (!evidence) return undefined;
 		const id = evidence.messageId;
 		if (evidence.kind === "control")
-			return evidence.digestVersion === 3 && receiptRecordsIntent(evidence, id, candidate);
+			return (
+				(evidence.digestVersion === 3 || evidence.digestVersion === 4) &&
+				receiptRecordsIntent(evidence, id, candidate)
+			);
 		const version = messageDigestVersion(evidence.env);
 		return (
+			(version === 4) === (candidate.botPeer !== undefined) &&
 			evidence.delegationObjectiveId === candidate.delegationObjectiveId &&
 			controlDigestFor(version, id, evidence) === controlDigestFor(version, id, candidate)
 		);

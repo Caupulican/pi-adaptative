@@ -192,7 +192,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession, manager: Sessi
 				if (!carries(request, HELPER_ASK)) return { content: [{ type: "text", text: WAITING }] };
 				seen.leaderHeard = {
 					carriesAsk: true,
-					carriesHelperId: carries(request, HELPER),
+					carriesHelperId: carries(request, `bot=${HELPER}`),
 				};
 				leaderHeardAsk.release();
 				return { content: [{ type: "text", text: LEADER_NOTED }] };

@@ -1,5 +1,5 @@
 /** Chat addresses select a conversation. Parsing a target never grants membership or sends a message. */
-import { BOT_OR_TEAM_ID_REGEX } from "./persistent-bot-team-codecs.ts";
+import { BOT_OR_TEAM_ID_REGEX } from "./bot-runtime-id.ts";
 
 export type ActiveChatTarget =
 	| { readonly kind: "root" }

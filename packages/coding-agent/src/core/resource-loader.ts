@@ -1179,53 +1179,36 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.extensionsResult = candidate;
 			this.applyExtensionSourceInfo(this.extensionsResult.extensions, metadataByPath);
 
-			// Discover external skills
-			const externalSkills: string[] = [];
-			for (const root of effectiveRoots) {
-				const skillsDir = join(root, "skills");
-				for (const entry of readResourceDirectory(skillsDir, { followSymbolicLinks: true })) {
-					if (!entry.isDirectory) continue;
-					const targetPath = resolveSkillEntryPath(entry);
-					externalSkills.push(targetPath);
-					metadataByPath.set(targetPath, { source: "external", scope: "user", origin: "top-level" });
-				}
-			}
-
-			// Precedence: CLI > user/project > bundled > additional; profiles filter each skill.
-			const resolvedEnabledSkills = new Map(
-				enabledSkillResources.map((resource) => [resource, mapSkillPath(resource)]),
-			);
-			const bundledSkillsDir = getBundledSkillsDir();
-			const bundledSkillPaths = discoverBundledSkillPaths(bundledSkillsDir);
 			const additionalSkillPaths = this.filterInstructionPaths(this.additionalSkillPaths);
-			const skillPaths = this.filterInstructionPaths(
-				this.noSkills
-					? this.mergePaths([...cliEnabledSkills], additionalSkillPaths)
-					: this.mergePaths(
-							[...cliEnabledSkills, ...resolvedEnabledSkills.values(), ...externalSkills, ...bundledSkillPaths],
-							additionalSkillPaths,
-						),
-				metadataByPath,
-			);
+			const collectSkills = (primary: string[]) =>
+				this.filterInstructionPaths(this.mergePaths(primary, additionalSkillPaths), metadataByPath);
+			if (this.noSkills) {
+				// Only explicit skill paths survive. A CLI extension package can also contain unrelated skills.
+				this.lastSkillPaths = collectSkills([]);
+				this.discoverableSkillPaths = this.lastSkillPaths;
+			} else {
+				const externalSkills: string[] = [];
+				for (const root of effectiveRoots) {
+					const skillsDir = join(root, "skills");
+					for (const entry of readResourceDirectory(skillsDir, { followSymbolicLinks: true })) {
+						if (!entry.isDirectory) continue;
+						const targetPath = resolveSkillEntryPath(entry);
+						externalSkills.push(targetPath);
+						metadataByPath.set(targetPath, { source: "external", scope: "user", origin: "top-level" });
+					}
+				}
 
-			this.lastSkillPaths = skillPaths;
-			const discoverableResolvedSkillPaths = resolvedPaths.skills
-				.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
-				.map((resource) => resolvedEnabledSkills.get(resource) ?? mapSkillPath(resource));
-			this.discoverableSkillPaths = this.filterInstructionPaths(
-				this.mergePaths(
-					[
-						...cliEnabledSkills,
-						...resolvedEnabledSkills.values(),
-						...discoverableResolvedSkillPaths,
-						...externalSkills,
-						...bundledSkillPaths,
-					],
-					additionalSkillPaths,
-				),
-				metadataByPath,
-			);
-			this.updateSkillsFromPaths(skillPaths, metadataByPath);
+				// Profiles can expose withheld paths to their editor. The session-wide switch above takes precedence.
+				const enabled = new Map(enabledSkillResources.map((resource) => [resource, mapSkillPath(resource)]));
+				const configured = resolvedPaths.skills
+					.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
+					.map((resource) => enabled.get(resource) ?? mapSkillPath(resource));
+				const primary = [...cliEnabledSkills, ...enabled.values()];
+				const defaults = [...externalSkills, ...discoverBundledSkillPaths(getBundledSkillsDir())];
+				this.lastSkillPaths = collectSkills([...primary, ...defaults]);
+				this.discoverableSkillPaths = collectSkills([...primary, ...configured, ...defaults]);
+			}
+			this.updateSkillsFromPaths(this.lastSkillPaths, metadataByPath);
 			this.reportAdditionalPaths("Skill", this.skillDiagnostics, additionalSkillPaths, this.additionalSkillPaths);
 
 			const collectFiles = (dir: string, suffix: string) =>

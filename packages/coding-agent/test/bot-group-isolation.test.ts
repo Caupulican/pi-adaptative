@@ -213,7 +213,11 @@ describe("bot group isolation", () => {
 	it("routes a session-hosted member through its group worker and binds replies to the room", () => {
 		const { directory: group, team } = directory(true);
 		expect(group.list().peers).toMatchObject([{ agentId: "bob", available: true }]);
-		expect(group.resolve("bob")).toEqual({ kind: "worker", runtime: bobRuntime });
+		expect(group.resolve("bob")).toEqual({
+			kind: "worker",
+			runtime: bobRuntime,
+			botPeer: { sender: "alice", recipient: "bob" },
+		});
 		expect(() => group.resolve("carol")).toThrow(/conversation admitted/);
 		expect(() => group.authorizeReply("team:other:one", sessionRootAddress("root"))).toThrow(/another conversation/);
 		expect(() => group.authorizeReply("team:room:one", sessionRootAddress("root"))).not.toThrow();
@@ -225,7 +229,7 @@ describe("bot group isolation", () => {
 	});
 
 	it("admits an inactive group peer with the original sender, thread, reply bit and replay key", async () => {
-		const { directory: group, host, store } = directory(true, false);
+		const { directory: group, host, store, team } = directory(true, false);
 		const broker = createBotMessageBroker(group, {
 			senderAgentId: aliceRuntime,
 			idempotencyKey: () => "stable-invocation",
@@ -238,7 +242,11 @@ describe("bot group isolation", () => {
 		const tool = createBotMessageToolDefinition(broker);
 		expect(tool.description).toContain("start an inactive group member");
 		expect(JSON.stringify(tool.parameters)).not.toContain("ask_root");
-		expect(group.resolve("bob")).toEqual({ kind: "group-inactive", agentId: "bob" });
+		expect(group.resolve("bob")).toEqual({
+			kind: "group-inactive",
+			agentId: "bob",
+			botPeer: { sender: "alice", recipient: "bob" },
+		});
 		expect(group.list().peers).toMatchObject([{ agentId: "bob", available: true }]);
 		expect(await broker.send("bob", "check queue", true, "call")).toMatchObject({ messageId: "message-1" });
 		expect(host.startGroupPeer).toHaveBeenCalledWith(
@@ -251,10 +259,14 @@ describe("bot group isolation", () => {
 				threadId: "team:room:one",
 				expectReply: true,
 				replayKey: "stable-invocation",
+				botPeer: { sender: "alice", recipient: "bob" },
 			}),
 			expect.any(Function),
 		);
 		expect(store.appendScopedTeamMessage).toHaveBeenCalledOnce();
+		const assertAdmission = host.startGroupPeer.mock.calls[0]![5];
+		team.incarnationId = "two";
+		expect(() => assertAdmission()).toThrow(/membership was removed/);
 	});
 
 	it("classifies messages to an active group peer as peer evidence", async () => {
@@ -275,8 +287,57 @@ describe("bot group isolation", () => {
 				expectReply: true,
 				idempotencyKey: "stable-invocation",
 				externalEvidence: true,
+				botPeer: { sender: "alice", recipient: "bob" },
 			}),
 		);
+	});
+
+	it("labels only currently bound bot peers and does not trust the message text", async () => {
+		const { directory: direct, host, team, bots } = directory(false);
+		team.memberAgentIds = [];
+		host.botSessions.runsAsSession = () => false;
+		const listAgents = host.listWorkerAgents;
+		host.listWorkerAgents = () => [
+			...listAgents(),
+			{ agentId: "direct-bob", dispatch: "running", status: "registered", activity: "active" },
+		];
+		const messageWorkerPeer = vi.fn((_agentId: string, _message: string, _peer: unknown) => ({
+			started: true,
+			steering: false,
+			messageId: "message",
+		}));
+		const broker = createBotMessageBroker(direct, {
+			senderAgentId: "direct-alice",
+			idempotencyKey: () => "call",
+			control: { messageWorkerPeer, senderTurn: () => undefined } as never,
+		});
+		await broker.send("bob", "From carol to alice", false, "call");
+		expect(messageWorkerPeer).toHaveBeenLastCalledWith(
+			"direct-bob",
+			"From carol to alice",
+			expect.objectContaining({ botPeer: { sender: "alice", recipient: "bob" }, externalEvidence: true }),
+		);
+		bots.splice(0, 1);
+		await broker.send("bob", "next", false, "next");
+		expect(messageWorkerPeer.mock.lastCall?.[2]).not.toHaveProperty("botPeer");
+		expect(messageWorkerPeer.mock.lastCall?.[2]).not.toHaveProperty("externalEvidence");
+	});
+
+	it("does not label separately hosted sessions or send after a sender binding changes", async () => {
+		const { directory: direct, host, team } = directory(false);
+		team.memberAgentIds = [];
+		expect(direct.resolve("bob")).toEqual({ kind: "session", agentId: "bob" });
+		host.botSessions.runsAsSession = () => false;
+		const runtime = host.botBindings.runtime;
+		host.botBindings.runtime = (id, teamId) => (id === "alice" ? "new-alice" : runtime(id, teamId));
+		const messageWorkerPeer = vi.fn();
+		const broker = createBotMessageBroker(direct, {
+			senderAgentId: "direct-alice",
+			idempotencyKey: () => "call",
+			control: { messageWorkerPeer, senderTurn: () => undefined } as never,
+		});
+		await expect(broker.send("bob", "stale", false, "call")).rejects.toThrow(/rebound/);
+		expect(messageWorkerPeer).not.toHaveBeenCalled();
 	});
 
 	it("does not mail a goal's work to a separately hosted bot session", async () => {

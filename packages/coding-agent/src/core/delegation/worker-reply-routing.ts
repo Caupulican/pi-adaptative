@@ -2,6 +2,7 @@
 
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { isSameBotPeer, reverseBotPeer } from "../orchestration/bot-peer.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
 import { recordDiscardedObligations } from "./obligation-ledger.ts";
 import { type SessionRootMailbox, type SessionRootReply, sessionRootReplyMessageId } from "./session-root-mailbox.ts";
@@ -68,6 +69,7 @@ export class WorkerReplyRouting {
 			throw new Error(`Logical worker agent '${target.agentId}' is retired.`);
 		}
 		const sourceAgentId = source.agentId;
+		const botPeer = request.botPeer ? reverseBotPeer(request.botPeer) : undefined;
 		const activity = this.port.activityForAgent(target);
 		const idempotencyKey = `peer-reply:${sourceAgentId}:${request.messageId}`;
 		this.port.assertIdempotencyTarget(target.agentId, idempotencyKey);
@@ -82,6 +84,7 @@ export class WorkerReplyRouting {
 			senderAgentId: sourceAgentId,
 			replyToMessageId: request.messageId,
 			...(request.externalEvidence ? { externalEvidence: true as const } : {}),
+			...(botPeer ? { botPeer } : {}),
 			...(request.threadId ? { threadId: request.threadId } : {}),
 			task: { kind: "agent_turn" },
 		};
@@ -127,6 +130,7 @@ export class WorkerReplyRouting {
 				kind: activity === "active" ? "steer" : "follow_up",
 				content: message,
 				...(request.externalEvidence ? { externalEvidence: true as const } : {}),
+				...(botPeer ? { botPeer } : {}),
 				senderAgentId: sourceAgentId,
 				replyToMessageId: request.messageId,
 				...(request.receiptOrigin ? { receiptOrigin: request.receiptOrigin } : {}),
@@ -526,6 +530,9 @@ export class WorkerReplyRouting {
 		}
 		if (request.threadId !== reply.threadId) {
 			throw new Error("Worker reply thread conflicts with the original request.");
+		}
+		if (!isSameBotPeer(request.botPeer ? reverseBotPeer(request.botPeer) : undefined, reply.botPeer)) {
+			throw new Error("Worker reply bot identity conflicts with the original request.");
 		}
 		const activeAcknowledgementId = sourceMailbox.getReplyAcknowledgementId(request.messageId);
 		if (activeAcknowledgementId && activeAcknowledgementId !== reply.messageId) {

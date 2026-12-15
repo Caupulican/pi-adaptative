@@ -1,10 +1,9 @@
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { groupBotRuntimeId, isGeneratedBotRuntimeId } from "./bot-runtime-id.ts";
+import { groupBotRuntimeId, BOT_OR_TEAM_ID_REGEX as ID, isGeneratedBotRuntimeId } from "./bot-runtime-id.ts";
 import { isGeneratedWorkerLaneId } from "./worker-lane-id.ts";
 
 export const BOT_RUNTIME_BINDINGS_CUSTOM_TYPE = "pi_bot_runtime_bindings";
-const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const MAX_BINDINGS = 1024;
 
 /**

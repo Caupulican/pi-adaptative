@@ -109,8 +109,8 @@ import { normalizeWorkerHaltReason, WorkerLaneHalts } from "./worker-halt.ts";
 import { type HostEventConsumingExecution, WorkerHostEventTransport } from "./worker-host-event-transport.ts";
 import {
 	assertInitialPeerReplay,
+	peerPresentationForEnqueue,
 	reconcileInitialPeerMailbox,
-	replayedPeerEvidence,
 	senderReceiptOrigin,
 } from "./worker-initial-peer.ts";
 import { workerAgentLane } from "./worker-lane-projection.ts";
@@ -1709,20 +1709,19 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			receiptOrigin: hostOrigin,
 			agentWords,
 			ownerDirect: requestedOwnerDirect,
-			externalEvidence: requestedEvidence,
 			...peerOptions
 		} = options;
 		const delegationObjectiveId = requestedDelegation ?? this.senderTurn(sender)?.objectiveId;
-		const externalEvidence =
-			replay && options.idempotencyKey
-				? replayedPeerEvidence(
-						this.getMailbox(target.agentId),
-						workerAgentMessageId(this.options.parentSessionId, options.idempotencyKey),
-						content,
-						{ ...options, ...(delegationObjectiveId ? { delegationObjectiveId } : {}) },
-						task,
-					)
-				: requestedEvidence;
+		const presentation = peerPresentationForEnqueue(
+			this.getMailbox(target.agentId),
+			this.options.parentSessionId,
+			this.sessionRootAddress,
+			replay,
+			content,
+			options,
+			delegationObjectiveId,
+			task,
+		);
 		const ownerDirect = !replay && sender === this.sessionRootAddress && requestedOwnerDirect === true;
 		const receiptOrigin = replay
 			? undefined
@@ -1741,7 +1740,8 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				kind,
 				content,
 				...peerOptions,
-				...(externalEvidence ? { externalEvidence } : {}),
+				externalEvidence: presentation.externalEvidence,
+				botPeer: presentation.botPeer,
 				...(receiptOrigin ? { receiptOrigin } : {}),
 				...(turnOrigin ? { turnOrigin } : {}),
 				...(delegationObjectiveId ? { delegationObjectiveId } : {}),

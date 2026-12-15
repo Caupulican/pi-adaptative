@@ -35,6 +35,7 @@ import type {
 	WorkerMailboxConversationMessage,
 } from "./worker-agent-control-coordinator.ts";
 import { bindWorkerAttemptTools, workerExecutionEvidence } from "./worker-attempt-tools.ts";
+import type { WorkerPeerDispatch } from "./worker-control-transcript.ts";
 import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
 import type {
 	WorkerConversation,
@@ -44,10 +45,10 @@ import type {
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
 import { parentContinuationWords, readWorkerFollowUp } from "./worker-follow-up-read.ts";
 import { createWorkerHostTools, WORKER_HOST_TOOL_NAMES } from "./worker-host-tools.ts";
-import { type InitialPeerPromptInput, initialPeerPrompt } from "./worker-initial-peer-prompt.ts";
 import { appendWorkerKnowledgeContext } from "./worker-knowledge-context.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { type NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
+import { peerTaskPrompt } from "./worker-peer-prompt.ts";
 import { estimateWorkerPrefixTokens, markWorkerBirthBoundary, reserveWorkerPrefix } from "./worker-prefix-warmer.ts";
 import { runProviderCompletionWithBackoff } from "./worker-provider-backoff.ts";
 import {
@@ -151,8 +152,7 @@ export interface WorkerResponseObservation {
 
 export interface WorkerAttemptExecutorOptions {
 	assertTaskFitness?(instructions: string, signal: AbortSignal): Promise<void>;
-	controlMessageId?: string;
-	initialPeer?: InitialPeerPromptInput;
+	dispatch: WorkerPeerDispatch;
 	request: WorkerRequest;
 	grant: ExecutionGrant;
 	executionPlan: WorkerExecutionPlan;
@@ -273,14 +273,11 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		signal: AbortSignal,
 	): Promise<void> => {
 		if (messages.length === 0 || !options.assertTaskFitness) return;
-		const continuations = parentContinuationWords(messages, options.controlMessageId, options.request.instructions);
+		const { instructions } = options.request;
+		const continuations = parentContinuationWords(messages, options.dispatch.controlMessageId, instructions);
 		if (continuations.length === 0) return;
-		await options.assertTaskFitness(
-			`${options.request.instructions}\nParent continuation:\n${continuations.join("\n")}`,
-			signal,
-		);
+		await options.assertTaskFitness(`${instructions}\nParent continuation:\n${continuations.join("\n")}`, signal);
 	};
-	const peerPrompt = initialPeerPrompt(options.initialPeer, options.controlMessageId, options.request.instructions);
 	const physicalSettlements = new Set<Promise<void>>();
 	const timers = options.timers ?? SYSTEM_TIMER_SOURCE;
 	const accountingTimers = timers.port("worker-accounting");
@@ -869,6 +866,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 						if (availableTokens !== undefined && availableTokens <= 0) {
 							throw new Error("Worker token budget exhausted before provider completion.");
 						}
+						const peerPrompt = peerTaskPrompt(options.dispatch, userPrompt, input.userPromptBody);
 						const { systemPrompt, cacheOptions } = prepareWorkerAttemptPrompt(
 							options,
 							rolePrompt,

@@ -5,6 +5,7 @@
  * these types, so callers keep importing them from there.
  */
 import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import type { BotPeerIdentity } from "../orchestration/bot-peer.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 
@@ -39,6 +40,8 @@ export interface AgentWords {
 }
 
 export interface WorkerAgentMessageOptions {
+	/** Host-verified aliases for a bot peer; routing still uses senderAgentId. */
+	botPeer?: BotPeerIdentity;
 	/** Host-only: peer evidence in an admitted group; never model-selected. */
 	externalEvidence?: true;
 	senderAgentId?: string;

@@ -29,7 +29,12 @@ import {
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	objectiveTakesNewWork,
 } from "./contracts.ts";
-import { assertObjectiveRouteOwner, dispatchPlacement, objectiveRouteOriginFields } from "./dispatch-request-fields.ts";
+import {
+	assertObjectiveRouteOwner,
+	botControlDispatchField,
+	dispatchPlacement,
+	objectiveRouteOriginFields,
+} from "./dispatch-request-fields.ts";
 import { OrchestrationEventStore } from "./event-store.ts";
 import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { sourceGoalId } from "./goal-objective-id.ts";
@@ -181,6 +186,7 @@ export interface PrepareAgentTurnInput {
 	instructions: string;
 	controlMessageId?: string;
 	controlForkMode?: string;
+	botControl?: OrchestrationDispatchRequest["botControl"];
 	dependsOnTaskIds?: readonly string[];
 	/**
 	 * Goal this turn's work belongs to. Supplying it (or `taskContext`) declares NEW work: the caller
@@ -249,6 +255,7 @@ type NormalizedDelegationInput = {
 		| "reviewScope"
 		| "senderAgentId"
 		| "initialPeer"
+		| "botControl"
 		| "knowledgeReferences"
 		| "subscriptions"
 		| "goalRequirementKeys"
@@ -530,6 +537,15 @@ export class DelegationOrchestrationLedger {
 		) {
 			throw new DurableTaskRuntimeError("Worker control message id is invalid.");
 		}
+		const { botControl } = botControlDispatchField(
+			{
+				botControl: input.botControl,
+				controlMessageId,
+				senderAgentId: input.senderAgentId,
+				ownerDirect: input.ownerDirect,
+			},
+			"worker turn",
+		);
 		const snapshot = this.runtime.getSnapshot();
 		const agent = snapshot.agents[agentId];
 		if (!agent) throw new DurableTaskRuntimeError(`Unknown logical worker agent '${agentId}'.`);
@@ -618,6 +634,9 @@ export class DelegationOrchestrationLedger {
 					attempt.dispatch.instructions !== instructions ||
 					attempt.dispatch.controlForkMode !== input.controlForkMode ||
 					attempt.dispatch.ownerDirect !== input.ownerDirect ||
+					!isDeepStrictEqual(attempt.dispatch.botControl, botControl) ||
+					((botControl !== undefined || attempt.dispatch.botControl !== undefined) &&
+						attempt.dispatch.senderAgentId !== input.senderAgentId) ||
 					!isDeepStrictEqual(attempt.dispatch.objectiveRouteOrigin, input.objectiveRouteOrigin) ||
 					!isDeepStrictEqual(attempt.dispatch.knowledgeReferences ?? [], evidence.knowledgeReferences ?? []) ||
 					!isDeepStrictEqual(attempt.dispatch.subscriptions ?? [], evidence.subscriptions ?? []) ||
@@ -675,6 +694,7 @@ export class DelegationOrchestrationLedger {
 				...(controlMessageId ? { controlMessageId } : {}),
 				...(input.controlForkMode ? { controlForkMode: input.controlForkMode } : {}),
 				...(input.senderAgentId ? { senderAgentId: input.senderAgentId } : {}),
+				...(botControl ? { botControl } : {}),
 				...(basis.dispatch.birthContextForkReference
 					? { birthContextForkReference: basis.dispatch.birthContextForkReference }
 					: {}),

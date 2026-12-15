@@ -124,8 +124,8 @@ import {
 
 export { normalizeBotOrTeamId, normalizedMemberIds } from "./persistent-bot-team-codecs.ts";
 
+import { BOT_OR_TEAM_ID_REGEX } from "./bot-runtime-id.ts";
 import {
-	BOT_OR_TEAM_ID_REGEX,
 	normalizeBotOrTeamId,
 	normalizedMemberIds,
 	parseBotRecord,

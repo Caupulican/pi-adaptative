@@ -55,6 +55,7 @@ export function botWorkerPorts(
 					expectReply: peer.expectReply,
 					externalEvidence: true,
 					idempotencyKey: peer.replayKey,
+					...(peer.botPeer ? { botPeer: peer.botPeer } : {}),
 					...(peer.turnOrigin ? { agentWords: { turnOrigin: peer.turnOrigin } } : {}),
 					receiptOrigin: peer.receiptOrigin,
 					delegationObjectiveId: peer.delegationObjectiveId,

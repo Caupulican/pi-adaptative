@@ -2,6 +2,10 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import {
+	catalogWorkerResourcePointers,
+	workerResourcePointerId,
+} from "../src/core/delegation/worker-resource-catalog.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { discoverBundledSkillPaths, replaceBundledSkillPaths } from "../src/core/skill-discovery.ts";
@@ -78,6 +82,14 @@ it("preserves other source precedence and does not add bundled skills when skill
 		await loader.reload();
 		loader.refreshSkills();
 		expect(loader.getActiveSkills()).toEqual([]);
+		expect(loader.getDiscoverableSkillPaths()).toEqual([]);
+		expect(
+			catalogWorkerResourcePointers({
+				cwd: dir,
+				resourceLoader: loader,
+				resourceProfiles: [{ resources: { skills: { allow: ["**"] } } }],
+			}),
+		).toEqual([]);
 	} finally {
 		await loader.dispose();
 		rmSync(dir, { recursive: true, force: true });
@@ -92,6 +104,8 @@ it.each([true, false])(
 		const skills = join(agentDir, "skills-fixture");
 		writeSkill(skills, "explicit-skill");
 		writeSkill(skills, "extension-skill");
+		const extensionPackage = join(dir, "cli-package");
+		writeSkill(join(extensionPackage, "skills"), "package-skill");
 		const explicit = join(skills, "explicit-skill", "SKILL.md");
 		const contributed = join(skills, "extension-skill", "SKILL.md");
 		const prompt = join(agentDir, "extension-prompt.md");
@@ -102,6 +116,7 @@ it.each([true, false])(
 			cwd: dir,
 			agentDir,
 			settingsManager: SettingsManager.inMemory({}),
+			additionalExtensionPaths: [extensionPackage],
 			additionalSkillPaths: [explicit],
 			noSkills,
 			noExtensions: true,
@@ -120,10 +135,20 @@ it.each([true, false])(
 			const names = loader.getActiveSkills().map((skill) => skill.name);
 			expect(names).toContain("explicit-skill");
 			expect(names.includes("extension-skill")).toBe(!noSkills);
+			expect(names.includes("package-skill")).toBe(!noSkills);
 			expect(loader.getPrompts().prompts.some((item) => item.filePath === prompt)).toBe(true);
 			expect(loader.getThemes().themes.some((item) => item.sourcePath === theme)).toBe(true);
 			loader.refreshSkills();
 			expect(loader.getActiveSkills().some((skill) => skill.name === "extension-skill")).toBe(!noSkills);
+			if (noSkills) {
+				expect(loader.getDiscoverableSkillPaths()).toEqual([explicit]);
+				const pointers = catalogWorkerResourcePointers({
+					cwd: dir,
+					resourceLoader: loader,
+					resourceProfiles: [{ resources: { skills: { allow: ["**"] } } }],
+				});
+				expect(pointers.map((pointer) => pointer.id)).toEqual([workerResourcePointerId("skill", explicit)]);
+			}
 		} finally {
 			await loader.dispose();
 			rmSync(dir, { recursive: true, force: true });

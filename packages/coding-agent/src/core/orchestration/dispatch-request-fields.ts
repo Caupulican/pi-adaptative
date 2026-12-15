@@ -9,9 +9,11 @@ import {
 } from "../../kernel/session/agent-identity.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
 import { isBotId } from "../delegation/bot-runtime-bindings.ts";
+import { MAX_MAILBOX_IDENTITY_CHARS, MAX_MAILBOX_MESSAGE_ID_CHARS } from "../delegation/worker-mailbox-byte-bounds.ts";
 import { modelIdentityKey } from "../models/model-identity.ts";
 import { planReleaseKey } from "../plan/plan-graph.ts";
 import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
+import { parseBotPeer } from "./bot-peer.ts";
 import { boolean, dispatchIdentifier } from "./codec-primitives.ts";
 import {
 	MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS,
@@ -30,16 +32,19 @@ import { DurableTaskRuntimeError } from "./task-runtime-state.ts";
 export function initialPeerDispatchField(
 	dispatch: Record<string, unknown>,
 	label: string,
-): { initialPeer?: NonNullable<OrchestrationDispatchRequest["initialPeer"]> } {
-	if (dispatch.initialPeer === undefined) return {};
+): Pick<OrchestrationDispatchRequest, "initialPeer" | "botControl"> {
+	const control = botControlDispatchField(dispatch, label);
+	if (dispatch.initialPeer === undefined) return control;
 	const peer = exactRecord(dispatch.initialPeer, `${label}.initialPeer`, [
 		"senderAgentId",
 		"threadId",
 		"expectReply",
 		"replayKey",
 		"room",
+		"botPeer",
 	]);
 	const initialPeer = {
+		...(peer.botPeer !== undefined ? { botPeer: parseBotPeer(peer.botPeer) } : {}),
 		senderAgentId: dispatchIdentifier(peer.senderAgentId, `${label}.initialPeer.senderAgentId`),
 		threadId: dispatchIdentifier(peer.threadId, `${label}.initialPeer.threadId`),
 		expectReply: boolean(peer.expectReply, `${label}.initialPeer.expectReply`),
@@ -61,12 +66,69 @@ export function initialPeerDispatchField(
 	if (
 		dispatch.controlMessageId === undefined ||
 		dispatch.ownerDirect === true ||
-		dispatch.executionKind === "managed-process"
+		dispatch.executionKind === "managed-process" ||
+		dispatch.botControl !== undefined
 	)
 		throw new DurableTaskRuntimeError(`${label}.initialPeer requires an in-process peer control message.`);
 	if (dispatch.senderAgentId !== initialPeer.senderAgentId)
 		throw new DurableTaskRuntimeError(`${label}.initialPeer sender conflicts with its dispatch.`);
 	return { initialPeer };
+}
+
+/** A peer-triggered turn carries its own identity and mailbox correlation, never its predecessor's. */
+function mailboxIdentifier(value: unknown, label: string, limit: number): string {
+	const id = dispatchIdentifier(value, label, limit);
+	if (!id.trim() || id !== id.trim()) throw new DurableTaskRuntimeError(`${label} is invalid.`);
+	return id;
+}
+
+export function botControlDispatchField(
+	dispatch: Record<string, unknown>,
+	label: string,
+): Pick<OrchestrationDispatchRequest, "botControl"> {
+	if (dispatch.botControl === undefined) return {};
+	if (
+		dispatch.initialPeer !== undefined ||
+		dispatch.ownerDirect === true ||
+		dispatch.executionKind === "managed-process" ||
+		dispatch.controlMessageId === undefined ||
+		dispatch.senderAgentId === undefined
+	)
+		throw new DurableTaskRuntimeError(`${label}.botControl requires an in-process peer control message.`);
+	mailboxIdentifier(dispatch.controlMessageId, `${label}.controlMessageId`, MAX_MAILBOX_MESSAGE_ID_CHARS);
+	mailboxIdentifier(dispatch.senderAgentId, `${label}.senderAgentId`, MAX_MAILBOX_IDENTITY_CHARS);
+	const control = exactRecord(dispatch.botControl, `${label}.botControl`, [
+		"botPeer",
+		"threadId",
+		"expectReply",
+		"replyToMessageId",
+	]);
+	if (control.expectReply !== undefined && control.expectReply !== true)
+		throw new DurableTaskRuntimeError(`${label}.botControl.expectReply must be true.`);
+	return {
+		botControl: {
+			botPeer: parseBotPeer(control.botPeer),
+			...(control.threadId !== undefined
+				? {
+						threadId: mailboxIdentifier(
+							control.threadId,
+							`${label}.botControl.threadId`,
+							MAX_MAILBOX_IDENTITY_CHARS,
+						),
+					}
+				: {}),
+			...(control.expectReply === true ? { expectReply: true as const } : {}),
+			...(control.replyToMessageId !== undefined
+				? {
+						replyToMessageId: mailboxIdentifier(
+							control.replyToMessageId,
+							`${label}.botControl.replyToMessageId`,
+							MAX_MAILBOX_MESSAGE_ID_CHARS,
+						),
+					}
+				: {}),
+		},
+	};
 }
 
 /** The runtime kind a durable dispatch names, if any. */
@@ -243,6 +305,7 @@ export function dispatchPlacement(value: unknown, label: string): ManagedLanePla
 
 export const DISPATCH_FIELDS = new Set([
 	"initialPeer",
+	"botControl",
 	"objectiveRouteOrigin",
 	"knowledgeReferences",
 	"subscriptions",

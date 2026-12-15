@@ -14,6 +14,11 @@ import {
 } from "../../kernel/worker-control-stamp.ts";
 import { INLINE_WORKER_MESSAGE_CHARS } from "./worker-agent-message-options.ts";
 
+export type WorkerTaskControl = Pick<
+	WorkerControlRecord,
+	"externalEvidence" | "mailboxId" | "from" | "to" | "th" | "reply"
+>;
+
 export interface WorkerControlTranscriptExpectation {
 	messageId: string;
 	content: string;
@@ -21,6 +26,7 @@ export interface WorkerControlTranscriptExpectation {
 	body?: string;
 	from?: string;
 	th?: string;
+	to?: string;
 	reply?: true;
 	attemptId?: string;
 }
@@ -50,10 +56,12 @@ export function matchesWorkerControlTranscriptExpectation(
 		control.id === expectation.attemptId &&
 		control.from === expectation.from &&
 		control.th === expectation.th &&
+		control.to === expectation.to &&
 		control.reply === expectation.reply &&
 		control.body !== undefined &&
 		expectation.body !== undefined &&
-		content?.slice(control.body.from, control.body.to) === expectation.body;
+		content?.slice(control.body.from, control.body.to) === expectation.body &&
+		content.slice(0, control.body.to).endsWith(expectation.content);
 	if (control?.k === "task" ? !linkedTask : expectation.content !== content)
 		throw new Error("Worker control transcript identity conflicts with existing content.");
 	if (expectation.externalEvidence === true && control?.externalEvidence !== true)
@@ -415,7 +423,7 @@ export function reconcileWorkerTaskContext(
 	attemptId: string,
 	prompt: string,
 	legacyText: () => string | undefined,
-	control?: Pick<WorkerControlRecord, "externalEvidence" | "mailboxId" | "from" | "th" | "reply">,
+	control?: WorkerTaskControl,
 	taskContext?: string,
 ): boolean | undefined {
 	const stamp = workerControlOf(message);
@@ -430,6 +438,7 @@ export function reconcileWorkerTaskContext(
 			stamp.mailboxId !== control.mailboxId ||
 			stamp.from !== control.from ||
 			stamp.th !== control.th ||
+			stamp.to !== control.to ||
 			stamp.reply !== control.reply
 		)
 			throw new Error("Worker attempt prompt conflicts with its peer control identity.");
@@ -448,7 +457,7 @@ export function projectWorkerAttemptTask(
 	prompt: string,
 	body: WorkerControlBody | undefined,
 	taskContext: string | undefined,
-	control?: Pick<WorkerControlRecord, "externalEvidence" | "mailboxId" | "from" | "th" | "reply">,
+	control?: WorkerTaskControl,
 ): UserMessage {
 	const content = taskContext ? `${prompt}\n\nCONTEXT FOR THIS TASK\n${taskContext}` : prompt;
 	const task: UserMessage = { role: "user", content, timestamp: Date.now() };

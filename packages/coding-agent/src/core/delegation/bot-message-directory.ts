@@ -361,12 +361,20 @@ export function createBotMessageDirectory(
 			}
 			const runtime = host.botBindings.runtime(alias, context.teamId, context.teamIncarnationId);
 			if (runtime === sender) throw new Error("A bot cannot message itself.");
+			const currentSender = store.getBot(sourceAlias);
+			const botPeer =
+				currentSender &&
+				!currentSender.retired &&
+				currentSender.remote !== true &&
+				host.botBindings.runtime(sourceAlias, context.teamId, context.teamIncarnationId) === sender
+					? { sender: sourceAlias, recipient: bot.agentId }
+					: undefined;
 			const recipient = host.listWorkerAgents().find((agent) => agent.agentId === runtime);
 			if (group && (!recipient || recipient.status === "retired" || !isIsolatedGroupBotRuntimeId(runtime)))
-				return { kind: "group-inactive", agentId: alias };
+				return { kind: "group-inactive", agentId: alias, ...(botPeer ? { botPeer } : {}) };
 			if (!recipient || recipient.status === "retired")
 				throw new Error(`Bot ${alias} is inactive in this parent session; ask the parent to start it.`);
-			return { kind: "worker", runtime };
+			return { kind: "worker", runtime, ...(botPeer ? { botPeer } : {}) };
 		},
 		startGroupPeer: (alias, message, peer) => {
 			const group = assertCurrent();
@@ -493,6 +501,7 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 				const delegationObjectiveId = turn?.objectiveId;
 				const outcome = await directory.startGroupPeer(resolved.agentId, normalizeWorkerMessageContent(message), {
 					senderAgentId: ports.senderAgentId,
+					...(resolved.botPeer ? { botPeer: resolved.botPeer } : {}),
 					threadId,
 					expectReply,
 					replayKey: ports.idempotencyKey(invocationId),
@@ -510,7 +519,8 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 				senderAgentId: ports.senderAgentId,
 				expectReply,
 				threadId,
-				...(threadId ? { externalEvidence: true as const } : {}),
+				...(threadId || resolved.botPeer ? { externalEvidence: true as const } : {}),
+				...(resolved.botPeer ? { botPeer: resolved.botPeer } : {}),
 				idempotencyKey: ports.idempotencyKey(invocationId),
 			});
 			if (!outcome.messageId)

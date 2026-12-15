@@ -5246,10 +5246,7 @@ export class WorkerDelegationController {
 		const verificationSubject = request.verificationOfTaskId ?? request.reviewOf?.taskId;
 		const executor = createWorkerAttemptExecutor({
 			reportCapabilities: reportCapabilitiesOf(prepared.attempt!.dispatch.executionContract?.worker),
-			...(prepared.attempt!.dispatch.initialPeer ? { initialPeer: prepared.attempt!.dispatch.initialPeer } : {}),
-			...(prepared.attempt!.dispatch.controlMessageId
-				? { controlMessageId: prepared.attempt!.dispatch.controlMessageId }
-				: {}),
+			dispatch: prepared.attempt!.dispatch,
 			requirementIds: prepared.attempt!.dispatch.requirementIds ?? [],
 			reportHandshake: this.deps.getSettingsManager().getWorkerDelegationSettings().reportHandshake,
 			request: workerRequest,
