@@ -196,16 +196,16 @@ export function workerCeilingOf(
 	return sessionWorkerCeiling(source);
 }
 
+/** Path translation for a known lane, or the reason its placement cannot be trusted. */
+export type WorkerLaneMove = ((entry: string) => string) | { readonly unplaced: string };
+
 /** Where a worker's directory lies among the worktree lanes (`WorkerLaneIsolation`). */
 export interface WorkerLanePlacement {
 	/**
 	 * The mover of the paths of a session at `sessionCwd` to their copy in the lane `directory` lies in; undefined when
 	 * `directory` is in no lane, `unplaced` with the cause when the lane's placement is not known.
 	 */
-	laneOf(
-		directory: string,
-		sessionCwd: string,
-	): ((entry: string) => string) | { readonly unplaced: string } | undefined;
+	laneOf(directory: string, sessionCwd: string): WorkerLaneMove | undefined;
 }
 
 /**
@@ -215,10 +215,7 @@ export interface WorkerLanePlacement {
  * placement is unknown (`unplaced`) holds the worker to nothing (no read root, no write root), and the ceiling keeps the
  * cause for its note (`describeCeilingHolds`).
  */
-function ceilingInLane(
-	ceiling: WorkerParentCeiling,
-	move: ((entry: string) => string) | { readonly unplaced: string },
-): WorkerParentCeiling {
+function ceilingInLane(ceiling: WorkerParentCeiling, move: WorkerLaneMove): WorkerParentCeiling {
 	if (typeof move !== "function")
 		return { ...ceiling, readOnly: true, writeRoots: [], readRoots: [], unplaced: move.unplaced };
 	return {

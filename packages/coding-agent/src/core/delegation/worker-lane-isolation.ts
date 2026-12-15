@@ -67,6 +67,7 @@ import {
 import type { ParentWriteOrigin } from "./parent-execution-context.ts";
 import { sameWorkerApartFromPlace } from "./worker-authority-resolver.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
+import type { WorkerLaneMove } from "./worker-parent-ceiling.ts";
 
 export interface WorkerLaneIsolationDeps {
 	/** Engine deps rooted at `cwd`; undefined only when no engine can be built. */
@@ -301,9 +302,14 @@ export class WorkerLaneIsolation {
 		return lane ? { engine, laneKey: lane.laneKey, worktreePath: lane.worktreePath } : undefined;
 	}
 
+	/** Locate the lane in the configured layout. Callers choose whether to verify its live registration. */
+	private layoutRoot(directory: string, engine = this.deps.engineDeps(directory)): string | undefined {
+		return engine && laneWorktreeOf(engine, directory);
+	}
+
 	/** The key of the lane `directory` lies in among `laneSources`: its real root, read while the lane exists. */
 	private sourceKey(engine: WorktreeSyncEngineDeps, directory: string): string | undefined {
-		const laneRoot = laneWorktreeOf(engine, directory);
+		const laneRoot = this.layoutRoot(directory, engine);
 		return laneRoot && canonical(laneRoot);
 	}
 
@@ -359,13 +365,9 @@ export class WorkerLaneIsolation {
 	 * lane, is held by the same placement. Undefined when `directory` is in no lane;
 	 * `unplaced` with the cause when no checkout is known.
 	 */
-	laneOf(
-		directory: string,
-		sessionCwd: string,
-	): ((entry: string) => string) | { readonly unplaced: string } | undefined {
-		const engine = this.deps.engineDeps(directory);
-		const laneRoot = engine && laneWorktreeOf(engine, directory);
-		if (!engine || !laneRoot) return undefined;
+	laneOf(directory: string, sessionCwd: string): WorkerLaneMove | undefined {
+		const laneRoot = this.layoutRoot(directory);
+		if (!laneRoot) return undefined;
 		if (placedWithin(laneRoot, sessionCwd)) return (entry) => entry;
 		const key = canonical(laneRoot);
 		const cached = this.laneSources.get(key);
@@ -376,13 +378,9 @@ export class WorkerLaneIsolation {
 	}
 
 	/** A goal's authority needs the current registration, never the cached placement of a retired lane. */
-	goalLaneOf(
-		directory: string,
-		sessionCwd: string,
-	): ((entry: string) => string) | { readonly unplaced: string } | undefined {
-		const engine = this.deps.engineDeps(directory);
-		const laneRoot = engine && laneWorktreeOf(engine, directory);
-		if (!engine || !laneRoot)
+	goalLaneOf(directory: string, sessionCwd: string): WorkerLaneMove | undefined {
+		const laneRoot = this.layoutRoot(directory);
+		if (!laneRoot)
 			return placedWithin(sessionCwd, directory)
 				? undefined
 				: { unplaced: "the worker's goal checkout is not a registered lane" };

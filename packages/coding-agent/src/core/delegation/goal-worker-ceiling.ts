@@ -16,16 +16,14 @@ import {
 	toolUnderShellLine,
 	type WorkerCeiling,
 	type WorkerHostScope,
+	type WorkerLaneMove,
 	type WorkerParentCeiling,
 } from "./worker-parent-ceiling.ts";
 import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";
 
 /** Freshly validated lane placement for projecting a goal's project-relative roots. */
 export interface WorkerGoalLanePlacement {
-	goalLaneOf(
-		directory: string,
-		sessionCwd: string,
-	): ((entry: string) => string) | { readonly unplaced: string } | undefined;
+	goalLaneOf(directory: string, sessionCwd: string): WorkerLaneMove | undefined;
 }
 
 function rootsAt(

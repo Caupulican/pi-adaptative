@@ -258,12 +258,8 @@ export const BOT_TEAM = {
 		`Bot ${agentId}: o estado dele não pôde ser publicado para as outras sessões (${reason}).`,
 	botTurnSpendNotRecorded: (agentId: string, reason: string) =>
 		`Bot ${agentId}: o gasto do turno não pôde ser registrado (${reason}).`,
-	botChargeFilesUnread: (
-		agentId: string,
-		named: readonly { readonly path: string; readonly reason: string }[],
-		more: number,
-	) =>
-		`Bot ${agentId}: ${named.map(({ path, reason }) => `${path} (${reason})`).join("; ")}${more > 0 ? ` e mais ${more}` : ""} não ${named.length + more === 1 ? "pôde ser lido" : "puderam ser lidos"} para conferir as cobranças de gasto dele, então o que ${named.length + more === 1 ? "ele guarda" : "eles guardam"} pode ser cobrado de novo à sessão principal.`,
+	botChargeFilesUnread: (agentId: string, files: string, more: number) =>
+		`O Pi não conseguiu conferir os gastos do bot ${agentId} em ${files}${more > 0 ? ` e mais ${more}` : ""}. A sessão principal pode contar alguns gastos duas vezes.`,
 	botChargeMarkNotKept: (agentId: string, reason: string) =>
 		`Bot ${agentId}: até onde a sessão principal guarda o gasto dele não pôde ser marcado na transcrição dele (${reason}); se o registro de gasto se perder, isso é relido só dos arquivos da sessão principal.`,
 	botTurnOutcomeNotRecorded: (agentId: string, reason: string) =>

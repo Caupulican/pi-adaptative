@@ -279,8 +279,10 @@ export class BotSessionLoader {
 					rootKeepsFile: () => entry.sender.hostKeepsFile(),
 					chargeNotRecorded: (reason) =>
 						entry.sender.warn(interfaceText().botTeam.botTurnSpendNotRecorded(agentId, reason)),
-					chargesUnread: (named, more) =>
-						entry.sender.warn(interfaceText().botTeam.botChargeFilesUnread(agentId, named, more)),
+					chargesUnread: (named, more) => {
+						const files = named.map(({ path, reason }) => `${path} (${reason})`).join("; ");
+						entry.sender.warn(interfaceText().botTeam.botChargeFilesUnread(agentId, files, more));
+					},
 					markNotKept: (reason) =>
 						entry.sender.warn(interfaceText().botTeam.botChargeMarkNotKept(agentId, reason)),
 					outcome: (summary, replyId) => this.ports.recordOutcome(agentId, summary, replyId),

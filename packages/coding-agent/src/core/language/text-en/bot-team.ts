@@ -316,16 +316,8 @@ export const BOT_TEAM = {
 		`Bot ${agentId}: its state could not be published for other sessions (${reason}).`,
 	botTurnSpendNotRecorded: (agentId: string, reason: string) =>
 		`Bot ${agentId}: its turn's spend could not be recorded (${reason}).`,
-	/**
-	 * The main session's files or directories a read-back of the bot's charges could not read: `named` each with why, and
-	 * `more` others.
-	 */
-	botChargeFilesUnread: (
-		agentId: string,
-		named: readonly { readonly path: string; readonly reason: string }[],
-		more: number,
-	) =>
-		`Bot ${agentId}: ${named.map(({ path, reason }) => `${path} (${reason})`).join("; ")}${more > 0 ? ` and ${more} more` : ""} could not be read back for its spend charges, so what ${named.length + more === 1 ? "it holds" : "they hold"} may be charged to the main session again.`,
+	botChargeFilesUnread: (agentId: string, files: string, more: number) =>
+		`Pi could not verify charges for bot ${agentId} in ${files}${more > 0 ? ` and ${more} more` : ""}. The main session may count some charges twice.`,
 	botChargeMarkNotKept: (agentId: string, reason: string) =>
 		`Bot ${agentId}: how far the main session holds its spend could not be marked in its transcript (${reason}); if its spend record is lost, that is read back from the main session's files alone.`,
 	botTurnOutcomeNotRecorded: (agentId: string, reason: string) =>
