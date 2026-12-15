@@ -1677,8 +1677,9 @@ header and must not end it. A dry run leaves the filesystem unchanged.
 Provider setup commands must load before inspecting an installation. A catalog refresh keeps
 provider order, tool support and pricing when several providers share the same feed. Both the full
 refresh and the Command Code sync stage public metadata without reading saved logins. They compare
-provider and model ID together before publishing. Malformed data or a missing provider stops the
-refresh. A provider alias resolves to its canonical model only within that provider. A public plan
+provider and model ID together before publishing. Catalogs must parse as TypeScript and each
+model key must be a string literal. Malformed data or a missing provider stops the refresh.
+A provider alias resolves to its canonical model only within that provider. A public plan
 label cannot authorize a request. Incomplete pricing stays marked, and reported cost wins even
 when the provider reports zero.
 Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts

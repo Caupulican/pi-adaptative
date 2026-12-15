@@ -21,7 +21,10 @@ it("accepts image catalog provider syntax and rejects truncated, empty or duplic
 	expect(() => catalogPairs(catalog(section("a", "x") + section("a", "y")))).toThrow("Duplicate catalog provider");
 	expect(() => catalogPairs(catalog('\t"a": {\n\t\t"x": {},\n'))).toThrow();
 	expect(() => catalogPairs(catalog("\tbroken: [],\n" + section("a", "x")))).toThrow("Unrecognized catalog provider");
-	expect(() => catalogPairs(catalog('\t"a": {\n\t\tbad-model: {},\n\t},\n'))).toThrow("Unrecognized model");
+	expect(() => catalogPairs(catalog('\t"a": {\n\t\tbad-model: {},\n\t},\n'))).toThrow("Unexpected token");
+	expect(() => catalogPairs(catalog('\t"a": {\n\t\tbadModel: {},\n\t},\n'))).toThrow(
+		"Unrecognized model in catalog provider: a",
+	);
 });
 
 it("preserves provider and model identity where slash-joined labels collide and accepts CRLF", () => {
