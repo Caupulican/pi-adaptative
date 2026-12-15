@@ -130,7 +130,7 @@ type TaskWatchArgs = Static<typeof parameters>;
 
 /** The description, with how the armer is woken: a worker is steered or continued, a session is steered or starts a turn. */
 function description(woken: string): string {
-	return `Wait on a file, a harness-managed process, a process id, a port, a command or a page without polling: the host checks the condition in code at no model cost and wakes you with the event when it becomes true (once; a condition that already holds when armed is the starting state), or when expiresAt passes without it. A command runs in your working directory and is admitted as your own shell call would be (a page as your own fetch call), at arming and at every check; its output comes back fenced as untrusted data. Arm it, then end your turn or do other work: you are woken, ${woken}. Do not sleep or loop on the condition. Cancel a watch you armed once you no longer wait on it.`;
+	return `Wait on a file, a harness-managed process, a process id, a port, a command or a page without polling: the host checks the condition in code at no model cost and wakes you with the event when it becomes true (once; a condition that already holds when armed is the starting state), or when expiresAt passes without it. A command runs in your working directory and is admitted as your own shell call would be (a page as your own fetch call), at arming and at every check. Any output excerpt is fenced as untrusted data. Arm it, then end your turn or do other work: you are woken, ${woken}. Do not sleep or loop on the condition. Cancel a watch you armed once you no longer wait on it.`;
 }
 
 /** The watch a call names: `watchId`, or `routineId` as earlier builds called it, exactly one of them. */
