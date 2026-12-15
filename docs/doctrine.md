@@ -890,6 +890,12 @@ fallback and the idle-stall fallback, so an abort-ignoring iterator could keep t
 forever.
 Enforced by: prose only
 
+**A worker that stops before its report sends no provider request.** Cancellation closes a
+started turn with one empty local abort record and zero usage. An exhausted turn budget
+prevents the turn from starting and reports the limit. Neither path consumes the pending halt
+or advances the provider turn count.
+Enforced by: packages/coding-agent/test/provider-request-budget-work.test.ts
+
 **The loop releases its abort forwarding listener on every exit.** Provider planning, stream events,
 message transformation and event delivery share one cleanup boundary. A rejection cannot leave a
 listener on the caller's signal; unrelated caller listeners remain owned by the caller.

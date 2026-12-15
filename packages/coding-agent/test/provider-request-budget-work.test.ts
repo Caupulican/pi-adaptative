@@ -11,7 +11,7 @@ import {
 	type UserMessage,
 } from "@caupulican/pi-ai";
 import { observeHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/history-work";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { applyContextGc } from "../src/core/context-gc.ts";
 import { buildWorkerHaltRequest, WorkerLaneHalts } from "../src/core/delegation/worker-halt.ts";
 import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/agent-loop.ts";
@@ -32,6 +32,7 @@ import {
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
 import { createToolFailureContextMemory } from "../src/kernel/tool-failure-memory.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
+import type { AgentEvent } from "../src/kernel/types.ts";
 
 const visionModel: Model<Api> = {
 	id: "vision",
@@ -367,17 +368,23 @@ it.each(["aborted", "error"] as const)(
 
 it.each(["aborted", "exhausted turn budget"] as const)("skips a worker report request when %s", async (stop) => {
 	const fixture = providerProjectionFixture(1);
-	fixture.config.getHaltRequest = () => buildWorkerHaltRequest("Stop before editing.");
+	const getHaltRequest = vi.fn(() => buildWorkerHaltRequest("Stop before editing."));
+	const onRunawayStop = vi.fn();
+	fixture.config.getHaltRequest = getHaltRequest;
+	fixture.config.onRunawayStop = onRunawayStop;
 	fixture.config.maxProviderTurns = 1;
 	const state = createAgentLoopContinuationState();
 	if (stop === "exhausted turn budget") state.providerTurns = 1;
 	const turnsBefore = state.providerTurns;
+	const events: AgentEvent[] = [];
 	let dispatches = 0;
 	const report = await runAgentLoop(
 		[],
 		fixture.source,
 		fixture.config,
-		() => {},
+		(event) => {
+			events.push(event);
+		},
 		stop === "aborted" ? AbortSignal.abort() : undefined,
 		() => {
 			dispatches++;
@@ -387,7 +394,34 @@ it.each(["aborted", "exhausted turn budget"] as const)("skips a worker report re
 	);
 	expect(dispatches).toBe(0);
 	expect(state.providerTurns).toBe(turnsBefore);
-	expect(report.some((row) => row.role === "assistant")).toBe(false);
+	expect(getHaltRequest).not.toHaveBeenCalled();
+	if (stop === "exhausted turn budget") {
+		expect(report).toEqual([]);
+		expect(events).toEqual([{ type: "agent_start" }, { type: "agent_end", messages: [] }]);
+		expect(onRunawayStop).toHaveBeenCalledExactlyOnceWith({
+			reason: "provider_turn_limit",
+			signature: "provider_turn_limit",
+			repeats: turnsBefore,
+		});
+		return;
+	}
+	// A started turn must close locally even when cancellation precedes the first provider request.
+	expect(onRunawayStop).not.toHaveBeenCalled();
+	expect(report).toHaveLength(1);
+	expect(report[0]).toMatchObject({
+		role: "assistant",
+		stopReason: "aborted",
+		content: [{ type: "text", text: "" }],
+		usage: createEmptyUsage(),
+	});
+	expect(events).toEqual([
+		{ type: "agent_start" },
+		{ type: "turn_start" },
+		{ type: "message_start", message: report[0], origin: "local" },
+		{ type: "message_end", message: report[0], origin: "local" },
+		{ type: "turn_end", message: report[0], toolResults: [] },
+		{ type: "agent_end", messages: report },
+	]);
 });
 
 it("keeps the durable halt instruction last when admission replans around a failed report", async () => {
