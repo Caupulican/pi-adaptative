@@ -98,10 +98,11 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		label: "Bots",
 		description:
 			"List returns bots and teams. Use create_team with displayName and members (local bot IDs) to save an idle team. Use ask_team with teamRef and message to assign work to all members, or start the message with @handle to reach just one. Use read_team with teamRef and the returned messageId to see subsequent shared-room reports. Report failed deliveries separately. Acceptance does not imply an answer. For bot creation, preserve the requested name in displayName and standing instructions in soul. Omit agentId unless the owner specified a handle. The default is an idle, read-only bot on the current model. Only request canWrite or standing leadership with the owner's explicit grant for this bot. Report name collisions without changing the existing bot or inventing a new name. Only you create bots. When a local leader requests a bot, use forLeader and tell that leader its id with ask. Ask sends a message or answers an open leader question. Replies arrive as events. Retire ends an idle bot's workers and session permanently. A working bot or one leading an open goal must finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
-		promptSnippet: "Create, list, ask, retire or lead bots. Use create_team, ask_team and read_team for groups.",
+		promptSnippet: "Create, list or ask bots and teams. Lead goals or retire bots.",
 		promptGuidelines: [
 			"Create a bot with displayName and soul. Report its ID and access. Only grant writes or leadership on explicit owner request.",
-			"For guided team design, load design-bot-team when available. Save bots before create_team(displayName, members). Use ask_team(teamRef, message) with @handle for one member. read_team(teamRef, messageId) shows later room excerpts. Verify completion separately.",
+			"For guided setup load design-bot-team. Save bots, then create_team(displayName, members). New teams are idle.",
+			"ask_team(teamRef, message) wakes all or one with @handle. read_team(teamRef, messageId) shows reports. Check completion separately.",
 		],
 		parameters: schema,
 		async execute(toolCallId, input, signal) {

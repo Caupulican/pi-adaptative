@@ -57,7 +57,11 @@ if (archive) {
 		copy("core/skill-block.d.mts");
 		copy("core/export-html/session-tree-foundations.d.mts");
 	}
-	// This is the package's generated dist tree; archive destinations are caller-owned and are never removed here.
-	rmSync(join(output, "bundled-resources"), { recursive: true, force: true });
+	// The build cleans before tsc. Asset-only refreshes replace instructions without deleting compiled extensions.
+	if (mode !== "--build") {
+		for (const folder of ["skills", "prompts"]) {
+			rmSync(join(output, "bundled-resources", folder), { recursive: true, force: true });
+		}
+	}
 	copy("bundled-resources/*", "bundled-resources", tree);
 }

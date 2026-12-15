@@ -373,7 +373,10 @@ it("reuses the request projection and its records while checking the file at dis
 		expect(vault.captureRequestContext()).toBe(projection);
 		expect(onSkillUsed).toHaveBeenCalledOnce();
 
-		writeFileSync(skills[0]!.filePath, "---\nname: chart-review\ndescription: updated\n---\nDifferent body.\n");
+		writeFileSync(
+			skills[0]!.filePath,
+			"---\nname: chart-review\ndescription: Guidance for reviewing charts.\n---\nDifferent body.\n",
+		);
 		expect(second.isDispatchCurrent?.()).toBe(false);
 		expect(vault.captureRequestContext().sections).toMatchObject([
 			{ name: "chart-review", section: expect.stringContaining("Different body.") },

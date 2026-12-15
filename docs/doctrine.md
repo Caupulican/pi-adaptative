@@ -1726,7 +1726,9 @@ session mutations serialize through
 Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
 
 **Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS` (3) non-duplicate headers (Jaccard overlap `< 0.7`) once per new user turn within the `MAX_DISCOVERED_SKILL_HEADERS` (8) session LRU capacity and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
-Keep at most one workflow header with declared triggers, including when restoring a session. Use positive
+Keep at most one workflow header with declared triggers, including when restoring a session.
+Clear that suggestion on a turn with no match. Keep explicitly loaded bodies under their separate
+retention rules. A body-only edit can refresh at dispatch, a policy edit requires current metadata. Use positive
 intent instead of ranking a workflow on its exclusion prose. Exact lookup and explicit search
 retain their normal eligibility checks. Unconfigured resources share the remaining turn slots.
 On an accepted switch, retire superseded model-selected workflow bodies while retaining deliberate

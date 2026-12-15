@@ -141,6 +141,8 @@
 		"packages/coding-agent/test/settings-router-selector.test.ts",
 		"packages/coding-agent/test/skill-comparison.test.ts",
 		"packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts",
+		"packages/coding-agent/test/skill-header-discovery.test.ts",
+		"packages/coding-agent/test/skill-vault-sticky-load.test.ts",
 		"packages/coding-agent/test/steering-certificate-store.test.ts",
 		"packages/coding-agent/test/task-steps-context-projection.test.ts",
 		"packages/coding-agent/test/team-schedule-binding.test.ts",
@@ -184,7 +186,6 @@
 		"packages/coding-agent/test/repo-tier-and-test-guard.test.ts",
 		"packages/coding-agent/test/request-snapshot-fingerprints.test.ts",
 		"packages/coding-agent/test/session-background-append.test.ts",
-		"packages/coding-agent/test/skill-header-discovery.test.ts",
 		"packages/coding-agent/test/state-store-retention.test.ts",
 		"packages/coding-agent/test/worker-conversation-cache-retention.test.ts"
 	]
