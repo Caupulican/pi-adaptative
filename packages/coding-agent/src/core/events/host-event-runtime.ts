@@ -50,6 +50,7 @@ import type { AcceptedHostEvent, HostEventDelivery } from "./host-event-state.ts
 
 export interface HostEventRuntimeTransaction {
 	readonly snapshot: TaskRuntimeProjection;
+	checkAdmission(guard: () => void): void;
 	commit(input: AppendOrchestrationEventInput): void;
 }
 
@@ -79,7 +80,8 @@ export interface HostEventDeliveryTransaction {
 	readonly event: AcceptedHostEvent;
 	readonly delivery: HostEventDelivery;
 	readonly binding: HostEventDeliveryBinding;
-	acknowledgeMailbox(): void;
+	/** Run the physical mailbox write and its admission checks before recording the receipt. */
+	publishMailbox(write: () => void): void;
 	/** Call only after the exact physical mailbox write, while its lock remains held. */
 	acknowledgeMailboxSettlement(): void;
 	consume(receipt: HostEventTranscriptReceipt): void;
@@ -317,7 +319,7 @@ export class HostEventRuntime {
 			const source = tx.snapshot.eventSources[envelope.sourceId];
 			if (source && envelope.sourceSequence <= source.retiredThrough)
 				throw new HostEventError("outside_replay_horizon", "Host event is outside the retained replay horizon.");
-			assertWorkerReceiptAdmission(context.origin);
+			tx.checkAdmission(() => assertWorkerReceiptAdmission(context.origin));
 			this.pruneWithin(tx);
 			commitHostEvent(tx, "host_event.accepted", envelope.event.eventId, {
 				envelope,
@@ -344,7 +346,7 @@ export class HostEventRuntime {
 				}
 				return;
 			}
-			assertWorkerReceiptAdmission(context.origin);
+			tx.checkAdmission(() => assertWorkerReceiptAdmission(context.origin));
 			commitHostEvent(tx, "host_source.sealed", seal.sourceId, {
 				seal,
 				consumerId: context.consumerId,
@@ -462,10 +464,11 @@ export class HostEventRuntime {
 					event: accepted,
 					delivery,
 					binding,
-					acknowledgeMailbox: () => {
+					publishMailbox: (write) => {
 						ensureActive();
 						if (phase !== "enqueue")
 							throw new HostEventError("invalid", "Mailbox receipt is only valid at enqueue.");
+						tx.checkAdmission(write);
 						if (tx.snapshot.eventDeliveries[binding.deliveryId].mailboxAccepted) return;
 						commitHostEvent(tx, "host_event.mailbox_accepted", binding.deliveryId, { binding });
 					},

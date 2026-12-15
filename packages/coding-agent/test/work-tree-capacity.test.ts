@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import type { AttemptStatus } from "../src/core/orchestration/contracts.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
+import { OrchestrationConcurrencyError } from "../src/core/orchestration/event-store-errors.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import type { AttemptRuntimeState } from "../src/core/orchestration/task-runtime-state.ts";
@@ -14,6 +15,7 @@ import {
 	WorkTreeCapacityError,
 	workTreeHeadroom,
 } from "../src/core/orchestration/work-tree-capacity.ts";
+import { retainWorkerReceiptAdmission } from "../src/core/orchestration/worker-receipt-origin.ts";
 
 function projection(statuses: readonly AttemptStatus[]) {
 	const attempts: Record<string, AttemptRuntimeState> = {};
@@ -123,4 +125,105 @@ it("does not resolve settings for unrelated events or scan attempts above their 
 	};
 	assertWorkTreeCapacity(state, bounded, ceiling, { type: "attempt.queued" });
 	expect(reads).toBe(1);
+});
+
+it("pins the freshly synchronized pre-append projection while admitting a new task", () => {
+	using home = mkdtempDisposableSync(join(tmpdir(), "pi-tree-admission-read-"));
+	const options = { orchestrationHome: ownerOrchestrationHome(home.path), sessionId: "root" };
+	const store = new OrchestrationEventStore(options);
+	const runtime = new DurableTaskRuntime({ store });
+	const other = new DurableTaskRuntime({ store: new OrchestrationEventStore(options) });
+	const objective = runtime.createObjective({ title: "Work", description: "Read" });
+	const external = other.createObjective({ title: "Concurrent work", description: "Other writer" });
+	const before = store.lastCommittedOrdinal();
+	const origin = { sessionId: "root", leafId: "owner" };
+	let checked = 0;
+	retainWorkerReceiptAdmission(origin, (enqueue) => {
+		checked++;
+		const snapshot = runtime.getSnapshot();
+		expect(snapshot.lastOrdinal).toBe(before);
+		expect(snapshot.objectives[external.objectiveId]).toBeDefined();
+		expect(snapshot.tasks.child).toBeUndefined();
+		expect(snapshot.attempts[enqueue!.attemptId]).toBeUndefined();
+		expect(enqueue?.taskId).toBe("child");
+		expect(Object.isFrozen(snapshot)).toBe(true);
+		expect(() => runtime.createObjective({ title: "Forbidden", description: "Reentrant write" })).toThrow(
+			/re-enter|transaction/i,
+		);
+	});
+	const prepared = runtime.prepareTaskAttempt(
+		{ taskId: "child", objectiveId: objective.objectiveId, title: "Child", description: "Read", role: "implementer" },
+		{ taskId: "child", profileId: "reader", instructions: "Read", resourcePointerIds: [], receiptOrigin: origin },
+	);
+	expect(checked).toBe(1);
+	expect(prepared.attempt.status).toBe("queued");
+	expect(runtime.getSnapshot().tasks.child?.attemptIds).toContain(prepared.attempt.attemptId);
+	expect(store.lastCommittedOrdinal()).toBe(before + 1);
+});
+
+it("leaves no queued attempt on a failed fence and checks stale ordinals before running it", () => {
+	using home = mkdtempDisposableSync(join(tmpdir(), "pi-tree-admission-refused-"));
+	const options = { orchestrationHome: ownerOrchestrationHome(home.path), sessionId: "root" };
+	const store = new OrchestrationEventStore(options);
+	const runtime = new DurableTaskRuntime({ store });
+	const other = new DurableTaskRuntime({ store: new OrchestrationEventStore(options) });
+	const objective = runtime.createObjective({ title: "Work", description: "Read" });
+	runtime.createTask({
+		taskId: "queued",
+		objectiveId: objective.objectiveId,
+		title: "Queued",
+		description: "Read",
+		role: "implementer",
+	});
+	const origin = { sessionId: "root", leafId: "owner" };
+	const dispatch = {
+		taskId: "queued",
+		profileId: "reader",
+		instructions: "Read",
+		resourcePointerIds: [],
+		receiptOrigin: origin,
+	};
+	const before = store.lastCommittedOrdinal();
+	let checked = 0;
+	retainWorkerReceiptAdmission(origin, (enqueue) => {
+		checked++;
+		expect(runtime.getSnapshot().tasks.queued?.attemptIds).toEqual([]);
+		expect(enqueue?.taskId).toBe("queued");
+		throw new Error("receipt fence refused");
+	});
+	expect(() => runtime.queueAttempt("queued", dispatch)).toThrow("receipt fence refused");
+	expect(checked).toBe(1);
+	expect(store.lastCommittedOrdinal()).toBe(before);
+	expect(runtime.getSnapshot().tasks.queued?.attemptIds).toEqual([]);
+	const freshOrigin = { sessionId: "root", leafId: "fresh" };
+	retainWorkerReceiptAdmission(freshOrigin, () => {
+		throw new Error("fresh fence refused");
+	});
+	expect(() =>
+		runtime.prepareTaskAttempt(
+			{
+				taskId: "refused",
+				objectiveId: objective.objectiveId,
+				title: "Refused",
+				description: "Read",
+				role: "implementer",
+			},
+			{
+				taskId: "refused",
+				profileId: "reader",
+				instructions: "Read",
+				resourcePointerIds: [],
+				receiptOrigin: freshOrigin,
+			},
+		),
+	).toThrow("fresh fence refused");
+	expect(store.lastCommittedOrdinal()).toBe(before);
+	expect(runtime.getSnapshot().tasks.refused).toBeUndefined();
+	const added = other.createObjective({ title: "Later", description: "After refusal" });
+	expect(runtime.getSnapshot().objectives[added.objectiveId]).toBeDefined();
+	const current = store.lastCommittedOrdinal();
+	expect(() => runtime.queueAttempt("queued", dispatch, undefined, before)).toThrow(OrchestrationConcurrencyError);
+	expect(checked).toBe(1);
+	expect(store.lastCommittedOrdinal()).toBe(current);
+	expect(runtime.getSnapshot().tasks.queued?.attemptIds).toEqual([]);
 });

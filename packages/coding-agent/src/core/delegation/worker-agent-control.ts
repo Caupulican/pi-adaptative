@@ -1470,10 +1470,9 @@ export class WorkerAgentMailbox {
 			undefined,
 			hostEvent
 				? (write) =>
-						hostEvent.hostEvents.guardedDelivery(hostEvent.binding, "enqueue", (transaction) => {
-							write();
-							transaction.acknowledgeMailbox();
-						})
+						hostEvent.hostEvents.guardedDelivery(hostEvent.binding, "enqueue", (transaction) =>
+							transaction.publishMailbox(write),
+						)
 				: undefined,
 		);
 		if (created) this.notify();

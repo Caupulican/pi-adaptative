@@ -114,6 +114,7 @@ import { type BotStoreRead, readBotTeamStore } from "./bot-team-store-file.ts";
 import { assertBotReachable, requireLocalGroupBot } from "./bot-unreachable.ts";
 import {
 	admitNewTeam,
+	assertTeamCoordinatorUpdate,
 	composeTeamRecord,
 	type PersistentTeamMemberDelivery,
 	type PersistentTeamMessage,
@@ -129,7 +130,7 @@ import {
 	normalizedMemberIds,
 	parseBotRecord,
 	parseTeamMessage,
-	parseTeamRecord,
+	parseTeamRoster,
 } from "./persistent-bot-team-codecs.ts";
 import {
 	botLiveState,
@@ -573,6 +574,7 @@ export class PersistentBotTeamStore {
 		const intakeSessions = [...this.routineIntakeSessions.values()];
 		const data = {
 			version: Math.max(
+				[...this.teams.values()].some((team) => team.coordinatorAgentId !== undefined) ? 13 : 3,
 				[...this.bots.values()].some((bot) => bot.creationReceipt) ? 11 : 3,
 				[...this.teams.values()].some((team) => team.creationReceipt) ||
 					[...this.teamMessages.values()].some((rows) => rows.some((row) => row.roomContext !== undefined))
@@ -667,6 +669,7 @@ export class PersistentBotTeamStore {
 			parsed = JSON.parse(raw);
 		}
 		let storeVersion: number | undefined;
+		let teams: PersistentTeamRecord[] = [];
 		if (raw !== undefined) {
 			if (!isRecordObject(parsed)) throw new Error("Bot and team store is not an object.");
 			if (
@@ -678,6 +681,7 @@ export class PersistentBotTeamStore {
 			)
 				throw new Error("Bot and team store has an invalid envelope.");
 			storeVersion = parsed.version;
+			teams = parseTeamRoster(parsed.teams, storeVersion);
 		}
 		// Versions 3 to 6 share the current shape (a revision counter, no legacy routine key); `routine-store-format.ts` says what each adds.
 		const currentStoreFormat = storeVersion !== undefined && storeVersion >= 3;
@@ -715,14 +719,7 @@ export class PersistentBotTeamStore {
 			}
 		}
 
-		if (Array.isArray(parsed.teams)) {
-			for (const rawTeam of parsed.teams) {
-				const team = parseTeamRecord(rawTeam);
-				if (team) {
-					this.teams.set(team.teamId, team);
-				}
-			}
-		}
+		for (const team of teams) this.teams.set(team.teamId, team);
 
 		if (isRecordObject(parsed.teamMessages)) {
 			for (const [teamId, rawMessages] of Object.entries(parsed.teamMessages)) {
@@ -1035,7 +1032,9 @@ export class PersistentBotTeamStore {
 	}
 
 	private writeTeam(record: PersistentTeamRecord): PersistentTeamRecord {
-		const prior = new Set(this.teams.get(record.teamId)?.memberAgentIds);
+		const existing = this.teams.get(record.teamId);
+		assertTeamCoordinatorUpdate(record, existing);
+		const prior = new Set(existing?.memberAgentIds);
 		for (const id of record.memberAgentIds) if (!prior.has(id)) requireLocalGroupBot(id, this.bots.get(id));
 		this.teams.set(record.teamId, record);
 		this.ensureTeamMemoryFile(record.teamId);
@@ -1045,9 +1044,9 @@ export class PersistentBotTeamStore {
 
 	createTeam(input: UpsertPersistentTeamInput, receipt?: RosterCreationReceipt): PersistentTeamRecord {
 		return this.mutate(() => {
-			const previous = admitNewTeam(this.teams, input, receipt);
-			if (previous) return this.teamView(previous);
-			return this.writeTeam(composeTeamRecord(input, undefined, new Date().toISOString(), randomUUID, receipt));
+			const record = composeTeamRecord(input, undefined, new Date().toISOString(), randomUUID, receipt);
+			const previous = admitNewTeam(this.teams, record, input.memberAgentIds.length);
+			return previous ? this.teamView(previous) : this.writeTeam(record);
 		});
 	}
 

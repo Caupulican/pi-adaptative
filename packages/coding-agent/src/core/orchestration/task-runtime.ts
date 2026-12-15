@@ -64,6 +64,7 @@ import { assertObjectiveEvidenceHeadroom, assertProjectionHeadroom, describeObje
 import { assertRetentionPruneAllowed } from "./retention-eligibility.ts";
 import { RetentionPlanStaleError, type RetentionPrunedPayload, retentionPruneEventInput } from "./retention-event.ts";
 import { parseInputRiskBudget } from "./risk-budget.ts";
+import { TaskRuntimeAdmission } from "./task-runtime-admission.ts";
 import {
 	approvalFromPayload,
 	assertAcceptanceCriteria,
@@ -84,7 +85,6 @@ import { assertRecordHasCapacity, projectionCapacity } from "./task-runtime-proj
 import { readTaskRuntimeProjection } from "./task-runtime-reader.ts";
 import {
 	agentForResumeRequest,
-	applyOrchestrationEvent,
 	assertAgentRetirementEligible,
 	assertAttemptFinishTransition,
 	assertAttemptGrantTransition,
@@ -134,7 +134,7 @@ import {
 	terminalTaskStatus,
 } from "./task-runtime-state.ts";
 import { assertVerificationDependenciesReady, taskAwaitsVerification } from "./verification-identity.ts";
-import { assertWorkTreeCapacity, workTreeHeadroom } from "./work-tree-capacity.ts";
+import { workTreeHeadroom } from "./work-tree-capacity.ts";
 import { assertWorkerReceiptAdmission } from "./worker-receipt-origin.ts";
 import { type WorkerReceiptAcknowledgement, workerReceiptAcknowledgementFor } from "./worker-receipt-publication.ts";
 
@@ -192,7 +192,7 @@ export class DurableTaskRuntime {
 	private readonly treeCeiling: (() => number) | undefined;
 	/** Immutable once adopted: every assignment deep-freezes it, so getSnapshot() shares it. */
 	private state: TaskRuntimeProjection;
-	private hostTransactionActive = false;
+	private readonly admission = new TaskRuntimeAdmission();
 
 	constructor(options: DurableTaskRuntimeOptions) {
 		this.store = options.store;
@@ -219,6 +219,8 @@ export class DurableTaskRuntime {
 
 	/** The shared immutable projection. Its object identity is a valid memo key across appends. */
 	getSnapshot(lockOptions?: Readonly<AtomicFileLockOptions>): TaskRuntimeProjection {
+		const locked = this.admission.snapshot;
+		if (locked) return locked;
 		this.refresh(lockOptions);
 		return this.state;
 	}
@@ -1322,8 +1324,7 @@ export class DurableTaskRuntime {
 	}
 
 	private refresh(lockOptions?: Readonly<AtomicFileLockOptions>, expectedLastOrdinal?: number): void {
-		if (this.hostTransactionActive)
-			throw new DurableTaskRuntimeError("Cannot refresh or re-enter a borrowed host event transaction.");
+		this.admission.assertIndependent();
 		this.state = deepFreeze(readTaskRuntimeProjection(this.store, this.state));
 		if (expectedLastOrdinal !== undefined && expectedLastOrdinal !== this.state.lastOrdinal)
 			throw new OrchestrationConcurrencyError(expectedLastOrdinal, this.state.lastOrdinal);
@@ -1335,16 +1336,14 @@ export class DurableTaskRuntime {
 		lockOptions?: Readonly<AtomicFileLockOptions>,
 		assertAdmission?: (occurredAt: string) => void,
 	): void {
+		this.admission.assertIndependent();
 		this.compactCurrentProjection(lockOptions);
 		let admittedProjection: TaskRuntimeProjection | undefined;
 		const event = this.store.append(input, {
 			expectedLastOrdinal: this.state.lastOrdinal,
 			validateBeforeCommit: (candidate) => {
-				if (candidate.ordinal > this.state.lastOrdinal) {
-					admittedProjection = applyOrchestrationEvent(this.state, candidate, "admission");
-					assertWorkTreeCapacity(this.state, admittedProjection, this.treeCeiling, candidate);
-					assertAdmission?.(candidate.occurredAt);
-				}
+				if (candidate.ordinal > this.state.lastOrdinal)
+					admittedProjection = this.admission.candidate(this.state, candidate, this.treeCeiling, assertAdmission);
 			},
 			...(lockOptions ? { lockOptions } : {}),
 		});
@@ -1364,34 +1363,22 @@ export class DurableTaskRuntime {
 
 	private transactHostEvents<T>(operation: (transaction: HostEventRuntimeTransaction) => T): T {
 		this.refresh();
-		return this.store.transact(this.state.lastOrdinal, (transaction) => {
-			this.hostTransactionActive = true;
-			let active = true;
-			const runtime = this;
-			try {
-				return operation({
-					get snapshot() {
-						if (!active) throw new DurableTaskRuntimeError("Host event transaction capability expired.");
-						return runtime.state;
-					},
-					commit: (input) => {
-						if (!active) throw new DurableTaskRuntimeError("Host event transaction capability expired.");
-						let next: TaskRuntimeProjection | undefined;
-						transaction.append(input, {
-							expectedLastOrdinal: this.state.lastOrdinal,
-							validateBeforeCommit: (candidate) => {
-								next = applyOrchestrationEvent(this.state, candidate, "admission");
-								assertWorkTreeCapacity(this.state, next, this.treeCeiling, candidate);
-							},
-						});
-						if (next) this.state = deepFreeze(next);
-					},
-				});
-			} finally {
-				active = false;
-				this.hostTransactionActive = false;
-			}
-		});
+		return this.store.transact(this.state.lastOrdinal, (transaction) =>
+			this.admission.hostTransaction(
+				() => this.state,
+				(input) => {
+					let next: TaskRuntimeProjection | undefined;
+					transaction.append(input, {
+						expectedLastOrdinal: this.state.lastOrdinal,
+						validateBeforeCommit: (candidate) => {
+							next = this.admission.candidate(this.state, candidate, this.treeCeiling);
+						},
+					});
+					if (next) this.state = deepFreeze(next);
+				},
+				operation,
+			),
+		);
 	}
 
 	private nowIso(): string {

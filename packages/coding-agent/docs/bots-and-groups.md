@@ -14,7 +14,9 @@ Approve setup alone to save an idle roster. To try a real case, name the example
 
 > Set up that team and try it once on the redacted ticket I supplied. Draft a reply and show me the checks. Leave scheduling off.
 
-The default coordinator is a read-only group member. Pi can address that member and let it ask peers for replies. You stay in the main chat. This role gives no standing leader privileges. A directed assignment still belongs to the shared room. Keep private direct-chat material out of it. An ordinary group assignment without a member address goes to the whole roster. When you write directly in a room, successful replies do not wake the root model. Work Pi assigns through the bot tool can wake it to review the result.
+Once you approve the lead, Pi saves that member as the team's coordinator. The coordinator receives ordinary assignments and scheduled checks, and can ask specialists for replies. You stay in the main chat. This role grants no extra permissions. If the coordinator is unavailable, Pi reports the failed delivery. It never sends that job to the whole team as a fallback.
+
+Assignments stay in the shared room, including those addressed to one member. Keep private direct-chat material out of it. When you write directly in a room, successful replies stay there. Work Pi assigns through the bot tool can wake it to review the result.
 
 Pi can use `read_team` with the returned team reference and assignment ID to read the latest twelve subsequent member reports. It returns excerpts of member outcomes and a count of other assignments. Requests between members stay in the room and do not count as reports. Verify the worker report or artifact before attributing an answer to a particular job. The room retains up to 200 messages. Each assignment captures a short, fixed snapshot of prior room activity so a retry sees the same context. A missing or expired record cannot establish completion.
 
@@ -409,7 +411,7 @@ If a dispatch was interrupted, Pi looks up the original receipt before deciding 
 
 Upgrade every desktop and daemon using the same agent directory together. Session clocks, daily windows and
 bot creation receipts can raise the shared roster and routine store to format 11. Team schedule bindings and retained
-recipient notices can require format 12. Version 0.105.34 reads
+recipient notices can require format 12. A team with a saved coordinator requires format 13. Version 0.105.34 reads
 through format 10. Old builds can also reject migrated usage snapshots, version 2 linked job records, version 2 mailbox envelopes and version 3 replay receipts. Pi can replay an old message while the original record still proves its goal. If only an older receipt remains, Pi refuses the retry because it cannot verify which goal owned the message. Check the saved result before issuing fresh work.
 Upgrade both paired machines before relying on late invoices.
 
@@ -446,6 +448,11 @@ You can create a standing leader by asking for one in conversation. A goal leade
 by the main session for a single assignment retires after that goal. The roster marks which bots are leaders.
 At a configured depth of two, a leader may delegate part of its goal to another standing leader. The parent
 goal waits for each of these outcomes before closing.
+
+When you give a standing leader a different goal or return to direct chat, Pi retires idle helpers
+from the finished assignment before switching the leader. This also works after Pi trims the old
+goal history if each worker still has a record tying its last completed turn to that goal. Pending
+replies, unfinished work and unrelated helpers block the switch. Independent group chats stay open.
 
 ## Leaders lead goals
 
@@ -667,8 +674,12 @@ Use existing, reachable local bot names in the member list:
 ```
 
 You can also ask Pi in ordinary language to create a group from existing bots. Pi saves an idle group with
-`create_team`. A separate `ask_team` action sends the requested work to it. An instruction without an `@handle`
-addresses all members, and an instruction beginning with `@handle` addresses that member.
+`create_team`. A separate `ask_team` action sends the requested work to it. You can name a coordinator in
+ordinary language during setup. Assignments and interval schedules go to that member by default. Without a
+coordinator, they reach all members. An explicit `@handle` selects one member in either case.
+
+The coordinator is fixed when you create the room. You can change other members. To use a different
+coordinator, create a new team and explicitly activate any schedules you want for it.
 
 While a group is open, ordinary text goes to that group. A message beginning with `@member` targets that member
 inside the open group. A message without that prefix goes to all members. An unrelated bot name is refused. Linked machines are reached directly over the link and
@@ -696,7 +707,10 @@ Group schedules use intervals. Save one from the project's root session and insp
 /team schedule rm review
 ```
 
-You can also ask in ordinary language for a named group to perform a task on an interval. The saved schedule is
+> Ask team Support to check the queue every 30 minutes.
+
+On a team created with a coordinator, this wakes just that member. The coordinator can then ask
+specialists for help. On a team without one, the same request wakes all members. The saved schedule is
 bound to the project and the group's current identity. A matching project root must be open for delivery. The away
 daemon does not dispatch group schedules. A group removed and recreated under the same name is a new group and
 cannot receive the old schedule. An older schedule without a project or group identity waits until you explicitly

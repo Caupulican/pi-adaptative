@@ -17,6 +17,13 @@ import type {
 /** The identifier domain bots, teams and their stored records share. */
 export const BOT_OR_TEAM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
+/** An optional coordinator must be an exact member handle, including its canonical spelling. */
+export function validTeamCoordinator(value: unknown, members: readonly string[]): boolean {
+	return (
+		value === undefined || (typeof value === "string" && BOT_OR_TEAM_ID_REGEX.test(value) && members.includes(value))
+	);
+}
+
 /** A group's member ids as saved: each trimmed and normalized, blanks dropped, each id once. */
 export function normalizedMemberIds(ids: readonly string[]): string[] {
 	const trimmed = ids.map((id) => id.trim()).filter((id) => id.length > 0);
@@ -165,6 +172,7 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		name,
 		description,
 		memberAgentIds,
+		coordinatorAgentId,
 		createdAt,
 		updatedAt,
 		lastMessageAt,
@@ -194,6 +202,7 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 			validMembers.push(id);
 		}
 	}
+	if (!validTeamCoordinator(coordinatorAgentId, validMembers)) return undefined;
 
 	return {
 		teamId,
@@ -202,6 +211,7 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		name: typeof name === "string" ? name : teamId,
 		description: typeof description === "string" ? description : undefined,
 		memberAgentIds: validMembers,
+		...(typeof coordinatorAgentId === "string" ? { coordinatorAgentId } : {}),
 		createdAt,
 		updatedAt,
 		lastMessageAt: typeof lastMessageAt === "number" && Number.isFinite(lastMessageAt) ? lastMessageAt : undefined,
@@ -214,6 +224,23 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 			: undefined,
 		memoryFilePath: typeof memoryFilePath === "string" ? memoryFilePath : undefined,
 	};
+}
+
+/** Decode the roster before replacing live state. Reject records that could turn a directed job into a broadcast. */
+export function parseTeamRoster(values: readonly unknown[], version: number): PersistentTeamRecord[] {
+	const teams: PersistentTeamRecord[] = [];
+	const ids = new Set<string>();
+	for (const value of values) {
+		const carriesCoordinator = isRecordObject(value) && Object.hasOwn(value, "coordinatorAgentId");
+		const team = parseTeamRecord(value);
+		if ((carriesCoordinator && version < 13) || ((carriesCoordinator || version >= 13) && !team))
+			throw new Error("Team coordinator or roster is invalid for this store format.");
+		if (!team) continue;
+		if (version >= 13 && ids.has(team.teamId)) throw new Error("Team store contains duplicate identities.");
+		ids.add(team.teamId);
+		teams.push(team);
+	}
+	return teams;
 }
 
 export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefined {

@@ -2,9 +2,9 @@
 
 import type { FleetScheduler } from "../fleet/fleet-types.ts";
 import { liveAgentDescendants, retirementWorkBlocker } from "../orchestration/agent-retirement-lineage.ts";
-import type { OrchestrationDispatchRequest } from "../orchestration/contracts.ts";
+import { agentTurnBasis } from "../orchestration/agent-turn-basis.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { type TaskRuntimeProjection, terminalAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { isGeneratedBotRuntimeId } from "./bot-runtime-id.ts";
 import { goalWorkerDispatchCompatible, type WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
@@ -19,7 +19,6 @@ interface LeaderRuntime {
 		WorkerAgentControlPort,
 		"listWorkerAgents" | "hasOpenControlObligations" | "retireWorkerAgent"
 	>;
-	readonly dispatch: (agentId: string) => OrchestrationDispatchRequest | undefined;
 	readonly snapshot: () => TaskRuntimeProjection;
 	readonly cwd: () => string;
 	readonly goalLanes?: () => WorkerGoalLanePlacement | undefined;
@@ -30,7 +29,6 @@ export function leaderRuntimePorts({
 	bindings,
 	fleet,
 	control,
-	dispatch,
 	snapshot,
 	cwd,
 	goalLanes,
@@ -59,31 +57,37 @@ export function leaderRuntimePorts({
 			const live = workers.filter((agent) => runtimes.has(agent.agentId) && agent.status !== "retired");
 			const state = snapshot();
 			const incompatible = live.filter((agent) => {
-				const turn = dispatch(agent.agentId);
+				const basis = agentTurnBasis(state, agent.agentId);
+				const turn = basis?.dispatch;
 				if (objectiveId !== undefined) {
 					return (
 						!contractGrantsChildren(turn?.executionContract) ||
 						!goalWorkerDispatchCompatible(state, objectiveId, cwd(), turn, goalLanes?.())
 					);
 				}
-				const prior = turn && state.tasks[turn.taskId]?.task.objectiveId;
+				const prior = basis?.sourceObjectiveId;
 				return prior === undefined || isLeaderDelegationObjectiveId(prior);
 			});
 			if (!incompatible.length) return true;
 			const depthById = new Map<string, number>();
 			for (const root of incompatible) {
-				const priorTurn = dispatch(root.agentId);
-				const prior = priorTurn && state.tasks[priorTurn.taskId]?.task.objectiveId;
-				const status = prior && state.objectives[prior]?.objective.status;
+				const basis = agentTurnBasis(state, root.agentId);
+				const prior = basis?.sourceObjectiveId;
+				if (!basis || !prior || (!basis.live && !terminalAttemptStatus(basis.status))) return false;
+				const objective = state.objectives[prior]?.objective;
+				// Pruning carries terminal turns of a closed delegation. A missing live objective proves nothing.
+				const closed = objective
+					? objective.status === "completed" || objective.status === "cancelled"
+					: !basis.live;
 				if (!depthById.has(root.agentId)) depthById.set(root.agentId, 0);
 				for (const { id, depth } of liveAgentDescendants(state, root.agentId)) {
-					const turn = dispatch(id);
+					const child = agentTurnBasis(state, id);
 					if (
-						!prior ||
 						!isLeaderDelegationObjectiveId(prior) ||
-						(status !== "completed" && status !== "cancelled") ||
-						!turn ||
-						state.tasks[turn.taskId]?.task.objectiveId !== prior ||
+						!closed ||
+						!child ||
+						(!child.live && !terminalAttemptStatus(child.status)) ||
+						child.sourceObjectiveId !== prior ||
 						bindings.generationContext(id).teamId !== undefined ||
 						(isGeneratedBotRuntimeId(id) && !bindings.botOf(id))
 					)

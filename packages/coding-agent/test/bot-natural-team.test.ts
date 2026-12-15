@@ -73,6 +73,44 @@ it("saves a roster without dispatch, reuses the exact creation and addresses one
 	}
 });
 
+it("persists an ordinary coordinator and routes a natural task to it after restart", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "team-coordinator-"));
+	let store = new PersistentBotTeamStore(dir);
+	try {
+		for (const agentId of create.members) store.upsertBot({ agentId });
+		const initial = conversation(store);
+		const request = { ...create, coordinatorAgentId: "reader" };
+		await expect(initial.call("missing", { ...create, coordinatorAgentId: "absent" })).rejects.toThrow();
+		const saved = await initial.call("save", request);
+		expect(saved).toMatchObject({ members: create.members, coordinatorAgentId: "reader" });
+		expect(await initial.call("list", { action: "list" })).toMatchObject({ teams: [saved] });
+		expect(initial.send).not.toHaveBeenCalled();
+		expect(JSON.parse(readFileSync(botTeamStoreFile(dir), "utf8")).version).toBe(13);
+		store.dispose();
+		store = new PersistentBotTeamStore(dir);
+		const { call, send, teams } = conversation(store);
+		expect(await call("save", request)).toEqual(saved);
+		await expect(call("save", { ...request, coordinatorAgentId: "writer" })).rejects.toThrow(/different request/);
+		const { teamRef } = teams.list()[0]!;
+		const ask = { action: "ask_team" as const, teamRef, message: "Review the queue" };
+		const accepted = await call("send", ask);
+		expect(accepted).toMatchObject({ allAccepted: true, deliveries: [{ agentId: "reader", outcome: "started" }] });
+		expect(await call("send", ask)).toEqual(accepted);
+		expect(send).toHaveBeenCalledOnce();
+		expect(send.mock.calls[0]?.[0]).toBe("reader");
+		expect(store.listTeamMessages("cafe-review")[0]?.text).toBe("Review the queue");
+		await call("override", { ...ask, message: "@writer Check the draft" });
+		expect(send.mock.calls[1]?.[0]).toBe("writer");
+		await expect(call("send", { ...ask, message: "A different task" })).rejects.toThrow(/conflicts/);
+		for (const action of ["list", "ask_team", "read_team", "create", "ask", "lead", "retire"] as const) {
+			await expect(call(`bad-${action}`, { action, coordinatorAgentId: "reader" })).rejects.toThrow(/create_team/);
+		}
+	} finally {
+		store.dispose();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("preserves partial delivery and refuses changed or replaced rosters, including a concurrent writer", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "team-fence-"));
 	const store = new PersistentBotTeamStore(dir);

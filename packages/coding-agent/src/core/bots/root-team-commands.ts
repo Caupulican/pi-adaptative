@@ -8,11 +8,18 @@ import type { PersistentBotTeamStore, PersistentTeamRecord } from "../delegation
 type Roster = Pick<PersistentBotTeamStore, "listTeams" | "getTeam" | "createTeam" | "readTeamReports" | "reload">;
 
 function teamRef(team: PersistentTeamRecord): string {
-	return sha256Json([team.teamId, teamIncarnation(team), team.memberAgentIds]);
+	const identity = [team.teamId, teamIncarnation(team), team.memberAgentIds];
+	return sha256Json(team.coordinatorAgentId === undefined ? identity : [...identity, team.coordinatorAgentId]);
 }
 
 function teamView(team: PersistentTeamRecord) {
-	return { teamId: team.teamId, displayName: team.name, members: team.memberAgentIds, teamRef: teamRef(team) };
+	return {
+		teamId: team.teamId,
+		displayName: team.name,
+		members: team.memberAgentIds,
+		...(team.coordinatorAgentId === undefined ? {} : { coordinatorAgentId: team.coordinatorAgentId }),
+		teamRef: teamRef(team),
+	};
 }
 
 function resolveTeam(store: Roster, ref: string) {
@@ -35,12 +42,19 @@ export function rootTeamCommands(
 			const store = roster();
 			return store.readTeamReports(resolveTeam(store, ref), messageId);
 		},
-		create(displayName: string, members: readonly string[], invocationId: string) {
+		create(displayName: string, members: readonly string[], invocationId: string, coordinatorAgentId?: string) {
 			const name = displayName.trim();
-			const input = { teamId: botIdForDisplayName(name), name, memberAgentIds: members };
+			const input = {
+				teamId: botIdForDisplayName(name),
+				name,
+				memberAgentIds: members,
+				...(coordinatorAgentId === undefined ? {} : { coordinatorAgentId }),
+			};
 			const saved = roster().createTeam(input, {
 				key: sha256Json(["team-create", sessionId(), invocationId]),
-				intent: sha256Json([name, members]),
+				intent: sha256Json(
+					coordinatorAgentId === undefined ? [name, members] : [name, members, coordinatorAgentId],
+				),
 			});
 			return teamView(saved);
 		},

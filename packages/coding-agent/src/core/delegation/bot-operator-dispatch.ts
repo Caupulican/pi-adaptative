@@ -44,16 +44,16 @@ import {
 	type PersistentTeamMessage,
 	type TeamOperatorMessageDispatchResult,
 } from "./persistent-bot-team-store.ts";
-import type {
-	SessionRootWorkerAgentMessageOptions,
-	WorkerAgentControlScope,
-	WorkerAgentView,
-} from "./worker-agent-control.ts";
+import type { WorkerAgentControlPort, WorkerAgentView } from "./worker-agent-control.ts";
 import { workerAgentMessageId } from "./worker-agent-control.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 
 /** What a dispatch reads from and asks of the coordinator: the roster, the lanes and the worker runtime. */
-export interface BotOperatorDispatchHost {
+export interface BotOperatorDispatchHost
+	extends Pick<
+		WorkerAgentControlPort,
+		"sendSessionRootWorkerAgentMessage" | "followUpSessionRootWorkerAgent" | "cancelWorkerAgent"
+	> {
 	/**
 	 * The bots that run as sessions of their own: the owner's direct words and a routine's prompt to such
 	 * a bot go to its session.
@@ -66,16 +66,6 @@ export interface BotOperatorDispatchHost {
 	listWorkerAgents(): WorkerAgentView[];
 	resolveModelSpec(rawModel?: string): { provider: string; modelId: string; thinkingLevel?: string };
 	getLaneRecords(): LaneRecord[];
-	sendSessionRootWorkerAgentMessage(
-		agentId: string,
-		message: string,
-		options?: SessionRootWorkerAgentMessageOptions,
-	): { messageId: string; queued: true };
-	followUpSessionRootWorkerAgent(
-		agentId: string,
-		message: string,
-		options?: SessionRootWorkerAgentMessageOptions,
-	): { started: boolean; steering: boolean; messageId: string; record?: LaneRecord; skipReason?: string };
 	messageWorkerPeer(
 		agentId: string,
 		message: string,
@@ -89,7 +79,6 @@ export interface BotOperatorDispatchHost {
 	prepareLeaderRuntime(alias: string, objectiveId?: string): boolean;
 	getWorkerAttemptResult(attemptId: string): WorkerResultContract | undefined;
 	getWorkerAttempt(attemptId: string): AttemptRuntimeState | undefined;
-	cancelWorkerAgent(agentId: string, reasonCode?: string, scope?: WorkerAgentControlScope): LaneRecord | undefined;
 }
 
 /**
@@ -144,12 +133,15 @@ function dispatchIdentity(...scope: unknown[]): string {
 	return strictCanonicalDigest(withoutUndefinedMembers(scope.map((value) => value ?? null)));
 }
 
-/** The text of an owner group message after its optional member address. */
-function groupMessageBody(text: string): string {
+/** Parse an explicit address once, with identical body handling for admission and replay. */
+function groupAssignment(text: string): { address?: string; body: string } {
 	const trimmed = text.trim();
-	if (!trimmed.startsWith("@")) return trimmed;
+	if (!trimmed.startsWith("@")) return { body: trimmed };
 	const space = trimmed.search(/\s/u);
-	return space < 0 ? "" : trimmed.slice(space + 1).trim();
+	return {
+		address: trimmed.slice(1, space < 0 ? undefined : space).replace(/[:,;]+$/, ""),
+		body: space < 0 ? "" : trimmed.slice(space + 1).trim(),
+	};
 }
 
 /** Dispatches operator messages to bots and groups, one send at a time per bot generation. */
@@ -523,7 +515,7 @@ export class BotOperatorDispatch {
 				original.teamIncarnationId !== teamIncarnationId ||
 				original.sender.kind !== "operator" ||
 				!original.targetAgentIds.includes(normId) ||
-				groupMessageBody(original.text) !== message ||
+				groupAssignment(original.text).body !== message ||
 				idempotencyKey !== dispatchIdentity(teamId, teamIncarnationId, original.messageId, normId) ||
 				!attempt ||
 				attempt.taskId !== replayedStart.laneId ||
@@ -696,10 +688,7 @@ export class BotOperatorDispatch {
 		}
 	}
 
-	/**
-	 * `routine`: the origin of the routine whose prompt this is (`BotOperatorMessageOptions.fromRoutine`); absent for the
-	 * owner's room words.
-	 */
+	/** Room chat addresses everyone by default. Assignments and routines use the team's saved contact when present. */
 	async sendOperatorMessageToTeam(
 		teamIdRaw: string,
 		message: string,
@@ -735,24 +724,18 @@ export class BotOperatorDispatch {
 			idempotencyKey === undefined
 				? `team-msg-${timestamp}-${Math.random().toString(36).slice(2, 8)}`
 				: `team-msg-${dispatchIdentity(teamId, incarnation, idempotencyKey)}`;
-		const trimmedMessage = message.trim();
-		let targetAgentIds: string[] = [];
-		const contentForBots = groupMessageBody(message);
+		const { address, body: contentForBots } = groupAssignment(message);
 		if (!contentForBots) throw new Error("Give the team a task after the optional member address.");
-
-		if (trimmedMessage.startsWith("@")) {
-			const spaceIdx = trimmedMessage.search(/\s/u);
-			const targetRaw = (spaceIdx === -1 ? trimmedMessage.slice(1) : trimmedMessage.slice(1, spaceIdx)).replace(
-				/[:,;]+$/,
-				"",
-			);
-			const matched = members.find((m) => m.toLowerCase() === targetRaw.toLowerCase());
-			if (matched) {
-				targetAgentIds = [matched];
-			} else throw new Error(`Bot ${targetRaw} is not a member of group ${teamId}.`);
+		const recipient = address ?? (source === "owner" ? undefined : team.coordinatorAgentId);
+		let targetAgentIds = members;
+		if (recipient !== undefined) {
+			// Saved handles are exact. Only an explicitly written address can use a case-insensitive match.
+			const matched = members.includes(recipient)
+				? recipient
+				: address !== undefined && members.find((id) => id.toLowerCase() === address.toLowerCase());
+			if (!matched) throw new Error(`Bot ${recipient} is not a member of group ${teamId}.`);
+			targetAgentIds = [matched];
 		}
-
-		const targets = targetAgentIds.length > 0 ? targetAgentIds : members;
 		store.ensureTeamMemoryFile(teamId);
 		// The owner's message enters the log before the first dispatch, so a member that answers at once is logged after
 		// the question it answers. Each member's outcome is recorded on it as that member's dispatch settles.
@@ -762,11 +745,12 @@ export class BotOperatorDispatch {
 			sender: { kind: "operator" },
 			text: message,
 			timestamp,
-			targetAgentIds: [...targets],
+			targetAgentIds: [...targetAgentIds],
 			deliveries: [],
 		};
 		assertContext();
 		teamMsg = store.appendScopedTeamMessage(teamMsg, incarnation, beforePublish);
+		const targets = teamMsg.targetAgentIds;
 		for (const memberId of targets) {
 			assertContext();
 			const previous = teamMsg.deliveries.find((delivery) => delivery.agentId === memberId);

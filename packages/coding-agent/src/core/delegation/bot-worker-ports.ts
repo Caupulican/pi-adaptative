@@ -24,7 +24,7 @@ export function botWorkerPorts(
 			getLeaders(): Pick<LeaderController, "leadsOpenDelegation">;
 		},
 	getWorkerController: () => Pick<WorkerDelegationController, "getAgentControl" | "getFleet" | "goalLanes">,
-	lifecycle: () => Pick<WorkerLifecycle, "getTaskRuntimeSnapshot" | "getAgentTurnDispatch">,
+	lifecycle: () => Pick<WorkerLifecycle, "getTaskRuntimeSnapshot">,
 	bindings: BotRuntimeBindings,
 	cwd: () => string,
 ) {
@@ -34,7 +34,6 @@ export function botWorkerPorts(
 		cwd,
 		fleet: () => getWorkerController().getFleet(),
 		goalLanes: () => getWorkerController().goalLanes,
-		dispatch: (id) => lifecycle().getAgentTurnDispatch(id),
 		snapshot: () => lifecycle().getTaskRuntimeSnapshot(),
 	});
 	const worker: WorkerCommands &

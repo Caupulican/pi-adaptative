@@ -2,7 +2,7 @@
 import { findRosterCreation, type RosterCreationReceipt } from "./bot-creation.ts";
 import { teamIncarnation } from "./bot-group-room.ts";
 import { botNameKey } from "./bot-naming.ts";
-import { normalizeBotOrTeamId, normalizedMemberIds } from "./persistent-bot-team-codecs.ts";
+import { normalizeBotOrTeamId, normalizedMemberIds, validTeamCoordinator } from "./persistent-bot-team-codecs.ts";
 
 export interface PersistentTeamRecord {
 	readonly creationReceipt?: RosterCreationReceipt;
@@ -11,6 +11,7 @@ export interface PersistentTeamRecord {
 	readonly name: string;
 	readonly description?: string;
 	readonly memberAgentIds: readonly string[];
+	readonly coordinatorAgentId?: string;
 	readonly createdAt: string;
 	readonly updatedAt: string;
 	readonly lastMessageAt?: number;
@@ -52,6 +53,7 @@ export interface UpsertPersistentTeamInput {
 	readonly name?: string;
 	readonly description?: string;
 	readonly memberAgentIds: readonly string[];
+	readonly coordinatorAgentId?: string;
 	readonly lastReadAt?: number;
 }
 
@@ -61,27 +63,39 @@ export interface TeamOperatorMessageDispatchResult {
 	readonly deliveries: readonly PersistentTeamMemberDelivery[];
 }
 
+/** The coordinator cannot change within a team incarnation or be removed from its membership. */
+export function assertTeamCoordinatorUpdate(
+	record: PersistentTeamRecord,
+	existing: PersistentTeamRecord | undefined,
+): void {
+	if (!validTeamCoordinator(record.coordinatorAgentId, record.memberAgentIds))
+		throw new Error("The team coordinator must remain an exact member.");
+	if (existing && record.coordinatorAgentId !== existing.coordinatorAgentId)
+		throw new Error("A team's coordinator is fixed at creation.");
+}
+
 /** Creation cannot silently turn into a membership edit, even when the other writer used a different handle. */
 export function admitNewTeam(
 	teams: ReadonlyMap<string, PersistentTeamRecord>,
-	input: UpsertPersistentTeamInput,
-	receipt?: RosterCreationReceipt,
+	input: PersistentTeamRecord,
+	requestedMembers: number,
 ): PersistentTeamRecord | undefined {
-	const previous = receipt && findRosterCreation(teams, receipt);
-	const members = normalizedMemberIds(input.memberAgentIds);
-	if (!members.length || members.length !== input.memberAgentIds.length)
+	const { memberAgentIds: members, creationReceipt } = input;
+	const previous = creationReceipt && findRosterCreation(teams, creationReceipt);
+	if (!members.length || members.length !== requestedMembers)
 		throw new Error("Create a team with distinct, nonblank local bot handles.");
 	if (previous) {
 		if (
 			previous.teamId !== input.teamId ||
 			previous.name !== input.name ||
+			previous.coordinatorAgentId !== input.coordinatorAgentId ||
 			JSON.stringify(previous.memberAgentIds) !== JSON.stringify(members)
 		)
 			throw new Error("The saved team has changed since creation. List the current teams before assigning work.");
 		return previous;
 	}
 	const id = botNameKey(input.teamId);
-	const name = botNameKey(input.name ?? input.teamId);
+	const name = botNameKey(input.name);
 	for (const team of teams.values()) {
 		const existing = [botNameKey(team.name), botNameKey(team.teamId)];
 		if (existing.includes(id) || existing.includes(name))
@@ -98,6 +112,7 @@ export function composeTeamRecord(
 	creation?: RosterCreationReceipt,
 ): PersistentTeamRecord {
 	const teamId = normalizeBotOrTeamId(input.teamId, "teamId");
+	const { coordinatorAgentId } = input;
 	return {
 		...existing,
 		teamId,
@@ -106,6 +121,7 @@ export function composeTeamRecord(
 		name: input.name?.trim() || existing?.name || teamId,
 		description: input.description !== undefined ? input.description.trim() || undefined : existing?.description,
 		memberAgentIds: normalizedMemberIds(input.memberAgentIds),
+		...(coordinatorAgentId === undefined ? {} : { coordinatorAgentId }),
 		createdAt: existing?.createdAt ?? now,
 		updatedAt: now,
 		lastReadAt:

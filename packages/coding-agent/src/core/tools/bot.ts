@@ -33,6 +33,13 @@ const schema = Type.Object(
 			Type.Literal("retire"),
 		]),
 		members: Type.Optional(Type.Array(Type.String({ description: "A saved local bot handle." }))),
+		coordinatorAgentId: Type.Optional(
+			Type.String({
+				minLength: 1,
+				maxLength: 128,
+				description: "For create_team: a member chosen as its ordinary coordinator, with no extra privileges.",
+			}),
+		),
 		teamRef: Type.Optional(Type.String()),
 		messageId: Type.Optional(Type.String()),
 		agentId: Type.Optional(
@@ -97,18 +104,20 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		name: BOT_TOOL_NAME,
 		label: "Bots",
 		description:
-			"List returns bots and teams. Use create_team with displayName and members (local bot IDs) to save an idle team. Use ask_team with teamRef and message to assign work to all members, or start the message with @handle to reach just one. Use read_team with teamRef and the returned messageId for later room reports. Verify which assignment each report covers. Report failed deliveries separately. Acceptance does not imply an answer. For bot creation, preserve the requested name in displayName and standing instructions in soul. Omit agentId unless the owner specified a handle. The default is an idle, read-only bot on the current model. Only request canWrite or standing leadership with the owner's explicit grant for this bot. Report name collisions without changing the existing bot or inventing a new name. Only you create bots. When a local leader requests a bot, use forLeader and tell that leader its id with ask. Ask sends a message or answers an open leader question. Replies arrive as events. Retire stops an idle bot. Only the owner can reactivate it. Wait for any work or open goal to finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
+			"List returns bots and teams. Use create_team with displayName and members (local bot IDs) to save an idle team. When the agreed design has one contact, set coordinatorAgentId to that member; it gains no extra authority. An unaddressed ask_team or team schedule goes to that coordinator, or broadcasts if none is saved. Start the message with @handle to reach another member. Owner room chat still broadcasts. Use read_team with teamRef and the returned messageId for later room reports. Verify which assignment each report covers. Report failed deliveries separately. Acceptance does not imply an answer. For bot creation, preserve the requested name in displayName and standing instructions in soul. Omit agentId unless the owner specified a handle. The default is an idle, read-only bot on the current model. Only request canWrite or standing leadership with the owner's explicit grant for this bot. Report name collisions without changing the existing bot or inventing a new name. Only you create bots. When a local leader requests a bot, use forLeader and tell that leader its id with ask. Ask sends a message or answers an open leader question. Replies arrive as events. Retire stops an idle bot. Only the owner can reactivate it. Wait for any work or open goal to finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
 		promptSnippet: "Create, list or ask bots and teams. Lead goals or retire bots.",
 		promptGuidelines: [
 			"Create a bot with displayName and soul. Report its ID and access. Only grant writes or leadership on explicit owner request.",
-			"For guided setup load design-bot-team. Save bots, then create_team(displayName, members). New teams are idle.",
-			"ask_team(teamRef, message) wakes all or one with @handle. read_team(teamRef, messageId) shows reports. Check completion separately.",
+			"For guided setup load design-bot-team. Save bots, then create_team(displayName, members, coordinatorAgentId) when a contact was agreed. New teams are idle.",
+			"ask_team(teamRef, message) reaches the coordinator, or all members if none is saved; @handle selects one. read_team(teamRef, messageId) shows reports. Check completion separately.",
 		],
 		parameters: schema,
 		async execute(toolCallId, input, signal) {
 			if (signal?.aborted) throw signal.reason;
 			refuseLeadFieldsOutsideLead(input);
 			let result: object;
+			if (input.action !== "create_team" && input.coordinatorAgentId !== undefined)
+				throw new Error("coordinatorAgentId belongs to create_team.");
 			if (input.action !== "read_team" && input.messageId !== undefined)
 				throw new Error("messageId belongs to read_team.");
 			if (input.action === "read_team") {
@@ -131,8 +140,10 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 					input.teamRef !== undefined ||
 					CREATE_FIELDS.some((field) => field !== "displayName" && input[field] !== undefined)
 				)
-					throw new Error("create_team takes only displayName and members. Use ask_team separately for work.");
-				result = port.teams.create(input.displayName, input.members, toolCallId);
+					throw new Error(
+						"create_team takes displayName, members and optional coordinatorAgentId. Use ask_team separately for work.",
+					);
+				result = port.teams.create(input.displayName, input.members, toolCallId, input.coordinatorAgentId);
 			} else if (input.action === "ask_team") {
 				if (
 					!input.teamRef ||

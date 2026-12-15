@@ -1169,7 +1169,10 @@ Creation starts no work. Dispatch a requested first task separately using the sa
 Enforced by: packages/coding-agent/test/bot-creation-owner-guard.test.ts, packages/coding-agent/test/bot-natural-create.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-root-bot.ts
 
 **Creating a team and assigning work are separate operations.** Save a local roster once under its
-invocation identity. Resolve the current membership and incarnation at assignment. A directed
+invocation identity. An optional coordinator is an ordinary member fixed at creation. Unaddressed
+assignments and scheduled jobs use that member, or the roster on teams created without a coordinator.
+An unavailable contact never causes a broadcast. Direct owner chat still addresses the room.
+Resolve the current membership and incarnation at assignment. A directed
 message addresses one member in the shared room. An empty message wakes nobody. Successful owner
 chat in the room wakes no root turn. A root assignment, routine or peer send cannot claim that
 owner provenance. Member isolation and retirement checks apply to every group send. A group worker
@@ -1180,7 +1183,13 @@ and a live follow-up share a single mailbox identity and reply obligation. Adver
 ordinary group members. Restrict `ask_root` to a leader’s own live goal turn. When a leader starts
 a helper or delegates to or updates another leader, apply the same reachability rules as a peer send. Check
 the intended recipient again after any delay and before a child starts.
-Enforced by: packages/coding-agent/test/bot-natural-team.test.ts, packages/coding-agent/test/bot-group-context-snapshot.test.ts, packages/coding-agent/test/worker-initial-peer-codec.test.ts, packages/coding-agent/test/worker-mailbox-long-content.test.ts
+Enforced by: packages/coding-agent/test/team-coordinator-store.test.ts, packages/coding-agent/test/team-coordinator-dispatch.test.ts, packages/coding-agent/test/bot-natural-team.test.ts, packages/coding-agent/test/bot-group-context-snapshot.test.ts, packages/coding-agent/test/worker-initial-peer-codec.test.ts, packages/coding-agent/test/worker-mailbox-long-content.test.ts
+
+**Admission checks read the committed state protected by the current lock.** Validate the ordinal
+and the proposed change before running final receipt checks. They can inspect the immutable state
+before admission, including the sender and its current goal. They cannot trigger refresh, compaction
+or nested writes. Release that read scope even on refusal. An exact replay reuses its receipt.
+Enforced by: packages/coding-agent/test/work-tree-capacity.test.ts, packages/coding-agent/test/host-event-receipt-admission.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-leader.ts
 
 **Declared delivery sites stay visible when source formatting changes.** Count pinned calls
 across lines and optional chains. Ignore comments and literal text while retaining executable
@@ -1196,7 +1205,9 @@ unanswered messages or unrelated descendants defer rotation. A repeated invocati
 Match the delegation identity on replay and before reading queued instructions, including after
 reopening the session. Never move a closed goal’s work into an ordinary session turn. When
 retention removes a task, its last turn still identifies the transcript’s original scope. Only a
-known ordinary turn can receive an unscoped fallback. This identity cannot reopen a pruned goal.
+known ordinary turn can receive an unscoped fallback. To retire a drained subtree after pruning,
+require retained terminal turns that identify the same closed delegation. Missing task records
+alone prove nothing. The retained identity cannot reopen the goal or authorize new work.
 Enforced by: packages/coding-agent/test/leader-delegation-replay.test.ts, packages/coding-agent/test/leader-runtime-rotation.test.ts, packages/coding-agent/test/goal-worker-ceiling.test.ts, packages/coding-agent/test/worker-goal-continuation.test.ts, packages/coding-agent/test/worker-mailbox-goal-scope.test.ts, packages/coding-agent/test/worker-goal-mail-recovery.test.ts, packages/coding-agent/test/worker-tree-attempt-admission.test.ts
 
 **A bot's execution route follows its authority and conversation.** Leaders and their children

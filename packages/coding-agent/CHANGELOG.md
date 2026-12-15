@@ -4,6 +4,7 @@
 
 - Ask Pi to design your first AI team. The built-in guide asks up to five questions together, proposes distinct roles and one contact, and gives you a seven-day rollout. It waits for approval before the pilot and leaves proposed schedules off.
 - Create a group in conversation, address one member or the full roster, and review subsequent shared-room reports. A group member can wake an idle peer to ask for a reply. Delivery, an answer and verified completion are separate.
+- Pick one coordinator when creating a team. Pi routes ordinary assignments and scheduled checks to that member. Direct room chat still reaches everyone. Selecting a coordinator grants no privileges.
 - Ask a saved team to repeat a job at an interval while a root session is open in the same project. Recreating the team cannot silently redirect a saved schedule.
 - Create a persistent bot in conversation with a name or purpose. Pi saves its instructions and uses your current model by default. New bots are read-only unless you explicitly request write access. A repeated creation call can recover the same bot.
 - Ask Pi to check something every 30 minutes and the model wakes in the same open session, day and night. Add “8am to 6pm only” for 20 daily slots from 08:00 through 17:30 in local time. You can also name a time zone.
@@ -18,6 +19,7 @@
 
 ### Fixed
 
+- Leaders can start a helper while Pi verifies the sender and goal under the orchestration lock. An idle helper from a finished goal no longer strands its leader after Pi trims the history.
 - Saving a named bot schedule no longer attaches a session-only arming record. A paused team schedule can run on explicit manual request. The scheduler carries the saved project through recovery and checks the live assignment before delivery to a bot or team member.
 - Disabling skill discovery also excludes extension-provided skills. Explicit skill paths remain available.
 - Failed watch notices retry under the same identity on the arming branch. Unrelated activity no longer resets a stalled goal's recovery limit.
@@ -31,7 +33,7 @@
 
 ### Upgrade notes
 
-- Upgrade all desktops and daemons sharing a Pi directory together. New session clocks and bot creation receipts can write shared store format 11. Team creation receipts, room snapshots and project-bound team schedules can write format 12. Version 0.105.34 reads through format 10. Older builds can reject migrated usage records, version 2 linked jobs and mailbox envelopes, and version 3 replay receipts. If only an older mailbox receipt remains, Pi refuses a retry whose original goal it cannot verify.
+- Upgrade all desktops and daemons sharing a Pi directory together. New session clocks and bot creation receipts can write shared store format 11. Team creation receipts, room snapshots and project-bound team schedules can write format 12. Teams with a saved coordinator require format 13. Version 0.105.34 reads through format 10. Older builds can reject migrated usage records, version 2 linked jobs and mailbox envelopes, and version 3 replay receipts. If only an older mailbox receipt remains, Pi refuses a retry whose original goal it cannot verify.
 - Upgrade both sides of a link to receive late final invoices. Unresolved invoices survive routine cleanup. Incomplete billing evidence can leave the budget reserved indefinitely.
 
 ## [0.105.34] - 2026-12-14

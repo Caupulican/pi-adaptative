@@ -8,6 +8,7 @@ import { LeaderController } from "../src/core/delegation/leader-controller.ts";
 import { leaderRuntimePorts } from "../src/core/delegation/leader-runtime.ts";
 import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
 import { assertAgentHasNoLiveDescendant } from "../src/core/orchestration/agent-retirement-lineage.ts";
+import { deriveCarry } from "../src/core/orchestration/retention-eligibility.ts";
 
 vi.mock("../src/core/delegation/goal-worker-ceiling.ts", () => ({ goalWorkerDispatchCompatible: vi.fn() }));
 vi.mock("../src/core/delegation/worker-nested-start.ts", () => ({ contractGrantsChildren: () => true }));
@@ -30,10 +31,17 @@ function fixture() {
 			hasOpenControlObligations: () => pending,
 			retireWorkerAgent: retire,
 		},
-		dispatch: () => ({ taskId: "task", executionContract: {} }),
 		snapshot: () => ({
 			agents: { runtime: { agentId: "runtime", status: "registered" } },
-			attempts: {},
+			attempts: {
+				attempt: {
+					agentId: "runtime",
+					attemptId: "attempt",
+					taskId: "task",
+					status: "completed",
+					dispatch: { taskId: "task", executionContract: {} },
+				},
+			},
 			objectives: {},
 			tasks: { task: { task: { objectiveId: objective } } },
 		}),
@@ -101,7 +109,25 @@ it("refuses a goal update before it can reach an incompatible worker", async () 
 
 function lineageFixture() {
 	const group = `group-v2-${"a".repeat(32)}`;
-	const agents: Record<string, { agentId: string; parentAgentId?: string; status: string }> = {
+	const agents: Record<
+		string,
+		{
+			agentId: string;
+			parentAgentId?: string;
+			status: string;
+			prunedTurns?: {
+				count: number;
+				last: {
+					attemptId: string;
+					taskId: string;
+					objectiveId: string;
+					status: string;
+					acceptanceCriterionIds: string[];
+					dispatch: { taskId: string; executionContract: object };
+				};
+			};
+		}
+	> = {
 		runtime: { agentId: "runtime", status: "registered" },
 		child: { agentId: "child", parentAgentId: "runtime", status: "registered" },
 		grandchild: { agentId: "grandchild", parentAgentId: "child", status: "registered" },
@@ -114,11 +140,35 @@ function lineageFixture() {
 		activity: "idle",
 		dispatch: "completed",
 	}));
-	const tasks: Record<string, { task: { objectiveId: string } }> = Object.fromEntries(
-		Object.keys(agents).map((id) => [id, { task: { objectiveId: "delegation-old" } }]),
+	const tasks: Record<string, { task: { objectiveId: string; acceptanceCriterionIds: string[] } }> =
+		Object.fromEntries(
+			Object.keys(agents).map((id) => [id, { task: { objectiveId: "delegation-old", acceptanceCriterionIds: [] } }]),
+		);
+	const objectives: Record<string, { objective: { status: string } }> = {
+		"delegation-old": { objective: { status: "completed" } },
+	};
+	const attempts: Record<
+		string,
+		{
+			agentId?: string;
+			attemptId?: string;
+			taskId?: string;
+			status: string;
+			dispatch: object;
+			modelTransfer?: object;
+		}
+	> = Object.fromEntries(
+		Object.keys(agents).map((id) => [
+			`attempt-${id}`,
+			{
+				agentId: id,
+				attemptId: `attempt-${id}`,
+				taskId: id,
+				status: "completed",
+				dispatch: { taskId: id, executionContract: {} },
+			},
+		]),
 	);
-	const objectives = { "delegation-old": { objective: { status: "completed" } } };
-	const attempts: Record<string, { agentId: string; status: string; dispatch: object; modelTransfer?: object }> = {};
 	const obligations = new Set<string>();
 	const mailboxes = new Map<string, () => WorkerAgentMailbox>();
 	const retired = vi.fn((id: string) => {
@@ -140,7 +190,6 @@ function lineageFixture() {
 				obligations.has(id) || mailboxes.get(id)?.().getResourceSnapshot().hasOpenObligation === true,
 			retireWorkerAgent: retired,
 		},
-		dispatch: (id: string) => ({ taskId: id, executionContract: {} }),
 		snapshot: () => ({ agents, attempts, objectives, tasks }),
 		cwd: () => "/project",
 	} as never);
@@ -157,28 +206,85 @@ it("rotates only a drained old-goal lineage from leaves to its direct leader", (
 	expect(f.agents[f.group]?.status).toBe("registered");
 });
 
-it.each(["active", "suspended", "transfer", "pending", "open-reply", "new-work", "open-goal", "group-child"])(
-	"defers the entire rotation when a descendant has %s",
-	(kind) => {
-		vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
-		const f = lineageFixture();
-		if (kind === "active") f.views.find((view) => view.agentId === "grandchild")!.activity = "active";
-		if (kind === "suspended") f.attempts.retry = { agentId: "grandchild", status: "suspended", dispatch: {} };
-		if (kind === "transfer")
-			f.attempts.transfer = {
-				agentId: "child",
-				status: "completed",
-				dispatch: {},
-				modelTransfer: { sourceAgentId: "child", status: "successor_admitted" },
-			};
-		if (kind === "pending" || kind === "open-reply") f.obligations.add("child");
-		if (kind === "new-work") f.tasks.child!.task.objectiveId = "session-other";
-		if (kind === "open-goal") f.objectives["delegation-old"].objective.status = "active";
-		if (kind === "group-child") f.agents[f.group]!.parentAgentId = "child";
-		expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
-		expect(f.retired).not.toHaveBeenCalled();
-	},
-);
+it.each([
+	"active",
+	"suspended",
+	"transfer",
+	"pending",
+	"open-reply",
+	"new-work",
+	"missing-child-scope",
+	"open-goal",
+	"group-child",
+])("defers the entire rotation when a descendant has %s", (kind) => {
+	vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+	const f = lineageFixture();
+	if (kind === "active") f.views.find((view) => view.agentId === "grandchild")!.activity = "active";
+	if (kind === "suspended") f.attempts.retry = { agentId: "grandchild", status: "suspended", dispatch: {} };
+	if (kind === "transfer")
+		f.attempts.transfer = {
+			status: "completed",
+			dispatch: {},
+			modelTransfer: { sourceAgentId: "child", status: "successor_admitted" },
+		};
+	if (kind === "pending" || kind === "open-reply") f.obligations.add("child");
+	if (kind === "new-work") f.tasks.child!.task.objectiveId = "session-other";
+	if (kind === "missing-child-scope") delete f.tasks.child;
+	if (kind === "open-goal") f.objectives["delegation-old"]!.objective.status = "active";
+	if (kind === "group-child") f.agents[f.group]!.parentAgentId = "child";
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+	expect(f.retired).not.toHaveBeenCalled();
+});
+
+it("rotates reopened parent and descendants using retained terminal goal provenance", () => {
+	vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+	const f = lineageFixture();
+	const carry = deriveCarry({ agents: f.agents, attempts: f.attempts, tasks: f.tasks } as never, {
+		attemptIds: ["attempt-runtime", "attempt-child", "attempt-grandchild"],
+	});
+	for (const id of ["runtime", "child", "grandchild"]) {
+		expect(carry.has(id)).toBe(true);
+		f.agents[id]!.prunedTurns = JSON.parse(JSON.stringify(carry.get(id)));
+		delete f.attempts[`attempt-${id}`];
+		delete f.tasks[id];
+	}
+	delete f.objectives["delegation-old"];
+	// The persisted carry is detached on reopen; no task or objective is restored with it.
+	for (const id of ["runtime", "child", "grandchild"]) f.agents[id] = JSON.parse(JSON.stringify(f.agents[id]));
+	f.agents.child!.prunedTurns!.last.objectiveId = "delegation-other";
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+	expect(f.retired).not.toHaveBeenCalled();
+	f.agents.child!.prunedTurns!.last.objectiveId = "delegation-old";
+	f.agents.child!.prunedTurns!.last.status = "running";
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+	expect(f.retired).not.toHaveBeenCalled();
+	f.agents.child!.prunedTurns!.last.status = "completed";
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(true);
+	expect(f.retired.mock.calls.map(([id]) => id)).toEqual(["grandchild", "child", "runtime"]);
+});
+
+it("does not infer a retired goal from missing or nonterminal carried evidence", () => {
+	vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
+	const f = lineageFixture();
+	delete f.tasks.runtime;
+	delete f.objectives["delegation-old"];
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+	expect(f.retired).not.toHaveBeenCalled();
+	f.agents.runtime!.prunedTurns = {
+		count: 1,
+		last: {
+			attemptId: "old",
+			taskId: "runtime",
+			objectiveId: "delegation-old",
+			status: "running",
+			acceptanceCriterionIds: [],
+			dispatch: { taskId: "runtime", executionContract: {} },
+		},
+	};
+	delete f.attempts["attempt-runtime"];
+	expect(f.ports.prepareLeaderRuntime("leader", "delegation-new")).toBe(false);
+	expect(f.retired).not.toHaveBeenCalled();
+});
 
 it("resumes a partially retired goal at the remaining leaves", () => {
 	vi.mocked(goalWorkerDispatchCompatible).mockReturnValue(false);
