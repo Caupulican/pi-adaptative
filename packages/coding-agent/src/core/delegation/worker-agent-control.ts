@@ -178,7 +178,7 @@ export interface WorkerAgentMessage extends ControlIntent {
 	 * `receiptOrigin` and excluded from replay intent. The attempt that admits the message carries it from then on.
 	 */
 	turnOrigin?: TurnOriginRecord;
-	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	/** Canonical host provenance: direct owner chat with a bot or group. */
 	ownerDirect?: true;
 	messageId: string;
 	kind: WorkerAgentMessageKind;

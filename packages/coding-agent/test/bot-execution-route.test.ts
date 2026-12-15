@@ -31,7 +31,7 @@ it("lists the actual direct route, including supervised profiles, leaders and un
 	const sessionRoute = vi.spyOn(host, "runsAsSession");
 	const records: PersistentBotRecord[] = [
 		base,
-		{ ...base, agentId: "leader", leader: true },
+		{ ...base, agentId: "leader", leader: true, canWrite: true },
 		{ ...base, agentId: "leader-child", createdBy: "leader" },
 		{ ...base, agentId: "profile", profileId: "verified" },
 		{ ...base, agentId: "remote", remote: true },
@@ -61,8 +61,27 @@ it("lists the actual direct route, including supervised profiles, leaders and un
 		["retired", "retired"],
 	]);
 	expect(JSON.stringify(result)).toContain('"executionRoute":"worker"');
+	expect(JSON.stringify(result)).toContain('"canWrite":true');
+	expect(JSON.stringify(result)).toContain('"canWrite":false');
 	const line = formatBotList([{ agentId: "helper", modelRef: "fixture/model", state: "idle" } as never], () =>
 		route(base),
 	);
 	expect(line).toContain(interfaceText().botTeam.executionRoute("session"));
+});
+
+it("lists the stored write grant without exposing standing instructions", () => {
+	const base: PersistentBotRecord = {
+		agentId: "helper",
+		displayName: "Helper",
+		provider: "fixture",
+		modelId: "model",
+		soul: "Private standing instructions",
+		createdAt: "2026-01-01T00:00:00Z",
+		updatedAt: "2026-01-01T00:00:00Z",
+	};
+	expect(botToolListEntry(base, "session")).toMatchObject({ canWrite: false });
+	expect(botToolListEntry({ ...base, canWrite: false }, "worker")).toMatchObject({ canWrite: false });
+	const retired = botToolListEntry({ ...base, canWrite: true, retired: true }, "retired");
+	expect(retired).toMatchObject({ canWrite: true, retired: true });
+	expect(retired).not.toHaveProperty("soul");
 });

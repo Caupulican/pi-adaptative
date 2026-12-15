@@ -62,7 +62,7 @@ it("saves a roster without dispatch, reuses the exact creation and addresses one
 		expect(send).toHaveBeenCalledExactlyOnceWith(
 			"reader",
 			"Review the queue",
-			expect.objectContaining({ teamId: "cafe-review" }),
+			expect.objectContaining({ teamId: "cafe-review", teamChat: "root" }),
 			expect.any(Function),
 		);
 		await expect(call("send", { ...ask, message: "@reader A different task" })).rejects.toThrow(/conflicts/);
@@ -136,6 +136,18 @@ it("reads bounded current-room reports after an assignment without exposing priv
 				summary: `Run result ${i}`,
 				teamMessageId: `report-${i}`,
 			});
+		store.appendScopedTeamMessage(
+			{
+				teamId,
+				messageId: "handoff",
+				sender: { kind: "bot", agentId: "reader" },
+				text: "Please check this for me",
+				timestamp: Date.now(),
+				targetAgentIds: ["writer"],
+				deliveries: [{ agentId: "writer", outcome: "queued", messageId: "handoff" }],
+			},
+			store.getTeam(teamId)!.incarnationId!,
+		);
 		const later = await call("later", read);
 		expect(later).toMatchObject({
 			otherAssignments: 1,
@@ -148,7 +160,7 @@ it("reads bounded current-room reports after an assignment without exposing priv
 				}),
 			]),
 		});
-		expect(JSON.stringify(later)).not.toMatch(/private chat|Another owner request|report-0"/);
+		expect(JSON.stringify(later)).not.toMatch(/private chat|Another owner request|Please check this|report-0"/);
 		await expect(call("wrong", { ...read, messageId: "report-13" })).rejects.toThrow(/missing/);
 		await expect(call("mixed", { ...read, message: "send" })).rejects.toThrow(/only/);
 		store.setTeamMembers(teamId, ["writer"]);
@@ -199,7 +211,7 @@ it.each(["before", "after"])("rechecks a schedule until worker admission, with a
 		const result = await dispatch.sendOperatorMessageToTeam(
 			"room",
 			"Check progress",
-			undefined,
+			{ v: 1, k: "routine", ref: "key" },
 			"key",
 			undefined,
 			() => {

@@ -8,7 +8,6 @@
  * roster through its host port.
  */
 import type { SessionManager } from "../../kernel/node.ts";
-import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { rootAskMail } from "../bots/bot-mail.ts";
@@ -129,6 +128,8 @@ function sessionWords(
 /** A send to one bot, and for a group member the group, its incarnation and the group's message it delivers. */
 type GroupMemberMessageOptions = BotOperatorMessageOptions & {
 	peer?: GroupPeerSend;
+	/** Who initiated a room chat. Scheduled and peer messages carry their own source. */
+	teamChat?: "owner" | "root";
 	teamId?: string;
 	teamIncarnationId?: string;
 	/** The group's message this send delivers: the room the member reads leaves it out, since it is the mail itself. */
@@ -322,6 +323,8 @@ export class BotOperatorDispatch {
 		// to a retired bot, is refused before anything is written or started (`bot-unreachable.ts`).
 		const route = botMessageRoute(context, options);
 		const ownerDirect = route === "owner";
+		// Room chat runs on isolated workers. Only a private owner send may create or revive a bot.
+		const ownerChat = ownerDirect || (teamId !== undefined && options?.teamChat === "owner");
 		const known = store.getBot(normId);
 		const idempotencyKey = options?.idempotencyKey;
 		if (
@@ -482,7 +485,7 @@ export class BotOperatorDispatch {
 				...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
 				...leaderMessageSource(options, (alias) => this.botBindings.runtime(alias)),
 				...(teamId && options?.fromRoutine?.thirdParty ? { agentWords: { turnOrigin: options.fromRoutine } } : {}),
-				...(ownerDirect ? { ownerDirect: true as const } : {}),
+				...(ownerChat ? { ownerDirect: true as const } : {}),
 			};
 			const modelRef = existingAgent.modelRef ?? `${bot.provider}/${bot.modelId}`;
 			if (requestedMode === "queue") {
@@ -593,7 +596,7 @@ export class BotOperatorDispatch {
 			...(options?.idempotencyKey ? { messageReplayKey: options.idempotencyKey } : {}),
 			...(options?.thirdParty === true ? { turnOrigin: LINKED_WORKER_RESULT_ORIGIN } : {}),
 			...(teamId && options?.fromRoutine?.thirdParty ? { turnOrigin: options.fromRoutine } : {}),
-			...(ownerDirect ? { ownerDirect: true as const } : {}),
+			...(ownerChat ? { ownerDirect: true as const } : {}),
 			// A standing leader's runtime is granted the children it may start (`admitNested`); any other bot is a leaf.
 			...(bot.leader === true ? { delegationLimits: this.host.leaderDelegationLimits() } : {}),
 			...(activeIds.length > 0
@@ -700,8 +703,8 @@ export class BotOperatorDispatch {
 	async sendOperatorMessageToTeam(
 		teamIdRaw: string,
 		message: string,
-		routine?: TurnOriginRecord,
-		idempotencyKey: string | undefined = routine?.ref,
+		source: BotDeliveryOrigin | "root" = "owner",
+		idempotencyKey: string | undefined = typeof source === "string" ? undefined : source.ref,
 		expectedIncarnation?: string,
 		beforePublish?: () => void,
 	): Promise<TeamOperatorMessageDispatchResult> {
@@ -780,7 +783,7 @@ export class BotOperatorDispatch {
 						...(idempotencyKey === undefined
 							? {}
 							: { idempotencyKey: dispatchIdentity(teamId, incarnation, messageId, memberId) }),
-						...(routine ? { fromRoutine: routine } : {}),
+						...(typeof source === "string" ? { teamChat: source } : { fromRoutine: source }),
 					},
 					beforePublish,
 				);

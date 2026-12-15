@@ -228,9 +228,12 @@ export interface JobOutcome {
 
 /** Apply the action boundary to wire, stored and worker outcomes without dropping their usage receipt. */
 export function bindJobOutcomeToOffer(outcome: JobOutcome, offer: JobOffer): JobOutcome {
+	// A helper with no receipt may still receive its one final invoice later. Its budget remains held by the placer;
+	// an explicit token-only receipt cannot be replaced, and an action-bearing leader still needs cost evidence now.
 	if (
 		offer.kind === "leader" &&
 		offer.leader?.budgetUsd !== undefined &&
+		(offer.leader.role !== "helper" || outcome.usage !== undefined) &&
 		outcome.status === "succeeded" &&
 		outcome.usage?.meteredCostUsd === undefined &&
 		outcome.usage?.costUsd === undefined

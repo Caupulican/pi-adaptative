@@ -1,7 +1,11 @@
 import { expect, it } from "vitest";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contracts.ts";
-import { PLACEMENT_ABANDONED, remoteJobAuthorization } from "../src/core/orchestration/linked-placement.ts";
+import {
+	PLACEMENT_ABANDONED,
+	REMOTE_HELPER_PROFILE,
+	remoteJobAuthorization,
+} from "../src/core/orchestration/linked-placement.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { linkedTurnLiabilities } from "../src/core/remote/leader-liabilities.ts";
@@ -113,6 +117,22 @@ it("retains unknown token-only spend and releases a definite never-offered turn"
 	};
 	const abandoned = { ...attempt("abandoned"), status: "cancelled" as const, reasonCode: PLACEMENT_ABANDONED };
 	expect(linkedTurnLiabilities(snapshot(unknown, abandoned)).map((entry) => entry.settled)).toEqual([false, true]);
+});
+
+it("holds a completed helper's full reservation until its final invoice", () => {
+	const base = attempt("helper");
+	const helper = {
+		...base,
+		status: "completed" as const,
+		dispatch: { ...base.dispatch, profileId: REMOTE_HELPER_PROFILE },
+		usageAccounting: { total: { ...EMPTY_ATTEMPT_USAGE }, generations: {} },
+	};
+	expect(linkedTurnLiabilities(snapshot(helper))[0]).toMatchObject({ budgetUsd: 0.2, settled: false });
+	const billed = {
+		...helper,
+		usageAccounting: { total: { ...EMPTY_ATTEMPT_USAGE, meteredCostUsd: 0 }, generations: {} },
+	};
+	expect(linkedTurnLiabilities(snapshot(billed))[0]).toMatchObject({ budgetUsd: 0.2, spentUsd: 0, settled: true });
 });
 
 it("uses a legacy positive invoice conservatively and keeps the absence of a cap explicit", () => {

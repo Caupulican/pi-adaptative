@@ -14,6 +14,9 @@ import { JobInvoicePublisher } from "../src/core/remote/job-invoice-publisher.ts
 import {
 	bindJobOutcomeToOffer,
 	digestOffer,
+	digestOutcome,
+	JOB_INVOICE_FEATURE,
+	JOBS_FEATURE,
 	type JobOffer,
 	type JobOutcome,
 	type LinkPeer,
@@ -32,6 +35,7 @@ import {
 	readRunner,
 	remoteRecordName,
 } from "../src/core/remote/job-store.ts";
+import { JobTransport } from "../src/core/remote/job-transport.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT } from "../src/kernel/timer-port.ts";
@@ -403,6 +407,108 @@ it("requires usable cost evidence for successful bounded leadership without chan
 	expect(bindJobOutcomeToOffer(subscription, bounded)).toEqual(subscription);
 	const ordinary = { status: "succeeded" as const, summary: "Unknown cost", usage: { totalTokens: 12 } };
 	expect(bindJobOutcomeToOffer(ordinary, { ...bounded, kind: "task", leader: undefined })).toEqual(ordinary);
+});
+
+it("preserves a completed helper with a pending invoice without allowing actions or explicit unpriced receipts", () => {
+	const helper = offer("helper");
+	const result = { status: "succeeded", summary: "Read the checkout." } as const;
+	expect(bindJobOutcomeToOffer(result, helper)).toEqual(result);
+	expect(bindJobOutcomeToOffer({ ...result, usage: { totalTokens: 12 } }, helper)).toMatchObject({
+		status: "blocked",
+		blockerCode: "model_unavailable",
+	});
+	expect(
+		bindJobOutcomeToOffer({ ...result, leaderAction: { action: "ask_root", question: "Continue?" } }, helper),
+	).toMatchObject({ status: "blocked", blockerCode: "preflight_failed" });
+	expect(bindJobOutcomeToOffer(result, offer())).toMatchObject({
+		status: "blocked",
+		blockerCode: "model_unavailable",
+	});
+	const store = new JobStore(temporaryDirectory());
+	const admitted = record(helper);
+	store.admit(admitted);
+	const closed = store.appendOutbox(
+		admitted.placerId,
+		admitted.jobId,
+		(seq) => ({ t: "job.outcome", jobId: admitted.jobId, seq, outcome: result }),
+		"terminal",
+		{ sessionId: "session", attemptId: "attempt", since: 2 },
+	)!;
+	expect(closed.pendingInvoice?.outcomeDigest).toBe(digestOutcome(result));
+	const settled = store.appendFinalInvoice(
+		admitted.placerId,
+		admitted.jobId,
+		closed.pendingInvoice!,
+		{ costUsd: 0, meteredCostUsd: 0, totalTokens: 12 },
+		3,
+	);
+	expect(settled?.outbox).toMatchObject([
+		{ seq: 1, frame: { t: "job.outcome", outcome: result } },
+		{
+			seq: 2,
+			frame: { t: "job.invoice", outcomeDigest: digestOutcome(result), usage: { costUsd: 0, meteredCostUsd: 0 } },
+		},
+	]);
+	const reread = new JobStore(store.agentDir).in.read(remoteRecordName(admitted.placerId, admitted.jobId));
+	expect(reread?.outbox).toEqual(settled?.outbox);
+});
+
+it("keeps a helper's successful outcome and its identity when a final invoice reaches the placer", async () => {
+	const directory = temporaryDirectory();
+	const store = new JobStore(directory);
+	const request = offer("helper");
+	const outcome = { status: "succeeded", summary: "Read the checkout." } as const;
+	store.createPlaced({
+		v: 1,
+		jobId: request.jobId,
+		offer: request,
+		offerDigest: digestOffer(request),
+		executorId: "executor",
+		executorName: "Executor",
+		ownerSession: "owner",
+		laneId: "remote-turn-one",
+		state: "accepted",
+		createdAt: 1,
+		deadlineAt: 60_001,
+		lastSeq: 0,
+	});
+	const transport = new JobTransport({ agentDir: directory, selfId: "hub" });
+	const send = vi.fn(() => true);
+	const peer: LinkPeer = {
+		machineId: "executor",
+		name: "Executor",
+		role: "joiner",
+		features: [JOBS_FEATURE, JOB_INVOICE_FEATURE],
+		send,
+	};
+	try {
+		await Reflect.get(transport, "handle").call(transport, peer, {
+			t: "job.outcome",
+			jobId: request.jobId,
+			seq: 1,
+			outcome,
+			invoicePending: true,
+		});
+		expect(store.placedState(peer.machineId, request.jobId)).toMatchObject({
+			kind: "valid",
+			record: { outcome, outcomeDigest: digestOutcome(outcome), awaitingInvoice: true },
+		});
+		const usage = { costUsd: 0, meteredCostUsd: 0, totalTokens: 12 };
+		await Reflect.get(transport, "handle").call(transport, peer, {
+			t: "job.invoice",
+			jobId: request.jobId,
+			seq: 2,
+			outcomeDigest: digestOutcome(outcome),
+			usage,
+		});
+		expect(store.placedState(peer.machineId, request.jobId)).toMatchObject({
+			kind: "valid",
+			record: { outcome, outcomeDigest: digestOutcome(outcome), finalInvoice: usage, lastSeq: 2 },
+		});
+		expect(send).toHaveBeenCalledWith({ t: "job.ack", jobId: request.jobId, seq: 2 });
+	} finally {
+		transport.dispose();
+	}
 });
 
 it.each(["owner", "revoked", "deadline"] as const)(

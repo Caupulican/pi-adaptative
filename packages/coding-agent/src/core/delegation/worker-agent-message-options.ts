@@ -55,7 +55,7 @@ export interface WorkerAgentMessageOptions {
 	receiptOrigin?: WorkerReceiptOrigin;
 	/** Host-only, from the session-root path (`SessionRootWorkerAgentMessageOptions.agentWords`). */
 	agentWords?: AgentWords;
-	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	/** Canonical host provenance: direct owner chat with a bot or group. */
 	ownerDirect?: true;
 }
 
@@ -84,7 +84,7 @@ export interface SessionRootWorkerAgentMessageOptions {
 	fromLeader?: string;
 	/** Host-only: the words are another agent's, which the session hands on (`AgentWords`). */
 	agentWords?: AgentWords;
-	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	/** Canonical host provenance: direct owner chat with a bot or group. */
 	ownerDirect?: true;
 }
 

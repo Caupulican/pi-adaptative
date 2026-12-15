@@ -93,68 +93,78 @@ it("refuses a pinned schedule for a missing or concurrently retired bot", () => 
 	}
 });
 
-it("starts group work as an isolated worker without direct chat or memory", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-team-isolation-"));
-	const store = new PersistentBotTeamStore(dir);
-	try {
-		store.upsertBot({ agentId: "member" });
-		const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
-		writeFileSync(store.getBotMemoryFilePath("member"), "private-direct-memory");
-		const before = store.getBot("member");
-		const manager = { getSessionId: () => "root", captureBranchContext: () => () => {} };
-		const bind = vi.fn();
-		const sessionDelivery = vi.fn();
-		const noteHistoryRun = vi.fn();
-		const directHistory = vi.fn(() => [{ role: "user", content: "private-direct-chat", timestamp: 1 }]);
-		const start = vi.fn(async (request: { preferredAgentId: string }) => ({
-			started: true as const,
-			record: { laneId: request.preferredAgentId, agentId: request.preferredAgentId },
-		}));
-		const dispatch = new BotOperatorDispatch(
-			{
-				getSessionManager: () => manager as never,
-				isDisposed: () => false,
-				getSettingsManager: () => ({ getWorkerModelPinPolicy: () => ({ status: "absent" }) }) as never,
-			},
-			{ runtime: () => "member", bind } as never,
-			{
-				getBotTeamStore: () => store,
-				invalidateBotViews: () => {},
-				botSessions: { runsAsSession: () => true, deliver: sessionDelivery, noteHistoryRun },
-				listWorkerAgents: () => [],
-				getLaneRecords: () => [],
-				startWorkerDelegation: start,
-			} as never,
-		);
-		const result = await dispatch.sendOperatorMessageToBot("member", "Group request", {
-			teamId: team.teamId,
-			teamIncarnationId: teamIncarnation(team),
-		});
-		expect(result.mode).toBe("started");
-		const request = start.mock.calls[0]![0] as { preferredAgentId: string; forkTurns?: string; instructions: string };
-		expect(isIsolatedGroupBotRuntimeId(request.preferredAgentId)).toBe(true);
-		expect(request.forkTurns).toBe("none");
-		expect(request.instructions).not.toContain("private-direct-memory");
-		expect(request.instructions).not.toContain("private-direct-chat");
-		expect(sessionDelivery).not.toHaveBeenCalled();
-		expect(noteHistoryRun).not.toHaveBeenCalled();
-		expect(store.getBot("member")).toEqual(before);
-		const transcript = new BotChatTranscript(
-			{ runtime: () => request.preferredAgentId } as never,
-			{
-				getBotTeamStore: () => store,
-				getLaneRecords: () => [],
-				openWorkerTranscript: () => undefined,
-				botSessions: { readHistory: directHistory },
-			} as never,
-		);
-		expect(JSON.stringify(transcript.readBotChatMessages("member", "room"))).not.toContain("private-direct-chat");
-		expect(directHistory).not.toHaveBeenCalled();
-	} finally {
-		store.dispose();
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
+it.each(["owner", "root", "routine"] as const)(
+	"isolates %s group work and marks only owner chat as silent",
+	async (source) => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-team-isolation-"));
+		const store = new PersistentBotTeamStore(dir);
+		try {
+			store.upsertBot({ agentId: "member" });
+			const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
+			writeFileSync(store.getBotMemoryFilePath("member"), "private-direct-memory");
+			const before = store.getBot("member");
+			const manager = { getSessionId: () => "root", captureBranchContext: () => () => {} };
+			const bind = vi.fn();
+			const sessionDelivery = vi.fn();
+			const noteHistoryRun = vi.fn();
+			const directHistory = vi.fn(() => [{ role: "user", content: "private-direct-chat", timestamp: 1 }]);
+			const start = vi.fn(async (request: { preferredAgentId: string }) => ({
+				started: true as const,
+				record: { laneId: request.preferredAgentId, agentId: request.preferredAgentId },
+			}));
+			const dispatch = new BotOperatorDispatch(
+				{
+					getSessionManager: () => manager as never,
+					isDisposed: () => false,
+					getSettingsManager: () => ({ getWorkerModelPinPolicy: () => ({ status: "absent" }) }) as never,
+				},
+				{ runtime: () => "member", bind } as never,
+				{
+					getBotTeamStore: () => store,
+					invalidateBotViews: () => {},
+					botSessions: { runsAsSession: () => true, deliver: sessionDelivery, noteHistoryRun },
+					listWorkerAgents: () => [],
+					getLaneRecords: () => [],
+					startWorkerDelegation: start,
+				} as never,
+			);
+			const result = await dispatch.sendOperatorMessageToTeam(
+				team.teamId,
+				"Group request",
+				source === "routine" ? { v: 1, k: "routine", ref: "group-run" } : source,
+			);
+			expect(result.deliveries).toMatchObject([{ agentId: "member", outcome: "started" }]);
+			const request = start.mock.calls[0]![0] as {
+				preferredAgentId: string;
+				forkTurns?: string;
+				instructions: string;
+				ownerDirect?: true;
+			};
+			expect(request.ownerDirect).toBe(source === "owner" ? true : undefined);
+			expect(isIsolatedGroupBotRuntimeId(request.preferredAgentId)).toBe(true);
+			expect(request.forkTurns).toBe("none");
+			expect(request.instructions).not.toContain("private-direct-memory");
+			expect(request.instructions).not.toContain("private-direct-chat");
+			expect(sessionDelivery).not.toHaveBeenCalled();
+			expect(noteHistoryRun).not.toHaveBeenCalled();
+			expect(store.getBot("member")).toEqual(before);
+			const transcript = new BotChatTranscript(
+				{ runtime: () => request.preferredAgentId } as never,
+				{
+					getBotTeamStore: () => store,
+					getLaneRecords: () => [],
+					openWorkerTranscript: () => undefined,
+					botSessions: { readHistory: directHistory },
+				} as never,
+			);
+			expect(JSON.stringify(transcript.readBotChatMessages("member", "room"))).not.toContain("private-direct-chat");
+			expect(directHistory).not.toHaveBeenCalled();
+		} finally {
+			store.dispose();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
 
 it("replays a keyed group start with its admitted room snapshot and rejects mismatched evidence", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-team-replay-"));
@@ -284,7 +294,7 @@ it.each(["worker", "session"])("rejects an edited bot schedule at final %s admis
 		store.markRoutineDispatching({
 			occurrenceId: run.occurrenceId,
 			claimToken: run.claim!.token,
-			dispatchKey: "routine:" + run.occurrenceId,
+			dispatchKey: `routine:${run.occurrenceId}`,
 			nowMs: 2_000,
 		});
 		const guard = () => store.assertRoutineMessageDispatch(run, 2_001);

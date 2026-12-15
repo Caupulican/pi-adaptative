@@ -265,7 +265,10 @@ export async function linkedLeaderGoal(
 				job.offer.leader.role === "helper" &&
 				hasAppliedUsage(job),
 		);
-		expect(billedHelper.outcome?.status).toBe("succeeded");
+		expect(
+			billedHelper.outcome?.status,
+			`helper outcome and invoice: ${JSON.stringify({ outcome: billedHelper.outcome, finalInvoice: billedHelper.finalInvoice, invoiceAppliedAt: billedHelper.invoiceAppliedAt })}`,
+		).toBe("succeeded");
 		expect((billedHelper.outcome?.usage ?? billedHelper.finalInvoice)?.totalTokens).toBeGreaterThan(0);
 		expect(
 			root.backgroundLanes.getTaskRuntimeSnapshot()?.attempts[billedHelper.attemptId!]?.usageAccounting?.total

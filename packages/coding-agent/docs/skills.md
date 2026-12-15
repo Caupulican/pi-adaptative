@@ -38,7 +38,7 @@ Discovery rules:
 - In all skill locations, directories containing `SKILL.md` are discovered recursively
 - In `~/.agents/skills/` and project `.agents/skills/`, root `.md` files are ignored
 
-Disable all default discovery with `--no-skills` (explicit `--skill` paths still load).
+Disable default and extension-provided skill discovery with `--no-skills` (explicit `--skill` paths still load). Extensions can still contribute other resource types.
 
 Unload specific skills with settings filters. Put user-wide filters in `~/.pi/agent/settings.json` or project-specific filters in `.pi/settings.json`:
 

@@ -1170,9 +1170,12 @@ Enforced by: packages/coding-agent/test/bot-creation-owner-guard.test.ts, packag
 
 **Creating a team and assigning work are separate operations.** Save a local roster once under its
 invocation identity. Resolve the current membership and incarnation at assignment. A directed
-message addresses one member in the shared room. An empty message wakes nobody. A group worker
+message addresses one member in the shared room. An empty message wakes nobody. Successful owner
+chat in the room wakes no root turn. A root assignment, routine or peer send cannot claim that
+owner provenance. Member isolation and retirement checks apply to every group send. A group worker
 receives a bounded, untrusted snapshot of the activity before the message. Replays reuse that
-snapshot. Preserve each member delivery separately from a verified result. The first peer contact
+snapshot. Preserve each member delivery separately from a verified result. Report only member
+outcomes in the assignment view. A request to a peer cannot displace a result. The first peer contact
 and a live follow-up share a single mailbox identity and reply obligation. Advertise peer actions to
 ordinary group members. Restrict `ask_root` to a leader’s own live goal turn. When a leader starts
 a helper or delegates to or updates another leader, apply the same reachability rules as a peer send. Check
@@ -1279,6 +1282,8 @@ Enforced by: packages/coding-agent/test/linked-leader.test.ts, packages/coding-a
 **A bounded leader pays for its entire subtree once.** Native model requests and linked turns reserve
 their metered allowance from every bounded ancestor. An executor invoice can settle a canceled turn,
 including an explicitly reported zero. A local cancellation alone gives no evidence of the bill.
+A helper's successful result may precede its invoice. Keep its reservation until a charge is proven.
+An explicit receipt missing cost evidence cannot authorize progress. Only leaders can request actions.
 A duplicate receipt cannot replace the original. A known subscription estimate consumes no dollar allowance.
 Enforced by: packages/coding-agent/test/linked-turn-budget.test.ts, packages/coding-agent/test/remote-leader-lane.test.ts, packages/coding-agent/test/remote-leader-liabilities.test.ts, packages/coding-agent/test/remote-leader-executor.test.ts, packages/coding-agent/test/remote-leader-refusal.test.ts
 

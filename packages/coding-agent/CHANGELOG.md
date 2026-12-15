@@ -13,12 +13,13 @@
 
 ### Changed
 
-- Consolidated seven overlapping skills into existing guides. The 28 bundled skills have narrower automatic triggers. New workflow loads replace old unpinned model choices while preserving explicit batches. See [skill changes](docs/skills.md#bundled-workflows) for the name changes.
+- Consolidated seven overlapping skills into existing guides. The 28 core skills and the optional Pi Chat skill have narrower automatic triggers. New workflow loads replace old unpinned model choices while preserving explicit batches. See [skill changes](docs/skills.md#bundled-workflows) for the name changes.
 - A leader goal now limits the worker to the files granted for that goal. Pi rotates incompatible idle workers and refuses unsafe handoffs. A separately hosted bot session cannot accept a goal-scoped handoff unless it can enforce that scope.
 
 ### Fixed
 
-- Saving a named bot schedule no longer attaches a session-only arming record. A paused team schedule can run on explicit manual request. Pi rechecks scheduled delivery before admitting each member.
+- Saving a named bot schedule no longer attaches a session-only arming record. A paused team schedule can run on explicit manual request. The scheduler carries the saved project through recovery and checks the live assignment before delivery to a bot or team member.
+- Disabling skill discovery also excludes extension-provided skills. Explicit skill paths remain available.
 - Failed watch notices retry under the same identity on the arming branch. Unrelated activity no longer resets a stalled goal's recovery limit.
 - New group conversations use separate workers and group memory. Linked machines remain available for direct chat. An existing private transcript can still contain older group turns.
 - A linked job rechecks cancellation and its deadline before it can start. Local reads no longer hold up billing. The Git reader uses only objects already present in the checkout.

@@ -57,7 +57,7 @@ export function rootTeamCommands(
 			const { deliveries, message: record } = await send(
 				team.teamId,
 				message,
-				undefined,
+				"root",
 				key,
 				teamIncarnation(team),
 				guard,

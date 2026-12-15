@@ -129,6 +129,8 @@ export type BotToolListEntry = {
 	displayName?: string;
 	modelRef: string;
 	leader: boolean;
+	/** Stored write grant; execution can be further restricted by its route or parent authority. */
+	canWrite: boolean;
 	remote?: true;
 	retired: boolean;
 	/** Direct-message route; model, authentication and admission may still refuse a message. */
@@ -142,6 +144,7 @@ export function botToolListEntry(bot: PersistentBotRecord, executionRoute: BotEx
 		...(bot.displayName ? { displayName: bot.displayName } : {}),
 		modelRef: `${bot.provider}/${bot.modelId}`,
 		leader: bot.leader === true,
+		canWrite: bot.canWrite === true,
 		...(bot.remote ? { remote: true as const } : {}),
 		retired: bot.retired === true,
 		executionRoute,

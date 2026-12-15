@@ -1,11 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
-import * as config from "../src/config.ts";
+import { afterEach, expect, it, vi } from "vitest";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { discoverBundledSkillPaths, replaceBundledSkillPaths } from "../src/core/skill-discovery.ts";
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+	vi.restoreAllMocks();
+});
 
 function writeSkill(root: string, name: string): void {
 	const dir = join(root, name);
@@ -18,8 +22,8 @@ function writeSkill(root: string, name: string): void {
 
 it("refreshes bundled inventory after removal and addition without bypassing the resource profile", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-bundled-refresh-"));
-	const bundled = join(dir, "bundled");
-	vi.spyOn(config, "getBundledSkillsDir").mockReturnValue(bundled);
+	vi.stubEnv("PI_PACKAGE_DIR", dir);
+	const bundled = join(dir, "dist", "bundled-resources", "skills");
 	const agentDir = join(dir, "agent");
 	writeSkill(bundled, "removed");
 	const settingsManager = SettingsManager.inMemory({});
@@ -47,14 +51,13 @@ it("refreshes bundled inventory after removal and addition without bypassing the
 	} finally {
 		await loader.dispose();
 		rmSync(dir, { recursive: true, force: true });
-		vi.restoreAllMocks();
 	}
 });
 
 it("preserves other source precedence and does not add bundled skills when skills are disabled", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-bundled-precedence-"));
-	const bundled = join(dir, "bundled");
-	vi.spyOn(config, "getBundledSkillsDir").mockReturnValue(bundled);
+	vi.stubEnv("PI_PACKAGE_DIR", dir);
+	const bundled = join(dir, "dist", "bundled-resources", "skills");
 	const additional = join(dir, "additional", "SKILL.md");
 	const primary = join(dir, "primary", "SKILL.md");
 	writeSkill(bundled, "replacement");
@@ -78,6 +81,52 @@ it("preserves other source precedence and does not add bundled skills when skill
 	} finally {
 		await loader.dispose();
 		rmSync(dir, { recursive: true, force: true });
-		vi.restoreAllMocks();
 	}
 });
+
+it.each([true, false])(
+	"respects noSkills=%s for extension contributions while preserving explicit skills and other resources",
+	async (noSkills) => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-extension-skills-"));
+		const agentDir = join(dir, "agent");
+		const skills = join(agentDir, "skills-fixture");
+		writeSkill(skills, "explicit-skill");
+		writeSkill(skills, "extension-skill");
+		const explicit = join(skills, "explicit-skill", "SKILL.md");
+		const contributed = join(skills, "extension-skill", "SKILL.md");
+		const prompt = join(agentDir, "extension-prompt.md");
+		const theme = join(agentDir, "extension-theme.json");
+		writeFileSync(prompt, "---\ndescription: Extension prompt\n---\n\nFollow the prompt.\n");
+		copyFileSync(join(import.meta.dirname, "../src/presentation/theme/dark.json"), theme);
+		const loader = new DefaultResourceLoader({
+			cwd: dir,
+			agentDir,
+			settingsManager: SettingsManager.inMemory({}),
+			additionalSkillPaths: [explicit],
+			noSkills,
+			noExtensions: true,
+			installMissingPackages: false,
+		});
+		const metadata = { source: "extension", scope: "user" as const, origin: "top-level" as const };
+		const contribute = () =>
+			loader.extendResources({
+				skillPaths: [{ path: contributed, metadata }],
+				promptPaths: [{ path: prompt, metadata }],
+				themePaths: [{ path: theme, metadata }],
+			});
+		try {
+			await loader.reload();
+			contribute();
+			const names = loader.getActiveSkills().map((skill) => skill.name);
+			expect(names).toContain("explicit-skill");
+			expect(names.includes("extension-skill")).toBe(!noSkills);
+			expect(loader.getPrompts().prompts.some((item) => item.filePath === prompt)).toBe(true);
+			expect(loader.getThemes().themes.some((item) => item.sourcePath === theme)).toBe(true);
+			loader.refreshSkills();
+			expect(loader.getActiveSkills().some((skill) => skill.name === "extension-skill")).toBe(!noSkills);
+		} finally {
+			await loader.dispose();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);

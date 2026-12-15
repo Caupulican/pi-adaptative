@@ -10,13 +10,13 @@ recorded before the isolation change.
 
 Pi can use the bundled [team design workflow](../src/bundled-resources/skills/design-bot-team/SKILL.md) in the main conversation. It asks up to five unanswered questions together, with suggested answers, then waits. The blueprint names the first job, a single lead, each specialist's instructions, the tools each can use, the checks and handoffs, and one task per day for a week. It ends with one action for today. A request to create a specific bot or use an existing group skips this interview.
 
-Approve setup alone to save an idle roster. To try a real case, name the example and the permitted work.
+Approve setup alone to save an idle roster. To try a real case, name the example and the permitted work. You can authorize both in one message or ask Pi to wait after the blueprint.
 
 > Set up that team and try it once on the redacted ticket I supplied. Draft a reply and show me the checks. Leave scheduling off.
 
-The default coordinator is a read-only group member. Pi can address that member and let it ask peers for replies. You stay in the main chat. This role gives no standing leader privileges. A directed assignment still belongs to the shared room. Keep private direct-chat material out of it. An ordinary group assignment without a member address goes to the whole roster.
+The default coordinator is a read-only group member. Pi can address that member and let it ask peers for replies. You stay in the main chat. This role gives no standing leader privileges. A directed assignment still belongs to the shared room. Keep private direct-chat material out of it. An ordinary group assignment without a member address goes to the whole roster. When you write directly in a room, successful replies do not wake the root model. Work Pi assigns through the bot tool can wake it to review the result.
 
-Pi can use `read_team` with the returned team reference and assignment ID to read the latest twelve subsequent member reports. It returns excerpts and a count of other assignments. Verify the worker report or artifact before attributing an answer to a particular job. The room retains up to 200 messages. Each assignment captures a short, fixed snapshot of prior room activity so a retry sees the same context. A missing or expired record cannot establish completion.
+Pi can use `read_team` with the returned team reference and assignment ID to read the latest twelve subsequent member reports. It returns excerpts of member outcomes and a count of other assignments. Requests between members stay in the room and do not count as reports. Verify the worker report or artifact before attributing an answer to a particular job. The room retains up to 200 messages. Each assignment captures a short, fixed snapshot of prior room activity so a retry sees the same context. A missing or expired record cannot establish completion.
 
 For a longer history, choose a private location for the blueprint, run log and lessons. Pi can maintain them within the granted permissions. Without one, it can show the entries in chat. The blackboard retains short excerpts. On day seven, count only observed savings after review and corrections.
 

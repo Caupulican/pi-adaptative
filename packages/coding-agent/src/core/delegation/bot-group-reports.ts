@@ -15,8 +15,12 @@ export function projectTeamReports(
 	const start = history.findIndex((entry) => entry.messageId === messageId && entry.sender.kind === "operator");
 	if (start < 0) throw new Error("Assignment is missing from this room. Its history may have expired.");
 	const later = history.slice(start + 1);
+	// A peer assignment also has a bot sender, but it has recipients. Only outcomes are unaddressed.
 	const reports = later.flatMap((entry) =>
-		entry.sender.kind === "bot" && team.memberAgentIds.includes(entry.sender.agentId)
+		entry.sender.kind === "bot" &&
+		entry.targetAgentIds.length === 0 &&
+		entry.deliveries.length === 0 &&
+		team.memberAgentIds.includes(entry.sender.agentId)
 			? [{ agentId: entry.sender.agentId, messageId: entry.messageId, timestamp: entry.timestamp, text: entry.text }]
 			: [],
 	);

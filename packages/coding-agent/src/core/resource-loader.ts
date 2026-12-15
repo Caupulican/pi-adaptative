@@ -872,13 +872,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	extendResources(paths: ResourceExtensionPaths): void {
-		// Extension-contributed resources (via the resources_discover event) must respect the
-		// active resource profile too — otherwise an allowed extension can re-introduce skills/
-		// prompts/themes the profile blocks.
+		// Extension resources remain subject to the active profile and instruction boundary.
 		const allowPath = (entry: { path: string; metadata: PathMetadata }, kind: ResourceProfileKind): boolean =>
 			(kind === "themes" || this.isInstructionPathAdmitted(entry.path, entry.metadata.scope)) &&
 			this.settingsManager.isResourceAllowedByProfile(kind, entry.path, this.cwd);
-		const skillPaths = this.normalizeExtensionPaths(paths.skillPaths ?? []).filter((e) => allowPath(e, "skills"));
+		const skillPaths = this.noSkills
+			? []
+			: this.normalizeExtensionPaths(paths.skillPaths ?? []).filter((e) => allowPath(e, "skills"));
 		const promptPaths = this.normalizeExtensionPaths(paths.promptPaths ?? []).filter((e) => allowPath(e, "prompts"));
 		const themePaths = this.normalizeExtensionPaths(paths.themePaths ?? []).filter((e) => allowPath(e, "themes"));
 

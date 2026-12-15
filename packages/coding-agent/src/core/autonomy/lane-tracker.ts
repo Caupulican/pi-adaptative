@@ -70,7 +70,7 @@ export interface LaneRecord {
 	 * for lanes that never had a logical agent.
 	 */
 	agentStatus?: AgentBindingStatus;
-	/** True when admitted from direct owner chat with a persistent bot. */
+	/** True when admitted from direct owner chat with a bot or group. */
 	ownerDirect?: true;
 	/**
 	 * Durable identity of the logical agent that owns this lane's selected attempt. A persistent

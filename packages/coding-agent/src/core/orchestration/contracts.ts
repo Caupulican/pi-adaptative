@@ -429,7 +429,7 @@ export interface OrchestrationDispatchRequest {
 	 * comment) limit the worker's edge to the owner's standing grants. Absent for the owner's own work.
 	 */
 	turnOrigin?: TurnOriginRecord;
-	/** Canonical host provenance: direct owner chat with a persistent bot (never routines, groups, root, or leaders). */
+	/** Host-marked owner chat in a bot or group. A root assignment, routine or peer send never sets this flag. */
 	ownerDirect?: true;
 	/** Frozen host-captured review scope for a verify dispatch, immutable across retries and recovery. */
 	readonly reviewScope?: ReviewScopeSnapshot;

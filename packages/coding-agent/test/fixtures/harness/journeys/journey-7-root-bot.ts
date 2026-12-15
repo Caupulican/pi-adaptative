@@ -368,6 +368,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 				displayName: BOT_NAME,
 				modelRef: modelOf(MODEL_ID.retry),
 				leader: false,
+				canWrite: false,
 				retired: false,
 				executionRoute: "session",
 				createdBy: "root",
