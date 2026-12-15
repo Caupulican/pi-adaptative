@@ -8,8 +8,7 @@
  * A watch is one-shot and ends within {@link MAX_AGENT_WATCH_HORIZON_MS}; a session holds at most
  * {@link MAX_AGENT_ARMED_WATCHES} watches armed by its model (routine watches an earlier build armed without the owner's words
  * count too), a worker runtime at most {@link MAX_WORKER_ARMED_WATCHES}. Those numbers are the only bound: no turn's origin
- * refuses an arming. Who armed a watch is a code fact stamped on it (the turn's authority, or the worker), and decides only
- * whether its plan reads as the armer's own words or as data when it wakes.
+ * refuses an arming. The stamped armer determines how to present the plan and whether to retain an external excerpt.
  *
  * A wake goes to the session as a `routine-completion` parent input in steer mode, with the same details a routine watch's
  * wake carries (`routineId` holding the watch's id), so every reader of a session's transcript, older builds included,
@@ -847,7 +846,18 @@ export class SessionWatchService implements WatchObservationStore {
 			this.replace({ ...record, cursor: decision.cursor });
 			return "recorded";
 		}
-		return this.fire({ ...record, cursor: decision.cursor, event: input.event }, input.nowMs);
+		// A session waiting on its own work needs the match, not an external message that would take over the turn.
+		// Decide before persistence: existing wakes keep their exact payload, origin and digest on redelivery.
+		let event = input.event;
+		if (
+			record.armedBy.kind === "session" &&
+			record.armedBy.authority === "owner" &&
+			(event.condition === "command" || event.condition === "http")
+		) {
+			const { excerpt: _excerpt, ...match } = event;
+			event = match;
+		}
+		return this.fire({ ...record, cursor: decision.cursor, event }, input.nowMs);
 	}
 
 	/** A failing streak the monitor reported: one more wake for the armer, keyed by when it was reported. */

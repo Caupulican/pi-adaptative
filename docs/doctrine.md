@@ -1110,6 +1110,12 @@ cannot expose the ID. Failures, cancellations and results that need review remai
 Background tool tasks keep their task IDs.
 Enforced by: packages/coding-agent/test/session-prompt-tui.test.ts
 
+**A session wait reports the match, not external instructions.** For one-shot command and HTTP
+watches armed under the owner's authority, the session records the match without the excerpt.
+The wake inherits the branch's current authority and grants. A stored wake that already carries
+an excerpt keeps its exact body and third-party origin on replay.
+Enforced by: packages/coding-agent/test/session-watch-transitions.test.ts
+
 **A foreground call is handed off only on the model's request, a call that only waits on outside state, or the operator's clock.** A tool
 declares which calls are foreground waits (never handed off) and which start as a background task
 up front (`backgroundArguments`: the model's `background: true`, or a bash call that leaves

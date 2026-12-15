@@ -8,6 +8,10 @@
 
 - The TUI shows short agent notifications instead of mailbox IDs. Failures, cancellations and results that need review still have distinct labels.
 
+### Fixed
+
+- Pi can continue authorized work after a one-shot command or HTTP check. The owner session receives the match without external text and checks the current result before acting.
+
 ## [0.105.35] - 2026-12-15
 
 ### Added
