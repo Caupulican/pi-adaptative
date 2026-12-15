@@ -5341,22 +5341,21 @@ export class WorkerDelegationController {
 						}) => this.deps.recordWorkerCompactionOutcome?.({ agentId, model, ...outcome }),
 					}
 				: {}),
-			...(this.deps.planWorkerRequest
-				? {
-						planRequest: (messages, sentPrefixCount, signal, wire) =>
-							this.deps.planWorkerRequest!({
-								agentId,
-								model,
-								compactionTriggerTokens: retentionPolicy?.maxContextTokens,
-								messages,
-								sentPrefixCount,
-								toolNames: toolSurface.tools.map((tool) => tool.name),
-								skillDiscovery: adapterSources.skill?.headers,
-								...(signal ? { signal } : {}),
-								...(wire ? { wire } : {}),
-							}),
-					}
-				: {}),
+			planRequest: this.deps.planWorkerRequest
+				? (messages, sentPrefixCount, signal, wire) =>
+						this.deps.planWorkerRequest!({
+							agentId,
+							model,
+							compactionTriggerTokens: retentionPolicy?.maxContextTokens,
+							messages,
+							sentPrefixCount,
+							toolNames: toolSurface.tools.map((tool) => tool.name),
+							skillDiscovery: adapterSources.skill?.headers,
+							openReplyCount: adapterSources.botMessages?.openReplyCount,
+							...(signal ? { signal } : {}),
+							...(wire ? { wire } : {}),
+						})
+				: undefined,
 			...(this.deps.recordObjectiveMutation ? { recordObjectiveMutation: this.deps.recordObjectiveMutation } : {}),
 			...(this.deps.reviewNewCode ? { reviewNewCode: this.deps.reviewNewCode } : {}),
 		});

@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Bots can recover unanswered questions after Pi summarizes a long thread. They see a short count in the next request and can look up the original sender, words and reply ID. Questions with replies in flight stay off the list.
 - Local bot handoffs show the sender’s bot name to a busy or newly awakened worker. A reply keeps the original thread and routing identity. Pi treats the message as peer input even when it starts a new turn.
 - Leaders can start a helper while Pi verifies the sender and goal under the orchestration lock. An idle helper from a finished goal no longer strands its leader after Pi trims the history.
 - Saving a named bot schedule no longer attaches a session-only arming record. A paused team schedule can run on explicit manual request. The scheduler carries the saved project through recovery and checks the live assignment before delivery to a bot or team member.

@@ -140,3 +140,63 @@ it("rejects invalid or downgraded peer evidence while retaining legacy replay be
 		rmSync(agentDir, { recursive: true, force: true });
 	}
 });
+
+it("lists only delivered unreserved reply obligations from one mailbox snapshot", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "pi-worker-reply-candidates-"));
+	try {
+		const options = {
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "target",
+		};
+		const mailbox = new WorkerAgentMailbox(options);
+		const request = (name: string) =>
+			mailbox.enqueue({
+				kind: "follow_up",
+				content: name,
+				senderAgentId: "sender-runtime",
+				expectReply: true,
+				externalEvidence: true,
+				botPeer: { sender: "alice", recipient: "bob" },
+			});
+		const first = request("first");
+		const second = request("second");
+		const reserved = request("reserved");
+		const completed = request("completed");
+		const failed = request("failed");
+		const pending = request("pending");
+		for (const message of [first, second, reserved, completed, failed])
+			mailbox.acknowledgeDelivered(message.messageId);
+		mailbox.beginReplyAcknowledgement(reserved.messageId, "reserved-reply", "answer");
+		mailbox.beginReplyAcknowledgement(completed.messageId, "completed-reply", "answer");
+		mailbox.commitReplyAcknowledgement(completed.messageId, "completed-reply");
+		expect(mailbox.deadLetterInitialPeer(failed.messageId, "refused")).toBe(true);
+		const ids = () => mailbox.replyCandidates().map((message) => message.messageId);
+		const path = workerMailboxPath(options.orchestrationHome, options.parentSessionId, options.agentId);
+		const before = readFileSync(path, "utf8");
+		let notifications = 0;
+		const unsubscribe = mailbox.subscribe(() => notifications++);
+		expect(ids()).toEqual([first.messageId, second.messageId]);
+		expect(mailbox.awaitingReplies().map((message) => message.messageId)).toEqual([
+			first.messageId,
+			second.messageId,
+		]);
+		expect(mailbox.listReplyAcknowledgements().map((entry) => entry.messageId)).toEqual([reserved.messageId]);
+		expect(readFileSync(path, "utf8")).toBe(before);
+		expect(notifications).toBe(0);
+		unsubscribe();
+		expect(mailbox.rollbackReplyAcknowledgement(reserved.messageId, "reserved-reply")).toBe(true);
+		expect(ids()).toEqual([first.messageId, second.messageId, reserved.messageId]);
+		mailbox.beginReplyAcknowledgement(first.messageId, "first-reply", "answer");
+		mailbox.commitReplyAcknowledgement(first.messageId, "first-reply");
+		const reopened = new WorkerAgentMailbox(options);
+		expect(reopened.replyCandidates().map((message) => message.messageId)).toEqual([
+			second.messageId,
+			reserved.messageId,
+		]);
+		expect(reopened.getMessage(pending.messageId)?.deliveredAt).toBeUndefined();
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});

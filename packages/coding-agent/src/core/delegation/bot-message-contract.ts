@@ -44,6 +44,19 @@ export interface BotMessagePeer {
 	leader?: true;
 }
 
+export interface BotOpenReplyRequest {
+	readonly replyToMessageId: string;
+	readonly sender: string;
+	readonly untrustedText: string;
+	readonly totalChars: number;
+}
+
+export type BotMessageList = ReturnType<BotMessageDirectory["list"]> & {
+	readonly openRequests?: BotOpenReplyRequest[];
+	readonly totalOpenRequests?: number;
+	readonly nextOffset?: number;
+};
+
 /** Where a send to a bot goes: its live worker runtime, or the session of a bot that answers in one of its own. */
 export type BotMessageTarget =
 	| { readonly kind: "worker"; readonly runtime: string; readonly botPeer?: BotPeerIdentity }
@@ -95,7 +108,8 @@ export interface BotMessageDirectory {
 		peer: GroupPeerSend,
 	): Promise<ReturnType<WorkerAgentControlPort["followUpWorkerAgent"]>>;
 	threadId(teamId?: string): string | undefined;
-	authorizeReply(threadId: string | undefined, sender: string | undefined, teamId?: string): void;
+	/** Fenced roster view for one synchronous mailbox read or one reply; never retain across operations. */
+	replyAuthorizer(teamId?: string): (threadId: string | undefined, sender: string | undefined) => void;
 	recordSent(messageId: string, target: string, message: string): void;
 	/** Present only for a leader: asks the orchestrator a question in the middle of its goal; the goal stays open. */
 	askRoot?(question: string, idempotencyKey?: string): Promise<BotAskRootResult>;
@@ -111,9 +125,10 @@ export interface BotMessageDirectory {
 
 /** No lifecycle controls or caller-selected sender identities cross this port. */
 export interface BotMessageBroker {
-	/** Set where the sender only replies to its own session root: the tool offers `reply` alone. */
+	/** Restrict discovery and replies to requests from this worker’s own session root. */
 	readonly sessionRootOnly?: true;
-	list(teamId?: string): ReturnType<BotMessageDirectory["list"]>;
+	openReplyCount(): number;
+	list(teamId?: string, replyToMessageId?: string, offset?: number): BotMessageList;
 	send(
 		agentId: string,
 		message: string,

@@ -17,7 +17,10 @@ import { canonicalWorkerAgentIds } from "./worker-agent-id-set.ts";
 
 export const MAX_MAILBOX_FAILURE_CHARS = 512;
 
-type GoalContinuationOptions = Pick<WorkerAgentControlCoordinatorOptions, "getLifecycle" | "getCwd" | "goalLanes">;
+export type GoalContinuationOptions = Pick<
+	WorkerAgentControlCoordinatorOptions,
+	"getLifecycle" | "getCwd" | "goalLanes"
+>;
 
 /** An unscoped transcript fallback is safe only when the worker's durable basis is also unscoped. */
 export function canUseUnscopedWorkerTranscript(options: GoalContinuationOptions, agentId: string): boolean {

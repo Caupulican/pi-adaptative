@@ -104,8 +104,10 @@ it.each([true, false])(
 		const skills = join(agentDir, "skills-fixture");
 		writeSkill(skills, "explicit-skill");
 		writeSkill(skills, "extension-skill");
-		const extensionPackage = join(dir, "cli-package");
+		const extensionPackage = join(agentDir, "cli-package");
+		const projectPackage = join(dir, "project-package");
 		writeSkill(join(extensionPackage, "skills"), "package-skill");
+		writeSkill(join(projectPackage, "skills"), "project-skill");
 		const explicit = join(skills, "explicit-skill", "SKILL.md");
 		const contributed = join(skills, "extension-skill", "SKILL.md");
 		const prompt = join(agentDir, "extension-prompt.md");
@@ -116,7 +118,7 @@ it.each([true, false])(
 			cwd: dir,
 			agentDir,
 			settingsManager: SettingsManager.inMemory({}),
-			additionalExtensionPaths: [extensionPackage],
+			additionalExtensionPaths: [extensionPackage, projectPackage],
 			additionalSkillPaths: [explicit],
 			noSkills,
 			noExtensions: true,
@@ -136,6 +138,7 @@ it.each([true, false])(
 			expect(names).toContain("explicit-skill");
 			expect(names.includes("extension-skill")).toBe(!noSkills);
 			expect(names.includes("package-skill")).toBe(!noSkills);
+			expect(names).not.toContain("project-skill");
 			expect(loader.getPrompts().prompts.some((item) => item.filePath === prompt)).toBe(true);
 			expect(loader.getThemes().themes.some((item) => item.sourcePath === theme)).toBe(true);
 			loader.refreshSkills();

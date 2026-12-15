@@ -1,6 +1,7 @@
 /** Deterministic source-bound views. Windows never create new owner observations. */
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { codePointBoundary } from "../util/code-point-boundary.ts";
 import type { OwnerEvidenceRecord } from "./owner-evidence-ledger.ts";
 
 export const OWNER_EVIDENCE_CORE_CHARS = 8_000;
@@ -18,17 +19,6 @@ export interface OwnerEvidenceWindow {
 	readonly text: string;
 }
 
-function boundary(text: string, offset: number): number {
-	if (
-		offset > 0 &&
-		offset < text.length &&
-		/[\uD800-\uDBFF]/.test(text[offset - 1]!) &&
-		/[\uDC00-\uDFFF]/.test(text[offset]!)
-	)
-		return offset - 1;
-	return offset;
-}
-
 /** Offsets count UTF-16 code units; every core and context boundary preserves surrogate pairs. */
 export function ownerEvidenceWindow(source: OwnerEvidenceRecord, start: number, end: number): OwnerEvidenceWindow {
 	if (
@@ -40,11 +30,11 @@ export function ownerEvidenceWindow(source: OwnerEvidenceRecord, start: number, 
 		end > source.chars
 	)
 		throw new Error("A source window requires complete evidence and valid bounds");
-	const coreStart = boundary(source.text, start);
-	const coreEnd = boundary(source.text, end);
+	const coreStart = codePointBoundary(source.text, start);
+	const coreEnd = codePointBoundary(source.text, end);
 	if (coreStart !== start || coreEnd !== end) throw new Error("Source core splits a surrogate pair");
-	const shownStart = boundary(source.text, Math.max(0, start - CONTEXT_CHARS));
-	const shownEnd = boundary(source.text, Math.min(source.chars, end + CONTEXT_CHARS));
+	const shownStart = codePointBoundary(source.text, Math.max(0, start - CONTEXT_CHARS));
+	const shownEnd = codePointBoundary(source.text, Math.min(source.chars, end + CONTEXT_CHARS));
 	let cached = sourceDigests.get(source);
 	if (!cached || cached.text !== source.text) {
 		cached = { text: source.text, digest: sha256Hex(source.text) };
@@ -72,7 +62,7 @@ export function nextOwnerEvidenceWindow(source: OwnerEvidenceRecord, start = 0):
 	return ownerEvidenceWindow(
 		source,
 		start,
-		boundary(source.text, Math.min(source.chars, start + OWNER_EVIDENCE_CORE_CHARS)),
+		codePointBoundary(source.text, Math.min(source.chars, start + OWNER_EVIDENCE_CORE_CHARS)),
 	);
 }
 
@@ -80,7 +70,7 @@ export function splitOwnerEvidenceWindow(
 	source: OwnerEvidenceRecord,
 	window: OwnerEvidenceWindow,
 ): readonly [OwnerEvidenceWindow, OwnerEvidenceWindow] {
-	const middle = boundary(source.text, Math.floor((window.coreStart + window.coreEnd) / 2));
+	const middle = codePointBoundary(source.text, Math.floor((window.coreStart + window.coreEnd) / 2));
 	if (middle <= window.coreStart || middle >= window.coreEnd)
 		throw new Error("Source core cannot be subdivided further");
 	return [ownerEvidenceWindow(source, window.coreStart, middle), ownerEvidenceWindow(source, middle, window.coreEnd)];

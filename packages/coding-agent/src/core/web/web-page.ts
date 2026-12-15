@@ -1,5 +1,6 @@
 /** Projects heading navigation, query-focused passage extraction, and UTF-8 bounded pages. */
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
+import { codePointBoundary } from "../util/code-point-boundary.ts";
 
 interface Heading {
 	level: number;
@@ -54,11 +55,6 @@ const STOP_WORDS = new Set([
 	"use",
 	"using",
 ]);
-
-function codePointBoundary(text: string, index: number, direction: -1 | 1 = -1): number {
-	if (index <= 0 || index >= text.length) return Math.max(0, Math.min(text.length, index));
-	return text.codePointAt(index - 1)! > 0xffff ? index + direction : index;
-}
 
 export function safeSlicePrefix(text: string, maxUnits: number): string {
 	return text.length <= maxUnits ? text : text.slice(0, codePointBoundary(text, maxUnits));

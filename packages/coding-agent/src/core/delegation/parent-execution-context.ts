@@ -196,6 +196,8 @@ export interface ParentExecutionPolicy {
 		/** The worker's own tool surface: what its lane's context policy can rely on (a retrieval tool). */
 		toolNames: readonly string[];
 		skillDiscovery?: ReadOnlySkillBroker["headers"];
+		/** Counts this worker's currently answerable requests without re-delivering any mail. */
+		openReplyCount?: () => number;
 		signal?: AbortSignal;
 		/** What the request carries to the model outside `messages` (`AgentContextPlanRequest.wire`). */
 		wire?: AgentContextWire;

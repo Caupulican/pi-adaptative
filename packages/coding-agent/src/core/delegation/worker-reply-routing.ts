@@ -4,6 +4,7 @@ import type { OrchestrationHome } from "../../kernel/session/session-bundle-path
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { isSameBotPeer, reverseBotPeer } from "../orchestration/bot-peer.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
+import type { SenderTurn } from "./goal-mail.ts";
 import { recordDiscardedObligations } from "./obligation-ledger.ts";
 import { type SessionRootMailbox, type SessionRootReply, sessionRootReplyMessageId } from "./session-root-mailbox.ts";
 import {
@@ -14,13 +15,16 @@ import {
 	WorkerControlDeadLetteredError,
 	workerAgentMessageId,
 } from "./worker-agent-control.ts";
+import type { WorkerAgentControlCoordinatorOptions } from "./worker-agent-control-coordinator.ts";
+import { assertGoalWorkerContinuation } from "./worker-control-mailbox-admission.ts";
 import type { MandatoryTranscriptControlInput, WorkerControlTranscript } from "./worker-control-transcript.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
+import { openWorkerReplyRequests, replyAccessRefusal } from "./worker-reply-authorization.ts";
 import type { TaskBearingReconciliation } from "./worker-task-reconciliation.ts";
 
 export type QueuedPeerMessage = ReturnType<WorkerAgentMailbox["enqueueWithReceipt"]>;
 
-interface WorkerReplyRoutingOptions {
+interface WorkerReplyRoutingOptions extends Pick<WorkerAgentControlCoordinatorOptions, "getCwd" | "goalLanes"> {
 	readonly orchestrationHome: OrchestrationHome;
 	readonly parentSessionId: string;
 	getLifecycle(): WorkerLifecycle;
@@ -35,6 +39,8 @@ interface WorkerReplyRoutingPort {
 	readonly transcript: WorkerControlTranscript;
 	readonly getMailbox: (agentId: string) => WorkerAgentMailbox;
 	readonly requireKnownAgent: (agentId: string) => AgentBindingContract;
+	readonly requireControl: () => void;
+	readonly senderTurn: (agentId: string) => SenderTurn | undefined;
 	readonly activityForAgent: (agent: AgentBindingContract) => WorkerAgentActivity;
 	readonly senderTurnOrigin: (senderAgentId: string | undefined, attemptId?: string) => TurnOriginRecord | undefined;
 	readonly assertIdempotencyTarget: (targetAgentId: string, idempotencyKey: string) => void;
@@ -51,6 +57,73 @@ export class WorkerReplyRouting {
 
 	constructor(port: WorkerReplyRoutingPort) {
 		this.port = port;
+	}
+
+	openWorkerReplyRequests(
+		sourceAgentId: string,
+		authorizeRequest: (request: Pick<WorkerAgentMessage, "senderAgentId" | "threadId">) => void,
+	): WorkerAgentMessage[] {
+		this.port.requireControl();
+		const source = this.port.requireKnownAgent(sourceAgentId);
+		return openWorkerReplyRequests(
+			this.port.options,
+			source,
+			this.port.senderTurn(sourceAgentId),
+			this.port.getMailbox(source.agentId),
+			this.port.sessionRootAddress,
+			authorizeRequest,
+		);
+	}
+
+	replyToWorkerAgentMessage(
+		sourceAgentId: string,
+		message: string,
+		replyToMessageId: string,
+		authorizeRequest?: (request: Pick<WorkerAgentMessage, "senderAgentId" | "threadId">) => void,
+	): WorkerAgentReplyResult {
+		this.port.requireControl();
+		const source = this.port.requireKnownAgent(sourceAgentId);
+		const mailbox = this.port.getMailbox(source.agentId);
+		const request = mailbox.getMessage(replyToMessageId);
+		if (authorizeRequest) {
+			if (!request) throw new Error("Reply group provenance is no longer available.");
+			authorizeRequest(request);
+		}
+		const completed = mailbox.resolveCompletedReply(replyToMessageId, message);
+		const target = request?.senderAgentId ?? completed?.requestSenderId;
+		const turn = this.port.senderTurn(sourceAgentId);
+		const activeId = mailbox.getReplyAcknowledgementId(replyToMessageId);
+		const freshBrokerReply = authorizeRequest && !completed && activeId === undefined;
+		// A host reconciliation may outlive the original worker turn. A new broker reply also needs live access.
+		if (!freshBrokerReply && target && target !== this.port.sessionRootAddress)
+			assertGoalWorkerContinuation(this.port.options, target, turn?.objectiveId);
+		if (completed && activeId !== undefined && activeId !== completed.replyMessageId)
+			throw new Error("Worker reply acknowledgement identity conflicts with its durable source receipt.");
+		if (completed && activeId === undefined) {
+			if (completed.requestSenderId === this.port.sessionRootAddress)
+				return { destination: "session_root", messageId: completed.replyMessageId };
+			const completedTarget = this.port.requireKnownAgent(completed.requestSenderId);
+			this.reconcileCompletedWorkerReplyAcknowledgement(
+				mailbox,
+				replyToMessageId,
+				completedTarget.agentId,
+				completed.replyMessageId,
+			);
+			return {
+				destination: "worker",
+				messageId: completed.replyMessageId,
+				started: false,
+				steering: false,
+				skipReason: "worker_reply_already_accepted",
+			};
+		}
+		if (!request || request.deliveredAt === undefined || request.expectReply !== true)
+			throw new Error("Worker reply does not reference a delivered reply-expected message.");
+		if (freshBrokerReply) {
+			const refusal = replyAccessRefusal(this.port.options, source, turn, request, this.port.sessionRootAddress);
+			if (refusal) throw new Error(refusal);
+		}
+		return this.routeWorkerReply(source, mailbox, request, message, activeId);
 	}
 
 	routeWorkerReply(

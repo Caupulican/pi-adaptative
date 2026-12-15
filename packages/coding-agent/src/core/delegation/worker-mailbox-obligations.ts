@@ -23,6 +23,11 @@ export function awaitsReplyReceipt(message: WorkerMailboxMessageFacts): boolean 
 	return message.expectReply === true && message.repliedAt === undefined && message.failedAt === undefined;
 }
 
+/** A delivered question remains open until the reply receipt or an explicit failure settles it. */
+export function deliveredAwaitingReply(message: WorkerMailboxMessageFacts): boolean {
+	return message.deliveredAt !== undefined && awaitsReplyReceipt(message);
+}
+
 export function hasOpenMessageObligation(message: WorkerMailboxMessageFacts): boolean {
 	return isPendingMessage(message) || awaitsReplyReceipt(message);
 }

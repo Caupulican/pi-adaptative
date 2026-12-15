@@ -101,6 +101,7 @@ import {
 } from "./worker-mailbox-byte-bounds.ts";
 import {
 	awaitsReplyReceipt,
+	deliveredAwaitingReply,
 	hasOpenMessageObligation,
 	isPendingMessage,
 	isPendingOrdinaryTask,
@@ -123,10 +124,7 @@ export type {
 } from "./worker-agent-message-options.ts";
 
 const MAX_MAILBOX_MESSAGES = 64;
-/**
- * Requirement/criterion ids one new-task correlation may carry. The durable dispatch collection bound
- * owns this number: a correlation the dispatch contract accepts must survive the mailbox unchanged.
- */
+/** A task correlation keeps the durable dispatch collection bound. */
 const MAX_MAILBOX_CORRELATION_IDS = MAX_ORCHESTRATION_COLLECTION_LENGTH;
 const MAX_ORDINARY_RETAINED_MESSAGES = MAX_MAILBOX_MESSAGES * 2;
 const MAX_MAILBOX_RETAINED_MESSAGES = MAX_ORDINARY_RETAINED_MESSAGES + MAX_MAILBOX_MESSAGES;
@@ -1556,7 +1554,15 @@ export class WorkerAgentMailbox {
 	}
 
 	awaitingReplies(): WorkerAgentMessage[] {
-		return this.read().messages.filter((message) => message.deliveredAt !== undefined && awaitsReplyReceipt(message));
+		return this.read().messages.filter(deliveredAwaitingReply);
+	}
+
+	/** One snapshot: unresolved delivered requests with no reserved or completed reply. */
+	replyCandidates(): WorkerAgentMessage[] {
+		const { messages, replyAcknowledgements, replayReceipts } = this.read();
+		const settled = new Set(replyAcknowledgements.map((entry) => entry.messageId));
+		for (const receipt of replayReceipts) if (receipt.kind === "reply") settled.add(receipt.messageId);
+		return messages.filter((message) => deliveredAwaitingReply(message) && !settled.has(message.messageId));
 	}
 
 	/** One revision. parseState rejects a retained receipt that disagrees with the message or its delivery. */
@@ -1628,10 +1634,7 @@ export class WorkerAgentMailbox {
 		return this.read().replyAcknowledgements;
 	}
 
-	/**
-	 * Mark one request replied while retaining the exact target receipt until transcript consumption.
-	 * The acknowledgement id is the durable target reply id, so a retry adopts a crash-left marker.
-	 */
+	/** Reserve the exact target receipt until transcript consumption; retries adopt its reply id. */
 	beginReplyAcknowledgement(messageId: string, acknowledgementId: string, replyContent: string): boolean {
 		const normalized = normalizeReplyAcknowledgement(messageId, acknowledgementId);
 		const normalizedContent = normalizeReplyContent(replyContent);
@@ -1747,12 +1750,7 @@ export class WorkerAgentMailbox {
 				discarded = [];
 				const failedIds = new Set<string>();
 				const messages = state.messages.map((message) => {
-					const unansweredPeer =
-						initialPeer &&
-						message.deliveredAt !== undefined &&
-						message.expectReply === true &&
-						message.repliedAt === undefined &&
-						message.failedAt === undefined;
+					const unansweredPeer = initialPeer && deliveredAwaitingReply(message);
 					if (
 						ordinaryTaskId === undefined
 							? !isPendingMessage(message)
@@ -1840,11 +1838,8 @@ export class WorkerAgentMailbox {
 	}
 
 	/**
-	 * Settle a request whose reply can never be delivered as failed, in one transaction: the open reply
-	 * acknowledgement and the reply receipt are removed and the request becomes terminal with `reason`. It
-	 * is never marked replied or delivered-as-answered, and it stops being an awaited reply that nothing can
-	 * answer. `recordBeforeSettling` runs before the write with bounded evidence; if it throws, nothing is
-	 * settled. Returns the evidence, or undefined when no such acknowledgement is open.
+	 * Fail a reserved reply that can never reach its requester. Record the evidence before committing.
+	 * If recording throws, leave the reservation and receipt intact. A failed reply never counts as an answer.
 	 */
 	abandonReplyAcknowledgement(
 		messageId: string,

@@ -293,6 +293,8 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		};
 		this.replyRouting = new WorkerReplyRouting({
 			...mailboxPort,
+			requireControl: () => this.requireControl(),
+			senderTurn: (agentId) => this.senderTurn(agentId),
 			sessionRootMailbox: this.sessionRootMailbox,
 			requireKnownAgent: (agentId) => this.requireKnownAgent(agentId),
 			assertIdempotencyTarget: (targetAgentId, idempotencyKey) =>
@@ -604,49 +606,14 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		replyToMessageId: string,
 		authorizeRequest?: (request: Pick<WorkerAgentMessage, "senderAgentId" | "threadId">) => void,
 	): WorkerAgentReplyResult {
-		this.requireControl();
-		const source = this.requireKnownAgent(sourceAgentId);
-		const sourceMailbox = this.getMailbox(source.agentId);
-		const request = sourceMailbox.getMessage(replyToMessageId);
-		if (authorizeRequest) {
-			if (!request) throw new Error("Reply group provenance is no longer available.");
-			authorizeRequest(request);
-		}
-		const completedReply = sourceMailbox.resolveCompletedReply(replyToMessageId, message);
-		const replyTarget = request?.senderAgentId ?? completedReply?.requestSenderId;
-		if (replyTarget && replyTarget !== this.sessionRootAddress)
-			this.assertGoalContinuation(replyTarget, this.senderTurn(sourceAgentId)?.objectiveId);
-		const activeAcknowledgementId = sourceMailbox.getReplyAcknowledgementId(replyToMessageId);
-		if (
-			completedReply &&
-			activeAcknowledgementId !== undefined &&
-			activeAcknowledgementId !== completedReply.replyMessageId
-		) {
-			throw new Error("Worker reply acknowledgement identity conflicts with its durable source receipt.");
-		}
-		if (completedReply && activeAcknowledgementId === undefined) {
-			if (completedReply.requestSenderId === this.sessionRootAddress) {
-				return { destination: "session_root", messageId: completedReply.replyMessageId };
-			}
-			const completedTarget = this.requireKnownAgent(completedReply.requestSenderId);
-			this.replyRouting.reconcileCompletedWorkerReplyAcknowledgement(
-				sourceMailbox,
-				replyToMessageId,
-				completedTarget.agentId,
-				completedReply.replyMessageId,
-			);
-			return {
-				destination: "worker",
-				messageId: completedReply.replyMessageId,
-				started: false,
-				steering: false,
-				skipReason: "worker_reply_already_accepted",
-			};
-		}
-		if (!request || request.deliveredAt === undefined || request.expectReply !== true) {
-			throw new Error("Worker reply does not reference a delivered reply-expected message.");
-		}
-		return this.replyRouting.routeWorkerReply(source, sourceMailbox, request, message, activeAcknowledgementId);
+		return this.replyRouting.replyToWorkerAgentMessage(sourceAgentId, message, replyToMessageId, authorizeRequest);
+	}
+
+	openWorkerReplyRequests(
+		sourceAgentId: string,
+		authorizeRequest: (request: Pick<WorkerAgentMessage, "senderAgentId" | "threadId">) => void,
+	): WorkerAgentMessage[] {
+		return this.replyRouting.openWorkerReplyRequests(sourceAgentId, authorizeRequest);
 	}
 
 	listSessionRootReplies(query: SessionRootReplyQuery = {}): SessionRootReply[] {

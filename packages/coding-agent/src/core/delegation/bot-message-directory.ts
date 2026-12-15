@@ -25,9 +25,10 @@ import type {
 	BotSessionMailInput,
 	GroupPeerSend,
 } from "./bot-message-contract.ts";
+import { botReplyView } from "./bot-reply-view.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
-import { requireLocalGroupBot } from "./bot-unreachable.ts";
+import { BotUnreachableError, requireLocalGroupBot } from "./bot-unreachable.ts";
 import type { LeaderController } from "./leader-controller.ts";
 import type { LeadRequest } from "./leader-delegation.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";
@@ -42,6 +43,7 @@ import type { WorkerAgentView } from "./worker-agent-control.ts";
 import type { WorkerAgentControlCoordinator } from "./worker-agent-control-coordinator.ts";
 import { normalizeWorkerMessageContent } from "./worker-agent-message-options.ts";
 import type { WorkerMailLedger } from "./worker-mail-ledger.ts";
+import { ReplyAuthorizationError } from "./worker-reply-authorization.ts";
 
 /** The coordinator's members one bot messaging directory uses; each is a plain port, bound at the call. */
 export interface BotMessageDirectoryHost {
@@ -146,10 +148,12 @@ export function createSessionScopedBotMessageDirectory(
 			assertCurrent();
 			return undefined;
 		},
-		authorizeReply: (_thread, requester) => {
+		replyAuthorizer: (teamId) => {
 			assertCurrent();
-			if (requester !== sessionRootAddress(manager.getSessionId()))
-				throw new Error("Reply requester is outside this session.");
+			return (_thread, requester) => {
+				if (teamId !== undefined || requester !== sessionRootAddress(manager.getSessionId()))
+					throw new ReplyAuthorizationError("Reply requester is outside this session.");
+			};
 		},
 		recordSent: () => {},
 	};
@@ -426,25 +430,43 @@ export function createBotMessageDirectory(
 			assertCurrent(teamId);
 			return thread;
 		},
-		authorizeReply: (requestThread, requester, teamId) => {
-			const group = assertCurrent(teamId);
-			if (requester === sessionRootAddress(manager.getSessionId())) {
-				if (group && requestThread !== thread) throw new Error("Reply belongs to another conversation group.");
-				return;
-			}
-			if (requestThread !== thread || !requester) throw new Error("Reply belongs to another conversation group.");
-			const peer = host.botBindings.generationContext(requester);
-			if (
-				(group && !isIsolatedGroupBotRuntimeId(requester)) ||
-				(group && host.botBindings.runtime(peer.agentId, peer.teamId, peer.teamIncarnationId) !== requester) ||
-				peer.teamId !== context.teamId ||
-				peer.teamIncarnationId !== context.teamIncarnationId ||
-				(group
-					? !group.memberAgentIds.includes(peer.agentId) || !admittedMembers.has(peer.agentId)
-					: store.listTeams().some((team) => team.memberAgentIds.includes(peer.agentId)))
-			)
-				throw new Error("Reply requester is outside this conversation group.");
-			if (group) requireLocalGroupBot(peer.agentId, store.getBot(peer.agentId));
+		replyAuthorizer: (teamId) => {
+			const group = assertCurrent();
+			const members = group ? undefined : groupMemberIds(store.listTeams());
+			return (requestThread, requester) => {
+				if (teamId !== undefined && teamId !== context.teamId)
+					throw new ReplyAuthorizationError("Reply belongs to another conversation group.");
+				if (requester === sessionRootAddress(manager.getSessionId())) {
+					if (group && requestThread !== thread)
+						throw new ReplyAuthorizationError("Reply belongs to another conversation group.");
+					return;
+				}
+				if (requestThread !== thread || !requester)
+					throw new ReplyAuthorizationError("Reply belongs to another conversation group.");
+				const peer = host.botBindings.generationContext(requester);
+				if (
+					(group && !isIsolatedGroupBotRuntimeId(requester)) ||
+					(group && host.botBindings.runtime(peer.agentId, peer.teamId, peer.teamIncarnationId) !== requester) ||
+					peer.teamId !== context.teamId ||
+					peer.teamIncarnationId !== context.teamIncarnationId ||
+					(group
+						? !group.memberAgentIds.includes(peer.agentId) || !admittedMembers.has(peer.agentId)
+						: !directBotPairAllowed(members!, sourceAlias, peer.agentId))
+				)
+					throw new ReplyAuthorizationError("Reply requester is outside this conversation group.");
+				if (group) {
+					const bot = store.getBot(peer.agentId);
+					if (bot?.remote)
+						throw new ReplyAuthorizationError("Reply requester is outside this conversation group.");
+					try {
+						requireLocalGroupBot(peer.agentId, bot);
+					} catch (error) {
+						if (error instanceof BotUnreachableError)
+							throw new ReplyAuthorizationError("Reply requester is outside this conversation group.");
+						throw error;
+					}
+				}
+			};
 		},
 		recordSent,
 	};
@@ -462,7 +484,12 @@ export interface BotMessageBrokerPorts {
 	readonly senderAgentId: string;
 	readonly control: Pick<
 		WorkerAgentControlCoordinator,
-		"messageWorkerPeer" | "replyToWorkerAgentMessage" | "senderTurnOrigin" | "senderTurn" | "senderReceiptOrigin"
+		| "messageWorkerPeer"
+		| "openWorkerReplyRequests"
+		| "replyToWorkerAgentMessage"
+		| "senderTurnOrigin"
+		| "senderTurn"
+		| "senderReceiptOrigin"
 	>;
 	/** The replay key of one tool invocation: a repeated call with the same key is one message. */
 	idempotencyKey(invocationId: string): string;
@@ -474,9 +501,20 @@ export interface BotMessageBrokerPorts {
  */
 export function createBotMessageBroker(directory: BotMessageDirectory, ports: BotMessageBrokerPorts): BotMessageBroker {
 	const { askRoot, startOwnedBot, lead, sendToSubLeader, sessionRootOnly } = directory;
+	const openRequests = (teamId?: string) => {
+		const authorize = directory.replyAuthorizer(teamId);
+		return ports.control.openWorkerReplyRequests(ports.senderAgentId, (request) =>
+			authorize(request.threadId, request.senderAgentId),
+		);
+	};
 	return {
 		...(sessionRootOnly ? { sessionRootOnly } : {}),
-		list: (teamId) => directory.list(teamId, ports.control.senderTurn(ports.senderAgentId)),
+		openReplyCount: () => openRequests().length,
+		list: (teamId, replyToMessageId, offset) => {
+			const requests = openRequests(teamId);
+			const replyView = botReplyView(requests, replyToMessageId, offset);
+			return { ...directory.list(teamId, ports.control.senderTurn(ports.senderAgentId)), ...replyView };
+		},
 		send: async (target, message, expectReply, invocationId, teamId) => {
 			const resolved = directory.resolve(target, teamId);
 			const turn = ports.control.senderTurn(ports.senderAgentId);
@@ -529,9 +567,9 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 			return outcome;
 		},
 		reply: (messageId, message, teamId) => {
-			directory.assertCurrent();
+			const authorize = directory.replyAuthorizer(teamId);
 			return ports.control.replyToWorkerAgentMessage(ports.senderAgentId, message, messageId, (request) =>
-				directory.authorizeReply(request.threadId, request.senderAgentId, teamId),
+				authorize(request.threadId, request.senderAgentId),
 			);
 		},
 		ownLeader: () => directory.ownLeader(),

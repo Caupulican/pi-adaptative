@@ -482,6 +482,7 @@ export class ContextPipeline {
 				this.applyContextGc(history, writePayloads, frozenBelow, lane, frame),
 			applyPathAliases: (history) => this.applyPathAliases(history, lane.conversation),
 			skillDiscovery: input.skillDiscovery,
+			openReplyCount: input.openReplyCount,
 			getEdgeGrants,
 		}).plan(messages, sentPrefixCount, signal, wire, lane.custody.lane);
 	}

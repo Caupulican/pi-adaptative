@@ -20,6 +20,7 @@
 		"packages/coding-agent/test/bot-group-context-snapshot.test.ts",
 		"packages/coding-agent/test/bot-group-isolation.test.ts",
 		"packages/coding-agent/test/bot-mail-durability.test.ts",
+		"packages/coding-agent/test/bot-message-open-requests.test.ts",
 		"packages/coding-agent/test/bot-natural-create.test.ts",
 		"packages/coding-agent/test/bot-natural-team.test.ts",
 		"packages/coding-agent/test/bot-peer-dispatch-codec.test.ts",
@@ -177,7 +178,9 @@
 		"packages/coding-agent/test/worker-mailbox-goal-scope.test.ts",
 		"packages/coding-agent/test/worker-mailbox-long-content.test.ts",
 		"packages/coding-agent/test/worker-mutation-review.test.ts",
+		"packages/coding-agent/test/worker-open-reply-access.test.ts",
 		"packages/coding-agent/test/worker-receipt-delivery-retry.test.ts",
+		"packages/coding-agent/test/worker-reply-context.test.ts",
 		"packages/coding-agent/test/worker-swarm.test.ts",
 		"packages/coding-agent/test/worker-terminal-handoff-guidance.test.ts",
 		"packages/tui/test/input-text.test.ts"

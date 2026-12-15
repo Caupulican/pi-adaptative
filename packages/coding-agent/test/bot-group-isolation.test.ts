@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { captureGroupRoomContext } from "../src/core/delegation/bot-group-room.ts";
 import { BotGroupWorkerIsolation } from "../src/core/delegation/bot-group-worker-isolation.ts";
-import { createBotMessageBroker, createBotMessageDirectory } from "../src/core/delegation/bot-message-directory.ts";
+import {
+	createBotMessageBroker,
+	createBotMessageDirectory,
+	createSessionScopedBotMessageDirectory,
+} from "../src/core/delegation/bot-message-directory.ts";
 import { assertBotId } from "../src/core/delegation/bot-runtime-bindings.ts";
 import { isolatedGroupBotRuntimeId } from "../src/core/delegation/bot-runtime-id.ts";
 import { leadRequestFrom } from "../src/core/delegation/leader-delegation.ts";
 import { sessionRootAddress } from "../src/core/delegation/session-root-mailbox.ts";
+import { ReplyAuthorizationError } from "../src/core/delegation/worker-reply-authorization.ts";
 import { createBotMessageToolDefinition } from "../src/core/tools/bot-message.ts";
 
 const aliceRuntime = `group-v2-${"a".repeat(32)}`;
@@ -32,6 +37,7 @@ function directory(group: boolean, bobActive = true) {
 		[aliceRuntime, { agentId: "alice", teamId: "room", teamIncarnationId: "one" }],
 		[bobRuntime, { agentId: "bob", teamId: "room", teamIncarnationId: "one" }],
 		["direct-alice", { agentId: "alice", teamId: undefined, teamIncarnationId: undefined }],
+		["direct-bob", { agentId: "bob", teamId: undefined, teamIncarnationId: undefined }],
 	]);
 	const host = {
 		getSessionManager: () => manager,
@@ -219,8 +225,10 @@ describe("bot group isolation", () => {
 			botPeer: { sender: "alice", recipient: "bob" },
 		});
 		expect(() => group.resolve("carol")).toThrow(/conversation admitted/);
-		expect(() => group.authorizeReply("team:other:one", sessionRootAddress("root"))).toThrow(/another conversation/);
-		expect(() => group.authorizeReply("team:room:one", sessionRootAddress("root"))).not.toThrow();
+		expect(() => group.replyAuthorizer()("team:other:one", sessionRootAddress("root"))).toThrow(
+			/another conversation/,
+		);
+		expect(() => group.replyAuthorizer()("team:room:one", sessionRootAddress("root"))).not.toThrow();
 		team.incarnationId = "two";
 		expect(() => group.list()).toThrow(/membership was removed/);
 		team.incarnationId = "one";
@@ -346,7 +354,11 @@ describe("bot group isolation", () => {
 		const broker = createBotMessageBroker(direct, {
 			senderAgentId: "direct-alice",
 			idempotencyKey: () => "invocation",
-			control: { senderTurn: () => ({ objectiveId: "delegation-one" }), senderTurnOrigin: () => undefined } as never,
+			control: {
+				senderTurn: () => ({ objectiveId: "delegation-one" }),
+				senderTurnOrigin: () => undefined,
+				openWorkerReplyRequests: () => [],
+			} as never,
 		});
 		expect(direct.list().peers.find((bot) => bot.agentId === "carol")?.available).toBe(true);
 		expect(broker.list().peers.find((bot) => bot.agentId === "carol")).toMatchObject({
@@ -354,5 +366,127 @@ describe("bot group isolation", () => {
 			reason: expect.stringContaining("authority ceiling"),
 		});
 		await expect(broker.send("carol", "work", false, "call")).rejects.toThrow(/authority ceiling/);
+	});
+
+	it("lists only admitted open requests and pages the exact untrusted words", () => {
+		const { directory: group, team, store, host } = directory(true);
+		const reload = vi.spyOn(store, "reload");
+		const listWorkers = vi.spyOn(host, "listWorkerAgents");
+		const requests = Array.from({ length: 9 }, (_, index) => ({
+			messageId: `request-${index}`,
+			senderAgentId: bobRuntime,
+			threadId: "team:room:one",
+			botPeer: { sender: "bob", recipient: "alice" },
+			content: index === 0 ? `${"x".repeat(4095)}😀z` : `question ${index}`,
+		}));
+		requests.push({ ...requests[0]!, messageId: "outside", threadId: "team:other:one" });
+		const broker = createBotMessageBroker(group, {
+			senderAgentId: aliceRuntime,
+			idempotencyKey: () => "key",
+			control: {
+				senderTurn: () => undefined,
+				openWorkerReplyRequests: (_source: string, authorize: (request: (typeof requests)[number]) => void) =>
+					requests.filter((request) => {
+						try {
+							authorize(request);
+							return true;
+						} catch (error) {
+							if (error instanceof ReplyAuthorizationError) return false;
+							throw error;
+						}
+					}),
+			} as never,
+		});
+		expect(broker.openReplyCount()).toBe(9);
+		expect(reload).toHaveBeenCalledOnce();
+		expect(listWorkers).toHaveBeenCalledOnce();
+		const first = broker.list();
+		expect(first.totalOpenRequests).toBe(9);
+		expect(first.openRequests).toHaveLength(8);
+		expect(first.nextOffset).toBe(8);
+		expect(first.openRequests?.[0]).toMatchObject({
+			replyToMessageId: "request-0",
+			sender: "bob",
+			totalChars: 4098,
+			untrustedText: expect.stringContaining("<untrusted_content"),
+		});
+		expect(broker.list(undefined, undefined, 8).openRequests).toHaveLength(1);
+		const detail = broker.list(undefined, "request-0");
+		expect(detail.nextOffset).toBe(4095);
+		expect(broker.list(undefined, "request-0", detail.nextOffset).openRequests?.[0]?.untrustedText).toContain("😀z");
+		expect(() => broker.list(undefined, "request-0", 4096)).toThrow(/offset/);
+		expect(() => broker.list(undefined, "outside")).toThrow(/unavailable/);
+		expect(() => broker.list("other", "request-0")).toThrow(/unavailable/);
+		team.incarnationId = "two";
+		expect(() => broker.openReplyCount()).toThrow(/membership was removed/);
+	});
+
+	it("rechecks both sides of a direct reply after either bot joins a group", () => {
+		const { directory: direct, team } = directory(false);
+		team.memberAgentIds = [];
+		const request = { senderAgentId: "direct-bob", threadId: undefined };
+		const broker = createBotMessageBroker(direct, {
+			senderAgentId: "direct-alice",
+			idempotencyKey: () => "key",
+			control: {
+				openWorkerReplyRequests: (_source: string, authorize: (value: typeof request) => void) => {
+					try {
+						authorize(request);
+						return [{ ...request, messageId: "request", content: "question" }];
+					} catch (error) {
+						if (error instanceof ReplyAuthorizationError) return [];
+						throw error;
+					}
+				},
+				replyToWorkerAgentMessage: (
+					_source: string,
+					_message: string,
+					_id: string,
+					authorize: (value: typeof request) => void,
+				) => {
+					authorize(request);
+					return { destination: "worker", messageId: "reply" };
+				},
+			} as never,
+		});
+		expect(broker.openReplyCount()).toBe(1);
+		team.memberAgentIds = ["alice"];
+		expect(broker.openReplyCount()).toBe(0);
+		expect(() => broker.reply("request", "answer")).toThrow(ReplyAuthorizationError);
+		team.memberAgentIds = ["bob"];
+		expect(broker.openReplyCount()).toBe(0);
+		expect(() => broker.reply("request", "answer")).toThrow(ReplyAuthorizationError);
+		team.memberAgentIds = [];
+		expect(broker.openReplyCount()).toBe(1);
+		expect(broker.reply("request", "answer")).toMatchObject({ messageId: "reply" });
+	});
+
+	it("limits a session worker's open request view to its own session root", () => {
+		const { host } = directory(false);
+		const scoped = createSessionScopedBotMessageDirectory(host as never, "direct-alice", "attempt");
+		const requests = [
+			{ messageId: "root", senderAgentId: sessionRootAddress("root"), content: "question" },
+			{ messageId: "other", senderAgentId: "other-worker", content: "private" },
+		];
+		const broker = createBotMessageBroker(scoped, {
+			senderAgentId: "direct-alice",
+			idempotencyKey: () => "key",
+			control: {
+				senderTurn: () => undefined,
+				openWorkerReplyRequests: (_source: string, authorize: (request: (typeof requests)[number]) => void) =>
+					requests.filter((request) => {
+						try {
+							authorize(request);
+							return true;
+						} catch (error) {
+							if (error instanceof ReplyAuthorizationError) return false;
+							throw error;
+						}
+					}),
+			} as never,
+		});
+		expect(broker.openReplyCount()).toBe(1);
+		expect(broker.list()).toMatchObject({ peers: [], groups: [], openRequests: [{ replyToMessageId: "root" }] });
+		expect(() => broker.list(undefined, "other")).toThrow(/unavailable/);
 	});
 });

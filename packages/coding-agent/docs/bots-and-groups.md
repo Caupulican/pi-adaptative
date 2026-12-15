@@ -188,7 +188,7 @@ reach the network no wider than the bot (a read-only bot's workers are read-only
 home (`orchestration/`), their spend counts in the bot's spend window and reaches the main session with the bot's, and a
 worker's end opens the bot's next turn, as a worker's handoff opens the main session's. They answer only the bot: a
 bot's own workers hold no `bot_message` (the bot holds no messaging to lend), and a profile bot's workers that hold it
-are offered only `reply` to the bot. `/bot stop` stops the bot's turn and every worker it started, and says the
+can list and answer only requests from their own bot. `/bot stop` stops the bot's turn and every worker it started, and says the
 bot was stopped when it ended a turn or input in flight, or the workers in flight; a stop that could not be recorded or
 taken still ends the turn and the workers of the bot this process hosts, and one that could not be recorded also holds its
 goal, declines its usage-limit wait and refuses the messages sent to the bot before it, as a recorded stop does. A
@@ -726,9 +726,16 @@ the member statuses. An accepted prompt may still be queued. The worker's answer
 
 Native workers use `bot_message` through the existing durable mailbox:
 
-- `list` discovers peers in the worker's admitted conversation.
+- `list` discovers peers in the worker's admitted conversation and recovers requests that still need an answer.
 - `send` delivers to an existing peer and can request a reply with `expectReply`.
 - `reply` uses the original message ID; the mailbox selects its recipient, including the parent.
+
+If a conversation is summarized before a worker answers a question, its next model request includes a
+short count of open questions. The worker can use `list` to recover the original IDs and read the questions.
+The count disappears when nothing is owed. Reading the list never wakes another worker or marks a request answered.
+A worker sees only requests it can answer in its current conversation and delegation. A reply already being
+delivered stays off the list. The mailbox returns up to eight previews per page. Pass a `replyToMessageId` to
+read one request and use the returned `nextOffset` as `offset` to continue either view.
 
 When a local bot sends another worker-backed bot a message, Pi shows the sender’s bot name alongside the
 worker ID. The same name appears whether the recipient is busy or wakes up to answer. Pi saves the names

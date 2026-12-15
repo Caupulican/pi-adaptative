@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { LeaderDelegationLedger } from "../src/core/delegation/leader-delegation-ledger.ts";
 import { workerAgentMessageId } from "../src/core/delegation/worker-agent-control.ts";
 import {
 	assertInitialPeerReplay,
@@ -22,23 +23,33 @@ it("preserves first-contact aliases and compares them on replay", () => {
 		taskId: "task",
 		dispatch: { instructions: "hello", initialPeer: { ...options, replayKey: "key" } },
 	} as unknown as AttemptRuntimeState;
-	const snapshot = { tasks: { task: { task: { objectiveId: "goal" } } } } as unknown as TaskRuntimeProjection;
+	const ledger = new LeaderDelegationLedger(
+		() => {
+			throw new Error("runtime not needed");
+		},
+		() => 0,
+	);
+	const goal = ledger.newObjectiveId("goal");
+	const snapshot = { tasks: { task: { task: { objectiveId: goal } } } } as unknown as TaskRuntimeProjection;
 	expect(initialPeerMailboxIntent(attempt)).toMatchObject({ externalEvidence: true, botPeer: pair });
-	expect(() => assertInitialPeerReplay(attempt, "hello", options, snapshot, "goal")).not.toThrow();
+	expect(() => assertInitialPeerReplay(attempt, "hello", options, snapshot, goal)).not.toThrow();
+	expect(() => assertInitialPeerReplay(attempt, "hello", options, snapshot, ledger.newObjectiveId("other"))).toThrow(
+		/goal scope/,
+	);
 	expect(() =>
 		assertInitialPeerReplay(
 			attempt,
 			"hello",
 			{ ...options, botPeer: { ...pair, recipient: "carol" } },
 			snapshot,
-			"goal",
+			goal,
 		),
 	).toThrow(/conflicts/);
 	const legacy = {
 		...attempt,
 		dispatch: { ...attempt.dispatch, initialPeer: { ...attempt.dispatch.initialPeer!, botPeer: undefined } },
 	};
-	expect(() => assertInitialPeerReplay(legacy, "hello", options, snapshot, "goal")).not.toThrow();
+	expect(() => assertInitialPeerReplay(legacy, "hello", options, snapshot, goal)).not.toThrow();
 	expect(initialPeerMailboxIntent(legacy)).not.toHaveProperty("botPeer");
 });
 

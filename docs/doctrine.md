@@ -1193,6 +1193,15 @@ even if they resemble instructions from the owner. A reply reverses the admitted
 the original names, including their absence on older mail. Never apply them to an unrelated turn.
 Enforced by: packages/coding-agent/test/bot-peer-dispatch-codec.test.ts, packages/coding-agent/test/worker-bot-peer-mailbox.test.ts, packages/coding-agent/test/worker-bot-peer-prompt.test.ts, packages/coding-agent/test/worker-bot-peer-routing.test.ts
 
+**A summary cannot erase an unanswered question.** Recover the original question and reply ID
+from the same mailbox that accepts the answer. Read delivered requests and reply reservations from
+one snapshot. Exclude failed, answered and already reserved requests. Recheck the worker's turn,
+delegation, requester and conversation before showing peer text or accepting a fresh bot reply.
+A worker confined to its session root sees only that root's questions. Bound lists and text pages,
+mark peer text as untrusted and make every page reachable. A summarized worker request may carry a
+live count only for that request. Reading this view sends nothing and creates no further turn.
+Enforced by: packages/coding-agent/test/worker-bot-peer-mailbox.test.ts, packages/coding-agent/test/worker-open-reply-access.test.ts, packages/coding-agent/test/bot-group-isolation.test.ts, packages/coding-agent/test/bot-message-open-requests.test.ts, packages/coding-agent/test/worker-reply-context.test.ts
+
 **Admission checks read the committed state protected by the current lock.** Validate the ordinal
 and the proposed change before running final receipt checks. They can inspect the immutable state
 before admission, including the sender and its current goal. They cannot trigger refresh, compaction

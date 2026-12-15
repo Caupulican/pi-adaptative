@@ -10,7 +10,11 @@ import {
 	TASK_STEPS_CONTEXT_CUSTOM_TYPE,
 } from "../kernel/session/parent-input-custom-types.ts";
 import { transientRecordDigest } from "../kernel/transient-record-decision.ts";
-import { recordedTransientKinds, transientRecordMessageOf } from "../kernel/transient-records.ts";
+import {
+	HOST_REQUEST_ONLY_DETAILS,
+	recordedTransientKinds,
+	transientRecordMessageOf,
+} from "../kernel/transient-records.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { sha256Hex } from "../kernel/utils/sha256.ts";
 import {
@@ -119,6 +123,8 @@ export interface ProviderRequestContextControllerDeps {
 	getGoalAutoContinueNote?(): string | undefined;
 	skillVault?: Pick<SkillVaultController, "captureRequestContext" | "acceptRequestContext">;
 	skillDiscovery?: Pick<SkillDiscovery, "previewSkillHeaders" | "restoreSkillHeaders">;
+	/** Only a worker with a reply broker can recover an open request after its original row is summarized. */
+	openReplyCount?: () => number;
 	/** Automatic turn-start top-K skill discovery (never re-run mid-turn on tool results). */
 	discoverTurnSkillHeaders?: (
 		userTurnPrompt: string,
@@ -480,6 +486,20 @@ export class ProviderRequestContextController {
 		const taskStepsPlan = this.deps.previewTaskStepsContext?.();
 		const taskStepsContent = taskStepsPlan?.content;
 		const providerTransients = [...extensionPlan.transientMessages];
+		// A summary may have displaced the original message IDs. Keep the reminder out of durable history.
+		const countReplies =
+			this.deps.openReplyCount && hasConversationSummaryMarker(messages) ? this.deps.openReplyCount : undefined;
+		const openReplies = countReplies?.();
+		const repliesCurrent = () => !countReplies || countReplies() === openReplies;
+		if (openReplies) {
+			providerTransients.push(
+				providerTransient(
+					"worker-open-replies",
+					`${openReplies} ${openReplies === 1 ? "request awaits" : "requests await"} your reply. Use bot_message list to recover the questions and reply IDs.`,
+					HOST_REQUEST_ONLY_DETAILS,
+				),
+			);
+		}
 		if (taskStepsContent !== undefined) {
 			providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, taskStepsContent));
 		} else if (taskStepsPlan && (recorded.has(TASK_STEPS_CONTEXT_CUSTOM_TYPE) || hasSummary())) {
@@ -755,13 +775,17 @@ export class ProviderRequestContextController {
 			verifyPathAliases: pathAliasPlan.verifyPathAliases,
 			...(carriedRecords === undefined ? {} : { carriedRecords }),
 			isCurrent: () =>
-				dependenciesCurrent() && skillContextCurrent(false) && pathAliasPlan.isTableCurrent?.() !== false,
+				dependenciesCurrent() &&
+				skillContextCurrent(false) &&
+				pathAliasPlan.isTableCurrent?.() !== false &&
+				repliesCurrent(),
 			isDispatchCurrent: () =>
 				workProjectionCurrent() &&
+				repliesCurrent() &&
 				previewEnforcement.isDispatchCurrent?.() !== false &&
 				skillContextCurrent(true) &&
 				(memoryPlan === undefined || isContextPlanDispatchCurrent(memoryPlan)),
-			prepareCommit: () => planCurrent() && skillContextCurrent(true),
+			prepareCommit: () => planCurrent() && skillContextCurrent(true) && repliesCurrent(),
 			commit: () => {
 				if (!planCurrent()) {
 					throw new Error("Committed provider request context diverged from its accepted plan");
