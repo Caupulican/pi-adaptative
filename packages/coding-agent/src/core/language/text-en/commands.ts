@@ -48,6 +48,7 @@ export const COMMANDS = {
 	thinking: "Select thinking level (/thinking [level])",
 	peer: "Configure or inspect the peer/advisor model (/peer [auto|off|clear|status|<provider/model> [effort]])",
 	advisor: "Alias for /peer",
+	daybreak: "Toggle Daybreak for this conversation on supported Codex models (/daybreak [on|off|status])",
 	fast: "Toggle the model's Fast (priority) tier (/fast [on|off|priority|ultrafast|status])",
 	ultrafast: "Toggle the model's Ultrafast tier (/ultrafast [on|off|status])",
 	profiles: "Select a runtime profile for this session",

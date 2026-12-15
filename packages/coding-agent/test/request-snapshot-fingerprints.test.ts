@@ -319,7 +319,8 @@ describe("request prefix proof for replaceable request-only projections", () => 
 		const codex: Model<"openai-codex-responses"> = {
 			...codexBase,
 			api: "openai-codex-responses",
-			id: "gpt-daybreak-blue-latest",
+			id: "gpt-6.3-astra",
+			openaiCodexAccessProgram: "daybreak_blue",
 			compat: {},
 		};
 		const tools = [

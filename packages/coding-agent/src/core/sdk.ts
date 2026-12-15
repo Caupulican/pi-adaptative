@@ -1,5 +1,12 @@
 import { basename } from "node:path";
-import { type Api, type Model, resolveModelThinkingLevel, type ServiceTier, streamSimple } from "@caupulican/pi-ai";
+import {
+	type Api,
+	type Model,
+	resolveModelThinkingLevel,
+	retiredDaybreakModelError,
+	type ServiceTier,
+	streamSimple,
+} from "@caupulican/pi-ai";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { registerBuiltInApiProviders } from "@caupulican/pi-ai/register-builtins";
 import { getAgentDir } from "../config.ts";
@@ -37,6 +44,7 @@ import { recoverBedrockSsoAuthentication } from "./bedrock-sso-login.ts";
 import { PromptPrefixMonitor } from "./cache-trace.ts";
 import { captureSessionAccountingOrigin } from "./cost/accounting-origin.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
+import { daybreakProgramForRequest } from "./daybreak.ts";
 import { resolveEffectiveCompletionProfile } from "./decision/completion-profile.ts";
 import { DEFAULT_ACTIVE_TOOL_NAMES } from "./default-tool-surface.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
@@ -413,6 +421,7 @@ export async function openAgentSession(
 			});
 			model = profileSettings.model;
 			thinkingLevel = profileSettings.thinkingLevel;
+			if (profileSettings.retired) throw new Error(profileSettings.error);
 			if (profileSettings.error) {
 				modelFallbackMessage = `Profile model resolution error: ${profileSettings.error}`;
 			}
@@ -420,6 +429,8 @@ export async function openAgentSession(
 
 		// If session has data, try to restore model from it
 		if (!model && hasExistingSession && savedModel) {
+			const retired = retiredDaybreakModelError(savedModel.provider, savedModel.modelId);
+			if (retired) throw new Error(retired);
 			const restoredModel = modelRegistry.find(savedModel.provider, savedModel.modelId);
 			if (restoredModel && modelRegistry.hasConfiguredAuth(restoredModel)) {
 				model = restoredModel;
@@ -431,7 +442,9 @@ export async function openAgentSession(
 
 		// If still no model, use findInitialModel (checks settings default, then provider defaults)
 		if (!model) {
-			model = findInitialModel(settingsManager, modelRegistry).model;
+			const initial = findInitialModel(settingsManager, modelRegistry);
+			if (initial.error) throw new Error(initial.error);
+			model = initial.model;
 			if (!model) {
 				modelFallbackMessage = formatNoModelsAvailableMessage();
 			} else if (modelFallbackMessage) {
@@ -513,17 +526,22 @@ export async function openAgentSession(
 				const websocketConnectTimeoutMs =
 					options?.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs();
 				const attributionHeaders = getAttributionHeaders(model, options?.sessionId);
-				if (model.provider === "openai-codex") {
-					await accountModels.ready(options?.signal, model.provider);
-					if (options?.signal?.aborted) throw new Error("Request was aborted");
-				}
-				const { tiers: serviceTiers, defaultTier } = accountModels.speedCatalog(model);
-				// Fast mode applies only to live foreground owner turns; workers, bots, and background runs use standard.
+				// Branch preferences apply only to live foreground owner turns, not workers, bots or background runs.
 				const requestLane = currentProviderLane();
 				const foregroundRequest =
 					capabilities.liveOwnerTurns &&
 					requestLane === "foreground" &&
 					(options?.interactionMode ?? "user") !== "background";
+				const openaiCodexAccessProgram =
+					model.provider === "openai-codex"
+						? await daybreakProgramForRequest(
+								model,
+								accountModels,
+								foregroundRequest ? sessionManager : undefined,
+								options?.signal,
+							)
+						: undefined;
+				const { tiers: serviceTiers, defaultTier } = accountModels.speedCatalog(model);
 				const fastModeServiceTier = foregroundRequest
 					? resolveFastModeServiceTier(
 							model,
@@ -574,8 +592,9 @@ export async function openAgentSession(
 						modelRegistry.authStorage.getOAuthRequestHeaders(model.provider, apiKey),
 				};
 				const requestModel =
-					model.provider === "openai-codex" && serviceTiers !== model.serviceTiers
-						? { ...model, serviceTiers }
+					model.provider === "openai-codex" &&
+					(serviceTiers !== model.serviceTiers || openaiCodexAccessProgram !== model.openaiCodexAccessProgram)
+						? { ...model, serviceTiers, openaiCodexAccessProgram }
 						: model;
 				const prefixChange = promptPrefixMonitor.check(requestModel, context, {
 					sessionId: providerOptions.sessionId,

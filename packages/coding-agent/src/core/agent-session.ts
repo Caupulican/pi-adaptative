@@ -110,6 +110,7 @@ import type { SessionCostSummary, SessionTaskAndModelSummary } from "./cost/cost
 import type { DailyUsageTotals } from "./cost/daily-usage.ts";
 import type { CostGuardDecision, CostGuardSettings } from "./cost-guard.ts";
 import { CostGuardController } from "./cost-guard-controller.ts";
+import { type DaybreakAction, sessionDaybreak } from "./daybreak.ts";
 import type { ManagedLaneView } from "./delegation/managed-lane-views.ts";
 import type {
 	PersistentBotRecord,
@@ -2687,6 +2688,16 @@ export class AgentSession {
 	/** Account-advertised speed tiers and the tier the catalog applies when none is saved, with bundled capabilities before discovery. */
 	getFastModeCatalog(model: Model<Api>) {
 		return this._accountModels.speedCatalog(model);
+	}
+
+	daybreak(action: DaybreakAction) {
+		if (!this._caps.liveOwnerTurns) return Promise.resolve(undefined);
+		return sessionDaybreak(
+			this.sessionManager,
+			this._accountModels,
+			() => (this._disposed ? undefined : this.model),
+			action,
+		);
 	}
 
 	/** The persisted `/toolprobe` record for a model, or undefined when never probed. */

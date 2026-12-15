@@ -36,6 +36,12 @@ Edit directly or use `/settings` for common options.
 }
 ```
 
+#### Daybreak (ChatGPT Codex)
+
+Choose a regular `openai-codex` model with `/model`. Use `/daybreak status` to check the current account and model, `/daybreak on` to enable Daybreak, and `/daybreak off` to request Standard. Bare `/daybreak` toggles the choice. The old Daybreak model names are retired. If a saved default or session uses a retired name, start Pi with `--model openai-codex/<current-model>` and select a current default. Pi does not substitute a different model or infer Daybreak consent from an old name.
+
+The choice follows this conversation branch on resume, not other conversations or workers. For each foreground request Pi selects an advertised program on the actual model: Blue before Red when on, Standard when off. Models offering only Daybreak require it. An unset choice otherwise leaves selection to Codex. If Daybreak is already on and the current account no longer confirms support, Pi stops before sending. Retry `/daybreak status`, switch off Daybreak or choose a compatible model. Pi cannot rely on the account listing when an extension intercepts provider headers or requests. The server determines access.
+
 #### Processing tiers
 
 `/fast` and `/ultrafast` each toggle one tier of the model's catalog, as in Codex: `/fast` toggles the `priority` (Fast) tier, `/ultrafast` the `ultrafast` tier. Choosing the tier already in effect returns to standard processing; choosing the other tier switches to it. `/fast on`, `/fast priority`, `/fast ultrafast`, `/fast off`, `/ultrafast on` and `/ultrafast off` set a tier explicitly (`off` is standard processing), and `/fast status` and `/ultrafast status` report the selection and an unavailable saved tier. A tier the current model/account catalog does not advertise is refused. These commands preserve the model and thinking level.

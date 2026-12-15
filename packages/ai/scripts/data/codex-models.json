@@ -1,7 +1,7 @@
 {
 	"source": {
 		"repository": "openai/codex",
-		"tag": "55a27cd7bb29b03128eb143a9a3c9c59e1555ce7",
+		"tag": "0cb7f1dac4004c945e674acb24e6b788b3bbf3e5",
 		"clientTag": "rust-v0.177.4",
 		"path": "codex-rs/models-manager/models.json",
 		"clientVersion": "0.177.4"

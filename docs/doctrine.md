@@ -1730,6 +1730,13 @@ prompt resets both allowances: it resumes any system-blocked goal (`resume_goal`
 owner intent. Explicit owner pause, block, stop and `autoContinueGoal: false` are untouched.
 Enforced by: packages/coding-agent/src/core/goals/goal-session-controller.ts; packages/coding-agent/src/core/goals/goal-state.ts; packages/coding-agent/test/goal-check-retention.test.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts
 
+**Daybreak is an access program, not a model.** Availability varies by account and model, so
+Pi saves only the owner's choice on the conversation branch. For each foreground Codex request,
+Pi checks that choice against the active account's listing. If the owner enabled Daybreak and
+Pi cannot confirm access, it stops the request. Retired Daybreak names cannot select another
+model or imply consent. The selected model still determines tool search support.
+Enforced by: packages/ai/test/codex-account-models.test.ts; packages/coding-agent/test/list-models-scope.test.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/account-model-rotation.test.ts
+
 **Model searches show newer versions first.** One display policy compares numeric versions
 across providers for browsing and search. Favorites and active selections keep their identity.
 Within a generation the rolling name precedes dated snapshots, newest snapshot first.

@@ -18,7 +18,7 @@ import {
 	streamSimpleOpenAICodexResponses,
 } from "../src/providers/openai-codex-responses.ts";
 import { captureCodexToolSurface, convertCodexTools } from "../src/providers/openai-codex-tool-surface.ts";
-import { createAssistantMessage } from "../src/providers/provider-runtime.ts";
+import { applyProviderPayloadHook, createAssistantMessage } from "../src/providers/provider-runtime.ts";
 import * as schemaDisclosure from "../src/tool-schema-disclosure.ts";
 import type { Model, Tool } from "../src/types.ts";
 
@@ -61,6 +61,97 @@ describe("Codex account response limits", () => {
 		await expect(
 			getOpenAICodexUsage({ accessToken, fetch: async () => new Response(" ".repeat(256 * 1024 + 1)) }),
 		).rejects.toThrow("exceeded the 256 KiB limit");
+	});
+});
+
+describe("Codex access programs", () => {
+	it("keeps caller-specific choices, an empty list and missing discovery distinct", async () => {
+		const entries = [
+			{ cyber: ["future", "daybreak_red", "standard"], daybreak_availability: "available" },
+			{ cyber: [], daybreak_availability: "enrollment_required" },
+			{ cyber: ["future"], daybreak_availability: "future" },
+			undefined,
+		];
+		const models = entries.map((available_access_programs, i) => ({
+			...model,
+			slug: String(i),
+			available_access_programs,
+		}));
+		const listing = await listOpenAICodexAccountModels({ accessToken, fetch: async () => Response.json({ models }) });
+		expect(listing.map((item) => item.availableAccessPrograms)).toEqual([
+			{ cyber: ["daybreak_red", "standard"], daybreakAvailability: "available" },
+			{ cyber: [], daybreakAvailability: "enrollment_required" },
+			{ cyber: [] },
+			undefined,
+		]);
+	});
+
+	it("does not turn a malformed list into a Daybreak-only model", async () => {
+		const models = [{ ...model, available_access_programs: { cyber: [null, "daybreak_blue"] } }];
+		await expect(
+			listOpenAICodexAccountModels({ accessToken, fetch: async () => Response.json({ models }) }),
+		).rejects.toThrow("invalid available_access_programs");
+	});
+
+	it("uses a regular model for all three explicit programs and omits an unset choice", async () => {
+		const astra = getModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+		const bodies: unknown[] = [];
+		for (const openaiCodexAccessProgram of [undefined, "standard", "daybreak_blue", "daybreak_red"] as const) {
+			await streamSimpleOpenAICodexResponses(
+				{ ...astra, openaiCodexAccessProgram },
+				{ messages: [] },
+				{
+					apiKey: accessToken,
+					onPayload(payload) {
+						bodies.push(payload);
+						throw new Error("stop before transport");
+					},
+				},
+			).result();
+		}
+		expect(bodies).toMatchObject([
+			{ model: astra.id },
+			{ model: astra.id, access_programs: { cyber: "standard" } },
+			{ model: astra.id, access_programs: { cyber: "daybreak_blue" } },
+			{ model: astra.id, access_programs: { cyber: "daybreak_red" } },
+		]);
+		expect(bodies[0]).not.toHaveProperty("access_programs");
+		expect(astra.openaiCodexAccessProgram).toBeUndefined();
+	});
+
+	it("checks the final model after payload hooks without reserving names on unrelated providers", async () => {
+		const payload = { model: "regular" };
+		const replace = () => ({ model: "gpt-daybreak-blue-latest" });
+		for (const provider of ["openai", "azure-openai-responses", "openai-codex", "other"]) {
+			const result = applyProviderPayloadHook(
+				payload,
+				{ id: "regular", api: "openai-responses", provider },
+				replace,
+			);
+			if (provider === "other") await expect(result).resolves.toEqual(replace());
+			else await expect(result).rejects.toThrow("/daybreak on");
+		}
+	});
+
+	it("rejects a hook that changes the chosen program before dispatch", async () => {
+		const astra = getModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+		const result = await streamSimpleOpenAICodexResponses(
+			{ ...astra, openaiCodexAccessProgram: "daybreak_blue" },
+			{ messages: [] },
+			{
+				apiKey: accessToken,
+				onPayload: () => ({ model: astra.id, access_programs: { cyber: "standard" } }),
+			},
+		).result();
+		expect(result.errorMessage).toContain("changed the Codex access program");
+	});
+
+	it("excludes retired Daybreak model names from every built-in OpenAI route", () => {
+		for (const provider of ["openai-codex", "openai", "azure-openai-responses"] as const) {
+			for (const color of ["blue", "red"]) {
+				expect(getModel(provider, `gpt-daybreak-${color}-latest`)).toBeUndefined();
+			}
+		}
 	});
 });
 

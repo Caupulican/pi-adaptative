@@ -155,7 +155,7 @@ export function estimatedToolSchemaTokens(tool: Tool): number {
  * definitions, and the request's tool list never changes.
  */
 function supportsCodexToolSearch(model: ToolSchemaDisclosureModel): boolean {
-	return model.provider === "openai-codex" && /^gpt-(?:[6-9]|daybreak)(?:[.-]|$)/u.test(model.id);
+	return model.provider === "openai-codex" && /^gpt-[6-9](?:[.-]|$)/u.test(model.id);
 }
 
 /** Native capability gate shared by planning and the provider adapters. Unknown endpoints use the harness. */

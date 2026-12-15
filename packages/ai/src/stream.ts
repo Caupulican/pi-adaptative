@@ -1,6 +1,7 @@
 import { getApiProvider } from "./api-registry.ts";
 import { getEnvApiKey, getEnvAuthHeaders } from "./env-api-keys.ts";
 import { freezeOwnedJson } from "./history-work.ts";
+import { retiredDaybreakModelError } from "./model-capabilities.ts";
 import { dispatchGuardedProviderRequest } from "./provider-request-guard.ts";
 import { createAssistantMessage } from "./providers/provider-runtime.ts";
 import {
@@ -493,6 +494,8 @@ function startRegisteredStream(
 	options: StreamOptions | undefined,
 	method: "stream" | "streamSimple",
 ): AssistantMessageEventStream {
+	const retired = retiredDaybreakModelError(model.provider, model.id);
+	if (retired) throw new Error(retired);
 	const provider = getApiProvider(model.api);
 	if (!provider) throw new Error(`No API provider registered for api: ${model.api}`);
 	const resolved = withEnvAuth(model, options);

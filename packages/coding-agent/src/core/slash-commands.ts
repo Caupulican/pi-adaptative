@@ -96,6 +96,7 @@ export const BUILTIN_SLASH_COMMANDS = [
 	{ name: "thinking" },
 	{ name: "peer", duringWork: "local" },
 	{ name: "advisor", duringWork: "local" },
+	{ name: "daybreak" },
 	{ name: "fast" },
 	{ name: "ultrafast" },
 	{ name: "profiles" },

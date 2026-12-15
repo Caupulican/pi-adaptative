@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Removed retired Daybreak model IDs from the OpenAI catalogs. Codex uses access programs on current models and reports account-specific availability.
+
 ## [0.105.35] - 2026-12-15
 
 ### Changed

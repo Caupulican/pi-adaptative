@@ -8,7 +8,7 @@ import { listModels } from "../src/cli/list-models.ts";
 import { configFile } from "../src/core/agent-paths.ts";
 import { type AgentSessionServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import { resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
+import { findInitialModel, resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { canUseFastListModelsPath, prepareFastListModelsRegistry } from "../src/main.ts";
 import { createModelSearch } from "../src/presentation/model-catalog.ts";
@@ -63,6 +63,42 @@ async function captureListModelsOutput(
 	}
 	return lines.join("\n");
 }
+
+it("does not rebuild a retired Daybreak ID as a custom model or silently restore it", () => {
+	const model = { provider: "openai-codex", id: "gpt-6.3-astra", name: "Astra" } as Model<Api>;
+	const registry = {
+		getAll: () => [model],
+		getAvailable: () => [model],
+		hasConfiguredAuth: () => true,
+		find: () => undefined,
+	};
+	for (const color of ["blue", "red"]) {
+		const id = `gpt-daybreak-${color}-latest`;
+		const result = resolveCliModel({ cliModel: `codex/${id}:high`, modelRegistry: registry });
+		expect(result.model).toBeUndefined();
+		expect(result.error).toContain("/daybreak on");
+		const restored = findInitialModel(
+			{ getDefaultProvider: () => model.provider, getDefaultModel: () => id },
+			registry,
+			[{ model }],
+		);
+		expect(restored.error).toContain("--model");
+		expect(restored.model).toBeUndefined();
+		const custom = { ...model, provider: "other", id };
+		const conflicting = { ...registry, getAll: () => [model, custom] };
+		expect(resolveCliModel({ cliModel: id, modelRegistry: conflicting }).error).toContain("/daybreak on");
+		expect(resolveCliModel({ cliModel: `other/${id}`, modelRegistry: conflicting }).model).toBe(custom);
+		expect(
+			resolveCliModel({ cliProvider: "codex", cliModel: `openai-codex/${id}`, modelRegistry: conflicting }).error,
+		).toContain("/daybreak on");
+	}
+	expect(
+		findInitialModel({ getDefaultProvider: () => model.provider, getDefaultModel: () => "missing" }, registry, [
+			{ model },
+		]).model,
+	).toBe(model);
+	expect(resolveCliModel({ cliModel: "codex/custom-id", modelRegistry: registry }).model?.id).toBe("custom-id");
+});
 
 it("shows published plan hints only when the filtered catalog supplies one", async () => {
 	const models = ["command-code", "fixture"].map(

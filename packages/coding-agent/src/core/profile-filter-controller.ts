@@ -249,9 +249,11 @@ export class ProfileFilterController {
 			!this.deps.isExplicitModel() && this._profileControlledModel && !profileSettings.model;
 		const mustRestoreBaseThinking =
 			!this.deps.isExplicitThinking() && this._profileControlledThinking && !profileSettings.thinkingLevel;
-		const nextModel = mustRestoreBaseModel
-			? findInitialModel(settingsManager, this.deps.getModelRegistry()).model
-			: profileSettings.model;
+		const nextSettings = mustRestoreBaseModel
+			? findInitialModel(settingsManager, this.deps.getModelRegistry())
+			: profileSettings;
+		if (nextSettings.error) throw new Error(nextSettings.error);
+		const nextModel = nextSettings.model;
 		assertCurrent?.();
 		let modelChanged = false;
 		if (!this.deps.isExplicitModel() && nextModel) {

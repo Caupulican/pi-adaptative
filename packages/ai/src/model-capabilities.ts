@@ -13,6 +13,14 @@ import {
 	type ThinkingLevelMap,
 } from "./types.ts";
 
+/** These retired OpenAI IDs can still appear in pricing feeds and saved model references. */
+export function retiredDaybreakModelError(provider: string | undefined, id: string): string | undefined {
+	if (provider && provider !== "openai-codex" && provider !== "openai" && provider !== "azure-openai-responses")
+		return undefined;
+	if (!/^gpt-daybreak-(?:blue|red)-latest$/i.test(id)) return undefined;
+	return "Daybreak is no longer a model. Select a supported openai-codex model with --model or /model, then use /daybreak on.";
+}
+
 /** Scheduling entitlement comes from exact advertised metadata, not a model-name heuristic. */
 export function isModelServiceTierAdvertised<TApi extends Api>(
 	model: Model<TApi>,

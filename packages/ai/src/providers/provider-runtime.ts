@@ -1,5 +1,5 @@
 import { acceptsReadOnlyProviderInput } from "../history-work.ts";
-import { clampThinkingLevel } from "../model-capabilities.ts";
+import { clampThinkingLevel, retiredDaybreakModelError } from "../model-capabilities.ts";
 import {
 	assertProviderTransportAuthorized,
 	isProviderRequestGuardError,
@@ -153,8 +153,13 @@ export async function applyProviderPayloadHook<TPayload, TModel extends Pick<Mod
 	capture?: ProviderCachePolicyCapture,
 ): Promise<TPayload> {
 	if (!acceptsReadOnlyProviderInput(hook)) detachPayloadTools(payload);
+	const provider = model.provider;
 	const replacement = await hook?.(payload, model);
 	const selected = replacement === undefined ? payload : (replacement as TPayload);
+	if (isRecord(selected) && typeof selected.model === "string") {
+		const retired = retiredDaybreakModelError(provider, selected.model);
+		if (retired) throw new Error(retired);
+	}
 	if (capture) recordProviderCachePolicy(capture.message, model, selected, capture);
 	return selected;
 }

@@ -7,6 +7,23 @@
 import type { InterfaceText } from "../interface-text.ts";
 
 export const SMALL_COMMANDS = {
+	daybreak: {
+		usage: "Uso: /daybreak [on|off|status]",
+		provider: "Selecione um modelo openai-codex com /model para usar o Daybreak.",
+		required: (program: string) =>
+			`Este modelo exige o Daybreak (${program}). Use /model para escolher um modelo com acesso padrão.`,
+		state: (choice: boolean | undefined): string =>
+			choice === undefined
+				? "Daybreak: automático."
+				: choice
+					? "Preferência do Daybreak: ligado."
+					: "Preferência do Daybreak: desligado.",
+		available: "Daybreak disponível. Use /daybreak on para ativá-lo.",
+		selected: (program: string) => `Programa do Codex: ${program}.`,
+		unknown: "O catálogo da conta atual não confirmou o suporte ao Daybreak. Nenhum programa selecionado.",
+		enrollment_required: "Esta conta precisa de inscrição para usar o Daybreak.",
+		unavailable_for_model: "Esta conta não oferece o Daybreak neste modelo. Use /model para escolher outro modelo.",
+	},
 	fastMode: {
 		usage: "Uso: /fast [on|off|priority|ultrafast|status]",
 		ultrafastUsage: "Uso: /ultrafast [on|off|status]",

@@ -7,6 +7,7 @@ export {
 	getThinkingCapabilities,
 	isModelServiceTierAdvertised,
 	resolveModelThinkingLevel,
+	retiredDaybreakModelError,
 	stepThinkingLevel,
 	type ThinkingCapabilities,
 } from "./model-capabilities.ts";

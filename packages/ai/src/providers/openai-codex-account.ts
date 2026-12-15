@@ -193,6 +193,8 @@ export const OPENAI_CODEX_CLIENT_VERSION = "0.177.4";
 
 export interface OpenAICodexAccessPrograms {
 	cyber: readonly OpenAICodexCyberAccessProgram[];
+	/** Explanatory only: explicit choices come from cyber, not from this hint. */
+	daybreakAvailability?: "available" | "enrollment_required" | "unavailable_for_model";
 }
 
 export interface OpenAICodexAccountModel {
@@ -216,7 +218,12 @@ const OPENAI_CODEX_CYBER_ACCESS_PROGRAMS = new Set<OpenAICodexCyberAccessProgram
 
 function parseAccessPrograms(value: unknown): OpenAICodexAccessPrograms | undefined {
 	if (value === undefined || value === null) return undefined;
-	if (!isRecord(value) || !Array.isArray(value.cyber) || value.cyber.length > 32) {
+	if (
+		!isRecord(value) ||
+		!Array.isArray(value.cyber) ||
+		value.cyber.length > 32 ||
+		value.cyber.some((item) => typeof item !== "string")
+	) {
 		throw new OpenAICodexAccountError("OpenAI Codex models response has invalid available_access_programs");
 	}
 	const cyber = value.cyber.filter(
@@ -224,6 +231,14 @@ function parseAccessPrograms(value: unknown): OpenAICodexAccessPrograms | undefi
 			typeof program === "string" &&
 			OPENAI_CODEX_CYBER_ACCESS_PROGRAMS.has(program as OpenAICodexCyberAccessProgram),
 	);
+	const availability = value.daybreak_availability;
+	if (
+		availability === "available" ||
+		availability === "enrollment_required" ||
+		availability === "unavailable_for_model"
+	) {
+		return { cyber, daybreakAvailability: availability };
+	}
 	return { cyber };
 }
 

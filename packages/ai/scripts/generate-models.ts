@@ -3,6 +3,7 @@
 import { readFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
+import { retiredDaybreakModelError } from "../src/model-capabilities.ts";
 import {
 	CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
 	CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
@@ -1187,9 +1188,6 @@ function formatCatalogModelLine(model: Model<Api>): string {
 	if (model.thinkingLevelMap) parts.push(`thinkingLevelMap: ${JSON.stringify(model.thinkingLevelMap)}`);
 	if (model.textToolCallProtocol) parts.push(`textToolCallProtocol: true`);
 	if (model.openaiResponsesLite) parts.push(`openaiResponsesLite: true`);
-	if (model.openaiCodexAccessProgram) {
-		parts.push(`openaiCodexAccessProgram: ${JSON.stringify(model.openaiCodexAccessProgram)}`);
-	}
 	if (model.serviceTiers !== undefined) parts.push(`serviceTiers: ${JSON.stringify(model.serviceTiers)}`);
 	if (model.defaultServiceTier !== undefined) {
 		parts.push(`defaultServiceTier: ${JSON.stringify(model.defaultServiceTier)}`);
@@ -1278,6 +1276,7 @@ async function generateModels() {
 	const getIndexedModel = (provider: string, id: string): Model<any> | undefined => providers[provider]?.[id];
 	const hasIndexedModel = (provider: string, id: string): boolean => getIndexedModel(provider, id) !== undefined;
 	const registerModel = (model: Model<any>): void => {
+		if (retiredDaybreakModelError(model.provider, model.id)) return;
 		let providerModels = providers[model.provider];
 		if (!providerModels) {
 			providerModels = {};
@@ -1888,14 +1887,12 @@ async function generateModels() {
 			})
 		: { models: [] as CodexCatalogueModel[] };
 	for (const entry of codexCatalogue.models) {
-		const accessProgram = entry.slug === "gpt-daybreak-blue-latest" ? ("daybreak_blue" as const) : undefined;
-		if (entry.visibility !== "list" && accessProgram === undefined) continue;
+		if (entry.visibility !== "list") continue;
 		const openRouterListing = getIndexedModel("openrouter", `openai/${entry.slug}`);
 		// When models.dev lags a public OpenAI API launch that Codex and OpenRouter already list,
 		// materialize the direct OpenAI entry from OpenRouter's listing so both `openai` and `openai-codex` stay current.
 		if (
 			entry.supported_in_api &&
-			accessProgram === undefined &&
 			isOpenAiResponsesLiteFamily(entry.slug) &&
 			!hasIndexedModel("openai", entry.slug) &&
 			openRouterListing
@@ -1938,7 +1935,6 @@ async function generateModels() {
 			...(entry.default_reasoning_level ? { defaultThinkingLevel: entry.default_reasoning_level } : {}),
 			thinkingLevelMap: codexThinkingLevelMap(entry),
 			...(entry.use_responses_lite ? { openaiResponsesLite: true } : {}),
-			...(accessProgram ? { openaiCodexAccessProgram: accessProgram } : {}),
 			...(entry.service_tiers !== undefined ? { serviceTiers: entry.service_tiers } : {}),
 			...(typeof entry.default_service_tier === "string" ? { defaultServiceTier: entry.default_service_tier } : {}),
 			input: entry.input_modalities.filter((modality): modality is "text" | "image" =>

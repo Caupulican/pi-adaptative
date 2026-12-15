@@ -20,7 +20,11 @@ if (typeof process !== "undefined" && (process.versions?.node || process.version
 		_os = m as typeof NodeOs;
 	});
 
-import { isModelServiceTierAdvertised, supportsPersistentThinking } from "../model-capabilities.ts";
+import {
+	isModelServiceTierAdvertised,
+	retiredDaybreakModelError,
+	supportsPersistentThinking,
+} from "../model-capabilities.ts";
 import {
 	assertProviderTransportAuthorized,
 	isProviderRequestGuardError,
@@ -407,12 +411,21 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const affinityId =
 				options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId);
 			const cacheSessionId = affinityId && (clampOpenAIPromptCacheKey(options?.transportSessionId) ?? affinityId);
+			const accessProgram = model.openaiCodexAccessProgram;
+			const retired = retiredDaybreakModelError(model.provider, model.id);
+			if (retired) throw new Error(retired);
 			let body: RequestBody | undefined;
 			const getBody = () => (body ??= buildRequestBody(model, context, toolSurface, options, affinityId));
 			if (options?.onPayload) body = await applyProviderPayloadHook(getBody(), model, options.onPayload);
 			assertProviderTransportAuthorized(options);
 			// Entitlement, handshake routing, and pricing follow the post-hook framing.
 			const framing = body ?? { model: model.id, service_tier: options?.serviceTier };
+			if (
+				body &&
+				(body.access_programs?.cyber !== accessProgram || (accessProgram && body.model !== output.model))
+			) {
+				throw new Error("The request hook changed the Codex access program or its selected model.");
+			}
 			if (
 				framing.service_tier === "ultrafast" &&
 				(framing.model !== model.id || !isModelServiceTierAdvertised(model, "ultrafast"))
@@ -467,6 +480,9 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const adoptRecoveredCredential = (replacementKey: string): void => {
 				noteRecoveredProviderApiKey(options, replacementKey);
 				const replacementAccountId = requireOpenAICodexAccountId(replacementKey);
+				if (accessProgram && replacementAccountId !== accountId) {
+					throw new Error("Codex account changed. Retry to select the new account's access program.");
+				}
 				const replacementCredentialHeaders = options?.credentialHeadersFor?.(replacementKey);
 				websocketHeaders = buildWebSocketHeaders(
 					model.headers,

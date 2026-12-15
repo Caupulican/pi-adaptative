@@ -2,7 +2,7 @@
 
 import { registerApiProvider, unregisterApiProviders } from "@caupulican/pi-ai/api-registry";
 import { getEnvApiKey, getEnvAuthHeaders } from "@caupulican/pi-ai/env-api-keys";
-import { getModels, getProviders } from "@caupulican/pi-ai/models";
+import { getModels, getProviders, retiredDaybreakModelError } from "@caupulican/pi-ai/models";
 import {
 	getOAuthProvider,
 	type OAuthProviderInterface,
@@ -389,6 +389,7 @@ export class ModelRegistry implements ModelRegistryContract {
 			models = this.applyRegisteredProviderModels(models, providerName, config);
 			if (providerName !== withoutOAuthProvider && config.oauth?.modifyModels) syncOAuth(providerName, config.oauth);
 		}
+		models = models.filter((model) => !retiredDaybreakModelError(model.provider, model.id));
 		return { models, synced, modifiers };
 	}
 

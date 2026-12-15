@@ -2,7 +2,13 @@
  * Model resolution, scoping, and initial selection
  */
 
-import { findCatalogAlias, getModels, getProviders, modelsAreEqual } from "@caupulican/pi-ai/models";
+import {
+	findCatalogAlias,
+	getModels,
+	getProviders,
+	modelsAreEqual,
+	retiredDaybreakModelError,
+} from "@caupulican/pi-ai/models";
 import type { Api, KnownProvider, Model } from "@caupulican/pi-ai/types";
 import { Minimatch } from "minimatch";
 import type { ThinkingLevel } from "../kernel/index.ts";
@@ -458,6 +464,7 @@ export async function resolveModelScopeWithDiagnostics(
 }
 
 export interface ResolveCliModelResult {
+	retired?: true;
 	model: Model<Api> | undefined;
 	thinkingLevel?: ThinkingLevel;
 	warning: string | undefined;
@@ -553,6 +560,23 @@ export function resolveCliModel(options: {
 		}
 	}
 
+	if (cliProvider && provider) {
+		// If both were provided, tolerate --model <provider>/<pattern> by stripping
+		// either the canonical provider prefix or the user-entered alias prefix.
+		const prefixes = Array.from(new Set([provider, cliProvider].filter((value) => value.length > 0)));
+		for (const candidatePrefix of prefixes) {
+			const prefix = `${candidatePrefix}/`;
+			if (cliModel.toLowerCase().startsWith(prefix.toLowerCase())) {
+				pattern = cliModel.substring(prefix.length);
+				break;
+			}
+		}
+	}
+
+	// A removed OpenAI id must not be reconstructed by the custom-model fallback below or matched to another provider.
+	const retired = retiredDaybreakModelError(provider, pattern.split(":", 1)[0]);
+	if (retired) return { model: undefined, warning: undefined, error: retired, retired: true };
+
 	// If no provider was inferred from the slash, try exact matches without provider inference.
 	// This handles models whose IDs naturally contain slashes (e.g. OpenRouter-style IDs).
 	if (!provider) {
@@ -574,19 +598,6 @@ export function resolveCliModel(options: {
 				thinkingLevel: undefined,
 				error: formatAmbiguousModelReferenceError(cliModel, matches),
 			};
-		}
-	}
-
-	if (cliProvider && provider) {
-		// If both were provided, tolerate --model <provider>/<pattern> by stripping
-		// either the canonical provider prefix or the user-entered alias prefix.
-		const prefixes = Array.from(new Set([provider, cliProvider].filter((value) => value.length > 0)));
-		for (const candidatePrefix of prefixes) {
-			const prefix = `${candidatePrefix}/`;
-			if (cliModel.toLowerCase().startsWith(prefix.toLowerCase())) {
-				pattern = cliModel.substring(prefix.length);
-				break;
-			}
 		}
 	}
 
@@ -663,9 +674,11 @@ export function findInitialModel(
 	settings: Pick<SettingsManager, "getDefaultProvider" | "getDefaultModel">,
 	modelRegistry: ModelResolverModelSource,
 	scope?: readonly ScopedModel[],
-): { model: Model<Api> | undefined; thinkingLevel?: ThinkingLevel } {
+): { model: Model<Api> | undefined; thinkingLevel?: ThinkingLevel; error?: string } {
 	const provider = settings.getDefaultProvider();
 	const id = settings.getDefaultModel();
+	const retired = id && retiredDaybreakModelError(provider, id);
+	if (retired) return { model: undefined, error: retired };
 	const saved = provider && id ? modelRegistry.find(provider, id) : undefined;
 	if (scope?.length) return (saved && scope.find((item) => modelsAreEqual(item.model, saved))) ?? scope[0];
 	return { model: saved ?? pickDefaultAvailableModel(modelRegistry.getAvailable()) };
@@ -695,6 +708,7 @@ export async function resolveLaunchedChildModel(options: {
 }
 
 export interface ResolvedProfileModelSettings {
+	retired?: true;
 	model?: Model<Api>;
 	thinkingLevel?: ThinkingLevel;
 	warning?: string;
@@ -720,6 +734,7 @@ export function resolveProfileModelSettings(
 	if (modelString) {
 		const resolved = resolveCliModel({ cliModel: modelString, modelRegistry });
 		result.error = resolved.error;
+		if (resolved.retired && !result.model) result.retired = true;
 		result.warning = resolved.warning;
 		result.model ??= resolved.model;
 		thinking ??= resolved.thinkingLevel;

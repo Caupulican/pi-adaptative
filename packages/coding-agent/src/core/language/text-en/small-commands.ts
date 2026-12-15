@@ -7,6 +7,23 @@
 import { SOUL_ADVERSE_CLAUSES, SOUL_REVIEW_UNSETTLED_REASON } from "../../soul/soul-review-clauses.ts";
 
 export const SMALL_COMMANDS = {
+	daybreak: {
+		usage: "Usage: /daybreak [on|off|status]",
+		provider: "Select an openai-codex model with /model to use Daybreak.",
+		required: (program: string) =>
+			`This model requires Daybreak (${program}). Use /model to choose a model with Standard access.`,
+		state: (choice: boolean | undefined): string =>
+			choice === undefined
+				? "Daybreak: automatic."
+				: choice
+					? "Daybreak preference: on."
+					: "Daybreak preference: off.",
+		available: "Daybreak is available. Use /daybreak on to enable it.",
+		selected: (program: string) => `Codex program: ${program}.`,
+		unknown: "The current account's catalog did not confirm Daybreak support. No program selected.",
+		enrollment_required: "Daybreak requires enrollment for this account.",
+		unavailable_for_model: "This account does not offer Daybreak on this model. Use /model to select another model.",
+	},
 	fastMode: {
 		usage: "Usage: /fast [on|off|priority|ultrafast|status]",
 		ultrafastUsage: "Usage: /ultrafast [on|off|status]",

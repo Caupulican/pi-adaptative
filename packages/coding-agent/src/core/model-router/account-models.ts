@@ -16,6 +16,7 @@ import {
 	type Model,
 	type ModelServiceTier,
 	OPENAI_CODEX_CLIENT_VERSION,
+	type OpenAICodexAccessPrograms,
 	type OpenAICodexAccountModel,
 	singleLinePreview,
 } from "@caupulican/pi-ai";
@@ -229,13 +230,23 @@ export class AccountModelCatalog {
 	}
 
 	/** A caller may abandon its wait without ending any provider check. */
-	async ready(signal?: AbortSignal, provider?: string): Promise<void> {
+	async ready(signal?: AbortSignal, provider?: string, retryUncheckedCodex = false): Promise<void> {
+		let checkCodex = provider === undefined || provider === "openai-codex";
 		while (!signal?.aborted) {
 			const pending: Promise<void>[] = [];
 			for (const [name, check] of this.checks) {
 				if (provider === undefined || provider === name) pending.push(check.done.promise);
 			}
-			if (pending.length === 0) return;
+			if (pending.length === 0) {
+				// A silent OAuth renewal can invalidate the listing before routing or between routing and dispatch.
+				if (!checkCodex || this.deps.canReuseAccountIdentity?.() === false) return;
+				const checked = this.states.get("openai-codex");
+				const stale = checked?.applies && !checked.applies();
+				if (!stale && !(retryUncheckedCodex && (!checked || checked.state.kind === "unchecked"))) return;
+				checkCodex = false;
+				void this.refreshProviders(["openai-codex"]);
+				continue;
+			}
 			try {
 				await awaitPreflight(() => Promise.all(pending), signal);
 			} catch (error) {
@@ -349,7 +360,7 @@ export class AccountModelCatalog {
 		);
 		request.verify();
 		const witness = bindCurrentAccount(model, auth);
-		const applies = (target?: Model<Api>) => witness?.current() === true && (!target || witness.includes(target));
+		const applies = witness && ((target?: Model<Api>) => witness.current() && (!target || witness.includes(target)));
 		this.states.set(model.provider, { state, applies });
 	}
 
@@ -387,21 +398,9 @@ export class AccountModelCatalog {
 			return { cause: "model_account_refused", reason: `refused by ${model.provider}: ${refusal}` };
 		}
 		if (state?.kind === "rejected") return { cause: "model_account_rejected", reason: state.reason };
-		if (state?.kind === "listed") {
-			const listed = state.models.get(model.id);
-			if (!listed) {
-				return { cause: "model_account_unlisted", reason: `not offered to this ${model.provider} account` };
-			}
-			if (
-				model.openaiCodexAccessProgram &&
-				listed.availableAccessPrograms &&
-				!listed.availableAccessPrograms.cyber.includes(model.openaiCodexAccessProgram)
-			) {
-				return {
-					cause: "model_account_unlisted",
-					reason: `${model.openaiCodexAccessProgram} is not offered to this ${model.provider} account`,
-				};
-			}
+		// Model availability precedes per-request program selection. Never route on an embedded program.
+		if (state?.kind === "listed" && !state.models.has(model.id)) {
+			return { cause: "model_account_unlisted", reason: `not offered to this ${model.provider} account` };
 		}
 		return undefined;
 	}
@@ -415,6 +414,14 @@ export class AccountModelCatalog {
 		const state = this.catalogState(model);
 		if (this.unavailability(model, state)) return "unavailable";
 		return !state || state.kind === "unchecked" ? "unknown" : "available";
+	}
+
+	/** null means a known refusal. Missing metadata cannot confirm an explicit Daybreak choice. */
+	codexPrograms(model: Model<Api>): OpenAICodexAccessPrograms | null | undefined {
+		if (model.provider !== "openai-codex" || model.api !== "openai-codex-responses") return undefined;
+		const state = this.catalogState(model);
+		if (this.unavailability(model, state)) return null;
+		return state?.kind === "listed" ? state.models.get(model.id)?.availableAccessPrograms : undefined;
 	}
 
 	/** Account metadata overrides bundled tiers, including an explicit empty list. No request is made here. */

@@ -352,6 +352,7 @@ export function buildSessionOptions(
 	const scopedModels = scope?.scopedModels ?? [];
 	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
 		const selected = findInitialModel(settingsManager, modelRegistry, scopedModels);
+		if (selected.error) diagnostics.push({ type: "error", message: selected.error });
 		options.model = selected.model;
 		if (!options.isExplicitThinking && selected.thinkingLevel) options.thinkingLevel = selected.thinkingLevel;
 	}

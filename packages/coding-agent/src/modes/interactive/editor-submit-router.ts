@@ -379,6 +379,19 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		thinking: before((_, args) => commands.handleThinkingCommand(args || undefined)),
 		peer,
 		advisor: peer,
+		daybreak: before(async (_, args) => {
+			const words = interfaceText().smallCommands.daybreak;
+			if (args !== "" && args !== "on" && args !== "off" && args !== "status") return showStatus(words.usage);
+			const status = await host.session.daybreak(args || "toggle");
+			if (!status) return showStatus(words.provider);
+			if (status.required && status.program) return showStatus(words.required(status.program));
+			const detail = status.unavailable
+				? words[status.unavailable]
+				: status.program
+					? words.selected(status.program)
+					: words.available;
+			showStatus(`${words.state(status.preference)} ${detail}`);
+		}),
 		fast,
 		ultrafast: fast,
 		profiles: before((_, args) => commands.handleProfilesCommand(args || undefined)),
