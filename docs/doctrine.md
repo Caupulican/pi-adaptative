@@ -1675,8 +1675,22 @@ Enforced by: prose only
 a complete UTF-8 header within the byte limit and a vacant destination. A short read can split a
 header and must not end it. A dry run leaves the filesystem unchanged.
 Provider setup commands must load before inspecting an installation. A catalog refresh keeps
-provider order, tool support and pricing when several providers share the same feed.
-Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts
+provider order, tool support and pricing when several providers share the same feed. Both the full
+refresh and the Command Code sync stage public metadata without reading saved logins. They compare
+provider and model ID together before publishing. Malformed data or a missing provider stops the
+refresh. A provider alias resolves to its canonical model only within that provider. A public plan
+label cannot authorize a request. Incomplete pricing stays marked, and reported cost wins even
+when the provider reports zero.
+Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts
+
+**Sign-in state describes the active credential and its local lifetime.** A runtime override wins
+for requests. Logout shows the saved credential it would remove. A refused renewal leaves an
+unexpired access token usable until expiry. Expired credentials stay available for on-demand
+renewal only when the adapter and a usable renewal grant are present. An unusable stored login
+blocks lower-priority fallback keys. Credentials with no expiry have no synthetic date. Status
+checks keep account metadata freshness separate from access rotation, re-read the active identity
+after asynchronous work and never expose credential values.
+Enforced by: packages/coding-agent/test/auth-check-catalog.test.ts; packages/coding-agent/test/auth-command-persistence.test.ts; packages/coding-agent/test/list-models-scope.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/settings-router-selector.test.ts
 
 **Goal accounting starts when a foreground execution takes ownership.** Direct and System One
 continuations share one admission and settlement path. A foreground run spends one turn even if it

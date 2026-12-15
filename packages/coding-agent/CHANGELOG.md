@@ -14,11 +14,13 @@
 
 ### Changed
 
+- The model picker and CLI show Command Code catalog plans. Explicit provider aliases resolve to the published model and its own limits.
 - Consolidated seven overlapping skills into existing guides. The 28 core skills and the optional Pi Chat skill have narrower automatic triggers. Selecting one workflow from a batch releases superseded unpinned model choices. Interrupted lookups can retry. See [skill changes](docs/skills.md#bundled-workflows) for the name changes.
 - A leader goal now limits the worker to the files granted for that goal. Pi retires obsolete idle helpers ahead of their leader and keeps independent group conversations open. A separately hosted bot session cannot accept a goal-scoped handoff unless it can enforce that scope.
 
 ### Fixed
 
+- Sign-in checks and model pickers distinguish permanent keys, pending renewal, refused refreshes and stale account metadata. A runtime override no longer hides the saved sign-in during logout.
 - Bots can recover unanswered questions after Pi summarizes a long thread. They see a short count in the next request and can look up the original sender, words and reply ID. Questions with replies in flight stay off the list.
 - Local bot handoffs show the sender’s bot name to a busy or newly awakened worker. A reply keeps the original thread and routing identity. Pi treats the message as peer input even when it starts a new turn.
 - Leaders can start a helper while Pi verifies the sender and goal under the orchestration lock. An idle helper from a finished goal no longer strands its leader after Pi trims the history.

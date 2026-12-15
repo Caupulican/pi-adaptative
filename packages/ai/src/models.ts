@@ -12,10 +12,23 @@ export {
 } from "./model-capabilities.ts";
 export { calculateCost } from "./usage.ts";
 
-/** The catalog model, or undefined when the provider does not list that id. */
+/** Resolve a provider-declared alias only after checking for a canonical ID in the caller's scope. */
+export function findCatalogAlias(models: readonly Model<Api>[], provider: string, id: string): Model<Api> | undefined {
+	let match: Model<Api> | undefined;
+	for (const model of models) {
+		if (model.provider !== provider || !model.catalogAliases?.includes(id)) continue;
+		if (match) return undefined;
+		match = model;
+	}
+	return match;
+}
+
+/** The canonical catalog model, or undefined when the provider does not list that ID or alias. */
 export function getModel(provider: KnownProvider, modelId: string): Model<Api> | undefined {
 	const providerModels = Object.hasOwn(MODELS, provider) ? MODELS[provider] : undefined;
-	return providerModels && Object.hasOwn(providerModels, modelId) ? providerModels[modelId] : undefined;
+	if (!providerModels) return undefined;
+	if (Object.hasOwn(providerModels, modelId)) return providerModels[modelId];
+	return findCatalogAlias(Object.values(providerModels), provider, modelId);
 }
 
 export function getProviders(): KnownProvider[] {

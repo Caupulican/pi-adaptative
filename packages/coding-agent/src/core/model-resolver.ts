@@ -2,11 +2,11 @@
  * Model resolution, scoping, and initial selection
  */
 
-import { getModels, getProviders, modelsAreEqual } from "@caupulican/pi-ai/models";
+import { findCatalogAlias, getModels, getProviders, modelsAreEqual } from "@caupulican/pi-ai/models";
 import type { Api, KnownProvider, Model } from "@caupulican/pi-ai/types";
 import { Minimatch } from "minimatch";
 import type { ThinkingLevel } from "../kernel/index.ts";
-import { findRenamedFreeTierModel } from "./model-registry.ts";
+import { findRenamedFreeTierModel } from "./models/catalog-reference.ts";
 import { selectLatestProviderModel } from "./models/latest-model-selector.ts";
 import { formatModelRef, modelIdentityKey } from "./models/model-identity.ts";
 import type { SettingsManager } from "./settings-manager.ts";
@@ -164,6 +164,15 @@ export function exactModelReferenceMatches(reference: string, models: readonly M
 			);
 			if (qualified.length) return qualified;
 		}
+		const alias = findCatalogAlias(
+			models,
+			provider,
+			reference
+				.trim()
+				.slice(slash + 1)
+				.trim(),
+		);
+		if (alias) return [alias];
 	}
 	return models.filter((model) => model.id.toLowerCase() === lower);
 }
@@ -196,10 +205,16 @@ export function isModelReference(token: string, models: readonly Model<Api>[]): 
  * Try to match a pattern to a model from the available models list.
  * Returns the matched model or undefined if no match found.
  */
-function tryMatchModel(modelPattern: string, availableModels: Model<Api>[]): Model<Api> | undefined {
+function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], provider?: string): Model<Api> | undefined {
 	const exactMatch = findExactModelReferenceMatch(modelPattern, availableModels);
 	if (exactMatch) {
 		return exactMatch;
+	}
+
+	// A provider's published aliases apply only within that provider. Never use one to break a bare-ID tie.
+	if (provider) {
+		const alias = findCatalogAlias(availableModels, provider, modelPattern);
+		if (alias) return alias;
 	}
 
 	// No exact match - fall back to partial matching
@@ -255,6 +270,8 @@ function buildFallbackModel(provider: string, modelId: string, availableModels: 
 
 	return {
 		...baseModel,
+		catalogAliases: undefined,
+		catalogMinimumPlan: undefined,
 		id: modelId,
 		name: modelId,
 	};
@@ -276,10 +293,10 @@ function buildFallbackModel(provider: string, modelId: string, availableModels: 
 export function parseModelPattern(
 	pattern: string,
 	availableModels: Model<Api>[],
-	options?: { allowInvalidThinkingLevelFallback?: boolean },
+	options?: { allowInvalidThinkingLevelFallback?: boolean; catalogProvider?: string },
 ): ParsedModelResult {
 	// Try exact match first
-	const exactMatch = tryMatchModel(pattern, availableModels);
+	const exactMatch = tryMatchModel(pattern, availableModels, options?.catalogProvider);
 	if (exactMatch) {
 		return { model: exactMatch, thinkingLevel: undefined, warning: undefined };
 	}
@@ -582,10 +599,17 @@ export function resolveCliModel(options: {
 		};
 	const { model, thinkingLevel, warning } = parseModelPattern(pattern, candidates, {
 		allowInvalidThinkingLevelFallback: false,
+		catalogProvider: provider,
 	});
 
 	if (model) {
-		return { model, thinkingLevel, warning, error: undefined };
+		const alias =
+			provider &&
+			model.catalogAliases?.find(
+				(name) => pattern === name || (thinkingLevel && pattern === name + ":" + thinkingLevel),
+			);
+		const detail = alias ? 'Model alias "' + alias + '" resolves to "' + formatModelRef(model) + '".' : warning;
+		return { model, thinkingLevel, warning: detail, error: undefined };
 	}
 
 	// If we inferred a provider from the slash but found no match within that provider,

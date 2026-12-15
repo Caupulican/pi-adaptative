@@ -1,5 +1,6 @@
 import { getModel } from "@caupulican/pi-ai";
-import { expect, it, vi } from "vitest";
+import { OAUTH_NO_EXPIRY, registerOAuthProvider, unregisterOAuthProviders } from "@caupulican/pi-ai/oauth";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { ANTIGRAVITY_CLIENT_CONFIG } from "../../ai/src/providers/antigravity-client-config.generated.ts";
 import { ANTIGRAVITY_CATALOG_VERSION } from "../../ai/src/utils/antigravity.ts";
 import { checkProviderAuth, refreshStaleModelCatalogs, runAuthCheck } from "../src/cli/auth-check.ts";
@@ -8,6 +9,35 @@ import { isOAuthCredentialUnusableText } from "../src/core/delegation/worker-cre
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { requestAuthOrThrow } from "../src/core/model-registry-contract.ts";
 import { workerModelAllocator } from "../src/core/model-router/candidate-pool.ts";
+import { oauthCredentialStatus } from "../src/core/oauth-credential-status.ts";
+
+function registerCatalogFixture(): string {
+	const id = "catalog-fixture";
+	registerOAuthProvider(
+		{
+			id,
+			name: "Catalog fixture",
+			login: async () => {
+				throw new Error("Unexpected login");
+			},
+			refreshToken: async () => {
+				throw new Error("Unexpected refresh");
+			},
+			getApiKey: (credential) => credential.access,
+		},
+		id,
+	);
+	onTestFinished(() => unregisterOAuthProviders(id));
+	return id;
+}
+
+it("finds a Command Code catalog alias as its canonical model", () => {
+	const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+	const canonical = registry.find("command-code", "claude-sonnet-4-6");
+	expect(canonical).toBeDefined();
+	expect(registry.find("command-code", "claude-sonnet-4-5-20250929")).toEqual(canonical);
+	expect(getModel("command-code", "claude-sonnet-4-5-20250929")).toEqual(canonical);
+});
 
 it("returns the selected registry result intact and propagates a later refusal", async () => {
 	const model = getModel("openai", "gpt-4o");
@@ -80,7 +110,8 @@ it("shares stable provider checks only within a listing while enforcing model sc
 });
 
 it.each(["resolver", "OAuth", "credential change"] as const)("rechecks a live %s during a listing", (source) => {
-	const provider = "catalog-fixture";
+	// A stored OAuth login is usable only while its adapter is registered.
+	const provider = source === "OAuth" ? registerCatalogFixture() : "catalog-fixture";
 	const storage = AuthStorage.inMemory();
 	if (source === "resolver") storage.setFallbackResolver(vi.fn().mockReturnValueOnce("fixture"));
 	if (source === "OAuth")
@@ -129,7 +160,7 @@ it("keeps permanent keys and later providers in the report after an invalid expi
 		"bad-date": oauth(Number.MAX_SAFE_INTEGER - 1),
 		"command-code": oauth(Number.MAX_SAFE_INTEGER),
 		openrouter: oauth(Number.MAX_SAFE_INTEGER),
-		"timed-key": oauth(now + 3_600_000),
+		xai: oauth(now + 3_600_000),
 	};
 	const storage = AuthStorage.inMemory(fixtures);
 	const registry = ModelRegistry.inMemory(storage);
@@ -145,7 +176,7 @@ it("keeps permanent keys and later providers in the report after an invalid expi
 				["bad-date", "error"],
 				["command-code", "valid"],
 				["openrouter", "valid"],
-				["timed-key", "valid"],
+				["xai", "valid"],
 			]);
 			for (const row of rows.slice(0, 3)) {
 				expect(row).not.toHaveProperty("expiresAt");
@@ -179,6 +210,7 @@ it("refreshes stale catalog metadata on explicit auth check even while the token
 	const resolve = vi.spyOn(storage, "getOAuthApiKey").mockResolvedValue(credential.access);
 	expect(await checkProviderAuth(id, storage, { noRefresh: true })).toMatchObject({
 		status: "valid",
+		metadataStale: true,
 		tokenRefreshed: false,
 	});
 	expect(resolve).not.toHaveBeenCalled();
@@ -197,8 +229,16 @@ it("refreshes stale catalog metadata on explicit auth check even while the token
 		warn.mockRestore();
 	}
 	storage.set(id, { ...credential, expires: -Number.MAX_SAFE_INTEGER });
-	resolve.mockRejectedValueOnce(new Error("refresh refused"));
-	await expect(checkProviderAuth(id, storage)).resolves.toMatchObject({ status: "error", error: "refresh refused" });
+	await expect(checkProviderAuth(id, storage)).resolves.toMatchObject({
+		status: "error",
+		error: "Invalid OAuth credential expiry",
+	});
+	storage.set(id, { ...credential, expires: 0 });
+	resolve.mockRejectedValueOnce(new Error("refresh refused with private details"));
+	await expect(checkProviderAuth(id, storage)).resolves.toMatchObject({
+		status: "error",
+		error: "OAuth credential refresh failed",
+	});
 	for (const [expires, refreshed] of [
 		[Number.MAX_SAFE_INTEGER, false],
 		[Date.now() + 3_600_000, true],
@@ -296,4 +336,114 @@ it("freezes the Antigravity project with the token and keeps account identity st
 		providerRequestContext: { projectId: "stable-project" },
 		providerAccountKey: `${id}#stable-project`,
 	});
+});
+
+it("classifies local OAuth material without asserting remote validity", () => {
+	const credential = { access: "fixture", refresh: "", expires: 1_000_000 };
+	expect(oauthCredentialStatus(credential, 700_000)).toMatchObject({ status: "valid", permanent: false });
+	expect(oauthCredentialStatus(credential, 700_001)).toMatchObject({ status: "expiring_soon" });
+	expect(oauthCredentialStatus(credential, 1_000_000)).toMatchObject({ status: "expired" });
+	expect(oauthCredentialStatus({ ...credential, expires: Number.MAX_SAFE_INTEGER })).toEqual({
+		status: "valid",
+		permanent: true,
+	});
+	expect(oauthCredentialStatus({ ...credential, access: "  " }).status).toBe("error");
+	expect(oauthCredentialStatus({ ...credential, expires: NaN }).status).toBe("error");
+	expect(oauthCredentialStatus({ ...credential, expires: Number.MAX_SAFE_INTEGER - 1 }).status).toBe("error");
+});
+
+it("reports current state after logout or replacement races a refresh", async () => {
+	const id = registerCatalogFixture();
+	const old = { type: "oauth" as const, access: "old", refresh: "old", expires: 0 };
+	const storage = AuthStorage.inMemory({ [id]: old });
+	vi.spyOn(storage, "getOAuthApiKey")
+		.mockImplementationOnce(async () => {
+			storage.remove(id);
+			throw new Error("secret must not escape");
+		})
+		.mockImplementationOnce(async () => {
+			storage.set(id, { type: "api_key", key: "new" });
+			return undefined;
+		})
+		.mockImplementationOnce(async () => {
+			storage.set(id, { ...old, access: "replacement", expires: OAUTH_NO_EXPIRY });
+			return "superseded";
+		});
+	expect(await checkProviderAuth(id, storage)).toMatchObject({ source: "none", status: "missing" });
+	storage.set(id, old);
+	expect(await checkProviderAuth(id, storage)).toMatchObject({ source: "stored", type: "api_key", status: "valid" });
+	storage.set(id, old);
+	expect(await checkProviderAuth(id, storage)).toMatchObject({
+		source: "stored",
+		type: "oauth",
+		status: "valid",
+		tokenRefreshed: false,
+		permanent: true,
+	});
+});
+
+it("keeps the current access lifetime separate from a refused refresh, without exposing values", async () => {
+	const id = registerCatalogFixture();
+	const stored = {
+		type: "oauth" as const,
+		refresh: "synthetic-refresh",
+		access: "synthetic-access",
+		refreshRefused: true,
+		expires: Date.now() + 3600_000,
+	};
+	const storage = AuthStorage.inMemory({ [id]: stored });
+	const resolve = vi.spyOn(storage, "getOAuthApiKey");
+	const fallback = vi.fn().mockReturnValue("synthetic-fallback");
+	storage.setFallbackResolver(fallback);
+	expect(storage.hasAuth(id)).toBe(true);
+	const active = await checkProviderAuth(id, storage);
+	expect(active).toMatchObject({ status: "valid", refreshRefused: true, refreshable: false });
+	storage.set(id, { ...stored, expires: 0 });
+	expect(storage.hasAuth(id)).toBe(false);
+	const expired = await checkProviderAuth(id, storage);
+	expect(expired).toMatchObject({ status: "expired", refreshRefused: true, refreshable: false });
+	storage.setRuntimeApiKey(id, "synthetic-override");
+	expect(storage.hasAuth(id)).toBe(true);
+	const override = await checkProviderAuth(id, storage);
+	expect(override).toMatchObject({ status: "valid", source: "runtime", type: "api_key" });
+	expect(override).not.toHaveProperty("refreshRefused");
+	expect(storage.getStoredAuthStatus(id)?.oauth?.status).toBe("expired");
+	expect(JSON.stringify([active, expired, override])).not.toContain("synthetic-");
+	expect(fallback).not.toHaveBeenCalled();
+	expect(resolve).not.toHaveBeenCalled();
+});
+
+it("does not offer an unregistered OAuth adapter, even with a locally valid token", async () => {
+	const id = "no-such-catalog-provider";
+	const storage = AuthStorage.inMemory({
+		[id]: { type: "oauth", refresh: "fixture", access: "fixture", expires: Date.now() + 3600_000 },
+	});
+	expect(storage.hasAuth(id)).toBe(false);
+	const registry = ModelRegistry.inMemory(storage);
+	registry.registerProvider(id, { apiKey: "synthetic-key-from-config" });
+	await expect(registry.getApiKeyForProvider(id)).rejects.toThrow("OAuth login is unavailable");
+	expect(await checkProviderAuth(id, storage)).toMatchObject({
+		status: "error",
+		refreshable: false,
+		error: "OAuth provider is unavailable",
+	});
+});
+
+it("allows a renewable expired grant to recover when its provider cleared access", async () => {
+	const id = registerCatalogFixture();
+	const old = { type: "oauth" as const, refresh: "fixture", access: "", expires: 0 };
+	const storage = AuthStorage.inMemory({ [id]: old });
+	const refresh = vi.spyOn(storage, "getOAuthApiKey").mockImplementationOnce(async () => {
+		storage.set(id, { ...old, access: "fresh", expires: Date.now() + 3600_000 });
+		return "fresh";
+	});
+	expect(storage.hasAuth(id)).toBe(true);
+	expect(await checkProviderAuth(id, storage, { noRefresh: true })).toMatchObject({
+		status: "expired",
+		refreshable: true,
+		tokenRefreshed: false,
+	});
+	expect(refresh).not.toHaveBeenCalled();
+	expect(await checkProviderAuth(id, storage)).toMatchObject({ status: "valid", tokenRefreshed: true });
+	expect(refresh).toHaveBeenCalledOnce();
 });

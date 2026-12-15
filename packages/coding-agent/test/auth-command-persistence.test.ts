@@ -2,7 +2,12 @@ import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { anthropicOAuthProvider, registerOAuthProvider, unregisterOAuthProviders } from "@caupulican/pi-ai/oauth";
+import {
+	anthropicOAuthProvider,
+	OAUTH_NO_EXPIRY,
+	registerOAuthProvider,
+	unregisterOAuthProviders,
+} from "@caupulican/pi-ai/oauth";
 import { type Component, Container, type TUI } from "@caupulican/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
@@ -13,6 +18,7 @@ import {
 	InMemoryAuthStorageBackend,
 	type ProviderRefreshLease,
 } from "../src/core/auth-storage.ts";
+import { interfaceText } from "../src/core/language/interface-text.ts";
 import type { ModelRegistry } from "../src/core/model-registry.ts";
 import type { SettingsManager } from "../src/core/settings-manager.ts";
 import { AuthDialogsController } from "../src/modes/interactive/auth-dialogs-controller.ts";
@@ -377,6 +383,57 @@ describe("credential durability across later public reads", () => {
 			expect(stripVTControlCharacters(selector.render(120).join("\n"))).toContain("✓ configured");
 		});
 	}
+});
+
+describe("OAuth selector credential state", () => {
+	for (const mode of ["login", "logout"] as const) {
+		it.each([
+			["permanent", { ...credentials, expires: OAUTH_NO_EXPIRY }, "noExpiry"],
+			["expired renewable", { ...credentials, expires: 0 }, "refreshPending"],
+			["expired refused", { ...credentials, expires: 0, refreshRefused: true }, "refreshRefused"],
+			["expired without refresh", { ...credentials, expires: 0, refresh: "" }, "expired"],
+		] as const)(`shows %s on the ${mode} selector`, (_name, credential, label) => {
+			const storage = AuthStorage.inMemory({ [oauthId]: { type: "oauth", ...credential } });
+			const selector = new OAuthSelectorComponent(
+				mode,
+				storage,
+				[{ id: oauthId, name: oauthId, authType: "oauth" }],
+				() => {},
+				() => {},
+			);
+			const rendered = stripVTControlCharacters(selector.render(120).join("\n"));
+			expect(rendered).toContain(interfaceText().dialogs.oauth[label]);
+			expect(rendered).not.toContain("✓ configured");
+			expect(rendered).not.toContain(credentials.access);
+			expect(rendered).not.toContain(credentials.refresh);
+		});
+	}
+
+	it("shows the active runtime override instead of the stored OAuth state when logging in", () => {
+		const storage = AuthStorage.inMemory({ [oauthId]: { type: "oauth", ...credentials, expires: 0 } });
+		storage.setRuntimeApiKey(oauthId, "synthetic-runtime-key");
+		const selector = new OAuthSelectorComponent(
+			"login",
+			storage,
+			[{ id: oauthId, name: oauthId, authType: "oauth" }],
+			() => {},
+			() => {},
+		);
+		const rendered = stripVTControlCharacters(selector.render(120).join("\n"));
+		expect(rendered).toContain(interfaceText().dialogs.oauth.runtimeKey.trim());
+		expect(rendered).not.toContain(interfaceText().dialogs.oauth.refreshPending);
+		expect(rendered).not.toContain("synthetic-runtime-key");
+		const logout = new OAuthSelectorComponent(
+			"logout",
+			storage,
+			[{ id: oauthId, name: oauthId, authType: "oauth" }],
+			() => {},
+			() => {},
+		);
+		const removed = stripVTControlCharacters(logout.render(120).join("\n"));
+		expect(removed).toContain(interfaceText().dialogs.oauth.refreshPending);
+		expect(removed).not.toContain(interfaceText().dialogs.oauth.runtimeKey.trim());
+	});
 });
 
 describe("OAuth refresh lock ownership", () => {

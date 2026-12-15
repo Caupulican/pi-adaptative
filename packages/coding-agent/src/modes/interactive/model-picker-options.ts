@@ -3,12 +3,14 @@
 import { type Api, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { SelectItem } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
+import type { AuthStatus } from "../../core/auth-storage.ts";
 import { sameReviewModel } from "../../core/expert-routing/independence.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
 import type { AdvisorSettings } from "../../core/settings/settings-schema.ts";
 import { modelsForDisplay } from "../../presentation/model-catalog.ts";
+import { authStatusDetail } from "../../presentation/oauth-status.ts";
 
 type Registry = AgentSession["modelRegistry"];
 
@@ -36,13 +38,13 @@ export function modelOptionsWithSaved(
 	return items;
 }
 
-function settingsAuth(registry: Registry, model: Model<Api>): [number, string] {
+function settingsAuth(status: AuthStatus, subscription: boolean): [number, string] {
 	const { auth } = interfaceText().autoLearn;
-	const credential = registry.authStorage.get(model.provider);
-	if (credential?.type === "oauth") return [1, auth.subscription];
-	if (credential?.type === "api_key") return [2, auth.apiKey];
-	const status = registry.getProviderAuthStatus(model.provider);
+	if (status.oauth) return [1, subscription ? auth.subscription : "OAuth"];
 	switch (status.source) {
+		case "stored":
+		case "session":
+			return [2, auth.apiKey];
 		case "runtime":
 			return [3, status.label ? auth.runtime(status.label) : auth.runtimeApiKey];
 		case "environment":
@@ -58,18 +60,16 @@ function settingsAuth(registry: Registry, model: Model<Api>): [number, string] {
 	}
 }
 
-function peerAuth(registry: Registry, model: Model<Api>): [number, string] {
-	const configured = registry.hasConfiguredAuth(model);
-	if (registry.isUsingSubscription(model)) return [0, configured ? "Subscription" : "unauthenticated"];
-	if (registry.isUsingOAuth(model)) return [0, configured ? "OAuth" : "unauthenticated"];
-	const key = registry.authStorage.get(model.provider)?.type === "api_key";
-	const status = registry.getProviderAuthStatus(model.provider);
+function peerAuth(status: AuthStatus, subscription: boolean, configured: boolean): [number, string] {
+	if (status.oauth) return [0, configured ? (subscription ? "Subscription" : "OAuth") : "unauthenticated"];
+	const key = status.source === "stored" || status.source === "session";
 	const priority = key ? 1 : status.source === "runtime" || status.source === "environment" ? 2 : 3;
 	if (!configured) return [priority, "unauthenticated"];
 	switch (status.source) {
 		case "environment":
 			return [priority, status.label ? `Env (${status.label})` : "Env API key"];
 		case "stored":
+		case "session":
 			return [priority, "API key"];
 		case "runtime":
 			return [priority, status.label ?? "Runtime auth"];
@@ -101,13 +101,26 @@ export function modelPickerOptions(
 			if (pinned) modelsByRef.set(formatModelRef(pinned), pinned);
 		}
 	}
+	const states = new Map<string, { status: AuthStatus; subscription: boolean; detail?: string }>();
 	const rows = (advisor ? [...modelsByRef.values()] : available).map((model) => {
 		const ref = formatModelRef(model);
 		const provider = registry.getProviderDisplayName(model.provider);
 		const current = modelsAreEqual(model, lead);
 		const active = advisor ? Boolean(advisor.enabled && advisor.model === ref) : current;
 		const parts: string[] = [];
-		const [priority, label] = advisor ? peerAuth(registry, model) : settingsAuth(registry, model);
+		let state = states.get(model.provider);
+		if (!state) {
+			const status = registry.getProviderAuthStatus(model.provider);
+			state = {
+				status,
+				subscription: !!status.oauth && registry.isUsingSubscription(model),
+				detail: authStatusDetail(status)?.text,
+			};
+			states.set(model.provider, state);
+		}
+		const [priority, label] = advisor
+			? peerAuth(state.status, state.subscription, registry.hasConfiguredAuth(model))
+			: settingsAuth(state.status, state.subscription);
 		if (advisor) {
 			if (active) parts.push(advisor.thinkingLevel ? `✓ active (${advisor.thinkingLevel})` : "✓ active");
 			if (sameReviewModel(model.id, lead?.id))
@@ -118,6 +131,8 @@ export function modelPickerOptions(
 				);
 		}
 		parts.push(provider, label + (!advisor && current ? interfaceText().autoLearn.current : ""));
+		if (state.detail) parts.push(state.detail);
+		if (model.catalogMinimumPlan) parts.push(interfaceText().selectors.model.catalogPlan(model.catalogMinimumPlan));
 		if (model.name && model.name !== model.id) parts.push(model.name);
 		return {
 			active,

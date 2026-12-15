@@ -61,7 +61,9 @@ export async function listModels(modelRegistry: ListModelsModelSource, searchPat
 		thinking: m.reasoning ? "yes" : "no",
 		images: m.input.includes("image") ? "yes" : "no",
 		textTools: m.textToolCallProtocol ? "yes" : "no",
+		catalogPlan: m.catalogMinimumPlan,
 	}));
+	const showCatalogPlan = rows.some((row) => row.catalogPlan);
 
 	const headers = {
 		provider: "provider",
@@ -92,6 +94,7 @@ export async function listModels(modelRegistry: ListModelsModelSource, searchPat
 		headers.thinking.padEnd(widths.thinking),
 		headers.images.padEnd(widths.images),
 		headers.textTools.padEnd(widths.textTools),
+		...(showCatalogPlan ? ["catalog-plan"] : []),
 	].join("  ");
 	console.log(headerLine);
 
@@ -105,6 +108,7 @@ export async function listModels(modelRegistry: ListModelsModelSource, searchPat
 			row.thinking.padEnd(widths.thinking),
 			row.images.padEnd(widths.images),
 			row.textTools.padEnd(widths.textTools),
+			...(showCatalogPlan ? [row.catalogPlan ?? "-"] : []),
 		].join("  ");
 		console.log(line);
 	}

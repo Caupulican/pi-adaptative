@@ -35,6 +35,7 @@ import {
 	type ProviderConfigInput,
 	type ResolvedRequestAuth,
 } from "./model-registry-contract.ts";
+import { findProviderModelReplacement } from "./models/catalog-reference.ts";
 import {
 	type ModelOverride,
 	type ModelsConfig,
@@ -263,37 +264,6 @@ type OAuthModifier = OAuthProviderInterface["modifyModels"];
 type ProviderAuthScan = { models: Model<Api>[]; revision: number; results: Map<string, boolean> };
 const reloadSnapshotModifiers = new WeakMap<ModelRegistryReloadSnapshot, Map<string, OAuthModifier>>();
 let nextModelRegistryId = 1;
-
-/**
- * Resolves a renamed `:free` catalog model ID when upstream changes a vendor family's free-tier
- * variant suffix (e.g. `inclusionai/ling-3.0-flash-fin:free` -> `inclusionai/ling-3.0-flash-sante:free`).
- * Only activates for `:free` references and only resolves to another `:free` model in the same family.
- */
-export function findRenamedFreeTierModel(
-	models: readonly Model<Api>[],
-	provider: string | undefined,
-	modelId: string,
-): Model<Api> | undefined {
-	const normalizedId = modelId.trim().toLowerCase();
-	if (!normalizedId.endsWith(":free")) return undefined;
-	const baseId = normalizedId.slice(0, -":free".length);
-	if (!baseId) return undefined;
-	const lastSlashIndex = baseId.lastIndexOf("/");
-	const lastDashIndex = baseId.lastIndexOf("-");
-	if (lastDashIndex <= lastSlashIndex + 1) return undefined;
-	const familyPrefix = baseId.slice(0, lastDashIndex + 1);
-	const providerNorm = provider?.trim().toLowerCase();
-	const candidates = providerNorm
-		? models.filter((m) => m.kind !== "judge" && m.provider.toLowerCase() === providerNorm)
-		: models.filter((m) => m.kind !== "judge");
-	const siblingFree = candidates.filter((m) => {
-		const id = m.id.toLowerCase();
-		if (!id.startsWith(familyPrefix) || !id.endsWith(":free")) return false;
-		const variantSuffix = id.slice(familyPrefix.length, -":free".length);
-		return variantSuffix.length > 0 && !variantSuffix.includes("/");
-	});
-	return siblingFree.length === 1 ? siblingFree[0] : undefined;
-}
 
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
@@ -794,13 +764,14 @@ export class ModelRegistry implements ModelRegistryContract {
 	}
 
 	/**
-	 * Find a model by provider and ID, self-healing renamed `:free` catalog variants.
+	 * Find by canonical ID, provider-declared alias, or a unique renamed `:free` catalog variant.
 	 */
 	find(provider: string, modelId: string): Model<Api> | undefined {
 		this.syncOAuthModels();
 		const exact = this.models.findIndex((m) => m.provider === provider && m.id === modelId);
-		const match = exact >= 0 ? exact : this.models.indexOf(findRenamedFreeTierModel(this.models, provider, modelId)!);
-		return match >= 0 ? this.detachModelAt(match) : undefined;
+		if (exact >= 0) return this.detachModelAt(exact);
+		const match = findProviderModelReplacement(this.models, provider, modelId);
+		return match ? this.detachModelAt(this.models.indexOf(match)) : undefined;
 	}
 
 	/** Whether the provider's verified model scope, when one is set, offers this model. */
@@ -825,7 +796,10 @@ export class ModelRegistry implements ModelRegistryContract {
 		let configured = reuse ? scan.results.get(provider) : undefined;
 		if (configured === undefined) {
 			const key = this.providerRequestConfigs.get(provider)?.apiKey;
-			configured = this.authStorage.hasAuth(provider) || (key !== undefined && isConfigValueConfigured(key));
+			configured = this.authStorage.hasAuth(provider);
+			// A saved login owns the request until it is removed or explicitly overridden.
+			if (!configured && this.authStorage.get(provider)?.type === "oauth") return false;
+			if (!configured && key !== undefined) configured = isConfigValueConfigured(key);
 			if (reuse) scan.results.set(provider, configured);
 		}
 		return configured || (model.headers !== undefined && hasAuthenticationHeaders(model.headers));

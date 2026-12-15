@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the provider and image catalogs. Command Code publishes one row per visible priced model with provider-scoped aliases and plan hints. Full and targeted refreshes check removals by provider and model ID using public data.
+
+### Fixed
+
+- Kept unavailable OpenRouter prices distinct from known free rates. Image responses preserve provider-reported totals including zero, with separate cache read and write counts.
+
 ## [0.105.34] - 2026-12-14
 
 ### Changed

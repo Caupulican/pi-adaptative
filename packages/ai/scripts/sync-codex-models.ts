@@ -12,7 +12,7 @@
  * To include public API models absent from the bundle, append the Codex models-cache path and their
  * slugs after the client release tag. Only those models and the cache's client version are imported.
  *
- * Then regenerate (PI_FETCH_MODELS=1 npm run generate-models) and set OPENAI_CODEX_CLIENT_VERSION in
+ * Then regenerate (node scripts/check-model-catalog.mjs --write) and set OPENAI_CODEX_CLIENT_VERSION in
  * src/providers/openai-codex-account.ts to the written `clientVersion` (a test pins the two together).
  */
 

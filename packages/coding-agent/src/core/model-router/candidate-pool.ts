@@ -2,7 +2,7 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { findRenamedFreeTierModel } from "../model-registry.ts";
+import { findProviderModelReplacement } from "../models/catalog-reference.ts";
 import { formatModelBinding, formatModelRef, modelIdentityKey } from "../models/model-identity.ts";
 import {
 	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
@@ -146,7 +146,7 @@ export function resolveRouterCandidatePool(
 			resolvedFavoriteKeys.add(key);
 			continue;
 		}
-		const target = findRenamedFreeTierModel(available, favorite.provider, favorite.modelId);
+		const target = findProviderModelReplacement(available, favorite.provider, favorite.modelId);
 		if (target) {
 			resolvedFavoriteKeys.add(modelIdentityKey(target.provider, target.id));
 		}

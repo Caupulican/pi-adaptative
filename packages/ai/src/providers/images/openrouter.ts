@@ -18,6 +18,7 @@ import type {
 import { formatProviderError, normalizeProviderError } from "../../utils/error-body.ts";
 import { headersToRecord } from "../../utils/headers.ts";
 import { sanitizeSurrogates } from "../../utils/sanitize-unicode.ts";
+import { parseChatCompletionUsage } from "../chat-completion-usage.ts";
 import { applyProviderPayloadHook, prepareSdkRequest, requireProviderApiKey } from "../provider-runtime.ts";
 
 interface OpenRouterGeneratedImage {
@@ -65,7 +66,7 @@ export const generateImagesOpenRouter: ImagesFunction<"openrouter-images", Image
 		const imageResponse = response as OpenRouterImageGenerationResponse;
 		output.responseId = imageResponse.id;
 		if (imageResponse.usage) {
-			output.usage = parseUsage(imageResponse.usage, model);
+			output.usage = parseChatCompletionUsage(imageResponse.usage, model);
 		}
 
 		const choice = imageResponse.choices[0];
@@ -143,37 +144,4 @@ function buildParams(model: ImagesModel<"openrouter-images">, context: ImagesCon
 		stream: false,
 		modalities: model.output.includes("text") ? ["image", "text"] : ["image"],
 	};
-}
-
-function parseUsage(
-	rawUsage: {
-		prompt_tokens?: number;
-		completion_tokens?: number;
-		prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
-	},
-	model: ImagesModel<"openrouter-images">,
-) {
-	const promptTokens = rawUsage.prompt_tokens || 0;
-	const reportedCachedTokens = rawUsage.prompt_tokens_details?.cached_tokens || 0;
-	const cacheWriteTokens = rawUsage.prompt_tokens_details?.cache_write_tokens || 0;
-	const cacheReadTokens =
-		cacheWriteTokens > 0 ? Math.max(0, reportedCachedTokens - cacheWriteTokens) : reportedCachedTokens;
-	const input = Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
-	const output = rawUsage.completion_tokens || 0;
-	const usage = {
-		input,
-		output,
-		cacheRead: cacheReadTokens,
-		cacheWrite: cacheWriteTokens,
-		totalTokens: input + output + cacheReadTokens + cacheWriteTokens,
-		cost: {
-			input: (model.cost.input / 1000000) * input,
-			output: (model.cost.output / 1000000) * output,
-			cacheRead: (model.cost.cacheRead / 1000000) * cacheReadTokens,
-			cacheWrite: (model.cost.cacheWrite / 1000000) * cacheWriteTokens,
-			total: 0,
-		},
-	};
-	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
-	return usage;
 }

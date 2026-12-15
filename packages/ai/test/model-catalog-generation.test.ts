@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("../scripts/model-catalog-generation-policy.ts", () => ({ runModelCatalogGeneration: vi.fn() }));
 
 import { loadModelsDevData } from "../scripts/generate-models.ts";
+import { parseOpenRouterCatalogCost } from "../scripts/openrouter-catalog-metadata.ts";
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -79,7 +80,7 @@ it("keeps models.dev provider order, tool filtering and shared metadata across s
 	vi.stubGlobal("fetch", fetch);
 	vi.spyOn(console, "log").mockImplementation(() => {});
 	const models = await loadModelsDevData();
-	expect(fetch).toHaveBeenCalledExactlyOnceWith("https://models.dev/api.json", undefined);
+	expect(fetch).toHaveBeenCalledExactlyOnceWith("https://models.dev/api.json");
 	expect(models.map((model) => `${model.provider}/${model.id}`)).toEqual(
 		providers.flatMap((provider) => [`${provider}/second`, `${provider}/first`]),
 	);
@@ -175,4 +176,32 @@ it("takes Together's wire options and effort map from the same model family", as
 		["openai", true, { off: null, minimal: null }],
 		["together", false, { minimal: null, low: null, medium: null }],
 	]);
+});
+
+it("distinguishes free base prices from incomplete rates, including context tiers", () => {
+	const free = { prompt: "0", completion: 0 };
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	expect(parseOpenRouterCatalogCost(free, "text")).toEqual({ cost: zero });
+	for (const pricing of [undefined, { prompt: "0" }, { ...free, prompt: "-1" }, { ...free, input_cache_read: "-1" }]) {
+		expect(parseOpenRouterCatalogCost(pricing, "text")).toEqual({ cost: zero, costDefaulted: true });
+	}
+	const tiers = { ...free, overrides: [{ min_prompt_tokens: 1234, prompt: "0.000002", completion: "-1" }] };
+	expect(parseOpenRouterCatalogCost(tiers, "text")).toEqual({
+		cost: { ...zero, tiers: [{ ...zero, input: 2, inputTokensAbove: 1234 }] },
+		costDefaulted: true,
+	});
+});
+
+it("keeps raw live generators away from committed files, even under a fetch override", async () => {
+	const { runModelCatalogGeneration } = await vi.importActual<
+		typeof import("../scripts/model-catalog-generation-policy.ts")
+	>("../scripts/model-catalog-generation-policy.ts");
+	const catalogPath = "/virtual/catalog.ts";
+	const generate = vi.fn(async () => "unused");
+	for (const outputPath of [undefined, catalogPath]) {
+		await expect(
+			runModelCatalogGeneration({ catalogPath, outputPath, fetchRequested: "1", generate }),
+		).rejects.toThrow("staging file");
+	}
+	expect(generate).not.toHaveBeenCalled();
 });

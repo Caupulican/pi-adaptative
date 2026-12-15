@@ -1,6 +1,7 @@
 import { getKeybindings, Spacer, TruncatedText } from "@caupulican/pi-tui";
 import type { AuthStatus, AuthStorage } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { authStatusDetail } from "../../../presentation/oauth-status.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { SearchableListSurface, SelectorListState } from "./selector-list.ts";
@@ -82,7 +83,7 @@ export class OAuthSelectorComponent extends SearchableListSurface {
 			const loginLabelSuffix = provider.loginLabel ? theme.fg("muted", ` — ${provider.loginLabel}`) : "";
 			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const name = theme.fg(isSelected ? "accent" : "text", provider.name);
-			listContainer.addChild(new TruncatedText(prefix + name + loginLabelSuffix + statusIndicator, 1, 0));
+			listContainer.addChild(new TruncatedText(prefix + name + statusIndicator + loginLabelSuffix, 1, 0));
 		});
 		const scrollText = this.listState.getScrollText(range);
 		if (scrollText) listContainer.addChild(new TruncatedText(scrollText, 1, 0));
@@ -104,9 +105,14 @@ export class OAuthSelectorComponent extends SearchableListSurface {
 		const credential = this.authStorage.get(provider.id);
 		const words = interfaceText().dialogs.oauth;
 		if (!credential && provider.removalPending) return theme.fg("warning", words.removalPending);
-		if (credential && this.getAuthStatus(provider.id).source === "session") {
-			const label = credential.type === "oauth" ? words.sessionSubscription : words.sessionApiKey;
-			return theme.fg("warning", label);
+		const status: AuthStatus =
+			this.mode === "logout"
+				? (this.authStorage.getStoredAuthStatus(provider.id) ?? { configured: false })
+				: this.getAuthStatus(provider.id);
+		if (status.source === "runtime") return theme.fg("muted", words.runtimeKey);
+		if (status.source === "session" || provider.authType === "oauth") {
+			const detail = authStatusDetail(status);
+			if (detail) return theme.fg(detail.warning ? "warning" : "muted", " • " + detail.text);
 		}
 		if (credential?.type === provider.authType) return theme.fg("success", words.configured);
 		if (credential) {
@@ -115,12 +121,9 @@ export class OAuthSelectorComponent extends SearchableListSurface {
 		}
 		if (provider.authType !== "api_key") return theme.fg("muted", ` • ${words.unconfigured}`);
 
-		const status = this.getAuthStatus(provider.id);
 		switch (status.source) {
 			case "environment":
 				return theme.fg("success", words.environmentKey(status.label ?? words.environmentKeyDefault));
-			case "runtime":
-				return theme.fg("success", words.runtimeKey);
 			case "fallback":
 				return theme.fg("success", words.customKey);
 			case "models_json_key":

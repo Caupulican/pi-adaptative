@@ -1,37 +1,31 @@
-import { existsSync } from "fs";
-import { basename } from "path";
+/** Ordinary builds retain the checked-in catalogs. Only the refresh coordinator publishes a change. */
+import { existsSync, writeFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
 
 interface ModelCatalogGenerationOptions {
 	catalogPath: string;
-	/** Set to "1" to explicitly opt into a live fetch; any other value keeps the build hermetic. */
 	fetchRequested: string | undefined;
-	generate: () => Promise<void>;
-	pathExists?: (path: string) => boolean;
-	log?: (message: string) => void;
+	outputPath: string | undefined;
+	generate: () => Promise<string>;
 }
 
-/**
- * Hermetic-by-default model catalog generation: a plain build never touches the network and
- * never dirties the committed catalog. Live fetching only happens when explicitly requested via
- * PI_FETCH_MODELS=1, which is reserved for an intentional refresh (a human/CI job reviewing and
- * committing the resulting diff), never a side effect of `npm run build`.
- */
+const refreshHint = "Run node packages/ai/scripts/check-model-catalog.mjs --write from the repository root.";
+
 export async function runModelCatalogGeneration(
 	options: ModelCatalogGenerationOptions,
 ): Promise<"generated" | "retained"> {
 	if (options.fetchRequested === "1") {
-		await options.generate();
+		// A live generator can only create a fresh scratch file. Existing files and symlinks must survive.
+		const output = options.outputPath && resolve(options.outputPath);
+		if (!output || output === resolve(options.catalogPath) || existsSync(output)) {
+			throw new Error("Model generation requires a new staging file. " + refreshHint);
+		}
+		writeFileSync(output, await options.generate(), { flag: "wx" });
 		return "generated";
 	}
-
-	const pathExists = options.pathExists ?? existsSync;
-	if (!pathExists(options.catalogPath)) {
-		throw new Error(
-			`No committed model catalog at ${options.catalogPath} and PI_FETCH_MODELS=1 was not set; refusing to fetch live data implicitly. Run with PI_FETCH_MODELS=1 to generate one.`,
-		);
+	if (!existsSync(options.catalogPath)) {
+		throw new Error("Missing committed catalog " + options.catalogPath + ". " + refreshHint);
 	}
-
-	const log = options.log ?? console.log;
-	log(`Hermetic build - keeping committed ${basename(options.catalogPath)} (set PI_FETCH_MODELS=1 to refresh from live data)`);
+	console.log("Hermetic build - keeping committed " + basename(options.catalogPath));
 	return "retained";
 }

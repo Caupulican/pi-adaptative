@@ -849,6 +849,10 @@ export interface Model<TApi extends Api> {
 	openaiCodexAccessProgram?: OpenAICodexCyberAccessProgram;
 	/** Advertised processing tiers. Missing metadata is distinct from an explicitly empty list. */
 	serviceTiers?: readonly ModelServiceTier[];
+	/** Provider-declared alternative IDs for this canonical catalog row, scoped to its provider. */
+	catalogAliases?: readonly string[];
+	/** Public catalog plan label for display only. A listed model conveys no account entitlement. */
+	catalogMinimumPlan?: string;
 	defaultServiceTier?: string;
 	/** Optional full-request pricing tier activated by total input tokens above a threshold. */
 	longContextPricing?: {
@@ -863,7 +867,7 @@ export interface Model<TApi extends Api> {
 	 */
 	supportedImageMimeTypes?: string[];
 	cost: ModelCost;
-	/** True when missing configured prices were replaced by zero placeholders, not known free usage. */
+	/** True when rates are incomplete or include zero placeholders for unavailable prices. */
 	costDefaulted?: boolean;
 	contextWindow: number;
 	/**

@@ -148,6 +148,7 @@ export const SELECTORS = {
 		effortDetail: (level: string | undefined, lower: string, higher: string) =>
 			`  Esforço: ${level}  ${lower} / ${higher}`,
 		modelName: (name: string) => `  Nome do modelo: ${name}`,
+		catalogPlan: (plan: string) => `plano no catálogo · ${plan}`,
 		emptyMatching: "  Nenhum modelo corresponde",
 		emptyFavorites: (key: string, allScope: string) =>
 			`  Nenhum modelo fixado. ${key} fixa ou desafixa um modelo em ${allScope}.`,

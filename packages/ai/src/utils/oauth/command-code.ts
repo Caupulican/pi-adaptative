@@ -231,7 +231,7 @@ export const commandCodeOAuthProvider: OAuthProviderInterface = {
 	name: "Command Code",
 	isSubscription: true,
 	usesCallbackServer: true,
-	loginLabel: "Sign in with Command Code",
+	loginLabel: "Browser or Command Code API key",
 	login: loginCommandCode,
 	// The key does not expire: there is nothing to refresh.
 	refreshToken: async (credentials) => credentials,

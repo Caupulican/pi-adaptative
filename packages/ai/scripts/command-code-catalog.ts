@@ -4,11 +4,12 @@
  * list price. It needs no key. The generator reads it (generate-models.ts), so the daily catalog refresh and
  * `npm run sync:command-code-models` both follow the service's list.
  *
- * Left out: a model the service's client hides from its picker, an alias of another model, and a model with no
- * list price (a price is never invented).
+ * Left out: a model the service's client hides from its picker and a model with no list price (a price is never
+ * invented). Aliases are names attached to canonical rows, not additional model rows.
  */
 
 import { readFile } from "node:fs/promises";
+import { commandCodeCatalogPlan } from "../src/providers/command-code-plans.ts";
 import type { Model, ModelCost, ModelCostTier, ThinkingLevelMap } from "../src/types.ts";
 import { isRecord } from "../src/utils/value-guards.ts";
 
@@ -37,7 +38,8 @@ interface CatalogPricing extends CatalogRates {
 export interface CommandCodeCatalogModel {
 	id: string;
 	name: string;
-	hidden: boolean;
+	catalogMinimumPlan?: string;
+	catalogAliases?: readonly string[];
 	contextWindow: number;
 	maxOutputTokens: number | null;
 	/** `null` when the service declares no limit on what the model takes. */
@@ -65,7 +67,7 @@ function isRate(value: unknown): value is number {
 }
 
 function isCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isInteger(value) && value > 0;
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 function isStrings(value: unknown): value is string[] {
@@ -97,21 +99,18 @@ function readPricing(value: unknown): CatalogPricing | undefined {
 	return { ...rates, contextTiers: tiers };
 }
 
-/** One catalogue entry, or the reason it cannot be read. */
-function readModel(value: unknown): CommandCodeCatalogModel | string {
-	if (!isRecord(value)) return "an entry is not an object";
-	const { id, name, hidden, context_length, maxOutputTokens, inputModalities, reasoningEfforts } = value;
-	if (typeof id !== "string" || !id) return "an entry has no id";
-	if (typeof name !== "string" || !name) return `${id}: no name`;
-	if (hidden !== undefined && typeof hidden !== "boolean") return `${id}: hidden is not a boolean`;
+/** Visible model data, after the catalogue has validated its identity. */
+function readModel(id: string, value: Record<string, unknown>): CommandCodeCatalogModel | string {
+	const { name, context_length, maxOutputTokens, inputModalities, reasoningEfforts, minimumPlan } = value;
+	if (typeof name !== "string" || !name.trim()) return `${id}: no name`;
 	if (!isCount(context_length)) return `${id}: no context window`;
 	if (maxOutputTokens !== null && !isCount(maxOutputTokens)) return `${id}: unreadable output cap`;
-	if (inputModalities !== null && !isStrings(inputModalities)) return `${id}: unreadable input modalities`;
+	if (inputModalities !== null && (!isStrings(inputModalities) || !inputModalities.includes("text"))) return `${id}: unreadable input modalities`;
 	if (reasoningEfforts !== null && !isStrings(reasoningEfforts)) return `${id}: unreadable reasoning efforts`;
 	return {
 		id,
 		name,
-		hidden: hidden === true,
+		catalogMinimumPlan: typeof minimumPlan === "string" ? commandCodeCatalogPlan(minimumPlan) : undefined,
 		contextWindow: context_length,
 		maxOutputTokens,
 		inputModalities,
@@ -121,18 +120,37 @@ function readModel(value: unknown): CommandCodeCatalogModel | string {
 	};
 }
 
-/** The models of a catalogue body. A body in another layout is refused; an unreadable entry is reported and left out. */
-export function readCommandCodeCatalog(body: unknown, warn: (message: string) => void): CommandCodeCatalogModel[] {
+/** Refuse malformed visible entries rather than publishing a silently incomplete catalogue. */
+export function readCommandCodeCatalog(body: unknown): CommandCodeCatalogModel[] {
 	if (!isRecord(body)) throw new Error("Command Code catalogue: the body is not an object");
 	if (body.schemaVersion !== CATALOG_SCHEMA_VERSION) {
 		throw new Error(`Command Code catalogue: schema version ${String(body.schemaVersion)} is not ${CATALOG_SCHEMA_VERSION}`);
 	}
-	if (!Array.isArray(body.data)) throw new Error("Command Code catalogue: no model list");
+	if (!Array.isArray(body.data) || body.data.length === 0) throw new Error("Command Code catalogue: no model list");
 	const models: CommandCodeCatalogModel[] = [];
+	const ids = new Set<string>();
 	for (const entry of body.data) {
-		const model = readModel(entry);
-		if (typeof model === "string") warn(`Command Code catalogue: ${model}; left out`);
-		else models.push(model);
+		if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id.trim() || entry.id !== entry.id.trim()) {
+			throw new Error("Command Code catalogue: an entry has no id");
+		}
+		const aliases = entry.aliases === undefined ? [] : entry.aliases;
+		if (!isStrings(aliases)) throw new Error(`Command Code catalogue: ${entry.id}: unreadable aliases`);
+		for (const name of [entry.id, ...aliases]) {
+			if (!name || /[\s\u0000-\u001F\u007F]/u.test(name)) throw new Error("Command Code catalogue: invalid id or alias");
+			if (ids.has(name)) throw new Error(`Command Code catalogue: duplicate id or alias ${name}`);
+			ids.add(name);
+		}
+		if (entry.hidden !== undefined && typeof entry.hidden !== "boolean") {
+			throw new Error(`Command Code catalogue: ${entry.id}: hidden is not a boolean`);
+		}
+		if (entry.hidden === true) continue;
+		const model = readModel(entry.id, entry);
+		if (typeof model === "string") throw new Error(`Command Code catalogue: ${model}`);
+		if (entry.pricing != null && !model.pricing) {
+			throw new Error(`Command Code catalogue: ${entry.id}: unreadable pricing`);
+		}
+		if (aliases.length) model.catalogAliases = [...aliases];
+		models.push(model);
 	}
 	return models;
 }
@@ -179,7 +197,6 @@ export function commandCodeModels(
 ): Model<"command-code-generate">[] {
 	const models: Model<"command-code-generate">[] = [];
 	for (const entry of catalog) {
-		if (entry.hidden) continue;
 		if (!entry.pricing) {
 			warn(`Command Code catalogue: ${entry.id} has no list price; left out`);
 			continue;
@@ -192,6 +209,8 @@ export function commandCodeModels(
 			api: "command-code-generate",
 			provider: COMMAND_CODE_PROVIDER,
 			baseUrl: COMMAND_CODE_BASE_URL,
+			...(entry.catalogAliases ? { catalogAliases: entry.catalogAliases } : {}),
+			...(entry.catalogMinimumPlan ? { catalogMinimumPlan: entry.catalogMinimumPlan } : {}),
 			reasoning,
 			...(reasoning ? { thinkingLevelMap: toThinkingLevelMap(entry.reasoningEfforts) } : {}),
 			input: takesImages ? ["text", "image"] : ["text"],
@@ -214,7 +233,7 @@ async function fetchCatalogBody(): Promise<unknown> {
 export async function loadCommandCodeModels(snapshotFile?: string): Promise<Model<"command-code-generate">[]> {
 	const body = snapshotFile === undefined ? await fetchCatalogBody() : JSON.parse(await readFile(snapshotFile, "utf8"));
 	const warn = (message: string) => console.warn(message);
-	const models = commandCodeModels(readCommandCodeCatalog(body, warn), warn);
+	const models = commandCodeModels(readCommandCodeCatalog(body), warn);
 	console.log(`Loaded ${models.length} Command Code models from ${snapshotFile ?? COMMAND_CODE_CATALOG_URL}`);
 	return models;
 }

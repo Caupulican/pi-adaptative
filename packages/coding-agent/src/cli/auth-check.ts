@@ -1,28 +1,19 @@
 import { findEnvKeys, getEnvApiKey } from "@caupulican/pi-ai/env-api-keys";
 import { getProviders } from "@caupulican/pi-ai/models";
-import {
-	getOAuthProvider,
-	getOAuthProviders,
-	needsOAuthCredentialUpdate,
-	OAUTH_NO_EXPIRY,
-} from "@caupulican/pi-ai/oauth";
+import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import chalk from "chalk";
 import { AuthStorage } from "../core/auth-storage.ts";
 import { ModelRegistry } from "../core/model-registry.ts";
 import { resolveCliModel } from "../core/model-resolver.ts";
+import type { StoredOAuthStatus } from "../core/oauth-credential-status.ts";
 
-const EXPIRING_SOON_MS = 5 * 60_000;
-
-export interface ProviderAuthReport {
+export interface ProviderAuthReport extends Partial<Omit<StoredOAuthStatus, "status">> {
 	provider: string;
 	configured: boolean;
-	source: "stored" | "runtime" | "environment" | "none";
+	source: "stored" | "session" | "runtime" | "environment" | "none";
 	type?: "api_key" | "oauth";
 	status: "valid" | "expired" | "expiring_soon" | "missing" | "error";
-	expiresAt?: string;
-	expiresInMs?: number;
 	tokenRefreshed?: boolean;
-	error?: string;
 }
 
 export interface AuthCheckOptions {
@@ -61,11 +52,36 @@ export function parseAuthCheckArgs(args: string[]): AuthCheckOptions {
 /** Upgrade stored, provider-owned model catalogs before CLI model selection on an online launch. */
 export async function refreshStaleModelCatalogs(storage: AuthStorage): Promise<void> {
 	for (const provider of storage.getOAuthProviders()) {
-		const stored = storage.get(provider.id);
-		if (!provider.modifyModels || stored?.type !== "oauth" || !needsOAuthCredentialUpdate(provider, stored)) continue;
-		const report = await checkProviderAuth(provider.id, storage, {});
-		if (report.error) console.error(`Could not refresh the ${provider.id} model catalog. Using cached models.`);
+		if (!provider.modifyModels || storage.get(provider.id)?.type !== "oauth") continue;
+		if (!storage.getAuthStatus(provider.id).oauth?.metadataStale) continue;
+		const report = await checkProviderAuth(provider.id, storage);
+		if (report.error || report.metadataStale) {
+			console.error(`Could not refresh the ${provider.id} model catalog. Using cached models.`);
+		}
 	}
+}
+
+/** Project only public status fields. Never run command-backed keys or account discovery here. */
+function localProviderAuth(provider: string, storage: AuthStorage): ProviderAuthReport {
+	if (storage.getRuntimeApiKey(provider)) {
+		return { provider, configured: true, source: "runtime", type: "api_key", status: "valid" };
+	}
+	const stored = storage.get(provider);
+	if (stored) {
+		const { source, oauth } = storage.getAuthStatus(provider);
+		const saved = {
+			provider,
+			configured: true,
+			source: source === "session" ? ("session" as const) : ("stored" as const),
+		};
+		if (stored.type === "api_key") return { ...saved, type: "api_key", status: "valid" };
+		if (oauth) return { ...saved, type: "oauth", ...oauth, tokenRefreshed: false };
+		return { ...saved, status: "error", error: "Invalid stored credential" };
+	}
+	if (findEnvKeys(provider)?.[0] && getEnvApiKey(provider)) {
+		return { provider, configured: true, source: "environment", type: "api_key", status: "valid" };
+	}
+	return { provider, configured: false, source: "none", status: "missing" };
 }
 
 export async function checkProviderAuth(
@@ -73,81 +89,47 @@ export async function checkProviderAuth(
 	authStorage: AuthStorage,
 	options: { noRefresh?: boolean } = {},
 ): Promise<ProviderAuthReport> {
-	const stored = authStorage.get(provider);
+	const initial = localProviderAuth(provider, authStorage);
+	const original = authStorage.get(provider);
+	if (
+		options.noRefresh ||
+		initial.type !== "oauth" ||
+		original?.type !== "oauth" ||
+		initial.status === "error" ||
+		initial.source === "session" ||
+		initial.refreshRefused ||
+		(initial.status === "expired" && !initial.refreshable) ||
+		(!initial.metadataStale && initial.status !== "expired" && initial.status !== "expiring_soon")
+	)
+		return initial;
 
-	if (stored) {
-		if (stored.type === "api_key") {
-			return {
-				provider,
-				configured: true,
-				source: "stored",
-				type: "api_key",
-				status: "valid",
-			};
-		}
-
-		if (stored.type === "oauth") {
-			let credential = stored;
-			const oauthProvider = getOAuthProvider(provider);
-			let tokenRefreshed = false;
-			let error: string | undefined;
-			if (
-				!options.noRefresh &&
-				((Number.isFinite(credential.expires) && credential.expires - Date.now() < EXPIRING_SOON_MS) ||
-					(oauthProvider ? needsOAuthCredentialUpdate(oauthProvider, credential) : false))
-			) {
-				try {
-					const apiKey = await authStorage.getOAuthApiKey(provider);
-					const current = authStorage.get(provider);
-					if (!apiKey || current?.type !== "oauth") error = "Token refresh returned no stored OAuth credential";
-					else {
-						tokenRefreshed = current.access !== credential.access || current.expires !== credential.expires;
-						credential = current;
-						if (oauthProvider && needsOAuthCredentialUpdate(oauthProvider, current))
-							error = "Provider account metadata could not be refreshed";
-					}
-				} catch (err) {
-					error = (err instanceof Error ? err.message : String(err)) || "OAuth credential refresh failed";
-				}
-			}
-			const report: ProviderAuthReport = {
-				provider,
-				configured: true,
-				source: "stored",
-				type: "oauth",
-				status: error === undefined ? "valid" : "error",
-				tokenRefreshed,
-				error,
-			};
-			const { expires } = credential;
-			if (expires === OAUTH_NO_EXPIRY) return report;
-			const expiresAt = Number.isFinite(expires) && new Date(expires).toJSON();
-			if (!expiresAt) return { ...report, status: "error", error: error ?? "Invalid OAuth credential expiry" };
-			const expiresInMs = expires - Date.now();
-			if (error === undefined && expiresInMs < EXPIRING_SOON_MS) {
-				report.status = expiresInMs <= 0 ? "expired" : "expiring_soon";
-			}
-			return { ...report, expiresAt, expiresInMs };
-		}
+	// The storage owner decides whether to rotate or update metadata under the provider lock. A logout,
+	// replacement or new runtime override while it runs wins over a stale report, including on failure.
+	const adapter = getOAuthProvider(provider);
+	let resolved: string | undefined;
+	try {
+		resolved = await authStorage.getOAuthApiKey(provider);
+	} catch {
+		// Provider errors can include response bodies or secrets. Project a bounded diagnostic below.
 	}
-
-	const envKeys = findEnvKeys(provider);
-	if (envKeys?.[0] && getEnvApiKey(provider)) {
-		return {
-			provider,
-			configured: true,
-			source: "environment",
-			type: "api_key",
-			status: "valid",
-		};
+	const report = localProviderAuth(provider, authStorage);
+	const current = authStorage.get(provider);
+	if (report.type !== "oauth" || current?.type !== "oauth" || report.status === "error") return report;
+	if (!adapter || adapter !== getOAuthProvider(provider)) return report;
+	try {
+		if (resolved && adapter.getApiKey(current) !== resolved) resolved = undefined;
+	} catch {
+		resolved = undefined;
 	}
-
-	return {
-		provider,
-		configured: false,
-		source: "none",
-		status: "missing",
-	};
+	if (!resolved) {
+		if (current !== original || report.refreshRefused) return report;
+		return { ...report, status: "error", error: "OAuth credential refresh failed" };
+	}
+	report.tokenRefreshed = current.access !== original.access || current.expires !== original.expires;
+	if (report.metadataStale) {
+		return { ...report, status: "error", error: "Provider account metadata could not be refreshed" };
+	}
+	return report;
 }
 
 export async function runAuthCheck(
@@ -181,7 +163,7 @@ export async function runAuthCheck(
 		for (const p of storage.list()) {
 			providersToCheck.add(p);
 		}
-		for (const p of getOAuthProviders()) {
+		for (const p of storage.getOAuthProviders()) {
 			providersToCheck.add(p.id);
 		}
 		for (const p of getProviders()) {
@@ -197,7 +179,8 @@ export async function runAuthCheck(
 	}
 
 	const success = reports.every(
-		(r) => r.status !== "error" && (options.provider || options.model ? r.configured : true),
+		(r) =>
+			r.status !== "error" && r.status !== "expired" && (options.provider || options.model ? r.configured : true),
 	);
 
 	if (options.json) {
@@ -219,6 +202,10 @@ export async function runAuthCheck(
 				r.type ? chalk.dim(`[${r.type}]`) : "",
 				r.source ? chalk.dim(`(source: ${r.source})`) : "",
 				r.tokenRefreshed ? chalk.cyan("[refreshed]") : "",
+				r.permanent ? chalk.dim("[no expiry]") : "",
+				r.type === "oauth" ? chalk.dim("[local status]") : "",
+				r.refreshRefused ? chalk.yellow("[refresh refused, sign in again]") : "",
+				r.metadataStale ? chalk.yellow("[account metadata needs refresh]") : "",
 				r.expiresAt ? chalk.dim(`expires: ${r.expiresAt}`) : "",
 			]
 				.filter(Boolean)

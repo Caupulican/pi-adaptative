@@ -10,7 +10,7 @@
  * catalog stopped listing a model that was still part of the public API contract).
  *
  * This is intentionally NOT wired into `npm run check` or ordinary CI - it needs network access
- * to upstream pricing sources and is meant to run on a weekly schedule, surfacing drift as its
+ * to upstream pricing sources and is meant to run on a daily schedule, surfacing drift as its
  * own CI failure/issue rather than blocking every push.
  */
 
@@ -19,6 +19,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { catalogPairs, catalogChanges, replaceModelCatalogProvider } from "./model-catalog-compatibility.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const packageRoot = resolve(__dirname, "..");
@@ -27,10 +28,26 @@ const repoRoot = resolve(packageRoot, "..", "..");
 // `--write` turns the check into the daily refresh: when the only drift is additions and metadata (no removed model id is
 // still referenced elsewhere in the repo), the committed catalogs are replaced with the live ones; a critical removal is
 // never written, the run fails and a person decides.
-const WRITE = process.argv.includes("--write");
+const args = process.argv.slice(2);
+let WRITE = false;
+let provider;
+let snapshotFile;
+for (let index = 0; index < args.length; index++) {
+	const arg = args[index];
+	if (arg === "--write" && !WRITE) WRITE = true;
+	else if (arg === "--provider" && provider === undefined) provider = args[++index];
+	else if (arg === "--from-file" && snapshotFile === undefined) snapshotFile = args[++index];
+	else throw new Error("Usage: check-model-catalog [--write] [--provider command-code [--from-file <catalog.json>]]");
+	if ((arg === "--provider" || arg === "--from-file") && (!args[index] || args[index].startsWith("--"))) {
+		throw new Error(`Missing value for ${arg}`);
+	}
+}
+if ((provider !== undefined && provider !== "command-code") || (snapshotFile !== undefined && !provider)) {
+	throw new Error("Only Command Code supports a provider-specific refresh or snapshot");
+}
 
 // A removal a person has reviewed: the id is gone upstream and its remaining mentions in the repo do not read the
-// catalog (a family prefix, a fixture identifier). Each entry maps the id to the reason, and it only affects a run in
+// catalog (a family prefix, a fixture identifier). Each provider maps the id to the reason, and it only affects a run in
 // which that id is being removed.
 const ACCEPTED_REMOVALS = JSON.parse(
 	readFileSync(join(packageRoot, "scripts", "data", "model-catalog-accepted-removals.json"), "utf8"),
@@ -49,18 +66,6 @@ const CATALOGS = [
 	},
 ];
 
-// Two tabs of indent is the model-id key depth in both generated files' object literals
-// (provider at one tab, model id at two). See generate-models.ts/generate-image-models.ts output.
-const MODEL_ID_KEY_RE = /^\t\t"((?:[^"\\]|\\.)*)":\s*\{/gm;
-
-function extractModelIds(source) {
-	const ids = new Set();
-	for (const match of source.matchAll(MODEL_ID_KEY_RE)) {
-		ids.add(JSON.parse(`"${match[1]}"`));
-	}
-	return ids;
-}
-
 /** True when `line` names `id` as a whole model id: `claude-sonnet-4` is not a reference to `claude-sonnet-4-5`. */
 function namesModelId(line, id) {
 	const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -71,49 +76,37 @@ function namesModelId(line, id) {
 // neither is a consumer that a removal would break.
 function findReferencedModelIds(ids) {
 	if (ids.length === 0) return [];
-	const result = spawnSync(
-		"rg",
-		[
-			"-F",
-			"-n",
-			"--no-heading",
-			"-g",
-			"!node_modules",
-			"-g",
-			"!**/dist/**",
-			"-g",
-			"!**/*.generated.ts",
-			"-g",
-			"!**/CHANGELOG.md",
-			"-g",
-			"!packages/ai/scripts/generate-*models.ts",
-			"-g",
-			"!package-lock.json",
-			"-g",
-			"!**/npm-shrinkwrap.json",
-			...ids.flatMap((id) => ["-e", id]),
-			"--",
-			repoRoot,
-		],
-		{ encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-	);
-	if (result.error) {
-		throw new Error(`Failed to run ripgrep while searching for removed model ids: ${result.error.message}`);
+	// Search raw IDs and their JSON-escaped representation in source string literals.
+	const variants = (id) => [...new Set([id, JSON.stringify(id).slice(1, -1)])];
+	const patterns = [...new Set(ids.flatMap(variants))];
+	// Include tracked paths and nonignored worktree additions, including hidden source directories.
+	const tracked = spawnSync("git", [
+		"-C", repoRoot, "grep", "--untracked", "--exclude-standard", "-I", "--no-textconv", "--no-color", "-F", "-h",
+		...patterns.flatMap((id) => ["-e", id]), "--", ".",
+		":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/dist/**",
+		":(exclude,glob)**/*.generated.ts", ":(exclude,glob)**/CHANGELOG.md",
+		":(exclude,glob)packages/ai/scripts/generate-*models.ts",
+		":(exclude)packages/ai/scripts/data/model-catalog-accepted-removals.json",
+		":(exclude,glob)**/package-lock.json", ":(exclude,glob)**/npm-shrinkwrap.json",
+	], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+	if (tracked.error || (tracked.status !== 0 && tracked.status !== 1)) {
+		throw new Error(`Failed to search the worktree for removed model ids: ${tracked.error?.message ?? tracked.stderr}`);
 	}
-	if (result.status !== 0 && result.status !== 1) {
-		throw new Error(`ripgrep exited ${result.status} while searching for removed model ids: ${result.stderr}`);
-	}
-	const lines = result.stdout ? result.stdout.split("\n") : [];
-	return ids.filter((id) => lines.some((line) => namesModelId(line, id)));
+	const lines = tracked.stdout.split("\n");
+	return ids.filter((id) => variants(id).some((variant) => lines.some((line) => namesModelId(line, variant))));
 }
 
 async function regenerate(catalog, tempDir) {
+	// Ignore inherited refresh controls: only this invocation may select a provider or snapshot.
+	const { PI_MODEL_CATALOG_PROVIDER: _provider, PI_COMMAND_CODE_CATALOG_FILE: _snapshot, ...env } = process.env;
 	const tempOutputPath = join(tempDir, catalog.label);
 	const { status, stdout, stderr } = await new Promise((resolvePromise, rejectPromise) => {
 		const child = spawn(process.execPath, [catalog.generatorPath], {
 			cwd: packageRoot,
 			env: {
-				...process.env,
+				...env,
+				...(provider ? { PI_MODEL_CATALOG_PROVIDER: provider } : {}),
+				...(snapshotFile ? { PI_COMMAND_CODE_CATALOG_FILE: resolve(snapshotFile) } : {}),
 				PI_FETCH_MODELS: "1",
 				PI_MODEL_CATALOG_OUTPUT_PATH: tempOutputPath,
 			},
@@ -154,15 +147,25 @@ async function checkCatalog(catalog) {
 		const freshContent = await regenerate(catalog, tempDir);
 		const committedContent = readFileSync(catalog.committedPath, "utf8");
 
+		const oldPairs = catalogPairs(committedContent);
+		const newPairs = catalogPairs(freshContent);
+		if (!provider) {
+			for (const name of oldPairs.keys()) {
+				if (!newPairs.has(name)) throw new Error(`Refusing incomplete catalog: missing provider ${name}`);
+			}
+		}
+		if (provider && replaceModelCatalogProvider(committedContent, freshContent, provider) !== freshContent) {
+			throw new Error(`Targeted refresh changed content outside ${provider}`);
+		}
 		if (freshContent === committedContent) {
 			console.log(`${catalog.label}: up to date, no drift.`);
 			return { drifted: false, criticalRemovals: [], addedIds: [], removedIds: [] };
 		}
 
-		const oldIds = extractModelIds(committedContent);
-		const newIds = extractModelIds(freshContent);
-		const removedIds = [...oldIds].filter((id) => !newIds.has(id));
-		const addedIds = [...newIds].filter((id) => !oldIds.has(id));
+		const { removed: removedPairs, added: addedPairs } = catalogChanges(oldPairs, newPairs);
+		const describe = (pair) => JSON.stringify(pair);
+		const removedIds = removedPairs.map(describe);
+		const addedIds = addedPairs.map(describe);
 
 		console.error(`${catalog.label}: DRIFT DETECTED against the committed catalog.`);
 		for (const [label, ids] of [["Added", addedIds], ["Removed", removedIds]]) {
@@ -174,11 +177,14 @@ async function checkCatalog(catalog) {
 			console.error("  Model id set is unchanged; pricing/metadata fields differ (e.g. cost, context window).");
 		}
 
-		const acceptedRemovals = removedIds.filter((id) => Object.hasOwn(ACCEPTED_REMOVALS, id));
-		for (const id of acceptedRemovals) {
-			console.error(`  Reviewed removal: ${id} (${ACCEPTED_REMOVALS[id]})`);
-		}
-		const criticalRemovals = findReferencedModelIds(removedIds.filter((id) => !acceptedRemovals.includes(id)));
+		const unaccepted = removedPairs.filter(([providerName, id]) => {
+			const entries = Object.hasOwn(ACCEPTED_REMOVALS, providerName) ? ACCEPTED_REMOVALS[providerName] : undefined;
+			const reason = entries && Object.hasOwn(entries, id) ? entries[id] : undefined;
+			if (reason) console.error(`  Reviewed removal: ${providerName}/${id} (${reason})`);
+			return !reason;
+		});
+		const referenced = new Set(findReferencedModelIds([...new Set(unaccepted.map(([, id]) => id))]));
+		const criticalRemovals = unaccepted.filter(([, id]) => referenced.has(id)).map(describe);
 		if (criticalRemovals.length > 0) {
 			console.error("");
 			console.error(`  CRITICAL: the following removed model id(s) are still referenced elsewhere in the repo:`);
@@ -199,7 +205,7 @@ async function checkCatalog(catalog) {
 }
 
 // Each check owns a generator and scratch directory. Join every cleanup before a failure leaves the module.
-const settled = await Promise.allSettled(CATALOGS.map((catalog) => checkCatalog(catalog)));
+const settled = await Promise.allSettled((provider ? CATALOGS.slice(0, 1) : CATALOGS).map((catalog) => checkCatalog(catalog)));
 const failures = settled.filter((result) => result.status === "rejected");
 if (failures.length > 0) {
 	throw new AggregateError(failures.map((result) => result.reason), "Live model catalog checks failed");
@@ -224,8 +230,7 @@ if (anyDrift) {
 	console.error(
 		anyCritical
 			? "Model catalog check FAILED: drift includes removal of a referenced model id. See CRITICAL notes above."
-			: "Model catalog check FAILED: committed catalog(s) are stale. Run `PI_FETCH_MODELS=1 npm run generate-models` " +
-					"(and/or generate-image-models) in packages/ai, review the diff, and commit it.",
+			: "Model catalog check FAILED: committed catalog(s) are stale. Run the guarded refresh with --write and review the diff.",
 	);
 	process.exit(1);
 }

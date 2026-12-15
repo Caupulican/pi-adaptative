@@ -54,9 +54,20 @@ export function modelsForDisplay<T>(models: readonly T[], id: (model: T) => stri
 	return models.toSorted(modelOrder(id, tie));
 }
 
+/** Alternate IDs are searchable on the canonical row and never become separate choices. */
+interface CatalogSearchMetadata {
+	catalogAliases?: readonly string[];
+	catalogMinimumPlan?: string;
+}
+
+export function catalogSearchTerms(model: CatalogSearchMetadata): string {
+	const plan = model.catalogMinimumPlan ?? "";
+	return model.catalogAliases?.length ? plan + " " + model.catalogAliases.join(" ") : plan;
+}
+
 /** The CLI and command completions search the same model and provider names. */
 export function createModelSearch() {
 	const compare = modelOrder<{ id: string }>((model) => model.id);
-	return <T extends { id: string; provider: string }>(models: T[], query = ""): T[] =>
-		fuzzyFilter(models, query, (model) => `${model.id} ${model.provider}`, compare);
+	return <T extends CatalogSearchMetadata & { id: string; provider: string }>(models: T[], query = ""): T[] =>
+		fuzzyFilter(models, query, (model) => `${model.id} ${model.provider} ${catalogSearchTerms(model)}`, compare);
 }

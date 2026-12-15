@@ -210,14 +210,22 @@ function openRouter(overrides: Partial<SettingsConfig> = {}) {
 }
 
 it("keeps newer versions above the active favorite in peer choices and router searches", () => {
-	const models = ["gpt-6.3-astra", "gpt-6.10-astra"].map((id) => ({ provider: "fixture", id }));
+	const models = ["gpt-6.3-astra", "gpt-6.10-astra"].map((id) => ({
+		provider: "fixture",
+		id,
+		catalogMinimumPlan: "GOAT",
+	}));
 	const registry = {
 		refresh: vi.fn(),
 		getAvailable: () => models,
 		getProviderDisplayName: (provider: string) => provider,
 		hasConfiguredAuth: () => true,
 		isUsingSubscription: () => true,
-		authStorage: { get: () => ({ type: "oauth" }) },
+		getProviderAuthStatus: () => ({
+			configured: true,
+			source: "stored",
+			oauth: { status: "valid", permanent: true },
+		}),
 	} as unknown as Parameters<typeof modelPickerOptions>[0];
 	const older = "fixture/gpt-6.3-astra";
 	const newer = "fixture/gpt-6.10-astra";
@@ -225,6 +233,10 @@ it("keeps newer versions above the active favorite in peer choices and router se
 	expect(peer.items.map((item) => item.value)).toEqual([newer, older]);
 	const { items } = modelPickerOptions(registry, registry.getAvailable()[0]);
 	expect(items.map((item) => item.value)).toEqual([newer, older]);
+	for (const item of [...items, ...peer.items]) {
+		expect(item.description).toContain("GOAT");
+		expect(item.description).toContain("no expiry");
+	}
 	const lane = { succeeded: 1, total: 1 };
 	const host = {
 		modelRegistry: registry,

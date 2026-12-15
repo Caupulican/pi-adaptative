@@ -11,6 +11,7 @@ import {
 	getOAuthProvider,
 	getOAuthProviders,
 	needsOAuthCredentialUpdate,
+	OAUTH_NO_EXPIRY,
 	type OAuthCredentials,
 	type OAuthLoginCallbacks,
 	type OAuthProviderId,
@@ -31,6 +32,7 @@ import {
 	InMemoryAuthStorageBackend,
 	type ProviderRefreshLease,
 } from "./auth-storage-backend.ts";
+import { hasLocalOAuthAccess, type StoredOAuthStatus, storedOAuthStatus } from "./oauth-credential-status.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { resolveConfigValue } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
@@ -134,6 +136,7 @@ export class CredentialPersistenceError extends Error {
 
 export type AuthStatus = {
 	configured: boolean;
+	oauth?: StoredOAuthStatus;
 	source?: "stored" | "session" | "runtime" | "environment" | "fallback" | "models_json_key" | "models_json_command";
 	label?: string;
 };
@@ -390,36 +393,58 @@ export class AuthStorage {
 		return revision === this.authRevision && !this.fallbackResolver && this.data[provider]?.type !== "oauth";
 	}
 
+	private canRenew(provider: string, credential: OAuthCredential): boolean {
+		return (
+			!this.loadError &&
+			!this.unpersistedChanges.has(provider) &&
+			credential.expires !== OAUTH_NO_EXPIRY &&
+			typeof credential.refresh === "string" &&
+			credential.refresh.trim().length > 0 &&
+			!this.refreshRefused(provider, credential)
+		);
+	}
+
 	/** Check for any configured auth without refreshing OAuth tokens. */
 	hasAuth(provider: string): boolean {
-		if (this.runtimeOverrides.has(provider)) return true;
+		if (this.getRuntimeApiKey(provider)) return true;
 		const cred = this.get(provider);
-		if (cred !== undefined) {
-			if (cred.type === "oauth") {
-				if (Date.now() < cred.expires || (Boolean(cred.refresh) && !this.refreshRefused(provider, cred))) {
-					return true;
-				}
-			} else {
-				return true;
-			}
+		// getApiKey never falls through a stored OAuth credential to an unrelated environment key.
+		if (cred?.type === "oauth") {
+			return !!getOAuthProvider(provider) && hasLocalOAuthAccess(cred, this.canRenew(provider, cred));
 		}
+		if (cred) return true;
 		if (getEnvAuthHeaders(provider)) return true;
 		if (getEnvApiKey(provider)) return true;
 		if (this.fallbackResolver?.(provider)) return true;
 		return false;
 	}
 
+	/** Describe the credential a logout would remove, even under a temporary runtime override. */
+	getStoredAuthStatus(provider: string): AuthStatus | undefined {
+		const credential = this.get(provider);
+		if (!credential) return undefined;
+		const status: AuthStatus = {
+			configured: true,
+			source: this.unpersistedChanges.has(provider) ? "session" : "stored",
+		};
+		if (credential.type === "oauth") {
+			status.oauth = storedOAuthStatus(
+				credential,
+				getOAuthProvider(provider),
+				this.canRenew(provider, credential),
+				this.refreshRefused(provider, credential),
+			);
+		}
+		return status;
+	}
+
 	/**
 	 * Return auth status without exposing credential values or refreshing tokens.
 	 */
 	getAuthStatus(provider: string): AuthStatus {
-		if (this.data[provider]) {
-			return { configured: true, source: this.unpersistedChanges.has(provider) ? "session" : "stored" };
-		}
-
-		if (this.runtimeOverrides.has(provider)) {
-			return { configured: false, source: "runtime", label: "--api-key" };
-		}
+		if (this.getRuntimeApiKey(provider)) return { configured: true, source: "runtime", label: "--api-key" };
+		const stored = this.getStoredAuthStatus(provider);
+		if (stored) return stored;
 
 		const envKeys = findEnvKeys(provider);
 		if (envKeys?.[0]) {
@@ -751,7 +776,9 @@ export class AuthStorage {
 	}
 
 	private refreshRefused(providerId: string, cred: OAuthCredential): boolean {
-		return !!cred.refreshRefused || this.refusedRefreshTokens.get(providerId) === cred.refresh;
+		return (
+			!!cred.refreshRefused || (Boolean(cred.refresh) && this.refusedRefreshTokens.get(providerId) === cred.refresh)
+		);
 	}
 
 	/** Choose reuse, metadata upgrade or rotation against the credential reread under the lock. */
@@ -951,7 +978,11 @@ export class AuthStorage {
 		}
 
 		if (cred?.type === "oauth") {
-			return this.getOAuthApiKey(providerId);
+			const key = await this.getOAuthApiKey(providerId);
+			// Returning undefined here would let a registry resolve a different models.json account.
+			if (!key?.trim())
+				throw new Error("The selected OAuth login is unavailable for " + providerId + ". Check /login.");
+			return key;
 		}
 
 		// Fall back to environment variable

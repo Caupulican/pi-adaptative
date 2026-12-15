@@ -442,6 +442,41 @@ describe("independent peer review", () => {
 		expect(() => settings.getModelFavorites(["missing-provider"])).toThrow(/Invalid model favorite reference/);
 	});
 
+	it("resolves Command Code aliases only within an explicitly selected provider", () => {
+		const canonical = { ...lead, provider: "command-code", id: "canonical", catalogAliases: ["legacy/model"] };
+		const models = [canonical, lead];
+		const registry = {
+			getAll: () => models,
+			getAvailable: () => models,
+			find: vi.fn(),
+			hasConfiguredAuth: () => true,
+		};
+		for (const options of [
+			{ cliProvider: "command-code", cliModel: "legacy/model" },
+			{ cliModel: "command-code/legacy/model" },
+			{ cliProvider: "command-code", cliModel: "command-code/legacy/model" },
+		]) {
+			const result = resolveCliModel({ ...options, modelRegistry: registry });
+			expect(result.model).toBe(canonical);
+			expect(result.warning).toContain("canonical");
+		}
+		expect(resolveCliModel({ cliModel: "command-code/legacy/model:high", modelRegistry: registry })).toMatchObject({
+			model: canonical,
+			thinkingLevel: "high",
+		});
+		expect(resolveCliModel({ cliModel: "legacy/model", modelRegistry: registry }).model).not.toBe(canonical);
+		const exact = { ...lead, provider: "command-code", id: "legacy/model" };
+		const exactRegistry = { ...registry, getAll: () => [canonical, exact] };
+		expect(
+			resolveCliModel({ cliProvider: "command-code", cliModel: "legacy/model", modelRegistry: exactRegistry }).model,
+		).toBe(exact);
+		const other = { ...lead, provider: "fixture", id: "other" };
+		const otherRegistry = { ...registry, getAll: () => [canonical, other] };
+		expect(
+			resolveCliModel({ cliProvider: "fixture", cliModel: "legacy/model", modelRegistry: otherRegistry }).model?.id,
+		).toBe("legacy/model");
+	});
+
 	it("allows a matching model ID through another provider without claiming greater strength", () => {
 		const { controller, deps, settings } = reviewHarness();
 		const alias = { ...lead, provider: "other" };
@@ -459,7 +494,7 @@ describe("independent peer review", () => {
 			getProviderDisplayName: (provider: string) => provider,
 			hasConfiguredAuth: () => true,
 			isUsingSubscription: () => true,
-			authStorage: { get: () => ({ type: "oauth" }) },
+			getProviderAuthStatus: () => ({ configured: true, source: "stored", oauth: { status: "valid" } }),
 		} as unknown as Parameters<typeof modelPickerOptions>[0];
 		const { items } = modelPickerOptions(registry, lead, settings.getAdvisorSettings());
 		expect(items.find((item) => item.value === pin)?.description).toContain(

@@ -1,4 +1,16 @@
 {
-	"claude-sonnet-4-5-20250929": "Upstream models.dev no longer lists the dated claude-sonnet-4-5-20250929 snapshot for Anthropic (checked 2026-12-06; the claude-sonnet-4-5 alias remains in the catalog). The repo still names it only in a model-resolver.ts comment example and in the standalone custom-provider-gitlab-duo extension example. Neither reads the catalog.",
-	"o1": "No provider pi generates lists o1 any more (models.dev, OpenRouter and Vercel AI Gateway, checked 2026-11-27). The repo still names it only as the o-series family prefix in expert routing (custom deployments may still carry the id) and as a TypeScript variable in a tsc output fixture. Neither reads the catalog."
+	"anthropic": {
+		"claude-sonnet-4-5-20250929": "Upstream models.dev no longer lists the dated claude-sonnet-4-5-20250929 snapshot for Anthropic (checked 2026-12-06; the claude-sonnet-4-5 alias remains in the catalog). The repo still names it only in a model-resolver.ts comment example and in the standalone custom-provider-gitlab-duo extension example. Neither reads the catalog."
+	},
+	"azure-openai-responses": {
+		"o1": "No provider pi generates lists o1 any more (models.dev, OpenRouter and Vercel AI Gateway, checked 2026-11-27). The repo still names it only as the o-series family prefix in expert routing (custom deployments may still carry the id) and as a TypeScript variable in a tsc output fixture. Neither reads the catalog."
+	},
+	"cloudflare-ai-gateway": {
+		"gpt-5": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. Remaining references are other providers, offline fixtures and a judge example.",
+		"gpt-5-mini": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. The README example explicitly selects OpenAI.",
+		"o3": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. Remaining references are family classification and TypeScript fixtures."
+	},
+	"openai": {
+		"o1": "No provider pi generates lists o1 any more (models.dev, OpenRouter and Vercel AI Gateway, checked 2026-11-27). The repo still names it only as the o-series family prefix in expert routing (custom deployments may still carry the id) and as a TypeScript variable in a tsc output fixture. Neither reads the catalog."
+	}
 }

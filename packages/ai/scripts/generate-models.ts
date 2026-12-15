@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
-import { readFileSync, writeFileSync } from "fs";
-import { homedir } from "os";
-import { join, dirname, resolve } from "path";
+import { readFileSync } from "fs";
+import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import {
 	CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
@@ -25,7 +24,8 @@ import type {
 } from "../src/types.ts";
 import { COMMAND_CODE_PROVIDER, loadCommandCodeModels } from "./command-code-catalog.ts";
 import { runModelCatalogGeneration } from "./model-catalog-generation-policy.ts";
-import { replaceModelCatalogProvider } from "./model-catalog-provider-update.ts";
+import { replaceModelCatalogProvider } from "./model-catalog-compatibility.ts";
+import { perMillionTokenRate } from "./model-catalog-pricing.ts";
 import { parseOpenRouterCatalogCost, parseOpenRouterCatalogMetadata, type OpenRouterCatalogMetadata } from "./openrouter-catalog-metadata.ts";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -34,11 +34,6 @@ const packageRoot = join(__dirname, "..");
 const committedModelCatalogPath = join(packageRoot, "src", "models.generated.ts");
 // Limit publication to one existing provider while retaining the committed catalog's other sections.
 const modelCatalogProvider = process.env.PI_MODEL_CATALOG_PROVIDER;
-// Overridable so the drift checker (check:model-catalog) can generate into a scratch path
-// without touching the committed file it diffs against.
-const modelCatalogOutputPath = process.env.PI_MODEL_CATALOG_OUTPUT_PATH
-	? resolve(process.env.PI_MODEL_CATALOG_OUTPUT_PATH)
-	: committedModelCatalogPath;
 
 interface ModelsDevModel {
 	id: string;
@@ -657,20 +652,9 @@ function getBedrockBaseUrl(modelId: string): string {
 		: "https://bedrock-runtime.us-east-1.amazonaws.com";
 }
 
-function getOpenRouterApiKey(): string | undefined {
-	if (process.env.OPENROUTER_API_KEY) return process.env.OPENROUTER_API_KEY;
-	try {
-		const authFile = join(homedir(), ".pi", "agent", "auth.json");
-		const data = JSON.parse(readFileSync(authFile, "utf-8")) as Record<string, { key?: string }>;
-		if (data.openrouter?.key) return data.openrouter.key;
-	} catch {
-		// Ignore storage read failures
-	}
-	return undefined;
-}
-
-async function fetchModelCatalogResponse(url: string, headers?: Record<string, string>): Promise<Response> {
-	const response = await fetch(url, headers ? { headers } : undefined);
+// Published catalogs use the same public feed for everyone. Local provider credentials belong to requests only.
+async function fetchModelCatalogResponse(url: string): Promise<Response> {
+	const response = await fetch(url);
 	if (!response.ok) {
 		throw new Error(`Model catalog request failed (${response.status}): ${url}`);
 	}
@@ -683,15 +667,7 @@ async function fetchOpenRouterModels(): Promise<{
 }> {
 	try {
 		console.log("Fetching models from OpenRouter API...");
-		const apiKey = getOpenRouterApiKey();
-		const headers: Record<string, string> = {};
-		if (apiKey) {
-			headers.Authorization = `Bearer ${apiKey}`;
-		}
-		const response = await fetchModelCatalogResponse(
-			"https://openrouter.ai/api/v1/models?output_modalities=all",
-			headers,
-		);
+		const response = await fetchModelCatalogResponse("https://openrouter.ai/api/v1/models?output_modalities=all");
 		const data = await response.json() as { data: OpenRouterModel[] };
 
 		const models: Model<"openai-completions">[] = [];
@@ -721,7 +697,7 @@ async function fetchOpenRouterModels(): Promise<{
 				...(isDecisionModel ? { kind: "judge" as const } : {}),
 				reasoning: model.supported_parameters?.includes("reasoning") || false,
 				input,
-				cost: parseOpenRouterCatalogCost(model.pricing),
+				...parseOpenRouterCatalogCost(model.pricing, "text"),
 				contextWindow: model.context_length || 4096,
 				maxTokens: model.top_provider?.max_completion_tokens || 4096,
 			};
@@ -754,13 +730,9 @@ async function fetchAiGatewayModels(): Promise<Model<any>[]> {
 		const models: Model<any>[] = [];
 
 		const perMillionRate = (value: unknown): number => {
-			if (value == null) return 0;
-			if ((typeof value !== "number" && typeof value !== "string") || (typeof value === "string" && !value.trim())) {
-				throw new Error("Invalid Vercel AI Gateway price");
-			}
-			const scaled = Number(value) * 1_000_000;
-			if (!Number.isFinite(scaled) || scaled < 0) throw new Error("Invalid Vercel AI Gateway price");
-			return Number(scaled.toPrecision(15));
+			const rate = perMillionTokenRate(value, "Vercel AI Gateway") ?? 0;
+			if (rate < 0) throw new Error("Invalid Vercel AI Gateway price");
+			return rate;
 		};
 
 		const items = Array.isArray(data.data) ? (data.data as AiGatewayModel[]) : [];
@@ -1208,6 +1180,8 @@ function formatCatalogModelLine(model: Model<Api>): string {
 	if (model.compat) parts.push(`compat: ${JSON.stringify(model.compat)}`);
 	if (model.kind) parts.push(`kind: ${JSON.stringify(model.kind)}`);
 	if (model.upstream) parts.push(`upstream: ${JSON.stringify(model.upstream)}`);
+	if (model.catalogAliases?.length) parts.push("catalogAliases: " + JSON.stringify(model.catalogAliases));
+	if (model.catalogMinimumPlan) parts.push(`catalogMinimumPlan: ${JSON.stringify(model.catalogMinimumPlan)}`);
 	parts.push(`reasoning: ${model.reasoning}`);
 	if (model.defaultThinkingLevel) parts.push(`defaultThinkingLevel: ${JSON.stringify(model.defaultThinkingLevel)}`);
 	if (model.thinkingLevelMap) parts.push(`thinkingLevelMap: ${JSON.stringify(model.thinkingLevelMap)}`);
@@ -1235,6 +1209,7 @@ function formatCatalogModelLine(model: Model<Api>): string {
 		costParts.push(`tiers: ${JSON.stringify(model.cost.tiers)}`);
 	}
 	parts.push(`cost: { ${costParts.join(", ")} }`);
+	if (model.costDefaulted) parts.push("costDefaulted: true");
 	parts.push(`contextWindow: ${model.contextWindow}`);
 	if (model.autoCompactionTriggerTokens !== undefined) {
 		parts.push(`autoCompactionTriggerTokens: ${model.autoCompactionTriggerTokens}`);
@@ -2258,7 +2233,7 @@ async function generateModels() {
 	// Materialize TypeScript file in one join instead of repeated growing-prefix concatenations
 	const outputChunks: string[] = [
 		`// This file is auto-generated by scripts/generate-models.ts
-// Do not edit manually - run 'npm run generate-models' to update
+// Refresh from the repository root with node packages/ai/scripts/check-model-catalog.mjs --write
 
 import type { Api, Model } from "./types.ts";
 
@@ -2285,21 +2260,9 @@ export const MODELS: Readonly<Record<string, Readonly<Record<string, Model<Api>>
 	}
 
 	outputChunks.push(`};\n`);
-	let output = outputChunks.join("");
-
-	// Write file
+	const output = outputChunks.join("");
 	if (modelCatalogProvider) {
-		output = replaceModelCatalogProvider(
-			readFileSync(committedModelCatalogPath, "utf8"),
-			output,
-			modelCatalogProvider,
-		);
-	}
-	writeFileSync(modelCatalogOutputPath, output);
-	console.log(`Generated ${modelCatalogOutputPath}`);
-	if (modelCatalogProvider) {
-		console.log(`Refreshed ${modelCatalogProvider}: ${Object.keys(providers[modelCatalogProvider]).length} models; retained other providers`);
-		return;
+		return replaceModelCatalogProvider(readFileSync(committedModelCatalogPath, "utf8"), output, modelCatalogProvider);
 	}
 
 	// Print statistics
@@ -2314,14 +2277,12 @@ export const MODELS: Readonly<Record<string, Readonly<Record<string, Model<Api>>
 	for (const [provider, models] of Object.entries(providers)) {
 		console.log(`  ${provider}: ${Object.keys(models).length} models`);
 	}
+	return output;
 }
 
-// Hermetic by default: a plain build never fetches live pricing and never dirties the committed
-// catalog (a provider repricing between the release commit and a later build would otherwise
-// fail `git diff --exit-code` and abort the npm publish). Set PI_FETCH_MODELS=1 to explicitly
-// refresh from live data; the resulting diff is reviewed and committed like any other change.
 await runModelCatalogGeneration({
-	catalogPath: modelCatalogOutputPath,
+	catalogPath: committedModelCatalogPath,
+	outputPath: process.env.PI_MODEL_CATALOG_OUTPUT_PATH,
 	fetchRequested: process.env.PI_FETCH_MODELS,
 	generate: generateModels,
 });

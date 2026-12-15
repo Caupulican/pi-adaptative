@@ -1,85 +1,76 @@
 #!/usr/bin/env node
 
-import { writeFileSync } from "fs";
-import { dirname, join, resolve } from "path";
+import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import type { ImagesModel } from "../src/types.ts";
+import { isRecord } from "../src/utils/value-guards.ts";
 import { runModelCatalogGeneration } from "./model-catalog-generation-policy.ts";
+import { parseOpenRouterCatalogCost } from "./openrouter-catalog-metadata.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const packageRoot = join(__dirname, "..");
-// Overridable so the drift checker (check:model-catalog) can generate into a scratch path
-// without touching the committed file it diffs against.
-const imageModelCatalogOutputPath = process.env.PI_MODEL_CATALOG_OUTPUT_PATH
-	? resolve(process.env.PI_MODEL_CATALOG_OUTPUT_PATH)
-	: join(packageRoot, "src", "image-models.generated.ts");
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 
-interface OpenRouterModelRecord {
-	id: string;
-	name: string;
-	context_length?: number;
-	architecture?: {
-		input_modalities?: string[];
-		output_modalities?: string[];
-	};
-	pricing?: {
-		prompt?: string;
-		completion?: string;
-		input_cache_read?: string;
-		input_cache_write?: string;
-	};
-}
-
-async function fetchOpenRouterImageModels(): Promise<ImagesModel<"openrouter-images">[]> {
-	try {
-		console.log("Fetching image models from OpenRouter API...");
-		const response = await fetch(`${OPENROUTER_BASE_URL}/models?output_modalities=image`);
-		const data = (await response.json()) as { data?: OpenRouterModelRecord[] };
-		const models: ImagesModel<"openrouter-images">[] = [];
-
-		for (const model of data.data ?? []) {
-			const input = Array.from(
-				new Set(
-					(model.architecture?.input_modalities ?? [])
-						.filter((modality): modality is "text" | "image" => modality === "text" || modality === "image"),
-				),
-			);
-			const output = Array.from(
-				new Set(
-					(model.architecture?.output_modalities ?? []).filter(
-						(modality): modality is "text" | "image" => modality === "text" || modality === "image",
-					),
-				),
-			);
-
-			if (!output.includes("image")) continue;
-			if (input.length === 0) input.push("text");
-
-			models.push({
-				id: model.id,
-				name: model.name,
-				api: "openrouter-images",
-				provider: "openrouter",
-				baseUrl: OPENROUTER_BASE_URL,
-				input,
-				output,
-				cost: {
-					input: parseFloat(model.pricing?.prompt || "0") * 1_000_000,
-					output: parseFloat(model.pricing?.completion || "0") * 1_000_000,
-					cacheRead: parseFloat(model.pricing?.input_cache_read || "0") * 1_000_000,
-					cacheWrite: parseFloat(model.pricing?.input_cache_write || "0") * 1_000_000,
-				},
-			});
-		}
-
-		console.log(`Fetched ${models.length} image models from OpenRouter`);
-		return models;
-	} catch (error) {
-		console.error("Failed to fetch OpenRouter image models:", error);
-		return [];
+export async function fetchOpenRouterImageModels(): Promise<ImagesModel<"openrouter-images">[]> {
+	console.log("Fetching image models from OpenRouter API...");
+	const response = await fetch(`${OPENROUTER_BASE_URL}/models?output_modalities=image`);
+	if (!response.ok) throw new Error(`OpenRouter image catalog request failed (${response.status})`);
+	const data: unknown = await response.json();
+	if (!isRecord(data) || !Array.isArray(data.data) || data.data.length === 0) {
+		throw new Error("OpenRouter image catalog has no model list");
 	}
+	const models: ImagesModel<"openrouter-images">[] = [];
+	const ids = new Set<string>();
+
+	for (const model of data.data) {
+		if (
+			!isRecord(model) ||
+			typeof model.id !== "string" || !model.id.trim() || model.id !== model.id.trim() ||
+			typeof model.name !== "string" || !model.name.trim() ||
+			!isRecord(model.architecture) ||
+			!Array.isArray(model.architecture.input_modalities) ||
+			!model.architecture.input_modalities.every((value: unknown) => typeof value === "string") ||
+			!Array.isArray(model.architecture.output_modalities) ||
+			!model.architecture.output_modalities.every((value: unknown) => typeof value === "string")
+		) {
+			throw new Error("OpenRouter image catalog contains a malformed model");
+		}
+		if (ids.has(model.id)) throw new Error(`OpenRouter image catalog contains duplicate model ${model.id}`);
+		ids.add(model.id);
+		const input = Array.from(
+			new Set(
+				model.architecture.input_modalities.filter(
+					(modality): modality is "text" | "image" => modality === "text" || modality === "image",
+				),
+			),
+		);
+		const output = Array.from(
+			new Set(
+				model.architecture.output_modalities.filter(
+					(modality): modality is "text" | "image" => modality === "text" || modality === "image",
+				),
+			),
+		);
+
+		if (!output.includes("image")) continue;
+		if (input.length === 0) throw new Error(`OpenRouter image model ${model.id} has no supported input`);
+
+		models.push({
+			id: model.id,
+			name: model.name,
+			api: "openrouter-images",
+			provider: "openrouter",
+			baseUrl: OPENROUTER_BASE_URL,
+			input,
+			output,
+			...parseOpenRouterCatalogCost(model.pricing, "image"),
+		});
+	}
+
+	if (models.length === 0) throw new Error("OpenRouter image catalog contains no usable image models");
+	console.log(`Fetched ${models.length} image models from OpenRouter`);
+	return models;
 }
 
 function serializeStringArray(values: string[]): string {
@@ -87,7 +78,8 @@ function serializeStringArray(values: string[]): string {
 }
 
 function serializeCost(cost: ImagesModel<"openrouter-images">["cost"]): string {
-	return `{ input: ${cost.input}, output: ${cost.output}, cacheRead: ${cost.cacheRead}, cacheWrite: ${cost.cacheWrite} }`;
+	const tiers = cost.tiers?.length ? ", tiers: " + JSON.stringify(cost.tiers) : "";
+	return `{ input: ${cost.input}, output: ${cost.output}, cacheRead: ${cost.cacheRead}, cacheWrite: ${cost.cacheWrite}${tiers} }`;
 }
 
 function generateImageModelsFile(models: ImagesModel<"openrouter-images">[]): string {
@@ -105,7 +97,7 @@ function generateImageModelsFile(models: ImagesModel<"openrouter-images">[]): st
 			baseUrl: ${JSON.stringify(model.baseUrl)},
 			input: ${serializeStringArray(model.input)},
 			output: ${serializeStringArray(model.output)},
-			cost: ${serializeCost(model.cost)},
+			cost: ${serializeCost(model.cost)},${model.costDefaulted ? "\n\t\t\tcostDefaulted: true," : ""}
 		} satisfies ImagesModel<${JSON.stringify(model.api)}>`,
 				]),
 		),
@@ -121,7 +113,7 @@ function generateImageModelsFile(models: ImagesModel<"openrouter-images">[]): st
 		.join("\n");
 
 	return `// This file is auto-generated by scripts/generate-image-models.ts
-// Do not edit manually - run 'npm run generate-image-models' to update
+// Refresh from the repository root with node packages/ai/scripts/check-model-catalog.mjs --write
 
 import type { ImagesApi, ImagesModel } from "./types.ts";
 
@@ -131,17 +123,9 @@ ${providerEntries}
 `;
 }
 
-async function main(): Promise<void> {
-	const models = await fetchOpenRouterImageModels();
-	const output = generateImageModelsFile(models);
-	writeFileSync(imageModelCatalogOutputPath, output, "utf-8");
-	console.log(`Generated ${imageModelCatalogOutputPath}`);
-}
-
-// Same hermetic-by-default policy as generate-models.ts: a plain build never fetches live data
-// or dirties the committed catalog. Set PI_FETCH_MODELS=1 to explicitly refresh.
 await runModelCatalogGeneration({
-	catalogPath: imageModelCatalogOutputPath,
+	catalogPath: join(packageRoot, "src", "image-models.generated.ts"),
+	outputPath: process.env.PI_MODEL_CATALOG_OUTPUT_PATH,
 	fetchRequested: process.env.PI_FETCH_MODELS,
-	generate: main,
+	generate: async () => generateImageModelsFile(await fetchOpenRouterImageModels()),
 });

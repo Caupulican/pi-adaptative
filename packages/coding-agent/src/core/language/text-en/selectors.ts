@@ -136,6 +136,7 @@ export const SELECTORS = {
 		effortDetail: (level: string | undefined, lower: string, higher: string) =>
 			`  Effort: ${level}  ${lower} / ${higher}`,
 		modelName: (name: string) => `  Model Name: ${name}`,
+		catalogPlan: (plan: string) => `catalog plan · ${plan}`,
 		emptyMatching: "  No matching models",
 		emptyFavorites: (key: string, allScope: string) => `  No pinned models. ${key} pin/unpin a model in ${allScope}.`,
 		emptySubscriptions: "  No subscription or OAuth account is logged in. Use /login.",

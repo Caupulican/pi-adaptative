@@ -1,5 +1,6 @@
 import type { Model, ThinkingLevel, ThinkingLevelMap } from "../src/types.ts";
 import { isRecord } from "../src/utils/value-guards.ts";
+import { perMillionTokenRate } from "./model-catalog-pricing.ts";
 
 // OpenRouter's wire effort vocabulary; "off" is represented by "none", and
 // "ultra" is a harness orchestration level rather than a provider effort.
@@ -12,14 +13,40 @@ export interface OpenRouterCatalogMetadata {
 	defaultThinkingLevel?: ThinkingLevel;
 }
 
-/** Negative router rates mean unavailable local pricing; positive reported usage.cost remains authoritative. */
-export function parseOpenRouterCatalogCost(value: unknown): Model<"openai-completions">["cost"] {
+function readRate(pricing: Record<string, unknown>, field: string): number | undefined {
+	return perMillionTokenRate(pricing[field], "OpenRouter " + field);
+}
+
+/** Preserve known zero prices. Missing base rates, unavailable rates and unrepresentable image fees are estimates. */
+export function parseOpenRouterCatalogCost(
+	value: unknown,
+	kind: "text" | "image",
+): Pick<Model<"openai-completions">, "cost" | "costDefaulted"> {
 	if (value != null && !isRecord(value)) throw new Error("Invalid OpenRouter price object");
 	const pricing = isRecord(value) ? value : {};
-	const cost = parseOpenRouterRates(pricing);
-	if (pricing.overrides == null) return cost;
-	if (!Array.isArray(pricing.overrides)) throw new Error("Invalid OpenRouter price overrides");
-	const overrides = pricing.overrides.flatMap((override: unknown) => {
+	let incomplete = false;
+	const tokenRates = (record: Record<string, unknown>) => {
+		const rate = (key: string, optional = false): number => {
+			const amount = readRate(record, key);
+			if (amount === undefined ? !optional : amount < 0) incomplete = true;
+			return Math.max(0, amount ?? 0);
+		};
+		if (kind === "image") {
+			for (const key of ["image", "image_output", "image_token"]) {
+				if (readRate(record, key)) incomplete = true;
+			}
+		}
+		return {
+			input: rate("prompt"),
+			output: rate("completion"),
+			cacheRead: rate("input_cache_read", true),
+			cacheWrite: rate("input_cache_write", true),
+		};
+	};
+	const cost = tokenRates(pricing);
+	const overridesValue = pricing.overrides ?? [];
+	if (!Array.isArray(overridesValue)) throw new Error("Invalid OpenRouter price overrides");
+	const overrides = overridesValue.flatMap((override: unknown) => {
 		if (!isRecord(override)) throw new Error("Invalid OpenRouter price override");
 		// Time-dependent discounts cannot be represented as context-window tiers.
 		if (
@@ -41,25 +68,12 @@ export function parseOpenRouterCatalogCost(value: unknown): Model<"openai-comple
 		for (const override of overrides) {
 			if (override.threshold <= threshold) effective = { ...effective, ...override.pricing };
 		}
-		return { inputTokensAbove: threshold, ...parseOpenRouterRates(effective) };
+		return { inputTokensAbove: threshold, ...tokenRates(effective) };
 	});
-	return { ...cost, ...(tiers.length > 0 ? { tiers } : {}) };
-}
-
-function parseOpenRouterRates(pricing: Record<string, unknown>): Omit<Model<"openai-completions">["cost"], "tiers"> {
-	const rate = (field: string): number => {
-		const raw = pricing[field];
-		if (raw == null) return 0;
-		if ((typeof raw !== "number" && typeof raw !== "string") || (typeof raw === "string" && !raw.trim())) {
-			throw new Error(`Invalid OpenRouter ${field} price`);
-		}
-		const price = Number(raw);
-		const scaled = price * 1_000_000;
-		if (!Number.isFinite(price) || !Number.isFinite(scaled)) throw new Error(`Invalid OpenRouter ${field} price`);
-		// Zero is the existing unavailable-price fallback, not a claim of free routing.
-		return Math.max(0, Number(scaled.toPrecision(15)));
+	return {
+		cost: { ...cost, ...(tiers.length > 0 ? { tiers } : {}) },
+		...(incomplete ? { costDefaulted: true } : {}),
 	};
-	return { input: rate("prompt"), output: rate("completion"), cacheRead: rate("input_cache_read"), cacheWrite: rate("input_cache_write") };
 }
 
 export function parseOpenRouterCatalogMetadata(value: unknown): OpenRouterCatalogMetadata {

@@ -12,6 +12,7 @@ import {
 	readBoundedResponseText,
 	requestBoundedAccountJson,
 } from "./account-request.ts";
+import { matchKnownPlan, normalizePlanKey } from "./command-code-plans.ts";
 import { COMMAND_CODE_BASE_URL, COMMAND_CODE_CLIENT_VERSION } from "./command-code-request.ts";
 
 export const DEFAULT_COMMAND_CODE_ACCOUNT_BASE_URL = COMMAND_CODE_BASE_URL;
@@ -114,40 +115,8 @@ export interface CommandCodeAccountUsage {
 	usageSummary?: CommandCodeUsageSummary;
 	planId?: string;
 	plan?: string;
-	/** Known monthly included credit cap (USD) for `planId` from Command Code 1.89.0's plan table, when recognized. */
+	/** Historical base allowance estimate in USD for an exact recognized plan ID. Model-specific promotions can differ. */
 	planMonthlyCredits?: number;
-}
-
-interface PlanSpec {
-	readonly key: string;
-	readonly label: string;
-	readonly monthlyCredits: number;
-}
-
-const KNOWN_PLAN_SPECS: readonly PlanSpec[] = [
-	{ key: "teams_pro", label: "Teams Pro", monthlyCredits: 40 },
-	{ key: "provider", label: "Provider", monthlyCredits: 15 },
-	{ key: "pro_v1", label: "Pro v1", monthlyCredits: 80 },
-	{ key: "go_v1", label: "Go v1", monthlyCredits: 10 },
-	{ key: "ultra", label: "Ultra", monthlyCredits: 300 },
-	{ key: "goat", label: "Goat", monthlyCredits: 70 },
-	{ key: "max", label: "Max", monthlyCredits: 150 },
-	{ key: "pro", label: "Pro", monthlyCredits: 30 },
-	{ key: "go", label: "Go", monthlyCredits: 10 },
-];
-
-function normalizePlanKey(planId: string): string {
-	return planId
-		.trim()
-		.toLowerCase()
-		.replace(/^individual[-_]+/, "")
-		.replace(/[-\s]+/g, "_");
-}
-
-function matchKnownPlan(planId: string | undefined): PlanSpec | undefined {
-	if (!planId?.trim()) return undefined;
-	const key = normalizePlanKey(planId);
-	return KNOWN_PLAN_SPECS.find((spec) => key === spec.key || key.startsWith(`${spec.key}_`));
 }
 
 export function formatCommandCodePlanLabel(planId: string): string {

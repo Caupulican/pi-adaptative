@@ -9,7 +9,8 @@ import { modelIdentityKey } from "../../../core/models/model-identity.ts";
 import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
-import { modelOrder } from "../../../presentation/model-catalog.ts";
+import { catalogSearchTerms, modelOrder } from "../../../presentation/model-catalog.ts";
+import { authStatusDetail } from "../../../presentation/oauth-status.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -315,6 +316,8 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		)
 			info = { category: "local", badge: text.badgeLocal, label };
 		else info = { category: "api", badge: apiBadge(status), label };
+		const detail = authStatusDetail(status)?.text;
+		if (detail) info.badge += " · " + detail;
 		this.providerAuth.set(cacheKey, info);
 		return info;
 	}
@@ -395,7 +398,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		const auth = this.authInfo(item);
 		const accountWords =
 			auth.category === "subscription" ? interfaceText().selectors.modelSearch.subscriptionAccount : auth.category;
-		row.searchText = `${id} ${provider} ${provider}/${id} ${displayName ?? ""} ${variants?.map((model) => model.id).join(" ") ?? ""} ${auth.label} ${auth.badge} ${accountWords}`;
+		row.searchText = `${id} ${provider} ${provider}/${id} ${displayName ?? ""} ${variants?.map((model) => model.id).join(" ") ?? ""} ${auth.label} ${auth.badge} ${accountWords} ${catalogSearchTerms(item.model)}`;
 		return row.searchText;
 	}
 
@@ -563,7 +566,8 @@ export class ModelSelectorComponent extends SearchableListSurface {
 								keyHint("app.models.effortHigher", text.higherHint),
 							)
 						: text.modelName(selected.item.model.name);
-			this.appendDetail(detail);
+			const plan = selected.kind === "model" ? selected.item.model.catalogMinimumPlan : undefined;
+			this.appendDetail(plan ? `${detail} · ${text.catalogPlan(plan)}` : detail);
 		}
 	}
 

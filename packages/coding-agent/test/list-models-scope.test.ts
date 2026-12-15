@@ -64,6 +64,30 @@ async function captureListModelsOutput(
 	return lines.join("\n");
 }
 
+it("shows published plan hints only when the filtered catalog supplies one", async () => {
+	const models = ["command-code", "fixture"].map(
+		(provider) =>
+			({
+				provider,
+				id: "sample",
+				contextWindow: 32000,
+				maxTokens: 1024,
+				input: ["text"],
+				...(provider === "command-code" ? { catalogMinimumPlan: "GOAT", catalogAliases: ["older/vendor-id"] } : {}),
+			}) as Model<Api>,
+	);
+	const registry = { getAvailable: () => models, getError: () => undefined };
+	const mixed = await captureListModelsOutput(registry);
+	expect(mixed).toContain("catalog-plan");
+	expect(mixed).toMatch(/command-code\s+sample.*GOAT/);
+	expect(mixed).toMatch(/fixture\s+sample.*-$/m);
+	expect(await captureListModelsOutput(registry, "fixture")).not.toContain("catalog-plan");
+	const alias = await captureListModelsOutput(registry, "older/vendor-id");
+	expect(alias).toMatch(/command-code\s+sample.*GOAT/);
+	expect(alias).not.toContain("older/vendor-id");
+	expect(alias).not.toContain("fixture");
+});
+
 it.each([undefined, "gpt"])(
 	"lists versions newest first across providers without mutating the catalog (query %s)",
 	async (query) => {

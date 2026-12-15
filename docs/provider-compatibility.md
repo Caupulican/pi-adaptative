@@ -13,6 +13,24 @@ The OAuth registry and the packaged version sources are separate:
 See the [login registry](../packages/ai/src/utils/oauth/index.ts) for the adapters and
 [provider guide](../packages/coding-agent/docs/providers.md#subscriptions) for checking local sign-in state.
 
+## Public catalog and sign-in review, December 15, 2026
+
+Pi uses a shared local status projection for Anthropic, Google Antigravity, GitHub Copilot,
+OpenAI Codex, xAI, Kimi Code, OpenRouter and Command Code. The provider adapter still owns
+account discovery. In particular, Antigravity supplies a signed-in account's model list.
+
+Static review of the Command Code 1.96.1 catalog reader confirmed that aliases identify
+canonical rows and that the picker filters hidden rows. At review time the
+[client catalog](https://api.commandcode.ai/provider/v1/models?view=client) had 136 entries.
+Its 115 visible IDs matched the [public API list](https://api.commandcode.ai/provider/v1/models).
+Six aliases identified four of those rows. The public client labels describe plans. Actual
+eligibility depends on the [provider's API access rules](https://commandcode.ai/docs/provider)
+and the account. Pi keeps one picker entry per visible priced model.
+
+This review covers public model data and local state handling only. The packaged request
+identities remain at their separately reviewed versions. No live sign-in or account access
+is established by a catalog comparison.
+
 ## Historical review snapshots (November 30 and December 6)
 
 | Client | Version | SHA-256 |

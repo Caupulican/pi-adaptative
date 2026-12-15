@@ -41,8 +41,8 @@ export function resolveModelCost(
 	};
 }
 
-export function calculateCost<TApi extends Api>(
-	model: Model<TApi>,
+export function calculateCost(
+	model: Pick<Model<Api>, "cost" | "longContextPricing">,
 	usage: Usage,
 	options: { providerSuppliedTotal?: boolean } = {},
 ): Usage["cost"] {
