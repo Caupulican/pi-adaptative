@@ -1,15 +1,16 @@
 ---
 name: explain-and-recall
-description: "Methods for understanding and explaining code and history: trace how a subsystem works, find why code has its shape from blame, history and issue trails with graded confidence, teach a topic in small steps, and rebuild recent working context from session transcripts, memory and git into a short status brief. Use for 'how does X work', 'why was this built this way', 'where should this live', 'teach me', 'catch me up', 'where did I leave off', 'what was I working on', or a read-only investigation."
+description: "Trace and explain a code path, investigate the history behind a design, teach a technical topic, or reconstruct working context from relevant records."
+triggers: ["explain this code", "trace the call path", "why was this changed", "walk me through this code", "explique este código", "como funciona este código"]
 ---
 
 # Explain And Recall
 
 ## How to use the skill
 
-Load this skill for a read-only question. Pick the method that fits: how, why, teach or recall. The output is an answer with evidence. Do not change code in these tasks.
+Pick the method that fits the request. Investigation is read-only when that is the requested scope. Follow the owner's instructions when explanation is part of implementation.
 
-Freedom Dial: Medium Freedom. Write the answer in the standing explanation style (skill `ste100-writing`).
+Use the requested or configured explanation style.
 
 ## North Star
 
@@ -38,7 +39,7 @@ Give the shortest answer that lets the reader act or decide, with each claim tie
 1. Decide what the reader must be able to do after the answer, from the question and the conversation.
 2. Start with a plain definition. Then tie it to the case in front of you.
 3. Give the smallest complete answer first. Add depth when the reader asks.
-4. For a flow with three or more parts, draw a series of diagrams. Each one adds one part. Use the skill `explain-diagram` for the drawing.
+4. Add a diagram when it helps the reader understand the flow or when requested. Use `explain-diagram` when appropriate.
 
 ### Recall: rebuild working context
 

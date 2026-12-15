@@ -22,6 +22,11 @@ export function* botTurnEvidence(branch: readonly SessionEntry[], since?: number
 			continue;
 		}
 		const origin = entryTurnOrigin(entry);
+		// A legacy or otherwise unstamped user input cannot prove whose answer follows it.
+		if (!origin && entry.type === "message" && entry.message.role === "user") {
+			assistant = undefined;
+			continue;
+		}
 		if (!origin || !isOutsideInputKind(origin.k)) continue;
 		yield { origin, entryId: entry.id, assistant };
 		assistant = undefined;

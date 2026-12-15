@@ -12,6 +12,7 @@ import type { NestedCallAdmission } from "../tools/nested-tool-call.ts";
 import { type TurnAuthority, turnAuthorityCovers } from "../turn-origin.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
 import { type RoutineAwayHostFacts, routineAwayReadiness } from "./routine-away-readiness.ts";
+import { routineTeamTaskRecipient } from "./routine-bot-recipient.ts";
 import { routinePromptDelivered } from "./routine-bot-reference.ts";
 import {
 	nextRoutineAt,
@@ -60,6 +61,12 @@ export interface RoutineBotBinding {
 	guard(): void;
 }
 
+export interface RoutineTeamBinding {
+	readonly target: { readonly kind: "team"; readonly teamId: string; readonly teamIncarnationId: string };
+	readonly projectCwd: string;
+	guard(): void;
+}
+
 interface RoutineSessionDeps extends WatchCheckAdmitter {
 	readonly store: RoutineStorePort;
 	readonly scheduler: RoutineSchedulerController;
@@ -67,7 +74,8 @@ interface RoutineSessionDeps extends WatchCheckAdmitter {
 	readonly parentSessionId: string;
 	/** Resolve owner-named bot against this host's current project and recheck at persistence. */
 	resolveNamedBot?(name: string): RoutineBotBinding;
-	namedBotFromSources?(sources: readonly string[]): string | undefined;
+	resolveNamedTeam?(name: string): RoutineTeamBinding;
+	namedRecipientFromSources?(sources: readonly string[]): { kind: "bot" | "team"; name: string } | undefined;
 	servesProject?(cwd: string): boolean;
 	canUseOrigin?(origin: WorkerReceiptOrigin): boolean;
 	capture(request: WorkerDelegationRequest, signal?: AbortSignal): Promise<WorkerSavedIntent>;
@@ -170,7 +178,10 @@ function summary(
 ): RoutineToolSummary {
 	const delivery = routine.target.kind === "bot" ? store.botScheduleStatus(routine) : undefined;
 	const nowMs = host.now;
-	const unschedulable = routineZoneUnsupported(routine.schedule);
+	const unschedulable =
+		routine.target.kind === "team" && (!routine.teamProjectCwd || !routine.target.teamIncarnationId)
+			? "This legacy team schedule needs an owner-approved update in its project before it can run."
+			: routineZoneUnsupported(routine.schedule);
 	const nextRunAt =
 		unschedulable === undefined && !routine.conditionMet
 			? nextRoutineAt(routine.schedule, routine.cursor)
@@ -187,9 +198,10 @@ function summary(
 				)?.opensAt;
 	return {
 		routineId: routine.routineId,
-		mode: delivery ? "bot" : routineMode(routine.schedule),
+		mode: delivery ? "bot" : routine.target.kind === "team" ? "team" : routineMode(routine.schedule),
 		...(delivery?.turn ? { botTurn: delivery.turn } : {}),
 		...(routine.target.kind === "bot" ? { targetBot: routine.target.agentId } : {}),
+		...(routine.target.kind === "team" ? { targetTeam: routine.target.teamId } : {}),
 		revision: routine.revision,
 		unattended: routineAwayReadiness(routine, delivery ? { ...host, bot: delivery.bot } : host),
 		enabled: routine.enabled,
@@ -380,7 +392,10 @@ export class RoutineSessionController implements RoutineToolPort {
 		// Pausing only narrows standing work, so any turn may do it; resuming restarts it and needs the owner's request.
 		const routine = this.require(routineId, expectedRevision);
 		const schedule = routineScheduleInputOf(routine.schedule);
+		if (enabled && routine.target.kind === "team" && (!routine.teamProjectCwd || !routine.target.teamIncarnationId))
+			throw new Error("Update this legacy team schedule in its project before resuming it.");
 		const bot = enabled ? this.bindStoredBot(routine) : undefined;
+		const team = enabled ? this.bindStoredTeam(routine) : undefined;
 		const authority = enabled
 			? await this.authorizeToolAction(
 					"resume",
@@ -388,20 +403,23 @@ export class RoutineSessionController implements RoutineToolPort {
 					routine,
 					signal,
 					routine.target.kind === "bot" ? routine.target.agentId : undefined,
+					routine.target.kind === "team" ? routine.target.teamId : undefined,
 				)
 			: undefined;
+		const { requestGuard: ownerGuard, ...admission } = authority ?? {};
 		const saved = this.deps.store.upsertRoutine({
 			routineId,
 			expectedRevision,
 			target: routine.target,
 			prompt: routine.prompt,
 			schedule,
-			...(authority?.requestGuard ? authority : {}),
-			...(bot
+			...admission,
+			...(ownerGuard || bot || team
 				? {
 						requestGuard: () => {
-							authority?.requestGuard?.();
-							bot.guard();
+							ownerGuard?.();
+							bot?.guard();
+							team?.guard();
 						},
 					}
 				: {}),
@@ -409,6 +427,8 @@ export class RoutineSessionController implements RoutineToolPort {
 			executionSnapshot: routine.executionSnapshot,
 			receiptOrigin: routine.receiptOrigin,
 			...(routine.botProjectCwd ? { botProjectCwd: routine.botProjectCwd } : {}),
+			...(routine.teamProjectCwd ? { teamProjectCwd: routine.teamProjectCwd } : {}),
+			...(routine.target.kind === "team" ? { teamAuthorSessionId: this.deps.parentSessionId } : {}),
 			nowMs: this.deps.now(),
 		});
 		harnessLog.info("routines", enabled ? "a routine was resumed" : "a routine was paused", () => ({
@@ -430,6 +450,8 @@ export class RoutineSessionController implements RoutineToolPort {
 		this.check(signal);
 		// A watch starts no run: when its condition becomes true it wakes whoever armed it, so there is nothing for a worker to run.
 		const routine = this.require(routineId, expectedRevision);
+		if (routine.target.kind === "team" && (!routine.teamProjectCwd || !routine.target.teamIncarnationId))
+			throw new Error("Update this legacy team schedule in its project before running it.");
 		if (isWatchSchedule(routine.schedule))
 			throw new Error(
 				"A watch has no run to start: it wakes the agent that armed it when its condition becomes true. Delete it to stop waiting, or arm another.",
@@ -440,9 +462,11 @@ export class RoutineSessionController implements RoutineToolPort {
 			routine,
 			signal,
 			routine.target.kind === "bot" ? routine.target.agentId : undefined,
+			routine.target.kind === "team" ? routine.target.teamId : undefined,
 		);
 		authority.requestGuard?.();
 		this.bindStoredBot(routine)?.guard();
+		this.bindStoredTeam(routine)?.guard();
 		const commandId = strictCanonicalDigest({
 			parentSessionId: this.deps.parentSessionId,
 			invocation: this.deps.invocationKey(invocationId),
@@ -495,7 +519,14 @@ export class RoutineSessionController implements RoutineToolPort {
 			const prior =
 				call?.action === "update" ? this.require(routineId as string, expectedRevision as number) : undefined;
 			const input = parseRoutineToolInput(call as unknown as Parameters<typeof parseRoutineToolInput>[0]);
-			const normalized = authoredMode(input, prior, call?.action === "create");
+			const sources = this.deps.ownerTurnSources();
+			const named = this.deps.namedRecipientFromSources?.(sources);
+			const normalized = authoredMode(
+				input,
+				prior,
+				call?.action === "create",
+				!!named || prior?.target.kind === "bot" || prior?.target.kind === "team",
+			);
 			return {
 				tool: ROUTINE_TOOL_NAME,
 				targetRunsWorkers: routineRunsWorkers(normalized.schedule),
@@ -523,8 +554,29 @@ export class RoutineSessionController implements RoutineToolPort {
 		return this.deps.resolveNamedBot(name);
 	}
 
+	bindNamedTeam(name: string): RoutineTeamBinding {
+		if (!this.deps.resolveNamedTeam) throw new Error("Named team schedules are unavailable.");
+		return this.deps.resolveNamedTeam(name);
+	}
+
 	private bindStoredBot(routine: RoutineDefinitionView | undefined): RoutineBotBinding | undefined {
 		return routine?.target.kind === "bot" ? this.bindNamedBot(`@${routine.target.agentId}`) : undefined;
+	}
+
+	private bindStoredTeam(routine: RoutineDefinitionView | undefined): RoutineTeamBinding | undefined {
+		if (routine?.target.kind !== "team") return undefined;
+		const team = this.bindNamedTeam(`@${routine.target.teamId}`);
+		if (routine.target.teamIncarnationId && team.target.teamIncarnationId !== routine.target.teamIncarnationId)
+			throw new Error("The saved team was replaced; create a new schedule for its current generation.");
+		return team;
+	}
+
+	private assertTeamTask(prompt: string, team: RoutineTeamBinding): void {
+		const recipient = routineTeamTaskRecipient(prompt);
+		if (recipient && this.bindNamedTeam(recipient).target.teamId === team.target.teamId)
+			throw new Error(
+				"The task repeats its own team assignment. Use the owner's exact task words without that assignment.",
+			);
 	}
 
 	/**
@@ -535,17 +587,25 @@ export class RoutineSessionController implements RoutineToolPort {
 	 * Widening its authority is a later routine tool update, never intake.
 	 */
 	async createFromIntake(
-		spec: { readonly prompt: string; readonly schedule: RoutineScheduleInput; readonly bot?: RoutineBotBinding },
+		spec: {
+			readonly prompt: string;
+			readonly schedule: RoutineScheduleInput;
+			readonly bot?: RoutineBotBinding;
+			readonly team?: RoutineTeamBinding;
+		},
 		origin: RoutineIntakeOrigin,
 		guard: () => void,
 		signal?: AbortSignal,
 	): Promise<RoutineIntakeCreation> {
 		this.check(signal);
 		let saved: RoutineSave;
-		const { bot } = spec;
+		const { bot, team } = spec;
+		if (bot && team) throw new Error("A routine cannot target both a bot and a team.");
 		try {
+			if (team && spec.schedule.kind !== "interval") throw new Error("Team schedules support intervals only.");
+			if (team) this.assertTeamTask(spec.prompt, team);
 			saved =
-				bot || isSessionPromptSchedule(spec.schedule)
+				bot || team || isSessionPromptSchedule(spec.schedule)
 					? { watchOrigin: this.deps.captureOrigin() }
 					: {
 							intent: await this.deps.capture(
@@ -577,8 +637,10 @@ export class RoutineSessionController implements RoutineToolPort {
 					requestGuard: () => {
 						guard();
 						bot?.guard();
+						team?.guard();
 					},
 					...(bot ? { bot } : {}),
+					...(team ? { team } : {}),
 				},
 			);
 			return { created };
@@ -598,21 +660,50 @@ export class RoutineSessionController implements RoutineToolPort {
 		this.check(signal);
 		// Read before admission waits: the sources in this call's context, never words the owner sends meanwhile.
 		const prior = expectedRevision === undefined ? undefined : this.require(input.routineId, expectedRevision);
-		const named =
-			toolCallId === undefined ? undefined : this.deps.namedBotFromSources?.(this.deps.ownerTurnSources());
+		const sources = this.deps.ownerTurnSources();
+		const named = toolCallId === undefined ? undefined : this.deps.namedRecipientFromSources?.(sources);
 		const priorBot = prior?.target.kind === "bot" ? prior.target.agentId : undefined;
-		const bot = named ? this.bindNamedBot(named) : this.bindStoredBot(prior);
+		const priorTeam = prior?.target.kind === "team" ? prior.target.teamId : undefined;
+		const bot = named?.kind === "bot" ? this.bindNamedBot(named.name) : named ? undefined : this.bindStoredBot(prior);
+		const team =
+			named?.kind === "team" ? this.bindNamedTeam(named.name) : named ? undefined : this.bindStoredTeam(prior);
 		if (prior && !priorBot && bot) throw new Error("An existing routine cannot be retargeted to a named bot.");
 		if (priorBot && bot?.agentId !== priorBot) throw new Error("A routine cannot change its named bot.");
+		if (prior && !priorTeam && team) throw new Error("An existing routine cannot be retargeted to a named team.");
+		if (priorTeam && team?.target.teamId !== priorTeam) throw new Error("A routine cannot change its named team.");
+		if (
+			team &&
+			prior?.target.kind === "team" &&
+			prior.target.teamIncarnationId &&
+			team.target.teamIncarnationId !== prior.target.teamIncarnationId
+		)
+			throw new Error("The saved team was replaced; create a new schedule for its current generation.");
 		if (bot && input.schedule.kind !== "interval" && input.schedule.kind !== "calendar")
 			throw new Error("Named bot schedules require a recurring clock.");
-		if (bot && (input.profileId || input.knowledge?.length))
-			throw new Error("A named bot schedule cannot specify worker options.");
-		input = authoredMode(input, prior, toolCallId !== undefined && expectedRevision === undefined, !!bot);
+		if (team && input.schedule.kind !== "interval")
+			throw new Error("Team schedules support intervals only; daily windows cannot be enforced.");
+		if (team && input.schedule.kind === "interval" && input.schedule.wakeSession === true)
+			throw new Error("A team schedule cannot be a session prompt.");
+		if (team) this.assertTeamTask(input.prompt, team);
+		if (
+			((bot || team) && (input.profileId || input.knowledge?.length)) ||
+			(team &&
+				input.schedule.kind === "interval" &&
+				(input.schedule.readyBy || input.schedule.readyLeadMs !== undefined))
+		)
+			throw new Error("A named recipient schedule cannot specify worker options.");
+		input = authoredMode(input, prior, toolCallId !== undefined && expectedRevision === undefined, !!bot || !!team);
 		const authority =
 			toolCallId === undefined
 				? undefined
-				: await this.authorizeToolAction(prior ? "update" : "create", input, prior, signal, named ?? bot?.agentId);
+				: await this.authorizeToolAction(
+						prior ? "update" : "create",
+						input,
+						prior,
+						signal,
+						named?.kind === "bot" ? named.name : bot?.agentId,
+						named?.kind === "team" ? named.name : team?.target.teamId,
+					);
 		// An update of a worker's watch is admitted under the scope the worker armed it with, which the store keeps.
 		const worker = prior && routineWorkerAuthority(prior);
 		let check: NestedCallAdmission | undefined;
@@ -638,7 +729,7 @@ export class RoutineSessionController implements RoutineToolPort {
 		try {
 			// Watches and session prompts save only their parent position; worker routines save their worker authority.
 			const saved: RoutineSave =
-				!bot && routineRunsWorkers(input.schedule)
+				!bot && !team && routineRunsWorkers(input.schedule)
 					? { intent: await this.captureIntent(input, prior, signal) }
 					: { watchOrigin: this.deps.captureOrigin() };
 			this.check(signal);
@@ -655,6 +746,15 @@ export class RoutineSessionController implements RoutineToolPort {
 							requestGuard: () => {
 								authority?.requestGuard?.();
 								bot.guard();
+							},
+						}
+					: {}),
+				...(team
+					? {
+							team,
+							requestGuard: () => {
+								authority?.requestGuard?.();
+								team.guard();
 							},
 						}
 					: {}),
@@ -721,6 +821,7 @@ export class RoutineSessionController implements RoutineToolPort {
 			readonly worker?: WorkerWatchAuthority;
 			readonly intakeOrigin?: RoutineIntakeOrigin;
 			readonly bot?: { readonly agentId: string; readonly projectCwd: string };
+			readonly team?: RoutineTeamBinding;
 			readonly requestGuard?: () => void;
 		},
 	): RoutineToolView {
@@ -731,10 +832,14 @@ export class RoutineSessionController implements RoutineToolPort {
 		const saved = this.deps.store.upsertRoutine({
 			routineId: input.routineId,
 			prompt: input.prompt,
-			target: extras.bot
-				? { kind: "bot", agentId: extras.bot.agentId }
-				: { kind: "session", parentSessionId: this.deps.parentSessionId },
+			target: extras.team
+				? extras.team.target
+				: extras.bot
+					? { kind: "bot", agentId: extras.bot.agentId }
+					: { kind: "session", parentSessionId: this.deps.parentSessionId },
 			...(extras.bot ? { botProjectCwd: extras.bot.projectCwd } : {}),
+			...(extras.team ? { teamProjectCwd: extras.team.projectCwd } : {}),
+			...(extras.team ? { teamAuthorSessionId: this.deps.parentSessionId } : {}),
 			// A calendar rule without a zone keeps the routine's saved zone, or follows the authoring session's wall clock.
 			// A watch condition is admitted by the session before it is saved, so only what it may watch is stored.
 			schedule:
@@ -760,7 +865,9 @@ export class RoutineSessionController implements RoutineToolPort {
 							...(input.profileId === undefined ? {} : { profileId: input.profileId }),
 						},
 					}
-				: { receiptOrigin: save.watchOrigin }),
+				: extras.team
+					? {}
+					: { receiptOrigin: save.watchOrigin }),
 			...(extras.expectedRevision === undefined
 				? { createOnly: true }
 				: { expectedRevision: extras.expectedRevision }),
@@ -795,9 +902,10 @@ export class RoutineSessionController implements RoutineToolPort {
 		prior: RoutineDefinitionView | undefined,
 		signal?: AbortSignal,
 		targetBot?: string,
+		targetTeam?: string,
 	): Promise<{ toolAnsweredSources: readonly string[]; requestGuard?: () => void; armedBy?: RoutineArmAuthority }> {
 		const sources = this.requireOwnerTurn();
-		if (!targetBot && !isSessionPromptSchedule(schedule)) {
+		if (!targetBot && !targetTeam && !isSessionPromptSchedule(schedule)) {
 			const watch = !prior && isWatchSchedule(schedule);
 			return {
 				toolAnsweredSources: sources,
@@ -810,6 +918,7 @@ export class RoutineSessionController implements RoutineToolPort {
 				action,
 				routineId,
 				...(targetBot ? { targetBot } : {}),
+				...(targetTeam ? { targetTeam } : {}),
 				prompt,
 				schedule,
 				...(prior
@@ -818,6 +927,7 @@ export class RoutineSessionController implements RoutineToolPort {
 								prompt: prior.prompt,
 								schedule: routineScheduleInputOf(prior.schedule),
 								...(prior.target.kind === "bot" ? { targetBot: prior.target.agentId } : {}),
+								...(prior.target.kind === "team" ? { targetTeam: prior.target.teamId } : {}),
 								revision: prior.revision,
 								enabled: prior.enabled,
 							},
@@ -841,8 +951,11 @@ export class RoutineSessionController implements RoutineToolPort {
 							routine.prompt === prompt &&
 							(routine.target.kind === "session"
 								? routine.target.parentSessionId === this.deps.parentSessionId
-								: routine.target.kind === "bot" &&
-									routine.receiptOrigin?.sessionId === this.deps.parentSessionId),
+								: routine.target.kind === "bot"
+									? routine.receiptOrigin?.sessionId === this.deps.parentSessionId
+									: routine.target.kind === "team" &&
+										!!routine.teamProjectCwd &&
+										this.deps.servesProject?.(routine.teamProjectCwd) === true),
 					)
 			)
 				throw new Error("This owner request already created a routine through automatic intake.");
@@ -859,7 +972,7 @@ export class RoutineSessionController implements RoutineToolPort {
 		return {
 			toolAnsweredSources: [sourceId],
 			requestGuard,
-			...(!prior ? { armedBy: { kind: "owner" as const, sourceIds: [sourceId] } } : {}),
+			...(!prior && !targetBot && !targetTeam ? { armedBy: { kind: "owner" as const, sourceIds: [sourceId] } } : {}),
 		};
 	}
 
@@ -882,7 +995,9 @@ export class RoutineSessionController implements RoutineToolPort {
 				routine.receiptOrigin?.sessionId === this.deps.parentSessionId &&
 				(this.deps.canUseOrigin?.(routine.receiptOrigin) ?? true) &&
 				!!routine.botProjectCwd &&
-				this.deps.servesProject?.(routine.botProjectCwd) === true)
+				this.deps.servesProject?.(routine.botProjectCwd) === true) ||
+			(routine.target.kind === "team" &&
+				(!routine.teamProjectCwd || this.deps.servesProject?.(routine.teamProjectCwd) === true))
 		);
 	}
 

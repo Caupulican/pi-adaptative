@@ -4,6 +4,24 @@ Bots have persistent identities and model settings. Each new group conversation 
 history and memory. Direct conversations keep their existing history, including any group turns
 recorded before the isolation change.
 
+## Design your first team
+
+> Build my first AI team to draft support replies. I have two hours a week to review its work.
+
+Pi can use the bundled [team design workflow](../src/bundled-resources/skills/design-bot-team/SKILL.md) in the main conversation. It asks up to five unanswered questions together, with suggested answers, then waits. The blueprint names the first job, a single lead, each specialist's instructions, the tools each can use, the checks and handoffs, and one task per day for a week. It ends with one action for today. A request to create a specific bot or use an existing group skips this interview.
+
+Approve setup alone to save an idle roster. To try a real case, name the example and the permitted work.
+
+> Set up that team and try it once on the redacted ticket I supplied. Draft a reply and show me the checks. Leave scheduling off.
+
+The default coordinator is a read-only group member. Pi can address that member and let it ask peers for replies. You stay in the main chat. This role gives no standing leader privileges. A directed assignment still belongs to the shared room. Keep private direct-chat material out of it. An ordinary group assignment without a member address goes to the whole roster.
+
+Pi can use `read_team` with the returned team reference and assignment ID to read the latest twelve subsequent member reports. It returns excerpts and a count of other assignments. Verify the worker report or artifact before attributing an answer to a particular job. The room retains up to 200 messages. Each assignment captures a short, fixed snapshot of prior room activity so a retry sees the same context. A missing or expired record cannot establish completion.
+
+For a longer history, choose a private location for the blueprint, run log and lessons. Pi can maintain them within the granted permissions. Without one, it can show the entries in chat. The blackboard retains short excerpts. On day seven, count only observed savings after review and corrections.
+
+The guide treats sending, publishing, deleting and paying as separate decisions requiring your approval of the exact action. A proposed schedule stays out of the scheduler until you ask to activate it. These are workflow instructions. Access is enforced separately by host policy and tool grants. An explicitly requested interval uses the [group scheduling rules](#create-and-use-a-group).
+
 ## Create a bot in conversation
 
 Ask Pi in the main session. A name or a purpose is enough.
@@ -390,8 +408,9 @@ The bot keeps the most recent 32 taken receipts. Missing or older evidence leave
 If a dispatch was interrupted, Pi looks up the original receipt before deciding whether delivery is uncertain.
 
 Upgrade every desktop and daemon using the same agent directory together. Session clocks, daily windows and
-bot creation receipts can raise the shared roster and routine store to format 11. Version 0.105.34 reads
-through format 10. Old builds can also reject migrated usage snapshots and version 2 linked job records.
+bot creation receipts can raise the shared roster and routine store to format 11. Team schedule bindings and retained
+recipient notices can require format 12. Version 0.105.34 reads
+through format 10. Old builds can also reject migrated usage snapshots, version 2 linked job records, version 2 mailbox envelopes and version 3 replay receipts. Pi can replay an old message while the original record still proves its goal. If only an older receipt remains, Pi refuses the retry because it cannot verify which goal owned the message. Check the saved result before issuing fresh work.
 Upgrade both paired machines before relying on late invoices.
 
 A running daemon can keep a previously enabled `/remote listen` address available while the coordinator desktop is closed. The paired executor must remain online to run the job. The returning desktop takes the listener back on the same address.
@@ -647,8 +666,12 @@ Use existing, reachable local bot names in the member list:
 /team msg implementation Review the proposed change together.
 ```
 
-While a group is open, ordinary text goes to that group. An `@member` mention targets a member
-inside the open group; an unrelated bot name is refused. Linked machines are reached directly over the link and
+You can also ask Pi in ordinary language to create a group from existing bots. Pi saves an idle group with
+`create_team`. A separate `ask_team` action sends the requested work to it. An instruction without an `@handle`
+addresses all members, and an instruction beginning with `@handle` addresses that member.
+
+While a group is open, ordinary text goes to that group. A message beginning with `@member` targets that member
+inside the open group. A message without that prefix goes to all members. An unrelated bot name is refused. Linked machines are reached directly over the link and
 cannot be added to local groups.
 
 ```text
@@ -664,18 +687,39 @@ or worker conversations. The group records each member's delivery result. On rep
 delivered members are not sent it again; failed deliveries can be retried. A message already dispatched by an older,
 pre-isolation worker generation is not replayed into a new group conversation.
 
+Group schedules use intervals. Save one from the project's root session and inspect it with these commands.
+
+```text
+/team schedule add review implementation 30m Review the queue
+/team schedule list
+/team schedule set review implementation 1h Review the queue
+/team schedule rm review
+```
+
+You can also ask in ordinary language for a named group to perform a task on an interval. The saved schedule is
+bound to the project and the group's current identity. A matching project root must be open for delivery. The away
+daemon does not dispatch group schedules. A group removed and recreated under the same name is a new group and
+cannot receive the old schedule. An older schedule without a project or group identity waits until you explicitly
+update it from the intended project. Group schedules do not support daily windows or early-start options.
+
+A paused group schedule does not deliver its scheduled slots. A manual run through the `routine` tool can still
+be requested while paused. Delivery records each member's status. A partial delivery is reported as failed with
+the member statuses. An accepted prompt may still be queued. The worker's answer and task result arrive separately.
+
 ## Bot communication
 
 Native workers use `bot_message` through the existing durable mailbox:
 
 - `list` discovers peers in the worker's admitted conversation.
-- `send` delivers to an existing peer and can request a reply.
+- `send` delivers to an existing peer and can request a reply with `expectReply`.
 - `reply` uses the original message ID; the mailbox selects its recipient, including the parent.
 
-An idle peer wakes through the existing worker scheduler. Messages to a running peer arrive at a
+An idle group peer can be started for the message under the worker's bounded execution. Messages to a running peer arrive at a
 request boundary. The worker's group is bound by the host; supplying another `teamId` cannot enter
 another group's mailbox. Messages are coordination input and do not grant file, process, spawning
 or advisor authority. A worker of a bot's own session lists no bot or group and replies only to its session root.
+Reply requests retain their message identity so a reply or refusal can be delivered to the sender. Group peer
+messages are separate from a leader's delegated goal and from mail to a bot's own session.
 
 `/bot list` and the `bot` tool's `list` action show whether each bot's direct route uses its own session, a worker,
 or a linked machine. They also show retired bots. The route is selected before model and admission checks and does not promise that a message can run.
@@ -758,7 +802,9 @@ the goal settles only after that. The goal stops waiting
 for a mail that was not sent, whose bot is retired, removed or no longer answers in a session of its own, or whose reply
 expired unread, and for a mail the bot no longer holds: its inbox keeps no record of it and no reply to it waits unread.
 When the goal is kept open for a mail, the mail is marked as awaited and read again a minute later. If it remains
-unresolved for 30 elapsed minutes from that mark, the goal ends as blocked. An earlier explicit deadline wins.
+unresolved for 30 elapsed minutes from that mark, the goal normally ends as blocked. An unbudgeted goal can keep
+waiting while the exact mail has a verified live worker lease, up to seven days from the original wait. A budgeted
+goal cannot use that extension because the live mail spend has not yet been verified against its budget. An earlier explicit deadline wins.
 A late answer can reach the parent with the original goal ID even if the leader has moved to a new goal. The metered spend of the bot's turn that answered (its workers' included, as of the turn's
 end) counts against the goal's budget once the reply is handed on, as a bot's worker turn under
 the goal counted, and the session keeps that spend per goal for as long as the goal is in its store. A worker's mail,

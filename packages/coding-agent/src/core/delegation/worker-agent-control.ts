@@ -20,11 +20,11 @@ import { parseBoundedStringArray } from "../orchestration/bounded-string-array.t
 import {
 	type AgentBindingStatus,
 	type AttemptStatus,
+	MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS,
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	type WorkerRole,
 } from "../orchestration/contracts.ts";
-import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
 import { type ObjectiveRouteOrigin, objectiveRouteOriginFields } from "../orchestration/dispatch-request-fields.ts";
 import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
 import {
@@ -68,6 +68,15 @@ import {
 	normalizeWorkerMessageContent,
 	parseThirdPartyTurnAndOwnerDirect,
 } from "./worker-agent-message-options.ts";
+import {
+	type ControlIntent,
+	controlDigestFor,
+	controlReplayReceipt,
+	messageDigestVersion,
+	messageReplayReceipt,
+	receiptRecordsIntent,
+	type WorkerControlReplayReceipt,
+} from "./worker-control-replay.ts";
 import { type WorkerConversationRoots, WorkerConversationStore } from "./worker-conversation-store.ts";
 import type { WorkerDispositionAdvice, WorkerHostVerdictView } from "./worker-disposition.ts";
 import type { FanoutGroupReport } from "./worker-fanout.ts";
@@ -90,6 +99,7 @@ import {
 	awaitsReplyReceipt,
 	hasOpenMessageObligation,
 	isPendingMessage,
+	isPendingOrdinaryTask,
 	isPendingTaskBearingMessage,
 	workerMailboxHasOpenObligation,
 } from "./worker-mailbox-obligations.ts";
@@ -99,6 +109,7 @@ import {
 	workerMailboxPath,
 	writeWorkerMailboxRecord,
 } from "./worker-mailbox-record.ts";
+import { parseDelegationObjectiveId, taskFailureReason } from "./worker-mailbox-validation.ts";
 import type { WorkerTaskSessionView } from "./worker-task-view.ts";
 
 export type {
@@ -113,7 +124,6 @@ const MAX_MAILBOX_MESSAGES = 64;
  * owns this number: a correlation the dispatch contract accepts must survive the mailbox unchanged.
  */
 const MAX_MAILBOX_CORRELATION_IDS = MAX_ORCHESTRATION_COLLECTION_LENGTH;
-const MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS = 2_048;
 const MAX_ORDINARY_RETAINED_MESSAGES = MAX_MAILBOX_MESSAGES * 2;
 const MAX_MAILBOX_RETAINED_MESSAGES = MAX_ORDINARY_RETAINED_MESSAGES + MAX_MAILBOX_MESSAGES;
 const MAX_REPLAY_EVIDENCE_SLOTS = MAX_ORDINARY_RETAINED_MESSAGES * 4;
@@ -130,15 +140,9 @@ const assertWorkerAgentMailboxBounds = createReplaySafeMailboxBounder(
 
 export type WorkerAgentMessageKind = "steer" | "follow_up";
 
-/**
- * The version header of a mailbox message written by a build that knows envelopes: `v` selects the intent digest
- * its replay receipt carries (version 2, over the message id and the canonical fields), and `k` is the delivery
- * mode at first acceptance. Addressing (`senderAgentId`, `threadId`, `replyToMessageId`, `expectReply`) stays in the
- * message's own typed fields, so nothing is stored twice. A message without `env` was written earlier and is
- * legacy: its receipt carries the version 1 digest, and every reader handles both.
- */
+/** Envelope v1 uses digest v2, v2 uses digest v3; no envelope uses digest v1. `k` retains the first delivery mode. */
 export interface WorkerAgentMessageEnvelope {
-	readonly v: 1;
+	readonly v: 1 | 2;
 	readonly k: WorkerAgentMessageKind;
 }
 
@@ -161,19 +165,6 @@ export interface WorkerAgentNewTaskCorrelation {
 	resourcePointerIds?: readonly string[];
 }
 
-/** A delegation objective id read back from a mailbox message: absent, or a bounded leader-delegation id. */
-function parseDelegationObjectiveId(value: unknown): string | undefined {
-	if (value === undefined) return undefined;
-	if (
-		typeof value !== "string" ||
-		value.length === 0 ||
-		value.length > MAX_MAILBOX_IDENTITY_CHARS ||
-		!isLeaderDelegationObjectiveId(value)
-	)
-		throw new Error("Worker agent mailbox message carries an invalid delegation.");
-	return value;
-}
-
 export type WorkerAgentTaskMetadata =
 	| { kind: "agent_turn"; dependsOnTaskIds?: readonly string[]; newTask?: WorkerAgentNewTaskCorrelation }
 	| { kind: "terminal_handoff"; sourceAttemptId: string }
@@ -189,11 +180,6 @@ export interface WorkerAgentMessage extends ControlIntent {
 	turnOrigin?: TurnOriginRecord;
 	/** Canonical host provenance: direct owner chat with a persistent bot. */
 	ownerDirect?: true;
-	/**
-	 * The delegation objective (`delegation-…`) the words belong to: the orchestrator's brief, update or answer to a leader,
-	 * or a turn a leader's own work started. Captured at acceptance like `turnOrigin`; the turn it starts is filed under it.
-	 */
-	delegationObjectiveId?: string;
 	messageId: string;
 	kind: WorkerAgentMessageKind;
 	/** Present on a message written by a build that knows envelopes; absent on a legacy message. */
@@ -264,20 +250,6 @@ export interface WorkerReplyAcknowledgement {
 }
 
 type WorkerReplyAcknowledgementIdentity = Pick<WorkerReplyAcknowledgement, "messageId" | "acknowledgementId">;
-
-/** Which digest an intent receipt carries: 1 over the legacy fields, 2 over the message id and the canonical fields. */
-type ControlDigestVersion = 1 | 2;
-
-interface WorkerControlReplayReceipt {
-	kind: "control";
-	messageId: string;
-	intentDigest: string;
-	/** Absent means version 1: the receipt was written before envelopes existed. */
-	digestVersion?: 2;
-	deliveredAt?: string;
-	/** The message was dead-lettered before delivery: a replay of its key reports the failure, never an acceptance. */
-	failed?: true;
-}
 
 /** A replayed control identity whose fields differ from what that identity first carried: refused, never adopted. */
 export class WorkerControlIdentityConflictError extends Error {
@@ -618,60 +590,14 @@ export function workerAgentMessageId(parentSessionId: string, idempotencyKey: st
 	return `worker-message-${domainSha256("pi-worker-agent-message-v2", sessionId, replayIdentity)}`;
 }
 
-interface ControlIntent {
-	content: string;
-	senderAgentId?: string;
-	threadId?: string;
-	replyToMessageId?: string;
-	expectReply?: boolean;
-	/** Durable intent requiring one mailbox-correlated agent turn if no live turn consumes it. */
-	task?: WorkerAgentTaskMetadata;
-}
-
 function controlMessageId(messageId: string): string {
 	const normalized = messageId.trim();
 	if (!normalized) throw new TypeError("A worker control message id is required.");
 	return normalized;
 }
 
-/** Legacy receipts use the intent alone. Version 2 prefixes the envelope identity, excluding the retryable delivery mode. */
-function controlDigestFor(version: ControlDigestVersion, messageId: string, input: ControlIntent): string {
-	const fields: unknown[] = [
-		input.content,
-		input.senderAgentId ?? null,
-		input.threadId ?? null,
-		input.replyToMessageId ?? null,
-		input.expectReply === true,
-		input.task ?? null,
-	];
-	if (version === 2) fields.unshift({ v: 1, id: messageId });
-	return domainSha256(`pi-worker-agent-control-intent-v${version}`, JSON.stringify(fields));
-}
-
-/** Does this receipt record exactly this intent, under the digest version the receipt itself carries? */
-function receiptRecordsIntent(receipt: WorkerControlReplayReceipt, messageId: string, intent: ControlIntent): boolean {
-	return receipt.intentDigest === controlDigestFor(receipt.digestVersion ?? 1, messageId, intent);
-}
-
 function replyIntentDigest(content: string): string {
 	return attachedReplyDigest(content) ?? domainSha256("pi-worker-reply-content-v1", content);
-}
-
-function controlReplayReceipt(
-	messageId: string,
-	intentDigest: string,
-	deliveredAt?: string,
-	failed?: true,
-	digestVersion?: 2,
-): WorkerControlReplayReceipt {
-	return {
-		kind: "control",
-		messageId,
-		intentDigest,
-		...(digestVersion === 2 ? { digestVersion } : {}),
-		...(deliveredAt ? { deliveredAt } : {}),
-		...(failed ? { failed } : {}),
-	};
 }
 
 /**
@@ -819,6 +745,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 					message.replyToMessageId.length === 0 ||
 					message.replyToMessageId.length > MAX_MAILBOX_MESSAGE_ID_CHARS)) ||
 			(message.expectReply !== undefined && typeof message.expectReply !== "boolean") ||
+			(message.externalEvidence !== undefined && message.externalEvidence !== true) ||
 			(message.failureReason !== undefined &&
 				(typeof message.failureReason !== "string" ||
 					message.failureReason.length === 0 ||
@@ -832,12 +759,12 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			if (
 				!isRecordObject(candidate) ||
 				!Object.keys(candidate).every((field) => field === "v" || field === "k") ||
-				candidate.v !== 1 ||
+				(candidate.v !== 1 && candidate.v !== 2) ||
 				candidate.k !== message.kind
 			) {
 				throw new Error("Worker agent mailbox contains an invalid message envelope.");
 			}
-			env = { v: 1, k: message.kind };
+			env = { v: candidate.v, k: message.kind };
 		}
 		const receiptOrigin =
 			message.receiptOrigin === undefined ? undefined : workerReceiptOriginFromValue(message.receiptOrigin);
@@ -969,7 +896,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			if (
 				!isSha256Hex(receipt.intentDigest) ||
 				!hasOnlyKeys(receipt, CONTROL_REPLAY_FIELDS) ||
-				(receipt.digestVersion !== undefined && receipt.digestVersion !== 2) ||
+				(receipt.digestVersion !== undefined && receipt.digestVersion !== 2 && receipt.digestVersion !== 3) ||
 				(receipt.failed !== undefined && (receipt.failed !== true || receipt.deliveredAt !== undefined))
 			) {
 				throw new Error("Worker agent mailbox contains invalid control replay receipt state.");
@@ -980,7 +907,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 				receipt.intentDigest,
 				deliveredAt,
 				receipt.failed === true ? true : undefined,
-				receipt.digestVersion === 2 ? 2 : undefined,
+				receipt.digestVersion === 2 || receipt.digestVersion === 3 ? receipt.digestVersion : undefined,
 			);
 		}
 		if (receipt.kind !== "reply" || !hasOnlyKeys(receipt, REPLY_REPLAY_FIELDS)) {
@@ -1007,6 +934,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 		if (
 			controlReceipt &&
 			(controlReceipt.deliveredAt !== message.deliveredAt ||
+				messageDigestVersion(message.env) !== (controlReceipt.digestVersion ?? 1) ||
 				!receiptRecordsIntent(controlReceipt, message.messageId, message))
 		) {
 			throw new Error("Worker agent mailbox control message conflicts with its durable replay receipt.");
@@ -1148,8 +1076,11 @@ function normalizeControlIntent(input: ControlIntent): ControlIntent {
 	const senderAgentId = normalizeOptionalIdentity(input.senderAgentId, "sender agent id");
 	const threadId = normalizeOptionalIdentity(input.threadId, "thread id");
 	const replyToMessageId = normalizeOptionalIdentity(input.replyToMessageId, "reply message id");
+	const delegationObjectiveId = parseDelegationObjectiveId(input.delegationObjectiveId);
 	return {
 		content,
+		...(delegationObjectiveId ? { delegationObjectiveId } : {}),
+		...(input.externalEvidence === true ? { externalEvidence: true as const } : {}),
 		...(senderAgentId ? { senderAgentId } : {}),
 		...(threadId ? { threadId } : {}),
 		...(replyToMessageId ? { replyToMessageId } : {}),
@@ -1311,22 +1242,6 @@ function ordinaryAdmissionEncodedBytes(state: WorkerAgentMailboxState): number {
 	);
 }
 
-function taskFailureReason(reason: string): string {
-	const failureReason = reason.trim();
-	if (!failureReason || failureReason.length > MAX_MAILBOX_IDENTITY_CHARS)
-		throw new TypeError("A worker task failure reason is invalid.");
-	return failureReason;
-}
-
-function isPendingOrdinaryTask(message: WorkerAgentMessage): boolean {
-	return (
-		message.task?.kind === "agent_turn" &&
-		message.replyToMessageId === undefined &&
-		message.expectReply !== true &&
-		isPendingMessage(message)
-	);
-}
-
 /**
  * Bounded durable inbox for a single logical worker agent.
  *
@@ -1448,7 +1363,6 @@ export class WorkerAgentMailbox {
 			input.ownerDirect,
 			"enqueue",
 		);
-		const delegationObjectiveId = parseDelegationObjectiveId(input.delegationObjectiveId);
 		const message: WorkerAgentMessage = {
 			messageId:
 				hostEvent?.binding.messageId ??
@@ -1456,16 +1370,14 @@ export class WorkerAgentMailbox {
 					? workerAgentMessageId(this.parentSessionId, idempotencyKey)
 					: `worker-message-${randomUUID()}`),
 			kind: input.kind,
-			env: { v: 1, k: input.kind },
+			env: { v: 2, k: input.kind },
 			...intent,
 			...(input.receiptOrigin ? { receiptOrigin: workerReceiptOriginFromValue(input.receiptOrigin) } : {}),
 			...(turnOrigin ? { turnOrigin } : {}),
 			...(ownerDirect ? { ownerDirect: true as const } : {}),
-			...(delegationObjectiveId ? { delegationObjectiveId } : {}),
 			createdAt: new Date().toISOString(),
 		};
-		// A keyed message written now carries version 2; a replay of an older identity is judged under the version its
-		// stored message or receipt carries, so an old key replayed from this build still replays.
+		// Legacy receipts alone do not prove goal scope; a retained legacy message does.
 		const replayKeyed = idempotencyKey !== undefined;
 		const externallyReplayOwned = hasExternalReplayAuthority(message);
 		let queued = message;
@@ -1492,6 +1404,8 @@ export class WorkerAgentMailbox {
 						existing.threadId !== message.threadId ||
 						existing.replyToMessageId !== message.replyToMessageId ||
 						existing.expectReply !== message.expectReply ||
+						existing.delegationObjectiveId !== message.delegationObjectiveId ||
+						existing.externalEvidence !== message.externalEvidence ||
 						!isDeepStrictEqual(existing.task, message.task))
 				) {
 					throw new WorkerControlIdentityConflictError(
@@ -1500,7 +1414,10 @@ export class WorkerAgentMailbox {
 				}
 				if (
 					replayReceipt &&
-					(replayKeyed ? !receiptRecordsIntent(replayReceipt, message.messageId, message) : !existing)
+					(replayKeyed
+						? (!existing && replayReceipt.digestVersion !== 3) ||
+							!receiptRecordsIntent(replayReceipt, message.messageId, message)
+						: !existing)
 				) {
 					throw new WorkerControlIdentityConflictError(
 						"Worker control idempotency identity conflicts with its durable replay receipt.",
@@ -1517,20 +1434,10 @@ export class WorkerAgentMailbox {
 					}
 					queued = existing;
 					// The receipt a stored message lacks is written under the version the stored message selects.
-					const existingDigestVersion: ControlDigestVersion = existing.env ? 2 : 1;
 					return replayKeyed && !externallyReplayOwned && !replayReceipt
 						? {
 								...state,
-								replayReceipts: [
-									...state.replayReceipts,
-									controlReplayReceipt(
-										message.messageId,
-										controlDigestFor(existingDigestVersion, message.messageId, message),
-										existing.deliveredAt,
-										undefined,
-										existingDigestVersion === 2 ? 2 : undefined,
-									),
-								],
+								replayReceipts: [...state.replayReceipts, messageReplayReceipt(existing)],
 							}
 						: state;
 				}
@@ -1547,16 +1454,7 @@ export class WorkerAgentMailbox {
 					messages: [...state.messages, message],
 					...(replayKeyed && !externallyReplayOwned
 						? {
-								replayReceipts: [
-									...state.replayReceipts,
-									controlReplayReceipt(
-										message.messageId,
-										controlDigestFor(2, message.messageId, message),
-										undefined,
-										undefined,
-										2,
-									),
-								],
+								replayReceipts: [...state.replayReceipts, messageReplayReceipt(message)],
 							}
 						: {}),
 				};
@@ -1690,21 +1588,19 @@ export class WorkerAgentMailbox {
 		return evidence && evidence.kind !== "control" ? evidence : undefined;
 	}
 
-	/**
-	 * Does this exact control intent match the durable evidence retained for that message id?
-	 * `undefined` means this mailbox holds no evidence either way -- neither the message nor its
-	 * replay receipt survived bounded retention -- which is not proof of a match.
-	 *
-	 * One canonical normalization: the same `controlDigestFor` the enqueue path itself records.
-	 */
+	/** Match the canonical intent against retained evidence; undefined means no evidence survived. */
 	matchesControlIntent(messageId: string, intent: ControlIntent): boolean | undefined {
 		const evidence = this.controlEvidence(messageId);
 		const candidate = normalizeControlIntent(intent);
 		if (!evidence) return undefined;
 		const id = evidence.messageId;
-		if (evidence.kind === "control") return receiptRecordsIntent(evidence, id, candidate);
-		const version: ControlDigestVersion = evidence.env ? 2 : 1;
-		return controlDigestFor(version, id, evidence) === controlDigestFor(version, id, candidate);
+		if (evidence.kind === "control")
+			return evidence.digestVersion === 3 && receiptRecordsIntent(evidence, id, candidate);
+		const version = messageDigestVersion(evidence.env);
+		return (
+			evidence.delegationObjectiveId === candidate.delegationObjectiveId &&
+			controlDigestFor(version, id, evidence) === controlDigestFor(version, id, candidate)
+		);
 	}
 
 	controlAcceptance(messageId: string): "message" | "receipt" | undefined {
@@ -1831,6 +1727,11 @@ export class WorkerAgentMailbox {
 		return this.failPending(reason, controlMessageId(messageId)).length > 0;
 	}
 
+	/** Settle an undelivered or unanswered first-peer obligation when its admitted attempt is refused. */
+	deadLetterInitialPeer(messageId: string, reason: string): boolean {
+		return this.failPending(reason, controlMessageId(messageId), undefined, true).length > 0;
+	}
+
 	/**
 	 * Fail every undelivered control message (a forced retire). Delivered history and replies are untouched.
 	 * `recordBeforeSettling` runs inside the transaction, before the write, with bounded attributed
@@ -1848,6 +1749,7 @@ export class WorkerAgentMailbox {
 		reason: string,
 		ordinaryTaskId?: string,
 		recordBeforeSettling?: (discarded: readonly ExpiredWorkerObligation[]) => void,
+		initialPeer = false,
 	): ExpiredWorkerObligation[] {
 		const failureReason = taskFailureReason(reason);
 		let discarded: ExpiredWorkerObligation[] = [];
@@ -1856,14 +1758,23 @@ export class WorkerAgentMailbox {
 				discarded = [];
 				const failedIds = new Set<string>();
 				const messages = state.messages.map((message) => {
+					const unansweredPeer =
+						initialPeer &&
+						message.deliveredAt !== undefined &&
+						message.expectReply === true &&
+						message.repliedAt === undefined &&
+						message.failedAt === undefined;
 					if (
 						ordinaryTaskId === undefined
 							? !isPendingMessage(message)
-							: message.messageId !== ordinaryTaskId || !isPendingOrdinaryTask(message)
+							: message.messageId !== ordinaryTaskId ||
+								(initialPeer
+									? message.externalEvidence !== true || (!isPendingMessage(message) && !unansweredPeer)
+									: !isPendingOrdinaryTask(message))
 					)
 						return message;
-					discarded.push(obligationEvidence(message, "undelivered"));
-					failedIds.add(message.messageId);
+					discarded.push(obligationEvidence(message, unansweredPeer ? "awaiting_reply" : "undelivered"));
+					if (!unansweredPeer) failedIds.add(message.messageId);
 					return { ...message, failedAt: mailboxTransitionTime(message.createdAt), failureReason };
 				});
 				if (discarded.length === 0) return state;
@@ -1881,7 +1792,11 @@ export class WorkerAgentMailbox {
 		);
 		if (discarded.length > 0) {
 			if (ordinaryTaskId !== undefined)
-				harnessLog.warn("workers", "an ordinary worker task was dead-lettered", { messageId: ordinaryTaskId });
+				harnessLog.warn(
+					"workers",
+					initialPeer ? "a first peer obligation was settled" : "an ordinary worker task was dead-lettered",
+					{ messageId: ordinaryTaskId },
+				);
 			this.notify();
 		}
 		return discarded;

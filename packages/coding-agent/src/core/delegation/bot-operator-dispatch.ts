@@ -20,8 +20,9 @@ import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
-import { BOT_MEMORY_BLOCK_HEADER, withBotMemoryBlock } from "./bot-chat-text.ts";
-import { isCurrentTeamMember, readGroupActivityBefore, teamIncarnation } from "./bot-group-room.ts";
+import { withBotMemoryBlock } from "./bot-chat-text.ts";
+import { isCurrentTeamMember, teamIncarnation } from "./bot-group-room.ts";
+import type { GroupPeerSend } from "./bot-message-contract.ts";
 import {
 	type BotDeliveryOrigin,
 	type BotOperatorMessageDispatchResult,
@@ -76,11 +77,17 @@ export interface BotOperatorDispatchHost {
 		message: string,
 		options?: SessionRootWorkerAgentMessageOptions,
 	): { started: boolean; steering: boolean; messageId: string; record?: LaneRecord; skipReason?: string };
+	messageWorkerPeer(
+		agentId: string,
+		message: string,
+		peer: GroupPeerSend,
+	): { started: boolean; steering: boolean; messageId: string; record?: LaneRecord; skipReason?: string };
 	startWorkerDelegation(
 		request: WorkerDelegationRequest,
 		signal?: AbortSignal,
 	): Promise<{ started: false; skipReason: string } | { started: true; record: LaneRecord }>;
 	leaderDelegationLimits(): OrchestrationDelegationLimits;
+	prepareLeaderRuntime(alias: string, objectiveId?: string): boolean;
 	getWorkerAttemptResult(attemptId: string): WorkerResultContract | undefined;
 	getWorkerAttempt(attemptId: string): AttemptRuntimeState | undefined;
 	cancelWorkerAgent(agentId: string, reasonCode?: string, scope?: WorkerAgentControlScope): LaneRecord | undefined;
@@ -121,6 +128,7 @@ function sessionWords(
 
 /** A send to one bot, and for a group member the group, its incarnation and the group's message it delivers. */
 type GroupMemberMessageOptions = BotOperatorMessageOptions & {
+	peer?: GroupPeerSend;
 	teamId?: string;
 	teamIncarnationId?: string;
 	/** The group's message this send delivers: the room the member reads leaves it out, since it is the mail itself. */
@@ -139,7 +147,7 @@ function dispatchIdentity(...scope: unknown[]): string {
 function groupMessageBody(text: string): string {
 	const trimmed = text.trim();
 	if (!trimmed.startsWith("@")) return trimmed;
-	const space = trimmed.indexOf(" ");
+	const space = trimmed.search(/\s/u);
 	return space < 0 ? "" : trimmed.slice(space + 1).trim();
 }
 
@@ -176,6 +184,7 @@ export class BotOperatorDispatch {
 		agentId: string,
 		message: string,
 		options?: GroupMemberMessageOptions,
+		beforeAccept?: () => void,
 	): Promise<BotOperatorMessageDispatchResult> {
 		const suppliedKey = options?.idempotencyKey ?? options?.fromRoutine?.ref;
 		if (suppliedKey === "") throw new Error("A bot message replay key must not be empty.");
@@ -218,7 +227,8 @@ export class BotOperatorDispatch {
 		const previous = this.botDispatches.get(key) ?? Promise.resolve();
 		const result = previous.then(() => {
 			assertBranch();
-			return this.dispatchOperatorMessageToBot(context, message, options, assertBranch);
+			beforeAccept?.();
+			return this.dispatchOperatorMessageToBot(context, message, options, assertBranch, beforeAccept);
 		});
 		if (receiptKey !== undefined) {
 			const receipt = { fingerprint, result, assertCurrent: assertBranch, settled: false };
@@ -248,6 +258,34 @@ export class BotOperatorDispatch {
 		return result;
 	}
 
+	async sendGroupPeer(
+		agentId: string,
+		teamId: string,
+		incarnation: string,
+		message: string,
+		peer: GroupPeerSend,
+		assertCurrent: () => void,
+	) {
+		const result = await this.sendOperatorMessageToBot(
+			agentId,
+			message,
+			{
+				teamId,
+				teamIncarnationId: incarnation,
+				idempotencyKey: peer.replayKey,
+				peer,
+				...(peer.delegationObjectiveId ? { delegationObjectiveId: peer.delegationObjectiveId } : {}),
+			},
+			assertCurrent,
+		);
+		if (!result.messageId) throw new Error("Group peer message did not acquire a mailbox identity.");
+		return {
+			started: result.mode === "started" || result.mode === "followed_up",
+			steering: result.mode === "steered",
+			messageId: result.messageId,
+		};
+	}
+
 	assertBotDispatchIdle(agentId: string): void {
 		const sessionId = this.deps.getSessionManager().getSessionId();
 		if (
@@ -266,7 +304,17 @@ export class BotOperatorDispatch {
 		message: string,
 		options: GroupMemberMessageOptions | undefined,
 		assertCurrentBranch: () => void,
+		beforeAccept?: () => void,
 	): Promise<BotOperatorMessageDispatchResult> {
+		// Do not revoke an already-admitted turn if its schedule changes afterwards.
+		const assertAdmission = () => {
+			assertCurrentBranch();
+			beforeAccept?.();
+			if (context.teamId) {
+				if (!context.teamIncarnationId) throw new Error("Group generation is missing before admission.");
+				this.host.getBotTeamStore().requireGroupBot(context.agentId, context.teamId, context.teamIncarnationId);
+			}
+		};
 		const { agentId: normId, teamId, teamIncarnationId } = context;
 		const store = this.host.getBotTeamStore();
 		this.assertMembership(store, context, "before dispatch");
@@ -292,6 +340,8 @@ export class BotOperatorDispatch {
 					: keyedBotRuntimeId(normId, idempotencyKey);
 		let replayedStart = keyedRuntime === undefined ? undefined : this.findKeyedWorkerStart(context, keyedRuntime);
 		if (known?.remote && !replayedStart) {
+			if (options?.delegationObjectiveId)
+				throw new Error("Delegated work for a linked leader must use its bound goal channel.");
 			if (!ownerDirect) assertBotReachable(normId, known);
 			if (teamId) requireLocalGroupBot(normId, known);
 			// A machine joined over the link answers on its own; nothing here starts a worker for it.
@@ -335,6 +385,15 @@ export class BotOperatorDispatch {
 				throw error;
 			}
 		}
+		if (
+			!teamId &&
+			!replayedStart &&
+			known?.leader &&
+			!this.host.prepareLeaderRuntime(normId, options?.delegationObjectiveId)
+		)
+			throw new Error(
+				"Leader is still handling a different goal or has pending messages. Wait for that work to finish.",
+			);
 		const runtime = this.botBindings.runtime(normId, teamId, teamIncarnationId);
 		let liveAgents: WorkerAgentView[] = [];
 		try {
@@ -388,15 +447,29 @@ export class BotOperatorDispatch {
 
 		if (!replayedStart && existingAgent && (requestedMode === "follow_up" || requestedMode === "queue")) {
 			const group = this.assertMembership(store, context, "before dispatch");
-			// shortcut: keyed follow-ups retain their original payload on replay; store an immutable room snapshot if they need refresh.
-			const activity =
-				group && options?.teamMessageId && idempotencyKey === undefined
-					? readGroupActivityBefore(store, group, options.teamMessageId)
-					: [];
-			const words = withBotMemoryBlock(
-				message,
-				activity.length ? `${BOT_MEMORY_BLOCK_HEADER}\n\n#### Recent Team Activity:\n${activity.join("\n")}` : "",
-			);
+			assertAdmission();
+			if (options?.peer) {
+				const sent = this.host.messageWorkerPeer(runtime, message, options.peer);
+				if (!sent.messageId)
+					throw new Error(`Bot ${normId} could not accept the peer message (${sent.skipReason ?? "refused"}).`);
+				return {
+					agentId: normId,
+					mode: sent.steering ? "steered" : sent.started ? "followed_up" : "queued",
+					messageId: sent.messageId,
+					modelRef: existingAgent.modelRef ?? `${bot.provider}/${bot.modelId}`,
+				};
+			}
+			const room =
+				group && options?.teamMessageId
+					? store.composeBotUnifiedMemoryContext(
+							normId,
+							group.teamId,
+							teamIncarnationId,
+							"worker",
+							options.teamMessageId,
+						).promptBlock
+					: "";
+			const words = withBotMemoryBlock(message, room);
 			const messageOptions = {
 				...(teamId ? { threadId: `team:${teamId}:${teamIncarnationId}` } : {}),
 				...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
@@ -431,7 +504,9 @@ export class BotOperatorDispatch {
 		// Fresh worker start with preferredAgentId so lane and worker identity match the persistent bot
 		// The memory block follows the task: the lane label, the roster line and the chat open on what the operator sent.
 		let fullInstructions: string;
-		if (replayedStart && teamId && teamIncarnationId && idempotencyKey && options?.teamMessageId) {
+		if (options?.peer) {
+			fullInstructions = message;
+		} else if (replayedStart && teamId && teamIncarnationId && idempotencyKey && options?.teamMessageId) {
 			const original = store.listTeamMessages(teamId).find((entry) => entry.messageId === options.teamMessageId);
 			const attempt = replayedStart.attemptId ? this.host.getWorkerAttempt(replayedStart.attemptId) : undefined;
 			if (
@@ -469,7 +544,7 @@ export class BotOperatorDispatch {
 		);
 
 		const preferredAgentId = keyedRuntime ?? (teamId ? isolatedGroupBotRuntimeId() : freshBotRuntimeId());
-		assertCurrentBranch();
+		assertAdmission();
 		if (!replayedStart) {
 			// Publish the context before execution so recovery can identify the bot's group and history.
 			this.botBindings.bind(normId, preferredAgentId, teamId, teamIncarnationId);
@@ -480,11 +555,31 @@ export class BotOperatorDispatch {
 					preferredAgentId,
 				);
 		}
+		const peerRoom =
+			options?.peer && !options.peer.turnOrigin?.thirdParty
+				? replayedStart?.attemptId
+					? this.host.getWorkerAttempt(replayedStart.attemptId)?.dispatch.initialPeer?.room
+					: store.composeBotUnifiedMemoryContext(normId, teamId, teamIncarnationId, "worker").promptBlock ||
+						undefined
+				: undefined;
 		const started = await this.host.startWorkerDelegation({
 			// The current record returned by the locked mutation, including another parent's edits.
 			...botWorkerStart(this.deps.getSettingsManager().getWorkerModelPinPolicy(), bot),
 			instructions: fullInstructions,
-			...(teamId ? { forkTurns: "none" } : {}),
+			...(options?.peer
+				? {
+						initialPeer: {
+							senderAgentId: options.peer.senderAgentId,
+							threadId: options.peer.threadId,
+							expectReply: options.peer.expectReply,
+							replayKey: options.peer.replayKey,
+							...(peerRoom ? { room: peerRoom } : {}),
+						},
+						...(options.peer.receiptOrigin ? { receiptOrigin: options.peer.receiptOrigin } : {}),
+						...(options.peer.turnOrigin ? { turnOrigin: options.peer.turnOrigin } : {}),
+					}
+				: {}),
+			...(teamId ? { forkTurns: "none", assertReceiptAdmission: assertAdmission } : {}),
 			preferredAgentId,
 			// A leader's brief to a bot that has no live worker starts it under the delegation, not the foreground goal.
 			...(options?.delegationObjectiveId ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
@@ -514,7 +609,7 @@ export class BotOperatorDispatch {
 			if (startedAgentId !== preferredAgentId || started.record.laneId !== replayedStart.laneId)
 				throw new Error("Bot start replay returned a different runtime identity.");
 		} else {
-			this.confirmWorkerBinding(store, context, assertCurrentBranch, started.record, preferredAgentId);
+			this.confirmWorkerBinding(context, assertCurrentBranch, started.record, preferredAgentId);
 			this.host.invalidateBotViews();
 		}
 		return {
@@ -522,8 +617,9 @@ export class BotOperatorDispatch {
 			agentId: normId,
 			laneId: started.record.laneId,
 			modelRef: started.record.modelRef ?? `${bot.provider}/${bot.modelId}`,
-			messageId:
-				idempotencyKey === undefined
+			messageId: options?.peer
+				? workerAgentMessageId(this.deps.getSessionManager().getSessionId(), options.peer.replayKey)
+				: idempotencyKey === undefined
 					? `bot-msg-${Date.now()}`
 					: `bot-msg-${dispatchIdentity(normId, teamId, teamIncarnationId, idempotencyKey)}`,
 		};
@@ -557,7 +653,6 @@ export class BotOperatorDispatch {
 	}
 
 	private confirmWorkerBinding(
-		store: PersistentBotTeamStore,
 		context: BotRuntimeContext,
 		assertCurrentBranch: () => void,
 		record: LaneRecord,
@@ -567,7 +662,6 @@ export class BotOperatorDispatch {
 		try {
 			assertCurrentBranch();
 			if (startedAgentId !== preferredAgentId) throw new Error("Bot start returned a different runtime identity.");
-			this.assertMembership(store, context, "while starting");
 		} catch (bindingError) {
 			const { agentId } = context;
 			try {
@@ -601,6 +695,8 @@ export class BotOperatorDispatch {
 		message: string,
 		routine?: TurnOriginRecord,
 		idempotencyKey: string | undefined = routine?.ref,
+		expectedIncarnation?: string,
+		beforePublish?: () => void,
 	): Promise<TeamOperatorMessageDispatchResult> {
 		const manager = this.deps.getSessionManager();
 		const assertContext = captureActiveSessionBranch(
@@ -621,8 +717,9 @@ export class BotOperatorDispatch {
 			throw new Error(`Team "${teamId}" has no members to receive messages.`);
 		}
 
-		store.ensureTeamMemoryFile(teamId);
 		const incarnation = teamIncarnation(team);
+		if (expectedIncarnation !== undefined && expectedIncarnation !== incarnation)
+			throw new Error(`Group ${teamId} was replaced; the message belongs to a different generation.`);
 		const timestamp = Date.now();
 		const messageId =
 			idempotencyKey === undefined
@@ -631,9 +728,10 @@ export class BotOperatorDispatch {
 		const trimmedMessage = message.trim();
 		let targetAgentIds: string[] = [];
 		const contentForBots = groupMessageBody(message);
+		if (!contentForBots) throw new Error("Give the team a task after the optional member address.");
 
 		if (trimmedMessage.startsWith("@")) {
-			const spaceIdx = trimmedMessage.indexOf(" ");
+			const spaceIdx = trimmedMessage.search(/\s/u);
 			const targetRaw = (spaceIdx === -1 ? trimmedMessage.slice(1) : trimmedMessage.slice(1, spaceIdx)).replace(
 				/[:,;]+$/,
 				"",
@@ -645,6 +743,7 @@ export class BotOperatorDispatch {
 		}
 
 		const targets = targetAgentIds.length > 0 ? targetAgentIds : members;
+		store.ensureTeamMemoryFile(teamId);
 		// The owner's message enters the log before the first dispatch, so a member that answers at once is logged after
 		// the question it answers. Each member's outcome is recorded on it as that member's dispatch settles.
 		let teamMsg: PersistentTeamMessage = {
@@ -657,22 +756,27 @@ export class BotOperatorDispatch {
 			deliveries: [],
 		};
 		assertContext();
-		teamMsg = store.appendScopedTeamMessage(teamMsg, incarnation);
+		teamMsg = store.appendScopedTeamMessage(teamMsg, incarnation, beforePublish);
 		for (const memberId of targets) {
 			assertContext();
 			const previous = teamMsg.deliveries.find((delivery) => delivery.agentId === memberId);
 			if (previous && previous.outcome !== "failed") continue;
 			let delivery: PersistentTeamMemberDelivery;
 			try {
-				const botResult = await this.sendOperatorMessageToBot(memberId, contentForBots, {
-					teamId,
-					teamIncarnationId: incarnation,
-					teamMessageId: messageId,
-					...(idempotencyKey === undefined
-						? {}
-						: { idempotencyKey: dispatchIdentity(teamId, incarnation, messageId, memberId) }),
-					...(routine ? { fromRoutine: routine } : {}),
-				});
+				const botResult = await this.sendOperatorMessageToBot(
+					memberId,
+					contentForBots,
+					{
+						teamId,
+						teamIncarnationId: incarnation,
+						teamMessageId: messageId,
+						...(idempotencyKey === undefined
+							? {}
+							: { idempotencyKey: dispatchIdentity(teamId, incarnation, messageId, memberId) }),
+						...(routine ? { fromRoutine: routine } : {}),
+					},
+					beforePublish,
+				);
 				// A member either takes the words as a steer or in a follow-up turn of its own, and the record keeps which.
 				delivery = {
 					agentId: memberId,

@@ -1,5 +1,7 @@
 /** Operator view of the daemon that can take a saved routine, and the conditions it would wait for. */
-import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
+import { realPathIdentity } from "../autonomy/path-scope.ts";
+import { teamIncarnation } from "../delegation/bot-group-room.ts";
+import type { PersistentBotRecord, PersistentTeamRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { RoutineAwayAutostart } from "../settings/settings-schema.ts";
 import { type AwayModelSource, awaySavedRoutineRefusal } from "./away-routine-admission.ts";
 import { type RoutineDefinitionView, routineEnded } from "./routine-contract.ts";
@@ -14,6 +16,9 @@ export interface RoutineAwayHostFacts {
 	readonly now: number;
 	/** The bot whose own session evaluates this watch, or the bot directly targeted by a schedule. */
 	readonly bot?: PersistentBotRecord;
+	readonly team?: PersistentTeamRecord;
+	readonly teamRead?: boolean;
+	readonly cwd?: string;
 }
 
 export interface RoutineAwayReadiness {
@@ -53,8 +58,16 @@ export function routineAwayReadiness(routine: RoutineDefinitionView, host: Routi
 function blockedAway(routine: RoutineDefinitionView, host: RoutineAwayHostFacts): string | undefined {
 	if (isSessionPromptSchedule(routine.schedule))
 		return "Session prompt schedules run only while their parent session is open.";
+	if (routine.target.kind === "team") {
+		if (!routine.teamProjectCwd || !routine.target.teamIncarnationId)
+			return "This group schedule has no saved project and group identity. Update it in the intended project.";
+		if (host.teamRead && (!host.team || teamIncarnation(host.team) !== routine.target.teamIncarnationId))
+			return "The saved group was removed or replaced. Update the schedule for the current group.";
+		if (host.cwd && realPathIdentity(host.cwd) !== realPathIdentity(routine.teamProjectCwd))
+			return `A root session in ${routine.teamProjectCwd} dispatches this group schedule.`;
+		return "A root session in the saved project dispatches this group schedule.";
+	}
 	if (!host.enabled) return "Unattended execution is off in the owner's settings.";
-	if (routine.target.kind === "team") return "A root session dispatches group schedules.";
 	if (routine.target.kind !== "bot" && host.bot?.profileId)
 		return `A root session must open the bot's profile ${host.bot.profileId}.`;
 	if (routine.schedule.kind === "event" && routine.schedule.source === "watch") {

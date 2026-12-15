@@ -20,7 +20,7 @@ Use confidence to prioritize verification, not to replace it.
 - Cache, retry, routing, and rate-limit behavior cannot explain the difference.
 - Side effects are measured at the authoritative store or public boundary.
 - Tool errors and skipped probes are counted separately from clean results.
-- The regression test fails before the fix and passes after it.
+- When TDD execution is authorized, the regression test fails before the fix and passes after it.
 
 ## Severity is separate
 

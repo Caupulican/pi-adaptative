@@ -2,64 +2,39 @@ import { Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { BOT_TOOL_NAME, type BotToolPort, botCreationRequestFrom } from "../delegation/bot-creation.ts";
 import { BotUnreachableError } from "../delegation/bot-unreachable.ts";
-import { LEAD_LIMITS, leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
+import { leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { operationJsonResult } from "./operation-result.ts";
 
 /** The `lead` fields of the bot tool; the bot_message tool's `lead` action takes the same fields. */
+// Both tools validate every lead through leadRequestFrom, including field sizes and numeric bounds.
 export const LEAD_PROPERTIES = {
-	goal: Type.Optional(
-		Type.String({ minLength: 1, maxLength: LEAD_LIMITS.goalChars, description: "For lead: the goal, whole." }),
-	),
+	goal: Type.Optional(Type.String()),
 	requirements: Type.Optional(
-		Type.Array(
-			Type.Object(
-				{
-					id: Type.String({ minLength: 1, maxLength: LEAD_LIMITS.requirementIdChars }),
-					text: Type.String({ minLength: 1, maxLength: LEAD_LIMITS.requirementTextChars }),
-				},
-				{ additionalProperties: false },
-			),
-			{ maxItems: LEAD_LIMITS.requirements, description: "For lead: what must be true when the goal is done." },
-		),
+		Type.Array(Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: false })),
 	),
-	constraints: Type.Optional(
-		Type.Array(Type.String({ minLength: 1, maxLength: LEAD_LIMITS.constraintChars }), {
-			maxItems: LEAD_LIMITS.constraints,
-			description: "For lead: rules the leader and its bots keep.",
-		}),
-	),
-	files: Type.Optional(
-		Type.Array(Type.String({ minLength: 1, maxLength: LEAD_LIMITS.fileChars }), {
-			maxItems: LEAD_LIMITS.files,
-			description:
-				"For lead: project-relative paths the goal may change; leave it out for a read-only goal. Only a standing leader that can write changes files.",
-		}),
-	),
-	budgetUsd: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, description: "For lead: metered spending bound for the whole goal." }),
-	),
-	minutes: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, description: "For lead: the goal is stopped after this many minutes." }),
-	),
-	context: Type.Optional(
-		Type.String({
-			minLength: 1,
-			maxLength: LEAD_LIMITS.contextChars,
-			description: "For lead: background the leader needs.",
-		}),
-	),
+	constraints: Type.Optional(Type.Array(Type.String())),
+	files: Type.Optional(Type.Array(Type.String())),
+	budgetUsd: Type.Optional(Type.Number()),
+	minutes: Type.Optional(Type.Number()),
+	context: Type.Optional(Type.String()),
 };
 
 const schema = Type.Object(
 	{
 		action: Type.Union([
 			Type.Literal("create"),
+			Type.Literal("create_team"),
+			Type.Literal("ask_team"),
+			Type.Literal("read_team"),
 			Type.Literal("list"),
 			Type.Literal("ask"),
 			Type.Literal("lead"),
 			Type.Literal("retire"),
 		]),
+		members: Type.Optional(Type.Array(Type.String({ description: "A saved local bot handle." }))),
+		teamRef: Type.Optional(Type.String()),
+		messageId: Type.Optional(Type.String()),
 		agentId: Type.Optional(
 			Type.String({
 				minLength: 1,
@@ -122,24 +97,60 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		name: BOT_TOOL_NAME,
 		label: "Bots",
 		description:
-			"Use list to find existing bots. For creation, preserve the requested name in displayName and standing instructions in soul. Omit agentId unless the owner specified a handle. The default is an idle, read-only bot on the current model. Only request canWrite or standing leadership with the owner's explicit grant for this bot. Report name collisions without changing the existing bot or inventing a new name. Only you create bots. When a local leader requests a bot, use forLeader and tell that leader its id with ask. Ask sends a message or answers an open leader question. Replies arrive as events. Retire ends an idle bot's workers and session permanently. A working bot or one leading an open goal must finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
-		promptSnippet:
-			"Create, list, message or retire bots, or hand a goal to a leader. List shows the direct route before model and admission checks",
+			"List returns bots and teams. Use create_team with displayName and members (local bot IDs) to save an idle team. Use ask_team with teamRef and message to assign work to all members, or start the message with @handle to reach just one. Use read_team with teamRef and the returned messageId to see subsequent shared-room reports. Report failed deliveries separately. Acceptance does not imply an answer. For bot creation, preserve the requested name in displayName and standing instructions in soul. Omit agentId unless the owner specified a handle. The default is an idle, read-only bot on the current model. Only request canWrite or standing leadership with the owner's explicit grant for this bot. Report name collisions without changing the existing bot or inventing a new name. Only you create bots. When a local leader requests a bot, use forLeader and tell that leader its id with ask. Ask sends a message or answers an open leader question. Replies arrive as events. Retire ends an idle bot's workers and session permanently. A working bot or one leading an open goal must finish first. Lead hands a whole goal to a named leader or appoints a temporary goal leader if agentId is omitted. Include requirements, constraints, files, budgetUsd, minutes and context as needed. A local leader coordinates its own bots. A linked leader runs read-only helpers on its paired machine. Expect one final outcome and any questions that need your answer.",
+		promptSnippet: "Create, list, ask, retire or lead bots. Use create_team, ask_team and read_team for groups.",
 		promptGuidelines: [
-			"When asked to create a bot, save its name and role. Report its ID and access. Send a separate ask only for requested work.",
+			"Create a bot with displayName and soul. Report its ID and access. Only grant writes or leadership on explicit owner request.",
+			"For guided team design, load design-bot-team when available. Save bots before create_team(displayName, members). Use ask_team(teamRef, message) with @handle for one member. read_team(teamRef, messageId) shows later room excerpts. Verify completion separately.",
 		],
 		parameters: schema,
 		async execute(toolCallId, input, signal) {
 			if (signal?.aborted) throw signal.reason;
 			refuseLeadFieldsOutsideLead(input);
 			let result: object;
-			if (input.action === "lead") {
+			if (input.action !== "read_team" && input.messageId !== undefined)
+				throw new Error("messageId belongs to read_team.");
+			if (input.action === "read_team") {
+				if (
+					!input.teamRef ||
+					!input.messageId?.trim() ||
+					input.message !== undefined ||
+					input.members !== undefined ||
+					input.agentId !== undefined ||
+					CREATE_FIELDS.some((field) => input[field] !== undefined)
+				)
+					throw new Error("read_team takes only teamRef and the messageId from ask_team.");
+				result = port.teams.read(input.teamRef, input.messageId);
+			} else if (input.action === "create_team") {
+				if (
+					!input.displayName?.trim() ||
+					!input.members?.length ||
+					input.agentId !== undefined ||
+					input.message !== undefined ||
+					input.teamRef !== undefined ||
+					CREATE_FIELDS.some((field) => field !== "displayName" && input[field] !== undefined)
+				)
+					throw new Error("create_team takes only displayName and members. Use ask_team separately for work.");
+				result = port.teams.create(input.displayName, input.members, toolCallId);
+			} else if (input.action === "ask_team") {
+				if (
+					!input.teamRef ||
+					!input.message?.trim() ||
+					input.agentId !== undefined ||
+					input.members !== undefined ||
+					CREATE_FIELDS.some((field) => input[field] !== undefined)
+				)
+					throw new Error("ask_team takes only teamRef from list or create_team and a message.");
+				result = await port.teams.ask(input.teamRef, input.message, toolCallId, signal);
+			} else if (input.members !== undefined || input.teamRef !== undefined) {
+				throw new Error("Team options require create_team, ask_team or read_team.");
+			} else if (input.action === "lead") {
 				const createFields = CREATE_FIELDS.filter((field) => input[field] !== undefined);
 				if (createFields.length > 0 || input.message !== undefined)
 					throw new Error(
 						`Lead accepts goal, requirements, constraints, files, budgetUsd, minutes, context and agentId; not ${[...createFields, ...(input.message !== undefined ? ["message"] : [])].join(", ")}.`,
 					);
-				result = port.lead(leadRequestFrom(input));
+				result = port.lead(leadRequestFrom(input), toolCallId);
 			} else if (input.action === "ask") {
 				if (!input.agentId || !input.message || CREATE_FIELDS.some((field) => input[field] !== undefined))
 					throw new Error("Ask requires agentId and message. Creation options belong in a separate create call.");
@@ -172,7 +183,7 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 					input.message !== undefined
 				)
 					throw new Error("List accepts only action.");
-				result = { bots: port.list() };
+				result = { bots: port.list(), teams: port.teams.list() };
 			} else {
 				if (input.message !== undefined)
 					throw new Error(

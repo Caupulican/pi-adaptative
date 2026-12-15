@@ -38,6 +38,7 @@ import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-ge
 import { DEFAULT_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS } from "../settings/settings-rules.ts";
 import { attemptDelegationObjectiveId } from "./delegation-spend.ts";
 import { type SenderTurn, senderTurn } from "./goal-mail.ts";
+import type { WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
 import { recordDiscardedObligations } from "./obligation-ledger.ts";
 import {
 	SessionRootMailbox,
@@ -56,7 +57,7 @@ import {
 	type WorkerAgentBroadcastResult,
 	type WorkerAgentControlPort,
 	type WorkerAgentControlScope,
-	WorkerAgentMailbox,
+	type WorkerAgentMailbox,
 	type WorkerAgentMailboxResourceSnapshot,
 	type WorkerAgentMessage,
 	type WorkerAgentMessageOptions,
@@ -70,22 +71,27 @@ import {
 	type WorkerAgentView,
 	type WorkerAgentWaitMode,
 	WorkerControlIdentityConflictError,
-	workerAgentBroadcastTargetIdempotencyKey,
 	workerAgentMessageId,
 } from "./worker-agent-control.ts";
+import { agentIsInCallerSubtree } from "./worker-agent-control-scope.ts";
 import { canonicalWorkerAgentIds } from "./worker-agent-id-set.ts";
 import { rejectGenericReplyOptions } from "./worker-agent-message-options.ts";
 import { WORKER_WAIT_DEFAULT_MS, WorkerAgentWaiter, type WorkerAgentWaitOptions } from "./worker-agent-wait.ts";
 import {
-	assertWorkerMailboxAcceptsIntake,
+	admittedSpecialistForControlMessage,
+	controlMessageAttempt,
+	controlMessageAttemptById,
+} from "./worker-control-identities.ts";
+import {
+	assertGoalWorkerContinuation,
+	broadcastWorkerMessages,
+	getWorkerControlMailbox,
+	MAX_MAILBOX_FAILURE_CHARS,
+	prepareWorkerBroadcast,
 	sessionRootWorkerMessageOptions,
 	withModelTransferSourceMailbox,
 } from "./worker-control-mailbox-admission.ts";
-import {
-	type MandatoryTranscriptControlInput,
-	mailboxMessage,
-	WorkerControlTranscript,
-} from "./worker-control-transcript.ts";
+import { type MandatoryTranscriptControlInput, WorkerControlTranscript } from "./worker-control-transcript.ts";
 import {
 	MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES,
 	type WorkerConversation,
@@ -101,10 +107,21 @@ import {
 import { evaluateReusableWorkerTaskAdmission } from "./worker-fleet-limits.ts";
 import { normalizeWorkerHaltReason, WorkerLaneHalts } from "./worker-halt.ts";
 import { type HostEventConsumingExecution, WorkerHostEventTransport } from "./worker-host-event-transport.ts";
+import {
+	assertInitialPeerReplay,
+	reconcileInitialPeerMailbox,
+	replayedPeerEvidence,
+	senderReceiptOrigin,
+} from "./worker-initial-peer.ts";
 import { workerAgentLane } from "./worker-lane-projection.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import type { WorkerMailPort } from "./worker-mail-ledger.ts";
-import { recordMailboxAdmission, type WorkerMailboxConversationMessage } from "./worker-mailbox-admission.ts";
+import {
+	agentsWithPendingDelegation,
+	mailboxMessagesForConversation,
+	recordMailboxAdmission,
+	type WorkerMailboxConversationMessage,
+} from "./worker-mailbox-admission.ts";
 import { formatWorkerDispatchWait, withWorkerQueueState } from "./worker-queue-view.ts";
 import { type QueuedPeerMessage, WorkerReplyRouting } from "./worker-reply-routing.ts";
 import { isWorkerTaskPrompt } from "./worker-runner.ts";
@@ -123,6 +140,9 @@ function unstartedTask(skipReason: string, messageId = "") {
 
 export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOptions {
 	agentDir: string;
+	/** The parent session's project root, used to resolve a goal's immutable write scopes. */
+	getCwd?(): string;
+	goalLanes?(): WorkerGoalLanePlacement | undefined;
 	orchestrationHome: OrchestrationHome;
 	parentSessionId: string;
 	processOwnerId: string;
@@ -194,8 +214,6 @@ export interface WorkerAgentControlResourceSnapshot {
 	readonly loadedMailboxes: readonly WorkerAgentMailboxResourceSnapshot[];
 }
 
-const MAX_BROADCAST_ERROR_CHARS = 512;
-
 export type { WorkerMailboxConversationMessage } from "./worker-mailbox-admission.ts";
 
 /**
@@ -205,6 +223,9 @@ export type { WorkerMailboxConversationMessage } from "./worker-mailbox-admissio
  * controller-owned callbacks keep this narrow port from becoming a second lifecycle authority.
  */
 export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
+	private runtimeSnapshot() {
+		return this.options.getLifecycle().getTaskRuntimeSnapshot();
+	}
 	private readonly options: WorkerAgentControlCoordinatorOptions;
 	/** Runs a mailbox mutation under its target's conversation admission: a project mailbox needs the claim it acquires. */
 	private readonly admit: NonNullable<WorkerAgentControlCoordinatorOptions["withConversationAdmission"]>;
@@ -257,6 +278,8 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			options: this.options,
 			conversations: this.conversations,
 			activityForAgent: (agent) => this.activityForAgent(agent),
+			getControlAttempt: (agentId, messageId) =>
+				controlMessageAttemptById(this.runtimeSnapshot(), agentId, messageId),
 		});
 		const mailboxPort = {
 			options: this.options,
@@ -288,7 +311,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				this.acknowledgeDeliveredMailboxMessage(agentId, messageId),
 			beginWorkerReplyAcknowledgement: (target, reply) =>
 				this.replyRouting.beginWorkerReplyAcknowledgement(target, reply),
-			controlMessageAttempt: (agentId, message) => this.controlMessageAttempt(agentId, message),
+			controlMessageAttempt: (agentId, message) => controlMessageAttempt(this.runtimeSnapshot(), agentId, message),
 			cleanupPendingSkipReason: (agentId) => this.cleanupPendingSkipReason(agentId),
 			reusableTaskAdmissionSkipReason: (agentId) => this.reusableTaskAdmissionSkipReason(agentId),
 		});
@@ -390,7 +413,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 
 	listWorkerAgents(scope: WorkerAgentControlScope = {}): WorkerAgentView[] {
 		this.requireControl();
-		const snapshot = this.options.getLifecycle().getTaskRuntimeSnapshot();
+		const snapshot = this.runtimeSnapshot();
 		if (scope.callerAgentId) {
 			const callerAgentId = scope.callerAgentId.trim();
 			if (!callerAgentId || !snapshot.agents[callerAgentId]) {
@@ -414,7 +437,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 
 	getWorkerTaskSessionView(): ReturnType<WorkerAgentControlPort["getWorkerTaskSessionView"]> {
 		this.requireControl();
-		return projectWorkerTaskSessionView(this.options.getLifecycle().getTaskRuntimeSnapshot());
+		return projectWorkerTaskSessionView(this.runtimeSnapshot());
 	}
 
 	/** Snapshot-only activity projection. Unlike waitForWorkerAgent, this never yields scheduler capacity. */
@@ -469,44 +492,23 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		options: WorkerAgentBroadcastOptions,
 	): WorkerAgentBroadcastResult {
 		this.requireControl();
-		const canonicalAgentIds = canonicalWorkerAgentIds(agentIds, "Worker broadcast");
-		const recipients = canonicalAgentIds.map((agentId) => ({
-			agentId,
-			idempotencyKey: workerAgentBroadcastTargetIdempotencyKey(options.idempotencyKey, agentId),
-		}));
+		const recipients = prepareWorkerBroadcast(agentIds, options.idempotencyKey);
 		const senderAgentId = options.senderAgentId ? this.requireKnownAgent(options.senderAgentId).agentId : undefined;
-		let created = false;
-		const results = recipients.map(({ agentId, idempotencyKey }) => {
-			try {
-				const target = this.requireKnownAgent(agentId, { callerAgentId: senderAgentId });
+		const { result, created } = broadcastWorkerMessages(recipients, (agentId, idempotencyKey) => {
+			const target = this.requireKnownAgent(agentId, { callerAgentId: senderAgentId });
 
-				const delivery = {
-					...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
-					...(options.expectReply === true ? { expectReply: true } : {}),
-					idempotencyKey,
-				};
-				const messageOptions = senderAgentId
-					? { senderAgentId, ...delivery }
-					: this.sessionRootMessageOptions(delivery);
-				const queued = this.enqueuePeerMessage(target, "follow_up", message, messageOptions);
-				created ||= queued.status === "retained" && queued.created;
-				return {
-					agentId,
-					accepted: true as const,
-					queued: true as const,
-					replayed: queued.status === "completed_replay" || !queued.created,
-					messageId: queued.messageId,
-				};
-			} catch (error) {
-				return {
-					agentId,
-					accepted: false as const,
-					error: (error instanceof Error ? error.message : String(error)).slice(0, MAX_BROADCAST_ERROR_CHARS),
-				};
-			}
+			const delivery = {
+				...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
+				...(options.expectReply === true ? { expectReply: true } : {}),
+				idempotencyKey,
+			};
+			const messageOptions = senderAgentId
+				? { senderAgentId, ...delivery }
+				: this.sessionRootMessageOptions(delivery);
+			return this.enqueuePeerMessage(target, "follow_up", message, messageOptions);
 		});
 		if (created) this.notifyStateChangedBestEffort();
-		return { results };
+		return result;
 	}
 
 	followUpWorkerAgent(
@@ -528,7 +530,47 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.requireControl();
 		const agent = this.requireKnownAgent(agentId, { callerAgentId: options.senderAgentId });
 		if (agent.agentId === options.senderAgentId) throw new Error("A worker cannot message itself.");
+		const objectiveId = options.delegationObjectiveId ?? this.senderTurn(options.senderAgentId)?.objectiveId;
+		this.assertGoalContinuation(agent.agentId, objectiveId);
+		if (options.idempotencyKey) {
+			const messageId = workerAgentMessageId(this.options.parentSessionId, options.idempotencyKey);
+			const attempt = controlMessageAttemptById(this.runtimeSnapshot(), agentId, messageId);
+			const peer = attempt?.dispatch.initialPeer;
+			if (attempt && peer) {
+				assertInitialPeerReplay(attempt, message, options, this.runtimeSnapshot(), objectiveId);
+				if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) this.reconcileInitialPeer(agentId, attempt);
+				else if (
+					this.getMailbox(agentId).getMessage(messageId)?.failedAt ||
+					!this.getMailbox(agentId).hasDeliveredControlReceipt(messageId)
+				)
+					throw new Error("The first peer message was not delivered before its attempt ended.");
+				const record = this.options.getLifecycle().getRecord(attempt.taskId);
+				return { started: true, steering: false, messageId, ...(record ? { record } : {}) };
+			}
+		}
 		return this.followUpAcceptedAgent(agent, message, options);
+	}
+
+	/** Rebuild a first-contact mailbox obligation from its admitted dispatch before the attempt can run. */
+	reconcileInitialPeer(agentId: string, attempt: AttemptRuntimeState): void {
+		if (!attempt.dispatch.initialPeer) return;
+		this.assertGoalContinuation(agentId, attemptDelegationObjectiveId(attempt, this.runtimeSnapshot()));
+		const agent = this.requireKnownAgent(agentId);
+		reconcileInitialPeerMailbox(
+			attempt,
+			this.options.parentSessionId,
+			this.runtimeSnapshot(),
+			(key) => this.assertIdempotencyTarget(agentId, key),
+			(intent) => {
+				this.admit(agent, () => this.getMailbox(agentId).enqueueWithReceipt(intent));
+			},
+		);
+	}
+
+	/** A refused first contact cannot leave an unserviceable pending reply obligation. */
+	rejectInitialPeer(agentId: string, attempt: AttemptRuntimeState, reason: string): void {
+		if (attempt.dispatch.initialPeer && attempt.dispatch.controlMessageId)
+			this.getMailbox(agentId).deadLetterInitialPeer(attempt.dispatch.controlMessageId, reason);
 	}
 
 	sendSessionRootWorkerAgentMessage(
@@ -571,6 +613,9 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			authorizeRequest(request);
 		}
 		const completedReply = sourceMailbox.resolveCompletedReply(replyToMessageId, message);
+		const replyTarget = request?.senderAgentId ?? completedReply?.requestSenderId;
+		if (replyTarget && replyTarget !== this.sessionRootAddress)
+			this.assertGoalContinuation(replyTarget, this.senderTurn(sourceAgentId)?.objectiveId);
 		const activeAcknowledgementId = sourceMailbox.getReplyAcknowledgementId(replyToMessageId);
 		if (
 			completedReply &&
@@ -668,6 +713,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		return this.startIdleAgentTask(agent, message, options);
 	}
 
+	/** A goal can continue only a worker already admitted under its durable authority. */
+	private assertGoalContinuation(agentId: string, objectiveId: string | undefined): void {
+		assertGoalWorkerContinuation(this.options, agentId, objectiveId);
+	}
+
 	/**
 	 * Atomically transition one idle persistent agent to a fresh task. There is no await between the
 	 * activity check and durable prepare, so competing model calls cannot turn the loser into steering.
@@ -681,6 +731,12 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const agent = this.findSessionPeer(agentId, options);
 		if (!agent) return unstartedTask("unknown_agent");
 		this.assertControlScope(agent, options);
+		// A new-task command has its own correlation and does not carry the caller's delegation. It must not
+		// silently turn a bounded goal's work into an untagged task on a persistent worker.
+		if (this.senderTurn(options.callerAgentId)?.objectiveId)
+			throw new Error(
+				"A goal cannot start an untagged new task on an existing worker; use a goal-scoped follow-up.",
+			);
 		// Bounded ids only: what rides the durable mailbox must survive a restart without carrying a
 		// copy of the goal state, whose own durable objective is admitted below before the message is.
 		const { goal, ...correlation } = options.newTask ?? {};
@@ -690,7 +746,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		);
 		if (options.idempotencyKey !== undefined) {
 			const messageId = workerAgentMessageId(this.options.parentSessionId, options.idempotencyKey);
-			const admittedOwner = this.admittedSpecialistForControlMessage(messageId);
+			const admittedOwner = admittedSpecialistForControlMessage(this.runtimeSnapshot(), messageId);
 			if (admittedOwner && admittedOwner !== agent.agentId) {
 				// This caller turn already admitted work on another specialist; re-aiming it here would
 				// silently start different work under a receipt that means something else. No message id
@@ -751,7 +807,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	): ReturnType<WorkerAgentControlPort["startWorkerAgentTask"]> | undefined {
 		this.assertIdempotencyTarget(agentId, idempotencyKey);
 		const mailbox = this.getMailbox(agentId);
-		let attempt = this.controlMessageAttemptById(agentId, messageId);
+		let attempt = controlMessageAttemptById(this.runtimeSnapshot(), agentId, messageId);
 		if (attempt) {
 			if (attempt.dispatch.instructions !== message) {
 				throw new WorkerControlIdentityConflictError(
@@ -776,7 +832,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			if (!acceptance || acceptance.status === "completed_replay")
 				return unstartedTask("worker_task_receipt_without_attempt", messageId);
 			// Recheck after the mailbox transaction. Another admission can have prepared the turn.
-			attempt = this.controlMessageAttempt(agentId, acceptance.message);
+			attempt = controlMessageAttempt(this.runtimeSnapshot(), agentId, acceptance.message);
 			if (!attempt) {
 				if (acceptance.message.deliveredAt !== undefined)
 					return unstartedTask("worker_task_delivered_without_attempt", messageId);
@@ -891,9 +947,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private assertAttemptDependencyIdentity(attempt: AttemptRuntimeState, dependsOnTaskIds: readonly string[]): void {
-		const snapshot = this.options.getLifecycle().getTaskRuntimeSnapshot() as Partial<
-			ReturnType<WorkerLifecycle["getTaskRuntimeSnapshot"]>
-		>;
+		const snapshot = this.runtimeSnapshot() as Partial<ReturnType<WorkerLifecycle["getTaskRuntimeSnapshot"]>>;
 		const durableDependencies = snapshot.tasks?.[attempt.taskId]?.task.dependsOn;
 		if (!durableDependencies) {
 			if (dependsOnTaskIds.length > 0) {
@@ -917,12 +971,16 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	 */
 	senderTurn(senderAgentId: string | undefined): SenderTurn | undefined {
 		if (!senderAgentId || senderAgentId === this.sessionRootAddress) return undefined;
-		return senderTurn(this.options.getLifecycle().getTaskRuntimeSnapshot(), senderAgentId);
+		return senderTurn(this.runtimeSnapshot(), senderAgentId);
+	}
+
+	senderReceiptOrigin(senderAgentId: string): WorkerReceiptOrigin | undefined {
+		return senderReceiptOrigin(this.runtimeSnapshot(), senderAgentId);
 	}
 
 	/** The delegation a finished attempt was filed under, when a delegation started it; undefined for session work. */
 	private delegationOfAttempt(attemptId: string | undefined): string | undefined {
-		const snapshot = this.options.getLifecycle().getTaskRuntimeSnapshot();
+		const snapshot = this.runtimeSnapshot();
 		const attempt = attemptId === undefined ? undefined : snapshot.attempts[attemptId];
 		return attempt ? attemptDelegationObjectiveId(attempt, snapshot) : undefined;
 	}
@@ -1076,7 +1134,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (record.type !== "worker" || record.status !== "canceled" || !record.attemptId) return;
 		const attemptId = record.attemptId;
 		const currentAgent = (): AgentBindingContract | undefined => {
-			const snapshot = this.options.getLifecycle().getTaskRuntimeSnapshot();
+			const snapshot = this.runtimeSnapshot();
 			const attempt = snapshot.attempts[attemptId];
 			if (
 				attempt?.status !== "cancelled" ||
@@ -1125,7 +1183,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			if (isCurrent && !isCurrent()) return;
 			mailbox.deadLetterOrdinaryTask(
 				message.messageId,
-				`worker_task_cancelled:${reasonCode}`.slice(0, MAX_BROADCAST_ERROR_CHARS),
+				`worker_task_cancelled:${reasonCode}`.slice(0, MAX_MAILBOX_FAILURE_CHARS),
 			);
 		}
 	}
@@ -1288,36 +1346,18 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		agentId: string,
 		conversation: WorkerConversation,
 		includeFollowUp: boolean,
+		objectiveId: string,
 	): WorkerMailboxConversationMessage[] {
-		const mailbox = this.getMailbox(agentId);
-		const runsControlMessage = this.options.runsControlMessage;
-		// A host running part of its parent's work reads host events and the messages it owns; the rest stays pending.
-		const admitted = (message: WorkerAgentMessage) =>
-			!runsControlMessage || message.task?.kind === "host_event" || runsControlMessage(message.messageId);
-		const pending = mailbox.pending().filter(admitted);
-		if (pending.length === 0) return [];
-		const delivered = conversation.findDeliveredWorkerControlMessageIds(
-			pending
-				.filter((message) => message.task?.kind !== "host_event")
-				.map((message) => {
-					const projected = mailboxMessage(message);
-					if (typeof projected.content !== "string") {
-						throw new Error("Worker control transcript projection is not textual.");
-					}
-					return { messageId: message.messageId, content: projected.content };
-				}),
+		return mailboxMessagesForConversation(
+			this.getMailbox(agentId),
+			conversation,
+			includeFollowUp,
+			this.options.runsControlMessage,
+			(id) => this.acknowledgeDeliveredMailboxMessage(agentId, id),
+			this.transcript,
+			agentId,
+			objectiveId,
 		);
-		for (const messageId of delivered) this.acknowledgeDeliveredMailboxMessage(agentId, messageId);
-		return mailbox
-			.pending()
-			.filter(admitted)
-			.filter((message) => message.task?.kind === "host_event" || message.kind === "steer" || includeFollowUp)
-			.map((message) => ({
-				messageId: message.messageId,
-				instructions: message.content,
-				message: mailboxMessage(message),
-				...(message.turnOrigin ? { turnOrigin: message.turnOrigin } : {}),
-			}));
 	}
 
 	/** Acknowledge only after the exact child transcript message has been durably appended. */
@@ -1370,7 +1410,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 
 	/** Every agent: each turn and reply on it is judged by its own request message (`runsControlMessage`). */
 	private replyReconciliationAgents(): AgentBindingContract[] {
-		return Object.values(this.options.getLifecycle().getTaskRuntimeSnapshot().agents).sort(
+		return Object.values(this.runtimeSnapshot().agents).sort(
 			(left, right) => left.createdAt.localeCompare(right.createdAt) || left.agentId.localeCompare(right.agentId),
 		);
 	}
@@ -1426,12 +1466,12 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				skipReason: "terminal_handoff_retired_target_transcript_delivery",
 			};
 		}
-		const receiptOrigin = this.options.getLifecycle().getTaskRuntimeSnapshot().attempts[args.terminalAttemptId]
-			?.dispatch.receiptOrigin;
+		const receiptOrigin = this.runtimeSnapshot().attempts[args.terminalAttemptId]?.dispatch.receiptOrigin;
 		const turnOrigin = this.senderTurnOrigin(args.childAgentId, args.terminalAttemptId);
 		// A nested child's handoff belongs to the goal it ran for: the leader's turn that reports it is that goal's turn, not
 		// the session's, and a steer would be absorbed into a turn that may not be the goal's.
 		const delegationObjectiveId = this.delegationOfAttempt(args.terminalAttemptId);
+		this.assertGoalContinuation(parent.agentId, delegationObjectiveId);
 		// Admitted as every send is: an idle parent holds no claim on its project conversation, and its mailbox needs one.
 		const queued = this.admit(parent, () =>
 			this.getMailbox(parent.agentId).enqueueWithReceipt({
@@ -1466,37 +1506,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.runtimeWaiters.clear();
 	}
 
-	private controlMessageAttempt(agentId: string, message: WorkerAgentMessage): AttemptRuntimeState | undefined {
-		const attempt = this.controlMessageAttemptById(agentId, message.messageId);
-		if (attempt && attempt.dispatch.instructions !== message.content) {
-			throw new Error(`Worker control message '${message.messageId}' conflicts with its durable dispatch.`);
-		}
-		return attempt;
-	}
-
-	/**
-	 * The specialist a caller turn already admitted work on, whichever entrance admitted it. One
-	 * durable control-message identity owns exactly one task, so a later start that names a DIFFERENT
-	 * specialist under the same identity is a different request, not a replay of this one.
-	 */
-	private admittedSpecialistForControlMessage(messageId: string): string | undefined {
-		for (const attempt of Object.values(this.options.getLifecycle().getTaskRuntimeSnapshot().attempts)) {
-			const owner = attempt.dispatch.controlMessageId === messageId && workerIdForAttempt(attempt);
-			if (owner) return owner;
-		}
-		return undefined;
-	}
-
-	private controlMessageAttemptById(agentId: string, messageId: string): AttemptRuntimeState | undefined {
-		const matches = Object.values(this.options.getLifecycle().getTaskRuntimeSnapshot().attempts).filter(
-			(attempt) => attempt.dispatch.logicalLaneId === agentId && attempt.dispatch.controlMessageId === messageId,
-		);
-		if (matches.length > 1) {
-			throw new Error(`Worker control message '${messageId}' owns multiple durable attempts.`);
-		}
-		return matches[0];
-	}
-
 	private requireControl(): void {
 		if (!this.options.isControlAvailable()) {
 			throw new Error("Worker delegation control is unavailable in this UAC surface.");
@@ -1518,16 +1527,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private agentIsInCallerSubtree(target: AgentBindingContract, callerAgentId: string): boolean {
-		const caller = this.options.getLifecycle().getAgent(callerAgentId);
-		if (!caller) return false;
-		let cursor: AgentBindingContract | undefined = target;
-		const visited = new Set<string>();
-		while (cursor && !visited.has(cursor.agentId)) {
-			if (cursor.agentId === caller.agentId) return true;
-			visited.add(cursor.agentId);
-			cursor = cursor.parentAgentId ? this.options.getLifecycle().getAgent(cursor.parentAgentId) : undefined;
-		}
-		return false;
+		return agentIsInCallerSubtree(target, callerAgentId, (id) => this.options.getLifecycle().getAgent(id));
 	}
 
 	private requireControllableAgent(agentId: string, scope: WorkerAgentControlScope): AgentBindingContract {
@@ -1546,7 +1546,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	 */
 	senderTurnOrigin(senderAgentId: string | undefined, attemptId?: string): TurnOriginRecord | undefined {
 		if (senderAgentId && senderAgentId !== this.sessionRootAddress)
-			return agentThirdPartyOrigin(this.options.getLifecycle().getTaskRuntimeSnapshot(), senderAgentId, attemptId);
+			return agentThirdPartyOrigin(this.runtimeSnapshot(), senderAgentId, attemptId);
 		const origin = this.options.getRunTurnOrigin?.();
 		return origin?.thirdParty ? origin : undefined;
 	}
@@ -1581,22 +1581,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private getMailbox(agentId: string): WorkerAgentMailbox {
-		const agent = this.options.getLifecycle().getAgent(agentId);
-		const projectClaim = agent ? this.options.peekConversationClaim?.(agent) : undefined;
-		let mailbox = this.mailboxes.get(agentId);
-		if (!mailbox || !isDeepStrictEqual(mailbox.getProjectClaim(), projectClaim)) {
-			mailbox = new WorkerAgentMailbox({
-				agentDir: this.options.agentDir,
-				orchestrationHome: this.options.orchestrationHome,
-				parentSessionId: this.options.parentSessionId,
-				agentId,
-				projectClaim,
-				assertNewIntake: () =>
-					assertWorkerMailboxAcceptsIntake(this.options.getLifecycle().getTaskRuntimeSnapshot(), agentId),
-			});
-			this.mailboxes.set(agentId, mailbox);
-		}
-		return mailbox;
+		return getWorkerControlMailbox(agentId, this.mailboxes, this.options);
 	}
 
 	withModelTransferSourceAdmission<T>(agentId: string, publish: () => T): T {
@@ -1643,10 +1628,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private reusableTaskAdmissionSkipReason(agentId: string): string | undefined {
-		const admission = evaluateReusableWorkerTaskAdmission(
-			this.options.getLifecycle().getTaskRuntimeSnapshot(),
-			agentId,
-		);
+		const admission = evaluateReusableWorkerTaskAdmission(this.runtimeSnapshot(), agentId);
 		return admission.ok ? undefined : admission.reasonCode;
 	}
 
@@ -1668,10 +1650,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private agentIdsWithPendingDelegatedMessage(delegationObjectiveId: string): string[] {
-		return Object.keys(this.options.getLifecycle().getTaskRuntimeSnapshot().agents).filter((agentId) =>
-			this.getMailbox(agentId)
-				.pending()
-				.some((message) => message.delegationObjectiveId === delegationObjectiveId),
+		return agentsWithPendingDelegation(
+			Object.keys(this.runtimeSnapshot().agents),
+			(id) => this.getMailbox(id),
+			delegationObjectiveId,
 		);
 	}
 
@@ -1710,13 +1692,16 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		onAdmitted?: () => void,
 		admittedOrigin?: WorkerReceiptOrigin,
 	): QueuedPeerMessage {
+		this.assertGoalContinuation(
+			target.agentId,
+			options.delegationObjectiveId ?? this.senderTurn(options.senderAgentId)?.objectiveId,
+		);
 		if (options.idempotencyKey !== undefined) {
 			this.assertIdempotencyTarget(target.agentId, options.idempotencyKey);
 		}
-		// Observation only: this view may predate the claim that admission acquires below.
 		const replay = this.isAcceptedControlReplay(target.agentId, options.idempotencyKey);
 		const sender = options.senderAgentId;
-		const snapshot = this.options.getLifecycle().getTaskRuntimeSnapshot();
+		const snapshot = this.runtimeSnapshot();
 		const activeSender =
 			sender && sender !== this.sessionRootAddress ? snapshot.agents[sender]?.activeAttemptId : undefined;
 		const {
@@ -1724,8 +1709,20 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			receiptOrigin: hostOrigin,
 			agentWords,
 			ownerDirect: requestedOwnerDirect,
+			externalEvidence: requestedEvidence,
 			...peerOptions
 		} = options;
+		const delegationObjectiveId = requestedDelegation ?? this.senderTurn(sender)?.objectiveId;
+		const externalEvidence =
+			replay && options.idempotencyKey
+				? replayedPeerEvidence(
+						this.getMailbox(target.agentId),
+						workerAgentMessageId(this.options.parentSessionId, options.idempotencyKey),
+						content,
+						{ ...options, ...(delegationObjectiveId ? { delegationObjectiveId } : {}) },
+						task,
+					)
+				: requestedEvidence;
 		const ownerDirect = !replay && sender === this.sessionRootAddress && requestedOwnerDirect === true;
 		const receiptOrigin = replay
 			? undefined
@@ -1736,18 +1733,15 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 						? snapshot.attempts[activeSender]?.dispatch.receiptOrigin
 						: undefined
 					: this.options.captureReceiptOrigin?.()));
-		// The sender's third party's words travel with what it writes, another agent's words the session hands on carry
-		// their own; a replay keeps the stored message's.
+		// Replays retain the original origin; new messages inherit the sender's words.
 		const turnOrigin = replay ? undefined : agentWords ? agentWords.turnOrigin : this.senderTurnOrigin(sender);
-		// The delegation the words belong to: the root's host-only tag, else the delegation the sender's own turn is filed
-		// under, so a leader's bots' turns stay that delegation's. A replay keeps the stored message's.
-		const delegationObjectiveId = replay ? undefined : (requestedDelegation ?? this.senderTurn(sender)?.objectiveId);
 		const enqueue = () => {
 			assertWorkerReceiptAdmission(receiptOrigin);
 			return this.getMailbox(target.agentId).enqueueWithReceipt({
 				kind,
 				content,
 				...peerOptions,
+				...(externalEvidence ? { externalEvidence } : {}),
 				...(receiptOrigin ? { receiptOrigin } : {}),
 				...(turnOrigin ? { turnOrigin } : {}),
 				...(delegationObjectiveId ? { delegationObjectiveId } : {}),
@@ -1774,7 +1768,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		// The reconciled independent verification of this exact generation, when its result asked for one.
 		const verification =
 			attempt?.result?.nextAction === "independent_verification_required"
-				? attemptVerification(this.options.getLifecycle().getTaskRuntimeSnapshot(), attempt)
+				? attemptVerification(this.runtimeSnapshot(), attempt)
 				: undefined;
 		const endedTask =
 			activity === "idle" && agent.status === "registered" && attempt?.result
@@ -1807,7 +1801,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			attempt !== undefined &&
 			!attempt.dispatch.ownerDirect &&
 			!endedTask?.parentReviewed &&
-			attemptAwaitsParent(this.options.getLifecycle().getTaskRuntimeSnapshot(), attempt)
+			attemptAwaitsParent(this.runtimeSnapshot(), attempt)
 				? { awaitingParent: true as const }
 				: {}),
 			...(endedTask?.hostVerdict ? { hostVerdict: endedTask.hostVerdict } : {}),
@@ -1825,7 +1819,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (!claim) return undefined;
 		const advice = deriveWorkerDispositionFromProjections({
 			claim,
-			snapshot: this.options.getLifecycle().getTaskRuntimeSnapshot(),
+			snapshot: this.runtimeSnapshot(),
 			goal: this.options.getGoalState?.(),
 			laneId,
 			attemptId: attempt.attemptId,
@@ -1841,7 +1835,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	hasAcceptedControlReplay(idempotencyKey: string): boolean {
 		const messageId = workerAgentMessageId(this.options.parentSessionId, idempotencyKey);
 		return (
-			this.admittedSpecialistForControlMessage(messageId) !== undefined ||
+			admittedSpecialistForControlMessage(this.runtimeSnapshot(), messageId) !== undefined ||
 			this.acceptedMailboxTarget(messageId) !== undefined
 		);
 	}
@@ -1854,7 +1848,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	private acceptedMailboxTarget(messageId: string, excluding?: string): string | undefined {
-		for (const agent of Object.values(this.options.getLifecycle().getTaskRuntimeSnapshot().agents)) {
+		for (const agent of Object.values(this.runtimeSnapshot().agents)) {
 			if (agent.agentId === excluding) continue;
 			if (this.getMailbox(agent.agentId).controlAcceptance(messageId)) return agent.agentId;
 		}

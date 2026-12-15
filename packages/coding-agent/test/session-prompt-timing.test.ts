@@ -8,7 +8,7 @@ import {
 import { toolClockTimingMatches } from "../src/core/routines/routine-tool-timing.ts";
 
 function compile(text: string, timing: IntakeTiming) {
-	const match = /(?:every|a cada|cada) /i.exec(text);
+	const match = /\b(?:every|a cada|cada) /i.exec(text);
 	if (!match) throw new Error("test requires a timing phrase");
 	return compileIntakeTiming(timing, {
 		owner: { text },
@@ -62,6 +62,28 @@ it.each([
 			dailyWindow: { start: "08:00", end: "18:00", everyMinutes: 30 },
 			timeZone: "America/Sao_Paulo",
 			wakeSession: true,
+		},
+	});
+});
+
+it.each([
+	["Verifique a fila a cada 30 minutos das 08:00 às 18:00 somente", "a cada"],
+	["Revisa la cola cada 30 minutos de 08:00 a 18:00 solamente", "cada"],
+])("grounds the task separately from the stated local window: %s", (text, phrase) => {
+	const at = text.indexOf(phrase);
+	const result = compileIntakeTiming(window, {
+		owner: { text },
+		when: { start: at, end: text.length },
+		instruction: { start: 0, end: at - 1 },
+		sentAt: Date.parse("2026-01-01T00:00:00Z"),
+		now: Date.parse("2026-01-01T00:00:00Z"),
+		hostTimeZone: "America/Sao_Paulo",
+	});
+	expect(result).toMatchObject({
+		schedule: {
+			kind: "calendar",
+			dailyWindow: { start: "08:00", end: "18:00", everyMinutes: 30 },
+			timeZone: "America/Sao_Paulo",
 		},
 	});
 });

@@ -1,12 +1,13 @@
 import "../builtin-install.ts";
-import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
-import { DEFAULT_GOAL_WORKER_WAIT_MS } from "../../../../src/core/goals/goal-continuation-defaults.ts";
-import { editPersistedGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
+import {
+	DEFAULT_GOAL_WORKER_WAIT_MS,
+	EXPIRED_WORKER_RECHECK_MS,
+} from "../../../../src/core/goals/goal-continuation-defaults.ts";
+import { persistGoalAction } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
-	deliveredLines,
 	enqueueRoot,
 	enqueueStepWorker,
 	latestAttemptOf,
@@ -33,37 +34,16 @@ const SECOND = "watch-second";
 const SUMMARY = "watch-summary";
 const GOAL = "Watch the retry limit from two angles and combine the readings.";
 const GOAL_ID = `${LABEL}-goal`;
-const TIMEOUT_TURN_TOKENS = 2_000;
 const TEN_MINUTES_MS = 600_000;
 /** One step of the orchestration clock the wait runs out on, short enough for the worker's lease to stay live. */
 const CLOCK_STEP_MS = 60_000;
-const PLAN_TIMEOUT_INSTRUCTION =
-	"The plan stopped progressing. Inspect the named steps and their results, then replan only the work still stuck.";
 /**
  * What the plan's wait timeout is built from: one running step and the default worker wait. The same two numbers the
  * decision's own message reads.
  */
 const TIMEOUT_MESSAGE = `The plan has shown no progress for ${Math.round((DEFAULT_GOAL_WORKER_WAIT_MS / 3_600_000) * 10) / 10} h on 1 pending step(s) (${SECOND}). Continue the goal with what is known and re-plan what is stuck.`;
 
-/**
- * A plan under a goal: the goal's wait on the plan's running steps. The session runs with System One off, because this
- * phase proves timers and wakes, which no judgment decides.
- *
- * In one turn the root starts a goal and, under it, a plan of two read-only steps and a collect join over them; both steps
- * are held at their first request, so the plan is in flight and the goal's continuation decision waits on it. The goal is
- * recorded without requirements, and the continuation runs at the owner's default delay of zero: a goal that did not wait
- * here would prompt the root again and again while the plan runs. The wake is armed on the goal's port for what is left of
- * the plan's wait, an early wake only re-arms, and a step's settlement re-decides it at once. The deadline belongs to the
- * orchestration clock: once that clock is past the plan's last movement plus the maximum worker wait, the decision is the
- * wait timeout, and the one wake that fires then spends the owner's last turn, which stops the goal as budget_limited. The
- * plan is not affected by the stop: its running step finishes, the plan closes and the root is told its result in one
- * request.
- *
- * A running step holds a durable lease stamped and checked on the orchestration clock, and the lease lives a minute and a
- * half of that clock. The phase therefore walks the orchestration clock forward in steps and fires the running worker's lease
- * heartbeat between them, as production heartbeats do, so that the step is still live when the wait runs out. A single jump
- * of the whole wait would expire the lease and the step could never report.
- */
+/** A goal waits for a live plan, rechecks an expired wait without a paid root turn, and continues after a real step settles. */
 export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
 	const started = createBarrier();
@@ -293,82 +273,80 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 		rootsBeforeDeadline,
 	);
 
-	// 7. The owner's budget leaves room for exactly one more turn: the one wake that fires submits one root request, and its
-	// charge stops the goal.
-	const tokensUsed = session.getGoalStateSnapshot()?.tokensUsed ?? 0;
-	const edited = editPersistedGoal(session, { userGoal: GOAL, tokenBudget: tokensUsed + TIMEOUT_TURN_TOKENS });
-	expect(edited.ok, `${LABEL}: the owner's budget edit is applied`).toBe(true);
-	const passSeen: {
-		action?: string;
-		reasonCode?: string;
-		message?: string;
-		instruction?: string;
-		stepIds?: string[];
-	} = {};
-	const passReached = createBarrier();
-	enqueueRoot(world, {
-		name: `${LABEL}-timeout-pass`,
-		check: (request) => {
-			const current = decision();
-			passSeen.action = current.action;
-			passSeen.reasonCode = current.reasonCode;
-			passSeen.message = current.message;
-			const lines = deliveredLines(request);
-			passSeen.instruction = lines.find((line) => line === PLAN_TIMEOUT_INSTRUCTION);
-			const factsLine = lines.find((line) => line.startsWith('{"untrustedObjective":'));
-			passSeen.stepIds = factsLine ? JSON.parse(factsLine).timedOutPlanSteps : undefined;
-			passReached.release();
-		},
-		reply: {
-			content: [{ type: "text", text: "The plan's steps are still running." }],
-			usage: { ...createEmptyUsage(), output: TIMEOUT_TURN_TOKENS, totalTokens: TIMEOUT_TURN_TOKENS },
-		},
+	// 7. The deadline joins the still-running attempt for a bounded recheck, without a paid root turn.
+	const waitStarted = createBarrier();
+	const waitEnded = createBarrier();
+	const nextWaitStarted = createBarrier();
+	const nextWaitEnded = createBarrier();
+	let waitEnd: string | undefined;
+	let waitBound: { kind: string; ms: number } | undefined;
+	let waitSeq: number | undefined;
+	let nextWaitSeq: number | undefined;
+	let nextWaitEnd: string | undefined;
+	const unsubscribeWait = session.subscribe((event) => {
+		if (event.type !== "wait" || event.id !== "objective.running_attempts") return;
+		if (event.phase === "start") {
+			if (waitSeq === undefined) {
+				waitSeq = event.seq;
+				waitBound = event.bound;
+				waitStarted.release();
+			} else {
+				nextWaitSeq = event.seq;
+				nextWaitStarted.release();
+			}
+		}
+		if (event.phase === "end" && event.seq === waitSeq) {
+			waitEnd = event.end?.kind;
+			waitEnded.release();
+		}
+		if (event.phase === "end" && event.seq === nextWaitSeq) {
+			nextWaitEnd = event.end?.kind;
+			nextWaitEnded.release();
+		}
 	});
 	const wakeMark = world.warnings.length;
+	const tokensBeforeDeadline = session.getGoalStateSnapshot()?.tokensUsed;
 	const deadlineDelay = world.timers.armedDelays(WAKE_OWNER)[0]!;
-	expect(
-		world.timers.advance(WAKE_OWNER, deadlineDelay),
-		`${LABEL}: the plan's wake fires at the deadline the orchestration clock set`,
-	).toBe(1);
-	await withDeadline(trace, `${LABEL}: the timeout pass reaches the root`, passReached.promise);
-	await withDeadline(trace, `${LABEL}: the timeout pass settles`, session.waitForForegroundIdle());
-	expect(
-		passSeen,
-		`${LABEL}: the woken pass runs on the plan's wait timeout and submits one continuation turn`,
-	).toEqual({
-		action: "continue",
-		reasonCode: "worker_wait_timeout",
-		message: TIMEOUT_MESSAGE,
-		instruction: PLAN_TIMEOUT_INSTRUCTION,
-		stepIds: [SECOND],
+	expect(world.timers.advance(WAKE_OWNER, deadlineDelay)).toBe(1);
+	await withDeadline(trace, `${LABEL}: recovery wait starts`, waitStarted.promise);
+	expect(waitBound).toEqual({ kind: "deadline", ms: EXPIRED_WORKER_RECHECK_MS });
+	expect(attemptOf(SECOND)?.status).toBe("running");
+	expect(rootRequests().length).toBe(rootsBeforeDeadline);
+	expect(session.getGoalStateSnapshot()?.tokensUsed).toBe(tokensBeforeDeadline);
+	expect(world.timers.advance("worker-wait", EXPIRED_WORKER_RECHECK_MS)).toBeGreaterThanOrEqual(1);
+	await withDeadline(trace, `${LABEL}: recovery wait ends`, waitEnded.promise);
+	expect(waitEnd).toBe("timed_out");
+	await withDeadline(trace, `${LABEL}: continuation is rearmed`, world.timers.whenArmed(WAKE_OWNER));
+	expect(rootRequests().length).toBe(rootsBeforeDeadline);
+	expect(session.getGoalStateSnapshot()?.tokensUsed).toBe(tokensBeforeDeadline);
+	expect(world.warnings.slice(wakeMark)).toEqual([]);
+	expect(world.timers.advance(WAKE_OWNER, world.timers.armedDelays(WAKE_OWNER)[0]!)).toBe(1);
+	await withDeadline(trace, `${LABEL}: the rearmed recovery joins the attempt`, nextWaitStarted.promise);
+	expect(rootRequests().length).toBe(rootsBeforeDeadline);
+
+	// 8. The real result wakes the plan continuation and reaches the root.
+	const rootsBeforeRelease = rootRequests().length;
+	const resultTurnEnded = createBarrier();
+	const unsubscribeEnd = session.subscribe((event) => {
+		if (event.type === "agent_end") resultTurnEnded.release();
 	});
-	expect(
-		world.provider.reached.slice(mark).filter((name) => name.startsWith(`${ROOT_TRACK}:${LABEL}-timeout`)),
-		`${LABEL}: the pass submits exactly one root request`,
-	).toEqual([`${ROOT_TRACK}:${LABEL}-timeout-pass`]);
-	expect(session.getGoalStateSnapshot()?.status, `${LABEL}: the turn's charge stops the goal`).toBe("budget_limited");
-	expect(world.timers.armedDelays(WAKE_OWNER), `${LABEL}: the stopped goal arms nothing`).toEqual([]);
-	expect(world.warnings.slice(wakeMark), `${LABEL}: the timeout pass warns nothing`).toEqual([]);
-
-	// 8. The plan is unaffected by the goal's stop while its step still runs.
-	expect(
-		{ attempt: attemptOf(SECOND)?.status, goal: session.getGoalStateSnapshot()?.status },
-		`${LABEL}: the plan's running step is unaffected by the goal's stop`,
-	).toEqual({ attempt: "running", goal: "budget_limited" });
-
-	// 9. Released, the step settles, the plan closes and the root is told the plan's result in one request: the only root
-	// request after the timeout turn.
-	const rootsAfterStop = rootRequests().length;
 	enqueueRoot(
 		world,
 		planUpdateStep(`${LABEL}-plan-done`, "PLAN_DONE", () => done.release()),
 	);
 	secondMayReport.release();
+	await withDeadline(trace, `${LABEL}: the real terminal releases the wait`, nextWaitEnded.promise);
+	expect(nextWaitEnd).toBe("satisfied");
+	unsubscribeWait();
 	await withDeadline(trace, `${LABEL}: the plan's result reaches the root`, done.promise);
+	await withDeadline(trace, `${LABEL}: the result turn ends`, resultTurnEnded.promise);
+	unsubscribeEnd();
+	// An active goal's armed continuation counts as foreground occupancy; hold it after observing the result.
+	expect(persistGoalAction(session, "pause").ok).toBe(true);
 	await withDeadline(trace, `${LABEL}: the root is idle again`, session.waitForForegroundIdle());
 	expect(
-		{ closed: plan().closed?.status, root: rootRequests().slice(rootsAfterStop) },
-		`${LABEL}: the settled plan closes and the root is told its result in one request`,
+		{ closed: plan().closed?.status, root: rootRequests().slice(rootsBeforeRelease) },
+		`${LABEL}: the settled plan closes and its result reaches the root`,
 	).toEqual({ closed: "settled", root: [`${ROOT_TRACK}:${LABEL}-plan-done`] });
 
 	// 10. The owner of the plan disposes cleanly.

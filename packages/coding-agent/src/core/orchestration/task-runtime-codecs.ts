@@ -105,7 +105,9 @@ import {
 } from "./contracts.ts";
 import {
 	DISPATCH_FIELDS,
+	dispatchExecutionKind,
 	dispatchPlacement,
+	initialPeerDispatchField,
 	objectiveRouteOriginFields,
 	ownerDirectDispatchField,
 	reviewScopeDispatchField,
@@ -345,10 +347,7 @@ export function prepareDispatch(dispatch: OrchestrationDispatchRequest, label: s
 
 export function dispatchFromValue(value: unknown, label: string): OrchestrationDispatchRequest {
 	const dispatch = exactRecord(value, label, DISPATCH_FIELDS);
-	const executionKind = dispatch.executionKind;
-	if (executionKind !== undefined && executionKind !== "in-process" && executionKind !== "managed-process") {
-		throw new DurableTaskRuntimeError(`${label}.executionKind is invalid.`);
-	}
+	const executionKind = dispatchExecutionKind(dispatch.executionKind, label);
 	const lane = optionalIdentifiers(dispatch, label, "logicalLaneId");
 	const control = optionalIdentifiers(dispatch, label, "controlMessageId", "controlForkMode");
 	const parent = optionalIdentifiers(dispatch, label, "parentAgentId");
@@ -384,6 +383,7 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 			? undefined
 			: dispatchIdentifierArray(dispatch.goalRequirementKeys, `${label}.goalRequirementKeys`);
 	return {
+		...initialPeerDispatchField(dispatch, label),
 		...objectiveRouteOriginFields(dispatch.objectiveRouteOrigin),
 		taskId: dispatchIdentifier(dispatch.taskId, `${label}.taskId`),
 		profileId: dispatchIdentifier(dispatch.profileId, `${label}.profileId`),

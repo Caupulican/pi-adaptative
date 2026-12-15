@@ -186,6 +186,32 @@ const startInternal = Reflect.get(WorkerDelegationController.prototype, "startIn
 ) => unknown;
 
 describe("worker tree attempt admission at materialization", () => {
+	it("does not relabel a closed delegation's queued work as session work", () => {
+		const { lifecycle, directory } = lifecycleFor(2);
+		try {
+			failCurrentTask(lifecycle, ROOT_AGENT);
+			const runtime = lifecycle.ledger.runtime;
+			runtime.createObjective({ objectiveId: "delegation-closed", title: "Closed", description: "Finished goal" });
+			runtime.cancelObjective("delegation-closed");
+			expect(() =>
+				lifecycle.prepareAgentTurn({
+					agentId: ROOT_AGENT,
+					instructions: "Late goal work",
+					controlMessageId: "late-goal",
+					delegationObjectiveId: "delegation-closed",
+				}),
+			).toThrow(/existing active delegation/);
+			const ordinary = lifecycle.prepareAgentTurn({
+				agentId: ROOT_AGENT,
+				instructions: "Owner follow-up",
+				controlMessageId: "owner-follow-up",
+			});
+			expect(lifecycle.getTask(ordinary.attempt.taskId)?.task.objectiveId).toBe(`session:${sessionId}`);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("recovers the originating route of a reused specialist and keeps its next assignment independent", () => {
 		const { lifecycle, directory } = lifecycleFor(2);
 		try {

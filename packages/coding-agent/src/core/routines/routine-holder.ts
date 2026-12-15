@@ -3,8 +3,8 @@
  * monitor samples, and what its watch slots count. The store reads routines by holder, so a runtime never sees another
  * session's routines and ownership is a property of the read, not of each caller's filter.
  *
- * A root session ("session") holds the routines that target it and the bot and team routines, which any root session
- * dispatches. A bot's own session ("own-watches") holds only the watches it armed, which target its own session id: its
+ * A root session ("session") holds the routines that target it and the bot and team routines. Team dispatch also requires
+ * the captured project to match the root. A bot's own session ("own-watches") holds only the watches it armed: its
  * runtime samples them and wakes it, and no root runtime ever does. Interval, calendar and event routines of a bot
  * session are not held by anyone.
  */
@@ -17,6 +17,19 @@ export type RoutineScope = "session" | "own-watches";
 export interface RoutineHolder {
 	readonly sessionId: string;
 	readonly scope: RoutineScope;
+}
+
+/** Team schedules can only be claimed by an open root in the captured project. */
+export function servesTeamRoutine(
+	routine: Pick<RoutineDefinitionView, "target" | "teamProjectCwd">,
+	servesProject: ((cwd: string) => boolean) | undefined,
+): boolean {
+	return (
+		routine.target.kind === "team" &&
+		!!routine.target.teamIncarnationId &&
+		!!routine.teamProjectCwd &&
+		servesProject?.(routine.teamProjectCwd) === true
+	);
 }
 
 /** Whether `holder`'s runtime holds `routine` (see the module comment). */

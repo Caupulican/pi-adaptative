@@ -29,6 +29,12 @@ export function goalMailWait(input: {
 	readonly now: number;
 	readonly answersInSession: (agentId: string) => boolean;
 	readonly holdsMail: (agentId: string, mailId: string) => boolean;
+	/** True only for a live, leased worker serving this mail's own request. */
+	readonly activeWorker?: (mail: GoalMail) => boolean;
+	/** Live mail spend is not yet charged to a leader's finite budget. */
+	readonly budgetLimited?: boolean;
+	/** Absolute limit from the original persisted wait, independent of renewable worker leases. */
+	readonly activeLimitMs: number;
 }): { waits: boolean; timedOut?: { mail: GoalMail; cause: string } } {
 	let waits = false;
 	let timedOut: { mail: GoalMail; cause: string } | undefined;
@@ -56,16 +62,33 @@ export function goalMailWait(input: {
 		}
 		waits = true;
 		input.mail.awaited(mail.mailId);
-		if (mail.awaitedAt !== undefined && input.now - mail.awaitedAt >= MAIL_HOLD_LIMIT_MS)
+		if (mail.awaitedAt !== undefined && input.now - mail.awaitedAt >= MAIL_HOLD_LIMIT_MS) {
+			let active = false;
+			if (holding === "held" && input.activeWorker) {
+				try {
+					active = input.activeWorker(mail);
+				} catch (error) {
+					harnessLog.warn("leaders", "a goal's mail worker could not be verified", () => ({
+						agentId: mail.agentId,
+						error: error instanceof Error ? error.message : String(error),
+					}));
+				}
+			}
+			if (active && !input.budgetLimited && input.now - mail.awaitedAt < input.activeLimitMs) continue;
 			timedOut ??= {
 				mail,
 				cause:
-					holding === "unreadable"
-						? "mail could not be read"
-						: holding === "sending"
-							? "the send has not returned"
-							: "the reply has not arrived",
+					active && input.budgetLimited
+						? "live spend not verified"
+						: active
+							? "active mail wait reached its maximum duration"
+							: holding === "unreadable"
+								? "mail could not be read"
+								: holding === "sending"
+									? "the send has not returned"
+									: "the reply has not arrived",
 			};
+		}
 	}
 	return { waits, ...(timedOut ? { timedOut } : {}) };
 }

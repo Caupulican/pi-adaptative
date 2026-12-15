@@ -795,7 +795,7 @@ describe("gateway accounting", () => {
 		expect(gate.getUsage()).toMatchObject({ wallClockMs: 25, totalTokens: 15 });
 		gate.flushUsage();
 		expect(port.record).toHaveBeenCalledWith(
-			{ ...baseline, activeWallClockMs: 25, outputTokens: 4, totalTokens: 4, costUsd: 0.25 },
+			{ ...baseline, activeWallClockMs: 25, outputTokens: 4, totalTokens: 4, costUsd: 0.25, meteredCostUsd: 0.25 },
 			{ final: true },
 		);
 	});

@@ -30,7 +30,7 @@ import {
 	routineStartWindow,
 	routineZoneUnsupported,
 } from "./routine-contract.ts";
-import type { RoutineHolder, RoutineScope } from "./routine-holder.ts";
+import { type RoutineHolder, type RoutineScope, servesTeamRoutine } from "./routine-holder.ts";
 import type { RoutineOriginLoss } from "./routine-origin-reach.ts";
 import { lostOriginRoutines, settleUndeliverableResults } from "./routine-origin-settlement.ts";
 import type { RoutineDeliveryReceipt } from "./routine-parent-input.ts";
@@ -90,6 +90,8 @@ interface RoutineSchedulerDeps {
 	readonly scope: RoutineScope;
 	readonly namedBotClock?: NamedBotScheduleClock;
 	projectBotFallback?(routine: RoutineDefinitionView): boolean;
+	/** Whether this root serves a team schedule's captured project. */
+	servesTeamProject?(cwd: string): boolean;
 	readonly owner: string;
 	isDisposed(): boolean;
 	canDispatch(): boolean;
@@ -230,13 +232,18 @@ export class RoutineSchedulerController {
 	run(routineId: string, expectedRevision: number | undefined, commandId: string): string {
 		if (!this.active) throw new Error("Routine scheduler is disposed.");
 		const definition = this.deps.store.getRoutine(routineId);
+		if (definition?.target.kind === "team" && !this.canClaim(definition))
+			throw new Error(
+				"A team schedule requires an open root in its saved project. Update a legacy schedule to bind it first.",
+			);
 		const named = definition && this.deps.namedBotClock?.manual(definition, expectedRevision, commandId);
 		if (named) return named;
 		const saved = definition && routineReceiptOrigin(definition);
 		if (saved) this.deps.captureOriginGuard(saved)();
 		const occurrence = this.deps.store.claimManualRoutineOccurrence({
 			routineId,
-			expectedRevision,
+			expectedRevision:
+				definition?.target.kind === "team" ? (expectedRevision ?? definition.revision) : expectedRevision,
 			commandId,
 			parentSessionId: this.deps.parentSessionId,
 			receiptOrigin: this.deps.getReceiptOrigin(),
@@ -548,6 +555,11 @@ export class RoutineSchedulerController {
 			limit: CLAIM_BATCH_SIZE,
 			parentSessionId: this.deps.parentSessionId,
 			eligibleRoutineIds,
+			teamScheduleRevisions: new Map(
+				eligibleRoutines
+					.filter((routine) => routine.target.kind === "team")
+					.map((routine) => [routine.routineId, routine.revision]),
+			),
 			eligibleOccurrenceIds: recoverable.map((occurrence) => occurrence.occurrenceId),
 			// Away, only pinned routines run, so no origin is captured from the closed session.
 			...(away ? { away: away.gate() } : { receiptOrigin: this.deps.getReceiptOrigin() }),
@@ -1058,7 +1070,9 @@ export class RoutineSchedulerController {
 	}
 
 	/** Direct prompts need the open root session; all other claims need the dispatch capability. */
-	private canClaim(routine: Pick<RoutineDefinitionView, "schedule" | "target">): boolean {
+	private canClaim(routine: Pick<RoutineDefinitionView, "schedule" | "target" | "teamProjectCwd">): boolean {
+		if (routine.target.kind === "team")
+			return !this.deps.away && servesTeamRoutine(routine, this.deps.servesTeamProject) && this.deps.canDispatch();
 		return isSessionPromptSchedule(routine.schedule)
 			? this.sessionOpenedAt !== undefined &&
 					!this.deps.away &&

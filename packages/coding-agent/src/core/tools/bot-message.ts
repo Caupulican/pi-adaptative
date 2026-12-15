@@ -15,7 +15,7 @@ const sharedProperties = {
 			minLength: 1,
 			maxLength: 128,
 			description:
-				"This conversation's group; cannot reach another group. To open one, ask the parent to run /team create <id> <bot1,bot2>; direct conversations cannot enter group mailboxes.",
+				"This conversation's group; cannot reach another group. Ask the parent to create a team if needed. Direct conversations cannot enter group mailboxes.",
 		}),
 	),
 	message: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),

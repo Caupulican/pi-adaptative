@@ -15,14 +15,14 @@ afterEach(() => {
 	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(changes: Partial<PlacerJobRecord> = {}) {
+function fixture(changes: Partial<PlacerJobRecord> = {}, ordinary = false) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-leader-refusal-"));
 	directories.push(directory);
 	const offer: JobOffer = {
 		v: 1,
 		jobId: "turn-one",
-		kind: "leader",
-		leader: { objectiveId: "delegation-one", role: "leader", budgetUsd: 1 },
+		kind: ordinary ? "task" : "leader",
+		...(!ordinary ? { leader: { objectiveId: "delegation-one", role: "leader" as const, budgetUsd: 1 } } : {}),
 		label: "Read evidence",
 		instructions: "Inspect and report.",
 		envelope: { writes: false },
@@ -166,15 +166,18 @@ it("settles a late final invoice on its original attempt after a retry", async (
 });
 
 it("replays the charge if the invoice settlement could not be written", async () => {
-	const outcome = { status: "succeeded", summary: "Finished." } as const;
-	const f = fixture({
-		v: 2,
-		state: "terminal",
-		outcome,
-		outcomeDigest: digestOutcome(outcome),
-		appliedAt: 2000,
-		finalInvoice: { costUsd: 0.05, meteredCostUsd: 0.05 },
-	});
+	const outcome = { status: "succeeded", summary: "Finished before billing was known." } as const;
+	const f = fixture(
+		{
+			v: 2,
+			state: "terminal",
+			outcome,
+			outcomeDigest: digestOutcome(outcome),
+			appliedAt: 2000,
+			finalInvoice: { costUsd: 0.05, meteredCostUsd: 0.05 },
+		},
+		true,
+	);
 	try {
 		f.charge.mockReturnValue("charged");
 		const store = Reflect.get(f.client, "store") as JobStore;
@@ -198,7 +201,11 @@ it("replays the charge if the invoice settlement could not be written", async ()
 });
 
 it("applies an invoice already present when the original end is recorded", async () => {
-	const outcome = { status: "succeeded", summary: "Finished." } as const;
+	const outcome = {
+		status: "blocked",
+		blockerCode: "unclassified",
+		summary: "Stopped before billing was known.",
+	} as const;
 	const f = fixture({
 		v: 2,
 		state: "terminal",

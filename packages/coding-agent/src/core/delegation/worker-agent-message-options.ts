@@ -39,6 +39,8 @@ export interface AgentWords {
 }
 
 export interface WorkerAgentMessageOptions {
+	/** Host-only: peer evidence in an admitted group; never model-selected. */
+	externalEvidence?: true;
 	senderAgentId?: string;
 	threadId?: string;
 	expectReply?: boolean;

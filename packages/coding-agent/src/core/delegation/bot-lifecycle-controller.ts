@@ -14,7 +14,7 @@ import { englishText, type InterfaceText, interfaceText } from "../language/inte
 import { withBotMemoryBlock } from "./bot-chat-text.ts";
 import { type BotCreationRequest, type BotToolPort, type CreatedBotView, MAX_BOTS_PER_LEADER } from "./bot-creation.ts";
 import { ownerBotCreationGuard } from "./bot-creation-owner-guard.ts";
-import type { BotMessageDirectory, BotOwnedStartOutcome } from "./bot-message-contract.ts";
+import type { BotMessageDirectory, BotOwnedStartOutcome, GroupPeerSend } from "./bot-message-contract.ts";
 import { createBotMessageDirectory, createSessionScopedBotMessageDirectory } from "./bot-message-directory.ts";
 import { botIdForDisplayName, displayNameFor, suggestBotId } from "./bot-naming.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
@@ -79,6 +79,16 @@ export interface BotLifecycleHost {
 	leaderDelegations(): DelegationRecord[];
 	workerLifecycle(): Pick<WorkerLifecycle, "getAgentTurnDispatch">;
 	workerController(): Pick<WorkerDelegationController, "admitNested">;
+	startGroupPeer(
+		agentId: string,
+		teamId: string,
+		incarnation: string,
+		message: string,
+		peer: GroupPeerSend,
+		assertCurrent: () => void,
+	): Promise<
+		ReturnType<import("./worker-agent-control-coordinator.ts").WorkerAgentControlCoordinator["messageWorkerPeer"]>
+	>;
 }
 
 /** Creates, upserts, starts, stops and retires bots, and builds the directory a bot's worker reaches its bots through. */
@@ -230,10 +240,25 @@ export class BotLifecycleController {
 				leaderDelegations: () => this.host.leaderDelegations(),
 				startOwnedBotAsChild: (leaderAgentId, leaderAlias, alias, message, invocationId) =>
 					this.startOwnedBotAsChild(leaderAgentId, leaderAlias, alias, message, invocationId),
+				startGroupPeer: (agentId, teamId, incarnation, message, peer, assertCurrent) =>
+					this.host.startGroupPeer(agentId, teamId, incarnation, message, peer, assertCurrent),
 			},
 			sender,
 			attemptId,
 		);
+	}
+
+	/** A recovered first peer turn must still belong to the same live local group member. */
+	assertCurrentGroupPeer(runtime: string): void {
+		const context = this.botBindings.generationContext(runtime);
+		if (
+			!context.teamId ||
+			!context.teamIncarnationId ||
+			!context.agentId ||
+			this.botBindings.runtime(context.agentId, context.teamId, context.teamIncarnationId) !== runtime
+		)
+			throw new Error("Group peer runtime was replaced.");
+		this.host.getBotTeamStore().requireGroupBot(context.agentId, context.teamId, context.teamIncarnationId);
 	}
 
 	private botWorkers(agentId: string, agents: readonly WorkerAgentView[]): WorkerAgentView[] {

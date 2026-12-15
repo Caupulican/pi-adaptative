@@ -1,48 +1,43 @@
 ---
 name: n-plus-2-architecture
-description: "Language-agnostic N+2 architecture principles for data layout, allocation, and hot-path design. Use when designing or reviewing system architecture, optimizing performance, planning memory or allocation strategy (arenas, pools, rings, buffers, batching), fixing quadratic growth, rescan, or rebuild-from-scratch patterns, or deciding state ownership and trust-boundary validation points."
+description: "Review data layout, allocation, and growth on a performance-sensitive path. Use for a requested performance investigation or design involving repeated scans, growing history, buffering, batching, or bounded memory."
+triggers: ["allocation hot path", "memory layout", "hot path performance", "reduce allocations", "data locality", "reduzir alocações"]
 ---
 
-N+2 ARCHITECTURE
+# N+2 Architecture
 
 ## How to use the skill
 
-Apply the five principles when designing or reviewing data layout, allocation, hot paths, state ownership or trust-boundary validation. Freedom Dial: High Freedom; the principles are judgment criteria, not steps.
+Identify the workload, current ownership, and hot path before proposing a change. Apply these principles when they fit the measured or observed problem.
 
 ## North Star
 
-Work and memory grow with the new input only, never with the history already processed.
+Keep work and memory proportional to the useful input and the required retained state.
 
 ## Core Sections
 
-Language-agnostic principles:
-1. Bounded flat arenas/pools/rings/chunks, batch recycle.
-2. Safe zero/default data/state, no hidden allocation, one activation owner.
-3. Validate trust boundary once; internal miss gets safe stub/default, external failure explicit.
-4. Stable IDs/indexes/buffers/batches; avoid pointer graphs/dispatch/fallback.
-5. Never concatenate growing prefixes, prepend, rescan consumed input, serialize unchanged history, rebuild incremental state; materialize once.
+- Trace how cost grows with new input and retained history. Look for repeated full scans, copies, and rebuilds.
+- Choose bounded buffers, incremental updates, batching, or pooling where their lifecycle and limits are clear.
+- Define who owns activation, mutation, release, and eviction. Preserve ordering, concurrency, and failure behavior.
+- Validate at trust boundaries and handle internal missing data according to the domain contract.
+- Use available measurements and permitted static checks. Run local performance trials only with the user's authorization.
 
 ## Anti-Patterns
 
-- Appending to a growing string or array by copying the whole prefix each step.
-- Re-serializing or re-hashing unchanged history on every request.
-- Rebuilding derived state from scratch when one increment changed.
-- Re-validating internal data on every hop instead of once at the trust boundary.
-- Unbounded per-item allocation on a hot path.
+- Introducing a pool or cache without a bound or invalidation rule.
+- Assuming a linear-time design is faster without evidence from the relevant workload.
+- Trading correctness or authority boundaries for fewer allocations.
 
 ## Examples
 
-- A transcript that grows each turn: keep an append-only buffer and serialize only the new tail (principle 5).
-- A parser that receives chunks: track a consumed offset instead of rescanning the buffer from the start (principle 5).
-- Per-request objects: take them from a bounded pool and recycle the batch at the end of the request (principle 1).
+A queue that rescans all completed entries for every append may retain a cursor and process only newly eligible entries, provided pruning and restart preserve its ordering.
 
 ## Self-Check
 
-- Is each cost proportional to the new input, not to the total history?
-- Is every pool, ring or arena bounded, with one activation owner?
-- Is validation done once at the trust boundary, with internal misses getting a safe default and external failures made explicit?
+- What grows with total history and what grows with new input?
+- Are memory bounds and lifecycle ownership explicit?
+- What evidence supports the performance claim?
 
 ## Known Gaps
 
-- Principles only: no language-specific allocators, benchmarks or profiling procedure.
-- The skill does not measure; a performance claim still needs a measurement at the real input size.
+The best data structure depends on workload and platform. This skill does not itself measure performance.

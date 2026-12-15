@@ -34,6 +34,9 @@ export interface WorkerControlRecord {
 	/** The message this one answers. */
 	readonly to?: string;
 	readonly reply?: true;
+	readonly mailboxId?: string;
+	/** Peer-provided evidence, never an owner instruction. */
+	readonly externalEvidence?: true;
 	readonly body?: WorkerControlBody;
 	/** The attempt task message carries its admitted context after the task body. */
 	readonly taskContext?: true;
@@ -65,6 +68,8 @@ export function parseWorkerControlRecord(record: unknown): WorkerControlRecord |
 	if (record.th !== undefined && !boundedField(record.th)) return undefined;
 	if (record.to !== undefined && !boundedField(record.to)) return undefined;
 	if (record.reply !== undefined && record.reply !== true) return undefined;
+	if (record.mailboxId !== undefined && (record.k !== "task" || !boundedField(record.mailboxId))) return undefined;
+	if (record.externalEvidence !== undefined && record.externalEvidence !== true) return undefined;
 	if (record.taskContext !== undefined && (record.k !== "task" || record.taskContext !== true)) return undefined;
 	const hostEvent = record.k === "host_event" ? parseWorkerHostEventRecord(record.hostEvent) : undefined;
 	if (record.k === "host_event" ? !hostEvent || hostEvent.messageId !== record.id : record.hostEvent !== undefined)
@@ -92,6 +97,8 @@ export function parseWorkerControlRecord(record: unknown): WorkerControlRecord |
 		...(record.th !== undefined ? { th: record.th as string } : {}),
 		...(record.to !== undefined ? { to: record.to as string } : {}),
 		...(record.reply === true ? { reply: true as const } : {}),
+		...(record.mailboxId !== undefined ? { mailboxId: record.mailboxId as string } : {}),
+		...(record.externalEvidence === true ? { externalEvidence: true as const } : {}),
 		...(body ? { body } : {}),
 		...(record.taskContext === true ? { taskContext: true as const } : {}),
 		...(hostEvent ? { hostEvent } : {}),
@@ -105,6 +112,8 @@ export function stampWorkerControl(message: AgentMessage, record: WorkerControlR
 		if (
 			current.id === record.id &&
 			current.k === record.k &&
+			current.mailboxId === record.mailboxId &&
+			current.externalEvidence === record.externalEvidence &&
 			current.taskContext === record.taskContext &&
 			current.hostEvent?.bindingDigest === record.hostEvent?.bindingDigest
 		)
@@ -131,6 +140,7 @@ export function workerControlOf(message: object): WorkerControlRecord | undefine
 export function isExternalEvidenceMessage(message: object): boolean {
 	return (
 		workerControlOf(message)?.k === "host_event" ||
+		workerControlOf(message)?.externalEvidence === true ||
 		(Reflect.get(message, "role") === "custom" && Reflect.get(message, "customType") === "host-event")
 	);
 }

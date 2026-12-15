@@ -1,7 +1,7 @@
 /** Compose the memory allowed to one bot conversation. A group never inherits the bot's private history. */
 import { join } from "node:path";
 import { BOT_MEMORY_BLOCK_HEADER } from "./bot-chat-text.ts";
-import { groupRoomSections, isCurrentTeamMember, readGroupRoom } from "./bot-group-room.ts";
+import { renderGroupRoomContext } from "./bot-group-room.ts";
 import { readMemoryExcerpt } from "./bot-memory-files.ts";
 import type { PersistentBotTeamStore } from "./persistent-bot-team-store.ts";
 
@@ -17,7 +17,7 @@ function directMemoryClosingWords(runtime: BotMemoryRuntime): string {
 export function botMemoryContext(
 	store: Pick<
 		PersistentBotTeamStore,
-		"getAgentDir" | "getTeam" | "getBot" | "getBotMemoryFilePath" | "getTeamMemoryFilePath" | "listTeamMessages"
+		"getAgentDir" | "getBot" | "getBotMemoryFilePath" | "getTeamMemoryFilePath" | "groupContext"
 	>,
 	normId: string,
 	teamId: string | undefined,
@@ -31,15 +31,12 @@ export function botMemoryContext(
 		`You are persistent bot "${normId}". The host records a line from each finished report in the memory for this conversation.`,
 	];
 	if (teamId) {
-		const team = store.getTeam(teamId);
-		if (!isCurrentTeamMember(team, normId, teamIncarnationId))
-			throw new Error("Bot is not a member of this group generation.");
-		const room = readGroupRoom(store, team, exceptMessageId);
-		path = room.path;
+		if (!teamIncarnationId) throw new Error("Bot group generation is missing.");
+		const snapshot = store.groupContext(teamId, teamIncarnationId, normId, exceptMessageId);
+		path = store.getTeamMemoryFilePath(teamId);
 		lines.push(
 			`- Group: ${teamId}. This conversation and its messages belong only to this group.`,
-			`- Member of teams: ${team.name ?? team.teamId} (${path})`,
-			...groupRoomSections(room),
+			renderGroupRoomContext(snapshot),
 		);
 	} else {
 		const bot = store.getBot(normId);

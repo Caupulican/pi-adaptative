@@ -6,8 +6,11 @@
  * settle goes by the settled rule, and one read and not taken is failed by the settle, so none is left in a mailbox the
  * attempt no longer reads.
  */
+
 import type { AgentMessage } from "../../kernel/index.ts";
+import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
 import type { WorkerMailboxConversationMessage } from "./worker-agent-control-coordinator.ts";
+import { WorkerCompletionProtocolError } from "./worker-provider-turn-protocol.ts";
 
 /** The steps of one follow-up read, the executor's own. */
 export interface WorkerFollowUpRead {
@@ -47,4 +50,24 @@ export async function readWorkerFollowUp(steps: WorkerFollowUpRead): Promise<Age
 		steps.settle();
 		return [];
 	}
+}
+
+/** Only parent continuations change task fitness. A replay of the admitted task must preserve its exact words. */
+export function parentContinuationWords(
+	messages: readonly WorkerMailboxConversationMessage[],
+	controlMessageId: string | undefined,
+	instructions: string,
+) {
+	return messages.flatMap((message) => {
+		if (message.messageId === controlMessageId) {
+			if (message.instructions !== instructions)
+				throw new WorkerCompletionProtocolError(
+					"Worker dispatch control content conflicts with its admitted instructions.",
+				);
+			return [];
+		}
+		const control = workerControlOf(message.message);
+		if (control?.k === "host_event") return [];
+		return [message.instructions];
+	});
 }

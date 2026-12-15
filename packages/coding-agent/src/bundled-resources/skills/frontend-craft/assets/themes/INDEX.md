@@ -1,6 +1,6 @@
 # Frontend Craft Theme Index
 
-Choose one palette matching the user and content density. Override tokens only inside `:root` so component styles never embed raw colors.
+Respect the existing design system. When a new palette is requested, use these as examples and adapt shared tokens to the project.
 
 | File | Mood | Primary Use | Surface Light / Dark | Accent |
 | :--- | :--- | :--- | :--- | :--- |

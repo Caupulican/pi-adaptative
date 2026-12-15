@@ -109,12 +109,9 @@ export function listedRoutineOccurrences(
 		.map((item) => structuredClone(item));
 }
 
-/** Bot and group schedules without a saved project are announced once when due, then wait for a root. */
+/** A due bot schedule without a receipt enters the desktop queue once and then waits for the root. */
 export function desktopQueueAt(routine: RoutineDefinitionView): number {
-	return routine.enabled &&
-		routine.target.kind !== "session" &&
-		!routine.receiptOrigin &&
-		routine.lastStatus !== "queued"
+	return routine.enabled && routine.target.kind === "bot" && !routine.receiptOrigin && routine.lastStatus !== "queued"
 		? routine.nextRunAt
 		: Number.POSITIVE_INFINITY;
 }

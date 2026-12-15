@@ -1,13 +1,14 @@
 ---
 name: technical-writing
-description: "Standard for documents and written deliverables: choose one document mode first (tutorial, how-to, reference, explanation), write sentences to the reader, structure README, RFC, changelog, commit message and pull request text, and remove the tells of machine-written prose. Use when writing or reviewing docs, a README, an RFC, release notes, a changelog entry, a commit message, a pull request description, error text, or when asked to unslop, humanize or tighten writing. Sentence-level style comes from ste100-writing."
+description: "Write or review technical documentation, release notes, proposals, commit and pull request descriptions, or error text. Choose a structure suited to the reader and task."
+triggers: ["write release notes", "write documentation", "write a tutorial", "draft the pull request", "write a how to guide", "escreva a documentação", "notas da versão"]
 ---
 
 # Technical Writing
 
 ## How to use the skill
 
-Load this skill when the deliverable is text that other people read. Apply the sentence rules from the skill `ste100-writing`. This skill adds the document mode, the layout and the edit pass.
+Choose a structure that helps the reader act or understand. Follow the owner's requested style and the configured explanation style where applicable.
 
 Freedom Dial: Low Freedom for mode and layout. High Freedom for wording.
 
@@ -26,7 +27,7 @@ Ask two questions. Does the text help the reader to act or to understand? Does t
 3. Understand and work: reference. Describe facts only. Mirror the structure of the thing described.
 4. Understand and learn: explanation. Give context, reasons and trade-offs. Opinion is allowed here only.
 
-Do not mix modes in one document. Split the document and link the parts.
+Use these modes as guides. Combine them when the reader or the requested format needs both instructions and explanation.
 
 ### Write to the reader
 
@@ -77,7 +78,7 @@ Then read the draft once more and ask what still looks machine-written. Vary the
 
 ## Self-Check
 
-- Does the document have one mode?
+- Does the structure suit the reader and the task?
 - Does each section answer a question the reader has?
 - Did I remove every tell in the list?
 

@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { pathContains } from "../kernel/utils/paths.ts";
 import { createResourceIgnoreMatcher, type ResourceIgnoreMatcher } from "./resource-ignore.ts";
 import {
 	type ResourceDirectoryEntry,
@@ -18,6 +19,32 @@ export function resolveSkillEntryPath(entry: string | ResourceDirectoryEntry): s
 	}
 	const file = join(path, "SKILL.md");
 	return existsSync(file) ? file : path;
+}
+
+export function discoverBundledSkillPaths(root: string): string[] {
+	return readResourceDirectory(root, { followSymbolicLinks: false })
+		.filter((entry) => entry.isDirectory)
+		.map(resolveSkillEntryPath);
+}
+
+export function replaceBundledSkillPaths(
+	paths: readonly string[],
+	root: string,
+	bundled: readonly string[],
+	additional: readonly string[],
+): string[] {
+	let insertion = paths.findIndex((path) => pathContains(root, path));
+	if (insertion < 0) {
+		const extra = new Set(additional);
+		insertion = paths.findIndex((path) => extra.has(path));
+		if (insertion < 0) insertion = paths.length;
+	}
+	const result: string[] = [];
+	for (let index = 0; index <= paths.length; index++) {
+		if (index === insertion) result.push(...bundled);
+		if (index < paths.length && !pathContains(root, paths[index]!)) result.push(paths[index]!);
+	}
+	return result;
 }
 
 export function discoverSkillFiles(

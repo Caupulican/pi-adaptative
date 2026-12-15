@@ -140,6 +140,8 @@ When a workflow compares two paths or carries state from one round into the next
 
 ## Commands
 
+Use the commands needed for the requested output when execution is permitted. HTML and SVG output do not require video rendering. PNG, contact sheets and video require `ffmpeg` with librsvg. MP4 also requires libx264.
+
 ```
 node flow-film.mjs check  <spec.json>
 node flow-film.mjs frame  <spec.json> --at <seconds> --out <file.svg|file.png>

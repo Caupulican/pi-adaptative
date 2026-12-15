@@ -1168,6 +1168,27 @@ write access or standing leadership, including write access for a named leader's
 Creation starts no work. Dispatch a requested first task separately using the saved handle.
 Enforced by: packages/coding-agent/test/bot-creation-owner-guard.test.ts, packages/coding-agent/test/bot-natural-create.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-root-bot.ts
 
+**Creating a team and assigning work are separate operations.** Save a local roster once under its
+invocation identity. Resolve the current membership and incarnation at assignment. A directed
+message addresses one member in the shared room. An empty message wakes nobody. A group worker
+receives a bounded, untrusted snapshot of the activity before the message. Replays reuse that
+snapshot. Preserve each member delivery separately from a verified result. The first peer contact
+and a live follow-up share a single mailbox identity and reply obligation.
+Enforced by: packages/coding-agent/test/bot-natural-team.test.ts, packages/coding-agent/test/bot-group-context-snapshot.test.ts, packages/coding-agent/test/worker-initial-peer-codec.test.ts, packages/coding-agent/test/worker-mailbox-long-content.test.ts
+
+**Declared delivery sites stay visible when source formatting changes.** Count pinned calls
+across lines and optional chains. Ignore comments and literal text while retaining executable
+expressions. Check each declaration against its expected count and delivery boundary.
+Enforced by: scripts/check-outbox-sites.mjs, packages/coding-agent/test/outbox-site-ratchet.test.ts
+
+**A delegated goal is an upper bound on worker authority.** Match the saved task and objective,
+intersect write roots with the current grant, and keep the shell read-only. A goal without files
+grants no writes. Never steer work into a generation with broader authority. Rotate only when
+safe and keep owner-direct permissions separate. A repeated invocation must have the same charter.
+Match the delegation identity on replay and before reading queued instructions, including after
+reopening the session. Never move a closed goal’s work into an ordinary session turn.
+Enforced by: packages/coding-agent/test/leader-delegation-replay.test.ts, packages/coding-agent/test/leader-runtime-rotation.test.ts, packages/coding-agent/test/goal-worker-ceiling.test.ts, packages/coding-agent/test/worker-goal-continuation.test.ts, packages/coding-agent/test/worker-mailbox-goal-scope.test.ts, packages/coding-agent/test/worker-goal-mail-recovery.test.ts, packages/coding-agent/test/worker-tree-attempt-admission.test.ts
+
 **A bot's execution route follows its authority and conversation.** Leaders and their children
 stay on supervised workers. Direct chat can use a bot session, a scoped worker or a link. Validate
 new local group members under the roster lock. A group binds workers to the current room generation
@@ -1178,10 +1199,24 @@ Enforced by: packages/coding-agent/test/bot-execution-route.test.ts, packages/co
 
 **Keep mail until a reply or refusal has a destination.** Root asks keep their invocation
 identity. Bot replies survive a full destination or a host exit. Permanently unreachable recipients
-produce an owner-visible outcome. A leader waiting for mail blocks at its earlier deadline or
-30 elapsed minutes from its first recorded wait. A late answer for a closed goal goes to the parent
+produce an owner-visible outcome. A leader waiting for mail blocks at the earlier of its deadline
+or 30 minutes from its first recorded wait. Only an unbudgeted goal with a live lease for that exact
+request may wait longer, bounded by its deadline and seven days from that first wait. Missing or
+unreadable lease evidence cannot extend the wait. A late answer for a closed goal goes to the parent
 with the original attribution. Reusing the leader never transfers the reply to a different goal.
 Enforced by: packages/coding-agent/test/root-bot-ask-identity.test.ts, packages/coding-agent/test/bot-mail-durability.test.ts, packages/coding-agent/test/leader-mail-timeout.test.ts, packages/coding-agent/test/root-bot-late-goal-reply.test.ts
+
+**A team clock stays bound to its original project and room generation.** A due interval
+requires an eligible project root. Recheck the occurrence, trigger, revision, lease, schedule
+and membership before accepting work. Pausing prevents new scheduled admissions. It does not
+cancel work already admitted or prohibit an explicitly requested manual run.
+Enforced by: packages/coding-agent/test/team-schedule-binding.test.ts, packages/coding-agent/test/session-prompt-authoring.test.ts
+
+**Recovery needs relevant progress and a current destination.** Unrelated observations cannot
+reset the verification recovery limit. Retry an unaccepted watch warning under the same delivery
+identity. A superseded, cancelled or recovered failure streak cannot start a new wake. Check the
+live branch before recording either a queued parent input or a foreground steer.
+Enforced by: packages/coding-agent/test/objective-verification-recovery.test.ts, packages/coding-agent/test/parent-input-steer-cancellation.test.ts, packages/coding-agent/test/routine-watch-failure-notice.test.ts, packages/coding-agent/test/watch-failing-delivery.test.ts
 
 **A named bot clock and the bot's turn have separate evidence.** Pin the host project, receipt
 origin and requested bot. The clock records prompt delivery. Only the corresponding turn can
@@ -1691,10 +1726,14 @@ session mutations serialize through
 Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
 
 **Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS` (3) non-duplicate headers (Jaccard overlap `< 0.7`) once per new user turn within the `MAX_DISCOVERED_SKILL_HEADERS` (8) session LRU capacity and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
-When file validation finds a changed active skill, the vault reloads its body in place if the skill
-is still eligible and readable, and unloads it if the file has been removed. Either change
-invalidates request projections that captured the previous body.
-Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/skill-vault.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts
+Keep at most one workflow header with declared triggers, including when restoring a session. Use positive
+intent instead of ranking a workflow on its exclusion prose. Exact lookup and explicit search
+retain their normal eligibility checks. Unconfigured resources share the remaining turn slots.
+On an accepted switch, retire superseded model-selected workflow bodies while retaining deliberate
+batches, user choices and pins subject to the ordinary budget. Evict unpinned model choices before owner selections. Read bodies only under the same identity and policy as the catalog. A missing file stops contributing
+immediately, including when an inventory refresh is deferred. Refresh the bundled inventory
+without changing profile exclusions or precedence.
+Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/skill-vault.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts, packages/coding-agent/test/skill-vault-sticky-load.test.ts, packages/coding-agent/test/bundled-skill-refresh.test.ts, packages/coding-agent/test/bundled-skills-superiority.test.ts
 
 **Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes
 expired or excess rows and reclaims free pages outside the write transaction with vacuum and WAL

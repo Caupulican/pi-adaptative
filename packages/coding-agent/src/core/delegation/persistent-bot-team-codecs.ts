@@ -5,6 +5,8 @@
  * and every mutation; this module only reads a value out of the file.
  */
 import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
+import type { RosterCreationReceipt } from "./bot-creation.ts";
+import { MAX_GROUP_ROOM_CONTEXT_BYTES } from "./bot-group-room.ts";
 import type {
 	PersistentBotRecord,
 	PersistentTeamMemberDelivery,
@@ -15,6 +17,22 @@ import type {
 /** The identifier domain bots, teams and their stored records share. */
 export const BOT_OR_TEAM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
+/** A group's member ids as saved: each trimmed and normalized, blanks dropped, each id once. */
+export function normalizedMemberIds(ids: readonly string[]): string[] {
+	const trimmed = ids.map((id) => id.trim()).filter((id) => id.length > 0);
+	return Array.from(new Set(trimmed.map((id) => normalizeBotOrTeamId(id, "memberAgentId"))));
+}
+
+export function normalizeBotOrTeamId(raw: string, label = "identifier"): string {
+	const trimmed = raw.trim();
+	if (!BOT_OR_TEAM_ID_REGEX.test(trimmed)) {
+		throw new Error(
+			`Invalid ${label}: "${raw}". Identifiers must start with an alphanumeric character, contain only letters, numbers, underscores, dots, or hyphens, and be 1 to 128 characters long.`,
+		);
+	}
+	return trimmed;
+}
+
 /** Maximum per-bot outcome keys retained on disk to deduplicate replays across restarts. */
 export const MAX_RECENT_OUTCOME_KEYS = 32;
 
@@ -23,6 +41,19 @@ const DELIVERY_OUTCOMES: ReadonlySet<string> = new Set(["started", "steering", "
 
 function isDeliveryOutcome(value: unknown): value is PersistentTeamMemberDelivery["outcome"] {
 	return typeof value === "string" && DELIVERY_OUTCOMES.has(value);
+}
+
+/** Malformed receipts must not become an opportunity to repeat a completed creation. */
+export function parseCreationReceipt(value: unknown): RosterCreationReceipt | undefined {
+	if (value === undefined) return undefined;
+	if (
+		!isRecordObject(value) ||
+		Object.keys(value).length !== 2 ||
+		!isSha256Hex(value.key) ||
+		!isSha256Hex(value.intent)
+	)
+		throw new Error("Roster creation receipt is invalid. Refusing to lose replay evidence.");
+	return Object.freeze({ key: value.key, intent: value.intent });
 }
 
 export function parseBotRecord(value: unknown): PersistentBotRecord | undefined {
@@ -60,15 +91,7 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 	} = value;
 	// Records written before the soul concept stored the same text under `instructions`; the next save writes `soul`.
 	const soul = storedSoul ?? legacyInstructions;
-	if (
-		creationReceipt !== undefined &&
-		(!isRecordObject(creationReceipt) ||
-			Object.keys(creationReceipt).length !== 2 ||
-			!isSha256Hex(creationReceipt.key) ||
-			!isSha256Hex(creationReceipt.intent))
-	)
-		throw new Error("Bot creation receipt is invalid; refusing to lose replay evidence.");
-
+	const receipt = parseCreationReceipt(creationReceipt);
 	if (
 		typeof agentId !== "string" ||
 		!BOT_OR_TEAM_ID_REGEX.test(agentId) ||
@@ -103,9 +126,7 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 		canWrite: typeof canWrite === "boolean" ? canWrite : undefined,
 		leader: typeof leader === "boolean" ? leader : undefined,
 		createdBy: typeof createdBy === "string" && createdBy.length > 0 ? createdBy : undefined,
-		...(isRecordObject(creationReceipt) && isSha256Hex(creationReceipt.key) && isSha256Hex(creationReceipt.intent)
-			? { creationReceipt: Object.freeze({ key: creationReceipt.key, intent: creationReceipt.intent }) }
-			: {}),
+		...(receipt ? { creationReceipt: receipt } : {}),
 		remote: remote === true ? true : undefined,
 		createdAt,
 		updatedAt,
@@ -166,6 +187,7 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		return undefined;
 	}
 
+	const receipt = parseCreationReceipt(value.creationReceipt);
 	const validMembers: string[] = [];
 	for (const id of memberAgentIds) {
 		if (typeof id === "string" && BOT_OR_TEAM_ID_REGEX.test(id)) {
@@ -175,6 +197,7 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 
 	return {
 		teamId,
+		...(receipt ? { creationReceipt: receipt } : {}),
 		...(typeof incarnationId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(incarnationId) ? { incarnationId } : {}),
 		name: typeof name === "string" ? name : teamId,
 		description: typeof description === "string" ? description : undefined,
@@ -197,8 +220,26 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 	if (!isRecordObject(value)) {
 		return undefined;
 	}
-	const { messageId, teamId, teamIncarnationId, sender, text, timestamp, inboxSeq, targetAgentIds, deliveries } =
-		value;
+	const {
+		messageId,
+		teamId,
+		teamIncarnationId,
+		sender,
+		text,
+		timestamp,
+		inboxSeq,
+		targetAgentIds,
+		deliveries,
+		roomContext,
+	} = value;
+	if (
+		roomContext !== undefined &&
+		(typeof roomContext !== "string" ||
+			roomContext.length > MAX_GROUP_ROOM_CONTEXT_BYTES ||
+			Buffer.byteLength(roomContext, "utf8") > MAX_GROUP_ROOM_CONTEXT_BYTES ||
+			Buffer.from(roomContext, "utf8").toString("utf8") !== roomContext)
+	)
+		throw new Error("Stored group room context is invalid; refusing to discard replay evidence.");
 
 	if (
 		typeof messageId !== "string" ||
@@ -255,5 +296,6 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 		timestamp,
 		targetAgentIds: validTargets,
 		deliveries: validDeliveries,
+		...(roomContext !== undefined ? { roomContext } : {}),
 	};
 }

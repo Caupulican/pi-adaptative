@@ -60,7 +60,7 @@ function sanitizedTextBlocks(
 function isWorkerControlUserMessage(message: UserMessage): boolean {
 	// A message carrying its typed identity is a worker control message (or the attempt's task prompt) by that record.
 	const control = workerControlOf(message);
-	if (control !== undefined) return control.k !== "task";
+	if (control !== undefined) return control.k !== "task" || control.externalEvidence === true;
 	if (typeof message.content === "string") {
 		// comms-legacy-decoder: a message that lost its typed identity (a copy, or an entry persisted before entries carried it) is recognized only by its rendered `[Worker control ...]` header.
 		const newline = message.content.indexOf("\n", 0);

@@ -47,6 +47,8 @@ export const MAX_ORCHESTRATION_COLLECTION_LENGTH = 64;
 /** Goal requirements and their durable objective criteria share this cardinality bound. */
 export const MAX_ORCHESTRATION_ACCEPTANCE_CRITERIA = 256;
 export const MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH = 16 * 1024;
+/** Shared bound for durable worker mailbox replay keys and first-contact dispatches. */
+export const MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS = 2_048;
 
 /**
  * Whether a dispatch's task text states its brief: the brief's own rendering is in the text, whole and unchanged. A brief and
@@ -406,6 +408,14 @@ export interface ReviewScopeSnapshot {
 }
 
 export interface OrchestrationDispatchRequest {
+	/** Host-admitted peer envelope for a group worker's first turn, retained for mailbox recovery. */
+	initialPeer?: {
+		readonly senderAgentId: string;
+		readonly threadId: string;
+		readonly expectReply: boolean;
+		readonly replayKey: string;
+		readonly room?: string;
+	};
 	readonly objectiveRouteOrigin?: ObjectiveRouteOrigin;
 	taskId: string;
 	/** Owner-selected exact canonical references, scoped to this task rather than the persistent worker. */

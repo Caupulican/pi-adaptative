@@ -399,6 +399,16 @@ describe("worker lane lookup from a nested workspace", () => {
 			mkdirSync(gitDir, { recursive: true });
 			writeFileSync(join(gitDir, "commondir"), "../..");
 			writeFileSync(join(laneRoot, ".git"), `gitdir: ${gitDir}\n`);
+			// Goal authority rechecks the registration even after an ordinary lane lookup cached it.
+			expect(typeof isolation.laneOf(nested, hub)).toBe("function");
+			const goalMove = isolation.goalLaneOf(nested, hub);
+			expect(typeof goalMove).toBe("function");
+			if (typeof goalMove === "function")
+				expect(goalMove(join(hub, "src", "a.ts"))).toBe(join(laneRoot, "src", "a.ts"));
+			const registration = (await readLane(syncStorePaths(common), lane.laneKey))!;
+			await writeLane(syncStorePaths(common), { ...registration, status: "released" });
+			expect(isolation.goalLaneOf(nested, hub)).toMatchObject({ unplaced: expect.any(String) });
+			await writeLane(syncStorePaths(common), registration);
 			const relocatedRoot = new WorkerLaneIsolation({
 				engineDeps: () => ({ ...depsForTopLevel(laneRoot), worktreesBaseDir: join(temp, "new-lanes") }),
 				isolateByDefault: () => false,

@@ -72,7 +72,7 @@ function fixture() {
 		hasDelivered: () => false,
 		hasAcceptedParentNotice: () => false,
 		maxDepth: () => 2,
-		restartLeaderRuntimeIfLeaf: vi.fn(),
+		prepareLeaderRuntime: vi.fn(() => true),
 		openSubtree: vi.fn(),
 		closeSubtree: vi.fn(),
 		subscriptionExhausted: () => false,
@@ -158,7 +158,7 @@ it("pins the installation, narrows writes and nesting, and dispatches through th
 	});
 	expect(prepared.input.isCurrent()).toBe(true);
 	expect(f.deps.send).not.toHaveBeenCalled();
-	expect(f.deps.restartLeaderRuntimeIfLeaf).not.toHaveBeenCalled();
+	expect(f.deps.prepareLeaderRuntime).not.toHaveBeenCalled();
 	expect(f.deps.openSubtree).not.toHaveBeenCalled();
 });
 

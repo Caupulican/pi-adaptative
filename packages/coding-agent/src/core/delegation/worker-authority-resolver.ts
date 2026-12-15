@@ -675,7 +675,7 @@ export function defaultWorkerRole(
 
 const ADAPTIVE_PROFILE_PREFIX = "adaptive-";
 
-function adaptiveProfileId(value: object): string {
+export function adaptiveProfileId(value: object): string {
 	return `${ADAPTIVE_PROFILE_PREFIX}${sha256Json(value).slice(0, 32)}`;
 }
 

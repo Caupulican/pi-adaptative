@@ -1,7 +1,20 @@
+import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { BotMailSent } from "../bots/bot-mail.ts";
+import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { SenderTurn } from "./goal-mail.ts";
 import type { LeadRequest, LeadResult } from "./leader-delegation.ts";
 import type { WorkerAgentControlPort, WorkerAgentReplyResult } from "./worker-agent-control.ts";
+
+/** Trusted peer send, captured before asynchronous group worker admission. */
+export interface GroupPeerSend {
+	readonly senderAgentId: string;
+	readonly threadId: string;
+	readonly expectReply: boolean;
+	readonly replayKey: string;
+	readonly turnOrigin?: TurnOriginRecord;
+	readonly receiptOrigin?: WorkerReceiptOrigin;
+	readonly delegationObjectiveId?: string;
+}
 
 export const BOT_MESSAGE_TOOL_NAME = "bot_message";
 
@@ -30,6 +43,7 @@ export interface BotMessagePeer {
 /** Where a send to a bot goes: its live worker runtime, or the session of a bot that answers in one of its own. */
 export type BotMessageTarget =
 	| { readonly kind: "worker"; readonly runtime: string }
+	| { readonly kind: "group-inactive"; readonly agentId: string }
 	| { readonly kind: "session"; readonly agentId: string };
 
 /** A send mailed to a bot's own session (`messageId`: the mail's id); the bot's answer comes back to the sender on its own. */
@@ -71,6 +85,11 @@ export interface BotMessageDirectory {
 	 * `thirdParty`, under the mail id its replay key derives. Sent in a goal's turn, the goal waits for the answer.
 	 */
 	mailSession(input: BotSessionMailInput): Promise<BotSessionMailSent>;
+	startGroupPeer?(
+		agentId: string,
+		message: string,
+		peer: GroupPeerSend,
+	): Promise<ReturnType<WorkerAgentControlPort["followUpWorkerAgent"]>>;
 	threadId(teamId?: string): string | undefined;
 	authorizeReply(threadId: string | undefined, sender: string | undefined, teamId?: string): void;
 	recordSent(messageId: string, target: string, message: string): void;

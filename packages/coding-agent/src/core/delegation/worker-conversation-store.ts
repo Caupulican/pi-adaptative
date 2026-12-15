@@ -127,9 +127,14 @@ import { WorkerRequestPrefix } from "./worker-request-prefix.ts";
 import { equalWorkerTranscriptValues } from "./worker-transcript-equality.ts";
 import {
 	boundedTranscriptJsonBytes,
+	exactWorkerUserText,
+	matchesWorkerControlTranscriptExpectation,
 	projectWorkerAttemptTask,
 	projectWorkerTranscriptForInspection,
 	reconcileWorkerTaskContext,
+	type WorkerControlTranscriptExpectation,
+	workerControlTranscriptExpectations,
+	workerControlTranscriptMessageId,
 	workerRecoveryEntryCharge,
 } from "./worker-transcript-projection.ts";
 import { type BoundedProviderContext, WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
@@ -163,11 +168,6 @@ interface WorkerConversationTranscriptPage {
 	omittedMessages: number;
 	/** Exact UTF-8 JSON byte length of `messages`, including array framing. */
 	serializedBytes: number;
-}
-
-interface WorkerControlTranscriptExpectation {
-	messageId: string;
-	content: string;
 }
 
 interface WorkerControlTranscriptReconciliation {
@@ -308,7 +308,6 @@ interface CachedWorkerConversationCore extends WorkerConversationCore {
 }
 
 type WorkerSessionEntry = ReturnType<SessionManager["getEntries"]>[number];
-type WorkerSessionMessage = Extract<WorkerSessionEntry, { type: "message" }>["message"];
 
 /** Commit reconciliation also counts durable custom records. Public transcript views expose wire messages only. */
 export type WorkerTranscriptMessage = Message | CustomMessage;
@@ -397,13 +396,6 @@ function assertWorkerSessionHeadContent(
  * The mailbox message id a transcript user message carries: the typed record its entry names, else, for an entry
  * persisted before entries named it, the id in the rendered `[Worker control ...]` header.
  */
-function workerControlMessageId(entry: Readonly<{ workerControl?: unknown }>, content: string): string | undefined {
-	const record = parseWorkerControlRecord(entry.workerControl);
-	if (record) return record.k === "task" || record.k === "host_event" ? undefined : record.id;
-	// comms-legacy-decoder: an entry persisted before entries carried `workerControl` names its mailbox message only in the rendered header.
-	return /^\[Worker control (worker-message-[^\]\s]+)(?: [^\]]+)?\]\n/.exec(content)?.[1];
-}
-
 /**
  * Whether an oversized entry (read by its raw JSON prefix, never loaded) is the transcript copy of mailbox message
  * `messageId`: its typed record sits first on the serialized entry, ahead of the message content.
@@ -810,34 +802,11 @@ function attemptUsageWindow(sessionManager: SessionManager, attemptId?: string):
 	return attemptId === undefined ? index.latest : index.windows.get(attemptId);
 }
 
-function exactUserText(message: WorkerSessionMessage): string | undefined {
-	if (message.role !== "user") return undefined;
-	const content = message.content;
-	if (typeof content === "string") return content;
-	let text = "";
-	for (const block of content) {
-		if (block.type !== "text") return undefined;
-		text += block.text;
-	}
-	return text;
-}
-
 function scanWorkerControlTranscript(
 	sessionManager: SessionManager,
 	expectations: readonly WorkerControlTranscriptExpectation[],
 ): Set<string> {
-	const expectedById = new Map<string, string>();
-	for (const expectation of expectations) {
-		const messageId = expectation.messageId.trim();
-		if (!messageId || !expectation.content) {
-			throw new TypeError("Worker control transcript expectation is invalid.");
-		}
-		const existing = expectedById.get(messageId);
-		if (existing !== undefined && existing !== expectation.content) {
-			throw new Error("Worker control transcript identity has conflicting expected content.");
-		}
-		expectedById.set(messageId, expectation.content);
-	}
+	const expectedById = workerControlTranscriptExpectations(expectations);
 	const matchCounts = new Map<string, number>();
 	visitWorkerSessionEntries(sessionManager, 0, sessionManager.getEntryCount(), (entry, _index, persistedBytes) => {
 		if (entry.type !== "message" || entry.message.role !== "user") return;
@@ -845,8 +814,14 @@ function scanWorkerControlTranscript(
 		if (persistedBytes !== undefined) {
 			const control = parseWorkerControlRecord(entry.workerControl);
 			if (control) {
-				if ((control.k !== "steer" && control.k !== "follow_up") || !expectedById.has(control.id)) return;
-				coldId = control.id;
+				const id = control.k === "task" ? control.mailboxId : control.id;
+				if (
+					!id ||
+					(control.k !== "steer" && control.k !== "follow_up" && control.k !== "task") ||
+					!expectedById.has(id)
+				)
+					return;
+				coldId = id;
 			} else {
 				coldId = [...expectedById.keys()].find((id) =>
 					coldWorkerControlPrefixContains(sessionManager, entry.id, id),
@@ -857,14 +832,15 @@ function scanWorkerControlTranscript(
 			if (persistedBytes > MAX_MAILBOX_TRANSCRIPT_ENTRY_BYTES)
 				throw new Error("Worker control transcript identity conflicts with oversized persisted content.");
 		}
-		const content = exactUserText(entry.message);
-		const messageId = content === undefined ? undefined : workerControlMessageId(entry, content);
+		const content = exactWorkerUserText(entry.message);
+		const messageId =
+			content === undefined ? undefined : workerControlTranscriptMessageId(entry.workerControl, content);
 		if (coldId !== undefined && messageId !== coldId)
 			throw new Error("Worker control transcript identity conflicts with its persisted content.");
 		if (!messageId || !expectedById.has(messageId)) return;
-		if (expectedById.get(messageId) !== content) {
-			throw new Error("Worker control transcript identity conflicts with existing content.");
-		}
+		const expectation = expectedById.get(messageId)!;
+		const control = parseWorkerControlRecord(entry.workerControl);
+		matchesWorkerControlTranscriptExpectation(expectation, content, control);
 		const count = (matchCounts.get(messageId) ?? 0) + 1;
 		if (count > 1) throw new Error("Worker control transcript contains a duplicate message id.");
 		matchCounts.set(messageId, count);
@@ -1292,7 +1268,13 @@ export class WorkerConversation {
 	}
 
 	/** Reconcile the task inside its durable attempt boundary and report whether its context is on the row. */
-	ensureAttemptUserPrompt(attemptId: string, prompt: string, body?: WorkerControlBody, taskContext?: string): boolean {
+	ensureAttemptUserPrompt(
+		attemptId: string,
+		prompt: string,
+		body?: WorkerControlBody,
+		taskContext?: string,
+		control?: Pick<WorkerControlRecord, "externalEvidence" | "mailboxId" | "from" | "th" | "reply">,
+	): boolean {
 		const normalizedAttemptId = assertAttemptUsageId(attemptId);
 		if (!prompt.trim()) throw new TypeError("Worker attempt prompt is required.");
 		this.beginAttemptUsage(normalizedAttemptId);
@@ -1301,12 +1283,19 @@ export class WorkerConversation {
 		let hasTaskContext: boolean | undefined;
 		visitWorkerSessionEntries(this.sessionManager, window.first, window.end, (entry) => {
 			if (entry?.type !== "message" || entry.message.role !== "user") return;
-			hasTaskContext = reconcileWorkerTaskContext(hasTaskContext, entry.message, normalizedAttemptId, prompt, () =>
-				exactUserText(entry.message),
+			const message = entry.message;
+			hasTaskContext = reconcileWorkerTaskContext(
+				hasTaskContext,
+				message,
+				normalizedAttemptId,
+				prompt,
+				() => exactWorkerUserText(message),
+				control,
+				taskContext,
 			);
 		});
 		if (hasTaskContext !== undefined) return hasTaskContext;
-		const task = projectWorkerAttemptTask(normalizedAttemptId, prompt, body, taskContext);
+		const task = projectWorkerAttemptTask(normalizedAttemptId, prompt, body, taskContext, control);
 		this.appendSessionEntry((sessionManager) => sessionManager.appendMessage(task));
 		return true;
 	}
@@ -1435,6 +1424,9 @@ export class WorkerConversation {
 		if (message.role !== "user" || typeof message.content !== "string" || message.content !== expectation.content) {
 			throw new TypeError("Worker control transcript message does not match its expectation.");
 		}
+		if (expectation.externalEvidence === true && workerControlOf(message)?.externalEvidence !== true) {
+			throw new TypeError("Worker control transcript message does not carry its evidence provenance.");
+		}
 		return this.withCanonicalSessionLock(
 			(sessionManager) => {
 				const delivered = scanWorkerControlTranscript(sessionManager, [expectation]).has(expectation.messageId);
@@ -1514,7 +1506,7 @@ export class WorkerConversation {
 								index < window.first ||
 								index >= window.end ||
 								!isDeepStrictEqual(stored.hostEvent, binding) ||
-								exactUserText(entry.message) !== message.content
+								exactWorkerUserText(entry.message) !== message.content
 							)
 								throw new WorkerConversationOwnershipError(
 									"Host event physical receipt conflicts with its exact binding or attempt window.",

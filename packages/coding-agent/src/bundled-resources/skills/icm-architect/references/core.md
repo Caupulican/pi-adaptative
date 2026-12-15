@@ -57,7 +57,7 @@ One job: write the script from the research output.
 Read the draft aloud. Verify the argument order survived from research. Edit in place; the next stage reads whatever is here.
 ```
 
-Rules: inputs are exact paths, split working vs reference. The process is numbered and short — constraints live in L3 files, not restated here. Exactly one human check, stated as something a person does, not a vague "review."
+Rules: inputs are exact paths, split working vs reference. The process is numbered and short — constraints live in L3 files, not restated here. Name any requested human check as a concrete action. The host pipeline does not infer approval from output files.
 
 ## Naming conventions
 

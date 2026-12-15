@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { OwnerEvidenceRecord } from "../src/core/learning/owner-evidence-ledger.ts";
-import { scheduledBotId } from "../src/core/routines/routine-bot-recipient.ts";
+import { scheduledBotId, scheduledTeamId } from "../src/core/routines/routine-bot-recipient.ts";
 import { RoutineIntake, type RoutineIntakeDeps } from "../src/core/routines/routine-intake.ts";
 import type { SessionClockCommand } from "../src/core/routines/routine-request-admission.ts";
 
@@ -315,15 +315,60 @@ it("keeps an hours-only edit when a later steer in the same turn is unrelated", 
 it("derives only explicit unquoted bot recipients from owner evidence", () => {
 	const text = "Have @analyst check the queue every 30 minutes.";
 	const f = fixture(owner(text));
-	expect(f.intake.namedBotFromSources(["one"])).toBe("@analyst");
+	expect(f.intake.namedRecipientFromSources(["one"])).toEqual({ kind: "bot", name: "@analyst" });
 	const g = fixture(owner("Ask bot analyst to check the queue every 30 minutes."));
-	expect(g.intake.namedBotFromSources(["one"])).toBe("analyst");
+	expect(g.intake.namedRecipientFromSources(["one"])).toEqual({ kind: "bot", name: "analyst" });
 	const quoted = fixture(owner(text, "one", [{ start: 0, end: text.length }]));
-	expect(quoted.intake.namedBotFromSources(["one"])).toBeUndefined();
+	expect(quoted.intake.namedRecipientFromSources(["one"])).toBeUndefined();
 	const ambiguous = fixture(owner("Have @analyst and have @reviewer check every 30 minutes."));
-	expect(() => ambiguous.intake.namedBotFromSources(["one"])).toThrow();
+	expect(() => ambiguous.intake.namedRecipientFromSources(["one"])).toThrow();
 	const embedded = fixture(owner("Every 30 minutes, check the queue and ask bot analyst for help."));
-	expect(() => embedded.intake.namedBotFromSources(["one"])).toThrow(/embedded/);
+	expect(() => embedded.intake.namedRecipientFromSources(["one"])).toThrow(/embedded/);
+});
+
+it.each([
+	["Ask team research to check the queue every 30 minutes.", "research"],
+	["Ask team @research to check the queue every 30 minutes.", "@research"],
+	["Peça à equipe Pesquisa para verificar a fila a cada 30 minutos.", "Pesquisa"],
+	['Ask group "Research Team" to check the queue every 30 minutes.', "Research Team"],
+])("derives the entire explicit team from %s", (text, expected) => {
+	const f = fixture(owner(text));
+	expect(f.intake.namedRecipientFromSources(["one"])).toEqual({ kind: "team", name: expected });
+});
+
+it("refuses ambiguous, pasted, or competing team recipients", () => {
+	const text = "Ask team Research to check the queue every 30 minutes.";
+	const start = text.indexOf("Research");
+	expect(() =>
+		fixture(owner(text, "one", [{ start, end: start + 8 }])).intake.namedRecipientFromSources(["one"]),
+	).toThrow();
+	expect(() =>
+		fixture(
+			owner("Ask team research and bot analyst to check the queue every 30 minutes."),
+		).intake.namedRecipientFromSources(["one"]),
+	).toThrow();
+	const teams = [
+		{ teamId: "research", name: "Research Team" },
+		{ teamId: "other", name: "research" },
+	];
+	expect(scheduledTeamId("@research", teams)).toBe("research");
+	expect(() => scheduledTeamId("research", teams)).toThrow(/ambiguous/);
+	expect(() => scheduledTeamId("missing", teams)).toThrow(/missing/);
+});
+
+it("leaves ordinary team nouns as session work while refusing embedded or addressed recipients", () => {
+	for (const text of ["Check the team inbox every 30 minutes.", "Check our team PRs every 30 minutes."])
+		expect(fixture(owner(text)).intake.namedRecipientFromSources(["one"])).toBeUndefined();
+	for (const text of [
+		"Every 30 minutes, ask team research to check the queue.",
+		"Team research, check the queue every 30 minutes.",
+	])
+		expect(() => fixture(owner(text)).intake.namedRecipientFromSources(["one"])).toThrow(/embedded/);
+	expect(() =>
+		fixture(owner("Check the team inbox and ask bot analyst every 30 minutes.")).intake.namedRecipientFromSources([
+			"one",
+		]),
+	).toThrow(/embedded/);
 });
 
 it.each([
@@ -335,7 +380,7 @@ it.each([
 	["Ask bot 李明 to check the queue every 30 minutes.", "李明"],
 ])("uses the complete named schedule recipient in %s", (text, expectedName) => {
 	const f = fixture(owner(text));
-	const name = f.intake.namedBotFromSources(["one"]);
+	const name = f.intake.namedRecipientFromSources(["one"])?.name;
 	expect(name).toBe(expectedName);
 	const full = { agentId: "assigned", displayName: expectedName };
 	const short = {
@@ -349,7 +394,7 @@ it.each([
 
 it("uses an explicit handle only for that exact ID, even when a display name shadows it", () => {
 	const f = fixture(owner("Ask bot @mara-vale to check the queue every 30 minutes."));
-	const name = f.intake.namedBotFromSources(["one"])!;
+	const name = f.intake.namedRecipientFromSources(["one"])!.name;
 	expect(name).toBe("@mara-vale");
 	const explicit = { agentId: "mara-vale", displayName: "Mara Vale" };
 	const other = { agentId: "other", displayName: "mara-vale" };
@@ -368,9 +413,9 @@ it("refuses ambiguous, retired, partially pasted or unterminated names without b
 	const text = "Ask bot Mara Vale to check the queue every 30 minutes.";
 	const start = text.indexOf("Vale");
 	const pasted = fixture(owner(text, "one", [{ start, end: start + 4 }]));
-	expect(() => pasted.intake.namedBotFromSources(["one"])).toThrow(/clear bot/);
+	expect(() => pasted.intake.namedRecipientFromSources(["one"])).toThrow(/clear bot/);
 	const broken = fixture(owner('Ask bot "Mara Vale to check the queue every 30 minutes.'));
-	expect(() => broken.intake.namedBotFromSources(["one"])).toThrow(/clear bot/);
+	expect(() => broken.intake.namedRecipientFromSources(["one"])).toThrow(/clear bot/);
 	const quoted = fixture(owner('She wrote "Ask bot Mara Vale to check every 30 minutes."'));
-	expect(quoted.intake.namedBotFromSources(["one"])).toBeUndefined();
+	expect(quoted.intake.namedRecipientFromSources(["one"])).toBeUndefined();
 });

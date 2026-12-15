@@ -1,7 +1,7 @@
 ---
-description: Audit comments and fix the problems they reveal with the delete-comment skill
+description: Review comments and correct stale or redundant explanations within the requested scope
 argument-hint: "[file, directory or repository scope]"
 ---
-Use the `delete-comment` skill to audit and fix the following scope. An empty scope means the current repository. When delegating, assign the whole scope to one worker and handle authorized issue filing from its report.
+Use the comment guidance in `design-before-code` for the selected scope. Preserve intent, public contracts, directives and required notices. Compare the comments with current behavior. Correct stale wording and remove redundant narration. Report unrelated implementation problems separately.
 
 $ARGUMENTS

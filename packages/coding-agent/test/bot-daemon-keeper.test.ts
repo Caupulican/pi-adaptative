@@ -112,13 +112,15 @@ describe("bot daemon keeper", () => {
 		f.keeper.stopRecheck();
 	});
 
-	it("reconciles bot-only demand when another host releases the bot", () => {
+	it("reconciles bot-only demand when another host releases the bot", async () => {
 		vi.useFakeTimers();
 		const f = fixture(true);
 		f.setRunning(false);
 		f.setOwed(1);
 		f.keeper.botsLetGo(false);
-		vi.runAllTicks();
+		f.keeper.botsLetGo(false);
+		expect(launchDetachedBotDaemon).not.toHaveBeenCalled();
+		await Promise.resolve();
 		expect(launchDetachedBotDaemon).toHaveBeenCalledTimes(1);
 		expect(f.reconcile).toHaveBeenCalledWith(1);
 		f.keeper.stopRecheck();

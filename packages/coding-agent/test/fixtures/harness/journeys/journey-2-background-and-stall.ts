@@ -8,9 +8,12 @@ import type { BackgroundToolTaskRecord } from "../../../../src/core/background-t
 import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { getContextStoreDir } from "../../../../src/core/context/context-store-retention.ts";
 import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/default-tool-surface.ts";
-import { DEFAULT_GOAL_WORKER_WAIT_MS } from "../../../../src/core/goals/goal-continuation-defaults.ts";
+import {
+	DEFAULT_GOAL_WORKER_WAIT_MS,
+	EXPIRED_WORKER_RECHECK_MS,
+} from "../../../../src/core/goals/goal-continuation-defaults.ts";
 import { buildObjectiveRoutePrompt } from "../../../../src/core/goals/goal-continuation-prompt.ts";
-import { editPersistedGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
+import { editPersistedGoal, persistGoalAction } from "../../../../src/core/goals/goal-lifecycle.ts";
 import type { ObjectiveRoute } from "../../../../src/core/objective-execution/objective-route.ts";
 import { goalObjectiveId } from "../../../../src/core/orchestration/work-state-projection.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
@@ -1101,17 +1104,8 @@ async function verifyWorkerLeaseRenewalFailure(world: HarnessWorld): Promise<voi
 	trace.mark("root", label);
 }
 
-/**
- * R29 + R35, both modes. An auxiliary root with System One off (its unsettled ladder has no judge) and the default worker pinned to
- * worker-c starts a goal, adds one requirement and binds it to a worker through goal dispatch_worker; the worker is held at its
- * first provider request. The goal tool stamps `boundAt`, the runtime snapshot decides on, and the auto-continue wake is armed on
- * the one `goal-continuation` port, so the idle root's only alarm on it is the bound worker's deadline (R29 control). Advancing the
- * port by DEFAULT_GOAL_WORKER_WAIT_MS fires that wake: the continuation pass reads `worker_wait_timeout`, and its one turn spends
- * the token budget the owner set (`editPersistedGoal`), so the goal stops as budget_limited with nothing armed and no warning
- * (R29 fault). The worker then reports with one inconclusive item: the ladder leaves it unsettled and buffers it for the owner.
- * The goal no longer executes, so the terminal handoff wakes no turn: it posts its follow-up, which carries the unsettled item as a
- * parent-owned inconclusive finding, and posts no owner items message because no judge reserved the item for the owner, with no root
- * request (R35 fault); nothing reached the owner before the worker ended (R35 control).
+/** R29: an expired bound worker wait joins the live attempt without a paid root turn.
+ * R35: after an explicit owner pause, its later inconclusive report is handed off quietly.
  */
 async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
@@ -1121,7 +1115,6 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 	const REQUIREMENT_ID = "r29-limit-req";
 	const ITEM = "Whether another module reads the retry limit was not checked";
 	const UNSETTLED = `${ITEM} (missing: System One is not bound)`;
-	const TIMEOUT_TURN_TOKENS = 2_000;
 	const agentDir = `${world.agentDir}-${label}`;
 	const sessionManager = world.createSessionManager(agentDir);
 	const created = await world.createRootSession("root", {
@@ -1237,56 +1230,46 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 	);
 	expect(armed[0], `${label}: the alarm reaches the deadline`).toBeGreaterThanOrEqual(deadlineMs - readAtMs);
 	world.faultMatrix.witness("R29", { control: true });
-	// The owner's budget leaves room for exactly one timeout turn: the pass that turn belongs to stops at its own charge.
-	const tokensUsed = session.getGoalStateSnapshot()?.tokensUsed ?? 0;
-	const edited = editPersistedGoal(session, { userGoal: GOAL, tokenBudget: tokensUsed + TIMEOUT_TURN_TOKENS });
-	expect(edited.ok, `${label}: the owner's budget edit is applied`).toBe(true);
-	expect(
-		world.timers.armedDelays(WAKE_OWNER),
-		`${label}: the budget edit leaves the deadline alarm as it was`,
-	).toEqual(armed);
-	const timeoutRead = createBarrier();
-	const seen: { action?: string; reasonCode?: string; instruction?: string; requirementIds?: string[] } = {};
-	world.provider.enqueue("root", {
-		name: `${label}-timeout-pass`,
-		check: (request) => {
-			const decision = session.getGoalRuntimeSnapshot({ maxStallTurns }).continuation;
-			seen.action = decision.action;
-			seen.reasonCode = decision.reasonCode;
-			const record = requestTexts(request).findLast((value) => value.startsWith("ACTIVE GOAL — HOST-OWNED"));
-			seen.instruction = record?.split("\n").find((line) => line.startsWith("The worker wait expired."));
-			const facts = record?.split("\n")[1];
-			seen.requirementIds = facts ? JSON.parse(facts).timedOutWorkerRequirements : undefined;
-			timeoutRead.release();
-		},
-		reply: {
-			content: [{ type: "text", text: "The worker is past its wait." }],
-			usage: { ...createEmptyUsage(), output: TIMEOUT_TURN_TOKENS, totalTokens: TIMEOUT_TURN_TOKENS },
-		},
+	// The deadline opens a bounded wait on the live attempt, without spending a root turn.
+	const waitStarted = createBarrier();
+	const waitEnded = createBarrier();
+	let waitEnd: string | undefined;
+	let waitBound: { kind: string; ms: number } | undefined;
+	let waitSeq: number | undefined;
+	const unsubscribeWait = session.subscribe((event) => {
+		if (event.type !== "wait" || event.id !== "objective.running_attempts") return;
+		if (event.phase === "start") {
+			waitSeq = event.seq;
+			waitBound = event.bound;
+			waitStarted.release();
+		}
+		if (event.phase === "end" && event.seq === waitSeq) {
+			waitEnd = event.end?.kind;
+			waitEnded.release();
+		}
 	});
+	const rootsBeforeDeadline = world.provider.requests.filter((request) => request.model.id === "root").length;
+	const tokensBeforeDeadline = session.getGoalStateSnapshot()?.tokensUsed;
 	const passMark = world.warnings.length;
-	expect(
-		world.timers.advance(WAKE_OWNER, DEFAULT_GOAL_WORKER_WAIT_MS),
-		`${label}: advancing the port by the maximum wait fires the deadline wake`,
-	).toBe(1);
-	await withDeadline(trace, `${label} timeout pass reached`, timeoutRead.promise);
-	await withDeadline(trace, `${label} timeout pass settled`, session.waitForForegroundIdle());
-	expect(seen, `${label}: the woken pass runs on the worker wait timeout`).toEqual({
-		action: "continue",
-		reasonCode: "worker_wait_timeout",
-		instruction:
-			"The worker wait expired. Inspect current status and results before recovering or reassigning unfinished work.",
-		requirementIds: [REQUIREMENT_ID],
-	});
-	expect(
-		world.provider.reached.filter((name) => name.startsWith(`root:${label}-timeout`)),
-		`${label}: the timeout pass submits one turn`,
-	).toEqual([`root:${label}-timeout-pass`]);
-	expect(session.getGoalStateSnapshot()?.status, `${label}: the turn's charge stops the goal`).toBe("budget_limited");
-	expect(world.timers.armedDelays(WAKE_OWNER), `${label}: the stopped goal arms nothing`).toEqual([]);
-	expect(world.warnings.slice(passMark), `${label}: the timeout pass warns nothing`).toEqual([]);
-	expect(laneRecord()?.status, `${label}: the held worker still runs after the goal stopped`).toBe("running");
+	expect(world.timers.advance(WAKE_OWNER, DEFAULT_GOAL_WORKER_WAIT_MS)).toBe(1);
+	await withDeadline(trace, `${label} recovery wait started`, waitStarted.promise);
+	expect(waitBound).toEqual({ kind: "deadline", ms: EXPIRED_WORKER_RECHECK_MS });
+	expect(laneRecord()?.status).toBe("running");
+	expect(world.provider.requests.filter((request) => request.model.id === "root").length).toBe(rootsBeforeDeadline);
+	expect(session.getGoalStateSnapshot()?.tokensUsed).toBe(tokensBeforeDeadline);
+	expect(world.timers.advance("worker-wait", EXPIRED_WORKER_RECHECK_MS)).toBeGreaterThanOrEqual(1);
+	await withDeadline(trace, `${label} recovery wait ended`, waitEnded.promise);
+	expect(waitEnd).toBe("timed_out");
+	await withDeadline(trace, `${label} continuation rearmed`, world.timers.whenArmed(WAKE_OWNER));
+	expect(world.provider.requests.filter((request) => request.model.id === "root").length).toBe(rootsBeforeDeadline);
+	expect(session.getGoalStateSnapshot()?.tokensUsed).toBe(tokensBeforeDeadline);
+	expect(world.warnings.slice(passMark)).toEqual([]);
+	unsubscribeWait();
 	world.faultMatrix.witness("R29", { control: false });
+	// Separately hold the goal as its owner so its later handoff is quiet (R35).
+	expect(persistGoalAction(session, "pause").ok).toBe(true);
+	expect(session.getGoalStateSnapshot()?.status).toBe("paused");
+	expect(laneRecord()?.status).toBe("running");
 	// The stop paused the goal's objective; the running worker's next lease heartbeat still renews its lease, so it keeps running
 	// and later finishes instead of being aborted by a lease renewal failure.
 	const runningAttempts = Object.values(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).filter(

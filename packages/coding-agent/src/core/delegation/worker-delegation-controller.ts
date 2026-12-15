@@ -28,7 +28,6 @@ import {
 	emitWorkerInfraDegradedTelemetry,
 	emitWorkerTerminalTelemetry,
 } from "../autonomy/telemetry-events.ts";
-import { listReapedProcesses } from "../autonomy/worker-run-environment.ts";
 import {
 	createWorkerToolAdapterRegistry,
 	WORKER_TOOL_ADAPTER_NAMES,
@@ -88,7 +87,7 @@ import type {
 import { ledgerSkip, RungRefusedError, type StartedDelegationAttempt } from "../orchestration/delegation-ledger.ts";
 import { assertObjectiveRouteOwner } from "../orchestration/dispatch-request-fields.ts";
 import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
-import { costCeilingUsd, envelopeCostBudget, isMeteredSpend } from "../orchestration/risk-budget.ts";
+import { costCeilingUsd, isMeteredSpend } from "../orchestration/risk-budget.ts";
 import { SessionTaskProfileStore } from "../orchestration/session-task-profile-store.ts";
 import {
 	assertSpecialistContextClaim,
@@ -147,6 +146,7 @@ import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
 import { type BotSessionCompilation, compileBotSessionContract } from "./bot-session-compile.ts";
 import { importRecordedParentWrites } from "./foreground-parent-writes.ts";
 import { unmetGoalDependencyReason } from "./goal-dependency-gate.ts";
+import { goalScopedShipment, goalWorkerAdmission, type WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
 import { LaneMemoryCapacityTracker } from "./lane-memory-capacity.ts";
 import type { ParentExecutionContext } from "./parent-execution-context.ts";
 import { RequestCostBounds, withAttemptCostCeiling } from "./request-cost-bounds.ts";
@@ -217,7 +217,6 @@ import { WorkerDirectoryAdmission, workerPreflightSignal } from "./worker-direct
 import { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
 import { admittedRerunPlacement, lanePlacementAt, taskAndSuccessors } from "./worker-escalation.ts";
 import {
-	buildWorkerExecutionPlan,
 	compileWorkerExecutionGrant,
 	contextFilesWithinReadScope,
 	narrowWorkerExecutionPlan,
@@ -247,6 +246,8 @@ import {
 	pendingVerifierSlots,
 	resolveWorkerFleetLimits,
 } from "./worker-fleet-limits.ts";
+import { buildWorkerHostExecutionPlan, workerToolAdapterNames } from "./worker-host-execution-plan.ts";
+import { assertInitialPeerRecipient, retainInitialPeerFence } from "./worker-initial-peer.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
 import { attemptVerification, latestTaskAttempt, projectWorkerAttemptLaneRecord } from "./worker-lane-projection.ts";
 import { WorkerLeaseHeartbeat } from "./worker-lease-heartbeat.ts";
@@ -272,7 +273,6 @@ import {
 } from "./worker-nested-start.ts";
 import type { WorkerNotificationCoordinator } from "./worker-notification-coordinator.ts";
 import { WorkerOutcomeFollowUp } from "./worker-outcome-follow-up.ts";
-import { workerHostScope } from "./worker-parent-ceiling.ts";
 import { sharedRootWorkerFork } from "./worker-prefix-warmer.ts";
 import { createLocalWorkerProcessOwnerId } from "./worker-process-owner.ts";
 import {
@@ -293,6 +293,7 @@ import { startWorkerQueueWakes } from "./worker-queue-wakes.ts";
 import { assertQueuedWorkerContextRecoverable } from "./worker-queued-context-recovery.ts";
 import { recordWorkerReceiptAcceptance } from "./worker-receipt-acceptance.ts";
 import { WorkerRecoveryCoordinator, type WorkerRecoveryDispatchResult } from "./worker-recovery-coordinator.ts";
+import { boundedReleaseCause, describeReapedWorkerProcesses } from "./worker-release-diagnostics.ts";
 import { hostVerifiedChecks, reportCapabilitiesOf, workerReportClaimText } from "./worker-report.ts";
 import { stripContinuousChatZoomDirectives } from "./worker-request-planner.ts";
 import { selectWorkerResourcePointers } from "./worker-resource-catalog.ts";
@@ -334,17 +335,13 @@ import {
 /** The owner's own authority a worker whose words came from a third party is not given at a tool call (see the resolver's `thirdParty`). */
 const THIRD_PARTY_WITHHELD_TOOL_NAMES: ReadonlySet<string> = new Set([PROACTIVITY_TOOL_NAME, BOT_MESSAGE_TOOL_NAME]);
 
-/** Bounded, worker-attributed description of processes stopped when a worker ended. */
-function describeReapedWorkerProcesses(laneId: string, processes: readonly string[]): string {
-	return `Worker ${laneId} ended with ${processes.length} process(es) still running; they were stopped (${listReapedProcesses(processes)}). A worker leaves nothing behind: start a durable long-running process from the root (bash with background: true; tool_task inspects it), or have the worker report that it needs one.`;
-}
-
 export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
 	readonly prepareBot?: PreparePlanBot;
 	onBackgroundActivity?(): void;
 	createBotMessageDirectory?(senderAgentId: string, attemptId: string): BotMessageDirectory;
 	/** The session's durable bot binding identifies group runtimes, including follow-ups and recovered attempts. */
 	isGroupBotRuntime?(agentId: string): boolean;
+	assertCurrentGroupPeer?(agentId: string): void;
 	isRecoveryReady?(): boolean;
 	/** The subscription allowance the fleet's room reads per worker account; absent leaves that term unbounded. */
 	fleetAllowance?: FleetAllowancePort;
@@ -412,14 +409,6 @@ type RetainedWorkerRelease =
 	| { readonly kind: "project"; readonly agentId: string };
 
 const WORKER_ADMISSION = { kind: "lane", label: "worker admission" } as const;
-
-/** The longest release cause a refused start quotes. */
-const MAX_RETAINED_RELEASE_CAUSE_CHARS = 240;
-
-/** A release cause as a refusal quotes it: one line, bounded (head and tail kept, never cut inside a path). */
-function boundedReleaseCause(cause: string): string {
-	return boundedLine(cause, MAX_RETAINED_RELEASE_CAUSE_CHARS);
-}
 
 export class WorkerDelegationController {
 	private readonly groupIsolation = new BotGroupWorkerIsolation(
@@ -540,6 +529,9 @@ export class WorkerDelegationController {
 	>();
 	/** Gives a fresh writing worker its own worktree lane when worktree-sync is enabled; absent otherwise. */
 	private readonly laneIsolation: WorkerLaneIsolation | undefined;
+	get goalLanes(): WorkerGoalLanePlacement | undefined {
+		return this.laneIsolation;
+	}
 
 	constructor(
 		deps: WorkerDelegationControllerDeps,
@@ -755,6 +747,8 @@ export class WorkerDelegationController {
 		});
 		this.agentControl = new WorkerAgentControlCoordinator({
 			...this.conversationRoots(),
+			getCwd: () => this.deps.getCwd(),
+			goalLanes: () => this.goalLanes,
 			parentSessionId: this.deps.getSessionId(),
 			processOwnerId: createLocalWorkerProcessOwnerId(process.pid, randomUUID()),
 			conversationStore: this.conversations,
@@ -1068,7 +1062,8 @@ export class WorkerDelegationController {
 	}
 
 	/** Narrow model-facing control port. It owns control state; this controller only composes it. */
-	getAgentControl(): WorkerAgentControlPort & Pick<WorkerAgentControlCoordinator, "hasAcceptedControlReplay"> {
+	getAgentControl(): WorkerAgentControlPort &
+		Pick<WorkerAgentControlCoordinator, "hasAcceptedControlReplay" | "messageWorkerPeer"> {
 		return this.agentControl;
 	}
 
@@ -1567,8 +1562,8 @@ export class WorkerDelegationController {
 		return {
 			cwd: this.deps.getCwd(),
 			yolo: this.deps.getSettingsManager().getEdgeSettings().mode === "yolo",
-			artifactRetrieveAvailable: this.workerToolAdapterNames().includes("artifact_retrieve"),
-			workerToolAdapterNames: this.workerToolAdapterNames(),
+			artifactRetrieveAvailable: workerToolAdapterNames(this.deps).includes("artifact_retrieve"),
+			workerToolAdapterNames: workerToolAdapterNames(this.deps),
 			modelRegistry: this.deps.getModelRegistry(),
 			modelUnusableCause: (model) => this.deps.modelUnusableCause(model),
 			...(this.deps.isModelAllowed
@@ -1776,8 +1771,7 @@ export class WorkerDelegationController {
 			return { ok: false, skipReason: "worker_saved_intent_mismatch" };
 		if (this.deps.isDisposed() || this.workerAbort.signal.aborted)
 			return { ok: false, skipReason: "session_disposed" };
-		// Same rule as the durable ledger: emptiness is judged on the trimmed view, but the brief the
-		// worker receives is exactly the caller's text.
+		// Judge emptiness on the trimmed view while preserving the caller's brief.
 		const instructions = request.instructions;
 		if (!instructions.trim()) return { ok: false, skipReason: "missing_instructions" };
 		let subscriptions: readonly HostEventSubscriptionInput[];
@@ -1802,9 +1796,7 @@ export class WorkerDelegationController {
 		const parentContract = parentAgent
 			? this.lifecycle.getAgentTurnDispatch(parentAgent.agentId)?.executionContract
 			: undefined;
-		// A named specialist supplies omitted defaults from its durable contract. Fresh root
-		// defaults cannot describe its existing tool surface, resources or model selection.
-		// Live policy can still refuse it; the specialization comparison never grants a changed contract.
+		// A named specialist supplies its durable defaults; live policy can still refuse them.
 		const reuseContract =
 			!pinnedContract && !request.profileId && request.reuseAgentId
 				? this.lifecycle.getAgentTurnDispatch(request.reuseAgentId)?.executionContract
@@ -1890,7 +1882,19 @@ export class WorkerDelegationController {
 				});
 		if (!adaptive.ok)
 			return { ok: false, skipReason: pinnedModelSkipReason(modelPin, effectiveRole, adaptive.reason) };
-		let shipment = adaptive.shipment;
+		const goalScope = goalWorkerAdmission(
+			request,
+			admittedAttempt,
+			this.lifecycle.getTaskRuntimeSnapshot(),
+			this.deps.getCwd(),
+			pinnedContract,
+			adaptive.shipment.profile.workspacePath ?? executionCwd,
+			this.laneIsolation,
+		);
+		if (!goalScope.ok) return goalScope;
+		let shipment = pinnedContract
+			? adaptive.shipment
+			: goalScopedShipment(adaptive.shipment, goalScope.roots, executionCwd ?? this.deps.getCwd());
 		if (
 			request.requireExactModel &&
 			(shipment.model.provider !== authority?.model?.provider || shipment.model.id !== authority?.model?.modelId)
@@ -1941,22 +1945,24 @@ export class WorkerDelegationController {
 		if (!capability.backgroundLanesEnabled) {
 			return { ok: false, skipReason: "model_delegation_unsupported" };
 		}
-		// The model-facing delegate surface cannot name profile resources. An absent or empty
-		// runtime selection therefore means "use the owner-admitted profile set", not "drop it".
-		// Non-empty task metadata is an exact narrowing and remains fail-closed for unknown or
-		// duplicate ids before any durable task or provider request is created.
+		// An empty selection uses admitted resources; explicit IDs narrow and must be known and unique.
 		const requestedResourcePointerIds = request.taskContext?.resourcePointerIds ?? [];
 		const selectedResources = selectWorkerResourcePointers(
 			shipment.resourcePointers,
 			requestedResourcePointerIds.length ? requestedResourcePointerIds : undefined,
 		);
 		if (!selectedResources.ok) return { ok: false, skipReason: selectedResources.reason };
-		const currentExecutionPlan = this.buildWorkerExecutionPlan(shipment.profile, settings, executionCwd);
+		const currentExecutionPlan = this.buildWorkerExecutionPlan(
+			shipment.profile,
+			settings,
+			executionCwd,
+			goalScope.roots,
+		);
 		const explicitlySelectedProfile =
 			!pinnedContract &&
 			(request.profileId !== undefined || (!parentContract && settings.orchestrationProfile !== undefined));
 		if (explicitlySelectedProfile) {
-			const activeAdapterNames = new Set(this.workerToolAdapterNames());
+			const activeAdapterNames = new Set(workerToolAdapterNames(this.deps));
 			const unavailableAdapters = mapToolNamesForPlatform(shipment.profile.toolNames).filter(
 				(toolName) => WORKER_TOOL_ADAPTER_NAMES.has(toolName) && !activeAdapterNames.has(toolName),
 			);
@@ -1982,7 +1988,10 @@ export class WorkerDelegationController {
 		}
 		const inheritedAuthority = pinnedContract?.worker.authority ?? parentContract?.worker.authority;
 		const executionPlan =
-			inheritedAuthority && (pinnedContract || this.deps.getSettingsManager().getEdgeSettings().mode !== "yolo")
+			inheritedAuthority &&
+			(pinnedContract ||
+				goalScope.roots !== undefined ||
+				this.deps.getSettingsManager().getEdgeSettings().mode !== "yolo")
 				? narrowWorkerExecutionPlan(inheritedAuthority, currentExecutionPlan)
 				: currentExecutionPlan;
 		const retainedAttempt = admittedAttempt ?? this.replayedWorkerAttempt(request.messageReplayKey);
@@ -2021,8 +2030,10 @@ export class WorkerDelegationController {
 		} catch {
 			return { ok: false, skipReason: "worker_knowledge_invalid" };
 		}
+		if (verifierShipment && !pinnedContract)
+			verifierShipment = goalScopedShipment(verifierShipment, goalScope.roots, executionCwd ?? this.deps.getCwd());
 		const verifierExecutionPlan = verifierShipment
-			? this.buildWorkerExecutionPlan(verifierShipment.profile, settings, executionCwd)
+			? this.buildWorkerExecutionPlan(verifierShipment.profile, settings, executionCwd, goalScope.roots)
 			: undefined;
 		if (!pinnedContract && verifierShipment && verifierExecutionPlan) {
 			verifierShipment = bindCompiledToolSurface(verifierShipment, verifierExecutionPlan);
@@ -2041,7 +2052,9 @@ export class WorkerDelegationController {
 		const boundedVerifierExecutionPlan =
 			verifierExecutionPlan &&
 			inheritedVerifierAuthority &&
-			(pinnedContract || this.deps.getSettingsManager().getEdgeSettings().mode !== "yolo")
+			(pinnedContract ||
+				goalScope.roots !== undefined ||
+				this.deps.getSettingsManager().getEdgeSettings().mode !== "yolo")
 				? narrowWorkerExecutionPlan(inheritedVerifierAuthority, verifierExecutionPlan)
 				: verifierExecutionPlan;
 		for (const plan of [executionPlan, boundedVerifierExecutionPlan]) {
@@ -2204,6 +2217,7 @@ export class WorkerDelegationController {
 			}
 			const { record, attempt, childAgentId, parentAgentId } = terminal;
 			if (this.holdsParentWrites(attempt)) continue;
+			this.agentControl.rejectInitialPeer(childAgentId, attempt, record.reasonCode ?? "worker_terminal");
 			this.agentControl.settleCancelledWorkerSteers(record);
 			this.recovery.clearScheduledRetry(attempt.attemptId);
 			if (this.publishedTerminalAttemptIds.has(attempt.attemptId)) continue;
@@ -2386,6 +2400,7 @@ export class WorkerDelegationController {
 		// next recovery pass imports them and publishes. A foreground attempt never records any.
 		if (this.holdsParentWrites(attempt)) return;
 		record = current;
+		this.agentControl.rejectInitialPeer(childAgentId, attempt, record.reasonCode ?? "worker_terminal");
 		this.agentControl.settleCancelledWorkerSteers(record);
 		this.settleVerifiedSubjectClaim(record);
 		this.retryRaceCancels();
@@ -2830,31 +2845,9 @@ export class WorkerDelegationController {
 		profile: OrchestrationProfile,
 		settings: ResolvedWorkerDelegationSettings,
 		executionCwd?: string,
+		goalRoots?: readonly string[],
 	): WorkerExecutionPlan {
-		return buildWorkerExecutionPlan({
-			yolo: this.deps.getSettingsManager().getEdgeSettings().mode === "yolo",
-			profile,
-			settings,
-			cwd: this.deps.getCwd(),
-			executionCwd,
-			foregroundBudget: envelopeCostBudget(this.deps.getCapabilityEnvelope()),
-			workerToolAdapterNames: this.workerToolAdapterNames(),
-			...workerHostScope(this.deps, executionCwd ?? profile.workspacePath, this.laneIsolation),
-		});
-	}
-
-	private workerToolAdapterNames(): readonly string[] {
-		const active = new Set(
-			this.deps.getForegroundToolNames?.() ?? this.deps.getCapabilityEnvelope()?.allowedTools ?? [],
-		);
-		const names: string[] = [];
-		if (this.deps.createBotMessageDirectory) names.push(BOT_MESSAGE_TOOL_NAME);
-		if (active.has("artifact_retrieve") && this.deps.getArtifactStore) names.push("artifact_retrieve");
-		if (active.has("skill") && this.deps.getSkillReadBroker) names.push("skill");
-		if (active.has("skill_audit") && this.deps.getSkillAuditSource) names.push("skill_audit");
-		if (active.has("run_toolkit_script")) names.push("run_toolkit_script");
-		if (active.has(SYSTEM_ONE_TOOL_NAME)) names.push(SYSTEM_ONE_TOOL_NAME);
-		return names;
+		return buildWorkerHostExecutionPlan(this.deps, profile, settings, executionCwd, goalRoots, this.laneIsolation);
 	}
 
 	/** Fresh and reused dispatches use the same session-scoped control message ID for replay. */
@@ -2880,6 +2873,7 @@ export class WorkerDelegationController {
 		namespaceKeyOf: (root: string | undefined) => string,
 	): boolean {
 		if (admitted.dispatch.instructions !== request.instructions) return false;
+		if (!isDeepStrictEqual(admitted.dispatch.initialPeer, request.initialPeer)) return false;
 		if (
 			admitted.dispatch.ownerDirect !== request.ownerDirect ||
 			!isDeepStrictEqual(admitted.dispatch.turnOrigin, request.turnOrigin) ||
@@ -3023,6 +3017,7 @@ export class WorkerDelegationController {
 			const value = lifecycle.prepare(
 				{
 					instructions: admission.instructions,
+					...(request.initialPeer ? { initialPeer: request.initialPeer } : {}),
 					...(request.modelTransfer ? { modelTransfer: request.modelTransfer } : {}),
 					objectiveRouteOrigin: request.objectiveRouteOrigin,
 					knowledgeReferences: admission.knowledgeReferences,
@@ -3168,6 +3163,7 @@ export class WorkerDelegationController {
 			const immutableWorker = prepared.attempt.dispatch.executionContract?.worker;
 			if (!immutableWorker) throw new Error("Prepared worker execution contract is missing.");
 			const agentId = workerIdForAttempt(prepared.attempt) ?? prepared.record.laneId;
+			assertInitialPeerRecipient(prepared.attempt, agentId, this.deps.assertCurrentGroupPeer);
 			const birthContextForkReference = prepared.attempt.dispatch.birthContextForkReference;
 			const existing = this.lifecycle.getAgent(agentId);
 			if (existing) {
@@ -3180,6 +3176,7 @@ export class WorkerDelegationController {
 				}
 				const materialized = materializeWorkerResourceBundle(existing.resumeContext.contextPointers);
 				if (!materialized.ok) throw new Error(`worker_resource_materialization_${materialized.code}`);
+				this.agentControl.reconcileInitialPeer(agentId, prepared.attempt);
 				this.projectAgents.delete(agentId);
 				return {
 					conversation,
@@ -3229,6 +3226,7 @@ export class WorkerDelegationController {
 				role: immutableWorker.profile.role,
 				resumeContext: conversation.getResumeContext(),
 			});
+			this.agentControl.reconcileInitialPeer(agentId, prepared.attempt);
 			this.projectAgents.delete(agentId);
 			return {
 				conversation,
@@ -4207,6 +4205,7 @@ export class WorkerDelegationController {
 			capturedRequest.turnOrigin ??= parentAttempt ? conversationTurnOrigin(snapshot, parentAttempt) : undefined;
 		} else {
 			assertReceiptAdmission?.();
+			retainInitialPeerFence(request, capturedRequest, assertReceiptAdmission);
 			capturedRequest.receiptOrigin ??= this.deps.captureReceiptOrigin(
 				assertReceiptAdmission,
 				request.receiptOriginAnchor,
@@ -5259,6 +5258,7 @@ export class WorkerDelegationController {
 		const verificationSubject = request.verificationOfTaskId ?? request.reviewOf?.taskId;
 		const executor = createWorkerAttemptExecutor({
 			reportCapabilities: reportCapabilitiesOf(prepared.attempt!.dispatch.executionContract?.worker),
+			...(prepared.attempt!.dispatch.initialPeer ? { initialPeer: prepared.attempt!.dispatch.initialPeer } : {}),
 			...(prepared.attempt!.dispatch.controlMessageId
 				? { controlMessageId: prepared.attempt!.dispatch.controlMessageId }
 				: {}),

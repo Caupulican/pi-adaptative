@@ -1,6 +1,7 @@
 ---
 name: harness-self-adaptation
-description: "Audit and repair recurring friction in the Pi harness, including unnecessary owner steering, premature stops, repeated work and failures across memory, routing or delegation. Use when asked to improve harness effectiveness or retain a workflow supported by observed failures."
+description: "Investigate Pi harness behavior, repair recurring friction, and route an evidenced lesson to memory, skills, prompts, extensions or runtime code. Use for introspection and harness improvement."
+triggers: ["improve the harness", "why did pi", "fix pi behavior", "harness friction", "adapte o pi", "por que o pi"]
 ---
 
 # Improve how Pi handles the next task
@@ -71,13 +72,13 @@ review for material judgments. Never weaken validation to manufacture a win.
 Keep a fix when the original failure is resolved or the measured outcome
 improves, with quality, safety, cost, latency and compatibility preserved.
 Otherwise reverse only your change. Preserve unrelated work and permissions.
-Stop for owner review after five failed attempts on one blocker or two consecutive
-cycles without progress. Keep out-of-scope changes as proposals.
+When progress stalls, identify the blocker and pursue an independent path within scope. Keep out-of-scope changes as proposals.
 
-Use `pi-harness-learning` to retain only a concrete cue, action and evidence
-that change a future decision. Audit overlap first. Use `skill-architect` for
-procedure design and `skill-creator` for packaging. Update operator docs and
-the changelog for visible changes.
+### Route a lesson
+
+Explain the observed behavior from the available instructions, source and tool evidence. Distinguish evidence from an inferred cause. Keep a durable preference or fact in the relevant memory owner, a repeatable procedure in a skill or prompt, an event-driven capability in an extension, and an enforced runtime invariant in its existing code owner. A transient detail may need no durable change. Search the target for overlap first. Use `skill-creator` for instruction and package design.
+
+Current-session reflection can run as a dedicated root turn after eligible work ends. `/auto-learn run` explicitly launches a bounded read-only learner whose proposals the root evaluates. Availability, persistence and application follow the active runtime and owner permissions. Do not assume an optional extension, CLI or memory backend exists. Never record private context or start a learner without the applicable authorization.
 
 ## Anti-Patterns
 

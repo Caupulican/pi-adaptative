@@ -12,6 +12,7 @@ import {
 	SkillSemanticRanking,
 	sameSkillRankingSource,
 } from "./skill-semantic-ranking.ts";
+import { triggerWords } from "./skill-triggers.ts";
 import type { Skill } from "./skills.ts";
 
 export const EMPTY_SKILL_PROMPT_SECTIONS: readonly SkillPromptSection[] = Object.freeze([]);
@@ -63,7 +64,7 @@ export interface SkillHeader {
 
 export interface SkillSearchResult {
 	readonly candidates: readonly SkillHeader[];
-	readonly ranking?: "exact" | "format" | "semantic" | "lexical";
+	readonly ranking?: "exact" | "format" | "intent" | "semantic" | "lexical";
 	readonly semantic?: "reused" | "uncertain" | "unavailable";
 	readonly ambiguous?: true;
 }
@@ -109,6 +110,7 @@ interface CatalogSkill {
 	readonly header: SkillHeader;
 	readonly name: ReadonlySet<string>;
 	readonly description: ReadonlySet<string>;
+	readonly triggers?: readonly string[][];
 }
 
 interface RankedSkill {
@@ -129,7 +131,18 @@ function sameSkillLocation(previous: Skill, current: Skill): boolean {
 }
 
 function matchesSkillSource(previous: Skill, current: Skill): boolean {
-	return sameSkillLocation(previous, current) && previous.description === current.description;
+	return (
+		sameSkillLocation(previous, current) &&
+		previous.description === current.description &&
+		sameTriggers(previous, current)
+	);
+}
+
+function sameTriggers(skill: Skill, current: Skill): boolean {
+	return (
+		skill.triggers?.length === current.triggers?.length &&
+		(skill.triggers === undefined || skill.triggers.every((trigger, index) => trigger === current.triggers?.[index]))
+	);
 }
 
 function matchesCatalogSkill({ skill }: CatalogSkill, current: Skill): boolean {
@@ -145,10 +158,11 @@ function matchesCatalogSkill({ skill }: CatalogSkill, current: Skill): boolean {
 function compileCatalog(skills: readonly Skill[]): SkillCatalog {
 	const entries = skills.map(
 		(skill): CatalogSkill => ({
-			skill: { ...skill, paths: skill.paths?.slice() },
+			skill: { ...skill, paths: skill.paths?.slice(), triggers: skill.triggers?.slice() },
 			header: skillHeader(skill),
 			name: searchTerms(skill.name),
 			description: searchTerms(skill.description),
+			triggers: skill.triggers?.map(triggerWords),
 		}),
 	);
 	const byName = new Map<string, CatalogSkill>();
@@ -158,7 +172,14 @@ function compileCatalog(skills: readonly Skill[]): SkillCatalog {
 		byName,
 		digest: transientRecordDigest(
 			JSON.stringify(
-				skills.map((skill) => [skill.name, skill.description, skill.filePath, skill.baseDir, skill.paths]),
+				skills.map((skill) => [
+					skill.name,
+					skill.description,
+					skill.filePath,
+					skill.baseDir,
+					skill.paths,
+					skill.triggers,
+				]),
 			),
 		),
 	};
@@ -223,8 +244,60 @@ const OUTPUT_FORMAT_SKILL_ROUTES: ReadonlyArray<{ readonly skill: string; readon
  * returns nothing so semantic discovery can judge the query.
  */
 function demandedFormatSkill(query: string): string | undefined {
-	const matches = OUTPUT_FORMAT_SKILL_ROUTES.filter((route) => route.demands.some((demand) => demand.test(query)));
+	const matches = OUTPUT_FORMAT_SKILL_ROUTES.filter((route) =>
+		route.demands.some((demand) => positiveMatch(query, demand)),
+	);
 	return matches.length === 1 ? matches[0]?.skill : undefined;
+}
+
+const TEAM_DESIGN_SKILL = "design-bot-team";
+// shortcut: bounded English/Portuguese team-formation phrases; extend only with observed missed requests.
+const TEAM_DESIGN_DEMAND =
+	/\b(?:build|create|design|form|organize|set\s+up|need|want|montar|monte|criar|crie|formar|forme|organizar|organize|quero|preciso)\s+(?:(?:me|my|a|an|the|first|new|own|our|full|complete|persistent|permanent|de|uma?|minha|meu|primeir[ao]|nova?|pr[oó]pria|persistente)\s+){0,5}(?:(?:ai|bot|agent)\s+team|(?:team|equipe|time)\s+(?:complet[ao]\s+)?(?:of|de|da)\s+(?:(?:ai|ia)\s+)?(?:agents?|agentes?|bots?|ai|ia)|(?:ai|ia)\s+(?:team|workforce|equipe))(?![\p{L}\p{N}])(?!\s+(?:meeting|message|task|schedule|reuni[aã]o|mensagem|tarefa|agenda)\b)/iu;
+
+function positiveMatch(query: string, pattern: RegExp): boolean {
+	const matches = query.matchAll(new RegExp(pattern.source, `${pattern.flags.replace("g", "")}g`));
+	for (const match of matches) if (!negatedPrefix(query, match.index ?? 0)) return true;
+	return false;
+}
+
+function negatedPrefix(query: string, index: number): boolean {
+	const prefix =
+		query
+			.slice(0, index)
+			.split(/[.!?;\n]/u)
+			.pop()
+			?.replace(/[^\p{L}\p{N}'’]+/gu, " ") ?? "";
+	return /(?:\b(?:no|not|never|without|dont|não|nao|sem)\b|\bdon['’]t\b)(?:\s+\S+){0,5}\s*$/iu.test(prefix);
+}
+
+function matchesTriggers(
+	{ skill, triggers }: CatalogSkill,
+	query: string,
+	words: readonly RegExpMatchArray[],
+): boolean {
+	if (!triggers?.length) return false;
+	if (
+		skill.name === "evidence-gated-tdd" &&
+		!positiveMatch(
+			query,
+			/\b(?:tdd|test[- ]driven development|test[- ]first|red[- /]green|desenvolvimento\s+orientado\s+a\s+testes)\b/iu,
+		)
+	)
+		return false;
+	return triggers.some((parts) => {
+		return words.some((word, index) => {
+			if (!parts.every((part, offset) => words[index + offset]?.[0] === part)) return false;
+			const start = word.index ?? 0;
+			const last = words[index + parts.length - 1];
+			const end = (last?.index ?? start) + (last?.[0].length ?? 0);
+			return !/[.!?;\n]/u.test(query.slice(start, end)) && !negatedPrefix(query, start);
+		});
+	});
+}
+
+function demandedTeamDesign(query: string): boolean {
+	return positiveMatch(query, TEAM_DESIGN_DEMAND);
 }
 
 function skillHeader(skill: Skill): SkillHeader {
@@ -233,7 +306,12 @@ function skillHeader(skill: Skill): SkillHeader {
 
 function headerSelection(skill: Skill, order: number, id = skillHeaderId(skill.name)): SkillHeaderSelection {
 	const header = skillHeader(skill);
-	const sourceId = sha256Json([skill.filePath, skill.baseDir, skill.description]);
+	const sourceId = sha256Json([
+		skill.filePath,
+		skill.baseDir,
+		skill.description,
+		...(skill.triggers === undefined ? [] : [skill.triggers]),
+	]);
 	const section = `DISCOVERED SKILL [${id}] ${JSON.stringify(header.name)}\n${header.description}\nUse the skill vault if you need its body.`;
 	return {
 		skill: { ...skill },
@@ -274,11 +352,13 @@ export class SkillDiscovery {
 	private generation = 0;
 	private restored = false;
 	private latestOrder = 0;
+	private workflowRevision = 0;
 	private headerProjection: readonly SkillPromptSection[] | undefined;
 	private catalog: SkillCatalog | undefined;
 	private recentRank?: {
 		catalog: SkillCatalog;
 		query: string;
+		autoUnconfigured: boolean;
 		pathsRevision: number;
 		ranked: readonly RankedSkill[];
 		candidates: readonly SkillHeader[];
@@ -340,6 +420,7 @@ export class SkillDiscovery {
 			}
 		}
 		for (const { order, ...entry } of restored.sort((left, right) => left.order - right.order)) {
+			if (entry.skill.triggers !== undefined) this.workflowRevision++;
 			this.selectHeader(entry);
 			this.latestOrder = order;
 		}
@@ -358,7 +439,12 @@ export class SkillDiscovery {
 		const current = new Set<string>();
 		for (const skill of skills) {
 			const selected = this.selected.get(skill.name);
-			if (selected && sameSkillLocation(selected.skill, skill) && (!isEligible || isEligible(skill))) {
+			if (
+				selected &&
+				sameSkillLocation(selected.skill, skill) &&
+				sameTriggers(selected.skill, skill) &&
+				(!isEligible || isEligible(skill))
+			) {
 				if (selected.skill.description !== skill.description) {
 					const order = selected.section.discovery?.order ?? ++this.latestOrder;
 					this.selected.set(skill.name, headerSelection(skill, order));
@@ -382,12 +468,12 @@ export class SkillDiscovery {
 		options.signal?.throwIfAborted();
 		const query = rawQuery.trim().slice(0, MAX_SKILL_SEARCH_QUERY_CHARS);
 		if (!query) return { candidates: [] };
-		const normalizedQuery = query.toLowerCase();
+		const normalizedQuery = query.normalize("NFKC").toLowerCase();
 		const explicitFormat = demandedFormatSkill(normalizedQuery);
 		let eligible = this.deps.getEligibleSkills();
 		const generation = this.generation;
 		const direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
-		if (direct) return direct;
+		if (direct) return this.remember(direct.skill, direct.ranking);
 		const terms = searchTerms(query);
 		if (terms.size === 0) return { candidates: [] };
 		let source = this.semanticSource();
@@ -401,7 +487,7 @@ export class SkillDiscovery {
 			eligible = this.deps.getEligibleSkills();
 			if (generation !== this.generation) return { candidates: [] };
 			const direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
-			if (direct) return direct;
+			if (direct) return this.remember(direct.skill, direct.ranking);
 			prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
 			source = this.semanticSource();
 			return undefined;
@@ -475,9 +561,10 @@ export class SkillDiscovery {
 		const query = rawQuery.trim().slice(0, MAX_SKILL_SEARCH_QUERY_CHARS);
 		if (!query) return [];
 		const limit = Math.max(1, Math.min(options.limit ?? MAX_DISCOVERED_SKILL_HEADERS, MAX_DISCOVERED_SKILL_HEADERS));
-		const normalizedQuery = query.toLowerCase();
+		const normalizedQuery = query.normalize("NFKC").toLowerCase();
 		const explicitFormat = demandedFormatSkill(normalizedQuery);
 		let eligible = this.deps.getEligibleSkills();
+		const previousWorkflow = this.workflowRevision;
 		const picked = new Map<string, SkillHeader>();
 		const pickedSkills: Skill[] = [];
 		const collect = (skill: Skill, ranking: NonNullable<SkillSearchResult["ranking"]>): void => {
@@ -489,19 +576,32 @@ export class SkillDiscovery {
 				pickedSkills.push(skill);
 			}
 		};
-		const exact = eligible.find((skill) => skill.name.toLowerCase() === normalizedQuery);
-		if (exact) collect(exact, "exact");
-		const formatSkill = explicitFormat ? eligible.find((skill) => skill.name === explicitFormat) : undefined;
-		if (formatSkill) collect(formatSkill, "format");
+		let direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
+		if (direct) collect(direct.skill, direct.ranking);
 		const terms = searchTerms(query);
 		if (terms.size > 0 && picked.size < limit) {
 			let prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
-			if (!prepared.ranked[0]?.score && this.deps.refreshSkills) {
+			if (!direct && !prepared.ranked[0]?.score && this.deps.refreshSkills) {
 				this.deps.refreshSkills();
 				eligible = this.deps.getEligibleSkills();
+				direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
+				if (direct) collect(direct.skill, direct.ranking);
 				prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
 			}
-			for (const entry of prepared.ranked) {
+			if (!direct) {
+				const words = [...normalizedQuery.matchAll(/[\p{L}\p{N}]+/gu)];
+				const matched = (entry: CatalogSkill) => matchesTriggers(entry, normalizedQuery, words);
+				const workflow =
+					prepared.ranked.find(({ entry }) => matched(entry))?.entry ??
+					(prepared.ranked.length < prepared.catalog.entries.length
+						? prepared.catalog.entries.find(matched)
+						: undefined);
+				if (workflow) collect(workflow.skill, "intent");
+			}
+			const legacy = prepared.catalog.entries.some((entry) => entry.skill.triggers !== undefined)
+				? this.prepareSearch(prepared.catalog, normalizedQuery, terms, true)
+				: prepared;
+			for (const entry of legacy.ranked) {
 				if (entry.score <= 0 || picked.size >= limit) break;
 				const candidateSkill = entry.entry.skill;
 				const duplicateSelected = [...this.selected.values()].some(
@@ -519,15 +619,16 @@ export class SkillDiscovery {
 				}
 				collect(candidateSkill, "lexical");
 			}
-			if (picked.size === 0 && prepared.ranked.length > 0) {
+			const semanticCandidates = legacy.candidates;
+			if (picked.size === 0 && semanticCandidates.length > 0) {
 				const source = this.semanticSource();
 				if (source) {
 					const generation = this.generation;
 					const semantic = await this.semanticRanking.rank({
 						source,
 						query,
-						catalogDigest: prepared.catalog.digest,
-						candidates: prepared.candidates,
+						catalogDigest: legacy.catalog.digest,
+						candidates: semanticCandidates,
 						origin: this.deps.getOrigin?.(),
 						evaluationScope: options.evaluationScope,
 						signal: options.signal,
@@ -536,7 +637,7 @@ export class SkillDiscovery {
 					options.signal?.throwIfAborted();
 					if (generation === this.generation && semantic.kind === "match") {
 						const current = this.captureCatalog(this.deps.getEligibleSkills());
-						if (generation === this.generation && this.isRankingCurrent(source, prepared, current)) {
+						if (generation === this.generation && this.isRankingCurrent(source, legacy, current)) {
 							const chosen = current.byName.get(semantic.name);
 							if (chosen) collect(chosen.skill, "semantic");
 						}
@@ -544,6 +645,8 @@ export class SkillDiscovery {
 				}
 			}
 		}
+		// An older semantic search must not remove a more recent selection, including a repeated choice.
+		if (this.workflowRevision === previousWorkflow) this.clearWorkflowHeader();
 		return [...picked.values()];
 	}
 
@@ -551,11 +654,13 @@ export class SkillDiscovery {
 		skills: readonly Skill[],
 		query: string,
 		explicitFormat: string | undefined,
-	): SkillSearchResult | undefined {
+	): { skill: Skill; ranking: "exact" | "format" | "intent" } | undefined {
 		const exact = skills.find((skill) => skill.name.toLowerCase() === query);
-		if (exact) return this.remember(exact, "exact");
+		if (exact) return { skill: exact, ranking: "exact" };
 		const format = explicitFormat ? skills.find((skill) => skill.name === explicitFormat) : undefined;
-		return format ? this.remember(format, "format") : undefined;
+		if (format) return { skill: format, ranking: "format" };
+		const team = demandedTeamDesign(query) ? skills.find((skill) => skill.name === TEAM_DESIGN_SKILL) : undefined;
+		return team ? { skill: team, ranking: "intent" } : undefined;
 	}
 
 	private isRankingCurrent(
@@ -595,12 +700,19 @@ export class SkillDiscovery {
 		catalog: SkillCatalog,
 		query: string,
 		terms: ReadonlySet<string>,
+		autoUnconfigured = false,
 	): NonNullable<SkillDiscovery["recentRank"]> {
 		const pathsRevision = this.deps.workPathsRevision();
 		const recent = this.recentRank;
-		if (recent?.catalog === catalog && recent.query === query && recent.pathsRevision === pathsRevision)
+		if (
+			recent?.catalog === catalog &&
+			recent.query === query &&
+			recent.pathsRevision === pathsRevision &&
+			recent.autoUnconfigured === autoUnconfigured
+		)
 			return recent;
 		const ranked = catalog.entries
+			.filter((entry) => !autoUnconfigured || entry.skill.triggers === undefined)
 			.map((entry) => {
 				const score = searchScore(entry, terms);
 				return {
@@ -613,6 +725,7 @@ export class SkillDiscovery {
 		this.recentRank = {
 			catalog,
 			query,
+			autoUnconfigured,
 			pathsRevision,
 			ranked,
 			candidates: ranked.map(({ entry }) => entry.header),
@@ -628,6 +741,7 @@ export class SkillDiscovery {
 	}
 
 	private remember(skill: Skill, ranking: NonNullable<SkillSearchResult["ranking"]>): SkillSearchResult {
+		if (skill.triggers !== undefined) this.workflowRevision++;
 		const existing = this.selected.get(skill.name);
 		if (existing && matchesSkillSource(existing.skill, skill)) {
 			return { candidates: [existing.header], ranking };
@@ -637,7 +751,17 @@ export class SkillDiscovery {
 		return { candidates: [entry.header], ranking };
 	}
 
+	/** Loaded bodies have their own retention policy. */
+	private clearWorkflowHeader(): void {
+		for (const [name, selection] of this.selected) {
+			if (selection.skill.triggers === undefined) continue;
+			this.selected.delete(name);
+			this.headerProjection = undefined;
+		}
+	}
+
 	private selectHeader(entry: SkillHeaderSelection): void {
+		if (entry.skill.triggers !== undefined) this.clearWorkflowHeader();
 		this.selected.delete(entry.header.name);
 		this.selected.set(entry.header.name, entry);
 		if (this.selected.size > MAX_DISCOVERED_SKILL_HEADERS) {

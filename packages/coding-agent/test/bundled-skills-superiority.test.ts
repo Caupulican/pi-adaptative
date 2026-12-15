@@ -188,7 +188,7 @@ describe("bundled skills & scripts adversarial verification", () => {
 		}
 	});
 
-	it("discovers all 34 bundled skills and /ambition prompt on a blank profile and validates each skill", () => {
+	it("discovers all 28 bundled skills and /ambition prompt on a blank profile and validates each skill", () => {
 		const blankRoot = makeTempDir("pi-blank-profile-");
 		const blankCwd = join(blankRoot, "cwd");
 		const blankAgent = join(blankRoot, "agent");
@@ -204,11 +204,24 @@ describe("bundled skills & scripts adversarial verification", () => {
 		});
 
 		const skillNames = new Set(loaded.skills.map((skill) => skill.name));
-		expect(loaded.skills.length).toBe(34);
+		expect(loaded.diagnostics).toEqual([]);
+		expect(loaded.skills.length).toBe(28);
+		expect(skillNames.has("design-bot-team")).toBe(true);
 		expect(skillNames.has("ambition")).toBe(true);
 		expect(skillNames.has("skill-eval")).toBe(true);
 		expect(skillNames.has("frontend-craft")).toBe(true);
-		expect(skillNames.has("polish-loop")).toBe(true);
+		expect(skillNames.has("long-run-discipline")).toBe(true);
+		expect(loaded.skills.every((skill) => Array.isArray(skill.triggers))).toBe(true);
+		for (const retired of [
+			"polish-loop",
+			"critical-thinking-with-agents",
+			"skill-architect",
+			"verification-skill",
+			"pi-harness-learning",
+			"delete-comment",
+			"write-discoverable-code",
+		])
+			expect(skillNames.has(retired)).toBe(false);
 
 		const templates = loadPromptTemplates({
 			cwd: blankCwd,
@@ -224,7 +237,7 @@ describe("bundled skills & scripts adversarial verification", () => {
 		const skillDirs = readdirSync(BUNDLED_SKILLS_DIR, { withFileTypes: true })
 			.filter((entry) => entry.isDirectory() && existsSync(join(BUNDLED_SKILLS_DIR, entry.name, "SKILL.md")))
 			.map((entry) => join(BUNDLED_SKILLS_DIR, entry.name));
-		expect(skillDirs.length).toBe(34);
+		expect(skillDirs.length).toBe(28);
 
 		for (const dir of skillDirs) {
 			const res = runNodeScript(VALIDATE_SKILL_SCRIPT, [dir]);
@@ -343,7 +356,7 @@ describe("bundled skills & scripts adversarial verification", () => {
 		expect(ittJson.armSummaries.candidate.passAt1).toBeLessThan(1);
 		expect(ittJson.armSummaries.candidate.meanScore).toBeLessThan(85);
 		expect(ittJson.disagreements.length).toBeGreaterThanOrEqual(1);
-		expect(ittJson.disagreements[0].spread).toBe(35);
+		expect(ittJson.disagreements[0].spread).toBe(28);
 	});
 
 	it("eval-runner.mjs --dry-run --json plans isolated trials, skips completed cells, and alternates blind judge order", () => {

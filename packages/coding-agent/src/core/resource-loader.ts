@@ -42,7 +42,7 @@ import type {
 	ResourceProfileSettings,
 	Settings,
 } from "./settings/settings-schema.ts";
-import { resolveSkillEntryPath } from "./skill-discovery.ts";
+import { discoverBundledSkillPaths, replaceBundledSkillPaths, resolveSkillEntryPath } from "./skill-discovery.ts";
 import { loadSkills, type Skill, SkillFrontmatterCache } from "./skills.ts";
 import { createSyntheticSourceInfo, type PathMetadata, type SourceInfo, syntheticSourceName } from "./source-info.ts";
 import { readWorkerExtensionToolGrants } from "./worker-extension-grants.ts";
@@ -551,16 +551,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return this.filterByProfile(this.skills, "skills", (s) => s.filePath);
 	}
 
-	/**
-	 * Re-scan the user skills directory plus already-discovered skill paths so a newly written or
-	 * archived skill is visible to `skill` search/load without a full extension reload.
-	 */
+	/** Re-scan bundled and user skills without a full extension reload. */
 	refreshSkills(): void {
 		if (this.noSkills) return;
 		const userSkillsDir = resourceDir("skills", this.agentDir);
-		const nextPaths = existsSync(userSkillsDir)
-			? this.mergePaths(this.lastSkillPaths, [userSkillsDir])
-			: this.lastSkillPaths;
+		const root = getBundledSkillsDir();
+		const bundled = discoverBundledSkillPaths(root);
+		const additional = this.additionalSkillPaths.map((path) => this.resolveResourcePath(path));
+		const bundledPaths = this.filterInstructionPaths(
+			replaceBundledSkillPaths(this.lastSkillPaths, root, bundled, additional),
+		);
+		const nextPaths = this.mergePaths(bundledPaths, existsSync(userSkillsDir) ? [userSkillsDir] : []);
+		this.discoverableSkillPaths = this.filterInstructionPaths(
+			replaceBundledSkillPaths(this.discoverableSkillPaths, root, bundled, additional),
+		);
 		this.lastSkillPaths = nextPaths;
 		this.updateSkillsFromPaths(nextPaths);
 	}
@@ -1187,16 +1191,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 				}
 			}
 
-			// Build skill paths with precedence: CLI > user/project > bundled > additional.
-			// Bundled skills are expanded into individual SKILL.md paths so they pass through the
-			// resource-profile filter exactly like user/external skills (no source bypasses the profile).
+			// Precedence: CLI > user/project > bundled > additional; profiles filter each skill.
 			const resolvedEnabledSkills = new Map(
 				enabledSkillResources.map((resource) => [resource, mapSkillPath(resource)]),
 			);
 			const bundledSkillsDir = getBundledSkillsDir();
-			const bundledSkillPaths = readResourceDirectory(bundledSkillsDir, { followSymbolicLinks: false })
-				.filter((entry) => entry.isDirectory)
-				.map(resolveSkillEntryPath);
+			const bundledSkillPaths = discoverBundledSkillPaths(bundledSkillsDir);
 			const additionalSkillPaths = this.filterInstructionPaths(this.additionalSkillPaths);
 			const skillPaths = this.filterInstructionPaths(
 				this.noSkills

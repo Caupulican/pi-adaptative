@@ -25,5 +25,5 @@ governance: internal   # internal · sensitive · external
 ## If we structure this
 {What the AI-assisted version looks like — left as a stub until it's real.}
 
-## What the human keeps checking
+## Checks and review
 {The judgment that stays with a person no matter how automated this gets.}

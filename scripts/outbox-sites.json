@@ -108,6 +108,13 @@
 		{
 			"file": "packages/coding-agent/src/core/routines/routine-runtime-assembly.ts",
 			"transport": "this.deps.deliverParentInput(",
+			"enclosing": ["reportWatchFailing"],
+			"count": 1,
+			"reason": "The parent input ledger records the stable delivery ID and payload before the model sees a watch failure. The arming branch and enabled watch are rechecked at admission. A transient retry reuses that same identity. An unaccepted warning is advisory and expires with the live failure streak."
+		},
+		{
+			"file": "packages/coding-agent/src/core/routines/routine-runtime-assembly.ts",
+			"transport": "this.deps.deliverParentInput(",
 			"enclosing": ["assemble"],
 			"count": 2,
 			"reason": "port adapters of routine intake, whose announce claims the notice (claimThenEffect) before it calls deliver and whose isDelivered reads the same delivery id, and of routine results, which deliverWhilePending appends only while the result is pending in the store, read again under the transcript lock; the delivery id is the parent ledger's idempotency key"

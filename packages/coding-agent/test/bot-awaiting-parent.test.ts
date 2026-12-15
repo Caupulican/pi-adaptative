@@ -314,6 +314,7 @@ describe("bot awaiting_parent resolution and create contract", () => {
 
 	it("rejects message on bot action create instead of silently dropping it", async () => {
 		const tool = createBotToolDefinition({
+			teams: { list: () => [], read: vi.fn() as never, create: vi.fn() as never, ask: vi.fn() as never },
 			create: vi.fn() as never,
 			list: vi.fn() as never,
 			ask: vi.fn() as never,

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UserMessage } from "@caupulican/pi-ai";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ownerOrchestrationHome, sessionRootMailboxFile } from "../src/core/agent-paths.ts";
 import { mailboxTransitionTime, readMailboxTransition } from "../src/core/delegation/replay-safe-mailbox-bounds.ts";
 import { SessionRootMailbox } from "../src/core/delegation/session-root-mailbox.ts";
@@ -11,16 +11,23 @@ import {
 	WorkerAgentMailbox,
 	type WorkerAgentNewTaskCorrelation,
 } from "../src/core/delegation/worker-agent-control.ts";
+import { mailboxMessage, WorkerControlTranscript } from "../src/core/delegation/worker-control-transcript.ts";
 import { WorkerConversation } from "../src/core/delegation/worker-conversation-store.ts";
+import { assertInitialPeerReplay } from "../src/core/delegation/worker-initial-peer.ts";
+import { mailboxMessagesForConversation } from "../src/core/delegation/worker-mailbox-admission.ts";
 import { workerMailboxPath } from "../src/core/delegation/worker-mailbox-record.ts";
-import { workerRecoveryEntryCharge } from "../src/core/delegation/worker-transcript-projection.ts";
+import {
+	projectWorkerAttemptTask,
+	workerRecoveryEntryCharge,
+} from "../src/core/delegation/worker-transcript-projection.ts";
 import { MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK } from "../src/core/events/host-event-contract.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import type { AttemptRuntimeState, TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../src/core/orchestration/worker-brief-attachment.ts";
 import type { SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { domainSha256 } from "../src/kernel/utils/sha256.ts";
-import { stampWorkerControl } from "../src/kernel/worker-control-stamp.ts";
+import { isExternalEvidenceMessage, stampWorkerControl, workerControlOf } from "../src/kernel/worker-control-stamp.ts";
 
 it("orders replay timestamps across the extended ISO year boundary", () => {
 	const last = "9999-12-31T23:59:59.999Z";
@@ -165,6 +172,39 @@ it("protects reply obligations from ordinary dead letters and aborts retirement 
 	}
 });
 
+it("settles only the undelivered first-peer obligation when its group admission is rejected", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "worker-peer-rejected-"));
+	try {
+		const mailbox = new WorkerAgentMailbox({
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "worker",
+		});
+		const peer = {
+			kind: "follow_up" as const,
+			content: "check queue",
+			senderAgentId: "sender",
+			threadId: "team:room:one",
+			expectReply: true,
+			externalEvidence: true as const,
+			idempotencyKey: "first-peer",
+		};
+		const first = mailbox.enqueueWithReceipt(peer);
+		const other = mailbox.enqueueWithReceipt({ ...peer, idempotencyKey: "other-peer" });
+		const delivered = mailbox.enqueueWithReceipt({ ...peer, idempotencyKey: "delivered-peer" });
+		mailbox.acknowledgeDelivered(delivered.messageId);
+		expect(mailbox.deadLetterInitialPeer(first.messageId, "group_changed")).toBe(true);
+		expect(mailbox.deadLetterInitialPeer(delivered.messageId, "worker_terminal")).toBe(true);
+		expect(mailbox.getMessage(first.messageId)?.failureReason).toBe("group_changed");
+		expect(mailbox.getMessage(delivered.messageId)?.failureReason).toBe("worker_terminal");
+		expect(mailbox.getMessage(other.messageId)?.failedAt).toBeUndefined();
+		expect(() => mailbox.enqueueWithReceipt(peer)).toThrow();
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
 it("backs off full pending mailboxes without losing the accepted full-size message or its retry identity", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "worker-mail-budget-"));
 	try {
@@ -290,6 +330,210 @@ it("checks the full matching cold transcript row before reconciling worker mail 
 	}
 });
 
+it("preserves first-peer provenance as external evidence through the task and transcript recovery paths", () => {
+	const dir = mkdtempSync(join(tmpdir(), "worker-first-peer-"));
+	try {
+		const session = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+		const conversation = new WorkerConversation(session, {
+			provider: "pi",
+			sessionId: session.getSessionId(),
+			cwd: dir,
+			resourceProfileNames: [],
+			contextPointers: [],
+		});
+		const message = mailboxMessage({
+			messageId: "worker-message-peer",
+			kind: "follow_up",
+			content: "Inspect the migration.",
+			senderAgentId: "peer",
+			threadId: "room",
+			expectReply: true,
+			externalEvidence: true,
+			createdAt: new Date(0).toISOString(),
+		});
+		if (typeof message.content !== "string") throw new Error("Worker mailbox projection must be textual.");
+		const content = message.content;
+		expect(isExternalEvidenceMessage(message)).toBe(true);
+		expect(workerControlOf(message)).toMatchObject({ from: "peer", th: "room", reply: true, externalEvidence: true });
+		conversation.reconcileWorkerControlMessage(
+			{ messageId: "worker-message-peer", content, externalEvidence: true },
+			message,
+			true,
+		);
+		expect(
+			conversation.findDeliveredWorkerControlMessageIds([
+				{ messageId: "worker-message-peer", content, externalEvidence: true },
+			]),
+		).toEqual(new Set(["worker-message-peer"]));
+		expect(() =>
+			conversation.findDeliveredWorkerControlMessageIds([{ messageId: "worker-message-peer", content }]),
+		).not.toThrow();
+		const task = projectWorkerAttemptTask("attempt", "Inspect the migration.", undefined, "ROOM", {
+			externalEvidence: true,
+			mailboxId: "worker-message-peer",
+			from: "peer",
+			th: "room",
+			reply: true,
+		});
+		expect(isExternalEvidenceMessage(task)).toBe(true);
+		expect(workerControlOf(task)).toMatchObject({
+			id: "attempt",
+			mailboxId: "worker-message-peer",
+			from: "peer",
+			th: "room",
+			reply: true,
+		});
+		const taskSession = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+		const taskConversation = new WorkerConversation(taskSession, {
+			provider: "pi",
+			sessionId: taskSession.getSessionId(),
+			cwd: dir,
+			resourceProfileNames: [],
+			contextPointers: [],
+		});
+		taskConversation.ensureAttemptUserPrompt("attempt", content, workerControlOf(message)?.body, "ROOM", {
+			externalEvidence: true,
+			mailboxId: "worker-message-peer",
+			from: "peer",
+			th: "room",
+			reply: true,
+		});
+		const expected = {
+			messageId: "worker-message-peer",
+			content,
+			externalEvidence: true as const,
+			body: "Inspect the migration.",
+			from: "peer",
+			th: "room",
+			reply: true as const,
+			attemptId: "attempt",
+		};
+		expect(taskConversation.findDeliveredWorkerControlMessageIds([expected])).toEqual(new Set([expected.messageId]));
+		expect(() =>
+			taskConversation.findDeliveredWorkerControlMessageIds([expected, { ...expected, from: "other" }]),
+		).toThrow(/conflicting/);
+		for (const changed of [
+			{ from: "other" },
+			{ th: "other" },
+			{ reply: undefined },
+			{ body: "different" },
+			{ attemptId: "other" },
+		])
+			expect(() => taskConversation.findDeliveredWorkerControlMessageIds([{ ...expected, ...changed }])).toThrow();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("reconciles a persisted first-peer task through both transcript and mailbox recovery without appending again", () => {
+	const dir = mkdtempSync(join(tmpdir(), "worker-peer-recovery-"));
+	try {
+		const parentSessionId = "parent";
+		const mailbox = new WorkerAgentMailbox({
+			agentDir: dir,
+			orchestrationHome: ownerOrchestrationHome(dir),
+			parentSessionId,
+			agentId: "target",
+		});
+		const input = {
+			kind: "follow_up" as const,
+			content: "Check queue",
+			senderAgentId: "sender",
+			threadId: "team:room:one",
+			expectReply: true,
+			externalEvidence: true as const,
+			idempotencyKey: "call",
+		};
+		const accepted = mailbox.enqueueWithReceipt(input);
+		if (accepted.status !== "retained") throw new Error("Expected a retained first-peer message.");
+		const message = accepted.message;
+		const attempt = {
+			attemptId: "attempt",
+			dispatch: {
+				instructions: message.content,
+				controlMessageId: message.messageId,
+				initialPeer: { senderAgentId: "sender", threadId: "team:room:one", expectReply: true, replayKey: "call" },
+			},
+		};
+		const session = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+		const conversation = new WorkerConversation(session, {
+			provider: "pi",
+			sessionId: session.getSessionId(),
+			cwd: dir,
+			resourceProfileNames: [],
+			contextPointers: [],
+		});
+		const transcript = new WorkerControlTranscript({
+			options: { parentSessionId } as never,
+			conversations: {} as never,
+			activityForAgent: () => "idle",
+			getControlAttempt: () => attempt as never,
+		});
+		vi.spyOn(transcript, "open").mockReturnValue(conversation);
+		const target = { agentId: "target", resumeContext: { sessionFile: "worker.jsonl" } } as never;
+		const missing = new WorkerControlTranscript({
+			options: { parentSessionId } as never,
+			conversations: {} as never,
+			activityForAgent: () => "idle",
+			getControlAttempt: () => undefined,
+		});
+		expect(() => missing.expectation("target", message)).toThrow(/dispatch is unavailable/);
+		expect(missing.expectation("target", { ...message, task: { kind: "agent_turn" } }).attemptId).toBeUndefined();
+		// No fallback may append an ordinary peer row before the attempt writes its linked task row.
+		expect(transcript.reconcileControlTranscript(target, message, true).delivered).toBe(false);
+		const projected = mailboxMessage(message);
+		if (typeof projected.content !== "string") throw new Error("Peer projection must be textual.");
+		conversation.ensureAttemptUserPrompt("attempt", projected.content, workerControlOf(projected)?.body, "room", {
+			externalEvidence: true,
+			mailboxId: message.messageId,
+			from: "sender",
+			th: "team:room:one",
+			reply: true,
+		});
+		expect(transcript.reconcileControlTranscript(target, message, false).delivered).toBe(true);
+		expect(() =>
+			transcript.reconcileControlTranscript(target, { ...message, senderAgentId: "other" }, false),
+		).toThrow(/conflicts/);
+		expect(() =>
+			transcript.reconcileControlTranscript(target, { ...message, threadId: "team:room:two" }, false),
+		).toThrow(/conflicts/);
+		expect(() => transcript.reconcileControlTranscript(target, { ...message, expectReply: false }, false)).toThrow(
+			/conflicts/,
+		);
+		expect(() => transcript.reconcileControlTranscript(target, { ...message, content: "different" }, false)).toThrow(
+			/conflicts/,
+		);
+		expect(() => transcript.reconcileControlTranscript(target, { ...message, messageId: "other" }, false)).toThrow(
+			/conflicts/,
+		);
+		expect(() =>
+			transcript.reconcileControlTranscript(target, { ...message, externalEvidence: undefined }, false),
+		).toThrow(/conflicts/);
+		expect(() =>
+			transcript.reconcileControlTranscript(
+				target,
+				{ ...message, receiptOrigin: { sessionId: "other", leafId: "leaf" } },
+				false,
+			),
+		).toThrow(/conflicts/);
+		expect(
+			mailboxMessagesForConversation(
+				mailbox,
+				conversation,
+				true,
+				undefined,
+				(id) => mailbox.acknowledgeDelivered(id),
+				transcript,
+				"target",
+				"session:parent",
+			),
+		).toEqual([]);
+		expect(mailbox.getMessage(message.messageId)?.deliveredAt).toBeDefined();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("distinguishes explicit empty subscriptions from omission and rejects malformed new-task metadata", () => {
 	expect(normalizeWorkerAgentNewTaskCorrelation(undefined)).toBeUndefined();
 	expect(normalizeWorkerAgentNewTaskCorrelation({})).toStrictEqual({});
@@ -304,7 +548,7 @@ it("distinguishes explicit empty subscriptions from omission and rejects malform
 	).toThrow(/collection bound/);
 });
 
-it("replays version-one worker receipts before new intake, with and without their retained message", () => {
+it("replays a retained version-one message but refuses its unscoped pruned receipt", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "worker-legacy-replay-"));
 	try {
 		const options = {
@@ -344,13 +588,111 @@ it("replays version-one worker receipts before new intake, with and without thei
 		const completed = JSON.parse(readFileSync(path, "utf8"));
 		completed.messages = [];
 		writeFileSync(path, JSON.stringify(completed));
-		expect(mailbox().enqueueWithReceipt(input)).toMatchObject({ status: "completed_replay", created: false });
+		expect(() => mailbox().enqueueWithReceipt(input)).toThrow(/conflicts.*durable replay receipt/);
 		expect(() => mailbox().enqueueWithReceipt({ ...input, content: "changed" })).toThrow(
 			"Worker control idempotency identity conflicts with its durable replay receipt.",
 		);
 	} finally {
 		rmSync(agentDir, { recursive: true, force: true });
 	}
+});
+
+it("binds goal scope to new control receipts before and after message pruning", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "worker-goal-replay-"));
+	try {
+		const options = {
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "worker",
+		};
+		const mailbox = () => new WorkerAgentMailbox(options);
+		const input = {
+			kind: "follow_up" as const,
+			content: "same work",
+			idempotencyKey: "same-key",
+			delegationObjectiveId: "delegation-a",
+		};
+		const original = mailbox().enqueueWithReceipt(input);
+		expect(mailbox().enqueueWithReceipt(input).created).toBe(false);
+		for (const delegationObjectiveId of [undefined, "delegation-b"]) {
+			expect(() => mailbox().enqueueWithReceipt({ ...input, delegationObjectiveId })).toThrow(/conflicts/);
+		}
+		const unscoped = { ...input, idempotencyKey: "unscoped", delegationObjectiveId: undefined };
+		mailbox().enqueueWithReceipt(unscoped);
+		expect(() => mailbox().enqueueWithReceipt({ ...unscoped, delegationObjectiveId: "delegation-a" })).toThrow(
+			/conflicts/,
+		);
+		mailbox().acknowledgeDelivered(original.messageId);
+		const path = workerMailboxPath(options.orchestrationHome, options.parentSessionId, options.agentId);
+		const state = JSON.parse(readFileSync(path, "utf8"));
+		state.messages = [];
+		writeFileSync(path, JSON.stringify(state));
+		expect(mailbox().enqueueWithReceipt(input)).toMatchObject({ status: "completed_replay", created: false });
+		for (const delegationObjectiveId of [undefined, "delegation-b"]) {
+			expect(() => mailbox().enqueueWithReceipt({ ...input, delegationObjectiveId })).toThrow(/conflicts/);
+		}
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+it.each([1, 2] as const)("requires the retained message to prove a version-%s legacy goal scope", (version) => {
+	const agentDir = mkdtempSync(join(tmpdir(), "worker-legacy-goal-"));
+	try {
+		const options = {
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "worker",
+		};
+		const mailbox = () => new WorkerAgentMailbox(options);
+		const input = {
+			kind: "follow_up" as const,
+			content: "same work",
+			idempotencyKey: "legacy-goal",
+			delegationObjectiveId: "delegation-a",
+		};
+		const original = mailbox().enqueueWithReceipt(input);
+		const path = workerMailboxPath(options.orchestrationHome, options.parentSessionId, options.agentId);
+		const state = JSON.parse(readFileSync(path, "utf8"));
+		if (version === 1) delete state.messages[0].env;
+		else state.messages[0].env.v = 1;
+		const fields: unknown[] = [input.content, null, null, null, false, null];
+		if (version === 2) fields.unshift({ v: 1, id: original.messageId });
+		state.replayReceipts[0].intentDigest = domainSha256(
+			`pi-worker-agent-control-intent-v${version}`,
+			JSON.stringify(fields),
+		);
+		if (version === 1) delete state.replayReceipts[0].digestVersion;
+		else state.replayReceipts[0].digestVersion = 2;
+		writeFileSync(path, JSON.stringify(state));
+		expect(mailbox().enqueueWithReceipt(input).created).toBe(false);
+		expect(() => mailbox().enqueueWithReceipt({ ...input, delegationObjectiveId: "delegation-b" })).toThrow(
+			/conflicts/,
+		);
+		expect(() => mailbox().enqueueWithReceipt({ ...input, delegationObjectiveId: undefined })).toThrow(/conflicts/);
+		mailbox().acknowledgeDelivered(original.messageId);
+		const pruned = JSON.parse(readFileSync(path, "utf8"));
+		pruned.messages = [];
+		writeFileSync(path, JSON.stringify(pruned));
+		expect(() => mailbox().enqueueWithReceipt(input)).toThrow(/conflicts/);
+		expect(() => mailbox().enqueueWithReceipt({ ...input, delegationObjectiveId: undefined })).toThrow(/conflicts/);
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+it("requires first-peer replay to retain its durable delegation identity", () => {
+	const options = { senderAgentId: "sender", threadId: "thread", expectReply: true, idempotencyKey: "key" };
+	const attempt = {
+		taskId: "task",
+		dispatch: { instructions: "hello", initialPeer: { ...options, replayKey: "key" } },
+	} as unknown as AttemptRuntimeState;
+	const snapshot = { tasks: { task: { task: { objectiveId: "delegation-a" } } } } as unknown as TaskRuntimeProjection;
+	expect(() => assertInitialPeerReplay(attempt, "hello", options, snapshot, "delegation-a")).not.toThrow();
+	expect(() => assertInitialPeerReplay(attempt, "hello", options, snapshot, "delegation-b")).toThrow(/goal scope/);
+	expect(() => assertInitialPeerReplay(attempt, "hello", options, snapshot, undefined)).toThrow(/goal scope/);
 });
 
 it("keeps root reply receipts and their authority after completed bodies are pruned", () => {

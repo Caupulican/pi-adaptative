@@ -85,13 +85,10 @@ export function contractGrantsChildren(contract: WorkerExecutionContract | undef
 }
 
 /**
- * The write roots a parent's contract grants its children: its cwd and the write paths it was given. A child's write
- * paths must each lie inside one of these; an empty list leaves the child no write root beyond the parent's cwd.
+ * The write roots a parent's compiled contract grants its children. Its cwd and profile defaults do not add authority.
  */
 export function childWriteRoots(contract: WorkerExecutionContract["worker"]): readonly string[] {
-	const roots = [...(contract.profile.writePaths ?? []), ...contract.authority.writePaths];
-	if (contract.authority.cwd !== undefined) roots.push(contract.authority.cwd);
-	return roots;
+	return contract.authority.writePaths;
 }
 
 /** Whether `path` is one of `roots` or lies beneath one (both absolute; compared by path segments, so `/a/bc` is not under `/a/b`). */

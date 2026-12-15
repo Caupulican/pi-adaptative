@@ -5,7 +5,7 @@ Priority order on every screen: **1. Solves the user's problem -> 2. Easy to use
 ## Copy Rules
 
 - **Let the interface explain:** Show the real control, keyboard shortcut, or output instead of wrapping it in a paragraph of explanation.
-- **One verb per action:** Pick a single verb per domain concept (`Delete` vs `Remove` vs `Archive`, `Copy` vs `Clone`) and reuse it across buttons, tooltips, and confirmations. Record canonical choices in `DESIGN.md` (`verb:`).
+- **One verb per action:** Use consistent verbs across buttons, tooltips, and confirmations. Follow the project's existing terminology and design record.
 - **No filler or placeholders:** Never ship `Lorem ipsum`, `TBD`, `Coming soon`, ungrounded hype adjectives, or generic CTAs (`Get started`, `Learn more` without object). Name the specific object (`Export CSV`, `Install CLI`, `Filter logs`).
 - **Labels over placeholders:** Every `<input>`, `<select>`, and `<textarea>` carries a visible `<label for="...">` or explicit `aria-label`; `placeholder` never replaces a label.
 

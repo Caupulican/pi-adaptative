@@ -3,6 +3,7 @@ import type { BotSpendLedger, SpendWindowRecord } from "../src/core/bots/bot-spe
 import { BotSpendWindows } from "../src/core/bots/bot-spend-window.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../src/core/routines/routine-parent-input.ts";
+import { agentMailTurnOrigin } from "../src/core/turn-origin.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 
 function entry(id: string, parentId: string | null, customType: string, details?: unknown): SessionEntry {
@@ -66,6 +67,56 @@ function projection(origins: Record<string, string>): TaskRuntimeProjection {
 const served = (leafId: string) => ({ served: { sessionId: "session", leafId } });
 
 describe("bot spend window lineage", () => {
+	it("recognizes only the live fenced worker serving the exact mail", () => {
+		const mail = (id: string, parentId: string | null): SessionEntry => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: "2026-01-01T00:00:00Z",
+			message: { role: "user", content: id, timestamp: 1 },
+			turnOrigin: agentMailTurnOrigin({
+				from: "worker:root:writer",
+				ref: `mail:${id}`,
+				hop: 1,
+				shown: id,
+				thirdParty: false,
+			}),
+		});
+		const entries = [
+			mail("mail-a", null),
+			entry("dispatch-a", "mail-a", "extension"),
+			mail("mail-b", "dispatch-a"),
+			entry("dispatch-b", "mail-b", "extension"),
+		];
+		const worker = {
+			attemptId: "attempt",
+			taskId: "task",
+			agentId: "worker",
+			status: "running",
+			lease: { ownerId: "pi-worker:123:00000000-0000-4000-8000-000000000001", expiresAt: "2026-01-01T00:01:00Z" },
+			dispatch: { receiptOrigin: { sessionId: "session", leafId: "dispatch-a" } },
+		};
+		const snapshot = {
+			attempts: { attempt: worker },
+			tasks: { task: { task: { status: "running" } } },
+			agents: { worker: { status: "active", activeAttemptId: "attempt" } },
+			checkpoints: {},
+		} as unknown as TaskRuntimeProjection;
+		const now = Date.parse("2026-01-01T00:00:00Z");
+		const { spend } = setup(entries, {});
+		expect(spend.hasRunningWorkerForEntry("mail-a", snapshot, now, 123)).toBe(true);
+		expect(spend.hasRunningWorkerForEntry("mail-b", snapshot, now, 123)).toBe(false);
+		expect(spend.hasRunningWorkerForEntry("mail-a", snapshot, now, 456)).toBe(false);
+		expect(spend.hasRunningWorkerForEntry("mail-a", snapshot, now + 60_000, 123)).toBe(false);
+		expect(
+			spend.hasRunningWorkerForEntry(
+				"mail-a",
+				{ ...snapshot, tasks: { task: { task: { status: "cancelled" } } } } as unknown as TaskRuntimeProjection,
+				now,
+				123,
+			),
+		).toBe(false);
+	});
 	it("restores the original window across a long cold watch chain without recursion", () => {
 		const entries: SessionEntry[] = [entry("root", null, ROUTINE_COMPLETION_TYPE)];
 		for (let i = 0; i < 12000; i++) {

@@ -17,6 +17,7 @@ import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { namedBotSessionRefusal, namedBotWindowRefusal } from "../bots/bot-execution-policy.ts";
 import { botInboxStopWaiting } from "../bots/bot-inbox.ts";
 import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
+import { captureTeamScheduleTarget } from "../delegation/bot-group-room.ts";
 import type {
 	BotOperatorMessageDispatchResult,
 	BotOperatorMessageOptions,
@@ -57,16 +58,17 @@ import type { SessionWatchPort } from "../watches/watch-tool.ts";
 import { botScheduleAccepted, NamedBotScheduleClock } from "./named-bot-schedule.ts";
 import { readRoutineAwayHost } from "./routine-away-host-facts.ts";
 import { describeRoutineAway, routineAwayReadiness } from "./routine-away-readiness.ts";
-import { scheduledBotId } from "./routine-bot-recipient.ts";
+import { scheduledBotId, scheduledTeamId } from "./routine-bot-recipient.ts";
 import {
 	ROUTINE_FAILURE_PAUSE_THRESHOLD,
 	type RoutineDefinitionView,
 	type RoutineDelivery,
 	RoutineIntakeRefusal,
 	type RoutineOccurrence,
+	routineEnded,
 } from "./routine-contract.ts";
 import { routineCiWorkflowPaths, routineEventAnchor } from "./routine-event-projection.ts";
-import type { RoutineScope } from "./routine-holder.ts";
+import { type RoutineScope, servesTeamRoutine } from "./routine-holder.ts";
 import { RoutineIntake } from "./routine-intake.ts";
 import { routineOriginReach } from "./routine-origin-reach.ts";
 import {
@@ -84,6 +86,7 @@ import {
 	routineResultIsQuiet,
 	routineTurnOrigin,
 } from "./routine-parent-input.ts";
+import { routineReceiptOrigin } from "./routine-save-origin.ts";
 import { type RoutineHostEventPort, RoutineSchedulerController } from "./routine-scheduler-controller.ts";
 import { RoutineSessionController } from "./routine-session-controller.ts";
 import type { RoutineMessageResult } from "./routine-store-port.ts";
@@ -170,6 +173,8 @@ export interface RoutineAssemblyHost {
 		message: string,
 		routine: TurnOriginRecord,
 		idempotencyKey?: string,
+		expectedIncarnation?: string,
+		beforePublish?: () => void,
 	): Promise<TeamOperatorMessageDispatchResult>;
 	resolveLaneModel(configuredPattern: string | undefined): Model<Api> | undefined;
 	warn(message: string): void;
@@ -192,7 +197,11 @@ export class RoutineRuntimeAssembly {
 			describeRoutineAway(
 				routineAwayReadiness(
 					routine,
-					routine.target.kind === "bot" ? { ...facts, bot: store.getBot(routine.target.agentId) } : facts,
+					routine.target.kind === "bot"
+						? { ...facts, bot: store.getBot(routine.target.agentId) }
+						: routine.target.kind === "team"
+							? { ...facts, team: store.getTeam(routine.target.teamId), teamRead: true, cwd: this.deps.getCwd() }
+							: facts,
 				),
 			);
 	}
@@ -251,9 +260,28 @@ export class RoutineRuntimeAssembly {
 			}
 		}
 		if (target.kind === "team") {
-			const { deliveries } = await this.host.sendOperatorMessageToTeam(target.teamId, prompt, origin, origin.ref);
+			const guard = () => {
+				if (this.isDisposed() || !servesTeamRoutine(occurrence.definition, this.servesProject))
+					throw new Error("The team schedule or its dispatch claim changed before delivery.");
+				store.assertTeamRoutineDispatch(occurrence, this.routineNow());
+			};
+			guard();
+			const { deliveries } = await this.host.sendOperatorMessageToTeam(
+				target.teamId,
+				prompt,
+				origin,
+				origin.ref,
+				target.teamIncarnationId,
+				guard,
+			);
 			const failed = deliveries.filter((delivery) => delivery.outcome === "failed");
 			const why = failed.map((delivery) => `${delivery.agentId}: ${delivery.detail ?? "not delivered"}`).join("; ");
+			const status = deliveries
+				.map(
+					(delivery) =>
+						`${delivery.agentId}: ${delivery.outcome}${delivery.detail ? ` (${delivery.detail})` : ""}`,
+				)
+				.join("; ");
 			if (failed.length === deliveries.length)
 				return {
 					outcome: "failed",
@@ -261,9 +289,15 @@ export class RoutineRuntimeAssembly {
 					facts: { reasonCode: "team_undelivered", step: "dispatch" },
 				};
 			const accepted = deliveries.length - failed.length;
+			if (failed.length > 0)
+				return {
+					outcome: "failed",
+					summary: `Partial team delivery (${accepted} of ${deliveries.length} accepted): ${status}. The members' answers are not part of this run.`,
+					facts: { reasonCode: "team_partial_delivery", step: "dispatch" },
+				};
 			return {
 				outcome: "succeeded",
-				summary: `Prompt accepted for ${accepted} of ${deliveries.length} team deliveries${failed.length > 0 ? ` (not delivered: ${why})` : ""}; the members' answers are not part of this run.`,
+				summary: `Prompt accepted for ${accepted} of ${deliveries.length} team deliveries; the members' answers are not part of this run.`,
 				facts: { reasonCode: "delivered" },
 			};
 		}
@@ -387,6 +421,7 @@ export class RoutineRuntimeAssembly {
 
 	private readonly warn = (message: string) => this.host.warn(message);
 	private readonly isDisposed = () => this.deps.isDisposed();
+	private readonly servesProject = (cwd: string) => realPathIdentity(cwd) === realPathIdentity(this.deps.getCwd());
 	private readonly routineNow = () => this.deps.getTimers().port("routines").now();
 	private readonly captureOrigin = () => captureWorkerReceiptOrigin(this.deps.getSessionManager());
 	private readonly workerRuntimeLive = (runtimeId: string) =>
@@ -459,41 +494,91 @@ export class RoutineRuntimeAssembly {
 	 * The delivery is keyed by the watch's incarnation, its firing count and the words, so a restart that finds the same failure
 	 * tells the armer nothing twice. It is not a routine result, so the day's wake bound does not hold it.
 	 */
-	private reportWatchFailing(store: PersistentBotTeamStore, failing: WatchFailing): void {
+	private readonly failingInputs = new WeakMap<
+		WatchFailing,
+		{
+			origin: WorkerReceiptOrigin;
+			deliveryId: string;
+			text: string;
+			workerText: string;
+			worker?: string;
+			details: { routineId: string; routineRevision: number; failing: true; held?: true };
+			fallback?: string;
+		}
+	>();
+
+	private async reportWatchFailing(
+		store: PersistentBotTeamStore,
+		failing: WatchFailing,
+		signal: AbortSignal,
+	): Promise<void> {
 		const routine = store.getRoutine(failing.routineId);
 		const address = routine && routineWakeAddress(routine);
-		if (!routine || !address || routine.incarnationId !== failing.incarnationId) return;
-		const plan = routineWatchPlan(routine);
-		const condition = routineWatchCondition(routine.schedule);
-		const expiresAt = routine.schedule.kind === "once" ? undefined : routine.schedule.expiresAt;
-		const text = watchFailingWakeText(plan, routine.incarnationId, condition, expiresAt, failing);
-		const fires = routine.cursor.kind === "watch" ? routine.cursor.fires : 0;
-		const deliveryId = `watch-failing:${sha256Json([routine.incarnationId, fires, text])}`;
-		const details = {
-			routineId: routine.routineId,
-			routineRevision: routine.revision,
-			failing: true as const,
-			// A firing the journal holds is not a failing check: the owner's line says which (older builds read `failing` only).
-			...(failing.cause === "journal-full" ? { held: true as const } : {}),
-		};
-		let content = text;
-		if (address.kind === "worker") {
-			const wake = wakeWorkerRuntime(
-				this.workerWakeHost(),
-				address.runtimeId,
-				watchFailingWakeText(plan, routine.incarnationId, condition, expiresAt, failing, WORKER_WAKE_PLAN_CHARS),
-				deliveryId,
-			);
-			if (wake.kind !== "refused") return;
-			content = `${workerUnreachableLine(address.runtimeId, wake.reason)}\n${text}`;
-		}
-		this.deps
-			.deliverParentInput(this.sessionWake(deliveryId, content, details))
-			.catch((error: unknown) =>
-				this.host.warn(
-					`Watch ${routine.routineId} is failing and its armer could not be told: ${error instanceof Error ? error.message : String(error)}`,
+		if (
+			!routine?.enabled ||
+			!address ||
+			routine.incarnationId !== failing.incarnationId ||
+			routineEnded(routine, this.routineNow()) !== undefined
+		)
+			return;
+		let input = this.failingInputs.get(failing);
+		if (!input) {
+			const plan = routineWatchPlan(routine);
+			const condition = routineWatchCondition(routine.schedule);
+			const expiresAt = routine.schedule.kind === "once" ? undefined : routine.schedule.expiresAt;
+			const text = watchFailingWakeText(plan, routine.incarnationId, condition, expiresAt, failing);
+			const fires = routine.cursor.kind === "watch" ? routine.cursor.fires : 0;
+			input = {
+				origin: routineReceiptOrigin(routine) ?? this.captureOrigin(),
+				deliveryId: `watch-failing:${sha256Json([routine.incarnationId, fires, text])}`,
+				text,
+				workerText: watchFailingWakeText(
+					plan,
+					routine.incarnationId,
+					condition,
+					expiresAt,
+					failing,
+					WORKER_WAKE_PLAN_CHARS,
 				),
-			);
+				...(address.kind === "worker" ? { worker: address.runtimeId } : {}),
+				details: {
+					routineId: routine.routineId,
+					routineRevision: routine.revision,
+					failing: true,
+					...(failing.cause === "journal-full" ? { held: true as const } : {}),
+				},
+			};
+			this.failingInputs.set(failing, input);
+		}
+		const reach = routineOriginReach(this.deps.getSessionManager(), input.origin);
+		if (reach === "session-file-gone" || reach === "origin-entry-absent") return;
+		if (reach !== "usable") throw new Error("Watch failure notice waits for its original session branch.");
+		signal.throwIfAborted();
+		if (input.worker && input.fallback === undefined) {
+			const wake = wakeWorkerRuntime(this.workerWakeHost(), input.worker, input.workerText, input.deliveryId);
+			if (wake.kind !== "refused") return;
+			input.fallback = `${workerUnreachableLine(input.worker, wake.reason)}\n${input.text}`;
+		}
+		const current = input;
+		await this.deps.deliverParentInput(
+			{
+				...this.sessionWake(current.deliveryId, current.fallback ?? current.text, current.details),
+				origin: current.origin,
+			},
+			{
+				signal,
+				beforeOwnership: () => {
+					const latest = store.getRoutine(failing.routineId);
+					if (
+						!latest?.enabled ||
+						latest.incarnationId !== failing.incarnationId ||
+						routineEnded(latest, this.routineNow()) !== undefined ||
+						routineOriginReach(this.deps.getSessionManager(), current.origin) !== "usable"
+					)
+						throw new Error("Watch failure notice is no longer on its original session branch.");
+				},
+			},
+		);
 	}
 
 	/** The transcript entry an arming happens at, which its watch's wakes are charged to; undefined with none. */
@@ -595,11 +680,12 @@ export class RoutineRuntimeAssembly {
 				? worker.notificationAttemptIds(routineWorkerRequest(occurrence, intent, occurrence.dispatchKey))
 				: undefined;
 		};
-		const servesProject = (cwd: string) => realPathIdentity(cwd) === realPathIdentity(this.deps.getCwd());
+		const { servesProject } = this;
 		const sessionClock = () => ({ now: this.routineNow, openedAt: scheduler.getSessionOpenedAt() });
 		const scheduler: RoutineSchedulerController = new RoutineSchedulerController({
 			...(scope === "session" && !this.deps.hostedChannels
 				? {
+						servesTeamProject: servesProject,
 						namedBotClock: new NamedBotScheduleClock({
 							agentDir: this.deps.getAgentDir(),
 							store,
@@ -730,7 +816,10 @@ export class RoutineRuntimeAssembly {
 			agentDir: () => this.deps.getAgentDir(),
 			now: () => routineTimers.now(),
 		});
-		const monitorOver = (observed: WatchObservationStore, onFailing: (failing: WatchFailing) => void) =>
+		const monitorOver = (
+			observed: WatchObservationStore,
+			onFailing: (failing: WatchFailing, signal: AbortSignal) => void | Promise<void>,
+		) =>
 			new RoutineWatchMonitor({
 				watches: observed,
 				sessionId: parentSessionId,
@@ -741,8 +830,9 @@ export class RoutineRuntimeAssembly {
 				isDisposed: this.isDisposed,
 				warn: this.warn,
 			});
-		const watches = monitorOver(routineStoreWatches(store, { sessionId: parentSessionId, scope }), (failing) =>
-			this.reportWatchFailing(store, failing),
+		const watches = monitorOver(
+			routineStoreWatches(store, { sessionId: parentSessionId, scope }),
+			(failing, signal) => this.reportWatchFailing(store, failing, signal),
 		);
 		const checks = {
 			admitWatch: (condition: WatchCondition, worker?: WorkerWatchAuthority) =>
@@ -782,26 +872,46 @@ export class RoutineRuntimeAssembly {
 			isDisposed: this.isDisposed,
 			warn: this.warn,
 		});
-		const resolveNamedBot = (name: string) => {
-			if (this.deps.hostedChannels || !persistedSessionFile(this.deps.getSessionManager()))
-				throw new Error("A named bot schedule needs a persisted project session.");
+		const namedProject = (kind: "bot" | "team") => {
+			const persisted = () => !this.deps.hostedChannels && !!persistedSessionFile(this.deps.getSessionManager());
+			if (!persisted()) throw new Error(`A named ${kind} schedule needs a persisted project session.`);
 			const projectCwd = this.deps.getCwd();
 			store.reload();
-			const resolve = () => scheduledBotId(name, store.listBots({ includeRetired: true }));
-			const agentId = resolve();
 			return {
-				agentId,
 				projectCwd,
-				guard: () => {
-					if (
-						resolve() !== agentId ||
-						!servesProject(projectCwd) ||
-						!persistedSessionFile(this.deps.getSessionManager())
-					)
+				guard: (sameTarget: boolean) => {
+					if (!sameTarget || !servesProject(projectCwd) || !persisted())
 						throw new RoutineIntakeRefusal(
 							"admission",
-							"The named bot or project changed before the schedule was saved.",
+							`The named ${kind} or project changed before the schedule was saved.`,
 						);
+				},
+			};
+		};
+		const resolveNamedBot = (name: string) => {
+			const { projectCwd, guard } = namedProject("bot");
+			const resolve = () => scheduledBotId(name, store.listBots({ includeRetired: true }));
+			const agentId = resolve();
+			return { agentId, projectCwd, guard: () => guard(resolve() === agentId) };
+		};
+		const resolveNamedTeam = (name: string) => {
+			const { projectCwd, guard } = namedProject("team");
+			const resolve = () => {
+				const id = scheduledTeamId(name, store.listTeams());
+				const team = store.getTeam(id);
+				if (!team) throw new RoutineIntakeRefusal("admission", "The named team is missing.");
+				const target = captureTeamScheduleTarget(team);
+				if (!target.teamIncarnationId)
+					throw new RoutineIntakeRefusal("admission", "The named team has no generation.");
+				return { ...target, teamIncarnationId: target.teamIncarnationId };
+			};
+			const target = resolve();
+			return {
+				target,
+				projectCwd,
+				guard: () => {
+					const current = resolve();
+					guard(current.teamId === target.teamId && current.teamIncarnationId === target.teamIncarnationId);
 				},
 			};
 		};
@@ -811,9 +921,10 @@ export class RoutineRuntimeAssembly {
 			scheduler,
 			parentSessionId,
 			resolveNamedBot,
+			resolveNamedTeam,
 			canUseOrigin,
 			servesProject,
-			namedBotFromSources: (sources) => intake?.namedBotFromSources(sources),
+			namedRecipientFromSources: (sources) => intake?.namedRecipientFromSources(sources),
 			...checks,
 			capture: (request, signal) => this.host.workerController().captureSavedIntent(request, signal),
 			captureOrigin: this.captureOrigin,

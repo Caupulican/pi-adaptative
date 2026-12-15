@@ -338,8 +338,10 @@ it("wakes a native provider after a durable linked receipt settles without charg
 it.each([
 	{ linked: true, subscription: false, invoice: 0, expected: 1 },
 	{ linked: true, subscription: true, invoice: 0.25, expected: 0.75 },
-	{ linked: false, subscription: false, invoice: 0, expected: 0.25 },
-	{ linked: false, subscription: true, invoice: 0.25, expected: 1 },
+	{ linked: false, subscription: false, invoice: undefined, expected: 0.25 },
+	{ linked: false, subscription: true, invoice: undefined, expected: 1 },
+	{ linked: false, subscription: false, invoice: 0, expected: 1 },
+	{ linked: false, subscription: true, invoice: 0.25, expected: 0.75 },
 ])(
 	"uses actual attempt billing for linked=$linked and local subscription=$subscription",
 	({ linked, subscription, invoice, expected }) => {

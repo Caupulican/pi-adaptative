@@ -13,7 +13,7 @@ import type { LeaderBotView } from "./leader-delegation.ts";
 import type { LeaderLedgerRuntime } from "./leader-delegation-ledger.ts";
 import type { RequestCostBounds } from "./request-cost-bounds.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
-import type { WorkerMailLedger } from "./worker-mail-ledger.ts";
+import type { GoalMail, WorkerMailLedger } from "./worker-mail-ledger.ts";
 
 /** Linked turns stay under the hub's objective owner and the existing managed-job lifecycle. */
 export interface LinkedLeaderPort {
@@ -78,10 +78,10 @@ export interface LeaderControllerDeps {
 	hasAcceptedParentNotice(idempotencyKey: string): boolean;
 	maxDepth(): number;
 	/**
-	 * Retires a leader's idle runtime when its contract grants it no children (a runtime started before the leader could
-	 * lead bots); its next start is granted the leader limits. A busy runtime is left alone.
+	 * Prepare a runtime for an exact goal or, without an objective, owner-direct chat. Returns false if an incompatible
+	 * generation is busy or has unread control messages; never retires such a generation.
 	 */
-	restartLeaderRuntimeIfLeaf(leader: string): void;
+	prepareLeaderRuntime(leader: string, objectiveId?: string): boolean;
 	/**
 	 * The fleet subtree of a leader: its children are charged to it, so its share is opened while a goal runs and
 	 * released when the goal is over. A nested leader's share sits under its parent leader's.
@@ -107,6 +107,8 @@ export interface LeaderControllerDeps {
 	 * process writes; throws when they cannot be read.
 	 */
 	botHoldsMail(alias: string, mailId: string): boolean;
+	/** Verifies a live worker in the answering bot's session serves this exact mail. */
+	botMailWorkerActive?(mail: GoalMail, now: number): boolean;
 	/**
 	 * The session's record of its workers' mail (`WorkerMailLedger`): each goal's mail, which holds it open until its
 	 * answer is handed on, and the spend the answers made, which its budget counts. Its changes trigger a pass.

@@ -1,5 +1,5 @@
 /**
- * The orchestrator's side of the bots: its `bot` tool (create, list, ask, retire, lead) and the replies bots give its asks
+ * The orchestrator's side of the bots: its `bot` tool (bot and group commands) and the replies bots give its asks
  * and its workers' mail. An ask to a leader running a goal is that goal's input (`delegationObjectiveId`); an ask to a bot
  * that answers in a session of its own is mail to that session (`rootAskMail`), whose answer comes back as a reply this
  * session reads (`RootBotReplies`); any other bot takes it as a worker, whose result reaches the session as a worker's

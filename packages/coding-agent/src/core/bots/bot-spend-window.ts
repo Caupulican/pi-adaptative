@@ -25,11 +25,13 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { RunCostBound } from "../delegation/parent-execution-context.ts";
+import { parseLocalWorkerProcessOwnerId } from "../delegation/worker-process-owner.ts";
 import { recordedAttemptCostUsd, recordedAttemptMeteredCostUsd } from "../orchestration/attempt-usage.ts";
 import {
 	type AttemptRuntimeState,
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 	type TaskRuntimeProjection,
+	terminalTaskStatus,
 } from "../orchestration/task-runtime-state.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";
 import { entryTurnOrigin, isOutsideInputKind, turnOriginOf } from "../turn-origin.ts";
@@ -148,12 +150,12 @@ export class BotSpendWindows {
 	private readonly bounded = new Map<string, string>();
 	/** An unsettled walk's window for each entry it passed, with the projection's attempt count it was read at. */
 	private readonly unsettledWindows = new Map<string, { readonly windowId: string; readonly attempts: number }>();
-	private readonly ledger: BotSpendLedger;
+	private readonly ledger: Pick<BotSpendLedger, "windows" | "touch" | "flush">;
 	private readonly transcript: Pick<SessionManager, "getEntry" | "getLeafId" | "getSessionId">;
 	private readonly ports: BotSpendWindowPorts;
 
 	constructor(
-		ledger: BotSpendLedger,
+		ledger: Pick<BotSpendLedger, "windows" | "touch" | "flush">,
 		transcript: Pick<SessionManager, "getEntry" | "getLeafId" | "getSessionId">,
 		ports: BotSpendWindowPorts,
 	) {
@@ -163,6 +165,35 @@ export class BotSpendWindows {
 		this.ports = ports;
 		for (const window of this.windows.values())
 			for (const attemptId of window.attemptIds) this.attemptWindows.set(attemptId, window.id);
+	}
+
+	/** Whether a live local worker's exact dispatch lineage serves this input, without opening or mutating a spend window. */
+	hasRunningWorkerForEntry(entryId: string, snapshot: TaskRuntimeProjection, now: number, hostPid: number): boolean {
+		const input = this.windowOfEntry(entryId, snapshot);
+		if (!input?.settled || input.windowId !== this.windowIdOf(entryId)) return false;
+		return Object.values(snapshot.attempts).some((attempt) => {
+			const lease = attempt.lease;
+			const task = snapshot.tasks[attempt.taskId];
+			const agent = attempt.agentId === undefined ? undefined : snapshot.agents[attempt.agentId];
+			if (
+				attempt.status !== "running" ||
+				attempt.dispatch.executionKind === "managed-process" ||
+				!lease ||
+				Date.parse(lease.expiresAt) <= now ||
+				!Number.isFinite(Date.parse(lease.expiresAt)) ||
+				parseLocalWorkerProcessOwnerId(lease.ownerId)?.pid !== hostPid ||
+				!task ||
+				terminalTaskStatus(task.task.status) ||
+				!agent ||
+				agent.status === "retired" ||
+				agent.activeAttemptId !== attempt.attemptId
+			)
+				return false;
+			const origin = attempt.dispatch.receiptOrigin;
+			if (!origin || origin.sessionId !== this.transcript.getSessionId()) return false;
+			const serving = this.windowOfEntry(origin.leafId, snapshot);
+			return serving?.settled === true && serving.windowId === input.windowId;
+		});
 	}
 
 	/**

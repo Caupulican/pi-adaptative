@@ -17,11 +17,11 @@ Built on ICM: folders carry sequencing, hierarchy carries context, files carry s
 
 | If | Go to | Then stop at |
 |---|---|---|
-| starting a new run | `stages/01_.../CONTEXT.md` | human reads the output |
-| {previous stage} output approved | next numbered stage | human reads the output |
+| starting a new run | `stages/01_.../CONTEXT.md` | follow the stage contract |
+| {previous stage} output ready | next numbered stage | follow any requested review |
 | asked for status | scan `stages/*/output/` | report what exists |
 | setting up for a new user | `setup/questionnaire.md` | answers written to `_shared/` |
 
-## The one rule
+## Stage transitions
 
-Nothing moves to the next stage until a person has read the output of the last one.
+Follow the owner's requested review points. Pi pipeline increment checks stage output and active work, not whether a person has read the output.

@@ -10,6 +10,7 @@ export interface WorkerMailboxMessageFacts {
 	readonly failedAt?: string;
 	readonly expectReply?: boolean;
 	readonly repliedAt?: string;
+	readonly replyToMessageId?: string;
 	readonly task?: { readonly kind: string };
 }
 
@@ -43,4 +44,14 @@ export function workerMailboxHasOpenObligation(state: {
  */
 export function isPendingTaskBearingMessage(message: WorkerMailboxMessageFacts): boolean {
 	return isPendingMessage(message) && message.task !== undefined && message.task.kind !== "host_event";
+}
+
+/** Ordinary task failure must not settle a reply obligation or a reply message. */
+export function isPendingOrdinaryTask(message: WorkerMailboxMessageFacts): boolean {
+	return (
+		message.task?.kind === "agent_turn" &&
+		message.replyToMessageId === undefined &&
+		message.expectReply !== true &&
+		isPendingMessage(message)
+	);
 }

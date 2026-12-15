@@ -13,6 +13,7 @@ import {
 	routineScheduleInputOf,
 	routineSlotRule,
 } from "../src/core/routines/routine-contract.ts";
+import { routineIntakeNotice } from "../src/core/routines/routine-parent-input.ts";
 import {
 	isSessionPromptOccurrence,
 	isSessionPromptSchedule,
@@ -34,6 +35,24 @@ const definition = {
 	createdAt: "1970-01-01T00:00:00.000Z",
 	updatedAt: "1970-01-01T00:00:00.000Z",
 };
+
+it.each(["bot", "team"] as const)("keeps a truthful %s recipient in a durable intake notice", (recipient) => {
+	const record = parseRoutineIntakeNoticeRecord({
+		key: "a".repeat(64),
+		sourceId: "session/source",
+		prompt: "check the queue",
+		outcome: { kind: "created", routineId: "clock", cadence: "every 30 minutes", recipient, recipientId: "research" },
+	});
+	const delivery = routineIntakeNotice(record, origin);
+	expect(delivery.message.content).toContain(`Scheduled (${recipient} research)`);
+	expect(delivery.message.content).not.toContain("read-only");
+	expect(() =>
+		parseRoutineIntakeNoticeRecord({ ...record, outcome: { ...record.outcome, recipientId: "" } }),
+	).toThrow();
+	expect(
+		routineStoreFormatVersion([], [], false, [{ parentSessionId: "session", updatedAt: 0, unannounced: [record] }]),
+	).toBe(12);
+});
 
 it("canonicalizes session clocks without changing legacy worker schedules", () => {
 	const legacy = parseRoutineScheduleInput({ kind: "interval", intervalMs: 10000 });

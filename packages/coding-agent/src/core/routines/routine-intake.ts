@@ -44,7 +44,7 @@ import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../securit
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
-import { routineBotRecipient } from "./routine-bot-recipient.ts";
+import { routineNamedRecipient } from "./routine-bot-recipient.ts";
 import {
 	MAX_ROUTINE_INTAKE_BATCH_SOURCES,
 	MAX_ROUTINE_INTAKE_NOTICE_PROMPT_CHARS,
@@ -180,7 +180,7 @@ export interface RoutineIntakeDeps extends SessionJudgmentHost {
 		RoutineStorePort,
 		"reload" | "getRoutine" | "getRoutineIntakeSession" | "hasRoutineIntakeOrigin" | "recordRoutineIntake"
 	>;
-	readonly routines: Pick<RoutineSessionController, "bindNamedBot" | "createFromIntake">;
+	readonly routines: Pick<RoutineSessionController, "bindNamedBot" | "bindNamedTeam" | "createFromIntake">;
 	readonly evidence: Pick<OwnerEvidenceLedger, "subscribe" | "readSources" | "findSource" | "listOwnerEvidence">;
 	readonly time: TimerPort;
 	/** Why the host withholds intake from this session (the owner's setting, an unpersisted session), if it does. */
@@ -361,15 +361,15 @@ export class RoutineIntake {
 	}
 
 	/** Only a direct owner request can name a schedule target. Quoted examples and pasted names confer no authority. */
-	namedBotFromSources(sourceIds: readonly string[]): string | undefined {
-		const names = new Set<string>();
+	namedRecipientFromSources(sourceIds: readonly string[]): { kind: "bot" | "team"; name: string } | undefined {
+		const names = new Map<string, { kind: "bot" | "team"; name: string }>();
 		for (const id of sourceIds) {
 			const source = this.readableSource(id);
 			if (!source) continue;
-			const name = routineBotRecipient(source);
-			if (name) names.add(name);
+			const recipient = routineNamedRecipient(source);
+			if (recipient) names.set(`${recipient.kind}:${recipient.name}`, recipient);
 		}
-		if (names.size > 1) throw new Error("A schedule must name exactly one bot.");
+		if (names.size > 1) throw new Error("A schedule must name exactly one recipient.");
 		return names.values().next().value;
 	}
 
@@ -770,7 +770,7 @@ export class RoutineIntake {
 				? intake
 				: { ...intake, outcome: { kind: "refused" as const, reason: undecided } },
 		);
-		const announce = noticeRecords(requests ?? [], batch.dropped ?? []);
+		const announce = noticeRecords(requests ?? [], batch.dropped ?? [], (id) => this.deps.store.getRoutine(id));
 		const owed = (this.state()?.unannounced?.length ?? 0) + announce.length;
 		if (owed > MAX_ROUTINE_INTAKE_UNANNOUNCED)
 			this.warn(
@@ -829,9 +829,9 @@ export class RoutineIntake {
 		const keys = new Set<string>();
 		const workflowPaths = this.deps.ciWorkflowPaths?.();
 		for (const [index, source] of candidates.entries()) {
-			let named: string | undefined;
+			let named: { kind: "bot" | "team"; name: string } | undefined;
 			try {
-				named = this.namedBotFromSources([source.sourceId]);
+				named = this.namedRecipientFromSources([source.sourceId]);
 			} catch {
 				/* The decision records the ambiguous target refusal. */
 			}
@@ -934,26 +934,38 @@ export class RoutineIntake {
 				throw new RoutineIntakeBranchChanged(error instanceof Error ? error.message : String(error));
 			}
 		};
-		let namedBot: string | undefined;
+		let named: { kind: "bot" | "team"; name: string } | undefined;
 		let recipient: RoutineBotBinding | undefined;
+		let team: ReturnType<RoutineSessionController["bindNamedTeam"]> | undefined;
 		try {
-			namedBot = this.namedBotFromSources([intake.sourceId]);
-			if (namedBot) recipient = this.deps.routines.bindNamedBot(namedBot);
+			named = this.namedRecipientFromSources([intake.sourceId]);
+			if (named?.kind === "bot") recipient = this.deps.routines.bindNamedBot(named.name);
+			if (named?.kind === "team") team = this.deps.routines.bindNamedTeam(named.name);
 		} catch (error) {
 			return { kind: "refused", reason: error instanceof Error ? error.message : String(error) };
 		}
 		const schedule =
-			namedBot && (intake.schedule.kind === "interval" || intake.schedule.kind === "calendar")
+			named && (intake.schedule.kind === "interval" || intake.schedule.kind === "calendar")
 				? { ...intake.schedule, wakeSession: false as const }
 				: intake.schedule;
-		if (namedBot && intake.endCondition)
-			return { kind: "refused", reason: "a named bot schedule cannot enforce the requested end condition" };
-		if (namedBot && schedule.kind !== "interval" && schedule.kind !== "calendar")
+		if (named && intake.endCondition)
+			return { kind: "refused", reason: "a named recipient schedule cannot enforce the requested end condition" };
+		if (team && schedule.kind !== "interval")
+			return {
+				kind: "refused",
+				reason: "team schedules support intervals only; daily windows and other clocks cannot be enforced",
+			};
+		if (named?.kind === "bot" && schedule.kind !== "interval" && schedule.kind !== "calendar")
 			return { kind: "refused", reason: "named bot schedules require a recurring clock" };
 		let decision = await judgeRoutineRequest(
 			engine,
 			evidence.context,
-			{ ...intake, schedule, ...(namedBot ? { targetBot: namedBot } : {}) },
+			{
+				...intake,
+				schedule,
+				...(named?.kind === "bot" ? { targetBot: named.name } : {}),
+				...(named?.kind === "team" ? { targetTeam: named.name } : {}),
+			},
 			this.deps.time.now(),
 			{
 				...request,
@@ -965,7 +977,7 @@ export class RoutineIntake {
 			let created: RoutineIntakeCreation;
 			try {
 				created = await this.deps.routines.createFromIntake(
-					{ prompt: intake.prompt, schedule, ...(recipient ? { bot: recipient } : {}) },
+					{ prompt: intake.prompt, schedule, ...(recipient ? { bot: recipient } : {}), ...(team ? { team } : {}) },
 					{
 						key: intake.key,
 						sourceId: intake.sourceId,
@@ -988,7 +1000,7 @@ export class RoutineIntake {
 				kind: "refused",
 				reason:
 					created.refused === "admission"
-						? namedBot
+						? named
 							? created.reason
 							: isSessionPromptSchedule(intake.schedule)
 								? "the schedule could not be anchored to this session"
@@ -1086,11 +1098,22 @@ export class RoutineIntake {
 function noticeRecords(
 	requests: readonly RoutineIntakeRequest[],
 	dropped: readonly RoutineIntakeDrop[],
+	getRoutine: RoutineStorePort["getRoutine"],
 ): RoutineIntakeNoticeRecord[] {
 	const records: RoutineIntakeNoticeRecord[] = [];
 	for (const intake of requests) {
 		const outcome = intake.outcome;
-		if (outcome?.kind === "created")
+		if (outcome?.kind === "created") {
+			const candidate = getRoutine(outcome.routineId);
+			const routine = candidate?.origin?.sourceId === intake.sourceId ? candidate : undefined;
+			const recipient =
+				routine?.target.kind === "bot"
+					? { recipient: "bot" as const, recipientId: routine.target.agentId }
+					: routine?.target.kind === "team"
+						? { recipient: "team" as const, recipientId: routine.target.teamId }
+						: routine
+							? {}
+							: { recipient: "unknown" as const };
 			records.push({
 				key: intake.key,
 				sourceId: intake.sourceId,
@@ -1100,10 +1123,13 @@ function noticeRecords(
 					kind: "created",
 					routineId: outcome.routineId,
 					cadence: intake.cadence,
-					...(isSessionPromptSchedule(intake.schedule) ? { wakeSession: true as const } : {}),
+					...(routine?.target.kind === "session" && isSessionPromptSchedule(intake.schedule)
+						? { wakeSession: true as const }
+						: {}),
+					...recipient,
 				},
 			});
-		else if (outcome?.kind === "refused")
+		} else if (outcome?.kind === "refused")
 			records.push({
 				key: intake.key,
 				sourceId: intake.sourceId,

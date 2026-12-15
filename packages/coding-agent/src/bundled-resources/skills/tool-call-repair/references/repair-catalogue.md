@@ -8,8 +8,8 @@ are anchors from that date; trust the named function over the number.
 
 Repairs run ONLY after a failed `Check`, keyed to the validator error at the
 failing instance path. Each candidate is applied on a clone and kept only if
-the sub-schema check passes. One re-Check of the whole args after all repairs;
-still failing means bounce to the model.
+the sub-schema check passes. Whole-argument checks repeat only within the
+`MAX_REPAIR_PASSES` bound in `repairer.ts`. A remaining failure returns feedback.
 
 Each repair is one registry entry: `{name, errorSignature, transform, guard,
 noteTemplate}`. The registry is the deterministic contract of what pi can and

@@ -393,36 +393,16 @@ export class ObjectiveExecutionController {
 	}
 
 	private verificationRecoveryFingerprint(objectiveId: string, runtime: TaskRuntimeProjection): string {
-		const state = this.deps.systemOne?.snapshot?.();
 		const objective = runtime.objectives[objectiveId];
 		return sha256Json({
 			objective: objective?.objective.description,
+			criteria: objective?.objective.acceptanceCriteria,
 			ownerCorrection: objective?.goalSource?.lastCorrection?.ownerEntryId,
-			evidence: objective?.evidence,
-			findings: this.deps.systemOne?.peekControlDirective?.()?.reasonCodes,
-			// Canonical hydration stamps observations with the projection revision and open
-			// obligations with "now". Neither is an executed diagnostic/check receipt.
-			observations: state?.observations.map((observation) => ({
-				...observation,
-				source: {
-					kind: observation.source.kind,
-					locator: observation.source.locator,
-					content_hash: observation.source.content_hash,
-					line_start: observation.source.line_start,
-					line_end: observation.source.line_end,
-					trust: observation.source.trust,
-				},
-			})),
-			verification: state?.verification.map((verification) => ({
-				id: verification.id,
-				kind: verification.kind,
-				status: verification.status,
-				command: verification.command,
-				artifact_ref: verification.artifact_ref,
-				covers_acceptance_ids: verification.covers_acceptance_ids,
-				observation_ids: verification.observation_ids,
-			})),
-			changes: state?.changes,
+			correctedOutcome: objective?.goalSource?.correctedOutcomeProof,
+			evidence: objective?.evidence
+				.filter((item) => item.trusted)
+				.sort((a, b) => a.evidenceId.localeCompare(b.evidenceId)),
+			findings: [...(this.deps.systemOne?.peekControlDirective?.()?.reasonCodes ?? [])].sort(),
 		});
 	}
 
@@ -977,7 +957,7 @@ export class ObjectiveExecutionController {
 				? this.verificationRecoveryFingerprint(objectiveId, await this.deps.runtime.reconcileObjective(objectiveId))
 				: undefined;
 			if (recoveryFingerprint && this.completedVerificationRecoveries.get(objectiveId) === recoveryFingerprint) {
-				// The model cannot clear this: the owner can, with /verification (list, or waive with a reason).
+				// The owner can inspect the unresolved finding; a route cannot settle it.
 				const reasonCodes = [
 					"same_lane_verification_recovery_exhausted",
 					"owner_exit:/verification",

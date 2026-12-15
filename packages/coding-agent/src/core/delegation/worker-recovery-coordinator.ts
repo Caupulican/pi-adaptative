@@ -635,6 +635,7 @@ export class WorkerRecoveryCoordinator {
 		const fleetRank = planStepRankOfTask(this.options.lifecycle.getTaskRuntimeSnapshot(), attempt.taskId);
 		return {
 			instructions: attempt.dispatch.instructions,
+			...(attempt.dispatch.initialPeer ? { initialPeer: attempt.dispatch.initialPeer } : {}),
 			objectiveId:
 				attempt.dispatch.objectiveRouteOrigin?.objectiveId ??
 				(task && isGoalObjectiveId(task.objectiveId) ? task.objectiveId : null),

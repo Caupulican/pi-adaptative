@@ -413,7 +413,10 @@ export function reconcileAttemptUsageAccounting(
 				counts[id] = Math.max(counts[id] ?? 0, amount);
 			if (!item.legacyMetered)
 				for (const [id, generation] of Object.entries(item.generations))
-					if (generation.reported.meteredCostUsd === undefined)
+					if (
+						generation.reported.meteredCostUsd === undefined &&
+						generation.reported.costUsd > generation.baseline.costUsd
+					)
 						counts[id] = Math.max(counts[id] ?? 0, generation.reported.costUsd - generation.baseline.costUsd);
 		}
 		legacy = { baselineUsd: firstLegacy.baselineUsd, generations: counts };

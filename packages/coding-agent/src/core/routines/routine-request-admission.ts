@@ -29,7 +29,7 @@ const JUDGE_PROGRAM = createDecisionProgram({
 			kind: "boolean",
 			id: "faithful",
 			instruction:
-				"Does the proposed routine match the owner's request exactly? For a saved routine, compare every change to the requested action, including task, cadence, daily hours, zone, delivery mode and end. A manual run executes the saved task once without changing its schedule. A resume only restarts the saved routine. For a new clock, an open-session check is the default unless the owner asked for a worker. If targetBot is present the owner must have explicitly asked that named bot to do this work; check its identity and reject a mismatched recipient. If targetBot is absent, reject a request assigning the work to a named bot. Its instruction must be the owner's own description of the work, without anything added or dropped that changes what is done, and its timing and upcoming runs must be the timing the owner stated, in the right time zone. hostDefaults lists the timing parts the owner left open that the host filled with its fixed defaults, announced to the owner; those parts are not a mismatch, but a default that contradicts anything the owner did state is. Daily wording or a recurring part of the day without named days runs on all seven days. A CI result or GitHub event triggers an event routine unless the owner explicitly asks for a recurring clock check. A stated daily window must be respected exactly, including the local opening time and exclusive closing time. An unrestricted interval runs around the clock while the session is open. An instruction may contain the timing words when they interrupt the description of the task. How long it runs must match too: a one-time request must not run every time, a request meant to last only until something happens must have an end (statedEnd holds the owner's words for it), and a standing request must not end.",
+				"Does the proposed routine match the owner's request exactly? For a saved routine, compare every change to the requested action, including task, cadence, daily hours, zone, delivery mode and end. A manual run executes the saved task once without changing its schedule. A resume only restarts the saved routine. For a new clock, an open-session check is the default unless the owner asked for a worker. On creation, targetBot or targetTeam must name the exact bot or team the owner assigned; reject any mismatched or omitted named recipient. A saved routine carries its unchanged recipient when a later request edits, resumes or runs it without naming that recipient again. Its instruction must be the owner's own description of the work, without anything added or dropped that changes what is done, and its timing and upcoming runs must be the timing the owner stated, in the right time zone. hostDefaults lists the timing parts the owner left open that the host filled with its fixed defaults, announced to the owner; those parts are not a mismatch, but a default that contradicts anything the owner did state is. Daily wording or a recurring part of the day without named days runs on all seven days. A CI result or GitHub event triggers an event routine unless the owner explicitly asks for a recurring clock check. A stated daily window must be respected exactly, including the local opening time and exclusive closing time. An unrestricted interval runs around the clock while the session is open. An instruction may contain the timing words when they interrupt the description of the task. How long it runs must match too: a one-time request must not run every time, a request meant to last only until something happens must have an end (statedEnd holds the owner's words for it), and a standing request must not end.",
 		},
 	],
 });
@@ -45,8 +45,14 @@ interface ClockState {
 export interface SessionClockCommand extends ClockState {
 	readonly routineId: string;
 	readonly targetBot?: string;
+	readonly targetTeam?: string;
 	readonly action: "create" | "update" | "resume" | "run";
-	readonly prior?: ClockState & { readonly revision: number; readonly enabled: boolean; readonly targetBot?: string };
+	readonly prior?: ClockState & {
+		readonly revision: number;
+		readonly enabled: boolean;
+		readonly targetBot?: string;
+		readonly targetTeam?: string;
+	};
 }
 
 export interface SessionClockAdmission {
@@ -64,7 +70,7 @@ export async function judgeRoutineRequest(
 		earlierOwnerMessages?: readonly string[];
 		laterOwnerMessages?: readonly string[];
 	},
-	proposal: RoutineIntakeRequest | SessionClockCommand,
+	proposal: (RoutineIntakeRequest | SessionClockCommand) & { readonly targetTeam?: string },
 	now: number,
 	options: Required<Pick<DecisionOptions, "budget" | "origin" | "occupancy">> & Pick<DecisionOptions, "signal">,
 ): Promise<Extract<RoutineIntakeDecision, { kind: "passed" | "refused" }> | undefined> {
@@ -81,6 +87,7 @@ export async function judgeRoutineRequest(
 			proposedRoutine: {
 				instruction: proposal.prompt,
 				...("targetBot" in proposal && proposal.targetBot ? { targetBot: proposal.targetBot } : {}),
+				...(proposal.targetTeam ? { targetTeam: proposal.targetTeam } : {}),
 				timing: tool ? proposal.schedule : proposal.cadence,
 				upcomingRuns: upcomingRuns(proposal.schedule, Date.parse(source.sentAt), now),
 				hostDefaults: tool ? [] : (proposal.defaults ?? []),

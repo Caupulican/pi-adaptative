@@ -12,15 +12,69 @@ import { isBotId } from "../delegation/bot-runtime-bindings.ts";
 import { modelIdentityKey } from "../models/model-identity.ts";
 import { planReleaseKey } from "../plan/plan-graph.ts";
 import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
-import { dispatchIdentifier } from "./codec-primitives.ts";
+import { boolean, dispatchIdentifier } from "./codec-primitives.ts";
 import {
+	MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS,
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
+	MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
 	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
 	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
 	type ManagedLanePlacement,
+	type OrchestrationDispatchRequest,
 	type ReviewScopeSnapshot,
 } from "./contracts.ts";
+import { exactRecord } from "./task-runtime-projection.ts";
 import { DurableTaskRuntimeError } from "./task-runtime-state.ts";
+
+/** The typed first peer turn retained with its durable dispatch, including its recovery boundaries. */
+export function initialPeerDispatchField(
+	dispatch: Record<string, unknown>,
+	label: string,
+): { initialPeer?: NonNullable<OrchestrationDispatchRequest["initialPeer"]> } {
+	if (dispatch.initialPeer === undefined) return {};
+	const peer = exactRecord(dispatch.initialPeer, `${label}.initialPeer`, [
+		"senderAgentId",
+		"threadId",
+		"expectReply",
+		"replayKey",
+		"room",
+	]);
+	const initialPeer = {
+		senderAgentId: dispatchIdentifier(peer.senderAgentId, `${label}.initialPeer.senderAgentId`),
+		threadId: dispatchIdentifier(peer.threadId, `${label}.initialPeer.threadId`),
+		expectReply: boolean(peer.expectReply, `${label}.initialPeer.expectReply`),
+		replayKey: dispatchIdentifier(
+			peer.replayKey,
+			`${label}.initialPeer.replayKey`,
+			MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS,
+		),
+		...(peer.room !== undefined
+			? {
+					room: dispatchIdentifier(
+						peer.room,
+						`${label}.initialPeer.room`,
+						MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
+					),
+				}
+			: {}),
+	};
+	if (
+		dispatch.controlMessageId === undefined ||
+		dispatch.ownerDirect === true ||
+		dispatch.executionKind === "managed-process"
+	)
+		throw new DurableTaskRuntimeError(`${label}.initialPeer requires an in-process peer control message.`);
+	if (dispatch.senderAgentId !== initialPeer.senderAgentId)
+		throw new DurableTaskRuntimeError(`${label}.initialPeer sender conflicts with its dispatch.`);
+	return { initialPeer };
+}
+
+/** The runtime kind a durable dispatch names, if any. */
+export function dispatchExecutionKind(value: unknown, label: string): OrchestrationDispatchRequest["executionKind"] {
+	if (value !== undefined && value !== "in-process" && value !== "managed-process")
+		throw new DurableTaskRuntimeError(`${label}.executionKind is invalid.`);
+	return value;
+}
 
 /** Host-owned identity of the objective decision that submitted this one worker attempt. */
 export interface ObjectiveRouteOrigin {
@@ -188,6 +242,7 @@ export function dispatchPlacement(value: unknown, label: string): ManagedLanePla
 }
 
 export const DISPATCH_FIELDS = new Set([
+	"initialPeer",
 	"objectiveRouteOrigin",
 	"knowledgeReferences",
 	"subscriptions",

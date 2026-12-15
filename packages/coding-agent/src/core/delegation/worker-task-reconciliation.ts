@@ -6,7 +6,9 @@ import type { AgentBindingContract } from "../orchestration/contracts.ts";
 import { objectiveIsPaused } from "../orchestration/contracts.ts";
 import { type AttemptRuntimeState, isInFlightAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
+import type { WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
 import type { WorkerAgentActivity, WorkerAgentMailbox, WorkerAgentMessage } from "./worker-agent-control.ts";
+import { canUseUnscopedWorkerTranscript, goalWorkerContinuationAllowed } from "./worker-control-mailbox-admission.ts";
 import type { WorkerControlTranscript } from "./worker-control-transcript.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import type { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
@@ -21,6 +23,8 @@ export type TaskBearingReconciliation = {
 interface WorkerTaskReconcilerOptions {
 	readonly agentDir: string;
 	getLifecycle(): WorkerLifecycle;
+	getCwd?(): string;
+	goalLanes?(): WorkerGoalLanePlacement | undefined;
 	scheduler: Pick<WorkerDispatchScheduler, "enqueue" | "drain">;
 	recoveredRequest(attempt: AttemptRuntimeState): WorkerDelegationRequest;
 	runsControlMessage?(messageId: string): boolean;
@@ -71,6 +75,7 @@ export class WorkerTaskReconciler {
 			const agent = this.port.options.getLifecycle().getAgent(agentId);
 			if (!agent) return { started: false, skipReason: "unknown_agent" };
 			const mailbox = this.port.getMailbox(agentId);
+			const retainedGoals = new Set<string>();
 			const reconcile = (message: WorkerAgentMessage, attempt: AttemptRuntimeState | undefined) => {
 				const scheduled = attempt && this.scheduleCorrelatedTaskBearingAttempt(attempt);
 				if (scheduled?.skipReason?.startsWith("worker_task_terminal_")) {
@@ -82,7 +87,7 @@ export class WorkerTaskReconciler {
 				return scheduled;
 			};
 			for (let settlement = 0; settlement < 64; settlement++) {
-				const pending = mailbox.pendingTaskBearing();
+				const pending = mailbox.pendingTaskBearing().filter((message) => !retainedGoals.has(message.messageId));
 				// The caller's own message is held while its delegation is paused; the messages behind it are not its concern.
 				const expected =
 					expectedMessageId === undefined ? undefined : pending.find((m) => m.messageId === expectedMessageId);
@@ -90,19 +95,55 @@ export class WorkerTaskReconciler {
 					return { started: false, skipReason: "delegation_paused" };
 				// A message filed under a paused delegation waits in place; the first message that is not held runs, so only the
 				// order within one delegation is kept.
-				const message = pending.find((candidate) => !this.heldByPausedDelegation(candidate));
-				if (!message) return { started: false };
-				if (this.port.options.runsControlMessage?.(message.messageId) === false)
-					return { started: false, skipReason: "worker_agent_runs_in_parent" };
-				if (this.reconcileTaskBearingTranscriptDelivery(agent, message)) {
-					if (expectedMessageId === message.messageId) {
-						return { started: false, skipReason: "worker_control_transcript_delivery_reconciled" };
+				let message: WorkerAgentMessage | undefined;
+				let unavailable = false;
+				let settled = false;
+				for (const candidate of pending) {
+					if (this.heldByPausedDelegation(candidate)) continue;
+					if (this.port.options.runsControlMessage?.(candidate.messageId) === false)
+						return { started: false, skipReason: "worker_agent_runs_in_parent" };
+					if (this.reconcileTaskBearingTranscriptDelivery(agent, candidate)) {
+						if (expectedMessageId === candidate.messageId)
+							return { started: false, skipReason: "worker_control_transcript_delivery_reconciled" };
+						settled = true;
+						break;
 					}
-					continue;
+					const objectiveId = candidate.delegationObjectiveId;
+					if (objectiveId && !goalWorkerContinuationAllowed(this.port.options, agentId, objectiveId)) {
+						const objective = this.port.options.getLifecycle().getTaskRuntimeSnapshot().objectives[
+							objectiveId
+						]?.objective;
+						if (
+							objective &&
+							(objective.status === "completed" || objective.status === "cancelled") &&
+							mailbox.deadLetterOrdinaryTask(candidate.messageId, "leader_goal_closed")
+						) {
+							this.port.notifyStateChangedBestEffort();
+							if (expectedMessageId === candidate.messageId)
+								return { started: false, skipReason: "leader_goal_closed" };
+							settled = true;
+							break;
+						} else {
+							unavailable = true;
+						}
+						continue;
+					}
+					message = candidate;
+					break;
 				}
+				if (settled) continue;
+				if (!message)
+					return {
+						started: false,
+						...(unavailable || retainedGoals.size > 0 ? { skipReason: "leader_goal_authority_unavailable" } : {}),
+					};
 				this.port.beginWorkerReplyAcknowledgement(agent, message);
 				const correlated = this.port.controlMessageAttempt(agent.agentId, message);
 				const result = reconcile(message, correlated);
+				if (result?.skipReason?.endsWith(":goal_message_retained") && expectedMessageId !== message.messageId) {
+					retainedGoals.add(message.messageId);
+					continue;
+				}
 				if (result) return result;
 				if (correlated) continue;
 				const activity = this.port.activityForAgent(agent);
@@ -140,7 +181,23 @@ export class WorkerTaskReconciler {
 						this.port.options.taskStartHeadroomSkipReason?.(agent) ??
 						this.port.reusableTaskAdmissionSkipReason(agent.agentId);
 					if (reuseSkipReason) {
-						this.port.transcript.reconcileControlTranscript(agent, message, true);
+						if (message.delegationObjectiveId || !canUseUnscopedWorkerTranscript(this.port.options, agentId)) {
+							if (
+								message.delegationObjectiveId &&
+								mailbox.deadLetterOrdinaryTask(message.messageId, reuseSkipReason)
+							) {
+								this.port.notifyStateChangedBestEffort();
+								if (expectedMessageId === message.messageId)
+									return { started: false, skipReason: `${reuseSkipReason}:goal_message_failed` };
+								continue;
+							}
+							if (expectedMessageId === message.messageId)
+								return { started: false, skipReason: `${reuseSkipReason}:goal_message_retained` };
+							retainedGoals.add(message.messageId);
+							continue;
+						}
+						const delivery = this.port.transcript.reconcileControlTranscript(agent, message, true);
+						if (!delivery.delivered) return { started: false, skipReason: "worker_control_transcript_pending" };
 						this.port.acknowledgeDeliveredMailboxMessage(agent.agentId, message.messageId);
 						const settlement = {
 							started: false,
@@ -289,7 +346,10 @@ export class WorkerTaskReconciler {
 		if (activity !== "idle") {
 			return { ...scheduled, skipReason: `worker_${activity}:transcript_fallback_waiting` };
 		}
-		this.port.transcript.reconcileControlTranscript(agent, retained, true);
+		if (retained.delegationObjectiveId || !canUseUnscopedWorkerTranscript(this.port.options, agent.agentId))
+			return { ...scheduled, skipReason: `${scheduled.skipReason ?? "worker_task_terminal"}:goal_message_retained` };
+		const delivery = this.port.transcript.reconcileControlTranscript(agent, retained, true);
+		if (!delivery.delivered) return { ...scheduled, skipReason: "worker_control_transcript_pending" };
 		this.port.acknowledgeDeliveredMailboxMessage(agent.agentId, retained.messageId);
 		const settlement = {
 			...scheduled,

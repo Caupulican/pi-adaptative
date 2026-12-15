@@ -5,10 +5,11 @@
  * goal leader for one goal (`bot lead` without agentId).
  */
 
+import type { RootTeamCommands } from "../bots/root-team-commands.ts";
 import type { OrchestrationDelegationLimits } from "../orchestration/contracts.ts";
-import { isSha256Hex } from "../util/value-guards.ts";
 import { botNameKey } from "./bot-naming.ts";
 import type { LeadRequest, LeadResult } from "./leader-delegation.ts";
+import { parseCreationReceipt } from "./persistent-bot-team-codecs.ts";
 import type { PersistentBotRecord } from "./persistent-bot-team-store.ts";
 
 /** The root session's tool for creating and listing bots. */
@@ -66,20 +67,27 @@ export interface CreatedBotView {
 	readonly createdBy: string;
 }
 
-/** Replay and collision decisions share the same roster snapshot held by the store's write lock. */
-export function existingBotCreation(
-	bots: ReadonlyMap<string, PersistentBotRecord>,
-	receipt: NonNullable<PersistentBotRecord["creationReceipt"]>,
-): PersistentBotRecord | undefined {
-	if (!isSha256Hex(receipt.key) || !isSha256Hex(receipt.intent)) throw new Error("Invalid bot creation receipt.");
-	const matching = [...bots.values()].filter((bot) => bot.creationReceipt?.key === receipt.key);
-	if (matching.length > 1) throw new Error("Bot creation receipt is ambiguous; refusing replay.");
-	const previous = matching[0];
-	if (!previous) return undefined;
-	if (previous.creationReceipt?.intent !== receipt.intent)
-		throw new Error("This bot creation was already used for a different request.");
-	if (previous.retired) throw new Error(`Bot ${previous.agentId} was retired; its creation cannot be replayed.`);
-	return { ...previous };
+export interface RosterCreationReceipt {
+	readonly key: string;
+	readonly intent: string;
+}
+
+/** The roster lock makes invocation replay and fresh-name admission a single decision. */
+export function findRosterCreation<T extends { readonly creationReceipt?: RosterCreationReceipt }>(
+	records: ReadonlyMap<string, T>,
+	receipt: RosterCreationReceipt,
+): T | undefined {
+	const valid = parseCreationReceipt(receipt);
+	if (!valid) throw new Error("A creation receipt is required.");
+	let previous: T | undefined;
+	for (const record of records.values()) {
+		if (record.creationReceipt?.key !== valid.key) continue;
+		if (previous) throw new Error("The creation receipt is ambiguous.");
+		previous = record;
+	}
+	if (previous && previous.creationReceipt?.intent !== valid.intent)
+		throw new Error("This creation was already used for a different request.");
+	return previous;
 }
 
 export function assertFreshBot(
@@ -142,12 +150,13 @@ export function botToolListEntry(bot: PersistentBotRecord, executionRoute: BotEx
 }
 
 export interface BotToolPort {
+	readonly teams: RootTeamCommands;
 	/** Sends a message to a bot and returns at once; the bot's answer reaches the orchestrator as an event. */
 	ask(agentId: string, message: string, idempotencyKey?: string): Promise<void>;
 	/** Creates a bot: the orchestrator's own, or with `forLeader` that leader's own bot (the record names it as creator). */
 	create(request: BotCreationRequest, forLeader: string | undefined, invocationId: string): CreatedBotView;
 	/** Hands a goal to a leader; its one Outcome reaches the orchestrator as an event when the goal ends. */
-	lead(request: LeadRequest): LeadResult;
+	lead(request: LeadRequest, invocationId: string): LeadResult;
 	/** The bots the roster holds, each by the id the caller asks it by and the name its record shows. */
 	list(): readonly BotToolListEntry[];
 	/** Retires a bot as the owner's `/bot retire` does; `detail` says what happened or why it was refused. */

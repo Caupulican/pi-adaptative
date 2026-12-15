@@ -1,5 +1,5 @@
 /** Stage runtime assets for Node, the local Bun binary, or a standalone archive of an existing build. */
-import { chmodSync, copyFileSync, cpSync, globSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, globSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import manifest from "../package.json" with { type: "json" };
 
@@ -57,5 +57,7 @@ if (archive) {
 		copy("core/skill-block.d.mts");
 		copy("core/export-html/session-tree-foundations.d.mts");
 	}
+	// This is the package's generated dist tree; archive destinations are caller-owned and are never removed here.
+	rmSync(join(output, "bundled-resources"), { recursive: true, force: true });
 	copy("bundled-resources/*", "bundled-resources", tree);
 }

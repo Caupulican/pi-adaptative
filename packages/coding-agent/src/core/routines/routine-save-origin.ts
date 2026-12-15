@@ -32,6 +32,7 @@ export interface RoutineSaveOrigin {
 	readonly executionSnapshot?: RoutineExecutionSnapshot;
 	readonly receiptOrigin?: WorkerReceiptOrigin;
 	readonly botProjectCwd?: string;
+	readonly teamProjectCwd?: string;
 }
 
 export function parseRoutineExecutionSnapshot(value: unknown): RoutineExecutionSnapshot {
@@ -57,15 +58,23 @@ export function parseRoutineSaveOrigin(value: {
 	readonly executionSnapshot?: unknown;
 	readonly receiptOrigin?: unknown;
 	readonly botProjectCwd?: unknown;
-}): Pick<PersistentRoutineDefinition, "executionSnapshot" | "receiptOrigin" | "botProjectCwd"> {
+	readonly teamProjectCwd?: unknown;
+}): Pick<PersistentRoutineDefinition, "executionSnapshot" | "receiptOrigin" | "botProjectCwd" | "teamProjectCwd"> {
 	const cwd =
 		value.botProjectCwd === undefined
 			? undefined
 			: boundedRoutineText(value.botProjectCwd, 32768, "project directory");
 	if (cwd && !posix.isAbsolute(cwd) && !win32.isAbsolute(cwd))
 		throw new Error("A bot schedule requires an absolute project directory.");
+	const teamCwd =
+		value.teamProjectCwd === undefined
+			? undefined
+			: boundedRoutineText(value.teamProjectCwd, 32768, "team project directory");
+	if (teamCwd && !posix.isAbsolute(teamCwd) && !win32.isAbsolute(teamCwd))
+		throw new Error("A team schedule requires an absolute project directory.");
 	return {
 		...(cwd ? { botProjectCwd: cwd } : {}),
+		...(teamCwd ? { teamProjectCwd: teamCwd } : {}),
 		...(value.executionSnapshot === undefined
 			? {}
 			: { executionSnapshot: parseRoutineExecutionSnapshot(value.executionSnapshot) }),
@@ -111,6 +120,13 @@ export function routineParentId(
 		: definition.receiptOrigin?.sessionId;
 }
 
+/** Room schedules deliver at the requested slot. Early preparation belongs to a named bot. */
+export function teamReadyWindowRefusal(schedule: RoutineSchedule): string | undefined {
+	return schedule.kind === "interval" && (schedule.readyBy || schedule.readyLeadMs !== undefined)
+		? "A team schedule cannot start before its scheduled slot."
+		: undefined;
+}
+
 /**
  * Why a routine's origin fields do not fit its target and schedule, or undefined when they do: a session routine carries
  * exactly one origin of that session, a routine that runs workers carries it in its execution snapshot, and a named clock schedule may pin its parent without any worker authority.
@@ -118,10 +134,22 @@ export function routineParentId(
 export function routineSaveOriginRefusal(
 	definition: Pick<
 		PersistentRoutineDefinition,
-		"target" | "schedule" | "executionSnapshot" | "receiptOrigin" | "botProjectCwd"
+		"target" | "schedule" | "executionSnapshot" | "receiptOrigin" | "botProjectCwd" | "teamProjectCwd"
 	>,
 ): string | undefined {
 	const { target, executionSnapshot, receiptOrigin } = definition;
+	if (target.kind === "team") {
+		if (executionSnapshot || receiptOrigin || definition.botProjectCwd)
+			return "A team schedule cannot carry a session or bot origin.";
+		if (isSessionPromptSchedule(definition.schedule)) return "A team schedule cannot be a session prompt.";
+		if (Boolean(target.teamIncarnationId) !== Boolean(definition.teamProjectCwd))
+			return "A team schedule saves its project and group identity together.";
+		if (definition.teamProjectCwd && definition.schedule.kind !== "interval")
+			return "A team schedule requires an interval.";
+		if (definition.teamProjectCwd) return teamReadyWindowRefusal(definition.schedule);
+		return undefined;
+	}
+	if (definition.teamProjectCwd) return "Only a team schedule can pin a team project.";
 	if (
 		definition.schedule.kind === "calendar" &&
 		definition.schedule.dailyWindow &&
@@ -167,6 +195,13 @@ export function savedRoutineOrigin(
 	input: UpsertPersistentRoutineInput,
 	existing: PersistentRoutineDefinition | undefined,
 ) {
+	if (
+		input.teamProjectCwd === undefined &&
+		input.target.kind === "team" &&
+		existing?.target.kind === "team" &&
+		input.target.teamId === existing.target.teamId
+	)
+		return parseRoutineSaveOrigin({ ...input, teamProjectCwd: existing.teamProjectCwd });
 	if (
 		input.receiptOrigin === undefined &&
 		input.botProjectCwd === undefined &&

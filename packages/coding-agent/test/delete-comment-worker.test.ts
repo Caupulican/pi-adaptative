@@ -4,18 +4,18 @@ import { createWorkerSkillAccess } from "../src/core/delegation/worker-skill-acc
 import { SkillVaultController } from "../src/core/skill-vault.ts";
 import { loadSkillsFromDir, workerEligibleSkills } from "../src/core/skills.ts";
 
-it("lets a delegated worker find and read the bundled comment audit skill", async () => {
+it("lets a delegated worker read comment guidance through its design owner", async () => {
 	const { skills } = loadSkillsFromDir({
 		dir: join(import.meta.dirname, "../src/bundled-resources/skills"),
 		source: "bundled",
 	});
 	const parent = new SkillVaultController({ getSkills: () => skills });
 	const worker = createWorkerSkillAccess(parent).getSkillReadBroker();
-	const name = "delete-comment";
+	const name = "design-before-code";
 
 	expect(workerEligibleSkills(skills).some((skill) => skill.name === name)).toBe(true);
 	expect((await worker.search(name)).candidates).toMatchObject([{ name }]);
 	expect(worker.headers?.previewSkillHeaders()).toMatchObject([{ name }]);
 	expect(parent.previewSkillHeaders()).toEqual([]);
-	expect(worker.read(name)).toMatchObject({ ok: true, name, body: expect.stringMatching(/\S/) });
+	expect(worker.read(name)).toMatchObject({ ok: true, name, body: expect.stringMatching(/comments/i) });
 });

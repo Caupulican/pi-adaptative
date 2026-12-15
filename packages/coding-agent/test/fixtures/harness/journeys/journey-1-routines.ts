@@ -2175,7 +2175,9 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 		const notice = notices().find((entry) => contentOf(entry).startsWith("Scheduled (same session): "))!;
 		const content = contentOf(notice);
 		expect(content).toContain("Scheduled (same session): every day at 09:00 (");
-		expect(content).toContain(` - ${JSON.stringify(instruction)}\nRoutine ${routine.routineId} was created`);
+		expect(content).toContain(
+			` - ${JSON.stringify(instruction)}\nRoutine ${routine.routineId} wakes the model while this session is open, with its current permissions and spending limits.`,
+		);
 		expect(content, "the notice names every host choice").toContain(`so the host chose: ${hostDefaults.join("; ")}.`);
 		const droppedNotices = notices().filter((entry) => contentOf(entry).startsWith("Could not schedule "));
 		expect(droppedNotices, "each dropped request is noticed once").toHaveLength(3);

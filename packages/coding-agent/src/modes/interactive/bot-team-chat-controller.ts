@@ -4,7 +4,7 @@ import type { AwayChannelStatus } from "../../core/channels/away-channels.ts";
 import type { BotExecutionRoute } from "../../core/delegation/bot-creation.ts";
 import { type BotDaemonLaunchResult, describeBotDaemonLaunch } from "../../core/delegation/bot-daemon-launch.ts";
 import { type BotDaemonStopResult, describeBotDaemonStop } from "../../core/delegation/bot-daemon-stop.ts";
-import { teamIncarnation } from "../../core/delegation/bot-group-room.ts";
+import { captureTeamScheduleTarget, teamIncarnation } from "../../core/delegation/bot-group-room.ts";
 import { displayNameFor } from "../../core/delegation/bot-naming.ts";
 import type { BotOperatorMessageDispatchResult } from "../../core/delegation/bot-operator-message-options.ts";
 import {
@@ -860,6 +860,7 @@ export class BotTeamChatController {
 		const [rawMembers, description] = splitHead(afterId);
 		const memberAgentIds = normalizedMemberIds(rawMembers.split(","));
 		const team = port.upsertPersistentTeam({
+			createOnly: true,
 			teamId,
 			description: description.trim().length > 0 ? description.trim() : undefined,
 			memberAgentIds,
@@ -1056,16 +1057,23 @@ export class BotTeamChatController {
 				);
 			} else {
 				const teamId = targetId;
-				if (!port.getPersistentTeam(teamId)) {
+				const team = port.getPersistentTeam(teamId);
+				if (!team) {
 					this.host.showWarning(interfaceText().botTeam.teamNotFoundSchedule(teamId));
 					return;
 				}
 				const routine = store.upsertRoutine({
 					...schedule,
-					target: { kind: "team", teamId },
+					target: captureTeamScheduleTarget(team),
+					teamProjectCwd: port.backgroundLanes.captureBotScheduleOrigin().botProjectCwd,
 				});
+				const saved = interfaceText().botTeam.routineScheduledTeam(
+					routine.routineId,
+					teamId,
+					routineScheduleLabel(routine),
+				);
 				this.host.showStatus(
-					interfaceText().botTeam.routineScheduledTeam(routine.routineId, teamId, routineScheduleLabel(routine)),
+					`${saved}\n${formatRoutineList([routine], port.backgroundLanes?.routineAwayReader?.())}`,
 				);
 			}
 			this.host.ui.requestRender();

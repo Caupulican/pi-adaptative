@@ -9,6 +9,7 @@ import { stripBom } from "../utils/text.ts";
 import { admitNamedResource, type ResourceDiagnostic } from "./diagnostics.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { discoverSkillFiles } from "./skill-discovery.ts";
+import { parseSkillTriggers } from "./skill-triggers.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import { isValidThinkingLevel } from "./thinking-level.ts";
 import { sameFileVersion } from "./util/bounded-file.ts";
@@ -20,7 +21,6 @@ const SKILL_FRONTMATTER_READ_CHUNK_BYTES = 1024;
 export const MAX_SKILL_NAME_LENGTH = 64;
 
 export const MAX_SKILL_DESCRIPTION_LENGTH = 1024;
-
 export const SKILL_EFFECTS = ["external-write", "network", "external-binary", "secret"] as const;
 export type SkillEffect = (typeof SKILL_EFFECTS)[number];
 
@@ -90,6 +90,7 @@ export interface SkillFrontmatter {
 	description?: string;
 	effects?: unknown;
 	paths?: unknown;
+	triggers?: unknown;
 	"disable-model-invocation"?: boolean;
 	thinking?: string;
 	promoted?: boolean;
@@ -111,7 +112,24 @@ export interface Skill {
 	 * when the session's recent file work matches one; it is never loaded or applied because of a match.
 	 */
 	paths?: readonly string[];
+	triggers?: readonly string[];
 	thinking?: ThinkingLevel;
+}
+
+export function skillFrontmatterMatches(skill: Skill, frontmatter: SkillFrontmatter): boolean {
+	const fallbackName =
+		basename(skill.filePath) === "SKILL.md" ? basename(dirname(skill.filePath)) : basename(skill.filePath, ".md");
+	const effects = parseSkillEffects(frontmatter.effects).effects;
+	const triggers = parseSkillTriggers(frontmatter.triggers).triggers;
+	const same = (left: readonly string[] | undefined, right: readonly string[] | undefined): boolean =>
+		left?.length === right?.length && (left === undefined || left.every((entry, index) => entry === right?.[index]));
+	return (
+		(frontmatter.name || fallbackName) === skill.name &&
+		frontmatter.description === skill.description &&
+		(frontmatter["disable-model-invocation"] === true) === skill.disableModelInvocation &&
+		same(effects, skill.effects ?? []) &&
+		same(triggers, skill.triggers)
+	);
 }
 
 export function isWorkerEligibleSkill(skill: { effects?: readonly SkillEffect[] }): boolean {
@@ -349,6 +367,8 @@ function loadSkillFromFile(
 		for (const { pattern, reason } of rejectedPaths) {
 			diagnostics.push({ type: "warning", message: `ignored paths entry "${pattern}": ${reason}`, path: filePath });
 		}
+		const { triggers, error: triggerError } = parseSkillTriggers(frontmatter.triggers);
+		if (triggerError) diagnostics.push({ type: "warning", message: triggerError, path: filePath });
 
 		if (!frontmatter.description || frontmatter.description.trim() === "") {
 			return { skill: null, diagnostics };
@@ -365,6 +385,7 @@ function loadSkillFromFile(
 				promoted: frontmatter.promoted === true,
 				...(effects.length > 0 ? { effects } : {}),
 				...(paths.length > 0 ? { paths } : {}),
+				...(triggers !== undefined ? { triggers } : {}),
 				thinking: isValidThinkingLevel(frontmatter.thinking) ? frontmatter.thinking : undefined,
 			},
 			diagnostics,

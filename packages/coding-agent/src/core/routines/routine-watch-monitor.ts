@@ -27,6 +27,7 @@ import type { RoutineStorePort } from "./routine-store-port.ts";
 import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "./routine-watch-edge.ts";
 import { isWatchGlob, splitWatchPattern, type WatchCondition, watchCadenceMs } from "./watch-contract.ts";
 import type { WatchSample, WatchSampler } from "./watch-evaluators.ts";
+import { WatchFailingDelivery } from "./watch-failing-delivery.ts";
 import { routineWorkerAuthority, type WorkerWatchAuthority } from "./worker-watch-scope.ts";
 
 /** Wait after the last file-system event before a file or process is observed, so a burst of writes is one observation. */
@@ -86,8 +87,8 @@ export interface RoutineWatchMonitorDeps {
 	readonly sampler: Pick<WatchSampler, "sample">;
 	/** The session whose watches this monitor samples; every observation is reported for it. */
 	readonly sessionId: string;
-	/** Tells whoever armed a watch that its checks keep failing; absent where nobody can be told. Called once per failing streak. */
-	onFailing?(failing: WatchFailing): void;
+	/** Accepts a failure notice for its armer; retries carry the same notice until this returns or resolves. */
+	onFailing?(failing: WatchFailing, signal: AbortSignal): void | Promise<void>;
 	readonly timers: TimerPort;
 	/** The directory process-matrix entries live in (a managed process's terminal state is a file change there). */
 	readonly agentDir: () => string;
@@ -140,6 +141,7 @@ interface ArmedWatch {
 	failures: number;
 	failureCause: WatchFailingCause | undefined;
 	failingReported: boolean;
+	failingDelivery: WatchFailingDelivery<WatchFailing> | undefined;
 }
 
 /** Why a condition is not being followed, as a class for the log; never the condition itself. */
@@ -307,6 +309,7 @@ export class RoutineWatchMonitor {
 			failures: 0,
 			failureCause: undefined,
 			failingReported: false,
+			failingDelivery: undefined,
 		};
 		this.armed.set(routine.routineId, watch);
 		const cadence = watchCadenceMs(condition);
@@ -453,18 +456,33 @@ export class RoutineWatchMonitor {
 		watch.failureCause = cause;
 		watch.failures += 1;
 		if (watch.failures < WATCH_FAILING_AFTER || watch.failingReported) return;
-		watch.failingReported = true;
-		try {
-			this.deps.onFailing?.({
-				routineId: watch.routineId,
-				incarnationId: watch.incarnationId,
-				cause,
-				failures: watch.failures,
-				reason: boundedRedactedDiagnosticText(reason) ?? "operation unavailable",
-			});
-		} catch (error) {
-			this.warn(error);
+		if (watch.failingDelivery) {
+			watch.failingDelivery.retryIfUnscheduled();
+			return;
 		}
+		const failing: WatchFailing = {
+			routineId: watch.routineId,
+			incarnationId: watch.incarnationId,
+			cause,
+			failures: watch.failures,
+			reason: boundedRedactedDiagnosticText(reason) ?? "operation unavailable",
+		};
+		const delivery = new WatchFailingDelivery(
+			failing,
+			this.deps.timers,
+			(notice, signal) => this.deps.onFailing?.(notice, signal),
+			() => {
+				if (watch.failingDelivery === delivery) watch.failingReported = true;
+			},
+			(error) =>
+				this.warn(
+					new Error(
+						`Watch ${watch.routineId} failure notice remains pending: ${error instanceof Error ? error.message : String(error)}`,
+					),
+				),
+		);
+		watch.failingDelivery = delivery;
+		delivery.start();
 	}
 
 	/**
@@ -477,6 +495,8 @@ export class RoutineWatchMonitor {
 		watch.failures = 0;
 		watch.failureCause = undefined;
 		watch.failingReported = false;
+		watch.failingDelivery?.cancel();
+		watch.failingDelivery = undefined;
 	}
 
 	/**
@@ -582,6 +602,8 @@ export class RoutineWatchMonitor {
 	/** Abort sampling, clear cadence, and close every owned handle; callers decide how to report captured failures. */
 	private release(watch: ArmedWatch): unknown[] {
 		const failures: unknown[] = [];
+		watch.failingDelivery?.cancel();
+		watch.failingDelivery = undefined;
 		try {
 			watch.abort.abort();
 		} catch (error) {

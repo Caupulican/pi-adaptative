@@ -18,7 +18,12 @@ import { MAX_BOT_MAIL_HOPS, replayedMailId, workerMail } from "../bots/bot-mail.
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { isCurrentTeamMember } from "./bot-group-room.ts";
-import type { BotMessageBroker, BotMessageDirectory, BotOwnedStartOutcome } from "./bot-message-contract.ts";
+import type {
+	BotMessageBroker,
+	BotMessageDirectory,
+	BotOwnedStartOutcome,
+	GroupPeerSend,
+} from "./bot-message-contract.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
 import { requireLocalGroupBot } from "./bot-unreachable.ts";
@@ -34,6 +39,7 @@ import {
 import { sessionRootAddress } from "./session-root-mailbox.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
 import type { WorkerAgentControlCoordinator } from "./worker-agent-control-coordinator.ts";
+import { normalizeWorkerMessageContent } from "./worker-agent-message-options.ts";
 import type { WorkerMailLedger } from "./worker-mail-ledger.ts";
 
 /** The coordinator's members one bot messaging directory uses; each is a plain port, bound at the call. */
@@ -58,6 +64,14 @@ export interface BotMessageDirectoryHost {
 		message: string,
 		invocationId: string,
 	): Promise<BotOwnedStartOutcome>;
+	startGroupPeer(
+		agentId: string,
+		teamId: string,
+		incarnation: string,
+		message: string,
+		peer: GroupPeerSend,
+		assertCurrent: () => void,
+	): Promise<ReturnType<WorkerAgentControlCoordinator["messageWorkerPeer"]>>;
 }
 
 /** Whether `sender`'s attempt `attemptId` still runs on the session and branch the directory was built on; throws otherwise. */
@@ -236,8 +250,13 @@ export function createBotMessageDirectory(
 					return {
 						agentId: bot.agentId,
 						displayName: bot.displayName,
-						state: bot.retired || agent?.status === "retired" ? "retired" : (agent?.activity ?? "inactive"),
-						available: !bot.retired && agent !== undefined && agent.status !== "retired",
+						state:
+							bot.retired || (!group && agent?.status === "retired")
+								? "retired"
+								: agent?.status === "retired"
+									? "inactive"
+									: (agent?.activity ?? "inactive"),
+						available: !bot.retired && (group ? !bot.remote : agent !== undefined && agent.status !== "retired"),
 						...(bot.leader ? { leader: true as const } : {}),
 					};
 				});
@@ -267,13 +286,30 @@ export function createBotMessageDirectory(
 				return { kind: "session", agentId: alias };
 			}
 			const runtime = host.botBindings.runtime(alias, context.teamId, context.teamIncarnationId);
-			if (group && !isIsolatedGroupBotRuntimeId(runtime))
-				throw new Error(`Bot ${alias} has no isolated group worker; ask the parent to start it.`);
 			if (runtime === sender) throw new Error("A bot cannot message itself.");
 			const recipient = host.listWorkerAgents().find((agent) => agent.agentId === runtime);
+			if (group && (!recipient || recipient.status === "retired" || !isIsolatedGroupBotRuntimeId(runtime)))
+				return { kind: "group-inactive", agentId: alias };
 			if (!recipient || recipient.status === "retired")
 				throw new Error(`Bot ${alias} is inactive in this parent session; ask the parent to start it.`);
 			return { kind: "worker", runtime };
+		},
+		startGroupPeer: (alias, message, peer) => {
+			const group = assertCurrent();
+			if (
+				!group ||
+				!context.teamIncarnationId ||
+				!admittedMembers.has(alias) ||
+				!group.memberAgentIds.includes(alias)
+			)
+				throw new Error("Bot is not admitted to the current group.");
+			requireLocalGroupBot(alias, store.getBot(alias));
+			return host.startGroupPeer(alias, group.teamId, context.teamIncarnationId, message, peer, () => {
+				const current = assertCurrent();
+				if (!current?.memberAgentIds.includes(alias) || !admittedMembers.has(alias))
+					throw new Error("Group recipient is no longer admitted.");
+				requireLocalGroupBot(alias, store.getBot(alias));
+			});
 		},
 		mailSession: async ({ agentId: alias, message, replayKey, thirdParty, teamId, turn }) => {
 			if (assertCurrent(teamId)) throw new Error("Group messages must use the group's worker conversation.");
@@ -357,7 +393,7 @@ export interface BotMessageBrokerPorts {
 	readonly senderAgentId: string;
 	readonly control: Pick<
 		WorkerAgentControlCoordinator,
-		"messageWorkerPeer" | "replyToWorkerAgentMessage" | "senderTurnOrigin" | "senderTurn"
+		"messageWorkerPeer" | "replyToWorkerAgentMessage" | "senderTurnOrigin" | "senderTurn" | "senderReceiptOrigin"
 	>;
 	/** The replay key of one tool invocation: a repeated call with the same key is one message. */
 	idempotencyKey(invocationId: string): string;
@@ -374,10 +410,12 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 		list: (teamId) => directory.list(teamId),
 		send: async (target, message, expectReply, invocationId, teamId) => {
 			const resolved = directory.resolve(target, teamId);
+			const turn = ports.control.senderTurn(ports.senderAgentId);
 			// A bot with a session of its own takes the words as mail, carrying the sender's third party's taint; its answer
 			// always comes back, so expectReply does not apply.
 			if (resolved.kind === "session") {
-				const turn = ports.control.senderTurn(ports.senderAgentId);
+				if (turn?.objectiveId)
+					throw new Error("A goal cannot send to a bot session without its authority ceiling.");
 				return directory.mailSession({
 					agentId: resolved.agentId,
 					message,
@@ -387,10 +425,33 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 					...(turn ? { turn } : {}),
 				});
 			}
+			if (resolved.kind === "group-inactive") {
+				if (!directory.startGroupPeer) throw new Error("Group peer admission is unavailable.");
+				const threadId = directory.threadId(teamId);
+				if (!threadId) throw new Error("Group peer thread is unavailable.");
+				const turnOrigin = ports.control.senderTurnOrigin(ports.senderAgentId);
+				const receiptOrigin = ports.control.senderReceiptOrigin(ports.senderAgentId);
+				const delegationObjectiveId = turn?.objectiveId;
+				const outcome = await directory.startGroupPeer(resolved.agentId, normalizeWorkerMessageContent(message), {
+					senderAgentId: ports.senderAgentId,
+					threadId,
+					expectReply,
+					replayKey: ports.idempotencyKey(invocationId),
+					...(turnOrigin ? { turnOrigin } : {}),
+					...(receiptOrigin ? { receiptOrigin } : {}),
+					...(delegationObjectiveId ? { delegationObjectiveId } : {}),
+				});
+				if (!outcome.messageId)
+					throw new Error(`Bot message was not accepted: ${outcome.skipReason ?? "unknown reason"}`);
+				directory.recordSent(outcome.messageId, target, message);
+				return outcome;
+			}
+			const threadId = directory.threadId(teamId);
 			const outcome = ports.control.messageWorkerPeer(resolved.runtime, message, {
 				senderAgentId: ports.senderAgentId,
 				expectReply,
-				threadId: directory.threadId(teamId),
+				threadId,
+				...(threadId ? { externalEvidence: true as const } : {}),
 				idempotencyKey: ports.idempotencyKey(invocationId),
 			});
 			if (!outcome.messageId)

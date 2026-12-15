@@ -7,7 +7,7 @@ import { sumMeteredSpendUsd } from "../src/core/delegation/delegation-spend.ts";
 import { ManagedLaneController } from "../src/core/delegation/managed-lane-controller.ts";
 import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
 import type { ManagedLaneEvent, ManagedLaneHostFacts } from "../src/core/extensions/managed-lane-records.ts";
-import type { GoalState } from "../src/core/goals/goal-state.ts";
+import { createGoalState, type GoalState } from "../src/core/goals/goal-state.ts";
 import { recordedAttemptCostUsd } from "../src/core/orchestration/attempt-usage.ts";
 import { remoteJobAuthorization } from "../src/core/orchestration/linked-placement.ts";
 import { placedJobTurnOrigin } from "../src/core/remote/job-protocol.ts";
@@ -29,7 +29,9 @@ beforeEach(() => {
 		orchestrationHome: ownerOrchestrationHome(root),
 		sessionId: manager.getSessionId(),
 	});
-	foreground = vi.fn(() => ({ goalId: "foreground", requirements: [] }) as unknown as GoalState);
+	foreground = vi.fn(() =>
+		createGoalState({ goalId: "foreground", userGoal: "Inspect the remote work", now: "2026-01-01T00:00:00.000Z" }),
+	);
 	controller = new ManagedLaneController(
 		{
 			isDisposed: () => false,

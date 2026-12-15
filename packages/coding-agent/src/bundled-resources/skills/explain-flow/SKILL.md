@@ -1,6 +1,7 @@
 ---
 name: explain-flow
-description: "Explain a process, a design or a plan as a living diagram: stations joined by wires, on which work items travel, are worked on and change state on a loop, with what is built or planned drawn below at lower fidelity. Outputs a self-contained page that plays the loop and an MP4 or GIF through ffmpeg, in the owner's own theme. Reads Mermaid, Graphviz DOT and plan files and turns them into one. Use when the owner must understand or approve a design, a pipeline or a plan before it runs, asks for an animated diagram, a flow film, a living diagram or 'show me how it runs', or asks to make a Mermaid or DOT diagram look better."
+description: "Create a flow film or living diagram of a process, design or plan. Import Mermaid, Graphviz DOT or plan files, then produce an animated HTML page or a video when requested. Use for an animated flow, a flow film or a living diagram."
+triggers: ["flow film", "animated process diagram", "living diagram", "animate the workflow", "animated flowchart", "fluxograma animado"]
 effects: [external-write, external-binary]
 ---
 
@@ -8,11 +9,11 @@ effects: [external-write, external-binary]
 
 ## How to use the skill
 
-A flow film shows how work moves: who starts it, where it waits, what is done to it, what it becomes, and what happens when it fails. Use it when a picture of motion answers the owner's question faster than prose or a still diagram. Use it before every request for the owner's approval of a plan or a design: the owner sees what will run, then decides.
+A flow film shows how work moves, waits, changes and ends. Use it when the requested deliverable calls for an animated flow. A plan or approval request alone does not require a film.
 
-The tool is [scripts/flow-film.mjs](scripts/flow-film.mjs). You write a spec (JSON); the tool checks it, draws it and renders it. The spec reference is [references/spec.md](references/spec.md). Label text follows the `ste100-writing` style at the owner's strictness (default 9): short noun phrases and verbs, one meaning per label.
+The tool is [scripts/flow-film.mjs](scripts/flow-film.mjs). Write a JSON spec using [the spec reference](references/spec.md). Use the requested or configured writing style for labels.
 
-Freedom Dial: High Freedom for which stations, what layout and what story. Low Freedom for fidelity (every station, wire and outcome comes from the real source), for the checks (the layout check and the contact sheet are not optional) and for identity (the owner's theme, never another product's look).
+Use the real source for stations, wires and outcomes. Match the owner's design system when one applies. Run checks and render only within the task's authorized scope.
 
 ## North Star
 
@@ -53,19 +54,19 @@ Stations are a closed set, each shaped by what it does. Choose by function, not 
 3. Write the storyboard as journeys: who starts an item, where it goes, how long each stay lasts, and how it ends. Include one journey that fails if the real system can fail.
 4. Write the spec. Place stations on the grid, declare a wire for every hop of every journey, give every worker the mechanism that matches its work.
 5. For a process that repeats, narrows or carries state across rounds, give the spec `rounds` (and `vars` when an input changes each round). Use `trial` + `series` when rounds score candidates, or `card` + `batch` + `slots` when rounds narrow a scan or reuse state across steps. A `lanes` and a `tally` read the journeys directly, so they cannot disagree with the circuit.
-6. Run `node scripts/flow-film.mjs check <spec.json>`. Fix every problem it names. It prints the storyboard as timed beats: read it against step 3.
-7. Run `sheet` and view the contact sheet with the read tool. Look for words that touch, a wire that crosses words, more than one thing lit in a region with no reason, and a station whose mechanism does not match its work. Fix the spec and run it again.
-8. Render: `html` for the page that plays the loop (Pause and speed controls, `?t=<seconds>` for one instant), `video` for an MP4 and with `--gif` a GIF.
-9. Verify the result: `ffprobe` shows one video stream with the loop's duration; view the first frame and one frame mid-loop. Say which checks ran.
+6. When execution is permitted, use `node scripts/flow-film.mjs check <spec.json>` to inspect the timed storyboard and layout findings.
+7. When permitted and available, render `sheet` and inspect it for overlap, clipping and misleading motion. Correct the spec as needed.
+8. Render the requested output. `html` makes a page with pause and speed controls and `?t=<seconds>` for one instant. `video` produces MP4 and can also produce GIF with `--gif`.
+9. When permitted, inspect the video with `ffprobe` and view representative frames. Report checks performed and any unverified output.
 10. Reply with the file paths and a reading guide of one to three sentences.
 
 ### Start from a diagram or a plan
 
 `node scripts/flow-film.mjs import <file> --out <spec.json>` reads Mermaid (`flowchart`, `graph`, `sequenceDiagram`, `stateDiagram`, alone or in a Markdown fence), Graphviz DOT, and a plan file (the object given to the `plan` tool: a title and steps with `id`, `do`, `uses`, `join`). Nodes become stations, edges become wires, independent branches run side by side while shared stations queue in order, and the command prints what the source notation could not carry. The result is a starting point: check the station kinds, shorten the words, set real timings, then go on from step 6.
 
-### Before the owner approves
+### Plans and approval
 
-When you ask the owner to approve a plan or a design, show its flow first. For a plan, write the same steps you will give the `plan` tool to a file, `import` it, and render the page. Say in the reply what the film does not show (cost, files touched, risks) and then ask the question in words. The film never replaces the question, and it never claims a part runs that is only planned: put that part in a `next` or `later` band.
+If a film is requested for a plan, use the actual proposed steps and mark planned work in a `next` or `later` band. State relevant costs, files and risks in words alongside any approval question.
 
 ### Theme
 
@@ -80,13 +81,13 @@ Artifacts are discardable local files. Write them to `${PI_EXPLAINERS_DIR:-${TMP
 - Do not invent a station, a wire or an outcome to make the picture look complete. Mark an unknown "unknown".
 - Do not show a planned part as running. Fidelity tiers exist to keep that line.
 - Do not copy another product's palette, glyphs, words or layout. Reuse the mechanism only.
-- Do not skip the contact sheet. A spec that passes the layout check can still read badly.
+- A layout check alone cannot prove that a film reads well. Report when visual review was not possible.
 - Do not use colour alone to carry meaning: an outcome also has words or a mark.
 - Do not put more than one idea in one film. Split a large system into a map and one film per part.
 
 ## Examples
 
-- "Show me how a plan runs before I approve it": write the plan's steps to `plan.json`, run `import`, set each step's real station kind and mechanism, add the journey of a rejected check, run `check` and `sheet`, render the page with the owner's theme file, and ask for the go-ahead with the page path and what the film does not show.
+- For a requested film of a plan, use the plan's actual steps and show a rejected check when relevant. Run permitted checks and state what the film does not show.
 - "Turn this Mermaid flowchart into something better": run `import` on the file, read the notes it prints, replace generic workers with the right mechanisms, shorten the labels, render, and report what the Mermaid source could not carry.
 - "Explain our release pipeline as an animation for the site": read the pipeline config, list stages and gates, storyboard one release that passes and one that fails a gate, put the stages that are not built yet in a `later` band, render an MP4 and a GIF, and report the `ffprobe` result.
 - "Show how a file gets better round after round": start from [assets/round-loop.json](assets/round-loop.json), a loop that improves by rounds, and replace its stations and words with the real ones: a source, a worker, a trial where the candidates are compared, a worker, and a rail whose marks come from `{round}`. Keep its `rounds`, its round counter and its instruments: a `series` of the trial's scores, a `tally` by rounds and a `lanes`.
@@ -95,8 +96,7 @@ Artifacts are discardable local files. Write them to `${PI_EXPLAINERS_DIR:-${TMP
 ## Self-Check
 
 - Does every station, wire, phase and outcome come from the source I read, with unknowns marked "unknown"?
-- Did `check` pass, and did I read its storyboard against my own?
-- Did I view the contact sheet and fix what touched, crossed or misled?
+- Did I report which checks and visual reviews ran, and what remains unverified?
 - Is every part that is not proven or not built in a `next` or `later` band?
 - Does the film use the owner's theme and no other product's look?
 - Did I say which renderer ran, show the paths, and state what the film does not show?

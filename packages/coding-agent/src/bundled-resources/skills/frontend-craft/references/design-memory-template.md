@@ -1,6 +1,6 @@
 # Design Memory Template (`DESIGN.md`)
 
-Save project-specific visual decisions and rejected mistakes at the repo root (or workspace root) in `DESIGN.md` so future passes do not repeat rejected patterns. Pass it to `scripts/frontend-gate.mjs --design DESIGN.md`.
+Use this optional template when a design record is requested or the project already maintains one. Keep it in the project's established location. The static gate can read a supplied record through `--design` when execution is permitted.
 
 ```markdown
 # DESIGN

@@ -1,15 +1,80 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ImageContent, Message, TextContent, UserMessage } from "@caupulican/pi-ai";
 import { measureJsonStringUtf8Bytes } from "../../kernel/provider-request-estimator.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { stringifySessionJson } from "../../kernel/session/session-json.ts";
+import type { AgentMessage } from "../../kernel/types.ts";
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import {
 	parseWorkerControlRecord,
 	stampWorkerControl,
 	type WorkerControlBody,
+	type WorkerControlRecord,
 	workerControlOf,
 } from "../../kernel/worker-control-stamp.ts";
 import { INLINE_WORKER_MESSAGE_CHARS } from "./worker-agent-message-options.ts";
+
+export interface WorkerControlTranscriptExpectation {
+	messageId: string;
+	content: string;
+	externalEvidence?: true;
+	body?: string;
+	from?: string;
+	th?: string;
+	reply?: true;
+	attemptId?: string;
+}
+
+export function workerControlTranscriptExpectations(expectations: readonly WorkerControlTranscriptExpectation[]) {
+	const byId = new Map<string, WorkerControlTranscriptExpectation>();
+	for (const expectation of expectations) {
+		const messageId = expectation.messageId.trim();
+		if (!messageId || !expectation.content) throw new TypeError("Worker control transcript expectation is invalid.");
+		const existing = byId.get(messageId);
+		if (existing && !isDeepStrictEqual(existing, { ...expectation, messageId }))
+			throw new Error("Worker control transcript identity has conflicting expected content.");
+		byId.set(messageId, { ...expectation, messageId });
+	}
+	return byId;
+}
+
+export function matchesWorkerControlTranscriptExpectation(
+	expectation: WorkerControlTranscriptExpectation,
+	content: string | undefined,
+	control: WorkerControlRecord | undefined,
+): void {
+	const linkedTask =
+		control?.k === "task" &&
+		control.mailboxId === expectation.messageId &&
+		control.externalEvidence === true &&
+		control.id === expectation.attemptId &&
+		control.from === expectation.from &&
+		control.th === expectation.th &&
+		control.reply === expectation.reply &&
+		control.body !== undefined &&
+		expectation.body !== undefined &&
+		content?.slice(control.body.from, control.body.to) === expectation.body;
+	if (control?.k === "task" ? !linkedTask : expectation.content !== content)
+		throw new Error("Worker control transcript identity conflicts with existing content.");
+	if (expectation.externalEvidence === true && control?.externalEvidence !== true)
+		throw new Error("Worker control transcript identity conflicts with its evidence provenance.");
+}
+
+export function workerControlTranscriptMessageId(record: unknown, content: string): string | undefined {
+	const control = parseWorkerControlRecord(record);
+	if (control) return control.k === "host_event" ? undefined : control.k === "task" ? control.mailboxId : control.id;
+	return /^\[Worker control (worker-message-[^\]\s]+)(?: [^\]]+)?\]\n/.exec(content)?.[1];
+}
+
+export function exactWorkerUserText(message: Extract<AgentMessage, { role: "user" }>): string | undefined {
+	if (typeof message.content === "string") return message.content;
+	let text = "";
+	for (const block of message.content) {
+		if (block.type !== "text") return undefined;
+		text += block.text;
+	}
+	return text;
+}
 
 const MAX_INSPECTION_MESSAGE_BYTES = 48 * 1024 - 2;
 const MAX_INSPECTION_TEXT_BYTES = 4096;
@@ -350,11 +415,30 @@ export function reconcileWorkerTaskContext(
 	attemptId: string,
 	prompt: string,
 	legacyText: () => string | undefined,
+	control?: Pick<WorkerControlRecord, "externalEvidence" | "mailboxId" | "from" | "th" | "reply">,
+	taskContext?: string,
 ): boolean | undefined {
 	const stamp = workerControlOf(message);
 	const match = stamp ? stamp.k === "task" && stamp.id === attemptId : legacyText() === prompt;
 	if (!match) return previous;
 	if (previous !== undefined) throw new Error("Worker attempt prompt appears more than once in its durable boundary.");
+	if (control?.externalEvidence === true && stamp?.externalEvidence !== true)
+		throw new Error("Worker attempt prompt conflicts with its peer evidence provenance.");
+	if (control) {
+		if (
+			!stamp ||
+			stamp.mailboxId !== control.mailboxId ||
+			stamp.from !== control.from ||
+			stamp.th !== control.th ||
+			stamp.reply !== control.reply
+		)
+			throw new Error("Worker attempt prompt conflicts with its peer control identity.");
+		if (
+			typeof message.content !== "string" ||
+			message.content !== (taskContext ? `${prompt}\n\nCONTEXT FOR THIS TASK\n${taskContext}` : prompt)
+		)
+			throw new Error("Worker attempt prompt conflicts with its peer body.");
+	}
 	return stamp?.taskContext === true;
 }
 
@@ -364,9 +448,17 @@ export function projectWorkerAttemptTask(
 	prompt: string,
 	body: WorkerControlBody | undefined,
 	taskContext: string | undefined,
+	control?: Pick<WorkerControlRecord, "externalEvidence" | "mailboxId" | "from" | "th" | "reply">,
 ): UserMessage {
 	const content = taskContext ? `${prompt}\n\nCONTEXT FOR THIS TASK\n${taskContext}` : prompt;
 	const task: UserMessage = { role: "user", content, timestamp: Date.now() };
-	stampWorkerControl(task, { v: 1, k: "task", id: attemptId, taskContext: true, ...(body ? { body } : {}) });
+	stampWorkerControl(task, {
+		v: 1,
+		k: "task",
+		id: attemptId,
+		taskContext: true,
+		...(control ?? {}),
+		...(body ? { body } : {}),
+	});
 	return task;
 }

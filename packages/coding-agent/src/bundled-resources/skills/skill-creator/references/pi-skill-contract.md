@@ -1,40 +1,35 @@
 # Pi skill package contract
 
-## Required layout
+## Package and frontmatter
 
-```text
-<skill-name>/
-  SKILL.md
-  scripts/       optional deterministic automation
-  references/    optional selectively loaded knowledge
-  assets/        optional output ingredients
-```
-
-The directory name and frontmatter `name` are the same lowercase hyphen-case
-identifier. Pi bundled skills are provider-neutral; do not add an `agents/`
-directory or `openai.yaml`.
-
-## Required frontmatter
+A package has a `SKILL.md` and may include `references/`, `scripts/` and `assets/`. For this creator's scaffold and structural validator, use a lowercase hyphenated name matching the directory, at most 64 characters, and a double-quoted description of 1–1000 characters. These are creator conventions. Pi's general loader allows a name that differs from its parent directory and accepts descriptions up to 1024 characters.
 
 ```yaml
 ---
-name: narrow-skill-name
-description: "Front-loaded action + trigger contexts in first ~150 chars; under 1000 chars total."
-disable-model-invocation: true # optional boolean: true for explicit task/side-effect skills
-effects: [] # optional worker-safety filter: non-empty excludes worker discovery
+name: example-skill
+description: "Describe the outcome and when this guidance helps."
+triggers: ["create a report", "review a report"]
+paths: ["reports/**/*.md"]
+effects: ["network"]
+disable-model-invocation: false
 ---
 ```
 
-Use one `name`, one quoted, non-empty `description`, and no duplicate keys.
-Keep the decisive routing words in the first ~150 characters and the whole
-description under 1,000 characters so adjacent skills do not collide.
-- **Reference skill** (ambient conventions/standards): omit `disable-model-invocation`.
-- **Task / side-effect skill**: consider `disable-model-invocation: true` so it
-  triggers explicitly via `/skill:<name>` or a companion prompt with `argument-hint`.
+Only `name` and `description` are needed in frontmatter. Choose optional fields for the actual workflow. Do not copy the example's network effect or triggers into an unrelated skill.
 
-## Required spine
+## Discovery and scope
 
-Use these headers once and in order:
+Write a specific description for explicit skill search. Optional `triggers` select positive literal phrases for automatic suggestions. A phrase has 2–80 characters, at most eight words, and contains letters or numbers, spaces, apostrophes or hyphens. Use at most 16 phrases. Pi can suppress a match for a nearby short negation. Omitted triggers retain legacy discovery behavior. An empty or malformed list disables automatic phrase and semantic matches for that skill, while explicit search and exact-name loading remain available. Invalid lists produce a warning. A suggestion is a header, not an activated body.
+
+Optional `paths` are working-tree globs that can improve explicit search ranking when recent file work matches. They do not activate the skill. Pi accepts up to 16 relative, non-negated patterns of at most 200 characters each.
+
+`disable-model-invocation: true` hides the skill from model search and loading. The user can still invoke `/skill:name`. Choose it when explicit user invocation is the intended posture, not merely because a workflow can have effects.
+
+`effects` describes effects beyond the working tree. Recognized values are `external-write`, `network`, `external-binary` and `secret`. A nonempty recognized list excludes a skill from worker discovery and reads. Unknown values produce warnings and are not recognized effects, so verify spelling. These fields route guidance and do not grant permission, credentials or capabilities. An absent or empty effect list declares no external effects. Respect the session's authority for every action.
+
+## Structure and resources
+
+The creator's static validator checks these seven headers in order and requires each section to have a body.
 
 1. `## How to use the skill`
 2. `## North Star`
@@ -44,44 +39,12 @@ Use these headers once and in order:
 6. `## Self-Check`
 7. `## Known Gaps`
 
-The main file must be under 500 lines (preferably under 350), and every required
-header must have a non-empty body. Prefer `references/` over a large main file
-and push mechanical checks into zero-dependency Node.js `scripts/*.mjs`, without
-creating empty documentation merely to satisfy a layout convention.
+Keep the main file under 500 lines and link selectively to detailed references or scripts. Relative resource links must stay within the package. Use bounded scripts appropriate to their documented purpose. Do not put credentials or private runtime state in the package.
 
-## Resource rules
+The validator checks the package shape, description quoting, line bound, header order, selected provider-specific patterns and resource links in `SKILL.md`. It does not validate trigger or effect semantics, inspect every possible link, prove routing quality or run the workflow. Inspect those separately against Pi's loader and the requested task.
 
-- Reference links are relative to the skill directory and must not escape it.
-- `scripts/` must be deterministic, bounded, non-destructive by default, and
-  portable across supported platforms or explicit about its platform.
-- `assets/` are copied/read as data; never hide executable instructions there.
-- Do not duplicate the same rule across the main file and references. The main
-  file routes to the authoritative detail.
-- Do not embed credentials, host-specific paths, provider tokens, or generated
-  runtime state.
+## Verification and ownership
 
-## Validation layers
+Review the owning skills, callers and linked resources. Check the package structurally when permitted. Maintain tests when useful and run them only when the owner explicitly requests local execution for the current task. Discovery trials, application runs and model evaluations require their own applicable authorization. Report source evidence separately from observed runtime behavior.
 
-The validator checks files statically. Review routing examples against the
-description by inspection. Blank-profile discovery, script execution, live
-routing trials and package smoke runs need execution permission under the
-owner’s policy. Follow that policy separately when maintaining tests and fixtures.
-
-1. `validate-skill.mjs`: package shape, safe name, quoted frontmatter, line
-   bound, required header order, provider neutrality, and linked-resource paths.
-2. Discovery test: a blank Pi profile finds the bundled skill and its source
-   scope is correct.
-3. Content contract: the critical behavior and linked resources are present.
-4. Script tests: success, malformed input, traversal, collision, and platform
-   behavior.
-5. Forward and negative routing: natural phrasing, explicit `/skill:<name>`,
-   adjacent negative prompts, and ambiguous prompts (`skill-eval` for A/B proof).
-6. Package smoke: built/released Pi includes and loads the resources.
-
-## Ownership boundary
-
-`skill-creator` owns package creation and structural validation.
-`skill-architect` owns instruction architecture and content quality.
-`pi-harness-learning` decides whether a recurring lesson belongs in memory,
-skill, prompt, extension, or core source. `deduplicate-by-evidence` resolves
-overlap between competing skills.
+`skill-creator` owns instruction design and package guidance. `harness-self-adaptation` routes evidenced learning to an appropriate owner. Use `deduplicate-by-evidence` when overlap needs a separate investigation.

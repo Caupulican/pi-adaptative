@@ -36,6 +36,7 @@ import { replayUnlandedPendingTerminals } from "./background-tool-task-idempoten
 import { BotRoster } from "./bots/bot-roster.ts";
 import { attachBotSessions } from "./bots/bot-session-ports.ts";
 import { RootBots } from "./bots/root-bots.ts";
+import { rootTeamCommands } from "./bots/root-team-commands.ts";
 import { type AwayChannelStatus, readAwayChannelStatus } from "./channels/away-channels.ts";
 import { createChannelReplyToolDefinition } from "./channels/channel-reply-tool.ts";
 import { createLaneSessionChannels } from "./channels/lane-session-channels.ts";
@@ -53,6 +54,7 @@ import type { BotOperatorMessageOptions } from "./delegation/bot-operator-messag
 import { planBotPorts } from "./delegation/bot-plan-target.ts";
 import { BotRuntimeBindings } from "./delegation/bot-runtime-bindings.ts";
 import { subscribeBotTeamUpdates } from "./delegation/bot-team-updates.ts";
+import { botWorkerPorts } from "./delegation/bot-worker-ports.ts";
 import {
 	createForegroundTranscriptWrites,
 	type ForegroundTranscriptWriteDeps,
@@ -62,7 +64,6 @@ import {
 import { leaderBotFacts } from "./delegation/leader-bot-facts.ts";
 import { LeaderController } from "./delegation/leader-controller.ts";
 import { type DelegationRecord, readDelegations } from "./delegation/leader-delegation-ledger.ts";
-import { leaderRuntimePorts } from "./delegation/leader-runtime.ts";
 import { type LeaderRow, leaderRows } from "./delegation/leader-view.ts";
 import { ManagedLaneController } from "./delegation/managed-lane-controller.ts";
 import { type ManagedLaneView, projectManagedLaneViews } from "./delegation/managed-lane-views.ts";
@@ -262,6 +263,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	/** The delegated owners of the bot chat, the operator dispatch, the bot lifecycle, the attempt waits and the routine runtime. */
 	readonly botChat: BotChatTranscript;
 	private readonly _botDispatch: BotOperatorDispatch;
+	private readonly _leaderRuntime: ReturnType<typeof botWorkerPorts>["leaders"];
 	private readonly _botLifecycle: BotLifecycleController;
 	/** The orchestrator's `bot` tool and the bots' replies to its asks. */
 	private readonly _rootBots: RootBots;
@@ -307,23 +309,19 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			getLaneRecords: () => this.getLaneRecords(),
 			botSessions: this._botHost.host,
 		});
+		const lifecycle = () => this._getWorkerLifecycle();
+		const { leaders, worker } = botWorkerPorts(this, this._getWorkerController, lifecycle, this.botBindings, () =>
+			deps.getCwd(),
+		);
+		this._leaderRuntime = leaders;
 		this._botDispatch = new BotOperatorDispatch(deps, this.botBindings, {
 			botSessions: this._botHost.delivery,
 			getBotTeamStore: () => this.getBotTeamStore(),
 			getRemoteHub: () => this.getRemoteHub(),
 			invalidateBotViews: () => this._botRoster.invalidate(),
-			listWorkerAgents: () => this.listWorkerAgents(),
+			...worker,
 			resolveModelSpec: (rawModel) => this.resolveModelSpec(rawModel),
-			getLaneRecords: () => this.getLaneRecords(),
-			sendSessionRootWorkerAgentMessage: (agentId, message, options) =>
-				this.sendSessionRootWorkerAgentMessage(agentId, message, options),
-			followUpSessionRootWorkerAgent: (agentId, message, options) =>
-				this.followUpSessionRootWorkerAgent(agentId, message, options),
-			startWorkerDelegation: (request, signal) => this.startWorkerDelegation(request, signal),
 			leaderDelegationLimits: () => leaderDelegationLimits(deps.getSettingsManager().getLeaderSettings().maxDepth),
-			getWorkerAttemptResult: (attemptId) => this.getWorkerAttemptResult(attemptId),
-			getWorkerAttempt: (attemptId) => this._getWorkerLifecycle().getTaskRuntimeSnapshot().attempts[attemptId],
-			cancelWorkerAgent: (agentId, reasonCode, scope) => this.cancelWorkerAgent(agentId, reasonCode, scope),
 		});
 		this._botLifecycle = new BotLifecycleController(deps, this.botBindings, {
 			botSessions: this._botHost.host,
@@ -340,15 +338,20 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			leaderDelegations: () => this.leaderDelegations(),
 			workerLifecycle: () => this._getWorkerLifecycle(),
 			workerController: this._getWorkerController,
+			startGroupPeer: (...args) => this._botDispatch.sendGroupPeer(...args),
 		});
+		const roster = () => this.getBotTeamStore();
+		const sendToTeam = this._botDispatch.sendOperatorMessageToTeam.bind(this._botDispatch);
 		this._rootBots = new RootBots(deps, {
 			send: (agentId, message, options) => this.sendOperatorMessageToBot(agentId, message, options),
 			leaders: () => this.getLeaders(),
 			tool: () => ({
 				...this._botLifecycle.botToolLifecycle(),
-				lead: (request) => this.getLeaders().delegate(request),
+				teams: rootTeamCommands(roster, () => deps.getSessionId(), sendToTeam),
+				lead: (request, invocationId) =>
+					this.getLeaders().delegate(request, JSON.stringify([deps.getSessionId(), invocationId])),
 				list: () =>
-					this.getBotTeamStore()
+					roster()
 						.listBots({ includeRetired: true })
 						.map((bot) => botToolListEntry(bot, this.botExecutionRoute(bot))),
 			}),
@@ -376,7 +379,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			subscribeOrchestrationStore: (listener) => this.subscribeOrchestrationStore(listener),
 			sendOperatorMessageToBot: (agentId, message, options) =>
 				this.sendOperatorMessageToBot(agentId, message, options),
-			sendOperatorMessageToTeam: (...send) => this._botDispatch.sendOperatorMessageToTeam(...send),
+			sendOperatorMessageToTeam: sendToTeam,
 			resolveLaneModel: (configuredPattern) => this.resolveLaneModel(configuredPattern),
 			warn: this._warn,
 		});
@@ -551,6 +554,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				createBotMessageDirectory: (sender, attempt) =>
 					this._botLifecycle.createBotMessageDirectory(sender, attempt),
 				isGroupBotRuntime: (agentId) => this.botBindings.generationContext(agentId).teamId !== undefined,
+				assertCurrentGroupPeer: (agentId) => this._botLifecycle.assertCurrentGroupPeer(agentId),
 				// The worker's model decides the account the fleet's allowance term reads, not the foreground's.
 				fleetAllowance: subscriptionAllowancePort(() => this.deps.subscriptionAllowance),
 				taskWatches: this._routineAssembly.taskWatches(() => this._routines.current),
@@ -1933,12 +1937,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			subscribe: (listener) => this._orchestrationCore.subscribeWork(listener),
 			...leaderBotFacts({ store, host: this.deps, botSessions: this._botHost.host, rootBots: this._rootBots }),
 			createGoalLeader: (request) => this._botLifecycle.createGoalLeader(request),
-			...leaderRuntimePorts({
-				bindings: this.botBindings,
-				control: this,
-				fleet: this.workerFleet,
-				dispatch: (id) => this._getWorkerLifecycle().getAgentTurnDispatch(id),
-			}),
+			...this._leaderRuntime,
 			send: (alias, text, delegationObjectiveId, options) =>
 				this.sendOperatorMessageToBot(alias, text, { fromRoot: true, delegationObjectiveId, ...options }).then(
 					() => undefined,

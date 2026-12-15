@@ -155,7 +155,8 @@ it("waits for goal-owned or open-step-cited running tasks without holding unrela
 	expect(completion.ok).toBe(false);
 	if (!completion.ok) {
 		expect(completion.error).toContain("owned");
-		expect(completion.error).not.toContain("cited");
+		expect(completion.error).toContain("(owned)");
+		expect(completion.error).not.toContain("(owned, cited)");
 	}
 	expect(project(tasks.slice(2), undefined).runningToolTaskIds).toEqual([]);
 	expect(

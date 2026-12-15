@@ -52,7 +52,7 @@ function renderSkill(name, description, disableModelInvocation) {
 	const title = titleFromName(name);
 	const routedDescription =
 		description ??
-		`Front-load the capability and trigger contexts here. Use when working on ${title} tasks that need an evidence-gated Pi workflow.`;
+		`Describe the outcome and when to use ${title}.`;
 	const invocationLine = disableModelInvocation ? "\ndisable-model-invocation: true" : "";
 
 	return `---
@@ -64,22 +64,25 @@ description: ${JSON.stringify(routedDescription)}${invocationLine}
 
 ## How to use the skill
 
-State when this skill applies, choose its mode or Freedom Dial, and name any
-references or scripts that must be loaded before acting.
+Describe the outcome and when this guidance is useful. Name any references or
+scripts to use for the current task.
 
 ## North Star
 
-Define the observable outcome, ownership boundary, and human approval edges.
+Describe the observable outcome and the existing owner.
 
 ## Core Sections
 
-### 1. Establish the contract
+### Scope and routing
 
-Describe the smallest evidence-backed workflow and its required inputs.
+Describe the inputs and relevant workflow. Add concise literal triggers to
+frontmatter when automatic suggestions are appropriate. Add paths only for
+relevant working-tree files. Declare any external effects the workflow needs.
 
-### 2. Execute and verify
+### Work and evidence
 
-Describe the implementation loop, negative controls, and completion gate.
+Describe how to carry out the requested work and assess the result. Follow the
+current session's authority for actions, tests, external calls and delegation.
 
 ## Anti-Patterns
 

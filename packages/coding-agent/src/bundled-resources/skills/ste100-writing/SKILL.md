@@ -1,13 +1,14 @@
 ---
 name: ste100-writing
-description: "Controlled-language writing in the style of ASD-STE100 (Simplified Technical English) on a 1-10 strictness dial; the harness default is 9. Use when the owner asks for a plain, simple, clear or ASD-STE100 explanation, a rewrite for readability, or a stated strictness such as '80% STE'. Also the standing style for explanations, analyses, reviews and summaries."
+description: "Apply the configured or requested ASD-STE100-style strictness to explanations and rewrites while preserving exact technical meaning."
+triggers: ["ste100", "simplified technical english", "simplified technical writing"]
 ---
 
 # STE100 Writing
 
 ## How to use the skill
 
-Write owner-facing explanations, analyses, reviews and summaries in ASD-STE100 style at strictness 9 of 10 unless the owner names another level or turns the style off. Strictness is the owner's dial: "80% of the way" means 8, "plain English" means 5, "no STE" means off. The output is STE-style. It is not certified: the official specification and its dictionary are not bundled, so never claim compliance.
+Use the owner's stated level or the active `steStrictness` setting. A level of 0 turns this style off. The harness defaults to 9 when no setting is supplied. The output is STE-style and is not certified. The official specification and dictionary are not bundled.
 
 Freedom Dial: Low Freedom for exact technical content (code, commands, identifiers, paths, numbers, error text, quotes stay verbatim). High Freedom for wording.
 
@@ -47,9 +48,9 @@ The reader understands the text on the first read, at the strictness the owner s
 
 ### Procedure
 
-1. Settle the level: owner statement, else 9.
+1. Settle the level from the owner statement or active configuration. Honor level 0.
 2. Write the content first: facts, then order, then wording.
-3. Check the draft against the rules for that level. For a file, run `node <BASE>/scripts/ste-lint.mjs <file> --level <n>`; `<BASE>` is the skill base directory. The linter is a heuristic. It reports long sentences, likely passive voice, progressive forms, contractions and long noun clusters. A clean run does not prove style compliance. Fix flagged lines or keep them when the exact technical wording needs it.
+3. Check the draft against the rules for that level. When execution is permitted and useful, `node <BASE>/scripts/ste-lint.mjs <file> --level <n>` reports heuristic findings. A clean result does not prove compliance. Preserve technical precision.
 4. Keep terse status replies terse. This style applies to explanations, not to one-line acknowledgements.
 
 ## Anti-Patterns
@@ -70,7 +71,7 @@ The reader understands the text on the first read, at the strictness the owner s
 - Did I use the level the owner named, or 9?
 - Are every fact, caveat, number and technical name still present and exact?
 - Do sentence lengths, voice, tenses and noun clusters fit the rules for that level?
-- For a file, did I run `ste-lint.mjs` and either fix or justify each flagged line?
+- Did I report any optional lint check I ran and its limitations?
 - Did I avoid any claim of certification or compliance?
 
 ## Known Gaps

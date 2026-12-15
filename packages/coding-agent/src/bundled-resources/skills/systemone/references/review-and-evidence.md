@@ -32,4 +32,4 @@ An uncertain or unavailable result returns to the model that owns the work: gath
 
 ## Detect, verify, gate
 
-A bug judgment is a candidate: reproduce it deterministically with a negative control before fixing it at its authoritative owner. A negative judgment is not proof a bug is absent. Then review the updated source with the baseline before closing.
+A bug judgment is a candidate. Confirm it with available source evidence and an appropriate negative control, then fix it at its authoritative owner. Run a reproduction only when the owner has authorized that execution. A negative judgment does not prove a bug is absent. Review the changed source and report the evidence and remaining uncertainty.

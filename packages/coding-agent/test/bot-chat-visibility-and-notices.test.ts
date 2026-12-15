@@ -1214,7 +1214,7 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 		expect(startup).not.toHaveBeenCalled();
 	});
 
-	it("publishes due group messages and their queue markers once per daemon tick", () => {
+	it("leaves due group schedules for a matching root without publishing a daemon message", () => {
 		const { store } = createTempStore();
 		store.upsertBot({ agentId: "member" });
 		const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
@@ -1223,9 +1223,10 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 		for (const routineId of ["first", "second"]) {
 			store.upsertRoutine({
 				routineId,
-				target: { kind: "team", teamId: team.teamId },
+				target: { kind: "team", teamId: team.teamId, teamIncarnationId: team.incarnationId },
+				teamProjectCwd: process.cwd(),
 				prompt: routineId,
-				schedule: { kind: "once", at },
+				schedule: { kind: "interval", intervalMs: 60_000 },
 				nowMs,
 			});
 		}
@@ -1234,10 +1235,10 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 			if (file === store.getStoreFilePath()) commits++;
 			write(file, content, options);
 		};
-		expect(store.queueDueRoutinesForDaemon(at)).toBe(2);
 		expect(store.queueDueRoutinesForDaemon(at)).toBe(0);
-		expect(commits).toBe(1);
-		expect(store.listTeamMessages(team.teamId).map((m) => m.inboxSeq)).toEqual([1, 2]);
+		expect(store.queueDueRoutinesForDaemon(at)).toBe(0);
+		expect(commits).toBe(0);
+		expect(store.listTeamMessages(team.teamId)).toEqual([]);
 	});
 
 	it("preserves stored notices, keeps distinct parent-session runs for same runtime, and handles live worker errors", () => {

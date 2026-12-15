@@ -24,7 +24,10 @@ it("lists the actual direct route, including supervised profiles, leaders and un
 			plan: {},
 		}),
 	};
-	const host = new BotSessionHost({ sender: () => sender } as never, { links: {}, unrecorded: {} } as never);
+	const host = new BotSessionHost(
+		{ sender: () => sender, warn: vi.fn() } as never,
+		{ links: {}, unrecorded: {} } as never,
+	);
 	const sessionRoute = vi.spyOn(host, "runsAsSession");
 	const records: PersistentBotRecord[] = [
 		base,
@@ -40,6 +43,7 @@ it("lists the actual direct route, including supervised profiles, leaders and un
 	expect(sessionRoute).not.toHaveBeenCalled();
 	const list = () => records.map((bot) => botToolListEntry(bot, route(bot)));
 	const tool = createBotToolDefinition({
+		teams: { list: () => [], read: vi.fn() as never, create: vi.fn() as never, ask: vi.fn() as never },
 		create: vi.fn() as never,
 		ask: vi.fn(),
 		retire: vi.fn() as never,

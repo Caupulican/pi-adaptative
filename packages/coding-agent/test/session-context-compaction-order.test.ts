@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { messageSourceOf, sessionMessageEntryIdOf } from "../src/kernel/message-revision.ts";
-import { convertToLlm } from "../src/kernel/messages.ts";
+import { convertToLlm, getUserMessageText } from "../src/kernel/messages.ts";
 import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
 import { sessionContextItems, sessionContextMessageEntries } from "../src/kernel/session/session-context-builder.ts";
 import type { CompactionEntry, SessionEntry } from "../src/kernel/session/session-entries.ts";
@@ -128,8 +128,12 @@ it("excludes legacy continuation gaps from the rebuilt checkpoint but keeps owne
 	});
 	const build = (entry: SessionEntry) =>
 		sessionContextItems([message("owner"), gap("old"), cut("first", "owner"), entry, cut("second", "owner")]);
+	const userText = (entries: ReturnType<typeof build>) =>
+		convertToLlm(entries.map(({ message }) => message))
+			.map(getUserMessageText)
+			.join("\n");
 	const withoutOwner = build(gap("legacy"));
-	expect(JSON.stringify(convertToLlm(withoutOwner.map(({ message }) => message)))).not.toContain(legacy);
+	expect(userText(withoutOwner)).not.toContain(legacy);
 	const withOwner = build(gap("quote", "owner:one"));
-	expect(JSON.stringify(convertToLlm(withOwner.map(({ message }) => message)))).toContain(legacy);
+	expect(userText(withOwner)).toContain(legacy);
 });

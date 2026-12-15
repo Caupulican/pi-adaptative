@@ -59,8 +59,40 @@ import {
 	routineJournalHasRoom,
 	validRoutineLease,
 } from "./routine-occurrence-journal.ts";
+
 import { recordSessionPromptDue, withResult } from "./routine-result-writes.ts";
 import { admittedProgressFields, releasedRoutineClaim, withRoutineRunState } from "./routine-run-state.ts";
+
+/** Revalidate a team dispatch by id against the current definition and live claim. */
+export function assertTeamRoutineDispatch(
+	state: RoutineStoreState,
+	occurrence: RoutineOccurrence,
+	nowMs: number,
+): void {
+	const current = state.routines.get(occurrence.routineId);
+	const run = state.occurrences.get(occurrence.occurrenceId);
+	const target = occurrence.target;
+	if (
+		target.kind !== "team" ||
+		!target.teamIncarnationId ||
+		!current ||
+		(!current.enabled && run?.trigger.kind !== "manual") ||
+		current.revision !== occurrence.definition.revision ||
+		current.incarnationId !== occurrence.definition.incarnationId ||
+		current.target.kind !== "team" ||
+		current.target.teamId !== target.teamId ||
+		current.target.teamIncarnationId !== target.teamIncarnationId ||
+		current.teamProjectCwd !== occurrence.definition.teamProjectCwd ||
+		run?.phase !== "dispatching" ||
+		run.routineId !== occurrence.routineId ||
+		run.definition.revision !== occurrence.definition.revision ||
+		!run.claim ||
+		!occurrence.claim ||
+		run.claim.token !== occurrence.claim.token ||
+		run.claim.leaseUntil <= nowMs
+	)
+		throw new Error("The team schedule or its dispatch claim changed before delivery.");
+}
 
 export function latestDueTrigger(
 	routine: RoutineDefinitionView,
@@ -501,6 +533,11 @@ export function claimDueRoutineOccurrences(
 		if (input.parentSessionId && occurrence.parentOrigin.sessionId !== input.parentSessionId) continue;
 		const definition = state.routines.get(occurrence.routineId);
 		if (
+			occurrence.target.kind === "team" &&
+			input.teamScheduleRevisions?.get(occurrence.routineId) !== occurrence.definition.revision
+		)
+			continue;
+		if (
 			!definition ||
 			definition.incarnationId !== occurrence.definition.incarnationId ||
 			(!definition.enabled && occurrence.trigger.kind !== "manual")
@@ -558,6 +595,7 @@ export function claimDueRoutineOccurrences(
 		if (!stored.enabled || (input.routineId && input.routineId !== id)) continue;
 		if (eligible && !eligible.has(id)) continue;
 		if (input.namedBotRevisions && input.namedBotRevisions.get(id) !== stored.revision) continue;
+		if (stored.target.kind === "team" && input.teamScheduleRevisions?.get(id) !== stored.revision) continue;
 		// An ended routine starts nothing more; `retireEndedRoutines` removes it once its runs are delivered.
 		if (routineEnded(stored, input.nowMs)) continue;
 		if (stored.target.kind === "session" && stored.target.parentSessionId !== input.parentSessionId) continue;

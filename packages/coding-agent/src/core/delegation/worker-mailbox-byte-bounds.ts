@@ -57,7 +57,7 @@ const MAX_ENCODED_MANDATORY_MESSAGE_BYTES =
 		JSON.stringify({
 			messageId: `worker-message-${"f".repeat(64)}`,
 			kind: "follow_up",
-			env: { v: 1, k: "follow_up" },
+			env: { v: 2, k: "follow_up" },
 			content: `c${"\0".repeat(INLINE_WORKER_TASK_CHARS - 1)}`,
 			senderAgentId: `s${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,
 			threadId: `t${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,

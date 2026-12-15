@@ -375,6 +375,27 @@ export class WorkerLaneIsolation {
 		return "unplaced" in source ? source : (entry) => relocatedInto(source.checkout, source.laneRoot, entry);
 	}
 
+	/** A goal's authority needs the current registration, never the cached placement of a retired lane. */
+	goalLaneOf(
+		directory: string,
+		sessionCwd: string,
+	): ((entry: string) => string) | { readonly unplaced: string } | undefined {
+		const engine = this.deps.engineDeps(directory);
+		const laneRoot = engine && laneWorktreeOf(engine, directory);
+		if (!engine || !laneRoot)
+			return placedWithin(sessionCwd, directory)
+				? undefined
+				: { unplaced: "the worker's goal checkout is not a registered lane" };
+		const source = readLaneSource(laneRoot, sessionCwd);
+		if ("unplaced" in source) return source;
+		const move = placedWithin(laneRoot, sessionCwd)
+			? (entry: string) => entry
+			: (entry: string) => relocatedInto(source.checkout, source.laneRoot, entry);
+		return placedWithin(source.laneRoot, move(sessionCwd))
+			? move
+			: { unplaced: "the goal's project is not the lane's registered source checkout" };
+	}
+
 	/** Whether `directory` lies in the area lane worktrees are created in (a cheap check, no git). */
 	isLaneDirectory(directory: string): boolean {
 		return this.laneEngine(directory) !== undefined;

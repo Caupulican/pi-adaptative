@@ -1,6 +1,6 @@
 # Page Archetypes and View States
 
-Pick one structural archetype before writing HTML or CSS. Mixing marketing hero fluff into an interactive tool, or interactive chrome into a static report, breaks orientation.
+Use these archetypes as starting points. Adapt structure and states to the task and the project's existing design system.
 
 ## 1. `landing` (Explanation and One Decision)
 
@@ -13,7 +13,7 @@ Pick one structural archetype before writing HTML or CSS. Mixing marketing hero 
 
 - **Job:** Let the user accomplish tasks with low latency, predictable spatial memory, and immediate feedback.
 - **Reserved geometry:** Fix sidebar, status bar, gutter, and numeric column widths (`.num` with `font-variant-numeric: tabular-nums`) so rows never jump during live updates or filtering.
-- **Mandatory `[data-state]` contract:** Declare all 5 view states explicitly on asynchronous containers:
+- **View states:** Account for the states relevant to each asynchronous container.
   - `idle`: clear starting hint and primary action.
   - `loading`: structural `.skeleton` matching ready-state row height (not a generic centered spinner if loading `> 1s`).
   - `empty`: explain why empty (zero items vs active filter mismatch) and offer a reset or creation action.

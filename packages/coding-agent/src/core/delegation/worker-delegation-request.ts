@@ -276,6 +276,8 @@ export function parseWorkerParallelWorkIntent(value: unknown) {
 
 /** A profile is an optional preset; authority is compiled and persisted by the host. */
 export interface WorkerDelegationRequest {
+	/** Host-only first group-peer message, retained with the durable dispatch. */
+	initialPeer?: import("../orchestration/contracts.ts").OrchestrationDispatchRequest["initialPeer"];
 	/** Host-only objective decision that submitted this task. */
 	readonly objectiveRouteOrigin?: ObjectiveRouteOrigin;
 	/** Host-only link to the durable command that reserved this successor. */

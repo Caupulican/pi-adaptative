@@ -48,13 +48,13 @@ map/
 
 Do not create `processes/` or `effects/` empty. Three verified noun clusters beat seven imagined shelves.
 
-## Audit pipeline (human-gated slices)
+## Audit pipeline
 
-Stop after each slice. A person or a cold walk reads the output before the next slice starts.
+Work in slices and check each output against its source. Apply human review where the owner or the work requires it.
 
 ### 0 — Inventory, do not write cards
 
-List the tree. Classify each area: catalog / contract / factory / product / dead (Restructure mode). Infer nouns (types, durable files, note kinds) and verbs (movements that repeat). Mark universe. Present the proposed tree and cluster list. Get approval.
+List the tree. Classify each area: catalog / contract / factory / product / dead (Restructure mode). Infer nouns (types, durable files, note kinds) and verbs (movements that repeat). Mark universe. Prepare a tree and cluster list, then proceed within the owner's authorized scope.
 
 ### 1 — Catalog
 

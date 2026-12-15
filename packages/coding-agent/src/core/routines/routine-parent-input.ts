@@ -423,6 +423,8 @@ export function routineIntakeNotice(
 	let content: string;
 	if (outcome.kind === "created" && outcome.wakeSession)
 		content = `Scheduled (same session): ${outcome.cadence} - ${JSON.stringify(record.prompt)}\nRoutine ${outcome.routineId} wakes the model while this session is open, with its current permissions and spending limits. The owner can change, pause or cancel it.${defaults}`;
+	else if (outcome.kind === "created" && outcome.recipient)
+		content = `Scheduled${outcome.recipient === "unknown" ? "" : ` (${outcome.recipient} ${outcome.recipientId})`}: ${outcome.cadence} - ${JSON.stringify(record.prompt)}\nRoutine ${outcome.routineId} was created from the owner's request. Its current status may have changed; inspect it before relying on it.${defaults}`;
 	else if (outcome.kind === "created")
 		content = `Scheduled (read-only): ${outcome.cadence} - ${JSON.stringify(record.prompt)}\nRoutine ${outcome.routineId} was created from the owner's own words. Its worker cannot edit existing files, create files outside its scratch area or use the network. The owner can ask to change, widen or cancel it.${defaults}`;
 	else if (outcome.kind === "refused")

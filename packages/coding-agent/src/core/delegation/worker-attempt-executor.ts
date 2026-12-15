@@ -42,8 +42,9 @@ import type {
 	WorkerTranscriptMessage,
 } from "./worker-conversation-store.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
-import { readWorkerFollowUp } from "./worker-follow-up-read.ts";
+import { parentContinuationWords, readWorkerFollowUp } from "./worker-follow-up-read.ts";
 import { createWorkerHostTools, WORKER_HOST_TOOL_NAMES } from "./worker-host-tools.ts";
+import { type InitialPeerPromptInput, initialPeerPrompt } from "./worker-initial-peer-prompt.ts";
 import { appendWorkerKnowledgeContext } from "./worker-knowledge-context.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { type NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
@@ -151,6 +152,7 @@ export interface WorkerResponseObservation {
 export interface WorkerAttemptExecutorOptions {
 	assertTaskFitness?(instructions: string, signal: AbortSignal): Promise<void>;
 	controlMessageId?: string;
+	initialPeer?: InitialPeerPromptInput;
 	request: WorkerRequest;
 	grant: ExecutionGrant;
 	executionPlan: WorkerExecutionPlan;
@@ -271,23 +273,14 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		signal: AbortSignal,
 	): Promise<void> => {
 		if (messages.length === 0 || !options.assertTaskFitness) return;
-		const continuations = messages.flatMap((message) => {
-			if (workerControlOf(message.message)?.k === "host_event") return [];
-			if (message.messageId === options.controlMessageId) {
-				if (message.instructions !== options.request.instructions)
-					throw new WorkerCompletionProtocolError(
-						"Worker dispatch control content conflicts with its admitted instructions.",
-					);
-				return [];
-			}
-			return [message.instructions];
-		});
+		const continuations = parentContinuationWords(messages, options.controlMessageId, options.request.instructions);
 		if (continuations.length === 0) return;
 		await options.assertTaskFitness(
 			`${options.request.instructions}\nParent continuation:\n${continuations.join("\n")}`,
 			signal,
 		);
 	};
+	const peerPrompt = initialPeerPrompt(options.initialPeer, options.controlMessageId, options.request.instructions);
 	const physicalSettlements = new Set<Promise<void>>();
 	const timers = options.timers ?? SYSTEM_TIMER_SOURCE;
 	const accountingTimers = timers.port("worker-accounting");
@@ -883,9 +876,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							(taskContext) =>
 								options.conversation.ensureAttemptUserPrompt(
 									options.durableHandle.attemptId,
-									userPrompt,
-									input.userPromptBody,
-									taskContext,
+									peerPrompt?.text ?? userPrompt,
+									peerPrompt ? peerPrompt.body : input.userPromptBody,
+									peerPrompt ? peerPrompt.context(taskContext) : taskContext,
+									peerPrompt?.control,
 								),
 						);
 						let history: Message[] = [];
@@ -1284,6 +1278,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 													options.agentId,
 													options.conversation,
 													includeFollowUp,
+													options.durableHandle.objectiveId,
 												);
 												await checkParentMessages(messages, signal);
 												signal.throwIfAborted();
@@ -1304,6 +1299,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 														options.agentId,
 														options.conversation,
 														true,
+														options.durableHandle.objectiveId,
 													),
 												check: (messages) => checkParentMessages(messages, signal),
 												admit: admitMailboxMessages,

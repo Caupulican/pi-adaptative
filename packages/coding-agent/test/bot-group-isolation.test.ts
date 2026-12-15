@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { readGroupActivityBefore } from "../src/core/delegation/bot-group-room.ts";
+import { captureGroupRoomContext } from "../src/core/delegation/bot-group-room.ts";
 import { BotGroupWorkerIsolation } from "../src/core/delegation/bot-group-worker-isolation.ts";
-import { createBotMessageDirectory } from "../src/core/delegation/bot-message-directory.ts";
+import { createBotMessageBroker, createBotMessageDirectory } from "../src/core/delegation/bot-message-directory.ts";
 import { assertBotId } from "../src/core/delegation/bot-runtime-bindings.ts";
 import { isolatedGroupBotRuntimeId } from "../src/core/delegation/bot-runtime-id.ts";
 import { sessionRootAddress } from "../src/core/delegation/session-root-mailbox.ts";
@@ -9,7 +9,7 @@ import { sessionRootAddress } from "../src/core/delegation/session-root-mailbox.
 const aliceRuntime = `group-v2-${"a".repeat(32)}`;
 const bobRuntime = `group-v2-${"b".repeat(32)}`;
 
-function directory(group: boolean) {
+function directory(group: boolean, bobActive = true) {
 	const team = { teamId: "room", name: "Room", incarnationId: "one", memberAgentIds: ["alice", "bob"] };
 	const bots = ["alice", "bob", "carol"].map((agentId) => ({ agentId, displayName: agentId }));
 	const sender = group ? aliceRuntime : "direct-alice";
@@ -20,6 +20,7 @@ function directory(group: boolean) {
 		listTeams: () => [team],
 		getBot: (id: string) => bots.find((bot) => bot.agentId === id),
 		listBots: () => bots,
+		appendScopedTeamMessage: vi.fn(),
 	};
 	const contexts = new Map([
 		[aliceRuntime, { agentId: "alice", teamId: "room", teamIncarnationId: "one" }],
@@ -39,15 +40,28 @@ function directory(group: boolean) {
 		botSessions: { runsAsSession: () => true, stateOf: () => "running" },
 		listWorkerAgents: () => [
 			{ agentId: sender, attemptId: "attempt", dispatch: "running", status: "registered" },
-			{ agentId: bobRuntime, dispatch: "running", status: "registered", activity: "active" },
+			...(bobActive ? [{ agentId: bobRuntime, dispatch: "running", status: "registered", activity: "active" }] : []),
 		],
+		startGroupPeer: vi.fn(
+			async (
+				_alias: string,
+				_team: string,
+				_incarnation: string,
+				_message: string,
+				_peer: unknown,
+				assertCurrent: () => void,
+			) => {
+				assertCurrent();
+				return { started: true, steering: false, messageId: "message-1" };
+			},
+		),
 	};
-	return { directory: createBotMessageDirectory(host as never, sender, "attempt"), team };
+	return { directory: createBotMessageDirectory(host as never, sender, "attempt"), team, host, store };
 }
 
 describe("bot group isolation", () => {
 	it("refreshes only activity before the current message in the same room incarnation", () => {
-		const team = { teamId: "room", incarnationId: "one" };
+		const team = { teamId: "room", incarnationId: "one", memberAgentIds: [] };
 		const message = (messageId: string, incarnation: string, timestamp: number) => ({
 			messageId,
 			teamIncarnationId: incarnation,
@@ -55,19 +69,15 @@ describe("bot group isolation", () => {
 			text: messageId,
 			timestamp,
 		});
-		const store = {
-			listTeamMessages: () => [
-				message("old", "old", 1),
-				message("prior", "one", 2),
-				message("anchor", "one", 3),
-				message("later", "one", 4),
-			],
-		};
-		expect(readGroupActivityBefore(store as never, team as never, "anchor").join("\n")).toContain("prior");
-		expect(readGroupActivityBefore(store as never, team as never, "anchor").join("\n")).not.toMatch(
-			/old|anchor|later/,
-		);
-		expect(() => readGroupActivityBefore(store as never, team as never, "missing")).toThrow(/no longer/);
+		const messages = [
+			message("old", "old", 1),
+			message("prior", "one", 2),
+			message("anchor", "one", 3),
+			message("later", "one", 4),
+		];
+		const snapshot = captureGroupRoomContext(team as never, messages as never, undefined, 2);
+		expect(snapshot).toContain("prior");
+		expect(snapshot).not.toMatch(/old|anchor|later/);
 	});
 
 	it("reserves isolated runtime identities from bot names and scopes keyed identities", () => {
@@ -121,5 +131,68 @@ describe("bot group isolation", () => {
 		team.incarnationId = "one";
 		team.memberAgentIds = ["bob"];
 		expect(() => group.list()).toThrow(/membership was removed/);
+	});
+
+	it("admits an inactive group peer with the original sender, thread, reply bit and replay key", async () => {
+		const { directory: group, host, store } = directory(true, false);
+		const broker = createBotMessageBroker(group, {
+			senderAgentId: aliceRuntime,
+			idempotencyKey: () => "stable-invocation",
+			control: {
+				senderTurn: () => undefined,
+				senderTurnOrigin: () => undefined,
+				senderReceiptOrigin: () => ({ sessionId: "root", leafId: "leaf" }),
+			} as never,
+		});
+		expect(group.resolve("bob")).toEqual({ kind: "group-inactive", agentId: "bob" });
+		expect(group.list().peers).toMatchObject([{ agentId: "bob", available: true }]);
+		expect(await broker.send("bob", "check queue", true, "call")).toMatchObject({ messageId: "message-1" });
+		expect(host.startGroupPeer).toHaveBeenCalledWith(
+			"bob",
+			"room",
+			"one",
+			"check queue",
+			expect.objectContaining({
+				senderAgentId: aliceRuntime,
+				threadId: "team:room:one",
+				expectReply: true,
+				replayKey: "stable-invocation",
+			}),
+			expect.any(Function),
+		);
+		expect(store.appendScopedTeamMessage).toHaveBeenCalledOnce();
+	});
+
+	it("classifies messages to an active group peer as peer evidence", async () => {
+		const { directory: group } = directory(true);
+		const messageWorkerPeer = vi.fn(() => ({ started: true, steering: false, messageId: "active-message" }));
+		const broker = createBotMessageBroker(group, {
+			senderAgentId: aliceRuntime,
+			idempotencyKey: () => "stable-invocation",
+			control: { messageWorkerPeer, senderTurn: () => undefined } as never,
+		});
+		await broker.send("bob", "check queue", true, "call");
+		expect(messageWorkerPeer).toHaveBeenCalledWith(
+			bobRuntime,
+			"check queue",
+			expect.objectContaining({
+				senderAgentId: aliceRuntime,
+				threadId: "team:room:one",
+				expectReply: true,
+				idempotencyKey: "stable-invocation",
+				externalEvidence: true,
+			}),
+		);
+	});
+
+	it("does not mail a goal's work to a separately hosted bot session", async () => {
+		const { directory: direct, team } = directory(false);
+		team.memberAgentIds = [];
+		const broker = createBotMessageBroker(direct, {
+			senderAgentId: "direct-alice",
+			idempotencyKey: () => "invocation",
+			control: { senderTurn: () => ({ objectiveId: "delegation-one" }) } as never,
+		});
+		await expect(broker.send("carol", "work", false, "call")).rejects.toThrow(/authority ceiling/);
 	});
 });

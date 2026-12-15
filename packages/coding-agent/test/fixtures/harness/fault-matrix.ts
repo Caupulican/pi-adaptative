@@ -651,7 +651,7 @@ const rows: readonly FaultMatrixRow[] = [
 		phase: "background-and-stall aux",
 		fault: "the workerDeadline wake of a goal waiting on a bound worker fires",
 		witness:
-			"advancing goal-continuation by DEFAULT_GOAL_WORKER_WAIT_MS fires the wake once; its pass runs on worker_wait_timeout, and its one turn spends the owner's budget, leaving the goal budget_limited with nothing armed and no warning",
+			"advancing goal-continuation by DEFAULT_GOAL_WORKER_WAIT_MS fires the wake once; the pass joins the running attempt for a bounded recheck without submitting a paid root turn",
 		control:
 			"the idle root waits on the bound worker until boundAt plus the maximum wait, and its only goal-continuation alarm is that deadline",
 		estSeconds: 1,

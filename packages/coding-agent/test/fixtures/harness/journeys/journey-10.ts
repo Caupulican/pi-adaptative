@@ -622,8 +622,18 @@ async function runJourney10Body(world: HarnessWorld): Promise<void> {
 		expect(observedPhases.length, "progress frames streamed over jobs/1").toBeGreaterThanOrEqual(1);
 		expect(directPlacerRecord?.state).toBe("terminal");
 		expect(directPlacerRecord?.outcome).toMatchObject({ status: "succeeded", summary: directSummary });
-		const directUsage = directPlacerRecord?.outcome?.usage;
+		const billedDirect = await waitForPlacerJob(
+			trace,
+			"J10 leg 2: direct job's final usage is applied",
+			agentDirHub,
+			(record) =>
+				record.jobId === directPlacerRecord?.jobId &&
+				(record.outcome?.usage !== undefined ||
+					(record.finalInvoice !== undefined && record.invoiceAppliedAt !== undefined)),
+		);
+		const directUsage = billedDirect.outcome?.usage ?? billedDirect.finalInvoice;
 		expect(directUsage?.totalTokens, "the executor reports the placed job's usage").toBeGreaterThan(0);
+		expect(directUsage).toMatchObject({ costUsd: 0, meteredCostUsd: 0 });
 		expect(
 			usageReceiptsOnHub().slice(hubReceiptsBeforeJob),
 			"the placing session charges the placed job's reported usage once",

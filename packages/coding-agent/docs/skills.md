@@ -102,9 +102,27 @@ Skills may carry optional resource profile blocks:
 
 These blocks are JSON config, not instructions. Pi parses only matching profile blocks and strips them from every vault activation.
 
+## Bundled workflows
+
+Pi includes 28 skills. Descriptions explain what each skill does. For automatic suggestions, bundled skills use positive phrases in a `triggers` array. Pi keeps one such workflow suggestion in the conversation. A new suggestion replaces the previous header. A turn with no match clears that suggestion. Neither operation unloads bodies you selected. Asking for a diagram, HTML explainer, video or a first bot team takes priority over incidental subject words. An ordinary request to add tests does not select TDD. Explicit search and exact-name loading remain available.
+
+The phrases are short literal word sequences. Use up to 16 phrases, each with 2–80 characters and at most eight words. A short English or Portuguese negation can suppress a match. Long qualifications and unfamiliar wording can still be missed. An empty array disables automatic phrase and semantic matches. A malformed list produces a warning and is treated as empty. Omitting the field keeps the original discovery behavior for unconfigured skills, including the shared three-header turn limit.
+
+A header is a suggestion. Loading its body makes the guide active. A new workflow clears previous unpinned model-selected workflows outside the requested batch. When space runs short, Pi evicts unpinned model choices first, then unpinned user choices, then pins, oldest first within each group. User pins have the highest priority. A failed load leaves the previous set in place. Pi checks the file’s current name, description, invocation rules, effects and triggers against the catalog before returning the body. Changed metadata requires a refresh. Use unload for a temporary change of focus. Exclude a persistent conflict by name and reason for the session.
+
+| Earlier skill | Current owner |
+| --- | --- |
+| `critical-thinking-with-agents` | `fan-out-and-review` covers briefing, evidence and review |
+| `polish-loop` | `long-run-discipline` covers bounded improvement rounds |
+| `write-discoverable-code`, `delete-comment` | `design-before-code` covers naming, ownership and comments |
+| `skill-architect`, `verification-skill` | `skill-creator` covers routing, authoring and verification guides |
+| `pi-harness-learning` | `harness-self-adaptation` covers observed friction and approved learning |
+
+Update old explicit skill names in local prompts or resource profiles. The `/delete-comment` prompt remains available. For a guided, persistent AI team, ask Pi to [design your first team](bots-and-groups.md#design-your-first-team).
+
 ## Skill Commands
 
-Ask Pi to “have one worker audit and fix the comments in this directory.” The root can give one worker the whole scope. The worker uses `delete-comment` to classify comments, repair confirmed workarounds, update ADRs and tighten the lint rule. Its report includes the issue text for each confirmed workaround. The root handles any authorized filing in the external tracker. The skill also works directly through `/delete-comment <path>` or `/skill:delete-comment <path>`.
+Ask Pi to “review the comments in this directory” or use `/delete-comment <path>`. Both can use the comment guidance in `design-before-code`. The worker can correct stale descriptions and preserve required notices without starting an issue-filing workflow.
 
 Skills register as `/skill:name` commands:
 

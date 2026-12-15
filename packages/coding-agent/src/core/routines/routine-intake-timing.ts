@@ -365,10 +365,10 @@ function compileIn(reading: Reading): CompiledIntakeTiming | IntakeTimingRefusal
 	const constructs = parseTokens(tokens, language).filter(
 		(construct) => !github?.named.subarray(construct.start, construct.end).includes(1),
 	);
-	// Overlapping owner excerpts may include work words; a table that cannot read the cadence is not a competing reading.
 	if (
 		timing.kind === "interval" &&
-		!constructs.some((construct) => construct.type === "interval" || construct.type === "weekly")
+		(!constructs.some((construct) => construct.type === "interval" || construct.type === "weekly") ||
+			(timing.window && !constructs.some((construct) => construct.type === "window")))
 	)
 		return { unread: [tokens[span.first]!] };
 	const instruction = excerptSpan(tokens, context.instruction);

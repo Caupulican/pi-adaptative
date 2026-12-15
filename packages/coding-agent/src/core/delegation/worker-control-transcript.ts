@@ -1,10 +1,12 @@
 /** Host-written control messages in a logical worker's durable transcript: the append-or-reconcile of one control message, and the model-facing projection of a mailbox message. */
 
+import { isDeepStrictEqual } from "node:util";
 import type { UserMessage } from "@caupulican/pi-ai";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import { stampWorkerControl } from "../../kernel/worker-control-stamp.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
 import type { SpecialistContextClaim } from "../orchestration/specialist-context-ownership.ts";
+import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import {
 	type WorkerAgentActivity,
 	type WorkerAgentMessage,
@@ -13,11 +15,13 @@ import {
 } from "./worker-agent-control.ts";
 import { agentConversation, type WorkerConversationStore } from "./worker-conversation-store.ts";
 import { workerHostEventMessage } from "./worker-host-event-transport.ts";
+import type { WorkerControlTranscriptExpectation } from "./worker-transcript-projection.ts";
 
 export type MandatoryTranscriptControlInput = {
 	idempotencyKey: string;
 	content: string;
 	senderAgentId: string;
+	externalEvidence?: true;
 	threadId?: string;
 	replyToMessageId?: string;
 	task: WorkerAgentTaskMetadata;
@@ -34,6 +38,7 @@ interface WorkerControlTranscriptPort {
 	readonly options: WorkerControlTranscriptOptions;
 	readonly conversations: WorkerConversationStore;
 	readonly activityForAgent: (agent: AgentBindingContract) => WorkerAgentActivity;
+	readonly getControlAttempt: (agentId: string, messageId: string) => AttemptRuntimeState | undefined;
 }
 
 export function mailboxMessage(message: WorkerAgentMessage): UserMessage {
@@ -59,9 +64,54 @@ export function mailboxMessage(message: WorkerAgentMessage): UserMessage {
 		...(message.threadId ? { th: message.threadId } : {}),
 		...(message.replyToMessageId ? { to: message.replyToMessageId } : {}),
 		...(message.expectReply ? { reply: true as const } : {}),
+		...(message.externalEvidence ? { externalEvidence: true as const } : {}),
 		body: { from: header.length, to: header.length + message.content.length },
 	});
 	return projected;
+}
+
+/** Bind the projected control to the durable first-peer dispatch, if this message started one. */
+export function workerControlTranscriptExpectation(
+	message: WorkerAgentMessage,
+	projected: UserMessage,
+	attempt: AttemptRuntimeState | undefined,
+	parentSessionId: string,
+): WorkerControlTranscriptExpectation {
+	if (typeof projected.content !== "string") throw new Error("Worker control transcript projection is not textual.");
+	const base = {
+		messageId: message.messageId,
+		content: projected.content,
+		...(message.externalEvidence ? { externalEvidence: true as const } : {}),
+	};
+	const peer = attempt?.dispatch.initialPeer;
+	if (!peer) {
+		// A first-peer mailbox entry has no independent task intent. Its dispatch is the only authority to deliver it.
+		if (message.externalEvidence && message.task === undefined)
+			throw new Error("First peer mailbox dispatch is unavailable.");
+		return base;
+	}
+	if (
+		attempt.dispatch.controlMessageId !== message.messageId ||
+		workerAgentMessageId(parentSessionId, peer.replayKey) !== message.messageId ||
+		attempt.dispatch.instructions !== message.content ||
+		message.externalEvidence !== true ||
+		peer.senderAgentId !== message.senderAgentId ||
+		peer.threadId !== message.threadId ||
+		peer.expectReply !== (message.expectReply === true) ||
+		message.replyToMessageId !== undefined ||
+		message.task !== undefined ||
+		!isDeepStrictEqual(attempt.dispatch.receiptOrigin, message.receiptOrigin) ||
+		!isDeepStrictEqual(attempt.dispatch.turnOrigin, message.turnOrigin)
+	)
+		throw new Error("First peer mailbox identity conflicts with its durable dispatch.");
+	return {
+		...base,
+		body: attempt.dispatch.instructions,
+		from: peer.senderAgentId,
+		th: peer.threadId,
+		...(peer.expectReply ? { reply: true as const } : {}),
+		attemptId: attempt.attemptId,
+	};
 }
 
 /** Writes host-written control messages into a worker's transcript; the coordinator supplies the claim and admission. */
@@ -70,6 +120,15 @@ export class WorkerControlTranscript {
 
 	constructor(port: WorkerControlTranscriptPort) {
 		this.port = port;
+	}
+
+	expectation(agentId: string, message: WorkerAgentMessage, projected = mailboxMessage(message)) {
+		return workerControlTranscriptExpectation(
+			message,
+			projected,
+			this.port.getControlAttempt(agentId, message.messageId),
+			this.port.options.parentSessionId,
+		);
 	}
 
 	open(target: AgentBindingContract, access: "inspect" | "write") {
@@ -101,6 +160,7 @@ export class WorkerControlTranscript {
 				messageId,
 				kind: "follow_up",
 				content: input.content,
+				...(input.externalEvidence ? { externalEvidence: true as const } : {}),
 				senderAgentId: input.senderAgentId,
 				...(input.threadId ? { threadId: input.threadId } : {}),
 				...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
@@ -124,15 +184,11 @@ export class WorkerControlTranscript {
 			return { messageId, delivered: false };
 		}
 		const projected = mailboxMessage(message);
-		const conversation = this.open(target, appendIfMissing ? "write" : "inspect");
-		if (typeof projected.content !== "string") {
-			throw new Error("Worker control transcript projection is not textual.");
-		}
-		const reconciliation = conversation.reconcileWorkerControlMessage(
-			{ messageId, content: projected.content },
-			projected,
-			appendIfMissing,
-		);
+		const expectation = this.expectation(target.agentId, message, projected);
+		const mayAppend = appendIfMissing && expectation.attemptId === undefined;
+		const conversation = this.open(target, mayAppend ? "write" : "inspect");
+		// A first-peer turn owns one task row. Only its attempt executor may write that row.
+		const reconciliation = conversation.reconcileWorkerControlMessage(expectation, projected, mayAppend);
 		return { messageId, delivered: reconciliation.delivered };
 	}
 }

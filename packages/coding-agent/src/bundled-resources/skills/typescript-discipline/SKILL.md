@@ -1,67 +1,44 @@
 ---
 name: typescript-discipline
-description: "TypeScript type rules: discriminated unions instead of optional-field bags, branded ids, unknown instead of any, parse external data once at the boundary, no casts that lie to the compiler, exhaustive switches with a never check, derive types from schemas. Use when reading, writing or reviewing .ts or .tsx files, designing a type or function signature, removing any or as casts, or fixing a type error."
+description: "Model and validate TypeScript data with clear types and boundary parsing. Use when a task involves TypeScript types, unsafe assertions, external data, or type errors."
+triggers: ["typescript types", "fix type errors", "typescript type errors", "type narrowing", "discriminated union", "erros de tipo em typescript"]
 ---
 
 # TypeScript Discipline
 
 ## How to use the skill
 
-Load this skill when you edit TypeScript. The repository's own TypeScript rules come first. Read its config and contributor rules before you apply anything here.
-
-Freedom Dial: Low Freedom for the rules. High Freedom for naming.
+Follow the project's compiler settings and existing type conventions. Strengthen types where doing so protects an invariant needed by the task.
 
 ## North Star
 
-Use the type checker to remove impossible states, mixed-up values and unhandled variants at compile time.
+Make valid states clear and check untrusted values before they become trusted domain data.
 
 ## Core Sections
 
-### Model the states
-
-1. Model variants as a union with a literal `kind` field. Do not use a bag of optional fields.
-2. If you can write a comment that says when a field combination is valid, the type is too loose. Split it.
-3. Build the type from the values you want. A non-empty list is `[T, ...T[]]`. A range is a start and a length.
-4. Keep the plain type while every operation on it is total. Strengthen a type only where a cast, a non-null assertion or a "cannot happen" throw appears.
-
-### Brand and parse
-
-1. Brand values that share a primitive but mean different things, such as user ids and order ids. Validate once when you create the value.
-2. External data is `unknown` until a parse function turns it into a named type. Parse at the boundary. Use the repository's schema library when it has one.
-3. Derive a type from the authoritative schema. Use `Pick`, `Omit`, `Parameters`, `ReturnType` and `typeof` before you declare a new interface.
-
-### Do not lie to the compiler
-
-1. Do not use `any`. Use `unknown` and narrow.
-2. Do not use `as` to force a type. Cast only after validation. Use `satisfies` to check a value without widening it.
-3. Prefer narrowing in this order: discriminant switch, `in`, `typeof` or `instanceof`, a user-defined guard, then a cast.
-4. A type guard must verify its claim. A guard that always returns true is worse than a cast.
-
-### Be exhaustive
-
-1. End every switch over a union with `const _exhaustive: never = value;` so a new variant fails the build.
-2. Pass an object when a function has several arguments of one type.
-3. Use the logger of the repository. Do not leave `console.log` in shipped code.
+- Use discriminated unions when variants have different required fields. Represent shared fields once.
+- Parse external values from `unknown` with the existing schema or validation owner. A type assertion does not validate runtime data.
+- Prefer inference and types derived from authoritative schemas or APIs. Add named types when they clarify a contract.
+- Narrow values before use. Justify assertions and ensure user-defined guards check what they claim.
+- Use branded identifiers when confusing values would cause a real error and the surrounding code can preserve the distinction.
+- Handle variants exhaustively where future additions need compiler enforcement. Use the project's logger and conventions.
 
 ## Anti-Patterns
 
-- `{ done: boolean; doneAt?: Date }` that allows `done: true` with no date.
-- `JSON.parse(text) as Config`.
-- A catch block that types the error as `any`.
-- A hand-written guard that repeats a schema.
+- Treating `JSON.parse` as validated data through a cast.
+- A type guard that always returns true.
+- Adding brands or abstractions that do not protect a meaningful boundary.
 
 ## Examples
 
-- Replace `{ loading: boolean; data?: T; error?: Error }` with `{ kind: "loading" } | { kind: "ready"; data: T } | { kind: "failed"; error: Error }`.
-- Replace `function send(from: string, to: string)` with branded `UserId` values.
+A request result can use `loading`, `ready`, and `failed` variants so the ready case carries its data without an optional-field guess.
 
 ## Self-Check
 
-- Does the diff add `any`, `as` or `!`? If yes, why can the compiler not prove the fact?
-- Does every switch over a union end in a `never` check?
-- Is each external value parsed once?
+- Are external values checked before use?
+- Do types capture the states and distinctions this change relies on?
+- Are assertions and exhaustive checks justified by the contract?
 
 ## Known Gaps
 
-- The skill does not cover runtime performance of types.
-- The rules assume a strict compiler configuration.
+Types do not replace runtime validation or prove behavior. Compiler strictness varies by project.

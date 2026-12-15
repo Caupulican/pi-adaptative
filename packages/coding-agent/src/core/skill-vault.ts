@@ -41,6 +41,7 @@ import {
 	MAX_SKILL_FRONTMATTER_BYTES,
 	type Skill,
 	type SkillFrontmatter,
+	skillFrontmatterMatches,
 } from "./skills.ts";
 import { BoundedReadError, readBoundedTextFileSync, sameFileVersion } from "./util/bounded-file.ts";
 
@@ -177,7 +178,7 @@ function skillContent(skill: Skill, { body, bodyBytes, file }: Extract<SkillBody
 		`BASE ${skill.baseDir}`,
 		// One short precedence line per loaded body; the full conflict rule lives once in the skill
 		// tool description (tools/skill.ts).
-		`${OWNER_PRECEDENCE_POLICY.replace(/\.$/, "")}: on conflict, skill exclude (exact name, reason).`,
+		`${OWNER_PRECEDENCE_POLICY} Apply only to the current task. Unload stale guidance. Exclude persistent conflicts.`,
 		body,
 	].join("\n");
 	return { skill, bodyBytes, file, promptSection: Object.freeze({ name: skill.name, section }) };
@@ -229,20 +230,21 @@ function closeSkillNameSuggestions(queryName: string, eligibleNames: readonly st
 	return scored.slice(0, 3).map((item) => item.name);
 }
 
-/** Per-skill use is unobservable host-side (every loaded body rides every request), so eviction is honest FIFO by loadedAtMs: oldest unpinned first, oldest pinned only once no unpinned slot remains. */
+/** Prefer unpinned model selections, then unpinned owner selections, before pinned slots. */
 function evictionVictimName(
 	slots: ReadonlyMap<string, SkillSlotState>,
 	excludedNames?: ReadonlySet<string>,
 ): string | undefined {
-	let victim: { name: string; pinned: boolean; loadedAtMs: number } | undefined;
+	let victim: { name: string; priority: number; loadedAtMs: number } | undefined;
 	for (const [name, slot] of slots) {
 		if (excludedNames?.has(name)) continue;
+		const priority = (slot.pinned ? 2 : 0) + (slot.requester === "user" ? 1 : 0);
 		if (
 			victim === undefined ||
-			(victim.pinned && !slot.pinned) ||
-			(victim.pinned === slot.pinned && slot.loadedAtMs < victim.loadedAtMs)
+			priority < victim.priority ||
+			(priority === victim.priority && slot.loadedAtMs < victim.loadedAtMs)
 		) {
-			victim = { name, pinned: slot.pinned, loadedAtMs: slot.loadedAtMs };
+			victim = { name, priority, loadedAtMs: slot.loadedAtMs };
 		}
 	}
 	return victim?.name;
@@ -746,9 +748,30 @@ export class SkillVaultController {
 			}
 		}
 		const next = new Map(this.slots);
-		for (const [name, slot] of prepared) next.set(name, slot);
 		const preparedNames = new Set(prepared.keys());
 		const evicted: string[] = [];
+		// Replacement is atomic with successful admission. A deliberate batch, owner load or pin keeps its scope.
+		const changesWorkflow = [...prepared].some(
+			([name, slot]) => slot.skill.triggers !== undefined && !this.slots.has(name),
+		);
+		if (changesWorkflow) {
+			for (const [name, slot] of next) {
+				if (
+					slot.requester !== "model" ||
+					slot.pinned ||
+					slot.skill.triggers === undefined ||
+					preparedNames.has(name)
+				)
+					continue;
+				next.delete(name);
+				evicted.push(name);
+			}
+		}
+		for (const [name, slot] of prepared) {
+			// Re-authorize a model request above, but keep an earlier owner selection across a repeated load.
+			if (this.slots.get(name)?.requester === "user") slot.requester = "user";
+			next.set(name, slot);
+		}
 		while (next.size > MAX_LOADED_SKILLS || aggregateBodyBytes(next) > admissionLimit) {
 			const victim = evictionVictimName(next, preparedNames);
 			if (!victim) break;
@@ -934,9 +957,8 @@ export class SkillVaultController {
 				`Skill ${JSON.stringify(skill.name)}`,
 			);
 			const parsed = parseFrontmatter<SkillFrontmatter>(raw);
-			const currentName = parsed.frontmatter.name ?? skill.name;
 			const body = stripResourceProfileBlocks(parsed.body).trim();
-			if (currentName !== skill.name || !parsed.frontmatter.description || !body) {
+			if (!skillFrontmatterMatches(skill, parsed.frontmatter) || !body) {
 				return { ok: false, reason: "invalid_body", message: "Skill metadata changed or its body is empty." };
 			}
 			const bodyBytes = Buffer.byteLength(body, "utf8");
@@ -976,7 +998,13 @@ export class SkillVaultController {
 			if (typeof skill !== "string") {
 				if (!checkFiles || this.isCurrentSkillFile(slot)) continue;
 				if (!refreshed) {
-					if (this.requestLiveRefresh?.(this.refreshAndReconcile)) continue;
+					if (this.requestLiveRefresh?.(this.refreshAndReconcile)) {
+						// A deferred catalog scan cannot keep revoked or replaced instructions on a live request.
+						next ??= new Map(this.slots);
+						next.delete(name);
+						reason = "resource_unavailable";
+						continue;
+					}
 					// A later slot can revoke an earlier one. Restart once with the same inventory the headers will use.
 					if (this.refreshSkills) return this.refreshAndReconcile();
 				}

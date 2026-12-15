@@ -73,6 +73,10 @@ export {
 } from "./routine-clock-schedule.ts";
 
 import { boundedRoutineText as boundedString } from "./routine-field-guards.ts";
+import type { RoutineIntakeDrop, RoutineIntakeNoticeRecord, RoutineIntakeOrigin } from "./routine-intake-contract.ts";
+
+export type { RoutineIntakeDrop, RoutineIntakeNoticeRecord, RoutineIntakeOrigin } from "./routine-intake-contract.ts";
+
 import { MAX_ROUTINE_PROGRESS_BRIEF_CHARS, parseRoutineProgress, type RoutineProgress } from "./routine-progress.ts";
 import { parseRoutineArmAuthority, type RoutineArmAuthority, routineWakeRefusal } from "./routine-provenance.ts";
 import {
@@ -415,7 +419,7 @@ export type RoutineCursor =
 
 export type PersistentRoutineTarget =
 	| { readonly kind: "bot"; readonly agentId: string }
-	| { readonly kind: "team"; readonly teamId: string }
+	| { readonly kind: "team"; readonly teamId: string; readonly teamIncarnationId?: string }
 	| { readonly kind: "session"; readonly parentSessionId: string };
 
 /** Explicit schedule. The cursor is mutable independently of immutable routine revision. */
@@ -506,20 +510,6 @@ export interface RoutineOrigin {
 	readonly endCondition?: string;
 }
 
-/** The identity of one owner request the host turned into a routine: consumed once, never recreated. */
-export interface RoutineIntakeOrigin {
-	/**
-	 * Canonical digest of the session, the source, its digest and the original offsets of the owner's grounded
-	 * instruction and timing words, so a re-extraction that finds the same words meets the same identity.
-	 */
-	readonly key: string;
-	readonly sourceId: string;
-	/** Host-chosen timing parts, recorded on the routine's origin; not part of the identity. */
-	readonly defaults?: readonly string[];
-	/** The owner's stated end, recorded on the routine's origin; not part of the identity. */
-	readonly endCondition?: string;
-}
-
 /** One owner request an intake pass extracted and grounded, decided at most once. */
 export interface RoutineIntakeRequest {
 	readonly key: string;
@@ -546,31 +536,6 @@ export type RoutineIntakeDecision =
 	| { readonly kind: "created"; readonly routineId: string }
 	| { readonly kind: "refused"; readonly reason: string }
 	| { readonly kind: "passed" };
-
-/** A request the extraction found in the owner's stated words that the host could not compile; the owner is told. */
-export interface RoutineIntakeDrop {
-	readonly key: string;
-	readonly sourceId: string;
-	/** The owner's instruction words, bounded for display. */
-	readonly excerpt: string;
-	readonly reason: string;
-}
-
-/**
- * One decided request the owner is told about, kept until the transcript accepted its notice. Its delivery identity
- * and payload derive from this record alone, so every redelivery is the same input.
- */
-export interface RoutineIntakeNoticeRecord {
-	readonly key: string;
-	readonly sourceId: string;
-	/** The owner's words for the work, bounded for display. */
-	readonly prompt: string;
-	/** Timing parts the host chose, told with a creation. */
-	readonly defaults?: readonly string[];
-	readonly outcome:
-		| { readonly kind: "created"; readonly routineId: string; readonly cadence: string; readonly wakeSession?: true }
-		| { readonly kind: "refused" | "dropped"; readonly reason: string };
-}
 
 /** The intake pass in flight, retained so a restart neither re-reads its sources nor spends on them twice. */
 export interface RoutineIntakeBatch {
@@ -693,6 +658,8 @@ export interface UpsertPersistentRoutineInput extends RoutineSaveOrigin {
 	 * origin is already consumed or the session's caps are reached, and consumed in the same write as the routine.
 	 */
 	readonly intakeOrigin?: RoutineIntakeOrigin;
+	/** Host-only author identity for team intake and answer tracking; never execution authority. */
+	readonly teamAuthorSessionId?: string;
 	/**
 	 * Revalidate the judged branch and owner evidence under the store lock. Automatic intake throws
 	 * {@link RoutineIntakeBranchChanged} when a later pass needs to reconsider the request.
@@ -1060,6 +1027,8 @@ export interface RoutineOccurrenceClaimInput {
 	readonly eligibleRoutineIds?: readonly string[];
 	/** Snapshot of named schedule revisions a project clock admitted, rechecked under the claim lock. */
 	readonly namedBotRevisions?: ReadonlyMap<string, number>;
+	/** Project-admitted team revisions, rechecked under the shared routine lock. */
+	readonly teamScheduleRevisions?: ReadonlyMap<string, number>;
 	readonly eligibleOccurrenceIds?: readonly string[];
 	readonly routineId?: string;
 	/** Retained host events of the claiming session; event routines are decided only when present. */
@@ -1575,6 +1544,7 @@ export function parseRoutineDefinition(value: unknown): PersistentRoutineDefinit
 			"executionSnapshot",
 			"receiptOrigin",
 			"botProjectCwd",
+			"teamProjectCwd",
 			"origin",
 			"armedBy",
 			"wake",
@@ -1609,8 +1579,10 @@ export function parseRoutineDefinition(value: unknown): PersistentRoutineDefinit
 		if (routineSaveOriginRefusal({ target, schedule, ...saveOrigin }) !== undefined) return undefined;
 		const origin = value.origin === undefined ? undefined : parseRoutineOrigin(value.origin);
 		const armedBy = value.armedBy === undefined ? undefined : parseRoutineArmAuthority(value.armedBy);
-		// Only the session that owns the source's ledger, or the one a tool call armed it in, can have created it so.
-		if ((origin || armedBy) && target.kind !== "session") return undefined;
+		// Intake provenance may accompany a project-bound recipient; arming remains session-owned.
+		if (armedBy && target.kind !== "session") return undefined;
+		if (origin && target.kind !== "session" && !saveOrigin.botProjectCwd && !saveOrigin.teamProjectCwd)
+			return undefined;
 		const wake = value.wake === undefined ? undefined : parseRoutineWakeAddress(value.wake);
 		const workerScope = value.workerScope === undefined ? undefined : parseWorkerWatchScope(value.workerScope);
 		if (routineWakeRefusal({ target, schedule, wake, workerScope }) !== undefined) return undefined;
@@ -2284,8 +2256,14 @@ export function parseRoutineTarget(value: unknown): PersistentRoutineTarget {
 	if (!isPlainRecord(value)) throw new TypeError("Routine target is invalid.");
 	if (value.kind === "bot" && hasOnlyKeys(value, ["kind", "agentId"]))
 		return { kind: "bot", agentId: boundedString(value.agentId, 128, "bot id") };
-	if (value.kind === "team" && hasOnlyKeys(value, ["kind", "teamId"]))
-		return { kind: "team", teamId: boundedString(value.teamId, 128, "team id") };
+	if (value.kind === "team" && hasOnlyKeys(value, ["kind", "teamId", "teamIncarnationId"]))
+		return {
+			kind: "team",
+			teamId: boundedString(value.teamId, 128, "team id"),
+			...(value.teamIncarnationId === undefined
+				? {}
+				: { teamIncarnationId: boundedString(value.teamIncarnationId, 200, "team incarnation") }),
+		};
 	if (value.kind === "session" && hasOnlyKeys(value, ["kind", "parentSessionId"]))
 		return { kind: "session", parentSessionId: boundedString(value.parentSessionId, 200, "parent session id") };
 	throw new TypeError("Routine target kind is unsupported.");
@@ -2497,14 +2475,28 @@ export function parseRoutineIntakeNoticeRecord(value: unknown): RoutineIntakeNot
 	let parsed: RoutineIntakeNoticeRecord["outcome"];
 	if (
 		outcome.kind === "created" &&
-		hasOnlyKeys(outcome, ["kind", "routineId", "cadence", "wakeSession"]) &&
-		(outcome.wakeSession === undefined || outcome.wakeSession === true)
+		hasOnlyKeys(outcome, ["kind", "routineId", "cadence", "wakeSession", "recipient", "recipientId"]) &&
+		(outcome.wakeSession === undefined || outcome.wakeSession === true) &&
+		(outcome.recipient === undefined ||
+			outcome.recipient === "bot" ||
+			outcome.recipient === "team" ||
+			outcome.recipient === "unknown") &&
+		(outcome.recipient === undefined
+			? outcome.recipientId === undefined
+			: outcome.wakeSession === undefined &&
+				(outcome.recipient === "unknown"
+					? outcome.recipientId === undefined
+					: typeof outcome.recipientId === "string"))
 	)
 		parsed = {
 			kind: "created",
 			routineId: boundedString(outcome.routineId, 128, "routine id"),
 			cadence: boundedString(outcome.cadence, MAX_ROUTINE_INTAKE_TEXT_CHARS, "cadence"),
 			...(outcome.wakeSession === true ? { wakeSession: true as const } : {}),
+			...(outcome.recipient === undefined ? {} : { recipient: outcome.recipient }),
+			...(outcome.recipientId === undefined
+				? {}
+				: { recipientId: boundedString(outcome.recipientId, 128, "recipient id") }),
 		};
 	else if ((outcome.kind === "refused" || outcome.kind === "dropped") && hasOnlyKeys(outcome, ["kind", "reason"]))
 		parsed = {

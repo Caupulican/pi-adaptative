@@ -20,8 +20,8 @@ import type { RetiredRoutineRecord, RoutineRetireInput } from "./routine-retired
 import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "./routine-watch-edge.ts";
 
 /**
- * What sending a bot or group routine's prompt came to, written as its result: `failed` when the prompt reached no one
- * (a retired or missing bot, a group none of whose members took it), with the code and the sentence saying why.
+ * What sending a bot or group routine's prompt came to. A group delivery fails when any member was not reached,
+ * with member statuses recorded in the summary.
  */
 export interface RoutineMessageResult {
 	readonly outcome: "succeeded" | "failed" | "cancelled";

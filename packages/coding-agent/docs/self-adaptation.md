@@ -46,7 +46,7 @@ Because activation lives only at the interactive layer, a subagent can at most p
 4. It runs [duplicate detection](#duplicate-detection) against your loaded skills.
 5. It shows you the draft. On your confirmation, it writes the skill to `~/.pi/agent/skills/<name>/` and reloads it so `/skill:<name>` works immediately.
 
-The doctrine skills it leans on (`skill-architect`, `pi-harness-learning`) ship with Pi as bundled skills, so skillify works out of the box. Like any bundled resource, they can be overridden by your own versions or filtered out with a [resource profile](resources.md).
+The bundled `skill-creator` and `harness-self-adaptation` skills cover instruction design and evidence-based learning. Like any bundled resource, they can be overridden by your own versions or filtered out with a [resource profile](resources.md).
 
 ## Extensionify
 

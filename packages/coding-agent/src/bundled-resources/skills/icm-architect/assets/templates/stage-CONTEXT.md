@@ -17,5 +17,5 @@ Do NOT load: {anything an eager agent would wrongly pull in — other stages' re
 ## Outputs
 - {artifact}.md → output/
 
-## Human check
+## Review when required
 {One concrete act: read it aloud / verify the numbers against X / confirm the order survived. Edit the output in place — the next stage reads whatever is here.}

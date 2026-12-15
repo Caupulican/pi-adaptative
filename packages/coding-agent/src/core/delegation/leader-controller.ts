@@ -42,6 +42,7 @@ import {
 	briefBotsOwnedBy,
 	composeDelegationOutcome,
 	goalLeaderRequest,
+	LEAD_LIMITS,
 	type LeaderBotView,
 	type LeaderEnvelope,
 	type LeadRequest,
@@ -51,6 +52,7 @@ import {
 	leaderEnvelopeFromRecord,
 	leaderOutcomeNotice,
 	leaderQuestionNotice,
+	leadRequestFrom,
 	namedLeaderRefusal,
 	narrowEnvelope,
 	outcomeDetails,
@@ -263,6 +265,7 @@ export class LeaderController {
 		parent: { envelope: LeaderEnvelope; record?: DelegationRecord },
 		idempotencyKey?: string,
 	): LeadResult {
+		lead = leadRequestFrom(lead);
 		const objectiveId = this.ledger.newObjectiveId(
 			idempotencyKey === undefined
 				? undefined
@@ -273,6 +276,8 @@ export class LeaderController {
 		);
 		const existing = this.ledger.get(objectiveId);
 		if (existing) {
+			if (strictCanonicalDigest(existing.charter.lead) !== strictCanonicalDigest(lead))
+				throw new Error("This delegation request was already used for a different goal or charter.");
 			this.trigger();
 			return {
 				delegated: true,
@@ -760,6 +765,9 @@ export class LeaderController {
 				now: nowMs,
 				answersInSession: (agentId) => this.deps.botAnswersInSession(agentId),
 				holdsMail: (agentId, mailId) => this.deps.botHoldsMail(agentId, mailId),
+				activeWorker: (mail) => this.deps.botMailWorkerActive?.(mail, nowMs) === true,
+				budgetLimited: record.charter.envelope.budgetUsd !== undefined,
+				activeLimitMs: LEAD_LIMITS.maxMinutes * 60_000,
 			});
 			if (mailWait.waits) this.mailRecheckAt = nowMs + MAIL_HOLD_RECHECK_MS;
 			if (mailWait.timedOut) {
@@ -819,6 +827,10 @@ export class LeaderController {
 		const prior = this.sendChains.get(leader) ?? Promise.resolve();
 		const run = prior.then(() => {
 			if (this.passes.disposed) throw new Error("Leader controller is disposed.");
+			if (!this.deps.prepareLeaderRuntime(leader, objectiveId))
+				throw new Error(
+					"The leader is busy with another runtime or has unread messages; wait before sending this goal.",
+				);
 			return this.deps.send(leader, content, objectiveId, options);
 		});
 		const settled = run.then(
@@ -893,8 +905,7 @@ export class LeaderController {
 				continue;
 			}
 			if (!this.leaderIdle(leader.agentId) || this.deps.runtime().workTreeHeadroom() < 1) continue;
-			// A standing leader's idle runtime from before it could lead bots is restarted, so the goal's start is granted its children.
-			this.deps.restartLeaderRuntimeIfLeaf(leader.agentId);
+			if (!this.deps.prepareLeaderRuntime(leader.agentId, record.objectiveId)) continue;
 			const brief = renderLeaderBrief({
 				lead: record.charter.lead,
 				envelope: record.charter.envelope,
@@ -1003,7 +1014,7 @@ export class LeaderController {
 			record.charter.appointedBy === "owner" &&
 			this.leaderIdle(leader.agentId)
 		)
-			this.deps.restartLeaderRuntimeIfLeaf(leader.agentId);
+			if (!this.leadsOpenDelegation(leader.agentId)) this.deps.prepareLeaderRuntime(leader.agentId);
 		const retireDue =
 			record.charter.appointedBy === "root" &&
 			leader !== undefined &&

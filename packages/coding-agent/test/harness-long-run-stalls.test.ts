@@ -201,6 +201,7 @@ describe("harness long-run stall and failure regressions", () => {
 
 		cache.rememberAbsent("0:1");
 		cache.rememberAbsent("0:2");
+		expect(cache.isAbsent("0:0")).toBe(true);
 		cache.rememberAbsent("0:3");
 		expect(cache.isAbsent("0:1")).toBe(false);
 		expect(cache.isAbsent("0:0")).toBe(true);
@@ -330,7 +331,7 @@ describe("harness long-run stall and failure regressions", () => {
 			pendingMessagesContainer: { clear: vi.fn(), addChild: vi.fn() },
 			activityLane: undefined,
 			extensionRunner: undefined,
-			clipboardQueue: { pending: [] },
+			clipboardQueue: { pendingClipboardImages: [], clipboardImageCounter: 0 },
 			clipboardImageStore: undefined,
 			pendingBashComponents: [],
 			compactionQueuedMessages: [],
@@ -504,7 +505,7 @@ describe("harness long-run stall and failure regressions", () => {
 			});
 			lease.release();
 			expect(first.kind).toBe("durably_pending");
-			expect("cause" in first ? first.cause : "").toContain("Session");
+			expect("cause" in first ? first.cause : "").toBe(new SessionMutationBusyError().message);
 
 			// Wait for whenMutationIdle() microtask reconcile to persist the retried report.
 			await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1183,7 +1184,9 @@ describe("harness long-run stall and failure regressions", () => {
 		const warn = vi.fn();
 		const wait = vi.fn<() => Promise<void>>(async () => undefined).mockImplementationOnce(() => idle.promise);
 		const released = vi.fn();
+		let foregroundBusy = true;
 		const controller = handoffController(manager, {
+			isForegroundBusy: () => foregroundBusy,
 			waitForForegroundIdle: wait,
 			warn,
 			onTurnContextReleased: released,
@@ -1199,6 +1202,7 @@ describe("harness long-run stall and failure regressions", () => {
 		manager.branch(destination);
 		controller.resetBranchState();
 		controller.schedule();
+		foregroundBusy = false;
 		idle.resolve();
 		await controller.whenSettled();
 		expect(controller.state()).toMatchObject({ status: "answered", request: { note: "Destination handoff" } });

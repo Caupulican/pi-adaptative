@@ -6,22 +6,34 @@
  * decides.
  */
 
-import { botInboxHoldsMail } from "../bots/bot-inbox.ts";
-import { botMailRef } from "../bots/bot-mail.ts";
+import { botHomeHostLockFile } from "../agent-paths.ts";
+import { botHomeOf } from "../bots/bot-home.ts";
+import { readBotHomeHost } from "../bots/bot-host-state.ts";
+import { botInboxHoldsMail, botInboxStopWaiting } from "../bots/bot-inbox.ts";
+import { botMailRef, parseBotMailAddress } from "../bots/bot-mail.ts";
+import { botSessionHome } from "../bots/bot-owed-ledgers.ts";
+import { botSessionOnDisk, readSessionSnapshot } from "../bots/bot-remote-view.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
+import { BotSpendWindows } from "../bots/bot-spend-window.ts";
 import type { RootBots } from "../bots/root-bots.ts";
 import { DEFAULT_OWNER_QUOTA_MAX_USED_PERCENT } from "../channels/channel-policy.ts";
 import type { ModelRegistry } from "../model-registry.ts";
+import { OrchestrationEventStore } from "../orchestration/event-store.ts";
+import { readTaskRuntimeProjection } from "../orchestration/task-runtime-reader.ts";
 import type { SubscriptionAllowancePort } from "../provider-admission/subscription-allowance.ts";
+import { processLockHolder } from "../remote/host-lock.ts";
+import { entryTurnOrigin } from "../turn-origin.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import { leaderBotViewOf } from "./leader-delegation.ts";
 import type { PersistentBotTeamStore } from "./persistent-bot-team-store.ts";
+import type { GoalMail } from "./worker-mail-ledger.ts";
 
 /** What of the session's host the facts read: the model registry, the subscription allowance, and where bots' inboxes are. */
 export interface LeaderBotFactHost {
 	getModelRegistry(): Pick<ModelRegistry, "find">;
 	readonly subscriptionAllowance: SubscriptionAllowancePort;
 	getAgentDir(): string;
+	getSessionManager(): { getSessionId(): string };
 }
 
 export interface LeaderBotFactPorts {
@@ -35,7 +47,10 @@ export interface LeaderBotFactPorts {
 
 export function leaderBotFacts(
 	ports: LeaderBotFactPorts,
-): Pick<LeaderControllerDeps, "bots" | "subscriptionExhausted" | "botAnswersInSession" | "botHoldsMail" | "mail"> {
+): Pick<
+	LeaderControllerDeps,
+	"bots" | "subscriptionExhausted" | "botAnswersInSession" | "botHoldsMail" | "botMailWorkerActive" | "mail"
+> {
 	const { host, rootBots } = ports;
 	return {
 		bots: () => ports.store().listBots({ includeRetired: true }).map(leaderBotViewOf),
@@ -58,6 +73,51 @@ export function leaderBotFacts(
 		botHoldsMail: (alias, mailId) =>
 			botInboxHoldsMail(host.getAgentDir(), alias, botMailRef(mailId)) ||
 			rootBots.replies.waiting(`reply:${mailId}`),
+		botMailWorkerActive: (mail, now) => activeMailWorker(host, rootBots, mail, now),
 		mail: rootBots.workerMail,
 	};
+}
+
+/** Read only the live host's committed worker lineage; unknown, stale, stopped or foreign evidence never extends a wait. */
+function activeMailWorker(
+	host: LeaderBotFactHost,
+	rootBots: Pick<RootBots, "replies">,
+	mail: GoalMail,
+	now: number,
+): boolean {
+	const agentDir = host.getAgentDir();
+	if (rootBots.replies.waiting(`reply:${mail.mailId}`) || botInboxStopWaiting(agentDir, mail.agentId)) return false;
+	const home = botHomeOf(agentDir, mail.agentId);
+	const lockFile = botHomeHostLockFile(home.dir);
+	const before = processLockHolder(lockFile);
+	if (before?.standing !== "alive") return false;
+	const session = botSessionOnDisk(agentDir, mail.agentId);
+	if (!session || readBotHomeHost(home.dir)?.botSessionId !== session.id) return false;
+	const snapshot = readTaskRuntimeProjection(
+		new OrchestrationEventStore({
+			orchestrationHome: botSessionHome(agentDir, mail.agentId, session.id),
+			sessionId: session.id,
+		}),
+	);
+	const active = readSessionSnapshot(session.file, agentDir, (transcript) => {
+		const entry = transcript.getBranch().findLast((item) => {
+			const origin = entryTurnOrigin(item);
+			const sender = origin?.from ? parseBotMailAddress(origin.from) : undefined;
+			return (
+				origin?.ref === botMailRef(mail.mailId) &&
+				sender?.kind === "worker" &&
+				sender.sessionId === host.getSessionManager().getSessionId() &&
+				sender.runtime === mail.worker
+			);
+		});
+		if (!entry) return false;
+		const windows = new BotSpendWindows({ windows: new Map(), touch: () => {}, flush: () => true }, transcript, {
+			snapshot: () => snapshot,
+			attemptMetered: () => false,
+			now: () => now,
+		});
+		return windows.hasRunningWorkerForEntry(entry.id, snapshot, now, before.owner.pid);
+	});
+	const after = processLockHolder(lockFile);
+	return active && after?.standing === "alive" && after.token === before.token;
 }

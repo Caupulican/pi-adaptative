@@ -31,12 +31,15 @@ export class WorkerAttemptWaits {
 	private readonly pendingWaits = new Set<() => void>();
 	private readonly deps: Pick<
 		BackgroundLaneControllerDeps,
-		"emit" | "getSessionManager" | "isDelegateToolActive" | "isDisposed"
+		"emit" | "getSessionManager" | "getTimers" | "isDelegateToolActive" | "isDisposed"
 	>;
 	private readonly host: WorkerAttemptWaitsHost;
 
 	constructor(
-		deps: Pick<BackgroundLaneControllerDeps, "emit" | "getSessionManager" | "isDelegateToolActive" | "isDisposed">,
+		deps: Pick<
+			BackgroundLaneControllerDeps,
+			"emit" | "getSessionManager" | "getTimers" | "isDelegateToolActive" | "isDisposed"
+		>,
 		host: WorkerAttemptWaitsHost,
 	) {
 		this.deps = deps;
@@ -137,6 +140,7 @@ export class WorkerAttemptWaits {
 				reason: "the objective loop holds no foreground lease while it waits, so owner input runs its own turn",
 			},
 			bound: { kind: "deadline", ms: boundWorkerWaitTimeoutMs(options.timeoutMs) },
+			clock: this.deps.getTimers().port("worker-wait"),
 			disposed: {
 				isDisposed: () => this.deps.isDisposed(),
 				subscribe: (onDispose) => {

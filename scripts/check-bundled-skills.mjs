@@ -3,7 +3,7 @@
  * Bundled-skill check, run over every packages/coding-agent/src/bundled-resources/skills/*\/SKILL.md:
  *
  *   1. The skill validator (skill-creator/scripts/validate-skill.mjs) passes for each skill directory.
- *      Its rules are not restated here; the validator is run as shipped.
+ *      Every bundled skill declares triggers. Literal trigger phrases have one owner in the bundle.
  *   2. Every backticked tool name that a skill tells the agent to call (`call `x``, `invoke `x``, or
  *      `` `x` tool ``) outside fenced code blocks exists in the harness tool registry. The registry is
  *      read statically from the source: every exported *TOOL_NAME / *TOOL_NAMES constant, the default
@@ -15,6 +15,8 @@
  *   node scripts/check-bundled-skills.mjs
  */
 import { validateSkill } from "../packages/coding-agent/src/bundled-resources/skills/skill-creator/scripts/validate-skill.mjs";
+import { parseSkillTriggers, triggerWords } from "../packages/coding-agent/src/core/skill-triggers.ts";
+import { parseFrontmatter } from "../packages/coding-agent/src/utils/frontmatter.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -92,6 +94,7 @@ let checkedScripts = 0;
 let checkedPrompts = 0;
 const seenNames = new Map();
 const seenDescriptions = new Map();
+const seenTriggers = new Map();
 
 const skillDirectories = readdirSync(skillsRoot)
 	.map((name) => join(skillsRoot, name))
@@ -102,6 +105,16 @@ for (const directory of skillDirectories) {
 	const relDir = repoRelative(root, directory);
 	const identity = validateSkill(directory);
 	for (const message of identity.errors) failures.push(relDir + ": fails the skill validator\n    Error: " + message);
+	const { frontmatter } = parseFrontmatter(readText(join(directory, "SKILL.md")));
+	const { triggers, error } = parseSkillTriggers(frontmatter.triggers);
+	if (error) failures.push(`${relDir}: ${error}`);
+	if (!triggers) failures.push(`${relDir}: declare triggers as a list, or [] to opt out of phrase matching`);
+	for (const phrase of triggers ?? []) {
+		const key = triggerWords(phrase).join(" ");
+		const prior = seenTriggers.get(key);
+		if (prior) failures.push(`${relDir}: trigger "${phrase}" is already owned by ${prior}`);
+		else seenTriggers.set(key, relDir);
+	}
 	if (identity.name) {
 		const prior = seenNames.get(identity.name);
 		if (prior) failures.push(`${relDir}: duplicate frontmatter name \`${identity.name}\` already defined by ${prior}`);
@@ -190,5 +203,5 @@ if (failures.length > 0) {
 	process.exit(1);
 }
 console.log(
-	`check-bundled-skills: ${skillDirectories.length} skill(s) pass the validator; ${checkedScripts} script(s) pass syntax check; ${checkedPrompts} prompt(s) valid; ${toolReferences} tool-call reference(s) resolve to the registry; ${numericClaims} numeric claim(s) match the code.`,
+	`check-bundled-skills: ${skillDirectories.length} skill(s) pass the validator; ${seenTriggers.size} distinct trigger phrases; ${checkedScripts} script(s) pass syntax check; ${checkedPrompts} prompt(s) valid; ${toolReferences} tool-call reference(s) resolve to the registry; ${numericClaims} numeric claim(s) match the code.`,
 );

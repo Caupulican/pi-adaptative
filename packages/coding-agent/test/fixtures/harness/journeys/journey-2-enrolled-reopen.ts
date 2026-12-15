@@ -207,7 +207,7 @@ export async function verifyEnrolledWorkerCleanReopen(world: HarnessWorld, pendi
 					{
 						messageId: pendingMessageId,
 						kind: "steer",
-						env: { v: 1, k: "steer" },
+						env: { v: 2, k: "steer" },
 						content: pendingWords,
 						task: { kind: "agent_turn" },
 					},

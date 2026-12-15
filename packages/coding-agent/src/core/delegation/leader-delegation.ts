@@ -88,7 +88,7 @@ function boundedString(value: unknown, label: string, max: number): string {
 	if (typeof value !== "string") throw new Error(`${label} must be text.`);
 	const trimmed = value.trim();
 	if (!trimmed) throw new Error(`${label} must not be empty.`);
-	if (trimmed.length > max) throw new Error(`${label} is longer than ${max} characters.`);
+	if (value.length > max) throw new Error(`${label} is longer than ${max} characters.`);
 	return trimmed;
 }
 

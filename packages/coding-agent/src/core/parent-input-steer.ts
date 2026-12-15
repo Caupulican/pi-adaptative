@@ -69,6 +69,7 @@ interface WaitingSteer {
 	readonly options: ParentInputDeliveryOptions | undefined;
 	readonly manager: SessionManager;
 	readonly assertBranch: () => void;
+	readonly cancel: () => void;
 	resolve(receipt: ParentInputReceipt): void;
 	reject(error: unknown): void;
 }
@@ -103,7 +104,34 @@ export class ParentInputSteerController {
 			return this.deps.deliverDurable(input, options);
 		this.deps.assertAcceptable(manager, input);
 		return new Promise<ParentInputReceipt>((resolve, reject) => {
-			this.waiting.add({ input, options, manager, assertBranch: manager.captureBranchContext(), resolve, reject });
+			const signal = options?.signal;
+			const finish = <T>(callback: (value: T) => void, value: T): void => {
+				signal?.removeEventListener("abort", waiting.cancel);
+				callback(value);
+			};
+			const waiting: WaitingSteer = {
+				input,
+				options,
+				manager,
+				assertBranch: manager.captureBranchContext(),
+				resolve: (receipt) => finish(resolve, receipt),
+				reject: (error) => finish(reject, error),
+				cancel: () => {
+					if (this.waiting.delete(waiting)) {
+						waiting.reject(signal?.reason ?? new Error("Parent input delivery was aborted."));
+						return;
+					}
+					const queued = [...this.queued].find((item) => item.waiting === waiting);
+					if (queued?.steered.withdraw()) {
+						this.queued.delete(queued);
+						queued.steered.abandon();
+						waiting.reject(signal?.reason ?? new Error("Parent input delivery was aborted."));
+					}
+				},
+			};
+			this.waiting.add(waiting);
+			signal?.addEventListener("abort", waiting.cancel, { once: true });
+			if (signal?.aborted) waiting.cancel();
 		});
 	}
 
@@ -217,6 +245,7 @@ export class ParentInputSteerController {
 		);
 		const queued: QueuedSteer = { waiting, steered };
 		this.queued.add(queued);
+		if (waiting.options?.signal?.aborted) waiting.cancel();
 		steered.accepted.then(
 			() => {
 				this.queued.delete(queued);

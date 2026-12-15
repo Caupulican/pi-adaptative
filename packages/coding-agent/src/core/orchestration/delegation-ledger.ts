@@ -98,6 +98,7 @@ export interface DelegationLedgerOptions {
 }
 
 export interface PrepareDelegationInput {
+	initialPeer?: OrchestrationDispatchRequest["initialPeer"];
 	objectiveRouteOrigin?: OrchestrationDispatchRequest["objectiveRouteOrigin"];
 	modelTransfer?: ModelTransferDispatch;
 	knowledgeReferences?: readonly KnowledgeGrantReference[];
@@ -247,6 +248,7 @@ type NormalizedDelegationInput = {
 		| "modelPinSource"
 		| "reviewScope"
 		| "senderAgentId"
+		| "initialPeer"
 		| "knowledgeReferences"
 		| "subscriptions"
 		| "goalRequirementKeys"
@@ -404,6 +406,8 @@ export class DelegationOrchestrationLedger {
 			...(input.taskContext ? { taskContext: input.taskContext } : {}),
 			dispatchMetadata: {
 				...evidence,
+				...(input.initialPeer ? { initialPeer: input.initialPeer } : {}),
+				...(input.initialPeer ? { senderAgentId: input.initialPeer.senderAgentId } : {}),
 				logicalLaneId: input.laneId,
 				...(input.controlMessageId ? { controlMessageId: input.controlMessageId } : {}),
 				...(input.controlForkMode ? { controlForkMode: input.controlForkMode } : {}),
@@ -541,14 +545,11 @@ export class DelegationOrchestrationLedger {
 		if (basis.live && !snapshot.tasks[basis.taskId]) {
 			throw new DurableTaskRuntimeError(`Logical worker agent '${agentId}' has no prior durable task.`);
 		}
-		// A delegation that has ended or paused takes no new turn: the runtime refuses one filed under it, so a turn not yet
-		// admitted runs as session work. A turn already admitted keeps the objective it was filed under.
-		const delegationObjectiveId =
-			input.delegationObjectiveId !== undefined &&
-			(existingTask !== undefined ||
-				objectiveTakesNewWork(snapshot.objectives[input.delegationObjectiveId]?.objective))
-				? input.delegationObjectiveId
-				: undefined;
+		// A saved delegation never becomes session work just because its goal closed. Replays keep their
+		// original objective; a new turn needs the still-active objective.
+		if (input.delegationObjectiveId !== undefined && existingTask === undefined)
+			assertManagedDelegationObjective(snapshot, input.delegationObjectiveId);
+		const delegationObjectiveId = input.delegationObjectiveId;
 		// New work owns its own correlation; a continuation inherits the prior task's. The
 		// discriminator is explicit so an omitted field means "this work has none", not "reuse the
 		// last one" -- and so a `follow_up` is never silently reclassified as new work.

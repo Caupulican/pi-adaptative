@@ -2,7 +2,7 @@
 /**
  * Outbox call-site ratchet: every call of a pinned outward transport in the coding-agent source is declared in
  * scripts/outbox-sites.json by its file, transport token and enclosing function. The pinned set is TRANSPORT_TOKENS, each
- * matched in its direct call form and its optional form (`name?.(`); a call reached through another name (a destructured
+ * matched in its direct and optional member/call forms across whitespace; a call reached through another name (a destructured
  * alias) is outside the set, so a new transport joins the set by adding its token. An undeclared call fails, and a declared
  * function that no longer makes the call fails too, so the list pins the present set. Each entry also pins how many calls
  * its function may make (`count`). A declared site without a `reason` is an adopter of kernel/outbox.ts: its function must
@@ -34,8 +34,11 @@ const TRANSPORT_TOKENS = [
 	"provider.send(",
 	"this.deps.deliverParentInput(",
 ];
-/** The forms a transport token is matched in: the direct call and the optional call `name?.(`. */
-const callForms = (transport) => [transport, transport.replace(/\($/, "?.(")];
+/** Match the pinned identifiers while allowing whitespace around member and call punctuation. */
+function callPattern(transport) {
+	const members = transport.slice(0, -1).split(".");
+	return new RegExp(`(?<![\\w$])${members.join("\\s*(?:\\.|\\?\\.)\\s*")}\\s*(?:\\?\\.)?\\s*\\(`, "g");
+}
 
 /** A class method (at most one tab of indent) or a top-level function: `name(` opens the line. */
 const FUNCTION_LINE =
@@ -72,7 +75,6 @@ function declaredName(line) {
 
 /** A line that closes a method or a top-level block. Scanning upward past it leaves the enclosing function. */
 const closesBlock = (line) => /^\t?\}/.test(line);
-const isCommentLine = (line) => /^\s*(?:\/\/|\/\*|\*)/.test(line);
 
 /** The line index of the declaration enclosing `index`, or -1 for module-level code. */
 function enclosingDeclaration(lines, index) {
@@ -102,9 +104,74 @@ function lineStartsOf(lines) {
 	return starts;
 }
 
-/** Comments and the text of string and template literals, blanked to spaces. Offsets and line breaks are kept. */
-const NON_CODE = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^'\\\n]|\\[\s\S])*'|"(?:[^"\\\n]|\\[\s\S])*"|`(?:[^`\\]|\\[\s\S])*`/g;
-const maskNonCode = (text) => text.replace(NON_CODE, (match) => match.replace(/[^\n]/g, " "));
+/** Map a masked-source offset back to the line that contains it. */
+function lineIndexAt(starts, offset) {
+	let low = 0;
+	let high = starts.length;
+	while (low + 1 < high) {
+		const middle = Math.floor((low + high) / 2);
+		if (starts[middle] <= offset) low = middle;
+		else high = middle;
+	}
+	return low;
+}
+
+/** Mask comments and literal text while retaining executable template interpolations and all source offsets. */
+function maskNonCode(text) {
+	const masked = text.split("");
+	const stack = [{ kind: "code", depth: 0, interpolation: false }];
+	const blank = (index) => {
+		if (text[index] !== "\n") masked[index] = " ";
+	};
+	for (let at = 0; at < text.length; at++) {
+		const frame = stack.at(-1);
+		const ch = text[at];
+		const next = text[at + 1];
+		if (frame.kind === "template") {
+			blank(at);
+			if (ch === "\\" && at + 1 < text.length) blank(++at);
+			else if (ch === "`") stack.pop();
+			else if (ch === "$" && next === "{") {
+				at++;
+				stack.push({ kind: "code", depth: 0, interpolation: true });
+			}
+			continue;
+		}
+		if (frame.interpolation && ch === "}") {
+			if (frame.depth === 0) stack.pop();
+			else frame.depth--;
+			continue;
+		}
+		if (frame.interpolation && ch === "{") frame.depth++;
+		if (ch === "`") {
+			blank(at);
+			stack.push({ kind: "template" });
+		} else if (ch === "'" || ch === '"') {
+			const quote = ch;
+			blank(at);
+			while (at + 1 < text.length && text[at + 1] !== "\n") {
+				const current = text[++at];
+				blank(at);
+				if (current === "\\" && at + 1 < text.length) blank(++at);
+				else if (current === quote) break;
+			}
+		} else if (ch === "/" && next === "/") {
+			while (at < text.length && text[at] !== "\n") blank(at++);
+			at--;
+		} else if (ch === "/" && next === "*") {
+			blank(at++);
+			blank(at);
+			while (at + 1 < text.length) {
+				if (text[at] === "*" && text[at + 1] === "/") {
+					blank(++at);
+					break;
+				}
+				blank(++at);
+			}
+		}
+	}
+	return masked.join("");
+}
 
 /** The masked source of a file, built once when a function of the file is first resolved. */
 function maskedSource(source) {
@@ -156,12 +223,10 @@ const memberKey = (text) => /^\s*([A-Za-z_$][\w$]*)/.exec(text)?.[1];
  */
 function effectCallbacks(masked, from, to) {
 	const callbacks = [];
-	for (
-		let at = masked.indexOf(adopterCall, from);
-		at !== -1 && at < to;
-		at = masked.indexOf(adopterCall, at + adopterCall.length)
-	) {
-		const open = at + adopterCall.length - 1;
+	const calls = callPattern(adopterCall);
+	calls.lastIndex = from;
+	for (let match = calls.exec(masked); match && match.index < to; match = calls.exec(masked)) {
+		const open = match.index + match[0].length - 1;
 		const close = closingBracket(masked, open);
 		if (close === -1 || close >= to) return undefined;
 		let objectOpen = open + 1;
@@ -239,7 +304,7 @@ const OUTBOX_CAST_PATTERNS = [
 	/<\s*OutboxClaim\b/,
 	/\bOUTBOX_CLAIM_BRAND\b/,
 ];
-const TRANSPORT_CHECK_TOKENS = TRANSPORT_TOKENS.flatMap(callForms);
+const TRANSPORT_CHECK_TOKENS = TRANSPORT_TOKENS.map((token) => token.slice(0, -1).split(".").at(-1));
 const OUTBOX_CAST_MARKERS = ["OutboxClaim", "OUTBOX_CLAIM_BRAND"];
 
 for (const path of filesScanned) {
@@ -261,27 +326,21 @@ for (const path of filesScanned) {
 		});
 	}
 	if (!hasTransport) continue;
-	lines.forEach((line, index) => {
-		if (isCommentLine(line)) return;
-		for (const transport of TRANSPORT_TOKENS) {
-			for (const form of callForms(transport)) {
-				for (let at = line.indexOf(form); at !== -1; at = line.indexOf(form, at + form.length)) {
-					if (/\bfunction\s+$/.test(line.slice(0, at))) continue;
-					const declarationIndex = enclosingDeclaration(lines, index);
-					const enclosing = declarationIndex === -1 ? "<module>" : declaredName(lines[declarationIndex]);
-					resolved.push({
-						file,
-						line: index + 1,
-						transport,
-						enclosing,
-						source,
-						declarationIndex,
-						offset: source.lineStarts[index] + at,
-					});
-				}
-			}
+	const masked = maskedSource(source);
+	const matches = [];
+	for (const transport of TRANSPORT_TOKENS) {
+		for (const match of masked.matchAll(callPattern(transport))) {
+			const at = match.index;
+			if (/\bfunction\s+$/.test(masked.slice(0, at))) continue;
+			matches.push({ transport, offset: at });
 		}
-	});
+	}
+	for (const { transport, offset } of matches.sort((a, b) => a.offset - b.offset)) {
+		const index = lineIndexAt(source.lineStarts, offset);
+		const declarationIndex = enclosingDeclaration(lines, index);
+		const enclosing = declarationIndex === -1 ? "<module>" : declaredName(lines[declarationIndex]);
+		resolved.push({ file, line: index + 1, transport, enclosing, source, declarationIndex, offset });
+	}
 }
 
 /** Per entry: the calls found, how many sit in the effect callback, and the lines they are on. */

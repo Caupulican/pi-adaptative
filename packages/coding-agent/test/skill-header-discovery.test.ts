@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { getBundledSkillsDir } from "../src/config.ts";
 import { applyContextGc } from "../src/core/context-gc.ts";
 import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
 import {
@@ -46,6 +47,194 @@ function fakeEngine(evaluate: SemanticDecisionEngine["evaluate"]): SemanticDecis
 		}),
 	};
 }
+
+it("discovers team formation in English and Portuguese without routing ordinary bot work", async () => {
+	const skills = loadSkillsFromDir({ dir: getBundledSkillsDir(), source: "user" }).skills;
+	expect(skills.some((skill) => skill.name === "design-bot-team")).toBe(true);
+	const positive = [
+		"build my first team of AI agents",
+		"Build my first full team of AI agents, from zero.",
+		"Crie minha primeira equipe completa de agentes de IA.",
+		"build a persistent team of AI agents",
+		"montar minha equipe de bots",
+		"help me set up my first bot team",
+		"build me a bot team.",
+		"criar minha equipe de agentes de IA",
+		"crie uma equipe de bots",
+		"monte minha equipe de bots",
+		"I need a team of bots.",
+		"quero uma equipe de bots",
+		"do not build a bot team; build a bot team.",
+	];
+	const negative = [
+		"create a bot for my team",
+		"send a message to my bot team",
+		"create a task for my bot team",
+		"set up a meeting for my bot team",
+		"schedule my bot team",
+		"delegate this coding task to agents",
+		"criar um bot para minha equipe",
+		"enviar uma mensagem para minha equipe de bots",
+		"agendar uma reunião da equipe de bots",
+		"do not build my bot team",
+		"não crie uma equipe de bots",
+	];
+	for (const query of [...positive, ...negative]) {
+		const vault = new SkillVaultController({ getSkills: () => skills });
+		const expected = positive.includes(query);
+		if (expected) expect((await vault.search(query)).candidates[0]?.name).toBe("design-bot-team");
+		expect(
+			(await vault.discoverForTurnPrompt(query)).headers.some((header) => header.name === "design-bot-team"),
+		).toBe(expected);
+	}
+	const vault = new SkillVaultController({ getSkills: () => skills });
+	expect(await vault.search("design-bot-team")).toMatchObject({
+		ranking: "exact",
+		candidates: [{ name: "design-bot-team" }],
+	});
+	expect(vault.exclude("design-bot-team", "Owner preference").ok).toBe(true);
+	expect((await vault.search(positive[0]!)).candidates.some((candidate) => candidate.name === "design-bot-team")).toBe(
+		false,
+	);
+	expect(
+		(await vault.discoverForTurnPrompt(positive[0]!)).headers.some((header) => header.name === "design-bot-team"),
+	).toBe(false);
+	const unavailable = new SkillVaultController({
+		getSkills: () => skills.filter((skill) => skill.name !== "design-bot-team"),
+	});
+	expect(
+		(await unavailable.search(positive[0]!)).candidates.some((candidate) => candidate.name === "design-bot-team"),
+	).toBe(false);
+	const evaluate = vi.fn<SemanticDecisionEngine["evaluate"]>();
+	const fixture = fakeEngine(evaluate);
+	const engine = { ...fixture, capabilities: () => ({ ...fixture.capabilities(), choice: true }) };
+	const withSystemOne = new SkillVaultController({ getSkills: () => skills, getSemanticEngine: () => engine });
+	expect(await withSystemOne.search(positive[0]!)).toMatchObject({
+		ranking: "intent",
+		candidates: [{ name: "design-bot-team" }],
+	});
+	expect(evaluate).not.toHaveBeenCalled();
+});
+
+it("arbitrates literal opt-in triggers while leaving unconfigured skills and explicit search available", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-triggers-"));
+	try {
+		writeSkill(
+			root,
+			"evidence-gated-tdd",
+			"TDD, ordinary implementation and add tests.",
+			'triggers: ["tdd", "add tests", "use desenvolvimento orientado a testes"]\n',
+		);
+		writeSkill(root, "workflow-a", "Cache deployment guidance.", 'triggers: ["deploy cache"]\n');
+		writeSkill(root, "workflow-b", "Cache deployment guide.", 'triggers: ["deploy cache"]\n');
+		writeSkill(root, "disabled-auto", "Cache deployment disabled.", "triggers: []\n");
+		writeSkill(root, "legacy-a", "Cache deployment checks.");
+		writeSkill(root, "legacy-b", "Cache deployment rollback.");
+		writeSkill(root, "invalid", "Cache deployment invalid.", 'triggers: ["cache.*"]\n');
+		writeSkill(root, "explain-diagram", "Draw diagrams.", "triggers: []\n");
+		writeSkill(root, "drawing-workflow", "Diagram making.", 'triggers: ["draw a diagram"]\n');
+		const { skills, diagnostics } = loadSkillsFromDir({ dir: root, source: "user" });
+		expect(skills.find((skill) => skill.name === "invalid")?.triggers).toEqual([]);
+		expect(diagnostics.some((entry) => entry.message.includes("triggers"))).toBe(true);
+		const makeDiscovery = () =>
+			new SkillDiscovery({
+				getEligibleSkills: () => skills,
+				matchesWorkPaths: () => false,
+				workPathsRevision: () => 0,
+				now: Date.now,
+			});
+		const names = async (query: string) => (await makeDiscovery().discoverTopK(query)).map((entry) => entry.name);
+		const ongoing = makeDiscovery();
+		await ongoing.discoverTopK("please deploy cache");
+		const beforeSwitch = ongoing.previewSkillHeaders().map((header) => header.name);
+		expect(beforeSwitch.some((name) => name.startsWith("workflow-"))).toBe(true);
+		await ongoing.discoverTopK("draw a diagram");
+		const afterSwitch = ongoing.previewSkillHeaders().map((header) => header.name);
+		expect(afterSwitch).toEqual(expect.arrayContaining(["legacy-a", "legacy-b", "explain-diagram"]));
+		expect(afterSwitch.some((name) => name.startsWith("workflow-"))).toBe(false);
+		const reused = new SkillVaultController({ getSkills: () => skills });
+		const headers = async (prompt: string) =>
+			(await reused.discoverForTurnPrompt(prompt)).headers.map(({ name }) => name);
+		expect(await headers("use TDD")).toContain("evidence-gated-tdd");
+		expect(await headers("do not use TDD")).not.toContain("evidence-gated-tdd");
+		expect(await headers("draw a diagram")).toContain("explain-diagram");
+		expect(await headers("review these ordinary changes")).not.toContain("explain-diagram");
+		const selected = await names("please deploy cache");
+		expect(selected.filter((name) => name.startsWith("workflow-"))).toHaveLength(1);
+		expect(selected).toEqual(expect.arrayContaining(["legacy-a", "legacy-b"]));
+		expect(selected).not.toContain("disabled-auto");
+		expect(await names("add tests for ordinary implementation")).not.toContain("evidence-gated-tdd");
+		expect(await names("do not use TDD")).not.toContain("evidence-gated-tdd");
+		expect(await names("please use TDD.")).toContain("evidence-gated-tdd");
+		expect(await names("use desenvolvimento orientado a testes")).toContain("evidence-gated-tdd");
+		expect(await names("não use desenvolvimento orientado a testes")).not.toContain("evidence-gated-tdd");
+		expect(await names("not TDD")).not.toContain("evidence-gated-tdd");
+		expect(await names("don't—use TDD")).not.toContain("evidence-gated-tdd");
+		expect(await names("do not use TDD for docs; use TDD for implementation")).toContain("evidence-gated-tdd");
+		expect(await names("do not deploy cache")).not.toContain("workflow-a");
+		expect(await names("do not deploy cache")).not.toContain("workflow-b");
+		expect(await names("draw a diagram")).toContain("explain-diagram");
+		expect(await names("draw a diagram")).not.toContain("drawing-workflow");
+		expect(await names("do not draw a diagram")).not.toContain("explain-diagram");
+		expect(await names("do not draw a diagram")).not.toContain("drawing-workflow");
+		expect(await names("do not draw a diagram for the first part; draw a diagram for the second")).toContain(
+			"explain-diagram",
+		);
+		const vault = new SkillVaultController({ getSkills: () => skills });
+		expect(await vault.search("disabled-auto")).toMatchObject({
+			ranking: "exact",
+			candidates: [{ name: "disabled-auto" }],
+		});
+		expect(vault.load("disabled-auto", "model").ok).toBe(true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("ranks eligible external semantic candidates before applying the candidate cap", async () => {
+	const path = "/skills/external/SKILL.md";
+	const external = {
+		name: "external",
+		description: "Specialist guidance.",
+		filePath: path,
+		baseDir: "/skills/external",
+		sourceInfo: createSyntheticSourceInfo(path, { source: "fixture" }),
+		disableModelInvocation: false,
+	};
+	const configured = Array.from({ length: 201 }, (_, index) => ({
+		...external,
+		name: `configured-${index}`,
+		description: "orphan",
+		triggers: [],
+	}));
+	const evaluate = vi.fn<SemanticDecisionEngine["evaluate"]>(async (program) =>
+		createDecisionEvaluation({
+			programId: program.id,
+			programVersion: program.version,
+			engineId: "fixture",
+			model: "fixture",
+			confidenceProvenance: "native_calibrated",
+			results: {
+				has_match: certainBooleanResult(true, "required_true", {
+					value: 1,
+					provenance: "native_calibrated",
+					isCalibrated: true,
+				}),
+			},
+		}),
+	);
+	const fixture = fakeEngine(evaluate);
+	const engine = { ...fixture, capabilities: () => ({ ...fixture.capabilities(), choice: true }) };
+	const discovery = new SkillDiscovery({
+		getEligibleSkills: () => [...configured, external],
+		getSemanticEngine: () => engine,
+		matchesWorkPaths: () => false,
+		workPathsRevision: () => 0,
+		now: Date.now,
+	});
+	expect(await discovery.discoverTopK("orphan")).toMatchObject([{ name: "external" }]);
+	expect(evaluate).toHaveBeenCalledOnce();
+});
 
 it("searches the current catalog semantically before reading roots for a paraphrase", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-paraphrase-"));

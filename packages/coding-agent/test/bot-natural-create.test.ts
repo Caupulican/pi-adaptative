@@ -34,6 +34,7 @@ it("saves a named bot once across replay and restart without renaming, widening 
 		const makeTool = () => {
 			const lifecycle = new BotLifecycleController(deps as never, {} as never, host as never);
 			return createBotToolDefinition({
+				teams: { list: () => [], read: vi.fn() as never, create: vi.fn() as never, ask: vi.fn() as never },
 				...lifecycle.botToolLifecycle(),
 				ask: vi.fn(),
 				list: () => [],
@@ -183,7 +184,7 @@ it("keeps an owner-authorized standing leader writable and does not retire it af
 			reconcileDelegatedMessages: vi.fn(),
 			runtimesOf: () => [],
 			workers: () => [],
-			restartLeaderRuntimeIfLeaf: restart,
+			prepareLeaderRuntime: restart,
 			retire,
 		} as unknown as LeaderControllerDeps);
 		vi.spyOn(controller["ledger"], "newObjectiveId").mockReturnValue("goal");

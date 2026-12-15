@@ -81,6 +81,7 @@ export class WorkerReplyRouting {
 			content: message,
 			senderAgentId: sourceAgentId,
 			replyToMessageId: request.messageId,
+			...(request.externalEvidence ? { externalEvidence: true as const } : {}),
 			...(request.threadId ? { threadId: request.threadId } : {}),
 			task: { kind: "agent_turn" },
 		};
@@ -125,6 +126,7 @@ export class WorkerReplyRouting {
 			queued = targetMailbox.enqueueWithReceipt({
 				kind: activity === "active" ? "steer" : "follow_up",
 				content: message,
+				...(request.externalEvidence ? { externalEvidence: true as const } : {}),
 				senderAgentId: sourceAgentId,
 				replyToMessageId: request.messageId,
 				...(request.receiptOrigin ? { receiptOrigin: request.receiptOrigin } : {}),

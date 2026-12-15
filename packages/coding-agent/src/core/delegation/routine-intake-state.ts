@@ -38,9 +38,13 @@ export function admitRoutineIntake(
 			? input.target.parentSessionId
 			: input.target.kind === "bot" && input.botProjectCwd
 				? input.receiptOrigin?.sessionId
-				: undefined;
+				: input.target.kind === "team" && input.teamProjectCwd && input.target.teamIncarnationId
+					? input.teamAuthorSessionId
+					: undefined;
 	if (!parentSessionId || !input.createOnly || input.expectedRevision !== undefined)
 		throw new Error("A routine intake creation needs a create-only, session-anchored target.");
+	if (input.target.kind === "team" && !origin.sourceId.startsWith(`${parentSessionId}/`))
+		throw new Error("Team intake source does not belong to its author session.");
 	if (
 		state.intakeOrigins.has(origin.key) ||
 		state.intakeSessions.get(parentSessionId)?.answered?.includes(origin.sourceId)
@@ -62,9 +66,11 @@ export function admitRoutineIntake(
 			routine.origin &&
 			(routine.target.kind === "session"
 				? routine.target.parentSessionId === parentSessionId
-				: routine.target.kind === "bot" &&
-					!!routine.botProjectCwd &&
-					routine.receiptOrigin?.sessionId === parentSessionId)
+				: routine.target.kind === "team"
+					? routine.origin.sourceId.startsWith(`${parentSessionId}/`)
+					: routine.target.kind === "bot" &&
+						!!routine.botProjectCwd &&
+						routine.receiptOrigin?.sessionId === parentSessionId)
 		)
 			live++;
 	if (live >= ROUTINE_INTAKE_LIVE_CAP)
@@ -131,10 +137,17 @@ export function recordRoutineToolAnswers(
 	sourceIds: readonly string[],
 	at: number,
 	receiptOrigin?: RoutineSaveOrigin["receiptOrigin"],
+	teamAuthorSessionId?: string,
 ): void {
 	const parentSessionId =
-		target.kind === "session" ? target.parentSessionId : target.kind === "bot" ? receiptOrigin?.sessionId : undefined;
+		target.kind === "session"
+			? target.parentSessionId
+			: target.kind === "bot"
+				? receiptOrigin?.sessionId
+				: teamAuthorSessionId;
 	if (!parentSessionId) throw new Error("Routine answers need a session-anchored target.");
+	if (target.kind === "team" && sourceIds.some((id) => !id.startsWith(`${parentSessionId}/`)))
+		throw new Error("Team answer source does not belong to its author session.");
 	writeRoutineIntakeSession(state, parentSessionId, at, (current) => {
 		const fresh = new Set(sourceIds);
 		const answered = [...(current?.answered ?? []).filter((sourceId) => !fresh.has(sourceId)), ...fresh].slice(

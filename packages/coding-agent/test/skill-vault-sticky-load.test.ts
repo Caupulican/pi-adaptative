@@ -66,6 +66,62 @@ it("reauthorizes model loads after a batch lookup refreshes the catalog", () => 
 	}
 });
 
+it.each([
+	["effects", "effects: [network]"],
+	["model invocation", "disable-model-invocation: true"],
+	["workflow triggers", "triggers: [deploy workflow]"],
+	["name", "name: replacement"],
+])("rejects stale %s metadata before returning a changed skill body", (_label, changed) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-policy-change-"));
+	try {
+		const path = writeSkill(root, "fixture", "Original guidance.");
+		const discover = () => loadSkillsFromDir({ dir: root, source: "user" }).skills;
+		let skills = discover();
+		const vault = new SkillVaultController({ getSkills: () => skills });
+		const name = changed.startsWith("name:") ? "" : "name: fixture\n";
+		writeFileSync(path, `---\n${name}description: Guidance for fixture\n${changed}\n---\n\nNew guidance.\n`);
+		expect(vault.read("fixture", "model", true)).toMatchObject({ ok: false, reason: "invalid_body" });
+		expect(vault.load("fixture", "model")).toMatchObject({ ok: false, reason: "invalid_body" });
+		skills = discover();
+		if (changed.startsWith("triggers:")) expect(vault.load("fixture", "model")).toMatchObject({ ok: true });
+		if (changed.startsWith("effects:")) expect(vault.read("fixture", "model", true)).toMatchObject({ ok: false });
+		if (changed.startsWith("disable-model")) expect(vault.load("fixture", "model")).toMatchObject({ ok: false });
+		if (changed.startsWith("name:")) expect(vault.load("fixture", "model")).toMatchObject({ ok: false });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("preserves an owner selection ahead of unpinned model skills under capacity pressure", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-owner-skill-capacity-"));
+	try {
+		for (const name of ["owner", "model-first", "model-second", "workflow"]) writeSkill(root, name, name);
+		writeFileSync(
+			join(root, "workflow", "SKILL.md"),
+			"---\nname: workflow\ndescription: Guidance for workflow\ntriggers: [workflow]\n---\n\nworkflow\n",
+		);
+		const skills = loadSkillsFromDir({ dir: root, source: "user" }).skills;
+		let now = 0;
+		const vault = new SkillVaultController({ getSkills: () => skills, now: () => now++ });
+		expect(vault.load("owner", "user").ok).toBe(true);
+		expect(vault.load("model-first", "model").ok).toBe(true);
+		expect(vault.load("model-second", "model").ok).toBe(true);
+		expect(vault.load("workflow", "model")).toMatchObject({ ok: true, evicted: ["model-first"] });
+		expect(vault.previewSkillSections().map((section) => section.name)).toEqual([
+			"owner",
+			"model-second",
+			"workflow",
+		]);
+		const pinnedVault = new SkillVaultController({ getSkills: () => skills, now: () => now++ });
+		expect(pinnedVault.load("model-first", "model", true).ok).toBe(true);
+		expect(pinnedVault.load("model-second", "model", true).ok).toBe(true);
+		expect(pinnedVault.load("owner", "user").ok).toBe(true);
+		expect(pinnedVault.load("workflow", "model")).toMatchObject({ ok: true, evicted: ["owner"] });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 it("allocates pins released by the same batch's evictions", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-pins-"));
 	try {
@@ -107,6 +163,65 @@ it("rechecks earlier skills against the catalog refreshed by a later file change
 		expect(sections.map((section) => section.name)).toEqual(["second"]);
 		expect(sections[0]?.section).toContain("Revised later guidance.");
 		expect(refreshSkills).toHaveBeenCalledOnce();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("switches an unpinned model workflow only after a successful replacement while keeping deliberate context", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-workflow-scope-"));
+	try {
+		for (const name of ["owner", "first", "second", "third"]) {
+			const path = writeSkill(root, name, name);
+			writeFileSync(
+				path,
+				`---\nname: ${name}\ndescription: Guidance for ${name}\ntriggers: [${name}]\n---\n\n${name}\n`,
+			);
+		}
+		const skills = loadSkillsFromDir({ dir: root, source: "user" }).skills;
+		const vault = new SkillVaultController({ getSkills: () => skills });
+		const names = () => vault.previewSkillSections().map((section) => section.name);
+		expect(vault.load("owner", "user").ok).toBe(true);
+		expect(vault.load("owner", "model").ok).toBe(true);
+		expect(vault.load("first", "model").ok).toBe(true);
+		vault.commitSkillSections();
+		expect(vault.load("missing", "model").ok).toBe(false);
+		expect(names()).toEqual(["owner", "first"]);
+		expect(vault.load("second", "model", true)).toMatchObject({ ok: true, evicted: ["first"] });
+		expect(names()).toEqual(["owner", "second"]);
+		expect(vault.load("third", "model").ok).toBe(true);
+		expect(names()).toEqual(["owner", "second", "third"]);
+		vault.unload();
+		expect(vault.loadMany(["first", "second"], "model").ok).toBe(true);
+		expect(names()).toEqual(["first", "second"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("stops projecting a removed skill even if refreshing its inventory must wait for the turn", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-revocation-"));
+	try {
+		const path = writeSkill(root, "old-workflow", "Retired instructions.");
+		let skills = loadSkillsFromDir({ dir: root, source: "user" }).skills;
+		const pending: Array<() => void> = [];
+		const vault = new SkillVaultController({
+			getSkills: () => skills,
+			refreshSkills: () => {
+				skills = loadSkillsFromDir({ dir: root, source: "user" }).skills;
+			},
+			requestLiveRefresh: (apply) => {
+				pending.push(apply);
+				return true;
+			},
+		});
+		expect(vault.load("old-workflow", "model").ok).toBe(true);
+		expect(vault.commitSkillSections()).toHaveLength(1);
+		rmSync(path);
+		expect(vault.previewSkillSections()).toEqual([]);
+		expect(pending).toHaveLength(1);
+		pending[0]!();
+		expect(vault.commitSkillSections()).toEqual([]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
