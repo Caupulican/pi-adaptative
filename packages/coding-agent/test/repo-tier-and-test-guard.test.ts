@@ -252,6 +252,12 @@ describe("local-test-on-demand guard", () => {
 
 		for (const cmd of [
 			"npm test",
+			"npm --workspace app test",
+			"npm -w app run test:unit",
+			"npm run --workspace=app test:unit",
+			"pnpm -w test",
+			"pnpm --filter app run test:unit",
+			"yarn --cwd app test",
 			"npx vitest run",
 			"npm run check:harness-journeys",
 			"cargo test",
@@ -325,6 +331,9 @@ describe("local-test-on-demand guard", () => {
 			"Do you have permission to use Windows for tests?",
 			"Wait for approval before publishing.",
 			"If CI fails, tell me.",
+			"But wait for approval before publishing.",
+			"However, if CI fails, tell me.",
+			"Actually, run tests.",
 			"Run tests. Is this a question?",
 			'The log says "Run tests."',
 		])
@@ -333,6 +342,11 @@ describe("local-test-on-demand guard", () => {
 			"Run tests. Actually, do not run any tests.",
 			"Run tests in CI only.",
 			"Run tests. CI only.",
+			"Run tests. But only in CI.",
+			"Run tests. Don’t run locally.",
+			"Run tests. Actually, no local runs.",
+			"Run tests. However, not locally.",
+			"Run tests. But please wait for my approval.",
 			"Run tests. Only after I approve.",
 			"Run tests. Wait for my approval.",
 			"Run tests. Not yet.",
@@ -352,6 +366,7 @@ describe("local-test-on-demand guard", () => {
 			expect(localTestInstruction(text)).toBe("revoke");
 
 		expect(localTestInstruction("Run tests. Windows only.")).toBe("windows");
+		expect(localTestInstruction("Run tests. But only on Windows.")).toBe("windows");
 		expect(localTestInstruction("Run tests on Windows only.")).toBe("windows");
 		expect(localTestInstruction("Run Windows-only tests.")).toBe("windows");
 		expect(localTestInstruction("Windows only.")).toBe("revoke");
@@ -471,6 +486,13 @@ describe("local-test-on-demand guard", () => {
 		"Run tests only on CI.",
 		"Run tests only after I approve.",
 		"Run unit tests only.",
+		"But only in CI.",
+		"Don’t run locally.",
+		"Do not run locally.",
+		"No local runs.",
+		"Not locally.",
+		"However, please wait for approval.",
+		"But not yet.",
 		"Only after I approve.",
 		"CI only.",
 		"CI-only.",
@@ -483,6 +505,7 @@ describe("local-test-on-demand guard", () => {
 		const worker = { origin: state.origin, receipt };
 		expect(permission.current(cwd, worker)).toBe("local");
 		queue("If CI fails, tell me.").deliver();
+		queue("Wait for approval before publishing.").deliver();
 		expect(permission.current(cwd)).toBe("local");
 		const pending = queue(restriction);
 		expect(permission.current(cwd)).toBeUndefined();
@@ -569,6 +592,46 @@ describe("local-test-on-demand guard", () => {
 				permission: () => "local",
 			});
 			expect(denied?.reason).toContain("cargo bench");
+		} finally {
+			rmSync(cwd, { force: true, recursive: true });
+		}
+	});
+
+	it("checks trial commands inside named test scripts and npm lifecycle hooks", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-named-script-policy-"));
+		const run = (command: string, scope: "local" | { runner: string }) =>
+			enforceLocalTestOnDemand({
+				toolName: "bash",
+				args: { command },
+				cwd,
+				ownerRules: [],
+				setting: true,
+				permission: () => scope,
+			});
+		try {
+			const npm = { runner: "npm test" };
+			for (const name of ["pretest", "test", "posttest"]) {
+				writeFileSync(
+					join(cwd, "package.json"),
+					JSON.stringify({
+						scripts: { test: "vitest run", [name]: "vitest run && cargo bench", "test:unit": "npm run test" },
+					}),
+				);
+				for (const scope of ["local", npm] as const) {
+					expect(run("npm test", scope)?.reason).toContain("cargo bench");
+					expect(run("npm test -- --ignore-scripts", scope)?.reason).toContain("cargo bench");
+					expect(run("npm test --ignore-scripts", scope)?.block).toBe(name === "test" ? true : undefined);
+				}
+				expect(run("npm run test:unit", "local")?.reason).toContain("cargo bench");
+			}
+			writeFileSync(
+				join(cwd, "package.json"),
+				JSON.stringify({ scripts: { test: "npm run verify", verify: "vitest run" } }),
+			);
+			expect(run("npm test", npm)).toBeUndefined();
+			expect(run("npm test && npm run verify", npm)?.reason).toContain("vitest");
+			expect(run("npm test && vitest run", npm)?.block).toBe(true);
+			expect(run("npm test", { runner: "vitest" })?.block).toBe(true);
 		} finally {
 			rmSync(cwd, { force: true, recursive: true });
 		}

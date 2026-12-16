@@ -56,6 +56,8 @@ function isTestScriptName(scriptName: string): boolean {
 interface TestScan {
 	readonly scripts: Map<string, string | undefined>;
 	readonly permission?: (cwd: string) => LocalTestScope | undefined;
+	/** An exact package test request covers ordinary test commands inside its script tree only. */
+	readonly packageRunner?: string;
 }
 
 function classifyPackageScript(
@@ -65,7 +67,7 @@ function classifyPackageScript(
 	lifecycle: boolean,
 ): string | undefined {
 	if (!cwd) return;
-	const key = `${cwd}\0${lifecycle}\0${script}`;
+	const key = `${cwd}\0${lifecycle}\0${scan.packageRunner ?? ""}\0${script}`;
 	if (scan.scripts.has(key)) return scan.scripts.get(key);
 	if (scan.scripts.size >= MAX_SCANNED_PACKAGE_SCRIPTS) return;
 	scan.scripts.set(key, undefined); // Break recursive scripts. Repeated calls retain their actual classification.
@@ -176,22 +178,35 @@ function classifySingleInvocation(
 	if (tool === "deno" && pos[0] === "test") return "deno test";
 
 	if (NODE_PKG_MANAGERS.has(tool)) {
-		const sub = pos[0]?.toLowerCase() ?? "";
-		if (sub === "t" || sub === "test") return `${tool} ${sub}`;
-		if ((sub === "run" || sub === "run-script") && pos[1]) {
-			if (isTestScriptName(pos[1])) return `${tool} run ${pos[1]}`;
-			// shortcut: workspace-selected scripts are classified by name until their manifest owner can be resolved.
-			if (
-				rest.some((arg) => /^(?:--workspace(?:=|$)|-w$|--workspaces$|--prefix(?:=|$)|--cwd(?:=|$)|-C$)/.test(arg))
-			) {
-				return undefined;
+		const options = beforeSeparator(rest);
+		const operands: string[] = [];
+		let selected = false;
+		for (let i = 0; i < rest.length; i++) {
+			const option = rest[i]!;
+			if (!option.startsWith("-")) operands.push(option);
+			else if (i >= options.length) continue;
+			else if (/^(?:--workspaces|--workspace-root)$/.test(option) || (tool === "pnpm" && option === "-w")) {
+				selected = true;
+			} else if (/^(?:--workspace|-w|--prefix|--cwd|-C|--dir|--filter|-F)(?:=|$)/.test(option)) {
+				selected = true;
+				if (!option.includes("=")) i++;
 			}
-			const lifecycle = tool === "npm" && !rest.some((arg) => /^--ignore-scripts(?:=true)?$/.test(arg));
-			return classifyPackageScript(pos[1], cwd, scan, lifecycle);
+		}
+		const sub = operands[0]?.toLowerCase() ?? "";
+		const direct = sub === "t" || sub === "test";
+		const script = direct ? "test" : sub === "run" || sub === "run-script" ? operands[1] : undefined;
+		if (script) {
+			const runner = direct ? `${tool} ${sub}` : isTestScriptName(script) ? `${tool} run ${script}` : undefined;
+			if (direct && tool === "bun") return runner; // Bun has a built-in test runner.
+			// shortcut: workspace-selected scripts are classified by name until their manifest owner can be resolved.
+			if (selected) return runner;
+			const lifecycle = tool === "npm" && !options.some((arg) => /^--ignore-scripts(?:=true)?$/.test(arg));
+			const nested = direct && !scan.packageRunner ? { ...scan, packageRunner: runner } : scan;
+			return classifyPackageScript(script, cwd, nested, lifecycle) ?? runner;
 		}
 		if (sub === "exec" || sub === "x") {
 			const nestedIdx = rest.indexOf("--");
-			const innerArgv = nestedIdx >= 0 ? rest.slice(nestedIdx + 1) : pos.slice(1);
+			const innerArgv = nestedIdx >= 0 ? rest.slice(nestedIdx + 1) : operands.slice(1);
 			return classifySingleInvocation(innerArgv, cwd, scan);
 		}
 	}
@@ -219,13 +234,18 @@ function windowsInvocation(argv: readonly string[]): boolean {
 	return process.platform === "win32" || /\.exe$/i.test(executable) || isWindowsPowerShellInvocation(argv);
 }
 
-function requestedInvocation(scope: LocalTestScope, argv: readonly string[], runner: string): boolean {
+function requestedInvocation(
+	scope: LocalTestScope,
+	argv: readonly string[],
+	runner: string,
+	packageRunner?: string,
+): boolean {
 	// A request for tests does not include benchmark, probe, stress, soak or fuzz trials.
 	if (/(?:^|[./\s:_-])(?:bench(?:mark)?s?|probes?|stress|soak|fuzz)(?:$|[./\s:_-])/i.test(runner)) return false;
 	if (runner.includes(" -> ") || argv.includes("bench") || argv.includes("--bench")) return false;
 	if (scope === "local") return true;
 	if (scope === "windows") return windowsInvocation(argv);
-	if (scope.runner.includes(" ")) return runner === scope.runner;
+	if (scope.runner.includes(" ")) return runner === scope.runner || packageRunner === scope.runner;
 	const offset = WRAPPED_EXEC_RUNNERS.has(commandBasename(argv[0]!)) ? 1 : 0;
 	if (!argv[offset] || commandBasename(argv[offset]) !== scope.runner) return false;
 	const first = offset + (argv[offset + 1] === "run" ? 2 : 1);
@@ -265,7 +285,7 @@ function classifyShellTestExecution(
 		const runner = classifySingleInvocation(argv, executionCwd, scan);
 		if (!runner) continue;
 		const scope = executionCwd && scan.permission?.(executionCwd);
-		if (scope && requestedInvocation(scope, argv, runner)) continue;
+		if (scope && requestedInvocation(scope, argv, runner, scan.packageRunner)) continue;
 		return { matched: true, runner, command: argv.join(" ") };
 	}
 	return undefined;

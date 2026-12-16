@@ -986,6 +986,8 @@ Enforced by: packages/coding-agent/test/return-brief.test.ts; packages/coding-ag
 **A call owns its identity until it settles.** Direct and nested worker calls reserve the same IDs
 before admission. Neither a duplicate nor a cancelled waiter can release a live reservation. Check
 that the original request still owns the call before consuming approval or starting the body.
+Revocation at start keeps the tool body from running. A direct call reports a policy denial.
+An uncaught nested denial rejects the enclosing Code Mode call with `codemode_tool_refused`.
 Enforced by: packages/coding-agent/test/lane-tool-admission.test.ts
 
 **Worker dispatch preserves who initiated the work.** A typed owner request carries explicit owner
@@ -1880,6 +1882,9 @@ instruction or a requirement to wait for approval suspends local execution as so
 queued and revokes the grant on delivery. Branch lineage, working directory, task identity
 and worker origin constrain reuse. Replayed history cannot grant permission after a restart.
 Check final commands before launch, including Windows test executables and compound shell commands.
+Check declared package scripts and their active npm hooks even when the script is named `test`.
+Permission for `npm test` covers the ordinary tests in that invocation. A separate command
+or a benchmark still needs its own authorization.
 Cargo test compilation with `--no-run` before the argument separator remains a build.
 Enforced by: packages/coding-agent/src/core/autonomy/local-test-permission.ts, packages/coding-agent/src/core/autonomy/test-execution-guard.ts, packages/coding-agent/test/repo-tier-and-test-guard.test.ts, packages/coding-agent/test/lane-tool-admission.test.ts, packages/coding-agent/test/worker-execution-boundary.test.ts
 

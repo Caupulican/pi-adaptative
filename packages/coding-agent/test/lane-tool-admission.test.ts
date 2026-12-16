@@ -2450,7 +2450,9 @@ describe("worker authority at physical start", () => {
 		"rechecks final arguments and current cwd before a standalone or nested effect (nested=%s)",
 		async (nested) => {
 			const directory = mkdtempSync(join(tmpdir(), "pi-worker-final-start-"));
-			writeFileSync(join(directory, "file"), "private content must not be read");
+			const readFile = vi.fn(async () => Buffer.from("private content must not be read"));
+			const access = vi.fn(async () => {});
+			writeFileSync(join(directory, "file"), "");
 			let permitted = true;
 			const checked: Array<{ toolName: string; args: unknown; cwd: string }> = [];
 			const surface = createLaneToolSurface({
@@ -2458,7 +2460,7 @@ describe("worker authority at physical start", () => {
 				grant: makeGrant(directory, ["read", "execute"], 5),
 				toolManifests: [makeReadManifest(), makeExecuteManifest()],
 				writeEnabled: false,
-				sharedToolOptions: { codeMode: { enabled: true } },
+				sharedToolOptions: { codeMode: { enabled: true }, read: { operations: { access, readFile } } },
 				checkBeforeStart: (toolName, args, cwd) => {
 					checked.push({ toolName, args, cwd });
 					return permitted ? undefined : { block: true, reason: "Testing permission revoked" };
@@ -2476,18 +2478,15 @@ describe("worker authority at physical start", () => {
 					"physical-start",
 					nested ? { code: 'return await tools.read({path:"file"});' } : { path: "file" },
 				);
-				if (nested) {
-					const result = await run;
-					const text = result.content
-						.filter((block) => block.type === "text")
-						.map((block) => block.text)
-						.join("\n");
-					expect(text).toContain("Testing permission revoked");
-					expect(text).not.toContain("private content must not be read");
-				} else {
-					await expect(run).rejects.toThrow("Testing permission revoked");
-				}
-				expect(checked.some((call) => call.toolName === "read" && call.cwd === directory)).toBe(true);
+				await expect(run).rejects.toMatchObject({
+					message: expect.stringContaining("Testing permission revoked"),
+					...(nested
+						? { failureCode: "codemode_tool_refused", errorKind: "operation_outcome" }
+						: { name: "AgentToolPolicyDeniedError" }),
+				});
+				expect(checked.at(-1)).toMatchObject({ toolName: "read", args: { path: "file" }, cwd: directory });
+				expect(access).not.toHaveBeenCalled();
+				expect(readFile).not.toHaveBeenCalled();
 			} finally {
 				unsubscribe();
 				await surface.dispose();
