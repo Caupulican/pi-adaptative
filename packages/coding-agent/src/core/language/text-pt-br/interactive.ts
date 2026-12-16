@@ -85,8 +85,8 @@ export const INTERACTIVE = {
 	switchedTo: (model: string, level: string | undefined) =>
 		level ? `Trocado para ${model} (raciocínio: ${level})` : `Trocado para ${model}`,
 	thinkingBlocks: (hidden: boolean) => `Blocos de raciocínio: ${hidden ? "ocultos" : "visíveis"}`,
-	onlyOneModelInScope: "Só um modelo no escopo",
-	onlyOneModelAvailable: "Só um modelo disponível",
+	noOtherModelInScope: "Nenhum outro modelo disponível no escopo",
+	noOtherModelAvailable: "Nenhum outro modelo disponível",
 	historyHiddenForTyping: (keys: string) =>
 		`Histórico oculto para a digitação ficar rápida. Aperte ${keys} para carregar o histórico da sessão.`,
 	olderHistoryHidden: (components: number) =>

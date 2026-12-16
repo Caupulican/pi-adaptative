@@ -242,57 +242,92 @@ it("resolves a key-only CLI identity before binding, without consulting or repla
 	expect(request).toHaveBeenCalledTimes(1);
 });
 
-it("cycles the current scoped catalog and never persists a retired or superseded selection", async () => {
-	const { dir, storage, request, modelsFile, expire } = setup();
-	const registry = ModelRegistry.create(storage, modelsFile);
-	const third = { ...row, id: "example/other" };
-	request.mockResolvedValueOnce(Response.json({ ...snapshot, data: [...snapshot.data, third] }));
-	await registry.refreshForDiscovery();
-	const current = registry.find(provider, flash)!;
-	const retired = registry.find(provider, added)!;
-	const previous = registry.find(provider, third.id)!;
-	const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(dir), dir);
-	const settings = SettingsManager.inMemory();
-	const { session } = await createAgentSession({
-		cwd: dir,
-		agentDir: dir,
-		sessionManager,
-		authStorage: storage,
-		modelRegistry: registry,
-		settingsManager: settings,
-		systemOneEnabled: false,
-		tools: [],
-		model: current,
-		scopedModels: [{ model: current }, { model: retired }, { model: previous, thinkingLevel: "high" }],
-	});
-	try {
-		const save = vi.spyOn(settings, "setDefaultModelAndProvider");
-		expire();
-		const updated = { ...third, name: "Updated", aliases: [added], pricing: { ...row.pricing, inputCost: 7 } };
-		request.mockResolvedValueOnce(Response.json({ ...snapshot, catalogVersion: "v2", data: [row, updated] }));
+it.each(["forward", "backward"] as const)(
+	"cycles %s past retired entries and out of a retired model",
+	async (direction) => {
+		const { dir, storage, request, modelsFile, expire } = setup();
+		const registry = ModelRegistry.create(storage, modelsFile);
+		const third = { ...row, id: "example/other" };
+		request.mockResolvedValueOnce(Response.json({ ...snapshot, data: [...snapshot.data, third] }));
 		await registry.refreshForDiscovery();
-		expect(registry.find(provider, added)?.id).toBe(third.id);
-		expect(registry.resolveSelectionModel(retired)).toBeUndefined();
-		const custom = { ...previous, baseUrl: "https://caller.invalid" };
-		expect(registry.resolveSelectionModel(custom)).toBe(custom);
-		const edits = sessionManager.getBranch().length;
-		await expect(session.setModel(retired)).rejects.toThrow("no longer available");
-		await expect(session.setModel(previous, { isCurrent: () => false })).rejects.toThrow("superseded");
-		expect(sessionManager.getBranch()).toHaveLength(edits);
-		expect(save).not.toHaveBeenCalled();
-		await expect(session.cycleModel()).resolves.toMatchObject({
-			model: { provider, id: third.id, cost: { input: 7 } },
-			thinkingLevel: "high",
-			isScoped: true,
+		const current = registry.find(provider, flash)!;
+		const retired = registry.find(provider, added)!;
+		const previous = registry.find(provider, third.id)!;
+		const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(dir), dir);
+		const settings = SettingsManager.inMemory();
+		const { session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			sessionManager,
+			authStorage: storage,
+			modelRegistry: registry,
+			settingsManager: settings,
+			systemOneEnabled: false,
+			tools: [],
+			model: current,
+			scopedModels: [
+				{ model: current, thinkingLevel: "high" },
+				{ model: retired },
+				{ model: previous, thinkingLevel: "high" },
+			],
 		});
-		expect(save).toHaveBeenCalledExactlyOnceWith(provider, third.id);
-		registry.setProviderModelScope(provider, [third.id]);
-		await expect(session.cycleModel()).resolves.toBeUndefined();
-		expect(save).toHaveBeenCalledTimes(1);
-	} finally {
-		await session.disposeAndWait();
-	}
-});
+		try {
+			const save = vi.spyOn(settings, "setDefaultModelAndProvider");
+			expire();
+			const updated = { ...third, name: "Updated", aliases: [added], pricing: { ...row.pricing, inputCost: 7 } };
+			request.mockResolvedValueOnce(Response.json({ ...snapshot, catalogVersion: "v2", data: [row, updated] }));
+			await registry.refreshForDiscovery();
+			expect(registry.find(provider, added)?.id).toBe(third.id);
+			expect(registry.resolveSelectionModel(retired)).toBeUndefined();
+			const custom = { ...previous, baseUrl: "https://caller.invalid" };
+			expect(registry.resolveSelectionModel(custom)).toBe(custom);
+			const edits = sessionManager.getBranch().length;
+			await expect(session.setModel(retired)).rejects.toThrow("no longer available");
+			await expect(session.setModel(previous, { isCurrent: () => false })).rejects.toThrow("superseded");
+			expect(sessionManager.getBranch()).toHaveLength(edits);
+			expect(save).not.toHaveBeenCalled();
+			await expect(session.cycleModel(direction)).resolves.toMatchObject({
+				model: { provider, id: third.id, cost: { input: 7 } },
+				thinkingLevel: "high",
+				isScoped: true,
+			});
+			expect(save).toHaveBeenCalledExactlyOnceWith(provider, third.id);
+			registry.setProviderModelScope(provider, [third.id]);
+			await expect(session.cycleModel(direction)).resolves.toBeUndefined();
+			expect(save).toHaveBeenCalledTimes(1);
+
+			registry.setProviderModelScope(provider, undefined);
+			expire();
+			request.mockResolvedValueOnce(Response.json({ ...snapshot, catalogVersion: "v3", data: [row] }));
+			await registry.refreshForDiscovery();
+			expect(registry.resolveSelectionModel(session.model!)).toBeUndefined();
+			await expect(session.cycleModel(direction)).resolves.toMatchObject({
+				model: { provider, id: flash },
+				thinkingLevel: "high",
+				isScoped: true,
+			});
+			expect(save).toHaveBeenLastCalledWith(provider, flash);
+			const settled = sessionManager.getBranch().length;
+			await expect(session.cycleModel(direction)).resolves.toBeUndefined();
+			session.setScopedModels([]);
+			await expect(session.cycleModel(direction)).resolves.toBeUndefined();
+			expect(sessionManager.getBranch()).toHaveLength(settled);
+			expect(save).toHaveBeenCalledTimes(2);
+
+			expire();
+			request.mockResolvedValueOnce(
+				Response.json({ ...snapshot, catalogVersion: "v4", data: [...snapshot.data, third] }),
+			);
+			await registry.refreshForDiscovery();
+			session.setScopedModels([{ model: retired }, { model: previous }]);
+			await expect(session.cycleModel(direction)).resolves.toMatchObject({
+				model: { provider, id: direction === "forward" ? added : third.id },
+			});
+		} finally {
+			await session.disposeAndWait();
+		}
+	},
+);
 
 it.each(["memory", "disk"])(
 	"keeps registered Command Code metadata aligned with the active key: %s",

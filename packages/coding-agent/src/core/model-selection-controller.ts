@@ -231,7 +231,7 @@ export class ModelSelectionController {
 	 * Cycle to next/previous model.
 	 * Uses scoped models (from --models flag) if available, otherwise all available models.
 	 * @param direction - "forward" (default) or "backward"
-	 * @returns The new model info, or undefined if only one model available
+	 * @returns The new model info, or undefined if no alternative is available
 	 */
 	async cycleModel(
 		direction: "forward" | "backward" = "forward",
@@ -243,20 +243,21 @@ export class ModelSelectionController {
 			(current) => {
 				const scoped = this.deps.getScopedModels();
 				const registry = this.deps.getModelRegistry();
-				const choices = scoped?.flatMap((entry) => {
-					const model = registry.resolveSelectionModel(entry.model);
-					return model && registry.hasConfiguredAuth(model) ? [{ ...entry, model }] : [];
-				});
-				isScoped = choices !== undefined;
-				const models = choices ? choices.map((entry) => entry.model) : registry.getAvailable();
-				if (models.length <= 1) return undefined;
-				const index = Math.max(
-					0,
-					models.findIndex((candidate) => modelsAreEqual(candidate, current)),
-				);
+				isScoped = scoped !== undefined;
+				const models = scoped?.map((entry) => entry.model) ?? registry.getAvailable();
+				// Locate the current slot before filtering. Even a retired slot anchors the saved cycle order.
+				let index = models.findIndex((candidate) => modelsAreEqual(candidate, current));
 				const offset = direction === "forward" ? 1 : -1;
-				const next = (index + offset + models.length) % models.length;
-				return choices?.[next] ?? { model: models[next] };
+				if (index < 0 && offset < 0) index = 0;
+				for (let visited = 0; visited < models.length; visited++) {
+					index = (index + offset + models.length) % models.length;
+					const candidate = models[index];
+					if (modelsAreEqual(candidate, current)) continue;
+					if (!scoped) return { model: candidate };
+					const model = registry.resolveSelectionModel(candidate);
+					if (model && registry.hasConfiguredAuth(model)) return { ...scoped[index], model };
+				}
+				return undefined;
 			},
 			assertCurrent,
 		);

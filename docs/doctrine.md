@@ -1818,7 +1818,10 @@ catalog before selection and validate the exact identity and provider scope agai
 binding. Listing models never binds a key. A newer model command or overlay supersedes
 pending discovery. At commit, resolve scoped registry models by current identity, preserving
 caller-owned definitions and explicit effort choices. A retired ID cannot become an alias
-or default through cycling. A normal editor close commits the latest outstanding scope edit.
+or default through cycling. Cycle from the current slot even if that model has been retired.
+When the slot is absent, start at the first or last eligible entry according to direction.
+Select a sole remaining alternative once. Without an alternative, leave the session unchanged.
+A normal editor close commits the latest outstanding scope edit.
 Enforced by: packages/ai/test/command-code-catalog.test.ts; packages/coding-agent/test/command-code-catalog.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts
 
 **Sign-in state describes the active credential and its local lifetime.** A runtime override wins

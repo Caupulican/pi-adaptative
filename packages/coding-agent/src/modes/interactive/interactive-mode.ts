@@ -2225,7 +2225,7 @@ export class InteractiveMode {
 			if (result === undefined) {
 				const words = interfaceText().interactive;
 				this.showStatus(
-					this.session.scopedModels.length > 0 ? words.onlyOneModelInScope : words.onlyOneModelAvailable,
+					this.session.scopedModels.length > 0 ? words.noOtherModelInScope : words.noOtherModelAvailable,
 				);
 			} else {
 				this.footer.invalidate();

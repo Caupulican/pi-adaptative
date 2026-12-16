@@ -79,8 +79,8 @@ export const INTERACTIVE = {
 	switchedTo: (model: string, level: string | undefined) =>
 		level ? `Switched to ${model} (thinking: ${level})` : `Switched to ${model}`,
 	thinkingBlocks: (hidden: boolean) => `Thinking blocks: ${hidden ? "hidden" : "visible"}`,
-	onlyOneModelInScope: "Only one model in scope",
-	onlyOneModelAvailable: "Only one model available",
+	noOtherModelInScope: "No other model available in scope",
+	noOtherModelAvailable: "No other model available",
 	historyHiddenForTyping: (keys: string) =>
 		`History hidden for typing performance. Press ${keys} to load session history.`,
 	olderHistoryHidden: (components: number) =>

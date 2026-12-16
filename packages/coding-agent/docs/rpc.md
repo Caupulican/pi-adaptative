@@ -274,7 +274,8 @@ Response contains the full [Model](#model) object:
 
 #### cycle_model
 
-Cycle to the next available model. Returns `null` data if only one model available.
+Cycle to the next available model. If the current model is no longer available, cycling can
+select the sole remaining alternative. Returns `null` when there is no other eligible model.
 
 ```json
 {"type": "cycle_model"}
