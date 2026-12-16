@@ -35,12 +35,8 @@ export class LaneToolUsage {
 		if (this.closed) throw new Error("Lane tool usage owner is closed.");
 	}
 
-	/** Execution may stop awaiting a tool before its service response finishes decoding. */
-	async run<T extends AgentToolResult<unknown>>(
-		toolCallId: string,
-		invoke: () => Promise<T> | T,
-		knownLocal = false,
-	): Promise<T> {
+	/** Nested execution must check before notifying observers, not only when entering the tool body. */
+	assertAvailable(toolCallId: string): void {
 		this.assertOpen();
 		if (
 			this.activeInvocations.has(toolCallId) ||
@@ -49,6 +45,15 @@ export class LaneToolUsage {
 		) {
 			throw new Error("Lane tool invocation identity is already active.");
 		}
+	}
+
+	/** Execution may stop awaiting a tool before its service response finishes decoding. */
+	async run<T extends AgentToolResult<unknown>>(
+		toolCallId: string,
+		invoke: () => Promise<T> | T,
+		knownLocal = false,
+	): Promise<T> {
+		this.assertAvailable(toolCallId);
 		this.beginInvocation();
 		if (knownLocal) this.knownLocalInvocations.add(toolCallId);
 		this.activeInvocations.add(toolCallId);

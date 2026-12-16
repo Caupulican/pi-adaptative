@@ -930,6 +930,25 @@ Enforced by: prose only
 
 ## Workers
 
+**The live view is not the audit log.** The workbench counts open peer findings, missing evidence and
+other checks separately. Use `/verification list` for those details and `/verify list` for retained
+failed checks. Completing a goal does not clear a failed check. A reviewed worker mutation is not
+verified work. It stops asking for that same review, not for a decision on a retry or another task.
+Enforced by: packages/coding-agent/test/return-brief.test.ts; packages/coding-agent/test/workbench-panes.test.ts; packages/coding-agent/test/interactive-command-composition.test.ts; packages/coding-agent/test/peer-review.test.ts
+
+**A call owns its identity until it settles.** Direct and nested worker calls reserve the same IDs
+before admission. Neither a duplicate nor a cancelled waiter can release a live reservation. Check
+that the original request still owns the call before consuming approval or starting the body.
+Enforced by: packages/coding-agent/test/lane-tool-admission.test.ts
+
+**Competence is not permission.** Comparable, verified outcomes can earn one bounded review of an
+agent's own work. Older evidence loses weight. Replays, unsupported claims and checks made before
+the last change do not promote. A correction breaks the streak. An eligible agent can inspect,
+prepare a proposed diff, or replace only text introduced by its own edits. The existing scope,
+subscription, budget, tool and cancellation rules still apply. A missing track record never blocks
+required work. Idle review prioritizes unfinished work and risks without overriding explicit preferences.
+Enforced by: packages/coding-agent/src/core/models/initiative.ts; packages/coding-agent/src/core/ordinary-initiative.ts; packages/coding-agent/src/core/delegation/worker-report-follow-up.ts; packages/coding-agent/test/initiative-evidence.test.ts; packages/coding-agent/test/worker-initiative.test.ts; packages/coding-agent/test/proactivity-priority.test.ts
+
 **The first tool-enabled turn owns the requested outcome.** A generated lead prompt covers
 action, recovery and verification before a goal or plan exists. A status question keeps the task
 open. A request for advice alone authorizes no edits. Persistent adds follow-through for pending
@@ -1006,6 +1025,12 @@ Named starts route their complete options, including `readOnly`, through host ad
 compiled options may select that specialist, while changed authority is refused before dispatch.
 The tool must not preempt that decision or silently discard options. Compatible idle specialists
 are reused automatically; independent parallel identities require an explicit justification.
+Among equivalent native workers in the same session, prefer the most recent eligible worker and
+break ties by ID. Do not silently choose between distinct worktrees or shared project contexts.
+Keep three eligible plain workers warm. Retire surplus workers only after physical release, accepted
+completion, delivery and required review. Recheck the current attempt, obligations, ownership and
+mailbox before retiring. Retiring a worker does not discard its transcript or mark owner notices read.
+The compact roster shows current work; the inspector retains routing and task details.
 One tool-call replay key identifies the same admitted task across branch-leaf changes.
 Status exposes only validated permission names bound to the selected
 attempt, never permission guesses or raw resource grants. Inspection pages omit opaque provider
@@ -1390,8 +1415,11 @@ their task and grant without parent approval. Peers provide independent review; 
 does not require a stronger model or higher effort. Explicit stronger selection retains its
 task-strength judgment. Host policy owns transitions, permissions, resource limits and cancellation;
 semantic uncertainty never creates authority or completes unresolved verification.
-An advisory uncertainty is resolved by the responsible model's evidence-backed decision, recorded
-separately from a judgment. Diagnostic status, retained evidence and advisory management remain
+For ordinary advisory questions, the host records the conservative path against the exact uncertain
+reading before removing it from the counter. Recovery batches those decisions in one transaction.
+Failed writes stay visible for retry. A worker-task fit
+question requires a specific adequate or inadequate decision from the responsible model. Decisions
+remain separate from judgments. Diagnostic status, retained evidence and advisory management remain
 available during an evaluator outage without clearing mandatory findings or creating proof receipts.
 Mandatory recovery also admits declared read-only tools, parsed observational shell calls, workspace
 inspection/registration, skill inspection, and goal evidence/read/reopen actions. Unknown or effectful
@@ -1914,6 +1942,7 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-15 | Pin earned initiative, worker reuse and retirement, focused rosters, idle review priorities and durable advisory settlement. |
 | 2026-12-15 | Made goal instructions turn-scoped, reconciled timeout recovery with live work, and pinned delivery retry and interrupted queue ownership. Defined owner-authorized clocks, local daily windows and the last point a queued check can expire. |
 | 2026-12-05 | Kept already-accepted frozen packed bytes compacted across context-store retention epoch bumps while refreshing `retrievalAvailable` from current store availability. |
 | 2026-12-03 | Consolidated live reload around cache custody, kept untrusted web output fenced through evidence storage and retrieval, and made the Brazilian Portuguese catalogue load on demand. |

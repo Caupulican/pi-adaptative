@@ -1,3 +1,5 @@
+import { singleLinePreview } from "@caupulican/pi-ai";
+import { redactSecrets } from "./projector.ts";
 import {
 	DOUBT_REASON_PREFIX,
 	PROGRAM_SETTLED_REASON,
@@ -35,10 +37,50 @@ export type ResolveSemanticDoubtResult = {
 	readonly reason?: "stale_question" | "not_owned" | "invalid_record" | "storage_unavailable";
 };
 
+const AUTOMATIC_REASON_LIMIT = 1000;
+const AUTOMATIC_EVIDENCE_LIMIT = 4000;
+
+/** Exact prefix of the worker task/model fitness question; it stays for explicit adequate/inadequate reasoning. */
+const WORKER_TASK_FIT_QUESTION_PREFIX = "worker_task_fit:";
+
+export function isWorkerTaskFitQuestion(question: string): boolean {
+	return question.startsWith(WORKER_TASK_FIT_QUESTION_PREFIX);
+}
+
+function boundedDecisionText(text: string, limit: number): string {
+	const redacted = redactSecrets(text);
+	return redacted.length <= limit ? redacted : `${redacted.slice(0, limit - 1)}…`;
+}
+
 /**
- * Advisory decisions only: the owning session may disposition its journal's questions, including
- * worker-task questions after reviewing the responsible worker's evidence. This never changes
- * same-lane verification obligations or execution grants.
+ * The automatic conservative disposition of one generic advisory question: keep the current path,
+ * cite this exact question and its recorded uncertain reading, and claim neither a verification
+ * pass nor a new judgment. Its settlement clock makes an immutable replay of the question identical.
+ */
+export function automaticConservativeDecision(doubt: SemanticDoubt): SemanticDoubtDecision {
+	const question = singleLinePreview(redactSecrets(doubt.question), 200);
+	const reading = singleLinePreview(redactSecrets(doubt.text || doubt.question), 240);
+	return {
+		evaluationId: doubt.evaluationId,
+		question: doubt.question,
+		disposition: "conservative_path",
+		reason: boundedDecisionText(
+			`Automatic conservative disposition: keep current behavior, obligations and grants while "${question}" remains uncertain.`,
+			AUTOMATIC_REASON_LIMIT,
+		),
+		evidence: boundedDecisionText(
+			`System One evaluation ${doubt.evaluationId} left advisory question ${doubt.question} uncertain on ${doubt.label} (program ${doubt.programId}): ${reading}. The automatic disposition keeps the existing state and makes no verification pass or new judgment.`,
+			AUTOMATIC_EVIDENCE_LIMIT,
+		),
+		decidedAt: doubt.at,
+	};
+}
+
+/**
+ * Advisory decisions only: generic questions are dispositioned automatically on a conservative path
+ * by the owning recorder, while the owning session may still disposition its journal's questions,
+ * including worker-task questions after reviewing the responsible worker's evidence. This never
+ * changes same-lane verification obligations or execution grants.
  */
 export interface SemanticUncertaintyPort {
 	getSessionIdentity?(): string | undefined;
@@ -64,6 +106,7 @@ function questionIdentity(text: string): string {
 /** Live question state, independent of the bounded historical evaluation ring. */
 export class SemanticDoubtTracker {
 	private sequence = 0;
+	private batchDepth = 0;
 	private readonly generations = new Map<string, EvaluationGeneration>();
 	private readonly questions = new Map<string, { order: number; doubt?: SemanticDoubt; decided?: boolean }>();
 	private readonly settledPrograms = new Map<string, number>();
@@ -143,17 +186,38 @@ export class SemanticDoubtTracker {
 		return [...this.questions.values()].flatMap((current) => (current.doubt ? [current.doubt] : []));
 	}
 
+	private currentKey(input: Pick<ResolveSemanticDoubtInput, "evaluationId" | "question">): string | undefined {
+		const generation = this.generations.get(input.evaluationId);
+		if (!generation) return;
+		const key = `${generation.namespaceKey}\u0000${input.question}`;
+		return this.questions.get(key)?.doubt?.evaluationId === input.evaluationId ? key : undefined;
+	}
+
+	isCurrent(doubt: SemanticDoubt): boolean {
+		return this.currentKey(doubt) !== undefined;
+	}
+
 	resolveCurrent(input: Pick<ResolveSemanticDoubtInput, "evaluationId" | "question">): boolean {
-		for (const [key, current] of this.questions) {
-			if (current.doubt?.evaluationId !== input.evaluationId || current.doubt.question !== input.question) continue;
-			this.questions.set(key, { order: current.order, decided: true });
+		const key = this.currentKey(input);
+		if (key === undefined) return false;
+		this.questions.set(key, { order: this.questions.get(key)!.order, decided: true });
+		this.pruneGenerations();
+		return true;
+	}
+
+	/** Hydration and recovery keep replay fences until the whole ordered batch has been applied. */
+	batch(apply: () => void): void {
+		this.batchDepth++;
+		try {
+			apply();
+		} finally {
+			this.batchDepth--;
 			this.pruneGenerations();
-			return true;
 		}
-		return false;
 	}
 
 	private pruneGenerations(): void {
+		if (this.batchDepth) return;
 		const activeIds = new Set(this.snapshot().map((doubt) => doubt.evaluationId));
 		for (const [id, generation] of this.generations) {
 			if (!generation.recent && !activeIds.has(id)) this.generations.delete(id);

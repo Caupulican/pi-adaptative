@@ -291,7 +291,7 @@ export interface WorkerDelegationRequest {
 	brief?: TaskBrief;
 	/** Host-captured parent lineage. Never exposed in the model-facing schema. */
 	receiptOrigin?: WorkerReceiptOrigin;
-	/** Who wrote the words the task carries, when not the owner; see `OrchestrationDispatchRequest.turnOrigin`. */
+	/** Host-captured provenance of the task; see `OrchestrationDispatchRequest.turnOrigin`. */
 	turnOrigin?: TurnOriginRecord;
 	/** Process-local command fence, omitted from durable requests. */
 	assertReceiptAdmission?: WorkerReceiptAdmission;
@@ -426,6 +426,13 @@ export function carriesOwnOrigin(request: WorkerDelegationRequest): boolean {
 			request.supersedesTaskId ||
 			request.escalationOutcomeId,
 	);
+}
+
+/** Did the caller explicitly, justifiably ask for an independent copy? */
+export function hasIndependentParallelIntent(request: WorkerDelegationRequest): boolean {
+	if (!request.parallelWork) return false;
+	parseWorkerParallelWorkIntent(request.parallelWork);
+	return true;
 }
 
 /**

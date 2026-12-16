@@ -38,16 +38,12 @@ export function deliveryNeedsAttention(review: PeerReviewReceipt, open?: Readonl
  * @deprecated Use `requireReport` to persist the report ID with each new peer obligation.
  * Remove this backfill once supported journals no longer contain peer obligations without a report ID.
  */
-export function adoptLegacyVerification(
-	verification: PeerVerification,
-	reviews: readonly PeerReviewReceipt[],
-	scope?: PeerReviewScope,
-): void {
+export function adoptLegacyVerification(verification: PeerVerification, reviews: readonly PeerReviewReceipt[]): void {
+	// Establish ownership across the whole branch before narrowing to the objective allowed to acknowledge it.
 	verification.adoptLegacyPeerReportIds(
 		reviews
 			.filter(
 				(review) =>
-					(!scope || sameObjective(review.scope, scope)) &&
 					review.outcome === "reviewed" &&
 					review.stage !== "plan" &&
 					!review.attemptDisposition &&
@@ -56,6 +52,7 @@ export function adoptLegacyVerification(
 			)
 			.map((review) => ({
 				reportId: peerReportId(review.key),
+				operationCwd: review.operationCwd,
 				entries: peerReportObligationGroups(review.findings, review.limitations, review.stage, review.key).flatMap(
 					(group) => group.reasons.map((reason) => ({ source: group.source, reason })),
 				),

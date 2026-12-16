@@ -240,7 +240,9 @@ export class SessionSemanticPlaneController {
 		return {
 			sessionId,
 			readDoubtDecisions: () => ledger.semanticDoubtDecisions(sessionId),
+			readSettledDoubtKeys: (evaluationId) => ledger.settledDoubtKeys(sessionId, evaluationId),
 			recordDoubtDecision: (decision) => ledger.recordSemanticDoubtDecision(sessionId, decision),
+			recordDoubtDecisions: (decisions) => ledger.recordSemanticDoubtDecisions(sessionId, decisions),
 			readEvaluations: () =>
 				ledger.semanticEvaluations(sessionId).flatMap((row) => {
 					if (row.endedAt === undefined || row.outcome === undefined) return [];

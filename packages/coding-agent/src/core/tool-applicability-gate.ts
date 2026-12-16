@@ -1,9 +1,65 @@
+import { resolve } from "node:path";
 import { asRecord } from "@caupulican/pi-ai/value-guards";
-import type { BeforeToolCallResult } from "../kernel/index.ts";
+import type { AgentMessage, BeforeToolCallResult } from "../kernel/index.ts";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { choiceProbability } from "./decision/thresholds.ts";
+import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
+import {
+	assertOrdinaryDispatch,
+	isInitiativeOpening,
+	ORDINARY_INITIATIVE_RESERVATION,
+} from "./ordinary-work-policy.ts";
+import { enforceProactiveAngleToolPolicy } from "./proactivity/active-work-proactivity.ts";
 import type { SourceInfo } from "./source-info.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG } from "./system-one/config.ts";
 import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
+
+/** The same restrictions apply before and after tool hooks, including each child of Code Mode. */
+export function sessionToolApplicability(host: {
+	getCwd(): string;
+	getSessionManager(): SessionManager;
+	getSource(name: string): SourceInfo | undefined;
+	readOnly(name: string): boolean | undefined;
+	angleActive(): boolean;
+	work: OrdinaryWorkController;
+	verification(): { toolName: string; extensionPath: string } | undefined;
+}) {
+	return (toolName: string, args: unknown, opening?: AgentMessage) => {
+		const source = host.getSource(toolName);
+		const builtin = source?.source === "builtin";
+		if (host.angleActive()) {
+			const blocked = enforceProactiveAngleToolPolicy(toolName, args, host.readOnly(toolName), builtin);
+			if (blocked) return blocked;
+		}
+		const initiative = host.work.initiative;
+		const record = host.work.current();
+		if (isInitiativeOpening(opening) || record?.reason === ORDINARY_INITIATIVE_RESERVATION) {
+			try {
+				assertOrdinaryDispatch(opening, record);
+				if (!initiative) return { block: true as const, reason: "The optional review is unavailable." };
+			} catch {
+				return { block: true as const, reason: "The optional review no longer owns this tool call." };
+			}
+		}
+		const blocked = initiative?.checkTool(record, toolName, args, builtin);
+		if (blocked) return blocked;
+		const aliases = optionalToolRequestAliases(toolName, source, () => {
+			const verification = host.verification();
+			return verification
+				? { toolName: verification.toolName, path: resolve(host.getCwd(), verification.extensionPath) }
+				: undefined;
+		});
+		if (!aliases) return;
+		return enforceExplicitOptionalToolRequest({
+			toolName,
+			sourcePath: source?.path ?? "",
+			args,
+			intent: readOptionalToolIntent(
+				host.getSessionManager().getLatestCustomEntryOnBranch(OPTIONAL_TOOL_INTENT_CUSTOM_TYPE)?.data,
+			),
+		});
+	};
+}
 
 export const OPTIONAL_TOOL_INTENT_CUSTOM_TYPE = "optional_tool_intent";
 export const MAX_OPTIONAL_TOOL_INTENT_TOOLS = 32;

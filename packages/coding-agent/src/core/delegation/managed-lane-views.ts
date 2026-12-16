@@ -21,7 +21,7 @@ function laneTimestamp(record: LaneRecord): string {
 
 /**
  * The queued and running managed lanes whose id is outside the bot id domain (the complement of what
- * `projectBotViews` projects), one per lane, running before queued. Finished lanes are history, kept by the graph.
+ * `projectBotViews` projects), one per lane, running before queued. Finished lanes remain in the task history, not the live roster.
  */
 export function projectManagedLaneViews(records: readonly LaneRecord[]): ManagedLaneView[] {
 	const byLane = new Map<string, LaneRecord>();

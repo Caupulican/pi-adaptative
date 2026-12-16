@@ -12,7 +12,10 @@ import type { ExtensionRunner } from "../src/core/extensions/index.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
+import { ORDINARY_INITIATIVE_RESERVATION } from "../src/core/ordinary-work-policy.ts";
+import { sessionToolApplicability } from "../src/core/tool-applicability-gate.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
+import { raceAbort } from "../src/core/tools/abortable-queue-wait.ts";
 import {
 	disposeMutationLockScope,
 	getMutationLockScope,
@@ -131,8 +134,7 @@ describe("LaneToolAdmission health latches", () => {
 		}
 	});
 
-	it("settles the local lookup wrapper and its nested read", async () => {
-		const temp = mkdtempSync(join(tmpdir(), "pi-lane-lookup-invoice-"));
+	function lookupSurface(temp: string, checkEdge?: Parameters<typeof createLaneToolSurface>[0]["checkEdge"]) {
 		writeFileSync(join(temp, "a.txt"), "local file");
 		const lookup: ToolCapabilityManifest = {
 			toolName: "lookup",
@@ -141,13 +143,83 @@ describe("LaneToolAdmission health latches", () => {
 			roles: ["implementer"],
 			enforcements: [],
 		};
-		const surface = createLaneToolSurface({
+		return createLaneToolSurface({
 			cwd: temp,
-			grant: makeGrant(temp, ["read", "lookup"], 5),
+			grant: makeGrant(temp, ["read", "lookup"], 6),
 			toolManifests: [makeReadManifest(), lookup],
 			writeEnabled: false,
+			checkEdge,
 			initialUsage: { ...EMPTY_ATTEMPT_USAGE, providerRequestsOpened: 0, providerRequestsClosed: 0 },
 		});
+	}
+
+	it("keeps direct and nested IDs exclusive through admission, observer settlement and retry", async () => {
+		const temp = mkdtempSync(join(tmpdir(), "pi-lane-lookup-id-"));
+		const edge = Promise.withResolvers<void>();
+		const surface = lookupSurface(temp, async () => {
+			await edge.promise;
+			return undefined;
+		});
+		const read = surface.tools.find((t) => t.name === "read")!;
+		const lookup = surface.tools.find((t) => t.name === "lookup")!;
+		const args = { path: "a.txt" };
+		const batch = () => lookup.execute("batch", { requests: [{ read: args }] });
+		const id = "batch#1";
+		try {
+			const original = read.execute(id, args);
+			const first = surface.pendingInvocations()!;
+			const cancel = new AbortController();
+			const waiter = raceAbort(first, cancel.signal);
+			cancel.abort(new Error("cancel one waiter"));
+			await expect(waiter).rejects.toThrow("cancel one waiter");
+			expect((await batch()).details).toMatchObject({ sections: [{ status: "refused" }] });
+			await expect(read.execute(id, args)).rejects.toThrow("already active");
+			expect(surface.pendingInvocations()).toBe(first);
+			edge.resolve();
+			await original;
+			await first;
+			expect(surface.pendingInvocations()).toBeUndefined();
+
+			const ended: string[] = [];
+			const collisions: Promise<unknown>[] = [];
+			surface.onToolExecution({
+				start() {},
+				end(key) {
+					ended.push(key);
+				},
+			});
+			const stop = surface.onToolExecution({
+				start() {},
+				end(key) {
+					if (key !== id) return;
+					// The local body has no final usage receipt. Its observer still owns the ID.
+					collisions.push(read.execute(id, args).catch(String));
+					throw new Error("observer failed");
+				},
+			});
+			const nested = batch();
+			const second = surface.pendingInvocations();
+			expect(second).toBeDefined();
+			expect(second).not.toBe(first);
+			await nested;
+			await second;
+			stop();
+			expect(await Promise.all(collisions)).toEqual([expect.stringContaining("already active")]);
+			expect(ended).toEqual([id, "batch"]);
+			expect(surface.pendingInvocations()).toBeUndefined();
+			expect((await batch()).details).toMatchObject({ sections: [{ status: "ok" }] });
+			// Three carriers and three executed reads. Colliding IDs never reach the charge.
+			expect(surface.gateway!.getUsage().toolCalls).toBe(6);
+		} finally {
+			edge.resolve();
+			await surface.dispose();
+			rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("settles the local lookup wrapper and its nested read", async () => {
+		const temp = mkdtempSync(join(tmpdir(), "pi-lane-lookup-invoice-"));
+		const surface = lookupSurface(temp);
 		try {
 			await surface.tools
 				.find((tool) => tool.name === "lookup")!
@@ -278,6 +350,63 @@ describe("ToolGateController post-hook argument re-validation", () => {
 	function makeCall(args: Record<string, unknown>): AgentToolCall {
 		return { type: "toolCall", id: "call-1", name: "bash", arguments: args };
 	}
+
+	it("rechecks an ordinary opening before spending approval when a review takes over", async () => {
+		let reviewing = false;
+		const settle = vi.fn();
+		const gate = sessionToolApplicability({
+			getSource: () => ({ source: "builtin" }),
+			angleActive: () => false,
+			work: { current: () => (reviewing ? { reason: ORDINARY_INITIATIVE_RESERVATION } : undefined) },
+		} as unknown as Parameters<typeof sessionToolApplicability>[0]);
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome: vi.fn(),
+			getExtensionRunner: () => ({ hasHandlers: () => false }) as unknown as ExtensionRunner,
+			checkToolApplicability: gate,
+			maybeEscalateToolCall: () => undefined,
+			settleApprovedCall: settle,
+		});
+		for (const replaced of [true, false]) {
+			reviewing = false;
+			settle.mockClear();
+			const starts: Array<() => void> = [];
+			const cleanups: Array<() => void> = [];
+			const args = { command: "echo hi" };
+			const context = makeContext();
+			context.requestOpening = { role: "user", content: "inspect", timestamp: 1 };
+			expect(
+				await controller.beforeToolCall({
+					toolCall: makeCall(args),
+					args,
+					assistantMessage: makeAssistantMessage(),
+					context,
+					registerStart: (start) => starts.push(start),
+					registerCleanup: (cleanup) => cleanups.push(cleanup),
+				}),
+			).toBeUndefined();
+			reviewing = replaced;
+			const start = () => {
+				for (const action of starts) action();
+			};
+			if (replaced) {
+				expect(start).toThrow(
+					expect.objectContaining({
+						name: "AgentToolPolicyDeniedError",
+						message: expect.stringContaining("no longer owns"),
+					}),
+				);
+				expect(settle).not.toHaveBeenCalled();
+			} else {
+				start();
+				expect(settle).toHaveBeenCalledWith(args, true);
+			}
+			for (const cleanup of cleanups) cleanup();
+			expect(settle).toHaveBeenLastCalledWith(args, false);
+		}
+	});
 
 	it("keeps a single pass when no tool_call extension hooks are registered", async () => {
 		const checkToolApplicability = vi.fn(() => undefined);

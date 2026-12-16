@@ -6,11 +6,13 @@ import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import { RUNAWAY_STOP_CUSTOM_TYPE } from "./agent-session-contracts.ts";
 import { PEER_DELIVERY_GUIDANCE, PEER_DISPOSITION_GUIDANCE } from "./expert-routing/peer-review-contract.ts";
 import { containsStatedOwnerQuote } from "./learning/owner-evidence-ledger.ts";
+import { initiativeBrief } from "./models/initiative.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import {
 	findUnansweredOrdinaryContinuation,
 	ORDINARY_ANSWER_RESERVATION,
+	ORDINARY_INITIATIVE_RESERVATION,
 	ORDINARY_REPORTING_RESERVATION,
 	ORDINARY_WORK_CONTINUATION_TYPE,
 	ORDINARY_WORK_EVIDENCE_CHARS,
@@ -145,6 +147,7 @@ export async function reviewOrdinaryWork(
 			!options.atRoundCap &&
 			held.continuationCount < ORDINARY_WORK_MAX_CONTINUATIONS &&
 			expected.reason !== ORDINARY_ANSWER_RESERVATION &&
+			expected.reason !== ORDINARY_INITIATIVE_RESERVATION &&
 			expected.reason !== ORDINARY_REPORTING_RESERVATION &&
 			expected.reason !== "process_interrupted" &&
 			terminal?.stopReason === "stop" &&
@@ -252,14 +255,54 @@ export async function reviewOrdinaryWork(
 		work.checkpoint(held, { status: "unverified", reason: "reporting_unverified" });
 		return;
 	}
+	// A voluntary inspection may not turn itself into an unrestricted continuation.
+	if (expected.reason === ORDINARY_INITIATIVE_RESERVATION && typeof judgment !== "string") {
+		if (work.checkpoint(held, { status: "unverified", reason: "initiative_needs_review" }))
+			warn("The optional inspection found a gap. Further work requires a new review.");
+		return;
+	}
 	if (typeof judgment === "string") {
 		const reason = judgment === "unverified" && text.trim().length > 0 ? "answer_recorded_unverified" : judgment;
 		const status =
 			reason === "fulfilled" || reason === "waiting" || reason === "owner_needed" ? reason : "unverified";
-		if (
-			work.checkpoint(held, { status, reason, frontierEntryId: evidence.entries.at(-1)?.id, reporting }) &&
-			(reason === "held" || reason === "limited")
-		)
+		const optional =
+			status === "fulfilled" &&
+			options.answer &&
+			answer &&
+			text.trim().length > 0 &&
+			!options.atRoundCap &&
+			!expected.reason &&
+			!awaiting &&
+			!reports.length &&
+			!projection.reporting &&
+			!options.requireFreshCompletion &&
+			!work.initiative?.running;
+		const assessment = work.assessInitiative?.(evidence, optional ? "optional" : "no_candidate");
+		const brief = optional && assessment && initiativeBrief(assessment.decision);
+		if (brief && assessment && work.initiative && (!reporting || reporting.isCurrent())) {
+			const reserved = work.reserveContinuation(held, "initiative");
+			if (!reserved) return;
+			work.initiative.start(reserved, assessment);
+			return ordinaryContinuation(
+				reserved,
+				[
+					brief,
+					"You have two tool rounds for local read, grep, find and ls, directly or via Code Mode.",
+					assessment.decision.action === "own"
+						? "You may also use edit to replace exact text you introduced in the current file revision."
+						: "No edits.",
+					"Report any remaining verification gap.",
+				].join(" "),
+			);
+		}
+		const settled = work.checkpoint(held, {
+			status,
+			reason,
+			frontierEntryId: evidence.entries.at(-1)?.id,
+			reporting,
+		});
+		if (settled) assessment?.learn(settled);
+		if (settled && (reason === "held" || reason === "limited"))
 			warn(
 				reason === "limited"
 					? "The request remains open. It reached its automatic continuation limit."
@@ -285,6 +328,7 @@ export async function reviewOrdinaryWork(
 			text: wrapUntrustedText(JSON.stringify(rules.map((rule) => rule.text)), "confirmed-reporting-requirements"),
 		};
 	}
+	const required = !judgment.responseMode ? work.assessInitiative?.(evidence, "required") : undefined;
 	const reserved = work.reserveContinuation(held, judgment.responseMode, revision);
 	if (!reserved) return;
 	const content = revision
@@ -293,6 +337,7 @@ export async function reviewOrdinaryWork(
 			? "Answer the original request using its recorded results. Follow the reporting preferences the owner has already given. This turn has no tools."
 			: [
 					"Continue the unfinished part of the existing owner request. Check the reviewer’s suggestion against the original scope, permissions and receipts before acting.",
+					...(required ? [initiativeBrief(required.decision)] : []),
 					wrapUntrustedText(JSON.stringify(judgment), "ordinary-work-review"),
 				].join("\n");
 	return ordinaryContinuation(reserved, content);
@@ -314,6 +359,7 @@ function ordinaryContinuation(
 			openingEntryId: reserved.openingEntryId,
 			generation: reserved.generation,
 			revision: reserved.revision,
+			...(reserved.reason === ORDINARY_INITIATIVE_RESERVATION ? { initiative: true } : {}),
 			...(reporting ? { reportingRevision: true } : {}),
 			...(reporting || reserved.reason === ORDINARY_ANSWER_RESERVATION ? { responseMode: "answer_only" } : {}),
 			...(peerReviewIds ? { peerReviewIds } : {}),

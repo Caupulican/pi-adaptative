@@ -9,6 +9,8 @@ import { handleHotkeysCommand } from "../src/modes/interactive/report-commands.t
 import { type BashCommandHost, handleBashCommand } from "../src/modes/interactive/resource-shell-commands.ts";
 import { replaceSession } from "../src/modes/interactive/session-replacement-errors.ts";
 import { SlashCommandController, type SlashCommandHost } from "../src/modes/interactive/slash-command-controller.ts";
+import { handleVerificationCommand } from "../src/modes/interactive/verification-commands.ts";
+import { handleVerifyCommand } from "../src/modes/interactive/verify-commands.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
 beforeAll(() => {
@@ -125,6 +127,83 @@ it("routes overlapping shell output to the component for its own command", async
 	expect(
 		host.chatContainer.children.map((child) => child instanceof BashExecutionComponent && child.getOutput()),
 	).toEqual(["first", "second"]);
+});
+
+it("refreshes retained checks only after /verify dismiss records a dismissal", async () => {
+	const saved = Promise.withResolvers<string[]>();
+	const dismiss = vi.fn(() => saved.promise);
+	const refresh = vi.fn();
+	const showError = vi.fn();
+	const controller = new SlashCommandController({
+		session: {
+			getVerificationObligations: () => [{ id: "failed" }],
+			dismissVerificationObligations: dismiss,
+		},
+		refreshActivityLane: refresh,
+		showStatus: vi.fn(),
+		showError,
+	} as unknown as SlashCommandHost);
+	const host = controller.verifyHost();
+	const pending = handleVerifyCommand(host, "/verify dismiss failed offline");
+	expect(refresh).not.toHaveBeenCalled();
+	saved.resolve(["failed"]);
+	await pending;
+	expect(dismiss).toHaveBeenCalledWith(["failed"], "offline");
+	expect(refresh).toHaveBeenCalledTimes(1);
+	dismiss.mockResolvedValueOnce([]);
+	await handleVerifyCommand(host, "/verify dismiss all");
+	expect(showError).toHaveBeenCalledTimes(1);
+	dismiss.mockRejectedValueOnce(new Error("not saved"));
+	await expect(handleVerifyCommand(host, "/verify dismiss all")).rejects.toThrow("not saved");
+	expect(refresh).toHaveBeenCalledTimes(1);
+});
+
+it("refreshes activity immediately only when /verification waive closes findings", async () => {
+	const finding = { id: "finding-1" };
+	let listed = [finding];
+	let closed = [finding];
+	const waive = vi.fn((_ids: readonly string[] | "all", _note: string) => closed);
+	const refresh = vi.fn();
+	const showStatus = vi.fn();
+	const showError = vi.fn();
+	const showText = vi.fn();
+	const controller = new SlashCommandController({
+		session: {
+			listVerificationFindings: () => listed,
+			waiveVerificationFindings: waive,
+		},
+		refreshActivityLane: refresh,
+		showStatus,
+		showError,
+		showText,
+	} as unknown as SlashCommandHost);
+	const host = controller.verificationHost();
+	const pending = handleVerificationCommand(host, "/verification waive finding-1 Reviewed manually");
+	expect(refresh, "a successful waiver refreshes activity before the command settles").toHaveBeenCalledTimes(1);
+	await pending;
+	expect(waive).toHaveBeenCalledWith(["finding-1"], "Reviewed manually");
+	expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("finding-1"));
+	expect(refresh).toHaveBeenCalledTimes(1);
+
+	refresh.mockClear();
+	waive.mockClear();
+	showStatus.mockClear();
+	listed = [finding];
+	closed = [];
+	await handleVerificationCommand(host, "/verification waive all No open finding matched");
+	expect(waive).toHaveBeenCalledWith("all", "No open finding matched");
+	expect(refresh, "an empty waiver result does not refresh").not.toHaveBeenCalled();
+	expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("nothing was waived"));
+
+	refresh.mockClear();
+	waive.mockClear();
+	showError.mockClear();
+	listed = [finding];
+	closed = [finding];
+	await handleVerificationCommand(host, "/verification waive finding-1");
+	expect(waive, "a waiver without a reason does not run").not.toHaveBeenCalled();
+	expect(refresh, "a failed waiver command does not refresh").not.toHaveBeenCalled();
+	expect(showError).toHaveBeenCalledWith(expect.stringContaining("A waiver needs a reason"));
 });
 
 it("scrolls only the card body and clamps its position when the list shrinks", () => {

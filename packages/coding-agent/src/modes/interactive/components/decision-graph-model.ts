@@ -18,7 +18,8 @@ import type { SemanticEvaluationRecord } from "../../../core/system-one/semantic
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../../core/system-one/semantic-plane-health.ts";
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
-import { plainLabel } from "../../../presentation/plain-text.ts";
+import { plainLabel, workerTitle } from "../../../presentation/plain-text.ts";
+import type { OpenFinding } from "../verification-commands.ts";
 
 export type DecisionPlanStepStatus = "done" | "active" | "pending" | "blocked" | "failed" | "cancelled";
 export type DecisionCheckStatus = "pending" | "satisfied" | "failed";
@@ -35,8 +36,8 @@ export interface DecisionGraphInput {
 	readonly plan: readonly { readonly title: string; readonly status: DecisionPlanStepStatus }[];
 	/** The checks the task must pass: acceptance criteria and verification obligations. */
 	readonly checks: readonly { readonly text: string; readonly status: DecisionCheckStatus }[];
-	/** Mandatory semantic findings from peer review; kept separate from deterministic checks and doubts. */
-	readonly peerFindings?: readonly { readonly id: string; readonly reason: string; readonly scope: string }[];
+	/** Mandatory semantic findings; kept separate from deterministic checks and doubts. */
+	readonly peerFindings?: readonly OpenFinding[];
 	readonly receipts: { readonly actions: number; readonly fileEffects: number; readonly failures: number };
 	/** Question to the operator, when one was asked in this objective. */
 	readonly humanInput?: {
@@ -410,18 +411,15 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 		capability: 3,
 		tool: 4,
 	};
-	// Active outranks settled; among equals the later timestamp wins.
-	const rankLane = (lane: LaneRecord): number => {
-		const active = isActiveLaneStatus(lane.status) ? 1 : 0;
-		return active * Number.MAX_SAFE_INTEGER + (parseTime(lane.completedAt ?? lane.startedAt) ?? 0);
-	};
-	// One specialist reused by follow_up appears once: its active record, or else its most recent one.
+	// The graph shows current work. Finished attempts remain in the transcript and delivery notices.
 	const laneByKey = new Map<string, LaneRecord>();
 	for (const lane of lanes) {
 		if (lane.type !== "research" && lane.type !== "worker" && lane.type !== "managed-worker") continue;
+		if (!isActiveLaneStatus(lane.status) || lane.agentStatus === "retired") continue;
 		const key = lane.agentId ?? lane.laneId;
 		const previous = laneByKey.get(key);
-		if (!previous || rankLane(lane) >= rankLane(previous)) laneByKey.set(key, lane);
+		if (!previous || (lane.startedAt ?? lane.queuedAt ?? "") >= (previous.startedAt ?? previous.queuedAt ?? ""))
+			laneByKey.set(key, lane);
 	}
 	const laneParticipants = [...laneByKey.entries()]
 		.map(([key, lane]): DecisionParticipant => {
@@ -430,7 +428,7 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 			return {
 				id: key,
 				kind: participantKind(lane),
-				label: lane.label ?? "",
+				label: workerTitle(lane.label),
 				...(lane.modelRef ? { model: shortModelName(lane.modelRef) } : {}),
 				...(routeText ? { routeText } : {}),
 				...(startedAt !== undefined ? { startedAt } : {}),

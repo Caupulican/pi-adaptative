@@ -16,11 +16,14 @@ import {
 	type SessionAutonomyStatus,
 	type StatusSection,
 } from "../autonomy-status/autonomy-status.ts";
+import { readWorkerClaimSnapshotForAttempt } from "../delegation/session-worker-claim.ts";
 import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
 import { execCommand, withoutInheritedGitLocation } from "../exec.ts";
 import { getResumableHumanInputSnapshot } from "../human-input.ts";
 import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
+import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { currentTaskOf } from "../orchestration/task-successor.ts";
 import { isOwnerSpokenInputId, type OwnerInputDelivery, type OwnerInputLedger } from "../owner-input-ledger.ts";
 import { listPlanViews, type PlanView } from "../plan/plan-view.ts";
 import { actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
@@ -240,7 +243,7 @@ export class ReturnBriefController {
 		const queue = ownerDecisionQueue({
 			drafts: outwardDraftStates(branch, liveRun?.origin.k === "owner-typed", liveRun ? { liveRun } : {}),
 			...(humanInput === undefined ? {} : { humanInput }),
-			workerQuestions: ledger === undefined ? [] : openWorkerQuestions(ledger, times, processingAt),
+			workerQuestions: ledger === undefined ? [] : openWorkerQuestions(ledger, branch, times, processingAt),
 			plans,
 			followUps: readOwnerFollowUps(
 				ownerFollowUpPath(armed?.agentDir ?? this.deps.getAgentDir(), armed?.sessionId ?? this.deps.getSessionId()),
@@ -294,19 +297,42 @@ function ownerSpokenTimes(branch: readonly SessionEntry[]): number[] {
 }
 
 /**
- * A worker question is open while its outcome is the latest one its task recorded and no owner message answers it (see
- * `ownerMessageAnswers`). The outcome's own recording time is the reference: an outcome carries no answered flag.
+ * A worker question is open while its outcome is the latest one its current task and attempt recorded and no owner
+ * message answers it (see `ownerMessageAnswers`). Superseded tasks, cancelled tasks, and outcomes older than the
+ * task's latest attempt are stale and do not wait on the owner. The outcome's own recording time is the reference.
  */
 function openWorkerQuestions(
 	ledger: TaskRuntimeProjection,
+	branch: readonly SessionEntry[],
 	ownerTimes: readonly number[],
 	processingAt: number | undefined,
 ): OwnerWorkerQuestionPort[] {
 	const questions: OwnerWorkerQuestionPort[] = [];
-	for (const task of Object.values(ledger.tasks)) {
+	for (const [taskId, task] of Object.entries(ledger.tasks)) {
 		const outcome = task.outcome;
 		if (outcome === undefined || isOutcomeFromNewerBuild(outcome) || outcome.nextAction.kind !== "ask_owner")
 			continue;
+		if (currentTaskOf(ledger, taskId) !== taskId || task.task.status === "cancelled") continue;
+		const selected = selectedTaskAttempt(ledger, taskId);
+		const latestAttemptId = selected?.attemptId ?? task.attemptIds.at(-1);
+		const outcomeAttemptId = outcome.attempts.at(-1)?.attemptId;
+		if (outcomeAttemptId !== undefined && latestAttemptId !== undefined && latestAttemptId !== outcomeAttemptId)
+			continue;
+		// E9b asks for a review, not permission. Acknowledgement is not verification of the result.
+		if (
+			outcome.blocker === "unverified_result" &&
+			outcome.ladder.exit === "E9b" &&
+			outcomeAttemptId &&
+			outcome.taskId === taskId
+		) {
+			const claim = readWorkerClaimSnapshotForAttempt(
+				branch,
+				selected?.parentWrites,
+				taskId,
+				outcomeAttemptId,
+			)?.claim;
+			if (claim?.parentReviewedAt && !claim.ownerFollowUp) continue;
+		}
 		const recorded = Date.parse(outcome.recordedAt);
 		if (ownerTimes.some((at) => ownerMessageAnswers(recorded, at, processingAt))) continue;
 		questions.push({

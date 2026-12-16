@@ -30,6 +30,7 @@ export const FIXED_SECTIONS = [
 	"requirements",
 	"evidence",
 	"taskSteps",
+	"checks",
 	"peerFindings",
 	"workers",
 	"backgroundTools",

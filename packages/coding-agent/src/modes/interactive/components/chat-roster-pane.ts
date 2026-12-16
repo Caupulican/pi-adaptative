@@ -14,6 +14,7 @@ import type {
 import { goalProgressMark } from "../../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { WorkbenchGraphView } from "../../../core/settings/settings-schema.ts";
+import { workerTitle } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { botDisplayText, botStateGlyph, botWatchCount, REMOTE_MARK } from "./bot-state-mark.ts";
 import type { WorkbenchPane, WorkbenchPaneTitleButton } from "./workbench-pane.ts";
@@ -177,10 +178,8 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 			const waiting = roster.lanes.filter((lane) => lane.state === "queued").length;
 			add(sectionHeading(text.panes.roster.workers(running, waiting, roster.lanes.length)));
 			for (const lane of roster.lanes) {
-				const laneLabel = botDisplayText(lane.label);
-				const laneModel = botDisplayText(lane.modelRef);
 				add(
-					`  ${botStateGlyph(lane.state)} ${theme.fg("text", laneLabel)}${laneModel ? ` ${theme.fg("muted", laneModel)}` : ""}`,
+					`  ${botStateGlyph(lane.state)} ${theme.fg("text", workerTitle(lane.label === lane.laneId ? undefined : lane.label))}`,
 				);
 			}
 		}

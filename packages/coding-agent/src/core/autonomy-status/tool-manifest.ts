@@ -5,6 +5,7 @@
  * the last {@link MAX_TOOL_MANIFEST_RUNS} runs: the session's history records no per-run entry for it.
  */
 
+import type { InitiativeDecision } from "../models/initiative.ts";
 import type { TurnAuthority, TurnOriginKind, TurnOriginRecord } from "../turn-origin.ts";
 import { isRemoteOwnerOrigin, isThirdPartyOrigin } from "../turn-origin.ts";
 
@@ -57,6 +58,7 @@ export interface ToolDecision {
 }
 
 export interface RunToolManifest {
+	readonly initiative?: InitiativeDecision;
 	readonly runId: string;
 	readonly kind: "root" | "worker";
 	readonly startedAt: number;
@@ -78,6 +80,7 @@ export interface RunToolManifest {
 }
 
 interface MutableRun {
+	initiative?: InitiativeDecision;
 	runId: string;
 	kind: "root" | "worker";
 	startedAt: number;
@@ -95,6 +98,7 @@ interface MutableRun {
 
 /** The rows a worker attempt reports into while it runs. */
 export interface WorkerToolManifest {
+	initiative(decision: InitiativeDecision): void;
 	/** The attempt carries a third party's words from now on (a steer or event tainted it after it started). */
 	noteThirdParty(): void;
 	refuse(decision: ToolDecision): void;
@@ -184,9 +188,48 @@ export class RunToolManifests {
 		if (this.root) refuse(this.root, decision);
 	}
 
+	noteRootInitiative(decision: InitiativeDecision): void {
+		if (this.root) this.root.initiative = decision;
+	}
+
 	endRoot(nowMs: number): void {
 		if (this.root) this.root.endedAt = nowMs;
 		this.root = undefined;
+	}
+
+	/** The final lane surface, including restrictions imposed before it was built. */
+	beginLane(
+		attemptId: string,
+		origin: TurnOriginRecord | undefined,
+		toolSurface: Pick<import("../autonomy/lane-tool-surface.ts").LaneToolSurface, "tools" | "withheld" | "network">,
+		admitted: readonly { readonly toolName: string }[],
+		planned: readonly { readonly toolName: string }[],
+		group: boolean,
+	): WorkerToolManifest {
+		const plannedTools = new Set(planned.map((manifest) => manifest.toolName));
+		return this.beginWorker({
+			attemptId,
+			origin: origin,
+			thirdParty: origin?.thirdParty === true,
+			offered: toolSurface.tools.map((tool) => tool.name),
+			omitted: [
+				...admitted
+					.filter((manifest) => !plannedTools.has(manifest.toolName))
+					.map(
+						(manifest): ToolDecision => ({
+							tool: manifest.toolName,
+							code: group ? "group-isolation" : "memory-withheld-third-party",
+							owner: "worker memory policy",
+							detail: group
+								? "the worker belongs to an isolated group"
+								: "the attempt started carrying a third party's words",
+						}),
+					),
+				...toolSurface.withheld,
+			],
+			network: toolSurface.network,
+			nowMs: Date.now(),
+		});
 	}
 
 	/** A worker attempt starts with the lane surface it was materialized with. */
@@ -217,6 +260,9 @@ export class RunToolManifests {
 		};
 		this.push(run);
 		return {
+			initiative: (decision) => {
+				run.initiative = decision;
+			},
 			noteThirdParty: () => {
 				if (run.authority !== "third-party") run.authorityChanged = true;
 				run.authority = "third-party";

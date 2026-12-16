@@ -19,6 +19,7 @@ import { formatRouteValue } from "../../../core/route-text.ts";
 import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../../core/system-one/semantic-plane-health.ts";
 import { theme } from "../../../presentation/theme-model.ts";
+import { type OpenFinding, verificationSummary } from "../verification-commands.ts";
 import type { ActivityStatusRow } from "./activity-lane.ts";
 import { footerCacheStatus, formatTokens } from "./footer.ts";
 import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
@@ -60,8 +61,8 @@ export interface OperatorPovSource {
 	 * a file, process, port, command or page); a cached read.
 	 */
 	getWatchCount?(): number;
-	/** Mandatory peer findings, separate from advisory System One doubts. */
-	getPeerFindingCount?(): number;
+	/** Mandatory findings, separate from advisory System One doubts. */
+	getVerificationFindings?(): readonly OpenFinding[];
 	getAdvisorBadge?(): { value: string; tone: "warning" | "muted" } | undefined;
 	/** Output tokens per second of the latest run that generated any; undefined before the first. */
 	getTokensPerSecond?(): number | undefined;
@@ -264,13 +265,13 @@ export function buildOperatorPovSegments(
 
 	const badge = source.getAdvisorBadge?.();
 	if (badge) segments.push({ id: "advisor", label: "", ...badge, bare: true, dropOrder: 5 });
-	const peerFindingCount = source.getPeerFindingCount?.() ?? 0;
-	if (peerFindingCount > 0) {
+	const findings = source.getVerificationFindings?.() ?? [];
+	if (findings.length) {
 		segments.push({
 			id: "peer-findings",
-			label: operator.peer,
-			value: operator.peerFindings(peerFindingCount),
-			compact: `⚑ ${peerFindingCount}`,
+			label: "",
+			value: verificationSummary(findings),
+			compact: `⚑ ${findings.length}`,
 			dropOrder: 30,
 			tone: "warning",
 			bare: true,

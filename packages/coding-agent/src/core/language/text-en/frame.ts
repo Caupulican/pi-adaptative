@@ -82,7 +82,6 @@ export const FRAME = {
 		background: "BACKGROUND",
 		next: "NEXT",
 		route: "ROUTE",
-		peer: "PEER",
 		systemOne: "Review",
 		goal: "Goal",
 		/** Labels the live watch count: "watching 2". */
@@ -112,7 +111,6 @@ export const FRAME = {
 		systemOneUncertain: (count: number) => `${count} uncertain`,
 		ciFailed: "CI failed",
 		ciRunning: "CI running",
-		peerFindings: (count: number) => `${count} peer ${count === 1 ? "finding" : "findings"}`,
 		rounds: (count: number) => `${count} ${count === 1 ? "round" : "rounds"}`,
 		costRoot: (amount: string) => `root ${amount}`,
 		costSub: (amount: string) => `sub ${amount}`,

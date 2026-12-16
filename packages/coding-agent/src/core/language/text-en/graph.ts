@@ -26,6 +26,8 @@ export const GRAPH = {
 	waitingForSystemOne: "waiting for System One",
 	turn: { running: "turn running", failed: "turn failed", cancelled: "turn cancelled", finished: "turn finished" },
 	peerFindings: (count: number) => `${count} peer finding${count === 1 ? "" : "s"}`,
+	evidenceGaps: (count: number) => `${count} evidence gap${count === 1 ? "" : "s"}`,
+	otherFindings: (count: number) => `${count} pending check${count === 1 ? "" : "s"}`,
 	unsure: (count: number) => `${count} unsure`,
 	noRunYet: "no run yet · the graph composes when work starts",
 	/** The idle root lane's compaction preparation, and how the lane resumed instead. */
@@ -73,7 +75,6 @@ export const GRAPH = {
 	stageHistoryLost: "Stage history could not be saved; the rows shown are live.",
 	list: {
 		head: {
-			peerFindings: "PEER FINDINGS",
 			plan: "PLAN",
 			you: "YOU",
 			systemOne: "SYSTEM ONE",
@@ -94,10 +95,8 @@ export const GRAPH = {
 			askYou: "not yet → ask you",
 		},
 		checkCount: (count: number) => `${count} check${count === 1 ? "" : "s"}`,
-		peerCount: (count: number) => `${count} peer`,
 		doubtCount: (count: number) => `${count} doubt${count === 1 ? "" : "s"}`,
 		active: (count: number) => `${count} active`,
-		activeTotal: (active: number, total: number) => `${active} active · ${total} total`,
 		evaluations: (count: number) => `${count} eval${count === 1 ? "" : "s"}`,
 		waiting: (since: string) => `? waiting${since}`,
 		asked: (asked: number, answered: number) => `asked ${asked} · answered ${answered}`,
@@ -125,7 +124,6 @@ export const GRAPH = {
 		planTree: (progress: string) => `plan ${progress}`,
 		noTaskYet: "no task yet",
 		checks: (done: number, total: number, failing: boolean) => `CHECKS ${done}/${total}${failing ? " ✗" : ""}`,
-		peerFindings: (count: number) => `PEER FINDINGS ${count} active`,
 		advisoryDoubts: (count: number) => `ADVISORY DOUBTS ${count}`,
 		you: "YOU",
 		waitingForAnswer: "waiting for your answer",

@@ -5,9 +5,27 @@
  * example a behavior only the CI journeys or a look at the interface can show. The model has no way to close those; the
  * owner does, with a reason, and the closing is recorded on the finding as `waived`.
  */
+import { PEER_REVIEW_EVIDENCE_SOURCE, PEER_REVIEW_SOURCE } from "../../core/expert-routing/peer-review-contract.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { SemanticVerificationObligationView } from "../../core/system-one/verification-obligations.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
+
+export type OpenFinding = Pick<SemanticVerificationObligationView, "id" | "source">;
+
+/** The tracker supplies one active row per ID. Show the distinction, never the internal proof instructions. */
+export function verificationSummary(findings: readonly OpenFinding[]): string {
+	const text = interfaceText().graph;
+	let peers = 0;
+	let gaps = 0;
+	for (const { source } of findings) {
+		if (source === PEER_REVIEW_SOURCE) peers++;
+		else if (source === PEER_REVIEW_EVIDENCE_SOURCE) gaps++;
+	}
+	const other = findings.length - peers - gaps;
+	return [peers && text.peerFindings(peers), gaps && text.evidenceGaps(gaps), other && text.otherFindings(other)]
+		.filter(Boolean)
+		.join(" · ");
+}
 
 export interface VerificationHost {
 	listVerificationFindings(): readonly SemanticVerificationObligationView[];

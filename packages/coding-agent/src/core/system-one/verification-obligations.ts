@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isNonNegativeSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 
@@ -150,14 +151,18 @@ function validateOpenInput(input: OpenVerificationObligationInput): void {
 }
 
 function matchesOpenInput(item: SemanticVerificationObligation, input: OpenVerificationObligationInput): boolean {
+	return item.candidateId === input.candidateId && item.scope === input.scope && matchesOpenFinding(item, input);
+}
+
+// Report identity survives a repair. Do not rebind the original candidate or carry proof to its replacement.
+function matchesOpenFinding(item: SemanticVerificationObligation, input: OpenVerificationObligationInput): boolean {
 	return (
 		item.status === "active" &&
 		item.source === input.source &&
 		item.reason === input.reason &&
 		item.receiverId === input.receiverId &&
 		item.candidateKind === input.candidateKind &&
-		item.candidateId === input.candidateId &&
-		item.scope === input.scope
+		canonicalPathScopeIdentity(item.scope) === canonicalPathScopeIdentity(input.scope)
 	);
 }
 
@@ -717,6 +722,11 @@ export class SemanticVerificationObligationTracker {
 		const digest = sha256Json(inputs.map(({ source, reason }) => [source, reason]));
 		const { branchKey, snapshot } = this.load();
 		const registrations = snapshot.reportRegistrations ?? [];
+		const owned = snapshot.obligations.filter(
+			(item) => item.status === "active" && item.reportId === reportId && item.receiverId === receiverId,
+		);
+		if (owned.some((item) => !inputs.some((input) => matchesOpenFinding(item, input))))
+			throw new Error("Verification report conflicts with its active checkout or findings.");
 		const existing = registrations.find((item) => item.id === reportId && item.receiverId === receiverId);
 		if (existing) {
 			if (existing.digest !== digest)
@@ -729,8 +739,8 @@ export class SemanticVerificationObligationTracker {
 		const ids = new Set(snapshot.obligations.map((item) => item.id));
 		for (const input of inputs) {
 			if (
-				snapshot.obligations.some((item) => item.reportId === reportId && matchesOpenInput(item, input)) ||
-				additions.some((item) => matchesOpenInput(item, input))
+				owned.some((item) => matchesOpenFinding(item, input)) ||
+				additions.some((item) => matchesOpenFinding(item, input))
 			)
 				continue;
 			const id = this.createId();
@@ -764,7 +774,7 @@ export class SemanticVerificationObligationTracker {
 	/** Recover ownership of historical `reportId`-less peer obligations from durable review receipts; reject ambiguity. */
 	adoptLegacyReportIds(
 		receiverId: string,
-		owners: readonly { reportId: string; entries: readonly { source: string; reason: string }[] }[],
+		owners: readonly { reportId: string; scope?: string; entries: readonly { source: string; reason: string }[] }[],
 	): number {
 		if (!isVerificationIdentity(receiverId)) {
 			throw new Error("Invalid semantic verification receiver identity.");
@@ -779,28 +789,23 @@ export class SemanticVerificationObligationTracker {
 		);
 		if (legacyPeerObligations.length === 0) return 0;
 
-		const uniqueOwners = new Map<string, readonly { source: string; reason: string }[]>();
-		for (const owner of owners) {
-			if (!isBoundedText(owner.reportId, MAX_ID_LENGTH)) continue;
-			if (!uniqueOwners.has(owner.reportId)) uniqueOwners.set(owner.reportId, owner.entries);
-		}
-
 		const assignments = new Map<string, string>();
 		for (const obligation of legacyPeerObligations) {
-			const matchedReportIds: string[] = [];
-			for (const [ownerReportId, entries] of uniqueOwners) {
-				if (entries.some((entry) => entry.source === obligation.source && entry.reason === obligation.reason)) {
-					matchedReportIds.push(ownerReportId);
-				}
+			const matchedReportIds = new Set<string>();
+			for (const { reportId, scope, entries } of owners) {
+				if (!entries.some((entry) => entry.source === obligation.source && entry.reason === obligation.reason))
+					continue;
+				if (!scope || !isBoundedText(reportId, MAX_ID_LENGTH))
+					throw new Error("Historical peer finding lacks a known checkout or report ID; resolve individually.");
+				if (canonicalPathScopeIdentity(scope) === canonicalPathScopeIdentity(obligation.scope))
+					matchedReportIds.add(reportId);
 			}
-			if (matchedReportIds.length > 1) {
+			if (matchedReportIds.size > 1) {
 				throw new Error(
-					`Ambiguous historical peer verification obligation (${obligation.id}) matches multiple reviews (${matchedReportIds.join(", ")}); resolve individually via peer resolve instead of acknowledgement.`,
+					`Ambiguous historical peer verification obligation (${obligation.id}) matches multiple reviews (${[...matchedReportIds].join(", ")}); resolve individually via peer resolve instead of acknowledgement.`,
 				);
 			}
-			if (matchedReportIds.length === 1) {
-				assignments.set(obligation.id, matchedReportIds[0]!);
-			}
+			for (const id of matchedReportIds) assignments.set(obligation.id, id);
 		}
 		if (assignments.size === 0) return 0;
 		const obligations = snapshot.obligations.map((item) => {

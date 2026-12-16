@@ -105,8 +105,11 @@ export class SlashCommandController {
 	verificationHost() {
 		return {
 			listVerificationFindings: () => this.host.session.listVerificationFindings(),
-			waiveVerificationFindings: (ids: readonly string[] | "all", note: string) =>
-				this.host.session.waiveVerificationFindings(ids, note),
+			waiveVerificationFindings: (ids: readonly string[] | "all", note: string) => {
+				const closed = this.host.session.waiveVerificationFindings(ids, note);
+				if (closed.length) this.host.refreshActivityLane();
+				return closed;
+			},
 			...this.operatorCommandOutput(),
 		};
 	}
@@ -160,8 +163,11 @@ export class SlashCommandController {
 	verifyHost() {
 		return {
 			getVerificationObligations: () => this.host.session.getVerificationObligations(),
-			dismissVerificationObligations: (ids: readonly string[], note?: string) =>
-				this.host.session.dismissVerificationObligations(ids, note),
+			dismissVerificationObligations: async (ids: readonly string[], note?: string) => {
+				const dismissed = await this.host.session.dismissVerificationObligations(ids, note);
+				if (dismissed.length) this.host.refreshActivityLane();
+				return dismissed;
+			},
 			...this.operatorCommandOutput(),
 		};
 	}

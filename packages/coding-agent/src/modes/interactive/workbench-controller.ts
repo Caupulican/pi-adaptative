@@ -37,6 +37,7 @@ import { formatCompactDuration } from "../../core/util/format-duration.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import { type AgentMessage, type ToolInvocationObservation, ToolInvocationReport } from "../../kernel/index.ts";
 import { sanitizeBinaryOutput } from "../../kernel/utils/shell-output.ts";
+import { workerTitle } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import type { ActivityLaneItem } from "./components/activity-lane.ts";
@@ -1044,7 +1045,7 @@ export function renderRoutingRows(facts: WorkbenchTeamFacts): string[] {
 		if (!isActiveLaneStatus(lane.status)) continue;
 		const route = workerRouteText(lane);
 		if (!route || !lane.modelRef) continue;
-		rows.push(`    ${route} → ${shortModelName(lane.modelRef)} ${text.forActor(lane.label ?? lane.laneId)}`);
+		rows.push(`    ${route} → ${shortModelName(lane.modelRef)} ${text.forActor(workerTitle(lane.label))}`);
 	}
 	return rows.map((row) => theme.fg("muted", row));
 }
@@ -1064,7 +1065,9 @@ export function buildWorkbenchSections(
 	const { team, graphShown, taskMetrics, leaders } = sources;
 	const model = buildWorkPanelModel(snapshot, nowMs);
 	const rows = model.rows ?? [];
-	const planRows = rows.filter((row) => !TEAM_SECTIONS.has(row.section ?? ""));
+	const planRows = rows.filter(
+		(row) => row.section !== "checks" && row.section !== "peerFindings" && !TEAM_SECTIONS.has(row.section ?? ""),
+	);
 	const teamRows = rows.filter((row) => TEAM_SECTIONS.has(row.section ?? ""));
 	const sections: WorkbenchSection[] = [];
 	const task = snapshot.taskState;
@@ -1130,18 +1133,8 @@ export function buildWorkbenchSections(
 			body: [...rows, `  ${theme.fg("dim", text.checkHint)}`],
 		});
 	}
-	const peerFindings = snapshot.peerFindings ?? [];
-	if (peerFindings.length) {
-		const rows = peerFindings
-			.slice(0, 3)
-			.map((f) => `  ${theme.fg("warning", "!")} ${theme.fg("text", `${f.id}: ${f.reason}`)}`);
-		if (peerFindings.length > 3) rows.push(`  ${theme.fg("dim", text.more(peerFindings.length - 3))}`);
-		sections.push({
-			id: "peerFindings",
-			meta: interfaceText().graph.list.active(peerFindings.length),
-			body: [...rows, `  ${theme.fg("dim", text.findingHint)}`],
-		});
-	}
+	const findings = rows.find((row) => row.section === "peerFindings");
+	if (findings) sections.push({ id: "peerFindings", meta: "", body: [`  ${theme.fg("warning", findings.label)}`] });
 	// Edge grants stay armed in the host; they are not a workbench inspector section.
 	// The team is its specialists, not its task history: a specialist with three finished tasks and
 	// nothing running is one idle agent, and it keeps its section even though it contributes no row.

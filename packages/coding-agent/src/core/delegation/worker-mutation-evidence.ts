@@ -11,7 +11,12 @@ import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
 import { isLaneProcessTool } from "../autonomy/lane-tool-surface.ts";
 import { safeRealpathSync } from "../autonomy/path-scope.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME, readCodeModeChangedPaths } from "../codemode/receipt.ts";
+import {
+	CODEMODE_EXECUTE_TOOL_NAME,
+	codeModeMayHaveChanged,
+	isReadOnlyCodeModeReport,
+	readCodeModeChangedPaths,
+} from "../codemode/receipt.ts";
 import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
@@ -33,7 +38,7 @@ type MutationProgressStore = Pick<
 	"getMutationProgress" | "recordChangedFile" | "recordNativeWriteProgress" | "recordUncertainMutation"
 >;
 
-function normalizeMutationPath(cwd: string, rawPath: string): string {
+export function normalizeMutationPath(cwd: string, rawPath: string): string {
 	const absolutePath = path.resolve(cwd, rawPath);
 	let canonicalPath = absolutePath;
 	try {
@@ -53,12 +58,42 @@ function writeTarget(cwd: string, toolName: string, args: unknown): string | und
 	return normalizeMutationPath(cwd, rawPath);
 }
 
+/** A physically started operation can invalidate a report even if it failed or the carrier later failed. */
+export function mayInvalidateWorkerReport(
+	tool: string,
+	args: unknown,
+	details: unknown,
+	shellReadOnly = false,
+): boolean {
+	if (tool === "edit" || tool === "write") return true;
+	if (tool === CODEMODE_EXECUTE_TOOL_NAME) {
+		if (!isRecordObject(details)) return true;
+		const report = isRecordObject(details.codeMode) ? details.codeMode : details;
+		if (codeModeMayHaveChanged(details) || details.readOnlyExecute === false || report.readOnly === false)
+			return true;
+		if (report.readOnly === true) return false;
+		if (Array.isArray(report.tools)) return !isReadOnlyCodeModeReport(report.tools, report.settledMutations);
+		// Only a compact failure receipt can attest to read-only execution without a nested report.
+		return (
+			details.codeMode !== undefined ||
+			details.kind !== "codemode_execute" ||
+			details.readOnlyExecute !== true ||
+			details.settledMutations !== 0
+		);
+	}
+	return (
+		isLaneProcessTool(tool) &&
+		(tool !== STABLE_SHELL_TOOL_NAME || (!shellReadOnly && !isProvablyObservationalToolCall(tool, args)))
+	);
+}
+
 interface WorkerMutationEvidenceOptions {
 	attemptId: string;
 	cwd: string;
 	shellReadOnly: boolean;
 	store: MutationProgressStore;
 	onOwnedWrite?(path: string): void;
+	onPossibleMutation?(): void;
 	onPersistenceFailure(message: string): void;
 }
 
@@ -70,8 +105,7 @@ export interface NativeWriteCompletion {
 export class WorkerMutationEvidence {
 	readonly changedFiles: Set<string>;
 	private readonly options: WorkerMutationEvidenceOptions;
-	private readonly inFlight = new Map<string, { writeId: string; target: string }>();
-	private readonly inFlightCodeMode = new Set<string>();
+	private readonly inFlight = new Map<string, { writeId: string; target: string } | "process" | "carrier">();
 	private uncertain: boolean;
 	private uncertaintyPersisted: boolean;
 
@@ -89,36 +123,38 @@ export class WorkerMutationEvidence {
 			// Record intent before file I/O so an abruptly interrupted process can still report it.
 			this.options.store.recordNativeWriteProgress(this.options.attemptId, writeId);
 			this.inFlight.set(toolCallId, { writeId, target });
+			this.options.onPossibleMutation?.();
 		} else if (toolName === CODEMODE_EXECUTE_TOOL_NAME) {
-			this.inFlightCodeMode.add(toolCallId);
-		}
-		if (
-			isLaneProcessTool(toolName) &&
-			(toolName !== STABLE_SHELL_TOOL_NAME ||
-				(!this.options.shellReadOnly && !isProvablyObservationalToolCall(toolName, args)))
-		) {
+			this.inFlight.set(toolCallId, "carrier");
+		} else if (mayInvalidateWorkerReport(toolName, args, undefined, this.options.shellReadOnly)) {
 			// The observer runs immediately before physical execution and may refuse it.
 			if (!this.uncertaintyPersisted) this.options.store.recordUncertainMutation(this.options.attemptId);
 			this.uncertain = this.uncertaintyPersisted = true;
+			this.inFlight.set(toolCallId, "process");
+			this.options.onPossibleMutation?.();
 		}
 	}
 
 	/** Describes a successful native write, including its path when durable evidence is available. */
 	end(toolCallId: string, result: unknown): NativeWriteCompletion | undefined {
 		const write = this.inFlight.get(toolCallId);
-		if (!write) {
-			if (this.inFlightCodeMode.delete(toolCallId)) {
-				const details = (result as { details?: unknown } | undefined)?.details;
-				for (const rawPath of readCodeModeChangedPaths(details)) {
-					const target = normalizeMutationPath(this.options.cwd, rawPath);
-					if (this.changedFiles.has(target)) continue;
-					this.recordChangedFile(target);
-					this.options.onOwnedWrite?.(target);
-				}
+		if (!write) return undefined;
+		this.inFlight.delete(toolCallId);
+		if (write === "carrier") {
+			const details = (result as { details?: unknown } | undefined)?.details;
+			if (mayInvalidateWorkerReport(CODEMODE_EXECUTE_TOOL_NAME, undefined, details))
+				this.options.onPossibleMutation?.();
+			for (const rawPath of readCodeModeChangedPaths(details)) {
+				const target = normalizeMutationPath(this.options.cwd, rawPath);
+				if (this.changedFiles.has(target)) continue;
+				this.recordChangedFile(target);
+				this.options.onOwnedWrite?.(target);
 			}
 			return undefined;
 		}
-		this.inFlight.delete(toolCallId);
+		// A new request may have captured a report after admission but before this operation finished.
+		this.options.onPossibleMutation?.();
+		if (write === "process") return undefined;
 		if (!result || (result as { isError?: boolean }).isError === true) {
 			this.noteUncertainty();
 			return undefined;
@@ -163,8 +199,8 @@ export class WorkerMutationEvidence {
 		if (this.inFlight.size > 0) {
 			this.inFlight.clear();
 			this.uncertain = true;
+			this.options.onPossibleMutation?.();
 		}
-		this.inFlightCodeMode.clear();
 		this.persistUncertainty();
 	}
 

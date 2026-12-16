@@ -5,6 +5,7 @@ import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
 import { createBackgroundToolTerminalMessage } from "../src/core/background-tool-task-controller.ts";
 import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import type { PersistentBotView, PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
+import { PEER_REVIEW_EVIDENCE_SOURCE, PEER_REVIEW_SOURCE } from "../src/core/expert-routing/peer-review-contract.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { resolveWorkbenchSettings } from "../src/core/settings/session-runtime-settings.ts";
@@ -20,9 +21,15 @@ import {
 	stampToolInvocation,
 } from "../src/kernel/index.ts";
 import { readPreservedExecuteOutcomeDetails } from "../src/kernel/tool-result-events.ts";
+import {
+	type AgentsOverlaySnapshot,
+	buildWorkPanelModel,
+	compactWorkPanel,
+} from "../src/modes/interactive/components/agents-overlay.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import { drawChatRosterPane } from "../src/modes/interactive/components/chat-roster-pane.ts";
-import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
+import { renderDecisionList } from "../src/modes/interactive/components/decision-graph-list.ts";
+import { type DecisionGraphModel, graphHasContent } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
 import { ViewportSelection } from "../src/modes/interactive/components/viewport-selection.ts";
 import { WorkbenchComponent, type WorkbenchGeometry } from "../src/modes/interactive/components/workbench.ts";
@@ -40,8 +47,10 @@ import {
 	createExecutionPreview,
 	createWorkbenchToolPreview,
 } from "../src/modes/interactive/components/workbench-tool-preview.ts";
-import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
+import { InteractiveLayout, type InteractiveLayoutPort } from "../src/modes/interactive/interactive-layout.ts";
+import { buildWorkbenchSections, WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
 import { WorkspaceObservation } from "../src/modes/interactive/workbench-workspace.ts";
+import { workerTitle } from "../src/presentation/plain-text.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
@@ -133,6 +142,163 @@ const model: DecisionGraphModel = {
 	stageLogEmpty: false,
 	nowMs: 0,
 };
+
+it("clears completed goal history without losing open branch checks", () => {
+	const failures = [{ id: "failure", command: "npm test" }];
+	const session = {
+		operatorProjection: { getProjection: () => ({ phase: "done", control: { owner: "root" }, has_goal: true }) },
+		getTaskStepsStateSnapshot: () => undefined,
+		getGoalStateSnapshot: () => ({ status: "completed", requirements: [{ text: "done", status: "satisfied" }] }),
+		getLaneRecords: () => [],
+		getVerificationObligations: () => failures,
+		getSemanticVerificationObligations: () => [],
+		getIdlePreparationView: () => undefined,
+		getSemanticPlaneHealth: () => ({ state: "unbound" }),
+		getForegroundRouteSnapshot: () => ({ rootModel: "test/model" }),
+	};
+	const layout = new InteractiveLayout({ getSession: () => session } as unknown as InteractiveLayoutPort);
+	const compose = "composeDecisionGraph";
+	const graph = layout[compose]();
+	expect(graph.plan).toEqual([]);
+	expect(graph.checks).toEqual([{ text: "npm test", status: "pending" }]);
+	expect(graphHasContent(graph)).toBe(true);
+	failures.length = 0;
+	expect(graphHasContent(layout[compose]())).toBe(false);
+});
+
+it("shows source-aware verification counts compactly in overlay and workbench, keeping zero state and retained checks separate", () => {
+	const findings = [
+		{ id: "peer-1", source: PEER_REVIEW_SOURCE, reason: "hidden peer detail", scope: "hidden scope" },
+		{ id: "peer-2", source: PEER_REVIEW_SOURCE, reason: "hidden scope detail", scope: "scope" },
+		{ id: "gap-1", source: PEER_REVIEW_EVIDENCE_SOURCE, reason: "hidden gap detail", scope: "scope" },
+		{ id: "other-1", source: "requirement_verification", reason: "hidden other detail", scope: "scope" },
+	] as unknown as NonNullable<AgentsOverlaySnapshot["peerFindings"]>;
+	const snapshot: AgentsOverlaySnapshot = {
+		laneRecords: [],
+		items: [],
+		peerFindings: findings,
+		verification: [{ id: "check-1", command: "npm test" }],
+	};
+	const panel = buildWorkPanelModel(snapshot, 10);
+	const row = panel.rows?.find((candidate) => candidate.section === "peerFindings");
+	expect(panel.rows?.find((candidate) => candidate.section === "checks")).toEqual({
+		status: "failed",
+		section: "checks",
+		label: "1 failing · /verify list",
+	});
+	expect(JSON.stringify(panel)).not.toContain("npm test");
+	expect(row).toEqual({
+		status: "blocked",
+		section: "peerFindings",
+		label: "2 peer findings · 1 evidence gap · 1 pending check · /verification list",
+	});
+	expect(JSON.stringify(panel)).not.toContain("hidden");
+	const compact = compactWorkPanel(panel);
+	expect(compact.rows?.find((candidate) => candidate.section === "peerFindings")).toMatchObject({
+		label: row?.label,
+		details: undefined,
+	});
+
+	const sections = buildWorkbenchSections(snapshot, 10);
+	const verification = sections.find((section) => section.id === "peerFindings");
+	expect(verification?.meta).toBe("");
+	const verificationBody = Array.isArray(verification?.body)
+		? verification.body.map(stripVTControlCharacters).join("\n")
+		: "";
+	expect(verificationBody).toContain("2 peer findings · 1 evidence gap · 1 pending check");
+	expect(verificationBody).not.toContain("hidden");
+	const checks = sections.find((section) => section.id === "checks");
+	expect(checks?.meta).toBe("1 failing");
+	const checkBody = Array.isArray(checks?.body) ? checks.body.map(stripVTControlCharacters).join("\n") : "";
+	expect(checkBody).toContain("npm test");
+	expect(checkBody).not.toContain("peer findings");
+	expect(sections.some((section) => section.id === "plan")).toBe(false);
+
+	const zeroOverlay = buildWorkPanelModel({ laneRecords: [], items: [] }, 10);
+	expect(zeroOverlay.rows?.some((candidate) => candidate.section === "peerFindings")).toBe(false);
+	expect(
+		buildWorkbenchSections({ laneRecords: [], items: [] }, 10).some((section) => section.id === "peerFindings"),
+	).toBe(false);
+	expect(zeroOverlay.rows?.some((candidate) => candidate.section === "checks")).toBe(false);
+	const failedOnly = { laneRecords: [], items: [], verification: [{ id: "check-1" }] };
+	expect(compactWorkPanel(buildWorkPanelModel(failedOnly, 10)).rows).toMatchObject([
+		{ section: "checks", label: "1 failing · /verify list" },
+	]);
+	const retainedOnly = buildWorkbenchSections(failedOnly, 10);
+	expect(retainedOnly.map((section) => section.id)).not.toContain("plan");
+	expect(retainedOnly.some((section) => section.id === "peerFindings")).toBe(false);
+	expect(retainedOnly.find((section) => section.id === "checks")?.meta).toBe("1 failing");
+});
+
+it("keeps live subagent titles compact and leaves routing and full details to the inspector", () => {
+	for (const internal of ["worker-27", `mailbox-turn-${"a".repeat(64)}`, "[harness] internal"]) {
+		expect(workerTitle(internal)).toBe(interfaceText().agentsOverlay.unnamedTask);
+	}
+	const paths = "[fo-01234567/ci-check] Work in /private/workspace with reservations";
+	const label = "CI check";
+	const panel = buildWorkPanelModel(
+		{
+			laneRecords: [
+				{
+					type: "worker",
+					laneId: "first",
+					agentId: "a",
+					agentStatus: "registered",
+					status: "succeeded",
+					label: "previous",
+				},
+				{
+					type: "worker",
+					laneId: "second",
+					agentId: "a",
+					agentStatus: "active",
+					status: "running",
+					label: paths,
+					modelRef: "private-model",
+				},
+				{
+					type: "worker",
+					laneId: "third",
+					agentId: "b",
+					agentStatus: "retired",
+					status: "succeeded",
+					label: "old",
+				},
+			],
+			items: [],
+		},
+		10,
+	);
+	expect(panel.rows?.find((r) => r.section === "workers")).toMatchObject({
+		label: paths,
+		meta: expect.arrayContaining(["private-model"]),
+	});
+	expect(
+		compactWorkPanel(panel)
+			.rows?.filter((r) => r.section === "workers")
+			.map((r) => r.label),
+	).toEqual([label]);
+	const participants = Array.from({ length: 6 }, (_, i) => ({
+		id: `worker-${i}`,
+		kind: "worker" as const,
+		label: `${label} ${i}`,
+		model: "private-model",
+		routeText: "adaptive-profile",
+		running: i !== 1,
+		queued: i === 1,
+		waitReason: "storage path",
+		acted: true,
+	}));
+	const graph = { ...model, participants };
+	const preview = renderDecisionList(graph, 56).rows.map(stripVTControlCharacters).join("\n");
+	expect(preview).toContain("CI check 0");
+	expect(preview).toContain("queued");
+	expect(preview).toContain("+2 more");
+	expect(preview).not.toMatch(/private-model|adaptive-profile|storage path|worker-|CI check 5/);
+	expect(renderDecisionList(graph, 56, "dispatch").rows.map(stripVTControlCharacters).join("\n")).toContain(
+		"CI check 5",
+	);
+});
 
 function textCell(view: WorkbenchComponent, word: string, width: number) {
 	const rows = view.render(width).map(stripVTControlCharacters);

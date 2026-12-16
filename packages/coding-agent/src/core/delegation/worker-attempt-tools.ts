@@ -1,4 +1,5 @@
 /** Binds attempt-owned controls to the worker catalog and records physical calls within an admitted carrier. */
+import type { BeforeToolCallResult } from "../../kernel/loop-config.ts";
 import { type AgentTool, AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import type { LaneToolExecutionObserver, LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
@@ -55,6 +56,8 @@ export function workerExecutionEvidence(options: {
 	reportHandshake: boolean;
 	reportCapture: WorkerReportCapture;
 	requestId: () => string;
+	/** Initiative restriction applied to nested carrier calls, which bypass the direct-call gate. */
+	restrictNestedTool?: (toolName: string, args: unknown) => BeforeToolCallResult | undefined;
 }): LaneToolExecutionObserver {
 	const children = new Map<string, { parent: string; toolName: string; args: unknown; requestId: string }>();
 	return {
@@ -62,6 +65,13 @@ export function workerExecutionEvidence(options: {
 			if (parent && options.admittedCalls.has(parent)) {
 				if (options.reportCapture.endCarrierCallId === parent)
 					throw new AgentToolPolicyDeniedError("This worker call already submitted its final report.");
+				const restricted = options.restrictNestedTool?.(name, args);
+				if (restricted?.block)
+					throw new AgentToolPolicyDeniedError(
+						restricted.reason ?? "This tool call is blocked during the initiative pass.",
+						restricted.terminate,
+						restricted.correction,
+					);
 				children.set(id, { parent, toolName: name, args, requestId: options.requestId() });
 			} else if (!options.admittedCalls.has(id)) return;
 			options.mutations.start(id, name, args);

@@ -22,7 +22,7 @@ import {
 } from "../../kernel/verification-obligations.ts";
 import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import { backgroundToolInvocationObservations } from "../background-tool-task-controller.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME, readCodeModeChangedPaths } from "../codemode/receipt.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, codeModeMayHaveChanged, readCodeModeChangedPaths } from "../codemode/receipt.ts";
 import { settledAnswer } from "../decision/noul.ts";
 import { choiceAct } from "../decision/thresholds.ts";
 import {
@@ -32,6 +32,7 @@ import {
 	workerCommandReceiptId,
 } from "../delegation/worker-receipts.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
+import { SHELL_TOOLS } from "../models/initiative-proof.ts";
 import type { ClaimReceipts, DeliveryReceipt } from "../orchestration/claim-receipts.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import type { WorkUnitRecord } from "../work-units.ts";
@@ -135,7 +136,6 @@ export interface ClaimFinding {
 const COMMIT = /\bgit\b[^\n|;&]*\bcommit\b/;
 const PUSH = /\bgit\b[^\n|;&]*\bpush\b/;
 const PUBLISH = /\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b|\bgh\s+release\s+create\b/;
-const SHELL_TOOLS = new Set(["bash", "powershell", "run_process"]);
 const GOAL_TOOLS: ReadonlySet<string> = new Set([LEGACY_GOAL_TOOL_NAME, ...GOAL_LIFECYCLE_TOOL_NAMES]);
 
 /** The requirement checks a goal completion reran, as its result's receipt reports them. */
@@ -185,14 +185,100 @@ function acceptBackgroundVerification(seen: Set<string>, record: VerificationRec
 	return true;
 }
 
+/** A foreground check must follow the last change in a later request. A parallel sibling, background completion,
+ * replayed count or earlier green check cannot attest to the current revision. Not serialized as a new receipt. */
+export class RevisionEvidence {
+	private round = 0;
+	private changedIn?: number;
+	private invalidatedIn?: number;
+	private checkedIn?: number;
+	private readonly paths = new Set<string>();
+	private failed = false;
+	changes = 0;
+
+	beginRequest(): void {
+		this.round++;
+	}
+	change(path: string): void {
+		this.changes++;
+		this.paths.add(path);
+		this.changedIn = this.round;
+		this.checkedIn = undefined;
+	}
+	check(passed: boolean): void {
+		if (!passed) this.failed = true;
+		this.checkedIn = passed ? this.round : undefined;
+	}
+	invalidate(): void {
+		// An opaque sibling can finish on either side of a check. Only a later request can verify it.
+		this.invalidatedIn = this.round;
+		this.checkedIn = undefined;
+	}
+	codeMode(details: unknown, ok: boolean): void {
+		const report = isRecordObject(details) && details.kind === "codemode_execute" ? details.codeMode : undefined;
+		if (!isRecordObject(report) || !isRecordObject(report.outcomes)) {
+			this.invalidate();
+			return;
+		}
+		const { calls, outcomes, tools } = report;
+		if (
+			!ok ||
+			report.verifiedChecks === false ||
+			report.unsettledAfterAbort ||
+			!Number.isSafeInteger(calls) ||
+			typeof calls !== "number" ||
+			calls < 1 ||
+			calls !== outcomes.ok ||
+			outcomes.error !== 0 ||
+			outcomes.refused !== 0 ||
+			outcomes.limit !== 0 ||
+			outcomes.cancelled !== 0
+		) {
+			if (report.verifiedChecks === false) this.check(false);
+			this.invalidate();
+			return;
+		}
+		const possibleMutation = codeModeMayHaveChanged(details);
+		if (
+			report.verifiedChecks === true &&
+			!possibleMutation &&
+			Array.isArray(tools) &&
+			tools.length > 0 &&
+			tools.every((t) => typeof t === "string" && SHELL_TOOLS.has(t))
+		) {
+			this.check(true);
+			return;
+		}
+		if (possibleMutation || report.readOnly !== true) this.invalidate();
+		for (const path of readCodeModeChangedPaths(details)) this.change(path);
+	}
+	get files(): readonly string[] {
+		return [...this.paths];
+	}
+	get verified(): boolean {
+		return (
+			this.changedIn !== undefined &&
+			this.checkedIn !== undefined &&
+			this.checkedIn > this.changedIn &&
+			this.checkedIn > (this.invalidatedIn ?? -1) &&
+			!this.failed
+		);
+	}
+	get failedCheck(): boolean {
+		return this.failed;
+	}
+}
+
 /** Receipts for the messages a single turn appended. */
 export function collectClaimReceipts(
 	turnMessages: readonly AgentMessage[],
 	verifiedChecks: readonly WorkerCommandReceipt[] = [],
+	revision?: RevisionEvidence,
 ): ClaimReceipts {
 	return collectClaimReceiptEvents(
 		turnMessages.map((message) => ({ kind: "message", message })),
 		verifiedChecks,
+		revision,
 	);
 }
 
@@ -200,6 +286,7 @@ export function collectClaimReceipts(
 export function collectClaimReceiptEvents(
 	events: readonly ClaimReceiptEvent[],
 	verifiedChecks: readonly WorkerCommandReceipt[] = [],
+	revision?: RevisionEvidence,
 ): ClaimReceipts {
 	const calls = new Map<string, ToolCall | undefined>();
 	const seenRequests = new Map<string, Set<string>>();
@@ -236,6 +323,7 @@ export function collectClaimReceiptEvents(
 		const message = event.message;
 		const { tests, checks: nonTestChecks, commits, pushes, publishes, filesChanged } = totals;
 		if (message.role === "assistant") {
+			revision?.beginRequest();
 			// Provider call IDs belong to this assistant request, never to later requests.
 			calls.clear();
 			for (const block of message.content) {
@@ -289,6 +377,8 @@ export function collectClaimReceiptEvents(
 			}
 		} else if (result.toolName === "python") {
 			for (const path of readLegacyToolBridgeChangedPaths(call.arguments, result.details)) {
+				if (invocation?.execution === "completed" && invocation.operationStatus === "success")
+					revision?.change(path);
 				if (!filesChanged.includes(path)) filesChanged.push(path);
 			}
 		}
@@ -359,6 +449,21 @@ export function collectClaimReceiptEvents(
 			}
 		}
 		if (checkPassed !== undefined) countVerification(counts, checkPassed);
+		if (revision && invocation?.execution === "completed") {
+			if (ok && (result.toolName === "edit" || result.toolName === "write") && typeof args.path === "string")
+				revision.change(args.path);
+			else if (result.toolName === CODEMODE_EXECUTE_TOOL_NAME)
+				revision.codeMode(result.details, ok && !result.isError);
+			else if (checkPassed !== undefined && record?.originTaskId === undefined && SHELL_TOOLS.has(result.toolName))
+				revision.check(checkPassed);
+			else if (
+				!ok ||
+				SHELL_TOOLS.has(result.toolName) ||
+				result.toolName === "python" ||
+				result.toolName === "worktree_sync"
+			)
+				revision.invalidate();
+		}
 		const goalChecks = GOAL_TOOLS.has(result.toolName) ? goalCheckRuns(result.details) : undefined;
 		if (goalChecks && goalChecks.passed + goalChecks.failed > 0) {
 			// Goal requirements and cited worker commands have no executed-test provenance.
@@ -383,8 +488,9 @@ export function collectClaimReceiptEvents(
 export function collectWorkerReportClaimReceipts(input: {
 	readonly messages: readonly AgentMessage[];
 	readonly hostVerifiedChecks?: readonly WorkerCommandReceipt[];
+	readonly revision?: RevisionEvidence;
 }): ClaimReceipts {
-	return collectClaimReceipts(input.messages, input.hostVerifiedChecks);
+	return collectClaimReceipts(input.messages, input.hostVerifiedChecks, input.revision);
 }
 
 /** Receipts of several sources (the root's window and accepted workers) as one. */

@@ -19,7 +19,9 @@ import {
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import type { VerificationObligationView } from "../../../kernel/verification-obligations.ts";
 import { formatKeyText } from "../../../presentation/keybinding-hints.ts";
+import { workerTitle } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
+import { verificationSummary } from "../verification-commands.ts";
 import { type ActivityLaneItem, isBackgroundToolActivityItem } from "./activity-lane.ts";
 
 /**
@@ -39,7 +41,7 @@ export interface AgentsOverlaySnapshot {
 	items: readonly ActivityLaneItem[];
 	/** Failed verifications still open on the branch; shown so the operator never learns of them from an error. */
 	verification?: readonly VerificationObligationView[];
-	/** Active mandatory peer-review findings from their lifecycle owner. */
+	/** Active mandatory verification findings from their lifecycle owner. */
 	peerFindings?: readonly SemanticVerificationObligationView[];
 	/** Edge classes granted (instructions, this session, settings); an ungranted class asks once. */
 	edge?: readonly EdgeGrantView[];
@@ -236,6 +238,7 @@ export function buildWorkPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: numb
 	const text = interfaceText().agentsOverlay;
 	const activity = projectWorkActivity(snapshot, nowMs);
 	const peerFindings = snapshot.peerFindings ?? [];
+	const failures = snapshot.verification?.length ?? 0;
 	const satisfied = goal?.requirements.filter((requirement) => requirement.status === "satisfied").length ?? 0;
 	const shownPlans = panelPlans(snapshot.plans ?? []);
 	const planRows = planPanelRows(shownPlans);
@@ -244,30 +247,21 @@ export function buildWorkPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: numb
 		...(goal?.evidence.map(goalEvidencePanelRow) ?? []),
 		...planRows,
 		...(task?.steps.map((step) => ({ ...taskStepPanelRow(step), section: "taskSteps" })) ?? []),
-		...peerFindings.slice(0, 3).map((finding) => {
-			keepIdsInLog(finding.id, {
-				finding: finding.id,
-				receiver: finding.receiverId,
-				candidate: finding.candidateId,
-			});
-			return {
-				status: "blocked" as const,
-				label: finding.reason,
-				section: "peerFindings",
-				meta: [`#${finding.sequence}`],
-				details: [
-					text.scope(finding.scope),
-					finding.candidateKind === "outcome" ? text.aboutOutcome : text.aboutRepository,
-				],
-			};
-		}),
-		...(peerFindings.length > 3
+		...(failures
 			? [
 					{
-						status: "info" as const,
-						label: text.more(peerFindings.length - 3),
+						status: "failed" as const,
+						section: "checks",
+						label: `${interfaceText().inspector.failing(failures)} · /verify list`,
+					},
+				]
+			: []),
+		...(peerFindings.length
+			? [
+					{
+						status: "blocked" as const,
 						section: "peerFindings",
-						meta: [text.total(peerFindings.length)],
+						label: `${verificationSummary(peerFindings)} · /verification list`,
 					},
 				]
 			: []),
@@ -278,7 +272,6 @@ export function buildWorkPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: numb
 		goal ? text.requirements(satisfied, goal.requirements.length) : undefined,
 		shownPlans.length > 0 ? text.plans(shownPlans.length) : undefined,
 		task ? text.taskStepCount(task.steps.length + task.archive.completed + task.archive.cancelled) : undefined,
-		interfaceText().graph.peerFindings(peerFindings.length),
 		...activity.summary,
 	].filter((value): value is string => value !== undefined);
 	return {
@@ -316,7 +309,12 @@ export function compactWorkPanel(model: OrchestrationPanelModel, limit = 6): Orc
 	return {
 		...model,
 		label: text.compact,
-		rows: shown.map((row) => ({ ...row, meta: undefined, details: undefined })),
+		rows: shown.map((row) => ({
+			...row,
+			...(row.section === "workers" ? { label: workerTitle(row.label) } : {}),
+			meta: undefined,
+			details: undefined,
+		})),
 		summary:
 			shown.length === 0 && rows.length > 0 ? [...(model.summary ?? []), text.finished(rows.length)] : model.summary,
 		description: undefined,

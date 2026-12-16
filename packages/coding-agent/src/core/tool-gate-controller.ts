@@ -14,7 +14,14 @@ import { existsSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../kernel/harness-log.ts";
-import type { Agent, AgentContext, AgentRequestId, AgentToolCall, BeforeToolCallResult } from "../kernel/index.ts";
+import {
+	type Agent,
+	type AgentContext,
+	type AgentRequestId,
+	type AgentToolCall,
+	AgentToolPolicyDeniedError,
+	type BeforeToolCallResult,
+} from "../kernel/index.ts";
 import type { CapabilityEnvelope, GateOutcome } from "./autonomy/contracts.ts";
 import { classifyAllEdgeOperations, type EdgeClass } from "./autonomy/edge-policy.ts";
 import { evaluateToolGateAsync } from "./autonomy/gates.ts";
@@ -149,7 +156,11 @@ export interface ToolGateControllerDeps {
 	recordGateOutcome(outcome: GateOutcome): void;
 	getExtensionRunner(): ExtensionRunner;
 	/** Host-owned relevance gate for optional extension and credential tools. */
-	checkToolApplicability?(toolName: string, args: unknown): BeforeToolCallResult | undefined;
+	checkToolApplicability?(
+		toolName: string,
+		args: unknown,
+		opening?: AgentContext["requestOpening"],
+	): BeforeToolCallResult | undefined;
 	/**
 	 * Rule hooks: the standing rules a successful trigger call delivers once per context, appended to that
 	 * call's result (see rule-hooks/rule-hook-delivery.ts).
@@ -437,6 +448,8 @@ export class ToolGateController {
 		signal,
 	) => {
 		signal?.throwIfAborted();
+		// Capture before awaiting hooks: steering can replace the live context's opening.
+		const opening = context.requestOpening;
 		const requestRefusal = this.deps.currentRequestWorkRefusal?.();
 		if (requestRefusal) return blockedCall(toolCall.name, "owner_request", { block: true, reason: requestRefusal });
 		await this.deps.settleOwnerPolicy?.(signal);
@@ -467,7 +480,7 @@ export class ToolGateController {
 		const scopeCwd = this.deps.getCwd();
 		const effectiveCwd = executionContext?.cwd ?? scopeCwd;
 		const checkSyncArgPolicy = (currentArgs: unknown, checkCwd: string): BeforeToolCallResult | undefined => {
-			const applicabilityBlock = this.deps.checkToolApplicability?.(toolCall.name, currentArgs);
+			const applicabilityBlock = this.deps.checkToolApplicability?.(toolCall.name, currentArgs, opening);
 			if (applicabilityBlock) return blockedCall(toolCall.name, "applicability", applicabilityBlock);
 			const escalation = this.deps.maybeEscalateToolCall(toolCall.name, currentArgs);
 			if (escalation) {
@@ -498,6 +511,12 @@ export class ToolGateController {
 			checkSyncArgPolicy(currentArgs, effectiveCwd) ?? (await checkAcquisitionPolicy(currentArgs));
 		const preHookSyncBlock = checkSyncArgPolicy(checkedPreHookArgs, effectiveCwd);
 		if (preHookSyncBlock) return preHookSyncBlock;
+		// Either direction of an ownership change can invalidate a prepared call before its body starts.
+		registerStart?.(() => {
+			const refusal = this.deps.checkToolApplicability?.(toolCall.name, args, opening);
+			if (refusal?.block)
+				throw new AgentToolPolicyDeniedError(refusal.reason, refusal.terminate, refusal.correction);
+		});
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;
 
@@ -761,7 +780,7 @@ export class ToolGateController {
 					toolName: toolCall.name,
 					assistantMessage,
 					requestId,
-					context,
+					context: { ...context, requestOpening: opening },
 					allowNestedSelfCompactionHandoff:
 						preHookExclusiveHandoff && isCodeModeSelfCompactionHandoffCall(toolCall.name, args),
 					nestedCallCount: 0,

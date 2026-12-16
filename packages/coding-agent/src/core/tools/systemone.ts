@@ -1,6 +1,8 @@
 import type { Usage } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import { compactRetainedDetails } from "../../kernel/session/message-retention.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	SystemOneObserverError,
 	SystemOneReviewError,
@@ -33,7 +35,7 @@ import {
 	MAX_LOCATE_QUERY_CHARS,
 	MAX_LOCATE_TARGET_CHARS,
 } from "../system-one/locate-input.ts";
-import type { SemanticUncertaintyPort } from "../system-one/semantic-doubts.ts";
+import type { SemanticDoubt, SemanticUncertaintyPort } from "../system-one/semantic-doubts.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 
 const schema = Type.Object(
@@ -127,6 +129,41 @@ async function materializeReferencedEvidence<T extends ReviewInput | EvaluationI
 	};
 }
 
+/** A continuation belongs to this ordered list and position, including between whole rows. */
+function uncertaintyPage(doubts: readonly SemanticDoubt[], offset = 0, id?: string) {
+	const total = doubts.length;
+	const header = { kind: "active_semantic_uncertainties", advisoryOnly: true, total, offset };
+	const stale = { ...header, error: "The uncertainty page changed. Restart at offset 0 without an id." };
+	if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && offset >= total)) return stale;
+	const snapshot = sha256Json(doubts);
+	const cursor = (index: number, start: number) => `${start}:${sha256Json([snapshot, index, start])}`;
+	const next = (index: number, start = 0) =>
+		index < total ? { next: { action: "uncertainties", offset: index, id: cursor(index, start) } } : {};
+	const start = id === undefined ? 0 : Number(id.split(":", 1)[0]);
+	if (!Number.isSafeInteger(start) || start < 0) return stale;
+	if (offset === 0 && start === 0 ? id !== undefined : id !== cursor(offset, start)) return stale;
+	const uncertainties: SemanticDoubt[] = [];
+	// Reserve space for the fixed envelope, numeric offsets and continuation.
+	let remaining = 16 * 1024 - 512;
+	for (let index = offset; index < total; index++) {
+		const doubt = doubts[index]!;
+		const json = JSON.stringify(doubt);
+		const size = Buffer.byteLength(json) + 1;
+		if (size > remaining) {
+			if (uncertainties.length) break;
+			if (start >= json.length) return stale;
+			// Escaping already serialized JSON can at most double its byte length.
+			const jsonFragment = utf8PrefixByBytes(json.slice(start), remaining / 2, "source");
+			const end = start + jsonFragment.length;
+			return { ...header, jsonFragment, ...(end < json.length ? next(offset, end) : next(offset + 1)) };
+		}
+		remaining -= size;
+		uncertainties.push(doubt);
+	}
+	if (start !== 0) return stale;
+	return { ...header, uncertainties, ...next(offset + uncertainties.length) };
+}
+
 export function createSystemOneToolDefinition(
 	reviewer: SystemOneReviewPort,
 	evidenceStore: TypeSafeEvidenceStore,
@@ -179,9 +216,9 @@ export function createSystemOneToolDefinition(
 							details: { advisoryOnly: true },
 						};
 					}
-					const unresolved = uncertainties.listOwnSession();
-					const record = { kind: "active_semantic_uncertainties", advisoryOnly: true, uncertainties: unresolved };
+					const record = uncertaintyPage(uncertainties.listOwnSession(), input.offset, input.id);
 					return {
+						...("error" in record ? { isError: true } : {}),
 						content: [{ type: "text" as const, text: JSON.stringify(record) }],
 						details: record,
 					};

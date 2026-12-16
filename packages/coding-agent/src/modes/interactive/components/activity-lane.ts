@@ -7,6 +7,7 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PlanView } from "../../../core/plan/plan-view.ts";
 import { runningRootPlan } from "../../../core/plan/plan-view.ts";
 import type { TaskStep, TaskStepsState } from "../../../core/tasks/task-state.ts";
+import { workerTitle } from "../../../presentation/plain-text.ts";
 import type { Theme, ThemeColor } from "../../../presentation/theme-model.ts";
 import {
 	ACTIVITY_FRAME_MS,
@@ -225,12 +226,6 @@ function projectGoalState(state: GoalState | undefined): ActivityLaneProjection 
 	};
 }
 
-function laneLabel(record: LaneRecord): string {
-	const runtime = record.type === "managed-worker" ? "managed" : "agent";
-	const label = record.label ?? record.laneId;
-	return singleLinePreview(`${runtime} · ${label}`, MAX_ACTIVITY_LABEL_LENGTH);
-}
-
 function projectLaneRecords(records: readonly LaneRecord[]): ActivityLaneProjection {
 	const workers = records.filter((record) => record.type === "worker" || record.type === "managed-worker");
 	const active = workers
@@ -239,7 +234,7 @@ function projectLaneRecords(records: readonly LaneRecord[]): ActivityLaneProject
 			(record): ActivityLaneItem => ({
 				id: `worker:${record.laneId}`,
 				kind: "worker",
-				label: laneLabel(record),
+				label: workerTitle(record.label),
 				status: record.status === "queued" ? "waiting" : "active",
 				tag:
 					record.type === "managed-worker"

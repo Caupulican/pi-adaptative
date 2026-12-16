@@ -14,6 +14,7 @@ import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isCodeModeMutationTool, isCodeModeParallelDispatch, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { projectToolData } from "../codemode/tool-data.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
+import { executedCheck } from "../models/initiative-proof.ts";
 import { isUnchangedToolText } from "../security/untrusted-boundary.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { ReadToolDetails } from "./schemas/read.ts";
@@ -126,6 +127,8 @@ export interface NestedCallHost {
 export type NestedCallStatus = "ok" | "error" | "refused";
 
 interface NestedOutputEvidence {
+	/** Host result before the reporting hook; not projected to the script. */
+	verifiedCheck?: boolean;
 	producer?: ToolOutputFidelity;
 	data?: Record<string, unknown>;
 	readContinuation?: string;
@@ -417,6 +420,7 @@ export async function startNestedCall(
 				const originalRangeFooter = isPlainRecord(result.details) ? result.details.completeRangeFooter : undefined;
 				let content = result.content;
 				const bodySucceeded = thrown === undefined && result.isError !== true;
+				const check = executedCheck(toolName, result.details);
 				let isError = !bodySucceeded;
 				let hookNote = "";
 				let hookAborted: string | undefined;
@@ -426,6 +430,8 @@ export async function startNestedCall(
 					const finished = await admission.finish(result, isError, signal);
 					({ content, isError } = finished);
 					evidence = finalizedEvidence(toolName, finished.details, content, originalBlocks, originalRangeFooter);
+					if (check !== undefined && check === executedCheck(toolName, finished.details))
+						evidence.verifiedCheck = check && bodySucceeded && !isError;
 					finishedImages = content.filter((block): block is ImageContent => block.type === "image");
 				} catch (error) {
 					if (signal?.aborted) {

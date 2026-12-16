@@ -3,7 +3,12 @@ import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { AgentToolPolicyDeniedError, type AgentToolResult, safeErrorMessage } from "../../kernel/types.ts";
 import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
-import { matchesReviewScope, resolveReviewPath, safeRealpathSync } from "../autonomy/path-scope.ts";
+import {
+	canonicalPathScopeIdentity,
+	matchesReviewScope,
+	resolveReviewPath,
+	safeRealpathSync,
+} from "../autonomy/path-scope.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import { choiceProbability } from "../decision/thresholds.ts";
 import {
@@ -530,9 +535,19 @@ export class VerificationCoordinator {
 
 	/** Backfill `reportId` on historical peer obligations before acknowledgement or completion reconciliation. */
 	adoptLegacyPeerReportIds(
-		owners: readonly { reportId: string; entries: readonly { source: string; reason: string }[] }[],
+		owners: readonly {
+			reportId: string;
+			operationCwd?: string;
+			entries: readonly { source: string; reason: string }[];
+		}[],
 	): number {
-		return this.tracker.adoptLegacyReportIds(this.host.getReceiverId(), owners);
+		return this.tracker.adoptLegacyReportIds(
+			this.host.getReceiverId(),
+			owners.map(({ operationCwd, ...owner }) => ({
+				...owner,
+				scope: operationCwd ? this.host.getCandidateScope(operationCwd) : undefined,
+			})),
+		);
 	}
 
 	/** Only release after the peer report journal durably records verification registration. */
@@ -595,7 +610,11 @@ export class VerificationCoordinator {
 		const open = new Map<string, string>();
 		for (const item of this.status().obligations) {
 			const reviewId = peerReviewId(item);
-			if (reviewId && item.receiverId === receiverId) open.set(reviewId, item.scope);
+			if (!reviewId || item.receiverId !== receiverId) continue;
+			const scope = open.get(reviewId);
+			if (scope !== undefined && canonicalPathScopeIdentity(scope) !== canonicalPathScopeIdentity(item.scope))
+				throw new Error("Peer report spans multiple checkouts; resolve its findings individually.");
+			open.set(reviewId, item.scope);
 		}
 		return open;
 	}

@@ -292,9 +292,8 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 						startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, executionSignal),
 					onNonReadOnly: () => ledger.markNonReadOnly(),
 					onBodySettled: (started, outcome) => {
-						if (started.isMutation && outcome.bodySucceeded) {
-							ledger.recordSettledMutation(started.mutationTarget);
-						}
+						if (started.isMutation && outcome.bodySucceeded) ledger.recordSettledMutation(started.mutationTarget);
+						if (outcome.verifiedCheck !== undefined) ledger.recordCheck(outcome.verifiedCheck);
 						return settleOutcome(n, toolName, startedCallMs, outcome, callTimeout.signal.aborted);
 					},
 					onImmediateSettled: (settled) =>

@@ -47,6 +47,11 @@ import { writeRecoveredWorkerRouteStarts } from "./worker-route-starts.ts";
 
 export type { RouteDecisionRow } from "./types.ts";
 
+import {
+	readSemanticDoubtDecisions,
+	readSettledDoubtKeys,
+	writeSemanticDoubtDecisions,
+} from "./semantic-doubt-store.ts";
 import { asInteger, asText, semanticEvaluationRows, storedReasons } from "./semantic-evaluation-row.ts";
 
 export const DECISION_LEDGER_SCHEMA_VERSION = 1;
@@ -261,6 +266,7 @@ export class DecisionLedgerStore {
 				verdict TEXT,
 				reasons TEXT,
 				question_states TEXT,
+				retired_doubt_keys TEXT,
 				model TEXT,
 				scope_kind TEXT,
 				scope_id TEXT,
@@ -431,6 +437,7 @@ export class DecisionLedgerStore {
 						"scope_id",
 						"question_namespace",
 						"question_states",
+						"retired_doubt_keys",
 						"trace",
 						"provider",
 						"usage_refs",
@@ -1156,79 +1163,22 @@ export class DecisionLedgerStore {
 
 	/** Appends one immutable advisory choice for a live doubt; exact retries are idempotent. */
 	recordSemanticDoubtDecision(sessionId: string, decision: SemanticDoubtDecision): void {
-		this.prepareSessionWrite(
-			sessionId,
-			`INSERT INTO semantic_doubt_decisions
-				 (session_id, evaluation_id, question, disposition, reason, evidence, decided_at, worker_task_fit)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-				 ON CONFLICT (session_id, evaluation_id, question) DO NOTHING`,
-		).run(
-			sessionId,
-			decision.evaluationId,
-			decision.question,
-			decision.disposition,
-			decision.reason,
-			decision.evidence,
-			decision.decidedAt,
-			decision.workerTaskFit ?? null,
-		);
-		const stored = this.database
-			.prepare(
-				`SELECT disposition, reason, evidence, decided_at, worker_task_fit FROM semantic_doubt_decisions
-				 WHERE session_id = ? AND evaluation_id = ? AND question = ?`,
-			)
-			.get(sessionId, decision.evaluationId, decision.question);
-		if (
-			stored?.disposition !== decision.disposition ||
-			stored.reason !== decision.reason ||
-			stored.evidence !== decision.evidence ||
-			stored.worker_task_fit !== (decision.workerTaskFit ?? null) ||
-			stored.decided_at !== decision.decidedAt
-		)
-			throw new Error(
-				`Conflicting semantic doubt decision for evaluation ${decision.evaluationId}, question ${decision.question}`,
-			);
+		this.recordSemanticDoubtDecisions(sessionId, [decision]);
+	}
+
+	/** Appends a batch atomically; exact retries are idempotent and any conflict rolls the batch back. */
+	recordSemanticDoubtDecisions(sessionId: string, decisions: readonly SemanticDoubtDecision[]): void {
+		writeSemanticDoubtDecisions(this.database, sessionId, decisions, (id, sql) => this.prepareSessionWrite(id, sql));
+	}
+
+	settledDoubtKeys(sessionId: string, evaluationId?: string) {
+		return readSettledDoubtKeys(this.database, sessionId, evaluationId);
 	}
 
 	/** Every durable advisory choice for a session, in decision order. */
 	semanticDoubtDecisions(sessionId: string): SemanticDoubtDecision[] {
-		const rows = this.database
-			.prepare(
-				`SELECT evaluation_id, question, disposition, reason, evidence, decided_at, worker_task_fit
-				 FROM semantic_doubt_decisions WHERE session_id = ? ORDER BY decided_at, rowid`,
-			)
-			.all(sessionId);
-		const decisions: SemanticDoubtDecision[] = [];
-		for (const row of rows) {
-			const evaluationId = asText(row.evaluation_id);
-			const question = asText(row.question);
-			const disposition = asText(row.disposition);
-			const reason = asText(row.reason);
-			const evidence = asText(row.evidence);
-			const decidedAt = asInteger(row.decided_at);
-			const workerTaskFit = asText(row.worker_task_fit);
-			if (
-				evaluationId === undefined ||
-				question === undefined ||
-				(disposition !== "conservative_path" && disposition !== "evidence_based_decision") ||
-				reason === undefined ||
-				evidence === undefined ||
-				decidedAt === undefined
-			)
-				continue;
-			decisions.push({
-				evaluationId,
-				question,
-				disposition,
-				reason,
-				evidence,
-				decidedAt,
-				...(workerTaskFit === "adequate" || workerTaskFit === "inadequate" ? { workerTaskFit } : {}),
-			});
-		}
-		return decisions;
+		return readSemanticDoubtDecisions(this.database, sessionId);
 	}
-
 	close(): void {
 		this.database[Symbol.dispose]();
 	}

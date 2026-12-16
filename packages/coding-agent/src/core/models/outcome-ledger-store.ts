@@ -4,6 +4,14 @@ import { stateFile } from "../agent-paths.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { type HostFingerprint, HostStateStore } from "./host-state-store.ts";
+import {
+	decideInitiative,
+	type InitiativeKey,
+	type InitiativeOpportunity,
+	type InitiativeSample,
+	initiativeScope,
+	isInitiativeSample,
+} from "./initiative.ts";
 
 /**
  * Durable, host-keyed evidence of how models do on worker tasks, learned from outcomes. Keyed by
@@ -35,6 +43,8 @@ export interface OutcomeLedgerEntry {
 	sessionDay?: { day: string; sessionDigest: string; added: number }[];
 	/** 8-hex digests of the last attempts recorded, so no attempt counts twice. */
 	recent?: string[];
+	/** Only post-upgrade, proof-qualified results participate in initiative. */
+	initiative?: InitiativeSample[];
 }
 
 export interface OutcomeLedgerPolicy {
@@ -51,6 +61,7 @@ export interface OutcomeObservation {
 	readonly sessionId: string;
 	/** Covered fraction of the attempt's required ids, 0..1 (a contradicted claim records 0). */
 	readonly coverage: number;
+	readonly initiative?: Omit<InitiativeSample, "id">;
 	/** The prior to open a new key with. */
 	readonly prior: { readonly alpha: number; readonly beta: number };
 }
@@ -133,6 +144,11 @@ function finite(value: unknown, minimum = 0): value is number {
 function isEntry(value: unknown): value is OutcomeLedgerEntry {
 	return (
 		isPlainRecord(value) &&
+		(value.initiative === undefined ||
+			(Array.isArray(value.initiative) &&
+				value.initiative.length <= MAX_RECENT &&
+				value.initiative.every(isInitiativeSample) &&
+				new Set(value.initiative.map((row) => row.id)).size === value.initiative.length)) &&
 		finite(value.alpha) &&
 		finite(value.beta) &&
 		finite(value.priorAlpha) &&
@@ -197,6 +213,10 @@ function evict(host: LedgerHost): void {
 		delete host[keys.shift()!];
 }
 
+function appendSample(history: readonly InitiativeSample[], sample: InitiativeSample): InitiativeSample[] {
+	return [...history, sample].sort((a, b) => a.at - b.at).slice(-MAX_RECENT);
+}
+
 export class OutcomeLedgerStore {
 	private readonly storage: HostStateStore<LedgerHost>;
 
@@ -215,6 +235,18 @@ export class OutcomeLedgerStore {
 		options?: { fingerprint?: () => HostFingerprint; readOnly?: boolean },
 	): OutcomeLedgerStore {
 		return new OutcomeLedgerStore(stateFile(agentDir, "outcome-ledger.json"), options);
+	}
+
+	initiative(key: InitiativeKey, opportunity: InitiativeOpportunity, policy: OutcomeLedgerPolicy, nowMs: number) {
+		const entry = this.storage.getHost()?.[ledgerKey(key.modelRef, key.taskClass, key.toolSurface)];
+		return decideInitiative(
+			key,
+			opportunity,
+			entry?.initiative ?? [],
+			nowMs,
+			policy.halfLifeDays,
+			!!entry && isResting(entry, nowMs),
+		);
 	}
 
 	/**
@@ -242,10 +274,43 @@ export class OutcomeLedgerStore {
 				};
 				const existing = host[key];
 				const entry = existing ? decayed(existing, nowMs, policy.halfLifeDays) : opened;
-				if (entry.recent?.includes(attemptDigest)) return { result: false, changed: false };
+				const history = entry.initiative ?? [];
+				const sample = observation.initiative && {
+					...observation.initiative,
+					id: initiativeScope([observation.sessionId, observation.attemptId]),
+				};
+				if (sample && (!isInitiativeSample(sample) || sample.at > nowMs)) return { result: false, changed: false };
+				const previous = sample && history.find((row) => row.id === sample.id);
+				// A later contradiction supersedes a pass even at the session cap. Replaying the old pass cannot restore it.
+				if (previous && sample && previous.result === "verified" && sample.result !== "verified") {
+					const credit = 0.5 ** ((nowMs - previous.at) / (policy.halfLifeDays * 24 * HOUR_MS));
+					host[key] = {
+						...entry,
+						alpha: Math.max(entry.priorAlpha, entry.alpha - credit),
+						beta: entry.beta + credit,
+						lastAt: new Date(nowMs).toISOString(),
+						initiative: appendSample(
+							history.filter((row) => row !== previous),
+							{ ...previous, result: sample.result, at: nowMs },
+						),
+					};
+					return { result: true, changed: true };
+				}
+				if (
+					previous ||
+					entry.recent?.includes(attemptDigest) ||
+					(sample && history.length >= MAX_RECENT && sample.at <= history[0]!.at)
+				)
+					return { result: false, changed: false };
 				const sessionRows = (entry.sessionDay ?? []).filter((row) => row.day === day);
 				const own = sessionRows.find((row) => row.sessionDigest === sessionDigest);
-				if ((own?.added ?? 0) >= SESSION_DAILY_CAP) return { result: false, changed: false };
+				if ((own?.added ?? 0) >= SESSION_DAILY_CAP) {
+					// The contribution cap must not leave an earned pass active after a new contradiction.
+					if (!sample || sample.result === "verified") return { result: false, changed: false };
+					host[key] = { ...existing!, initiative: appendSample(history, sample) };
+					evict(host);
+					return { result: true, changed: true };
+				}
 				const c = Math.min(1, Math.max(0, observation.coverage));
 				const failed = c < 1;
 				const wasResting = entry.restLevel > 0 && !isResting(entry, nowMs);
@@ -263,6 +328,7 @@ export class OutcomeLedgerStore {
 						{ day, sessionDigest, added: (own?.added ?? 0) + 1 },
 					].slice(-MAX_SESSION_DAY_ROWS),
 					recent: [...(entry.recent ?? []), attemptDigest].slice(-MAX_RECENT),
+					...(sample ? { initiative: appendSample(history, sample) } : {}),
 				};
 				const demote =
 					failed &&

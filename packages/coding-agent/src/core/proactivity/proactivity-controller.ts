@@ -17,6 +17,7 @@ import {
 	wordedNotice,
 } from "../harness-notice.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
+import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
 import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import { registerInFlightWork } from "../reload-blockers.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "../research/lane-model-resolver.ts";
@@ -55,7 +56,7 @@ import {
 	type ProactiveNote,
 	priorNotes,
 	REVIEW_SYSTEM_PROMPT,
-	renderNoteMessage,
+	renderNoteDelivery,
 	selectNotesToDeliver,
 } from "./proactivity-review.ts";
 
@@ -237,6 +238,10 @@ export class ProactivityController {
 
 	getLastSkipReason(): string | undefined {
 		return this._idleScheduler.lastSkipReason;
+	}
+
+	reserveWorkerInitiative(attempt: AttemptRuntimeState): boolean {
+		return !this._idleScheduler.running && this._activeWork.reserveWorkerInitiative(attempt);
 	}
 
 	getActiveWorkSkipReason(): string | undefined {
@@ -572,7 +577,7 @@ export class ProactivityController {
 			assertDeliveryCurrent();
 			const message = {
 				customType: PROACTIVE_NOTE_CUSTOM_TYPE,
-				content: renderNoteMessage(notes),
+				content: renderNoteDelivery(notes),
 				display: true,
 				details: { notes, evidence, topics: noteTopics(notes, evidence, subject) },
 			};

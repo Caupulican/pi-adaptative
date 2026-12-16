@@ -160,8 +160,23 @@ export interface CodeModeReport {
 	readonly trace: readonly CodeModeTraceEntry[];
 	readonly changedPaths?: readonly string[];
 	readonly settledMutations?: number;
+	/** Present only when all children were executed foreground checks, or one failed. */
+	readonly verifiedChecks?: boolean;
 	readonly unsettledAfterAbort?: number;
 	readonly readOnly?: boolean;
+}
+
+/** Mutation or unfinished work at either receipt layer rules out an observation, even without usable paths. */
+export function codeModeMayHaveChanged(details: unknown): boolean {
+	if (!isPlainRecord(details)) return true;
+	const marked = (row: Record<string, unknown>) =>
+		(Array.isArray(row.tools) &&
+			row.tools.some((name) => typeof name === "string" && isCodeModeMutationTool(name))) ||
+		(row.settledMutations !== undefined && row.settledMutations !== 0) ||
+		(row.unsettledAfterAbort !== undefined && row.unsettledAfterAbort !== 0) ||
+		(row.omittedChangedPaths !== undefined && row.omittedChangedPaths !== 0) ||
+		(row.changedPaths !== undefined && (!Array.isArray(row.changedPaths) || row.changedPaths.length > 0));
+	return marked(details) || (isPlainRecord(details.codeMode) && marked(details.codeMode));
 }
 
 /**

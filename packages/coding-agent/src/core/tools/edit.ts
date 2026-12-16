@@ -6,6 +6,7 @@ import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { renderDiff } from "../../presentation/diff.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import type { InitiativeEdits } from "../models/initiative-proof.ts";
 import { isNonNullObject, isRecordObject } from "../util/value-guards.ts";
 import { decodeEditDocument } from "./edit-byte-codec.ts";
 import {
@@ -113,6 +114,7 @@ export const localEditOperations: EditOperations = {
 };
 
 export interface EditToolOptions extends FileMutationToolOptions<EditOperations> {
+	initiativeEdits?(): InitiativeEdits | undefined;
 	/** User-declared source charsets by glob, consulted before the project's `.editorconfig`. */
 	fileEncodings?: readonly FileEncodingRule[];
 }
@@ -441,6 +443,8 @@ function buildEditToolDefinition(
 		},
 		async execute(toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
 			const validated = validateEditInput(input);
+			const history = options?.initiativeEdits?.();
+			const restricted = history?.restricted;
 			const { path } = validated;
 			const absolutePath = intentController.resolvePath(path, cwd);
 			let lease: FileMutationLease;
@@ -565,6 +569,8 @@ function buildEditToolDefinition(
 
 							// Strip BOM before matching. The model will not include an invisible BOM in oldText.
 							const normalizedContent = normalizeToLF(content);
+							if (history && (restricted || history.restricted))
+								history.assertCurrent(path, edits, normalizedContent);
 							const cachedForInput =
 								cachedMatchPlan?.absolutePath === absolutePath && editsMatch(cachedMatchPlan.edits, edits)
 									? cachedMatchPlan
@@ -651,6 +657,7 @@ function buildEditToolDefinition(
 					const { finalContent, matchPlanReused, diffResult, baseContent, newContent } = completedRound;
 
 					const contentReference = intentController.rememberContent(absolutePath, finalContent);
+					history?.record(path, edits, baseContent, newContent);
 					if (payloadRef) await intentController.discardMutationPayload(payloadRef);
 
 					const patch = generateUnifiedPatch(path, baseContent, newContent);

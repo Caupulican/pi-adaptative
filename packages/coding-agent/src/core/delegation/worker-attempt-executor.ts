@@ -3,7 +3,7 @@ import type { Api, AssistantMessage, Context, Message, Model, Usage } from "@cau
 import { compact, estimateContextTokens } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextPlanRequest, AgentContextWire } from "../../kernel/index.ts";
-import type { FollowUpState, RequestPreflightContext } from "../../kernel/loop-config.ts";
+import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
 import { sanitizeToolFailureContext } from "../../kernel/tool-failure-memory.ts";
@@ -12,12 +12,13 @@ import type { AgentMessage, ThinkingLevel } from "../../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
-import type { WorkerCommandReceipt, WorkerHostVerdict, WorkerRequest } from "../autonomy/contracts.ts";
+import type { WorkerCommandReceipt, WorkerRequest } from "../autonomy/contracts.ts";
 import type { LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { type LastSentRequest, sessionLaneSummarizerRequest } from "../compaction-support.ts";
 import { frozenPrefixLength } from "../context/prefix-stability.ts";
 import type { WorkerMemoryBroker } from "../memory/worker-memory-tools.ts";
 import { type ModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../model-capability.ts";
+import type { InitiativeDecision, InitiativeOpportunity } from "../models/initiative.ts";
 import { attemptUsageFromGatewayUsage, EMPTY_ATTEMPT_USAGE } from "../orchestration/attempt-usage.ts";
 import type { ProviderBudgetReservation } from "../orchestration/capability-gateway.ts";
 import type { ArtifactContract, AttemptUsageSnapshot, ExecutionGrant } from "../orchestration/contracts.ts";
@@ -27,6 +28,7 @@ import { fenceToolOutput } from "../security/untrusted-boundary.ts";
 import { assistantOutputTail, ProgressObservationWindow } from "../supervision/progress-observation-window.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
+import { raceAbort } from "../tools/abortable-queue-wait.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "../util/timer-port.ts";
 import { WorkerActionJournal } from "./worker-action-journal.ts";
 import type { AppliedActionsReport, WorkerAction } from "./worker-actions.ts";
@@ -59,20 +61,12 @@ import {
 } from "./worker-provider-turn-protocol.ts";
 import { appendCommandReceipt, recordCommandReceipt } from "./worker-receipts.ts";
 import {
-	buildNeedsMoreRequest,
-	buildReportRequest,
-	EMPTY_REPLY_REQUEST,
-	judgeSubmittedReport,
-	MAX_NEEDS_MORE_ROUNDS,
-	MAX_REPORT_REQUESTS,
-	reportWorthRequesting,
 	SUBMIT_REPORT_TOOL_NAME,
 	type SubmittedWorkerReport,
 	type WorkerReportCapabilities,
 	type WorkerReportCapture,
-	type WorkerReportContext,
-	worthAFollowUpTurn,
 } from "./worker-report.ts";
+import { createWorkerReportFollowUp, isAuthenticParentFollowUp } from "./worker-report-follow-up.ts";
 import { wrapPlanRequestWithEdgeScope } from "./worker-request-planner.ts";
 import {
 	runWorker,
@@ -93,6 +87,7 @@ export interface RecoveredWorkerTerminalCompletion {
 	usage: Usage;
 	stopReason: string;
 	submittedReport?: SubmittedWorkerReport;
+	outdatedReport?: boolean;
 	commandReceipts: readonly WorkerCommandReceipt[];
 	blockers: readonly string[];
 }
@@ -120,14 +115,6 @@ type WorkerCompletionInput = Parameters<WorkerRunnerOptions["complete"]>[0];
 /** Provider/child-loop settlement has no process kill tier; its grace is independent of shell disposal. */
 const WORKER_PHYSICAL_SETTLEMENT_GRACE_MS = 5_000;
 
-/**
- * The provider/tool-loop portion of a prepared worker attempt.
- *
- * Admission, durable leasing, grant compilation, terminalization, notification, verification, and
- * scheduling remain outside this boundary. This unit owns only the ordered worker conversation:
- * persist assistant tool requests before execution, append messages before mailbox acknowledgements,
- * checkpoint cumulative usage before later boundaries, and compact only the provider projection.
- */
 /**
  * Tool selection for one worker conversation, the same learning root runs: the evidence-gated hints
  * learned for the worker's model, and each tool call recorded into the shared evidence store.
@@ -188,6 +175,8 @@ export interface WorkerAttemptExecutorOptions {
 	reportHandshake?: boolean;
 	/** What the worker's submit_report may declare, from its durable contract (one source for the tool and the recovery check). */
 	reportCapabilities: WorkerReportCapabilities;
+	/** Optional initiative decision consulted once for the bounded pass after an eligible accepted report. */
+	initiative?: (opportunity: InitiativeOpportunity) => InitiativeDecision;
 	recoveredTerminal?: RecoveredWorkerTerminalCompletion;
 	retentionPolicy?: WorkerConversationRetentionPolicy;
 	signal?: AbortSignal;
@@ -294,7 +283,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 				return Promise.reject(new Error("Worker physical completion admission is closed."));
 			const terminal = Promise.withResolvers<void>();
 			physicalSettlements.add(terminal.promise);
-			const settle = (): void => {
+			const settle = async (): Promise<void> => {
+				// Code Mode can hit its deadline before the last nested body returns. Keep the physical join open.
+				const pending = options.toolSurface.pendingInvocations();
+				if (pending) await pending;
 				physicalSettlements.delete(terminal.promise);
 				terminal.resolve();
 			};
@@ -304,7 +296,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 				// its task rejection still counts as physical settlement for the independent join.
 				completion = execute(input);
 			} catch (error) {
-				settle();
+				void settle();
 				return Promise.reject(error);
 			}
 			void completion.then(settle, settle);
@@ -356,6 +348,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		cwd: options.cwd,
 		shellReadOnly: options.executionPlan.shellReadOnly,
 		store: options.conversation,
+		onPossibleMutation: () => reportFollowUp.noteMutation(),
 		onOwnedWrite: (path) => options.recordObjectiveMutation?.({ kind: "owned_write", cwd: options.cwd, path }),
 		onPersistenceFailure: (message) => {
 			toolIssues.add("worker mutation progress could not be persisted; parent review is required");
@@ -367,15 +360,37 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	/** Where this attempt's messages begin, set when it runs: a reused specialist's earlier tasks are not its own. */
 	let transcriptStartEntry = 0;
 	const commandReceipts: WorkerCommandReceipt[] = [];
+	const edits = options.toolSurface.initiativeEdits;
 	const reportHandshake = options.reportHandshake !== false;
 	const reportCapture: WorkerReportCapture = {};
-	/** One bounded typed report from this executor, retained while a replacement is requested. */
-	let lastSubmittedReport: SubmittedWorkerReport | undefined;
-	const reportContext: WorkerReportContext = {
+	const reportFollowUp = createWorkerReportFollowUp({
+		attemptId: options.durableHandle.attemptId,
+		cwd: options.cwd,
 		requirementIds: options.requirementIds ?? [],
-		writeCapable: options.executionPlan.writeEnabled,
+		writeEnabled: options.executionPlan.writeEnabled,
 		verifier: options.verificationSubjectTaskId !== undefined,
-	};
+		role: options.grant.role,
+		capabilities: options.reportCapabilities,
+		capture: reportCapture,
+		receipts: () => commandReceipts,
+		changedFiles: () => [...changedFiles],
+		editAnchors: () => edits?.anchors ?? [],
+		initiative:
+			options.initiative &&
+			((opportunity) => {
+				const decision = options.initiative!(opportunity);
+				if (edits && decision.action === "own") edits.restricted = true;
+				return decision;
+			}),
+		initiativeBudgetAvailable: () => {
+			const tokens = options.toolSurface.gateway?.remainingAttemptTokenBudget();
+			if (tokens !== undefined && tokens <= 0) return false;
+			options.toolSurface.gateway?.assertBudgetAvailable("worker_initiative_pass");
+			return true;
+		},
+		aborted: () => options.signal?.aborted === true,
+		recovered: options.recoveredTerminal !== undefined,
+	});
 	const hostTools = createWorkerHostTools(options, () => physicalAdmissionClosed);
 	const boundTools = bindWorkerAttemptTools(
 		options.toolSurface,
@@ -389,71 +404,11 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		},
 	);
 	const attemptTools = workerAttemptProviderTools(options.model, boundTools);
-	let reportRequests = 0;
-	let emptyReplyRequests = 0;
-	let needsMoreRounds = 0;
-	const judgeReport = (submitted: SubmittedWorkerReport): WorkerHostVerdict =>
-		judgeSubmittedReport({
-			submitted,
-			context: reportContext,
-			receipts: commandReceipts,
-			changedFiles: [...changedFiles],
-			cwd: options.cwd,
-		});
 	const progressWindow = new ProgressObservationWindow(changedFiles.size);
 	/**
 	 * One live supervision observation per executed tool call. The deterministic churn check runs
 	 * first, because repeated broad validation with no new implementation needs no semantic judgment.
 	 */
-	/**
-	 * What a worker that is about to stop is told next. Once it has submitted, the host checks the report
-	 * against its receipts and, when named proof is missing or a claim is contradicted, sends one review;
-	 * a worker that has not submitted is asked once, and once more if it answered in text. Anything else
-	 * lets the run end: the host never forces a report and never fails a worker for not giving one.
-	 */
-	const reportFollowUp = (state: FollowUpState): AgentMessage[] => {
-		options.toolSurface.assertHealthy();
-		const budgetLeft = state.providerTurnLimit <= 0 || state.providerTurns < state.providerTurnLimit;
-		const message = (content: string): AgentMessage[] => [{ role: "user", content, timestamp: Date.now() }];
-		const submitted = reportCapture.submitted;
-		if (submitted) {
-			lastSubmittedReport = submitted;
-			const hostVerdict = judgeReport(submitted);
-			if (worthAFollowUpTurn(hostVerdict) && needsMoreRounds < MAX_NEEDS_MORE_ROUNDS && budgetLeft) {
-				needsMoreRounds++;
-				harnessLog.warn("workers", "a worker report was sent back for review", {
-					attemptId: options.durableHandle.attemptId,
-					round: needsMoreRounds,
-					missing: hostVerdict.missing.length,
-					reasonCodes: hostVerdict.reasonCodes,
-				});
-				reportCapture.submitted = undefined;
-				return message(buildNeedsMoreRequest(hostVerdict, commandReceipts, [...changedFiles]));
-			}
-			return [];
-		}
-		// A reply with nothing in it is a missing report, not a decision to end: ask once for what the worker found,
-		// whether or not it has receipts or changes to report (a read-only audit has neither).
-		if (state.lastReplyEmpty && emptyReplyRequests < 1 && budgetLeft) {
-			emptyReplyRequests++;
-			return message(EMPTY_REPLY_REQUEST);
-		}
-		if (
-			reportRequests >= MAX_REPORT_REQUESTS ||
-			!budgetLeft ||
-			!reportWorthRequesting({ context: reportContext, receipts: commandReceipts, changedFiles: [...changedFiles] })
-		)
-			return [];
-		reportRequests++;
-		return message(
-			buildReportRequest({
-				context: reportContext,
-				receipts: commandReceipts,
-				changedFiles: [...changedFiles],
-				repeat: reportRequests > 1,
-			}),
-		);
-	};
 	const observeToolCall = async (toolName: string, args: unknown, isError: boolean): Promise<void> => {
 		if (!options.observeWorkerProgress) return;
 		const facts = progressWindow.record({ name: toolName, args, isError }, changedFiles, toolIssues);
@@ -525,36 +480,28 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		options.toolSurface.assertHealthy();
 		terminalOutput = done.text;
 		const finalChangedFiles = sealChangedFiles();
-		const submittedReport = reportCapture.submitted ?? lastSubmittedReport;
-		const hostVerdict = submittedReport ? judgeReport(submittedReport) : undefined;
-		if (hostVerdict) {
-			const accepted = hostVerdict.verdict === "accepted";
-			harnessLog.log(
-				accepted ? "info" : "warn",
-				"workers",
-				accepted ? "a worker report was accepted" : "a worker report was not accepted",
-				{
-					attemptId: options.durableHandle.attemptId,
-					verdict: hostVerdict.verdict,
-					reasonCodes: hostVerdict.reasonCodes,
-				},
-			);
-		}
+		const settledReport = reportFollowUp.settle();
+		const stale = settledReport.outdated || options.recoveredTerminal?.outdatedReport;
+		const staleReason = "A file operation may have invalidated the worker report. Submit an updated report.";
+		if (stale) toolIssues.add(staleReason);
 		const reportBlockers =
-			hostVerdict && hostVerdict.verdict !== "accepted"
-				? [`worker report ${hostVerdict.verdict}: ${hostVerdict.reasonCodes[0] ?? "report_not_accepted"}`]
+			settledReport.hostVerdict && settledReport.hostVerdict.verdict !== "accepted"
+				? [
+						`worker report ${settledReport.hostVerdict.verdict}: ${settledReport.hostVerdict.reasonCodes[0] ?? "report_not_accepted"}`,
+					]
 				: [];
 		return {
-			text: done.text,
+			// Never parse the discarded report's terminal text as a legacy action envelope.
+			text: stale ? staleReason : done.text,
 			costUsd,
 			stopReason: String(done.stopReason),
 			...(done.errorMessage ? { errorMessage: done.errorMessage } : {}),
 			changedFiles: finalChangedFiles,
 			blockers: [...toolIssues, ...reportBlockers],
 			commandReceipts: [...commandReceipts],
-			...(submittedReport ? { submittedReport } : {}),
-			...(hostVerdict ? { hostVerdict } : {}),
-			reportRequested: reportRequests > 0,
+			...(settledReport.submittedReport ? { submittedReport: settledReport.submittedReport } : {}),
+			...(settledReport.hostVerdict ? { hostVerdict: settledReport.hostVerdict } : {}),
+			reportRequested: stale || settledReport.reportRequested,
 		};
 	};
 	let retentionWarningEmitted = false;
@@ -601,6 +548,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		signal?: AbortSignal,
 		request?: RequestPreflightContext,
 	): Promise<ProviderBudgetReservation> => {
+		const pending = options.toolSurface.pendingInvocations();
+		if (pending) await raceAbort(pending, signal);
 		options.toolSurface.assertHealthy();
 		if (options.toolSurface.gateway) {
 			return options.toolSurface.gateway.reserveProviderBudget(requestedMaxTokens, subject, signal, request);
@@ -846,7 +795,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 								throw new WorkerCompletionProtocolError(
 									"Recovered worker terminal belongs to another attempt.",
 								);
-							lastSubmittedReport = options.recoveredTerminal.submittedReport;
+							reportFollowUp.recover(options.recoveredTerminal.submittedReport);
 							for (const blocker of options.recoveredTerminal.blockers) toolIssues.add(blocker);
 							for (const receipt of options.recoveredTerminal.commandReceipts)
 								appendCommandReceipt(commandReceipts, { ...receipt });
@@ -902,6 +851,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 								);
 								return accepted.map(({ message }) => {
 									if (workerControlOf(message)?.k === "host_event") consumedHostMessages.add(message);
+									else if (isAuthenticParentFollowUp(message, options.dispatch.controlMessageId)) {
+										reportFollowUp.clearInitiativeRestrictions();
+										if (edits) edits.restricted = false;
+									}
 									return message;
 								});
 							};
@@ -1021,6 +974,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										reportHandshake,
 										reportCapture,
 										requestId: () => requireRequest(currentRequest?.requestId).requestId,
+										restrictNestedTool: (toolName, args) => reportFollowUp.restrictToolCall(toolName, args),
 									}),
 								);
 								let result: IsolatedCompletionResult;
@@ -1053,6 +1007,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 													"Worker provider request advanced before its tool assistant was persisted.",
 												);
 											const { snapshot } = options.conversation.appendRequestSnapshot(context);
+											reportFollowUp.beginRequest();
 											currentRequest = {
 												requestId: snapshot.requestId,
 												callIds: new Set(),
@@ -1083,15 +1038,23 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 												persistToolRequest(context.assistantMessage, context.requestId);
 												options.toolSurface.assertHealthy();
 												// The report tool records arguments and ends the run; it is not a granted tool.
-												if (
-													context.toolCall.name === SUBMIT_REPORT_TOOL_NAME ||
-													WORKER_HOST_TOOL_NAMES.has(context.toolCall.name)
-												)
-													return undefined;
+												if (context.toolCall.name === SUBMIT_REPORT_TOOL_NAME) return undefined;
+												if (WORKER_HOST_TOOL_NAMES.has(context.toolCall.name)) {
+													const restricted = reportFollowUp.restrictToolCall(
+														context.toolCall.name,
+														context.args,
+													);
+													return restricted?.block ? restricted : undefined;
+												}
 												const decision = await options.toolSurface.beforeToolCall(context, toolSignal);
 												signal.throwIfAborted();
 												requireRequest(context.requestId);
 												if (!decision?.block) {
+													const restricted = reportFollowUp.restrictToolCall(
+														context.toolCall.name,
+														context.args,
+													);
+													if (restricted?.block) return restricted;
 													if (
 														preparedTools.has(context.toolCall.id) ||
 														admittedCalls.has(context.toolCall.id)
@@ -1302,7 +1265,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 												check: (messages) => checkParentMessages(messages, signal),
 												admit: admitMailboxMessages,
 												// Asked once, and never when the run has no provider budget left for it.
-												report: () => (reportHandshake ? reportFollowUp(followUpState) : []),
+												report: () => {
+													options.toolSurface.assertHealthy();
+													return reportHandshake ? reportFollowUp.followUp(followUpState) : [];
+												},
 												settle: hostTools.settle,
 											}).catch((error: unknown) => {
 												retainCallbackFailure(error);

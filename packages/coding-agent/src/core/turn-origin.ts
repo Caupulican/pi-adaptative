@@ -106,6 +106,7 @@ import { OWNER_RETURN_BRIEF_CUSTOM_TYPE } from "./owner-decisions/return-brief.t
 import { isHostInputId, isOwnerChannelInputId, isOwnerSpokenInputId } from "./owner-input-ledger.ts";
 import { PIPELINE_RUN_CUSTOM_TYPE } from "./pipelines/types.ts";
 import { ACT_AHEAD_CUSTOM_TYPE } from "./proactivity/act-ahead-record.ts";
+import { WORKER_INITIATIVE_START } from "./proactivity/active-work-proactivity.ts";
 import { PROACTIVITY_FEEDBACK_CUSTOM_TYPE } from "./proactivity/proactivity-feedback.ts";
 import { PROACTIVE_NOTE_CUSTOM_TYPE, PROACTIVITY_REVIEW_START_CUSTOM_TYPE } from "./proactivity/proactivity-review.ts";
 import {
@@ -437,6 +438,7 @@ function hostReservedCustomTypes(): ReadonlySet<string> {
 		WATCH_AUTO_ARM_CUSTOM_TYPE,
 		PROACTIVE_NOTE_CUSTOM_TYPE,
 		PROACTIVITY_REVIEW_START_CUSTOM_TYPE,
+		WORKER_INITIATIVE_START,
 		PROACTIVITY_FEEDBACK_CUSTOM_TYPE,
 		ACT_AHEAD_CUSTOM_TYPE,
 		GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,

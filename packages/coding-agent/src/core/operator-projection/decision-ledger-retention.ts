@@ -1,5 +1,6 @@
 /** Bounded age and row-count retention for `decision-ledger.sqlite`. */
 import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { pruneDoubtDecisions } from "./semantic-doubt-store.ts";
 
 export interface DecisionLedgerTablePolicy {
 	readonly table: string;
@@ -63,14 +64,15 @@ export function pruneDecisionLedgerTable(
 	entry: DecisionLedgerTablePolicy,
 	nowMs: number,
 ): number {
+	const remove = (predicate: string, value: number): number => {
+		const sql = `DELETE FROM ${entry.table} WHERE ${predicate}`;
+		if (entry.table === "semantic_doubt_decisions") return pruneDoubtDecisions(database, sql, value);
+		const result = database.prepare(sql).run(value) as { changes?: number | bigint } | undefined;
+		return Number(result?.changes ?? 0);
+	};
 	let tableDeleted = 0;
 	const cutoff = nowMs - entry.maxAgeMs;
-	if (Number.isFinite(cutoff)) {
-		const ageResult = database.prepare(`DELETE FROM ${entry.table} WHERE ${entry.timestampColumn} < ?`).run(cutoff) as
-			| { changes?: number | bigint }
-			| undefined;
-		tableDeleted += Number(ageResult?.changes ?? 0);
-	}
+	if (Number.isFinite(cutoff)) tableDeleted += remove(`${entry.timestampColumn} < ?`, cutoff);
 	if (entry.maxRows > 0) {
 		const countRow = database.prepare(`SELECT COUNT(*) AS count FROM ${entry.table}`).get() as
 			| { count?: number | bigint }
@@ -78,17 +80,10 @@ export function pruneDecisionLedgerTable(
 		const total = Number(countRow?.count ?? 0);
 		const excess = total - entry.maxRows;
 		if (excess > 0) {
-			const capResult = database
-				.prepare(
-					`DELETE FROM ${entry.table}
-					 WHERE rowid IN (
-					   SELECT rowid FROM ${entry.table}
-					   ORDER BY ${entry.timestampColumn} ASC, rowid ASC
-					   LIMIT ?
-					 )`,
-				)
-				.run(excess) as { changes?: number | bigint } | undefined;
-			tableDeleted += Number(capResult?.changes ?? 0);
+			tableDeleted += remove(
+				`rowid IN (SELECT rowid FROM ${entry.table} ORDER BY ${entry.timestampColumn} ASC, rowid ASC LIMIT ?)`,
+				excess,
+			);
 		}
 	}
 	return tableDeleted;

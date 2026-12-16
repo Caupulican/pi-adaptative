@@ -10,6 +10,7 @@ import type { DecisionStage } from "../../../core/operator-projection/decision-s
 import { evaluationResultText } from "../../../core/system-one/semantic-evaluation-ledger.ts";
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import type { ThemeColor } from "../../../presentation/theme-model.ts";
+import { verificationSummary } from "../verification-commands.ts";
 import {
 	type DecisionGraphModel,
 	type DecisionParticipant,
@@ -63,6 +64,7 @@ export function participantText(participant: DecisionParticipant): string {
 	// The session's own model is on the status line; the session itself is just the agent.
 	const text = interfaceText().graph;
 	if (participant.kind === "root") return participant.model ? text.brainModel(participant.model) : text.brain;
+	if (participant.kind === "worker" || participant.kind === "specialist") return participant.label;
 	const head = participant.label ? `${participant.kind} ${participant.label}` : participant.kind;
 	return participant.model ? `${head} · ${participant.model}` : head;
 }
@@ -97,6 +99,12 @@ export function participantSubText(
 	participant: DecisionParticipant,
 	model: DecisionGraphModel,
 ): { readonly text: string; readonly tone: ThemeColor } | undefined {
+	if (participant.kind === "worker" || participant.kind === "specialist") {
+		if (participant.queued) return { text: interfaceText().graph.queued(undefined), tone: "warning" };
+		return participant.startedAt !== undefined && participant.running
+			? { text: formatCompactDuration(model.nowMs - participant.startedAt), tone: "muted" }
+			: undefined;
+	}
 	if (participant.queued) return { text: queuedText(participant), tone: "warning" };
 	const task = distinctTask(participant);
 	if (participant.running) {
@@ -143,7 +151,7 @@ export function shouldShowPlainTurnStatus(model: DecisionGraphModel): boolean {
 export function plainTurnStatus(model: DecisionGraphModel): [string, ThemeColor] {
 	const text = interfaceText().graph;
 	const open = [
-		model.peerFindings.length ? text.peerFindings(model.peerFindings.length) : "",
+		verificationSummary(model.peerFindings),
 		model.unresolvedDoubtCount ? text.unsure(model.unresolvedDoubtCount) : "",
 	]
 		.filter(Boolean)
@@ -152,7 +160,7 @@ export function plainTurnStatus(model: DecisionGraphModel): [string, ThemeColor]
 	if (model.turnRunning) return [`${text.turn.running}${suffix}`, "accent"];
 	if (model.lastTurnOutcome === "failed") return [`${text.turn.failed}${suffix}`, "error"];
 	if (model.lastTurnOutcome === "cancelled") return [`${text.turn.cancelled}${suffix}`, "dim"];
-	// Peer findings are reviewers' findings; only an unresolved doubt is System One's own.
+	// Mandatory verification is separate from advisory uncertainty.
 	return [
 		`${text.turn.finished}${suffix}`,
 		model.peerFindings.length > 0 ? "warning" : model.unresolvedDoubtCount > 0 ? SYSTEM_ONE_TONE : "success",
@@ -281,8 +289,7 @@ export function composeDecisionDiagram(model: DecisionGraphModel): DiagramLevel[
 				tone: openChecks ? "warning" : "success",
 			});
 		}
-		if (model.peerFindings.length)
-			statuses.push({ text: text.diagram.peerFindings(model.peerFindings.length), tone: "warning" });
+		if (model.peerFindings.length) statuses.push({ text: verificationSummary(model.peerFindings), tone: "warning" });
 		if (model.unresolvedDoubtCount)
 			statuses.push({ text: text.diagram.advisoryDoubts(model.unresolvedDoubtCount), tone: SYSTEM_ONE_TONE });
 		if (statuses.length) quiet.push({ kind: "level", nodes: statuses });
@@ -390,9 +397,9 @@ export function composeDecisionDiagram(model: DecisionGraphModel): DiagramLevel[
 			stage: "verify",
 		});
 	}
-	if (model.peerFindings.length) {
+	if (model.goal.present && model.peerFindings.length) {
 		evidenceNodes.push({
-			text: text.diagram.peerFindings(model.peerFindings.length),
+			text: verificationSummary(model.peerFindings),
 			tone: "warning",
 		});
 	}

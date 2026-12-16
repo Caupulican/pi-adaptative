@@ -117,6 +117,8 @@ export interface ParentExecutionSettingsSource {
 	getWorkerDelegationSettings(): ResolvedWorkerDelegationSettings;
 	/** The owner's outcome ladder, learning and host-check settings (`workerDelegation.outcomes`). */
 	getWorkerOutcomeSettings(): ResolvedWorkerOutcomeSettings;
+	/** A detached execution context does not start optional host work. */
+	getProactivitySettings?(): import("../settings/settings-schema.ts").ResolvedProactivitySettings;
 	getWorkerModelPinPolicy(): WorkerModelPinPolicy;
 	getWorkerThinkingPolicy(): WorkerThinkingPolicy;
 	isProjectTrusted(): boolean;

@@ -33,7 +33,6 @@ import {
 	WORKER_TOOL_ADAPTER_NAMES,
 	type WorkerToolAdapterSources,
 } from "../autonomy/worker-tool-adapter-registry.ts";
-import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
 import { sameTaskBrief } from "../comms/comms-records.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
@@ -131,7 +130,7 @@ import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { ResolvedWorkerDelegationSettings } from "../settings/settings-schema.ts";
 import { isSystemOneEnabled } from "../system-one/access.ts";
-import { collectWorkerReportClaimReceipts } from "../system-one/claim-delivery.ts";
+import { collectWorkerReportClaimReceipts, RevisionEvidence } from "../system-one/claim-delivery.ts";
 import { sessionSystemOneReviewerDeps } from "../system-one/session-source.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { executeToolkitScript } from "../toolkit/script-runner.ts";
@@ -207,7 +206,7 @@ import { WorkerCredentialHealth, type WorkerModelMove, WorkerStartSettlement } f
 import {
 	admitWorkerAuthority,
 	carriesOwnOrigin,
-	parseWorkerParallelWorkIntent,
+	hasIndependentParallelIntent,
 	startsOwnWorker,
 	type WorkerDelegationRequest,
 	type WorkerFanoutAdmissionMember,
@@ -302,12 +301,15 @@ import { selectWorkerResourcePointers } from "./worker-resource-catalog.ts";
 import { materializeWorkerResourceBundle } from "./worker-resource-materializer.ts";
 import { type WorkerRunOutcome, workerRunTerminalFields } from "./worker-runner.ts";
 import { captureWorkerSavedIntent, parseWorkerSavedIntent, type WorkerSavedIntent } from "./worker-saved-intent.ts";
+import { SpecialistSettlement, trimSpecialists } from "./worker-specialist-pool.ts";
 import {
 	describeWorkerSpecialization,
+	laneSpecialistRepositories,
 	sameWorkerSpecialization,
 	selectReusableWorkerSpecialist,
 	type WorkerSpecialistReuseDecision,
 	type WorkerSpecializationFingerprint,
+	withAdmittedLaneDirectory,
 	workerContractWorkspaceRoot,
 	workerSpecializationWorkspaceRoots,
 } from "./worker-specialization-match.ts";
@@ -339,6 +341,7 @@ const THIRD_PARTY_WITHHELD_TOOL_NAMES: ReadonlySet<string> = new Set([PROACTIVIT
 
 export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
 	readonly prepareBot?: PreparePlanBot;
+	reserveWorkerInitiative?(attempt: AttemptRuntimeState): boolean;
 	onBackgroundActivity?(): void;
 	createBotMessageDirectory?(senderAgentId: string, attemptId: string): BotMessageDirectory;
 	/** The session's durable bot binding identifies group runtimes, including follow-ups and recovered attempts. */
@@ -676,7 +679,7 @@ export class WorkerDelegationController {
 			sessionCwd: () => this.deps.getCwd(),
 			parentCeilingHolds: (admission) => admission.executionPlan.parentCeilingHolds,
 			similarLaneIds: (request) =>
-				request.verificationOfTaskId || this.independentParallelIntent(request)
+				request.verificationOfTaskId || hasIndependentParallelIntent(request)
 					? []
 					: findSimilarActiveWorkerLanes(this.lifecycle.getTaskRuntimeSnapshot(), request.instructions).map(
 							(lane) => lane.laneId,
@@ -776,6 +779,7 @@ export class WorkerDelegationController {
 			run: (request, record) => this.runOnce(request, undefined, record),
 			scheduler: this.scheduler,
 			statusChanged: () => {
+				this.specialists.signal();
 				this.terminalHandoffs.signal();
 				this.notifications.statusChanged();
 			},
@@ -937,6 +941,7 @@ export class WorkerDelegationController {
 		});
 		// A released hold or claim is what a refused start, a queued mailbox turn and a worker wait were waiting for.
 		this.retainedReleases.subscribe(() => {
+			this.specialists.signal();
 			this.agentControl.signalStateChanged();
 			if (!this.deps.isDisposed() && !this.workerAbort.signal.aborted) this.scheduler.drain(true);
 		});
@@ -1005,6 +1010,7 @@ export class WorkerDelegationController {
 			else {
 				this.executingSpecialistIds.delete(agentId);
 				this.modelHandoffs.signal(agentId);
+				this.specialists.signal();
 			}
 		};
 	}
@@ -2898,7 +2904,7 @@ export class WorkerDelegationController {
 			!sameWorkerSpecialization(admittedSpecialization, candidate) &&
 			!sameWorkerSpecialization(
 				admittedSpecialization,
-				this.withAdmittedLaneDirectory(admittedSpecialization, candidate),
+				withAdmittedLaneDirectory(this.laneIsolation, admittedSpecialization, candidate),
 			)
 		) {
 			return false;
@@ -2920,71 +2926,6 @@ export class WorkerDelegationController {
 				[...(requested?.acceptanceCriterionIds ?? [])],
 			)
 		);
-	}
-
-	/**
-	 * A worker moved into its own worktree lane runs in the lane's directory, never the caller's, so the replay of
-	 * the command that created it differs from the fresh admission in exactly the directory-derived fields (cwd,
-	 * write scope, workspace identity). Those take the admitted values; every other field must still match.
-	 */
-	private withAdmittedLaneDirectory(
-		admitted: WorkerSpecializationFingerprint,
-		candidate: WorkerSpecializationFingerprint,
-	): WorkerSpecializationFingerprint {
-		if (!this.laneIsolation?.isLaneDirectory(admitted.cwd)) return candidate;
-		// The caller's own directory becomes the lane in the candidate's write scope; any other granted write root
-		// stays, so a request with a different grant is never taken for the same specialization.
-		const inLane = <T extends Omit<WorkerSpecializationFingerprint, "verifier">>(side: T, lane: T): T => ({
-			...side,
-			cwd: lane.cwd,
-			namespaceKey: lane.namespaceKey,
-			writePaths: [...new Set(side.writePaths.map((entry) => (entry === side.cwd ? lane.cwd : entry)))].sort(),
-		});
-		return {
-			...inLane(candidate, admitted),
-			...(candidate.verifier && admitted.verifier
-				? { verifier: inLane(candidate.verifier, admitted.verifier) }
-				: {}),
-		};
-	}
-
-	/**
-	 * Which specialists live in their own worktree lane, and the repository each lane (and the candidate's own
-	 * directory) belongs to. A specialist counts only when its lane's registration is bound to that same
-	 * specialist, so a lane is never matched through another worker. Resolved before the decision because it reads git.
-	 */
-	private async laneSpecialistRepositories(
-		admission: FreshWorkerAdmission,
-		memo: Map<string, Promise<string | undefined>>,
-	): Promise<{ candidate: string | undefined; specialists: Map<string, string> }> {
-		// Each lane path (and the candidate's directory) is resolved through git at most once per start.
-		const once = (key: string, resolve: () => Promise<string | undefined>): Promise<string | undefined> => {
-			let pending = memo.get(key);
-			if (!pending) {
-				pending = resolve();
-				memo.set(key, pending);
-			}
-			return pending;
-		};
-		const isolation = this.laneIsolation;
-		const specialists = new Map<string, string>();
-		if (!isolation) return { candidate: undefined, specialists };
-		for (const agentId of Object.keys(this.lifecycle.getTaskRuntimeSnapshot().agents)) {
-			const cwd = this.lifecycle.getAgentTurnDispatch(agentId)?.executionContract?.worker.authority.cwd;
-			if (!cwd || !isolation.isLaneDirectory(cwd)) continue;
-			const repository = await once(`lane\0${agentId}\0${cwd}`, () =>
-				isolation.boundLaneRepositoryKey(cwd, agentId),
-			);
-			if (repository) specialists.set(agentId, repository);
-		}
-		if (specialists.size === 0) return { candidate: undefined, specialists };
-		const candidateCwd = admission.executionContract.worker.authority.cwd;
-		return {
-			candidate: candidateCwd
-				? await once(`repo\0${candidateCwd}`, () => isolation.repositoryKey(candidateCwd))
-				: undefined,
-			specialists,
-		};
 	}
 
 	private prepareWorkerAttempt(
@@ -3384,13 +3325,6 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/** Did the caller explicitly, justifiably ask for an independent copy? */
-	private independentParallelIntent(request: WorkerDelegationRequest): boolean {
-		if (!request.parallelWork) return false;
-		parseWorkerParallelWorkIntent(request.parallelWork);
-		return true;
-	}
-
 	/**
 	 * Is this specialist's durable context readable right now? A compatible specialist whose transcript
 	 * cannot be opened is a bounded failure about that specialist -- never a reason to quietly create a
@@ -3456,7 +3390,7 @@ export class WorkerDelegationController {
 		if (startsOwnWorker(request)) return { outcome: "fresh" };
 		let independentParallelIntent: boolean;
 		try {
-			independentParallelIntent = this.independentParallelIntent(request);
+			independentParallelIntent = hasIndependentParallelIntent(request);
 		} catch {
 			return { outcome: "unavailable", skipReason: "worker_parallel_intent_invalid" };
 		}
@@ -3492,7 +3426,12 @@ export class WorkerDelegationController {
 			laneMemo = new Map();
 			this.laneRepositoryMemos.set(request, laneMemo);
 		}
-		const laneRepositories = await this.laneSpecialistRepositories(admission, laneMemo);
+		const laneRepositories = await laneSpecialistRepositories(
+			this.laneIsolation,
+			this.lifecycle,
+			admission.executionContract.worker.authority.cwd,
+			laneMemo,
+		);
 		// Every await above could have outlived this request: recheck the owner's live state before the
 		// decision is allowed to bind anything.
 		if (this.workerSessionChanged(sessionId)) {
@@ -3568,7 +3507,7 @@ export class WorkerDelegationController {
 								laneRepositories.specialists.get(specialistId) === laneRepositories.candidate &&
 								sameWorkerSpecialization(
 									specialization,
-									this.withAdmittedLaneDirectory(specialization, specialist),
+									withAdmittedLaneDirectory(this.laneIsolation, specialization, specialist),
 								)),
 						isSettled: (agentId) => this.isSpecialistSettled(agentId),
 						releaseHold: (agentId) => this.specialistReleaseHold(agentId),
@@ -4004,8 +3943,38 @@ export class WorkerDelegationController {
 		}
 	}
 
+	readonly specialists = new SpecialistSettlement(() => {
+		if (
+			this.deps.isRecoveryReady?.() === false ||
+			this.deps.runsAttempt ||
+			this.workerAbort.signal.aborted ||
+			this.deps.isDisposed() ||
+			!this.deps.isDelegateToolActive()
+		)
+			return;
+		trimSpecialists({
+			snapshot: () => this.lifecycle.getTaskRuntimeSnapshot(),
+			goal: () => this.deps.getGoalStateSnapshot(),
+			claim: (a) => this.workerClaimSnapshot(a.taskId, a.attemptId)?.claim,
+			settled: (id) =>
+				this.isSpecialistSettled(id) &&
+				!this.abandonedReleaseCauses.has(id) &&
+				!this.retainedReleases.entriesSnapshot().some(({ value }) => value.agentId === id),
+			retire: (agent, stillEligible) =>
+				this.withProjectContextAdmission(agent, () => {
+					if (!this.agentControl.hasOpenControlObligations(agent.agentId) && stillEligible())
+						this.agentControl.retireWorkerAgent(agent.agentId);
+				}),
+			warn: (message) => harnessLog.warn("workers", message),
+		});
+	});
+
+	private admitWorkerStart(request: WorkerDelegationRequest, signal?: AbortSignal) {
+		return this.specialists.admit(() => this.prepareWorkerStart(request, signal));
+	}
+
 	/** One fresh/replay/reuse transition shared by both native public entrances. */
-	private async admitWorkerStart(
+	private async prepareWorkerStart(
 		request: WorkerDelegationRequest,
 		signal?: AbortSignal,
 	): Promise<WorkerStartAdmission<FreshWorkerAdmission>> {
@@ -4215,9 +4184,10 @@ export class WorkerDelegationController {
 				assertReceiptAdmission,
 				request.receiptOriginAnchor,
 			);
-			// Retain channel provenance so a delegated Tier 1 action uses the dispatching run's authority.
+			// Preserve the dispatching owner's provenance; missing history never earns an optional pass.
 			const runOrigin = carriesOwnOrigin(request) ? undefined : this.deps.getRunTurnOrigin?.();
-			if (runOrigin?.thirdParty || runOrigin?.k === "owner-channel") capturedRequest.turnOrigin ??= runOrigin;
+			if (runOrigin?.thirdParty || runOrigin?.k === "owner-channel" || runOrigin?.k === "owner-typed")
+				capturedRequest.turnOrigin ??= runOrigin;
 		}
 		return capturedRequest;
 	}
@@ -5138,34 +5108,19 @@ export class WorkerDelegationController {
 			initialUsage,
 			sharedBudget,
 		});
-		// The attempt's tool manifest: the lane tools it holds, and why the others are not offered, as decided above.
 		const snapshot = lifecycle.getTaskRuntimeSnapshot();
 		const startedAttempt = snapshot.attempts[durableHandle.attemptId];
 		const attemptOrigin = startedAttempt ? conversationTurnOrigin(snapshot, startedAttempt) : undefined;
-		const plannedTools = new Set(executionPlan.toolManifests.map((manifest) => manifest.toolName));
-		const runManifest = this.deps.getToolManifests?.().beginWorker({
-			attemptId: durableHandle.attemptId,
-			origin: attemptOrigin,
-			thirdParty: attemptOrigin?.thirdParty === true,
-			offered: toolSurface.tools.map((tool) => tool.name),
-			omitted: [
-				...admission.executionPlan.toolManifests
-					.filter((manifest) => !plannedTools.has(manifest.toolName))
-					.map(
-						(manifest): ToolDecision => ({
-							tool: manifest.toolName,
-							code: groupRuntime ? "group-isolation" : "memory-withheld-third-party",
-							owner: "worker memory policy",
-							detail: groupRuntime
-								? "the worker belongs to an isolated group"
-								: "the attempt started carrying a third party's words",
-						}),
-					),
-				...toolSurface.withheld,
-			],
-			network: toolSurface.network,
-			nowMs: Date.now(),
-		});
+		const runManifest = this.deps
+			.getToolManifests?.()
+			.beginLane(
+				durableHandle.attemptId,
+				attemptOrigin,
+				toolSurface,
+				admission.executionPlan.toolManifests,
+				executionPlan.toolManifests,
+				!!groupRuntime,
+			);
 		const writeGranted =
 			executionPlan.writeEnabled &&
 			toolSurface.gateway !== undefined &&
@@ -5244,7 +5199,17 @@ export class WorkerDelegationController {
 			`worker:${startedRecord.laneId}`,
 		);
 		const verificationSubject = request.verificationOfTaskId ?? request.reviewOf?.taskId;
+		const initiative = this.outcomeFollowUp.forAttempt(
+			durableHandle,
+			runManifest,
+			() =>
+				!workerSignal.aborted && !groupRuntime && !recoveredTerminal && !verificationSubject && writeGranted
+					? this.deps.getSettingsManager().getProactivitySettings?.()
+					: undefined,
+			this.deps.reserveWorkerInitiative,
+		);
 		const executor = createWorkerAttemptExecutor({
+			initiative: initiative.decide,
 			reportCapabilities: reportCapabilitiesOf(prepared.attempt!.dispatch.executionContract?.worker),
 			dispatch: prepared.attempt!.dispatch,
 			requirementIds: prepared.attempt!.dispatch.requirementIds ?? [],
@@ -5597,12 +5562,15 @@ export class WorkerDelegationController {
 				const rawOutcome = executionResult.rawOutcome;
 				const reviewMessages =
 					recoveredTerminal?.messages ?? conversation.getRawTranscript(executionResult.transcriptStartEntry);
+				const revision = new RevisionEvidence();
 				const receiptFacts = captureWorkerReceiptFacts(
 					collectWorkerReportClaimReceipts({
 						messages: reviewMessages,
 						hostVerifiedChecks: hostVerifiedChecks(rawOutcome.claim),
+						revision,
 					}),
 				);
+				if (receiptFacts.status === "captured") initiative.report(revision);
 				// Attempt ladder: a retryable bounded failure suspends and re-enqueues instead of
 				// terminalizing, resuming from the persisted transcript under a fresh fence.
 				// A halted run is the parent's own stop: its report is the outcome, never a failure to retry.

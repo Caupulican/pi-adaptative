@@ -12,6 +12,8 @@ import type {
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "../orchestration/task-runtime-state.ts";
 import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
+import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
+import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 
 /**
  * Normalized description of ONE specialization, derived from the compiled execution contract.
@@ -171,6 +173,31 @@ export function workerSpecializationWorkspaceRoots(
 	return [...roots];
 }
 
+/**
+ * A worker moved into its own worktree lane runs in the lane's directory, never the caller's, so the replay of
+ * the command that created it differs from the fresh admission in exactly the directory-derived fields (cwd,
+ * write scope, workspace identity). Those take the admitted values; every other field must still match.
+ */
+export function withAdmittedLaneDirectory(
+	isolation: WorkerLaneIsolation | undefined,
+	admitted: WorkerSpecializationFingerprint,
+	candidate: WorkerSpecializationFingerprint,
+): WorkerSpecializationFingerprint {
+	if (!isolation?.isLaneDirectory(admitted.cwd)) return candidate;
+	// The caller's own directory becomes the lane in the candidate's write scope; any other granted write root
+	// stays, so a request with a different grant is never taken for the same specialization.
+	const inLane = <T extends Omit<WorkerSpecializationFingerprint, "verifier">>(side: T, lane: T): T => ({
+		...side,
+		cwd: lane.cwd,
+		namespaceKey: lane.namespaceKey,
+		writePaths: [...new Set(side.writePaths.map((entry) => (entry === side.cwd ? lane.cwd : entry)))].sort(),
+	});
+	return {
+		...inLane(candidate, admitted),
+		...(candidate.verifier && admitted.verifier ? { verifier: inLane(candidate.verifier, admitted.verifier) } : {}),
+	};
+}
+
 export function sameWorkerSpecialization(
 	left: WorkerSpecializationFingerprint,
 	right: WorkerSpecializationFingerprint,
@@ -179,11 +206,50 @@ export function sameWorkerSpecialization(
 }
 
 /**
+ * Which specialists live in their own worktree lane, and the repository each lane (and the candidate's own
+ * directory) belongs to. A specialist counts only when its lane's registration is bound to that same
+ * specialist, so a lane is never matched through another worker. Resolved before the decision because it reads git.
+ */
+export async function laneSpecialistRepositories(
+	isolation: WorkerLaneIsolation | undefined,
+	lifecycle: Pick<WorkerLifecycle, "getTaskRuntimeSnapshot" | "getAgentTurnDispatch">,
+	candidateCwd: string | undefined,
+	memo: Map<string, Promise<string | undefined>>,
+): Promise<{ candidate: string | undefined; specialists: Map<string, string> }> {
+	// Each lane path (and the candidate's directory) is resolved through git at most once per start.
+	const once = (key: string, resolve: () => Promise<string | undefined>): Promise<string | undefined> => {
+		let pending = memo.get(key);
+		if (!pending) {
+			pending = resolve();
+			memo.set(key, pending);
+		}
+		return pending;
+	};
+
+	const specialists = new Map<string, string>();
+	if (!isolation) return { candidate: undefined, specialists };
+	for (const agentId of Object.keys(lifecycle.getTaskRuntimeSnapshot().agents)) {
+		const cwd = lifecycle.getAgentTurnDispatch(agentId)?.executionContract?.worker.authority.cwd;
+		if (!cwd || !isolation.isLaneDirectory(cwd)) continue;
+		const repository = await once(`lane\0${agentId}\0${cwd}`, () => isolation.boundLaneRepositoryKey(cwd, agentId));
+		if (repository) specialists.set(agentId, repository);
+	}
+	if (specialists.size === 0) return { candidate: undefined, specialists };
+
+	return {
+		candidate: candidateCwd
+			? await once(`repo\0${candidateCwd}`, () => isolation.repositoryKey(candidateCwd))
+			: undefined,
+		specialists,
+	};
+}
+
+/**
  * What an ordinary native start should do with the specialists this session already has.
  *
- * `reuse` names the one compatible specialist that is idle and settled. `unavailable` is a bounded
+ * `reuse` names the most recently used compatible idle specialist. `unavailable` is a bounded
  * answer about compatible specialists that cannot take the work right now -- busy, still cleaning up
- * after a finished task, ambiguous, or holding a context that cannot be read. It is never a reason
+ * after a finished task or holding a context that cannot be read. It is never a reason
  * to mint a second copy of the same specialization.
  */
 export type WorkerSpecialistReuseDecision =
@@ -192,7 +258,7 @@ export type WorkerSpecialistReuseDecision =
 	| { outcome: "unavailable"; skipReason: string };
 
 export interface WorkerSpecialistReuseInput {
-	/** An explicit selection narrows matching before ambiguity is evaluated. */
+	/** An explicit selection narrows matching before ranking. */
 	agentId?: string;
 	/** Immutable birth context and materialized resources must also match current admission. */
 	isInitializationCompatible(agent: AgentBindingContract | undefined, dispatch: OrchestrationDispatchRequest): boolean;
@@ -247,6 +313,11 @@ export function specialistReleaseSkipReason(kind: "retained" | "abandoned", agen
 	return `worker_specialist_release_${kind}:${agentId}:${cause}`;
 }
 
+/** The same order keeps recent specialists warm and selects only among exact eligible matches. */
+export function recentSpecialistFirst(a: AgentBindingContract, b: AgentBindingContract): number {
+	return b.updatedAt.localeCompare(a.updatedAt) || (a.agentId < b.agentId ? -1 : a.agentId === b.agentId ? 0 : 1);
+}
+
 /**
  * Reuse is mandatory for a compatible, eligible context; it is never inferred from provider, model
  * or project alone. A retired, suspended or resuming binding is out of scope entirely: those
@@ -254,7 +325,9 @@ export function specialistReleaseSkipReason(kind: "retained" | "abandoned", agen
  */
 export function selectReusableWorkerSpecialist(input: WorkerSpecialistReuseInput): WorkerSpecialistReuseDecision {
 	if (input.independentParallelIntent) return { outcome: "fresh" };
-	const idle: string[] = [];
+	const idle: AgentBindingContract[] = [];
+	let first: WorkerSpecializationFingerprint | undefined;
+	let distinctContexts = false;
 	let busy = input.freshAllocationInFlight ? 1 : 0;
 	let unreadable = 0;
 	/** Specialists whose run ended but whose resources a failed release still holds. */
@@ -300,14 +373,21 @@ export function selectReusableWorkerSpecialist(input: WorkerSpecialistReuseInput
 			unreadable += 1;
 			continue;
 		}
-		idle.push(specialistId);
+		first ??= specialization;
+		// A lane alias can match the same repository while still referring to a different checkout.
+		if (!sameWorkerSpecialization(first, specialization) || agent.contextOrigin) distinctContexts = true;
+		idle.push(agent);
 	}
-	if (idle.length === 1) return { outcome: "reuse", agentId: idle[0]! };
-	// More than one equally compatible idle specialist is an ambiguity the host cannot resolve on the
-	// caller's behalf: picking one silently would bind this work to an arbitrary context.
-	if (idle.length > 1) {
-		return { outcome: "unavailable", skipReason: `worker_specialist_choice_required:${idle.sort().join(",")}` };
-	}
+	if (idle.length > 1 && distinctContexts)
+		return {
+			outcome: "unavailable",
+			skipReason: `worker_specialist_choice_required:${idle
+				.map((a) => a.agentId)
+				.sort()
+				.join(",")}`,
+		};
+	const selected = idle.sort(recentSpecialistFirst)[0];
+	if (selected) return { outcome: "reuse", agentId: selected.agentId };
 	if (unreadable > 0) return { outcome: "unavailable", skipReason: "worker_specialist_context_unavailable" };
 	if (busy > 0) return { outcome: "unavailable", skipReason: "worker_specialist_busy" };
 	// Not running and not reusable yet: the refusal names the specialist and the release that holds it, so the

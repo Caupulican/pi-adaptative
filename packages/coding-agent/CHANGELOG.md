@@ -2,14 +2,20 @@
 
 ### Added
 
+- Pi can take one extra look at its own changes when verified results show it can handle similar work. Its permissions do not change.
 - Use `/daybreak [on|off|status]` with a supported ChatGPT Codex model. Pi saves the choice for the conversation branch and resolves the program from the active account instead of switching models.
 
 ### Changed
 
+- The live subagent list shows concise task names and current work. Open the inspector for details. Pi prefers compatible idle workers and retires surplus workers after delivery and required review.
+- Idle reviews prioritize unfinished commitments and risks unless you set a different preference.
 - The TUI shows short agent notifications instead of mailbox IDs. Failures, cancellations and results that need review still have distinct labels.
 
 ### Fixed
 
+- The workbench groups open findings by source. Use `/verification list` for details. Replaying a review after a repair no longer duplicates an open finding.
+- The return brief groups repeated questions and skips obsolete or already reviewed worker requests.
+- System One records conservative decisions for routine uncertainty instead of letting the counter grow. Pending model-fit questions and failed saves remain visible.
 - Pi can continue authorized work after a one-shot command or HTTP check. The owner session receives the match without external text and checks the current result before acting.
 
 ## [0.105.35] - 2026-12-15

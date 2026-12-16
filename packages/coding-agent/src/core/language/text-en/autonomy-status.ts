@@ -14,6 +14,7 @@ import type { ChannelRuntimeState } from "../../channels/channel-views.ts";
 import type { BotDaemonEnd } from "../../delegation/bot-team-routine-helpers.ts";
 import type { HostEventConnectionView } from "../../events/host-event-contract.ts";
 import type { KnowledgeCollectionInactiveReason, KnowledgeCollectionStatus } from "../../memory/knowledge-collector.ts";
+import type { InitiativeDecision } from "../../models/initiative.ts";
 import type { ActAheadPhase } from "../../proactivity/act-ahead-record.ts";
 import type { RoutineDefinitionView } from "../../routines/routine-contract.ts";
 import type { RoutineIntakeInactiveReason, RoutineIntakeStatus } from "../../routines/routine-intake.ts";
@@ -424,6 +425,8 @@ export const AUTONOMY_STATUS = {
 	recentRuns: {
 		line: (line: AutonomyRunLine) =>
 			`${line.runId} ${line.authority}${line.authorityChanged ? " (changed)" : ""}${line.running ? " running" : ""}: ${line.offered} tools offered, ${line.omitted} omitted, ${line.refused} refused`,
+		initiative: (d: InitiativeDecision) =>
+			`  Initiative L${d.level} ${d.taskClass}: ${d.action} (${d.reason}); ${d.verified} verified, ${d.voluntary} without intervention, ${d.failures} setbacks, recent weight ${d.weight}`,
 		leftOut: (decision: string) => `  left out ${decision}`,
 		refused: (decision: string) => `  refused ${decision}`,
 	},

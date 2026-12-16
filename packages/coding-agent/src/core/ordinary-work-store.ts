@@ -4,6 +4,7 @@ import type { SqliteDatabase } from "./context/sqlite-database.ts";
 import { withSqliteTransaction } from "./context/sqlite-database.ts";
 import {
 	ORDINARY_ANSWER_RESERVATION,
+	ORDINARY_INITIATIVE_RESERVATION,
 	ORDINARY_REPORTING_RESERVATION,
 	ORDINARY_WORK_MAX_CONTINUATIONS,
 	type OrdinaryReportingRequirements,
@@ -162,6 +163,7 @@ export class OrdinaryWorkStore {
 		kind:
 			| "acquire"
 			| "continue"
+			| "initiative"
 			| "answer_only"
 			| { readonly reporting: OrdinaryReportingRequirements }
 			| { readonly recover: string | null },
@@ -179,9 +181,11 @@ export class OrdinaryWorkStore {
 					? kind.recover
 					: reporting
 						? ORDINARY_REPORTING_RESERVATION
-						: kind === "answer_only"
-							? ORDINARY_ANSWER_RESERVATION
-							: null;
+						: kind === "initiative"
+							? ORDINARY_INITIATIVE_RESERVATION
+							: kind === "answer_only"
+								? ORDINARY_ANSWER_RESERVATION
+								: null;
 				const nextLease = changed ? undefined : lease;
 				const spend = Number(continuation && !changed);
 				const row = this.database

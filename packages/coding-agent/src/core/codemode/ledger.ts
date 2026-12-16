@@ -36,6 +36,8 @@ export class CodeModeLedger {
 	private readonly attachedImages: ImageContent[] = [];
 	private attachedImageBytes = 0;
 	private settledMutations = 0;
+	private passedChecks = 0;
+	private failedCheck = false;
 	private nonReadOnlyInvoked = false;
 	private readonly startedAt = Date.now();
 	private readonly onProgress?: (snapshot: () => CodeModeReport) => void;
@@ -72,6 +74,12 @@ export class CodeModeLedger {
 		if (this.reportFrozen) return;
 		if (!(toolName in this.byTool)) this.toolsUsed.push(toolName);
 		this.byTool[toolName] = (this.byTool[toolName] ?? 0) + 1;
+	}
+
+	recordCheck(passed: boolean): void {
+		if (this.reportFrozen) return;
+		if (passed) this.passedChecks++;
+		else this.failedCheck = true;
 	}
 
 	recordSettledMutation(path?: string): void {
@@ -134,6 +142,15 @@ export class CodeModeLedger {
 				entry.producer ? { ...entry, producer: structuredClone(entry.producer) } : entry,
 			),
 			readOnly: !this.nonReadOnlyInvoked && this.settledMutations === 0,
+			...(this.failedCheck
+				? { verifiedChecks: false }
+				: this.calls > 0 &&
+						this.passedChecks === this.calls &&
+						this.outcomes.ok === this.calls &&
+						!this.settledMutations &&
+						!this.unsettledAfterAbort
+					? { verifiedChecks: true }
+					: {}),
 			...(this.settledMutations > 0
 				? { settledMutations: this.settledMutations, changedPaths: [...this.changedPaths] }
 				: {}),

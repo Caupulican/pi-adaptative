@@ -25,6 +25,7 @@ import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import type { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
 import type { PendingVerificationRecovery, WorkerLifecycle } from "./worker-lifecycle.ts";
+import { mayInvalidateWorkerReport } from "./worker-mutation-evidence.ts";
 import { clearWorkerTimer, warnWorker } from "./worker-notification-coordinator.ts";
 import { recordCommandReceipt } from "./worker-receipts.ts";
 import {
@@ -731,6 +732,11 @@ export class WorkerRecoveryCoordinator {
 		const blockers = new Set<string>();
 		const commandReceipts: WorkerCommandReceipt[] = [];
 		let submittedReport: SubmittedWorkerReport | undefined;
+		const profile = attempt.dispatch.executionContract?.worker.profile;
+		const shellReadOnly = profile?.readOnly === true || profile?.shellReadOnly === true;
+		// A request can cover only mutation results already present at its durable snapshot.
+		let lastMutation = -1;
+		let reportSnapshot = -1;
 		for (const { entryId, message } of transcript.messages) {
 			if (message.role === "assistant") {
 				for (const content of message.content) {
@@ -768,6 +774,9 @@ export class WorkerRecoveryCoordinator {
 					} catch {
 						return undefined;
 					}
+					reportSnapshot = binding.requestPosition;
+				} else if (mayInvalidateWorkerReport(call.name, call.arguments, message.details, shellReadOnly)) {
+					lastMutation = binding.position;
 				}
 				recordCommandReceipt(
 					commandReceipts,
@@ -784,15 +793,19 @@ export class WorkerRecoveryCoordinator {
 			}
 		}
 		if ([...calls.keys()].some((id) => !results.has(id))) return undefined;
+		const reportPredatesMutation = submittedReport !== undefined && !(reportSnapshot > lastMutation);
+		if (reportPredatesMutation)
+			blockers.add("A file operation may have invalidated the worker report. Submit an updated report.");
 		return {
 			attemptId,
 			messages: transcript.messages.map(({ message }) => message),
 			text: assistantResultText(last),
+			...(reportPredatesMutation ? { outdatedReport: true } : {}),
 			usage: last.usage,
 			stopReason: last.stopReason,
 			commandReceipts,
 			blockers: [...blockers],
-			...(submittedReport ? { submittedReport } : {}),
+			...(submittedReport !== undefined && !reportPredatesMutation ? { submittedReport } : {}),
 		};
 	}
 

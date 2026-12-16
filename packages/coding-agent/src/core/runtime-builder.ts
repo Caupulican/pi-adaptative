@@ -472,14 +472,12 @@ export interface RuntimeBuilderDeps
 	/** Goal-tool state accessors. */
 	getGoalStateSnapshot(): GoalState | undefined;
 	getOrdinaryOpeningEntryId?(): string | undefined;
+	initiativeEdits?(): import("./models/initiative-proof.ts").InitiativeEdits | undefined;
 	saveGoalStateSnapshot(...args: Parameters<GoalToolDependencies["saveGoalState"]>): string;
 	prepareCompletionPresentation?: GoalToolDependencies["prepareCompletionPresentation"];
 	/** Why automatic continuation is stopped for a lasting reason, for the goal tool's `get`. */
 	getGoalAutoContinueNote?(): string | undefined;
-	/**
-	 * The `goal-continuation` port: the goal tool stamps its events on its clock, so a dispatched worker's `boundAt` and
-	 * the deadline the runtime snapshot decides from it share one time domain. Absent, the system clock.
-	 */
+	/** Goal dispatch and deadline checks share this clock, or the system clock when absent. */
 	goalClock?: TimerPort;
 	/** The goal tool's completion preflight: the refusal while the noticed-items rule is not in context. */
 	getCompletionRuleRefusal?(toolCallId: string): RuleHookRefusal | undefined;
@@ -493,10 +491,7 @@ export interface RuntimeBuilderDeps
 	getSemanticUncertainties?(): SemanticUncertaintyPort | undefined;
 	/** System One steering plane driving semantic validation and certification. */
 	getSteeringPlane?(): SystemOneSteeringPlane | undefined;
-	/**
-	 * The session's own semantic decision engine, already wrapped so every evaluation is recorded on
-	 * the semantic-plane health the operator POV reads. Undefined when no steering plane is bound.
-	 */
+	/** The session's recorded decision engine; absent without a steering plane. */
 	getSemanticDecisionEngine?(): ClarificationDecisionEngine | undefined;
 	/** Owner-question routing under a handoff; see AskQuestionToolOptions. */
 	askQuestionRouting?(): Pick<
@@ -1488,7 +1483,11 @@ export class RuntimeBuilder {
 			},
 			python: { outputReduction, ...this.commandEnvironment.python, ...this.deps.mutationIdentity },
 			write: { intentController: this._fileMutationIntents },
-			edit: { intentController: this._fileMutationIntents, fileEncodings },
+			edit: {
+				intentController: this._fileMutationIntents,
+				fileEncodings,
+				initiativeEdits: this.deps.initiativeEdits,
+			},
 			grep: { artifactStore: toolArtifactStore },
 			find: { artifactStore: toolArtifactStore },
 			artifact_retrieve: {

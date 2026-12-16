@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 import type { Api, AssistantMessage, ImageContent, Model, TextContent, Usage } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { cleanupSessionResources } from "@caupulican/pi-ai/session-resources";
@@ -238,6 +237,7 @@ import { resolveConfiguredOrchestrationModel } from "./orchestration/model-bindi
 import { validateOrchestrationProfile } from "./orchestration/profile-registry.ts";
 import { isMeteredSpend } from "./orchestration/risk-budget.ts";
 import { claimSessionBundleLease } from "./orchestration/session-bundle-lifecycle.ts";
+import { OrdinaryInitiative } from "./ordinary-initiative.ts";
 import { type OrdinaryWorkAbortOptions, OrdinaryWorkController } from "./ordinary-work-controller.ts";
 import { hasPendingOrdinaryWorkResume, resumeRecoveredOrdinaryWork } from "./ordinary-work-resume.ts";
 import { OwnerChannelSession } from "./owner-channel-session.ts";
@@ -251,10 +251,7 @@ import {
 	type QueuedInput,
 } from "./pending-input-queue-controller.ts";
 import { appendPipelineRunSnapshot, getLatestPipelineRunSnapshot, type PipelineRun } from "./pipelines/index.ts";
-import {
-	createProactiveAngleExecutionPolicyState,
-	enforceProactiveAngleToolPolicy,
-} from "./proactivity/active-work-proactivity.ts";
+import { createProactiveAngleExecutionPolicyState } from "./proactivity/active-work-proactivity.ts";
 import { createProactivityToolDefinition } from "./proactivity/proactivity-tool.ts";
 import { ProfileFilterController } from "./profile-filter-controller.ts";
 import { DurableOwnerRuleStore, type OwnerRulePolicy } from "./project-rules/durable-owner-rules.ts";
@@ -331,12 +328,7 @@ import { SystemPromptBuilder } from "./system-prompt-builder.ts";
 import { appendTaskStepsStateSnapshot, getLatestTaskStepsStateSnapshot } from "./tasks/session-task-state.ts";
 import { hasOpenWork, type TaskStepsState } from "./tasks/task-state.ts";
 import { writeTerminalWarnings } from "./terminal-warnings.ts";
-import {
-	enforceExplicitOptionalToolRequest,
-	OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,
-	optionalToolRequestAliases,
-	readOptionalToolIntent,
-} from "./tool-applicability-gate.ts";
+import { sessionToolApplicability } from "./tool-applicability-gate.ts";
 import { ToolGateController } from "./tool-gate-controller.ts";
 import { type ToolProbeReport, ToolProtocolController } from "./tool-protocol-controller.ts";
 import { TOOL_RECOVERY_EVENT_LOG_FILE } from "./tool-recovery-log-records.ts";
@@ -755,6 +747,21 @@ export class AgentSession {
 		});
 		this.ordinaryWork = new OrdinaryWorkController({
 			getSessionManager,
+			initiative: new OrdinaryInitiative({
+				getModel,
+				getModelRegistry,
+				getAgentDir,
+				getSettingsManager,
+				getCwd,
+				getActiveToolNames,
+				getEnvelope: () => this.capabilityEnvelope,
+				manifests: () => this._foregroundRecovery.toolManifests,
+				busy: () =>
+					this.getSessionWorkState().workerLanes.kind !== "none" ||
+					this.getRunningBackgroundToolCount() > 0 ||
+					!this.ordinaryWork.mayReview() ||
+					this._proactiveAngleWakePolicy.isActive(),
+			}),
 			peerFollowUp: (opening) => this._runtimeBuilder.peerFollowUp(opening),
 			getStore: () => this.getDecisionLedger()?.ordinaryWork,
 			peekStore: () => this._semanticPlane.peekDecisionLedger()?.ordinaryWork,
@@ -2058,6 +2065,7 @@ export class AgentSession {
 		this._runtimeBuilder = new RuntimeBuilder({
 			...sessionToolDeps,
 			getOrdinaryOpeningEntryId: () => this.ordinaryWork.activeOpeningEntryId(),
+			initiativeEdits: () => this.ordinaryWork.initiative?.editsFor(this.ordinaryWork.current()),
 			getAgent,
 			mutationIdentity: { mutationScope: this.mutationScope, mutationAnnouncer: this._shellSessionKey },
 			getCapabilityTierPolicy: () => this.getCapabilityTierPolicy(),
@@ -2172,7 +2180,7 @@ export class AgentSession {
 			getTaskRuntimeSnapshot: () => this._backgroundLanes.getTaskRuntimeSnapshot(),
 			onWorkerReviewAcknowledged: () => {
 				this.recordAcceptedWorkerEvidence();
-				this._backgroundLanes.signalWorkerReceiptDelivery();
+				this._backgroundLanes.signalWorkerReceiptDelivery("parent_review");
 			},
 			getWorkerClaimSnapshots: () => this.getWorkerClaimSnapshots(),
 			getWorkerClaimSnapshot: (taskId, attemptId) =>
@@ -2306,8 +2314,9 @@ export class AgentSession {
 			onBranchChanged: () => {
 				void this._humanInput.invalidate("session branch changed");
 				this._branchGeneration++;
+				this._semanticPlane.health.settleAdvisoryDoubts();
 				this._goals.executionCustody.changed();
-				this._backgroundLanes.signalWorkerReceiptDelivery();
+				this._backgroundLanes.signalWorkerReceiptDelivery("branch");
 				// Owner input accepted on the old branch is held in full, never delivered on the new one.
 				this._pendingQueue.reconcileContext();
 				this._emitQueueUpdate();
@@ -2402,34 +2411,15 @@ export class AgentSession {
 			recordGateOutcome: (outcome) => this._autonomyTelemetry.recordGateOutcome(outcome),
 			getExtensionRunner,
 			ruleHooks: this._ruleHooks,
-			checkToolApplicability: (toolName, args) => {
-				const source = this._runtimeBuilder.getToolSourceInfo(toolName);
-				if (this._proactiveAngleWakePolicy.isActive()) {
-					const blocked = enforceProactiveAngleToolPolicy(
-						toolName,
-						args,
-						this.agent.state.tools.find((t) => t.name === toolName)?.readOnly,
-						source?.source === "builtin",
-					);
-					if (blocked) return blocked;
-				}
-				const aliases = optionalToolRequestAliases(toolName, source, () => {
-					const verification = this.runtimeUpdates.getExtensionVerificationTarget();
-					return verification
-						? { toolName: verification.toolName, path: resolve(this._cwd, verification.extensionPath) }
-						: undefined;
-				});
-				return aliases
-					? enforceExplicitOptionalToolRequest({
-							toolName,
-							sourcePath: source?.path ?? "",
-							intent: readOptionalToolIntent(
-								this.sessionManager.getLatestCustomEntryOnBranch(OPTIONAL_TOOL_INTENT_CUSTOM_TYPE)?.data,
-							),
-							args,
-						})
-					: undefined;
-			},
+			checkToolApplicability: sessionToolApplicability({
+				getCwd,
+				getSessionManager,
+				getSource: (name) => this._runtimeBuilder.getToolSourceInfo(name),
+				readOnly: (name) => this.agent.state.tools.find((t) => t.name === name)?.readOnly,
+				angleActive: () => this._proactiveAngleWakePolicy.isActive(),
+				work: this.ordinaryWork,
+				verification: () => this.runtimeUpdates.getExtensionVerificationTarget(),
+			}),
 			getToolSelectionController: () => this._toolSelection,
 			checkEdge: (...call) => enforceSessionEdge(this._edgeDeps(), ...call),
 			...this._edgeIntent.rootCallChecks(),
@@ -4300,12 +4290,12 @@ export class AgentSession {
 		};
 	}
 
-	/** SDK startup and extension rebinding activate the selected provider generation. */
 	async initializeMemory(): Promise<void> {
 		return this._runtimeAdmission.run("resource", "memory initialization", () => this._memory.initialize());
 	}
 
 	startBackgroundInputs(): void {
+		this._semanticPlane.health.settleAdvisoryDoubts();
 		this._backgroundLanes.startWorkerBackgroundWork();
 		if (this._caps.routineScope === undefined) return;
 		this._durableCustomMessageTurns.startParentInputs();

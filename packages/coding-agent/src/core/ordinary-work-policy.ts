@@ -9,6 +9,7 @@ import type { OrdinaryWorkRecord } from "./ordinary-work-store.ts";
 export const ORDINARY_WORK_MAX_CONTINUATIONS = 3;
 export const ORDINARY_WORK_EVIDENCE_CHARS = 12_000;
 
+export const ORDINARY_INITIATIVE_RESERVATION = "initiative_reserved";
 export const ORDINARY_ANSWER_RESERVATION = "answer_only_reserved";
 export const ORDINARY_REPORTING_RESERVATION = "reporting_reply_reserved";
 export const ORDINARY_WORK_CONTINUATION_TYPE = "ordinary-work-continuation";
@@ -130,7 +131,7 @@ export function ordinaryWorkReviewGate(judgment: OrdinaryWorkJudgment, continuat
 
 export function ordinaryWorkContinuationRef(details: unknown) {
 	if (!isPlainRecord(details)) return;
-	const { sessionId, openingEntryId, generation, revision, responseMode, reportingRevision } = details;
+	const { sessionId, openingEntryId, generation, revision, responseMode, reportingRevision, initiative } = details;
 	if (
 		typeof sessionId !== "string" ||
 		!sessionId ||
@@ -142,10 +143,12 @@ export function ordinaryWorkContinuationRef(details: unknown) {
 		revision === 0 ||
 		(responseMode !== undefined && responseMode !== "answer_only") ||
 		(reportingRevision !== undefined && typeof reportingRevision !== "boolean") ||
+		(initiative !== undefined &&
+			(initiative !== true || responseMode !== undefined || reportingRevision !== undefined)) ||
 		(reportingRevision === true && responseMode !== "answer_only")
 	)
 		return;
-	return { sessionId, openingEntryId, generation, revision, responseMode, reportingRevision };
+	return { sessionId, openingEntryId, generation, revision, responseMode, reportingRevision, initiative };
 }
 
 /**
@@ -177,12 +180,24 @@ export function findUnansweredOrdinaryContinuation(
 	return undefined;
 }
 
+export function isInitiativeOpening(message: AgentMessage | undefined): boolean {
+	return (
+		message?.role === "custom" &&
+		message.customType === ORDINARY_WORK_CONTINUATION_TYPE &&
+		isPlainRecord(message.details) &&
+		message.details.initiative === true
+	);
+}
+
 export function assertOrdinaryDispatch(
 	message: AgentMessage | undefined,
 	record: OrdinaryWorkRecord | undefined,
 	reportingCurrent?: () => boolean,
 ): void {
-	if (message?.role !== "custom" || message.customType !== ORDINARY_WORK_CONTINUATION_TYPE) return;
+	if (message?.role !== "custom" || message.customType !== ORDINARY_WORK_CONTINUATION_TYPE) {
+		if (record?.reason === ORDINARY_INITIATIVE_RESERVATION) throw new Error("The optional review lost its opening.");
+		return;
+	}
 	const details = ordinaryWorkContinuationRef(message.details);
 	const reporting = record?.reason === ORDINARY_REPORTING_RESERVATION;
 	if (
@@ -195,6 +210,7 @@ export function assertOrdinaryDispatch(
 		details.revision !== record.revision ||
 		details.responseMode !==
 			(reporting || record.reason === ORDINARY_ANSWER_RESERVATION ? "answer_only" : undefined) ||
+		(details.initiative === true) !== (record.reason === ORDINARY_INITIATIVE_RESERVATION) ||
 		(details.reportingRevision === true) !== reporting ||
 		(reporting && reportingCurrent?.() !== true)
 	)

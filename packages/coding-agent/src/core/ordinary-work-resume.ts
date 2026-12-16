@@ -89,12 +89,13 @@ export function scheduleOrdinaryWorkResume(
 					options.manager.getMessageEntryId(tail) === pendingEntry.id
 				) {
 					const ref = ordinaryWorkContinuationRef(pendingEntry.details);
-					const recovered = ref
-						? work.recoverCommittedContinuation(options.expected, {
-								...(ref.responseMode === "answer_only" ? { responseMode: "answer_only" as const } : {}),
-								reportingRevision: ref.reportingRevision,
-							})
-						: undefined;
+					const recovered =
+						ref && !ref.initiative
+							? work.recoverCommittedContinuation(options.expected, {
+									...(ref.responseMode === "answer_only" ? { responseMode: "answer_only" as const } : {}),
+									reportingRevision: ref.reportingRevision,
+								})
+							: undefined;
 					if (recovered && mayStart()) {
 						await foreground.runCommittedPrompt(tail, lease, signal, mayStart, options.inheritedOrigin);
 						return;

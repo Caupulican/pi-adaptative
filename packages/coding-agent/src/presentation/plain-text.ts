@@ -4,6 +4,10 @@
  * and the words the owner reads come from the catalogue at the moment the line is drawn.
  */
 
+import { stripVTControlCharacters } from "node:util";
+import { truncateToWidth } from "@caupulican/pi-tui";
+import { FANOUT_GROUP_ID_PATTERN, isFanoutMemberId } from "../core/delegation/worker-fanout-header.ts";
+import { isGeneratedWorkerLaneId } from "../core/delegation/worker-lane-id.ts";
 import { interfaceText } from "../core/language/interface-text.ts";
 
 /** Words that stay upper case when a stored name is spelled out. */
@@ -22,6 +26,23 @@ export function plainName(id: string): string {
 		.map((word) => (ACRONYMS.has(word.toLowerCase()) ? word.toUpperCase() : word))
 		.join(" ");
 	return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+/** Compact work title, never a routing key, model payload or fan-out's shared instructions. */
+export function workerTitle(label: string | undefined): string {
+	const text = stripVTControlCharacters(label ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+	const tag = /^\[([^/\]]+)\/([^\]]+)\](?: |$)/.exec(text);
+	if (tag && FANOUT_GROUP_ID_PATTERN.test(tag[1]!) && isFanoutMemberId(tag[2]!)) return plainName(tag[2]!);
+	if (
+		!text ||
+		isGeneratedWorkerLaneId(text) ||
+		/^(?:mailbox|native)-turn-[a-f0-9]{64}$/.test(text) ||
+		isModelFacingText(text)
+	)
+		return interfaceText().agentsOverlay.unnamedTask;
+	return truncateToWidth(text, 44, "…");
 }
 
 /** A readable name for a record type: a known one by its phrase, any other spelled out as stored. */

@@ -434,8 +434,8 @@ export interface OrchestrationDispatchRequest {
 	/** Parent lineage captured for this dispatch, never inherited from worker birth identity. */
 	receiptOrigin?: WorkerReceiptOrigin;
 	/**
-	 * Who wrote the words this dispatch carries, when not the owner: a third party's words (a routine run on a GitHub
-	 * comment) limit the worker's edge to the owner's standing grants. Absent for the owner's own work.
+	 * Host provenance for this dispatch. Third-party words limit the worker to standing grants. An explicit owner
+	 * origin can qualify it for initiative; missing or legacy provenance does not.
 	 */
 	turnOrigin?: TurnOriginRecord;
 	/** Host-marked owner chat in a bot or group. A root assignment, routine or peer send never sets this flag. */

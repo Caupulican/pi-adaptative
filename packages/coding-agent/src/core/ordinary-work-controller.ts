@@ -15,7 +15,9 @@ import type { AgentMessage } from "../kernel/types.ts";
 import { type OrdinaryWorkStatusSnapshot, ordinaryWorkStatusSnapshot } from "./autonomy-status/ordinary-work.ts";
 import { textContentPrefix } from "./context/message-text.ts";
 import { getOwnerEvidenceSnapshots, isCompleteOwnerSource, type OwnerWords } from "./learning/owner-evidence-ledger.ts";
+import type { InitiativeOpportunity } from "./models/initiative.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
+import type { OrdinaryInitiative } from "./ordinary-initiative.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
 import {
 	governingOrdinaryWorkOrigin,
@@ -25,6 +27,7 @@ import {
 import {
 	findUnansweredOrdinaryContinuation,
 	ORDINARY_ANSWER_RESERVATION,
+	ORDINARY_INITIATIVE_RESERVATION,
 	ORDINARY_REPORTING_RESERVATION,
 	type OrdinaryReportingRequirements,
 } from "./ordinary-work-policy.ts";
@@ -77,6 +80,7 @@ function goalHandoffReason(goalId: string): string {
 }
 
 interface OrdinaryWorkControllerDeps {
+	initiative?: OrdinaryInitiative;
 	reportingRequirements?(): OrdinaryReportingRequirements;
 	getSessionManager(): SessionManager;
 	getStore(): OrdinaryWorkStore | undefined;
@@ -120,6 +124,14 @@ export class OrdinaryWorkController {
 
 	constructor(deps: OrdinaryWorkControllerDeps) {
 		this.deps = deps;
+	}
+
+	get initiative() {
+		return this.deps.initiative;
+	}
+
+	assessInitiative(evidence: OrdinaryWorkEvidence, opportunity: InitiativeOpportunity) {
+		return this.initiative?.assess(evidence, opportunity, this.now(), () => this.manager().getEntries());
 	}
 
 	mayReview(): boolean {
@@ -346,6 +358,7 @@ export class OrdinaryWorkController {
 
 	noteOwnerInput(delivery: OwnerInputDelivery): OrdinaryWorkRecord | undefined {
 		if (this.inactiveReason() || !isOwnerSpokenInputId(delivery.id)) return undefined;
+		this.initiative?.end();
 		this.pendingOpening = { sessionId: this.deps.getSessionManager().getSessionId(), entryId: delivery.entryId };
 		return this.enrollCurrentOwner();
 	}
@@ -491,7 +504,7 @@ export class OrdinaryWorkController {
 
 	reserveContinuation(
 		expected: OrdinaryWorkRecord,
-		responseMode?: "answer_only",
+		responseMode?: "answer_only" | "initiative",
 		reporting?: { snapshot: OrdinaryReportingRequirements; text: string },
 	): OrdinaryWorkRecord | undefined {
 		if (
@@ -508,7 +521,10 @@ export class OrdinaryWorkController {
 			this.now(),
 			reporting ? { reporting: reporting.snapshot } : (responseMode ?? "continue"),
 		);
-		if (record) this.reportingReservation = reporting ? { record, ...reporting } : undefined;
+		if (record) {
+			this.initiative?.end();
+			this.reportingReservation = reporting ? { record, ...reporting } : undefined;
+		}
 		return record;
 	}
 
@@ -534,7 +550,9 @@ export class OrdinaryWorkController {
 		const frontierEntryId = input.frontierEntryId ?? manager.getLeafId();
 		if (!frontierEntryId || !this.containsFrontier(frontierEntryId)) return undefined;
 		manager.flushBufferedEntries();
-		return this.requiredStore().checkpoint(expected, { ...input, frontierEntryId }, this.now());
+		const updated = this.requiredStore().checkpoint(expected, { ...input, frontierEntryId }, this.now());
+		if (updated) this.initiative?.end();
+		return updated;
 	}
 
 	cancelCurrent(reason: string): void {
@@ -545,6 +563,7 @@ export class OrdinaryWorkController {
 	}
 
 	onAbort(reason: string, intent: OrdinaryWorkAbortIntent = "cancel"): void {
+		this.initiative?.end();
 		try {
 			if (intent === "cancel") this.cancelCurrent(reason);
 			else if (intent === "preserve") this.release();
@@ -572,6 +591,7 @@ export class OrdinaryWorkController {
 
 	/** A graceful process close retains work and drops only this controller's lease. */
 	release(): void {
+		this.initiative?.end();
 		this.reportingReservation = undefined;
 		if (!this.cachedStore) return;
 		const current = this.current();
@@ -579,11 +599,13 @@ export class OrdinaryWorkController {
 			this.checkpoint(current, {
 				status: "unverified",
 				reason:
-					current.reason === ORDINARY_REPORTING_RESERVATION
-						? "reporting_unverified"
-						: current.reason === "stop_review_in_progress"
-							? current.reason
-							: "process_interrupted",
+					current.reason === ORDINARY_INITIATIVE_RESERVATION
+						? "initiative_interrupted"
+						: current.reason === ORDINARY_REPORTING_RESERVATION
+							? "reporting_unverified"
+							: current.reason === "stop_review_in_progress"
+								? current.reason
+								: "process_interrupted",
 			});
 	}
 
@@ -741,7 +763,12 @@ export class OrdinaryWorkController {
 	private recoveryDecision(
 		current: OrdinaryWorkRecord | undefined,
 	): { kind: "resume" | "wait"; evidence: OrdinaryWorkEvidence } | undefined {
-		if (!current || current.reason === "stop_review_in_progress") return undefined;
+		if (
+			!current ||
+			current.reason === "stop_review_in_progress" ||
+			current.reason === ORDINARY_INITIATIVE_RESERVATION
+		)
+			return undefined;
 		const waiting = awaitsLaunchedWork(current);
 		const interrupted = current.status === "unverified" && current.reason === "process_interrupted";
 		if (current.status !== "active" && !interrupted && !waiting) return undefined;
@@ -778,6 +805,8 @@ export class OrdinaryWorkController {
 		} else if (current?.status === "active") {
 			if (current.reason === ORDINARY_REPORTING_RESERVATION && !this.reportingRevision(current))
 				this.checkpoint(current, { status: "unverified", reason: "reporting_unverified" });
+			else if (current.reason === ORDINARY_INITIATIVE_RESERVATION)
+				this.checkpoint(current, { status: "unverified", reason: "initiative_interrupted" });
 			else if (current.reason === "stop_review_in_progress")
 				this.checkpoint(current, { status: "unverified", reason: current.reason });
 		}

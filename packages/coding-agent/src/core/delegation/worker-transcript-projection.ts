@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ImageContent, Message, TextContent, UserMessage } from "@caupulican/pi-ai";
 import { measureJsonStringUtf8Bytes } from "../../kernel/provider-request-estimator.ts";
+import { indexSessionLifecycle, type SessionLifecycleToolResult } from "../../kernel/session/lifecycle-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { stringifySessionJson } from "../../kernel/session/session-json.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
@@ -389,6 +390,27 @@ export function boundedTranscriptJsonBytes(value: unknown, limit: number): numbe
 		}
 	}
 	return bytes;
+}
+
+export type WorkerRecoveryToolResult = SessionLifecycleToolResult & { readonly requestPosition: number };
+
+/** Compare a report with what its request could see, not when its assistant message was appended. */
+export function workerRecoveryToolResults(entries: readonly SessionEntry[]): WorkerRecoveryToolResult[] | undefined {
+	const index = indexSessionLifecycle(entries);
+	if (index.ambiguousResultEntryIds.length || index.unmatchedResultEntryIds.length) return;
+	const positions = new Map<string, number>();
+	for (const snapshot of index.requestSnapshots) {
+		const position = index.entryPositions.get(snapshot.id);
+		if (position === undefined || positions.has(snapshot.requestId)) return;
+		positions.set(snapshot.requestId, position);
+	}
+	const results: WorkerRecoveryToolResult[] = [];
+	for (const result of index.toolResults) {
+		const requestPosition = result.requestId && positions.get(result.requestId);
+		if (typeof requestPosition !== "number" || requestPosition >= result.position) return;
+		results.push({ ...result, requestPosition });
+	}
+	return results;
 }
 
 /** Preserve the bounded terminal recovery window when a host-stamped user entry carries a long task or follow-up. */

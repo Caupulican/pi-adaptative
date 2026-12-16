@@ -1241,12 +1241,12 @@ describe("independent peer review", () => {
 			receipts: [],
 			judgedTokens: [],
 		};
-		const getCandidate = () => ({ id: "cand-1", scope: "work", kind: "repository" as const });
+		const getCandidate = (cwd = "work") => ({ id: "repaired", scope: cwd, kind: "repository" as const });
 		const coordinator = new VerificationCoordinator(
 			{
 				getReceiverId: () => "receiver",
 				getCandidate,
-				getCandidateScope: () => getCandidate().scope,
+				getCandidateScope: (cwd) => getCandidate(cwd).scope,
 				captureCandidate: async () => getCandidate(),
 				captureFence: () => () => true,
 				storage: {
@@ -1260,16 +1260,23 @@ describe("independent peer review", () => {
 			vi.fn(),
 		);
 		const entry = { source: "peer_review", reason: peerFindingReason(report.findings[0]!) };
-		expect(() =>
-			coordinator.adoptLegacyPeerReportIds([
-				{ reportId: peerReportId("r1"), entries: [entry] },
-				{ reportId: peerReportId("r2"), entries: [entry] },
-			]),
-		).toThrow(/ambiguous/i);
+		const owner = { reportId: peerReportId("r1"), entries: [entry], operationCwd: "work" };
+		const other = { ...owner, reportId: peerReportId("r2") };
+		expect(() => coordinator.adoptLegacyPeerReportIds([owner, other])).toThrow(/ambiguous/i);
+		expect(() => coordinator.adoptLegacyPeerReportIds([owner, { ...other, operationCwd: undefined }])).toThrow(
+			/checkout/i,
+		);
 		expect(stored.obligations[0]?.reportId).toBeUndefined();
-		expect(coordinator.adoptLegacyPeerReportIds([{ reportId: peerReportId("r1"), entries: [entry] }])).toBe(1);
+		expect(coordinator.adoptLegacyPeerReportIds([owner, { ...other, operationCwd: "other" }])).toBe(1);
+		const groups = [{ source: entry.source, reasons: [entry.reason] }];
+		coordinator.requireReport(owner.reportId, groups, "work");
+		coordinator.requireReport(owner.reportId, groups, "work");
+		expect(() => coordinator.requireReport(owner.reportId, groups, "other")).toThrow(/checkout/i);
+		expect(stored.obligations).toMatchObject([{ id: "legacy-1", candidateId: "cand-1", reportId: owner.reportId }]);
+		coordinator.requireReport(other.reportId, groups, "other");
 		expect(coordinator.acknowledgePeerFindings("r1", "Verified evidence after legacy recovery.")).toHaveLength(1);
 		expect(stored.obligations[0]?.status).toBe("resolved");
+		expect(coordinator.openPeerReports().get("r2")).toBe("other");
 	});
 
 	it("skips preamble JSON objects to extract a single contract-valid peer report and rejects duplicates", async () => {

@@ -119,6 +119,7 @@ import { WorkerNotificationCoordinator } from "./delegation/worker-notification-
 import { workerCeilingOf } from "./delegation/worker-parent-ceiling.ts";
 import { accessExistingWorkerStore, WorkerReceiptDelivery } from "./delegation/worker-receipt-delivery.ts";
 import { captureWorkerReceiptOrigin } from "./delegation/worker-receipt-origin.ts";
+import { onSpecialistSettlement } from "./delegation/worker-specialist-pool.ts";
 import { WorkerTerminalReport, type WorkerTerminalReportInput } from "./delegation/worker-terminal-report.ts";
 import { WorkerUsageReceiptDelivery } from "./delegation/worker-usage-receipt-delivery.ts";
 import type { HostEventConnectionView } from "./events/host-event-contract.ts";
@@ -498,11 +499,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._transcriptWrites;
 	}
 
-	/**
-	 * Land every write another host recorded for this parent, in record order. Returns the attempts still holding
-	 * writes; their terminal notices wait so a claim never lands after the completion it explains. A foreground-only
-	 * session records none, so this finds nothing.
-	 */
+	/** Import writes in record order. Hold each attempt's terminal notification until its claim lands. */
 	private _importParentWrites(lifecycle: WorkerLifecycle): ReadonlySet<string> {
 		return importRecordedParentWrites(
 			lifecycle.ledger.runtime,
@@ -549,9 +546,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				...this._getTranscriptWrites(),
 				isRecoveryReady: () => this._workerBackgroundReady,
 				prepareBot: this._planBots.prepareBot,
+				reserveWorkerInitiative: (attempt) => this._proactivity.reserveWorkerInitiative(attempt),
 				workerCeiling: () => workerCeilingOf(this.deps.standing, this.deps),
-				createBotMessageDirectory: (sender, attempt) =>
-					this._botLifecycle.createBotMessageDirectory(sender, attempt),
+				createBotMessageDirectory: (sender, id) => this._botLifecycle.createBotMessageDirectory(sender, id),
 				isGroupBotRuntime: (agentId) => this.botBindings.generationContext(agentId).teamId !== undefined,
 				assertCurrentGroupPeer: (agentId) => this._botLifecycle.assertCurrentGroupPeer(agentId),
 				// The worker's model decides the account the fleet's allowance term reads, not the foreground's.
@@ -589,12 +586,12 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		const parentSessionId = this.deps.getSessionId();
 		const { store, lifecycle } = this._orchestrationCore.get();
 		this._workerLifecycle = lifecycle;
-		this._unsubscribeLaneRecordStore = subscribeWorkerRouteStarts(
-			store,
-			lifecycle,
-			this.deps,
-			this._laneRecordsChanged,
-		);
+		const routes = subscribeWorkerRouteStarts(store, lifecycle, this.deps, this._laneRecordsChanged);
+		const pool = onSpecialistSettlement(store, () => this._workers?.specialists.signal());
+		this._unsubscribeLaneRecordStore = () => {
+			routes();
+			pool();
+		};
 		// Readiness can change without a ledger commit (an identical re-seal in a new process), so observers follow both.
 		this._unsubscribeHostEventState = lifecycle.ledger.runtime.hostEvents.subscribe(() => {
 			for (const listener of [...this._hostEventStateListeners]) listener();
@@ -1393,11 +1390,12 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._workerBackgroundReady = true;
 		this.signalWorkerReceiptDelivery();
 		if (this._workerLifecycle && this.deps.isDelegateToolActive?.()) this._getWorkerController().drain();
+		this._workers?.specialists.signal();
 		this._workerNotifications?.resumePendingDelivery();
 	}
 
-	/** Recover existing obligations even when the current tool surface cannot start new workers. */
-	signalWorkerReceiptDelivery(): void {
+	/** A parent acknowledgement may clear the last hold without producing a receipt. */
+	signalWorkerReceiptDelivery(change?: "parent_review" | "branch"): void {
 		if (!this._workerBackgroundReady || this.deps.isDisposed()) return;
 		if (!this._workerLifecycle) {
 			if (!accessExistingWorkerStore(this._orchestrationStoreDir, () => this._getWorkerLifecycle(), this._warn))
@@ -1407,6 +1405,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			this._landRecordedParentWrites(this._workerLifecycle);
 		}
 		this._workerReceipts?.signal();
+		if (change) this._workers?.specialists.signal();
 	}
 
 	/** Lands the writes other hosts recorded for this parent, then offers the terminal notices held behind them. */

@@ -272,6 +272,7 @@ export class InteractiveLayout {
 								? "blocked"
 								: "pending",
 				}));
+		const retainedChecks = graphChecksFromVerificationObligations(session.getVerificationObligations());
 		const checks: DecisionGraphInput["checks"] = [
 			...(goal
 				? goal.requirements.map((requirement) => ({
@@ -284,16 +285,16 @@ export class InteractiveLayout {
 									: ("pending" as const),
 					}))
 				: []),
-			...graphChecksFromVerificationObligations(session.getVerificationObligations()),
+			...retainedChecks,
 		];
 		const peerFindings: NonNullable<DecisionGraphInput["peerFindings"]> = session
 			.getSemanticVerificationObligations()
-			.map(({ id, reason, scope }) => ({ id, reason, scope }));
+			.map(({ id, source }) => ({ id, source }));
 		const idlePreparation = session.getIdlePreparationView();
 		const health = session.getSemanticPlaneHealth();
 		const route = session.getForegroundRouteSnapshot();
 		if (goalDoneAndIdle) {
-			// A settled, completed goal cleans the graph up: nothing of its work is drawn once it is done.
+			// Clear the goal’s history, not unresolved checks on the current branch.
 			return buildDecisionGraphModel({
 				projection,
 				stageLog: { loop: 1, stages: [], entries: [] },
@@ -302,8 +303,8 @@ export class InteractiveLayout {
 				route,
 				lanes: [],
 				plan: [],
-				checks: [],
-				peerFindings: [],
+				checks: retainedChecks,
+				peerFindings,
 				receipts: { actions: 0, fileEffects: 0, failures: 0 },
 				humanInput: { asked: 0, answered: 0 },
 				events: [],
@@ -800,7 +801,7 @@ export class InteractiveLayout {
 			getAutonomyStatus: () => port.footerDataProvider.getAutonomyStatus(),
 			getExtensionStatuses: () => port.footerDataProvider.getExtensionStatuses(),
 			getAdvisorBadge: () => advisorBadge(port.getSettings().getAdvisorSettings?.()),
-			getPeerFindingCount: () => port.getSession().getSemanticVerificationObligations().length,
+			getVerificationFindings: () => port.getSession().getSemanticVerificationObligations(),
 		};
 		const statusProjection = this.projectView(() =>
 			buildOperatorPovSegments(operatorStatusSource, { omitContext: true }),

@@ -309,6 +309,7 @@ export function formatSessionAutonomyStatus(status: SessionAutonomyStatus): stri
 					omitted: run.omitted.length,
 					refused: run.refused.length + (run.refusedOmitted ?? 0),
 				}),
+				...(run.initiative ? [words.recentRuns.initiative(run.initiative)] : []),
 				...run.omitted.map((decision) => words.recentRuns.leftOut(decisionLine(decision))),
 				...run.refused.map((decision) => words.recentRuns.refused(decisionLine(decision))),
 			]),

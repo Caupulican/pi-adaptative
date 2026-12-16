@@ -14,7 +14,6 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ProviderRequestSnapshotContext } from "../../kernel/index.ts";
 import { type CustomMessage, convertToLlm, isWireNativeAgentMessage } from "../../kernel/messages.ts";
 import { cloneResumeContext } from "../../kernel/session/agent-identity.ts";
-import { indexSessionLifecycle, type SessionLifecycleToolResult } from "../../kernel/session/lifecycle-ledger.ts";
 import { compactToolResultDetailsForRetention } from "../../kernel/session/message-retention.ts";
 import type { SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import {
@@ -133,10 +132,12 @@ import {
 	projectWorkerTranscriptForInspection,
 	reconcileWorkerTaskContext,
 	type WorkerControlTranscriptExpectation,
+	type WorkerRecoveryToolResult,
 	type WorkerTaskControl,
 	workerControlTranscriptExpectations,
 	workerControlTranscriptMessageId,
 	workerRecoveryEntryCharge,
+	workerRecoveryToolResults,
 } from "./worker-transcript-projection.ts";
 import { type BoundedProviderContext, WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
 import { encodeWorkerTranscriptReference, parseWorkerTranscriptReference } from "./worker-transcript-reference.ts";
@@ -316,7 +317,7 @@ export type WorkerTranscriptMessage = Message | CustomMessage;
 export interface WorkerAttemptTranscriptSnapshot {
 	readonly attemptId: string;
 	readonly messages: readonly { readonly entryId: string; readonly message: Message }[];
-	readonly toolResults: readonly SessionLifecycleToolResult[];
+	readonly toolResults: readonly WorkerRecoveryToolResult[];
 }
 
 function wireTranscriptMessage(entry: Readonly<WorkerSessionEntry>): Message | undefined {
@@ -1140,10 +1141,8 @@ export class WorkerConversation {
 					messages.push({ entryId: entry.id, message: clonePersistableWorkerMessage(message) });
 				});
 				if (omitted) return undefined;
-				const lifecycle = indexSessionLifecycle(entries);
-				if (lifecycle.ambiguousResultEntryIds.length > 0 || lifecycle.unmatchedResultEntryIds.length > 0)
-					return undefined;
-				return { attemptId, messages, toolResults: lifecycle.toolResults.map((result) => ({ ...result })) };
+				const toolResults = workerRecoveryToolResults(entries);
+				return toolResults && { attemptId, messages, toolResults };
 			},
 			false,
 			"inspection",

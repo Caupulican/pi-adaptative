@@ -13,6 +13,7 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { DecisionStage } from "../../../core/operator-projection/decision-stage-log.ts";
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import type { ThemeColor } from "../../../presentation/theme-model.ts";
+import { verificationSummary } from "../verification-commands.ts";
 import { type DecisionGraphModel, type DecisionStageRow, goalClosure } from "./decision-graph-model.ts";
 import {
 	type DecisionGraphRows,
@@ -84,12 +85,11 @@ function goalVerdict(model: DecisionGraphModel): Run {
 	if (closure.delivered) return { text: text.verdict.delivered, tone: "success" };
 	if (closure.delivering) return { text: text.verdict.delivering, tone: "success" };
 	const openChecks = model.checks.filter((check) => check.status !== "satisfied").length;
-	const peerFindings = model.peerFindings.length;
 	const doubts = model.unresolvedDoubtCount;
 	if (closure.open > 0) {
 		const note = [
 			openChecks > 0 ? text.checkCount(openChecks) : "",
-			peerFindings > 0 ? text.peerCount(peerFindings) : "",
+			verificationSummary(model.peerFindings),
 			doubts > 0 ? text.doubtCount(doubts) : "",
 		]
 			.filter(Boolean)
@@ -137,13 +137,6 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 		for (let i = 0; i < Math.min(items.length, MAX_LISTED); i++) render(items[i]!);
 		if (items.length > MAX_LISTED) line(ITEM_INDENT, text.more(items.length - MAX_LISTED), "dim");
 	};
-	const peerFindings = (): void => {
-		if (!model.peerFindings.length) return;
-		head(text.head.peerFindings, { text: text.active(model.peerFindings.length), tone: "warning" }, "warning");
-		listItems(model.peerFindings, (finding) =>
-			item(ITEM_INDENT, "!", "warning", `${finding.reason} · ${finding.scope}`, "warning"),
-		);
-	};
 	const historyFailure = (): void => {
 		if (model.stageHistoryFailure) item(0, "!", "warning", model.stageHistoryFailure, "dim");
 	};
@@ -157,7 +150,7 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 			for (const step of planItems(model)) item(ITEM_INDENT, step.glyph, step.glyphTone, step.text, step.tone);
 			line(0, noRunYet(), "dim");
 		}
-		peerFindings();
+		if (model.peerFindings.length) line(0, verificationSummary(model.peerFindings), "warning");
 		return rows;
 	}
 
@@ -223,19 +216,21 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 
 	head(text.head.brain);
 	const brain = model.participants.filter((p) => p.kind === "root");
-	const subagents = model.participants.filter((p) => p.kind !== "root" && p.kind !== "capability");
+	const subagents = model.participants.filter(
+		(p) => (p.kind === "worker" || p.kind === "specialist") && (p.running || p.queued),
+	);
+	const tools = model.participants.filter((p) => p.kind === "tool" && p.running);
 	for (const participant of brain) {
 		participantItem(participant);
 	}
 	if (subagents.length > 0) {
-		const activeCount = subagents.filter((p) => p.running || p.queued).length;
-		head(text.head.subagents, {
-			text: text.activeTotal(activeCount, subagents.length),
-			tone: activeCount > 0 ? "accent" : "muted",
-		});
+		head(text.head.subagents, { text: text.active(subagents.length), tone: "accent" });
+		if (selected === "dispatch") subagents.forEach(participantItem);
+		else listItems(subagents, participantItem);
 	}
-	for (const participant of subagents) {
-		participantItem(participant);
+	if (tools.length) {
+		head(interfaceText().graph.lanes.background, { text: text.active(tools.length), tone: "accent" });
+		listItems(tools, participantItem);
 	}
 	for (const capability of model.participants.filter((p) => p.kind === "capability")) {
 		const tone: ThemeColor = capability.running ? "accent" : "muted";
@@ -272,7 +267,6 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 			});
 		}
 	}
-	peerFindings();
 
 	if (!model.goal.present) {
 		if (shouldShowPlainTurnStatus(model)) {

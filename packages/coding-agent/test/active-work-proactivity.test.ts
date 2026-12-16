@@ -34,13 +34,14 @@ import { ContextPipeline } from "../src/core/context-pipeline.ts";
 import { WorkerAgentControlCoordinator } from "../src/core/delegation/worker-agent-control-coordinator.ts";
 import { WorkerDelegationController } from "../src/core/delegation/worker-delegation-controller.ts";
 import type { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
+import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import { collectActiveContextAudit, createCoreDiagnosticsToolDefinitions } from "../src/core/extensions/builtin.ts";
 import type {
 	ForegroundRecoveryController,
 	ForegroundSubmissionLease,
 } from "../src/core/foreground-recovery-controller.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
-import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
+import type { AttemptRuntimeState, TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import {
 	ParentInputDeliveryController,
 	type ParentInputDeliveryDeps,
@@ -61,6 +62,7 @@ import {
 	NO_ADDITIONAL_ANGLE_MARKER,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	resolveProactiveAnglePlan,
+	WORKER_INITIATIVE_START,
 } from "../src/core/proactivity/active-work-proactivity.ts";
 import {
 	createRaiseNoteTool,
@@ -83,6 +85,7 @@ import {
 	resolveProactivitySettings,
 } from "../src/core/settings/proactivity-lane-settings.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { isHostReservedCustomType } from "../src/core/turn-origin.ts";
 import { AsyncRetainedReleases } from "../src/core/util/resource-release.ts";
 import { prepareBranchEntries } from "../src/kernel/compaction/branch-summarization.ts";
 import type { AgentTool } from "../src/kernel/index.ts";
@@ -187,6 +190,7 @@ describe("Active-work empirical proactivity", () => {
 		expect(snap.workers).toEqual([
 			{
 				id: "w-1",
+				attemptId: "att-1",
 				summary: "Refactor scheduler",
 				writeScope: ["src/scheduler.ts", "test/scheduler.test.ts"],
 			},
@@ -389,6 +393,72 @@ describe("Active-work empirical proactivity", () => {
 		expect(angle3).toContain(
 			"Verification prep goal: trace failure, recovery, ordering, and concurrency edge cases and prepare concrete executable verification criteria",
 		);
+	});
+
+	it("charges one shared start across worker reuse, scheduler races, replay and session limits", async () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		const receiptOrigin = captureWorkerReceiptOrigin(manager);
+		const attempt = (taskId: string, attemptId: string) =>
+			({ taskId, attemptId, dispatch: { receiptOrigin } }) as AttemptRuntimeState;
+		const first = attempt("lane", "a");
+		let current = first;
+		let busy = true;
+		let pending = false;
+		let racing: boolean | undefined;
+		const create = () =>
+			new ActiveWorkProactivityController({
+				isDisposed: () => false,
+				standing: { runsProactiveReview: true },
+				isForegroundBusy: () => busy,
+				hasPendingOwnerInput: () => pending,
+				getSessionId: () => manager.getSessionId(),
+				getSessionManager: () => manager,
+				getSettingsManager: () => ({
+					getProactivitySettings: () =>
+						resolveProactivitySettings({
+							proactivity: { enabled: true, activeWork: { maxAnglesPerWorkEpoch: 1, maxAnglesPerSession: 2 } },
+						}),
+				}),
+				getGoalStateSnapshot: () => undefined,
+				subscribeForegroundActivity: () => () => {},
+				getInFlightWorkSnapshot: () => ({
+					workers: [{ id: current.taskId, attemptId: current.attemptId, summary: "Review", writeScope: [] }],
+					backgroundTools: [],
+					hasPendingHandoff: false,
+				}),
+				deliverParentInput: async (input, options) => {
+					racing = controller.reserveWorkerInitiative(current);
+					options?.beforeOwnership?.();
+					const { customType, content, display, details } = input.message;
+					return {
+						entryId: manager.appendCustomMessageEntry(customType, content, display, details),
+						sessionId: manager.getSessionId(),
+					};
+				},
+			});
+		const controller: ActiveWorkProactivityController = create();
+		expect(controller.reserveWorkerInitiative(first)).toBe(false);
+		busy = false;
+		pending = true;
+		expect(controller.reserveWorkerInitiative(first)).toBe(false);
+		pending = false;
+		expect(controller.reserveWorkerInitiative(attempt("lane", "stale"))).toBe(false);
+		expect(
+			controller.reserveWorkerInitiative({ ...first, dispatch: { ...first.dispatch, receiptOrigin: undefined } }),
+		).toBe(false);
+		expect(controller.reserveWorkerInitiative(first)).toBe(true);
+		current = attempt("lane", "same-epoch");
+		expect(create().reserveWorkerInitiative(current)).toBe(false);
+		expect((await controller.runOnce()).skipReason).toBe("epoch_cap_reached");
+		current = attempt("replacement", "a");
+		expect(create().reserveWorkerInitiative(current)).toBe(false);
+		current = attempt("replacement", "b");
+		expect((await controller.runOnce()).started).toBe(true);
+		expect(racing).toBe(false);
+		current = attempt("new", "c");
+		expect(create().reserveWorkerInitiative(current)).toBe(false);
+		expect((await controller.runOnce()).skipReason).toBe("session_cap_reached");
+		expect(isHostReservedCustomType(WORKER_INITIATIVE_START)).toBe(true);
 	});
 
 	it("enforces anti-deadlock, anti-uprising, empirical progress, and yield-before-ownership brakes", async () => {

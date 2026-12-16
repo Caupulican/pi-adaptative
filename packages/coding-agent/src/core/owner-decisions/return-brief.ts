@@ -64,23 +64,57 @@ export function renderReturnBrief(facts: ReturnBriefFacts): { text: string; show
 	const activity = activityLines(facts);
 	if (!activity.happened && facts.queue.length === 0) return undefined;
 	const lines = [`While you were away (${awayText(facts)}):`, ...activity.lines];
-	if (facts.queue.length > 0) lines.push("", `Waiting on you (${facts.queue.length}):`);
-	const start = lines.length;
-	const items = facts.queue
-		.slice(0, QUEUE_SHOWN)
-		.map((item) => plain(`- ${facts.previous?.seen[item.key] === undefined ? "[new] " : ""}${item.what}`));
-	const { kept } = fitLines(items, QUEUE_MAX_CHARS);
+	const itemCounts = lines.map(() => 0);
+	if (facts.queue.length > 0) {
+		lines.push("", `Waiting on you (${facts.queue.length}):`);
+		itemCounts.push(0, 0);
+	}
+	const queueLines = groupQueueLines(facts.queue.slice(0, QUEUE_SHOWN), facts.previous);
+	const { kept } = fitLines(queueLines.map(renderQueueLine), QUEUE_MAX_CHARS);
 	lines.push(...kept);
-	const hidden = facts.queue.length - kept.length;
-	if (hidden > 0) lines.push(`- and ${hidden} more in /status`);
+	const represented = queueLines.slice(0, kept.length).map((line) => line.count);
+	itemCounts.push(...represented);
+	let shown = represented.reduce((total, count) => total + count, 0);
+	const hidden = facts.queue.length - shown;
+	if (hidden > 0) {
+		lines.push(`- and ${hidden} more in /status`);
+		itemCounts.push(0);
+	}
 	const whole = fenced(lines);
-	if (whole.length <= RETURN_BRIEF_MAX_CHARS) return { text: whole, shown: kept.length };
+	if (whole.length <= RETURN_BRIEF_MAX_CHARS) return { text: whole, shown };
 	while (lines.length > 0) {
 		lines.pop();
+		shown -= itemCounts.pop() ?? 0;
 		const text = fenced([...lines, CUT_NOTICE]);
-		if (text.length <= RETURN_BRIEF_MAX_CHARS) return { text, shown: Math.max(0, lines.length - start) };
+		if (text.length <= RETURN_BRIEF_MAX_CHARS) return { text, shown: Math.max(0, shown) };
 	}
 	return undefined;
+}
+
+/** Consecutive identical displayed lines collapse to one line with their count; every queue item keeps its key. */
+interface QueueDisplayLine {
+	readonly base: string;
+	count: number;
+}
+
+function groupQueueLines(
+	queue: readonly OwnerDecisionItem[],
+	previous: OwnerDecisionSeenState | undefined,
+): QueueDisplayLine[] {
+	const lines: QueueDisplayLine[] = [];
+	for (const item of queue) {
+		const base = plain(`- ${previous?.seen[item.key] === undefined ? "[new] " : ""}${item.what}`);
+		const last = lines.at(-1);
+		if (last?.base === base) last.count += 1;
+		else lines.push({ base, count: 1 });
+	}
+	return lines;
+}
+
+function renderQueueLine(line: QueueDisplayLine): string {
+	if (line.count <= 1) return line.base;
+	const suffix = ` (x${line.count})`;
+	return `${plain(line.base, LINE_MAX_CHARS - suffix.length)}${suffix}`;
 }
 
 function awayText(facts: ReturnBriefFacts): string {

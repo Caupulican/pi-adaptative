@@ -15,9 +15,10 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundToolTaskRecord } from "../background-tool-task-controller.ts";
-import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
+import { captureWorkerReceiptOrigin, isWorkerReceiptAnchorCurrent } from "../delegation/worker-receipt-origin.ts";
 import type { GoalState } from "../goals/goal-state.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../ordinary-work-policy.ts";
 import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
 import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import { truncateWithEllipsis } from "../provider-tool-text.ts";
@@ -38,6 +39,7 @@ const ACTIVE_WORK_DEFAULTS = resolveActiveWorkProactivitySettings();
 
 export interface ActiveInFlightWorker {
 	readonly id: string;
+	readonly attemptId?: string;
 	readonly summary: string;
 	readonly writeScope: readonly string[];
 }
@@ -202,7 +204,7 @@ export function collectInFlightWorkSnapshot(
 		const attempt = record.attemptId ? snapshot?.attempts[record.attemptId] : undefined;
 		const summary = truncateWithEllipsis(record.label ?? attempt?.dispatch.instructions ?? record.laneId, 200);
 		const writeScope = [...(attempt?.dispatch.executionContract?.worker.authority.writePaths ?? [])];
-		workers.push({ id: record.laneId, summary, writeScope });
+		workers.push({ id: record.laneId, attemptId: attempt?.attemptId, summary, writeScope });
 	}
 	const scopedToolTasks = currentSessionId
 		? backgroundToolTasks.filter((task) => task.sessionId === currentSessionId)
@@ -238,6 +240,13 @@ function angleDetailsOf(entry: SessionEntry): Record<string, unknown> | undefine
 	return isPlainRecord(raw) ? raw : undefined;
 }
 
+export const WORKER_INITIATIVE_START = "worker-initiative-start";
+
+function workerStart(entry: SessionEntry) {
+	if (entry.type === "custom" && entry.customType === WORKER_INITIATIVE_START && isPlainRecord(entry.data))
+		return entry.data;
+}
+
 /** Count proactive angle nudges on the active branch (`epochCount`, `priorAngles`) and across the whole session (`sessionCount`). */
 export function countProactiveAngles(
 	entries: readonly SessionEntry[],
@@ -248,10 +257,17 @@ export function countProactiveAngles(
 	let sessionCount = 0;
 	const priorAngles: string[] = [];
 	for (const entry of allSessionEntries ?? entries) {
-		if (angleDetailsOf(entry)) sessionCount += 1;
+		if (
+			angleDetailsOf(entry) ||
+			workerStart(entry) ||
+			(entry.type === "custom_message" &&
+				entry.customType === ORDINARY_WORK_CONTINUATION_TYPE &&
+				ordinaryWorkContinuationRef(entry.details)?.initiative)
+		)
+			sessionCount += 1;
 	}
 	for (const entry of entries) {
-		const details = angleDetailsOf(entry);
+		const details = angleDetailsOf(entry) ?? workerStart(entry);
 		if (!details) continue;
 		if (details.workEpochKey === workEpochKey) {
 			epochCount += 1;
@@ -538,6 +554,28 @@ export class ActiveWorkProactivityController {
 		}
 
 		return { snapshot, maxEpoch, maxSession };
+	}
+
+	/** Charge the shared budget synchronously before returning control to the worker. Never queue a late reservation. */
+	reserveWorkerInitiative(attempt: AttemptRuntimeState): boolean {
+		if (this.scheduler.stopped || this.scheduler.running) return false;
+		const gate = this.evaluateGate();
+		if ("skipReason" in gate) return false;
+		const { attemptId, taskId, dispatch } = attempt;
+		const manager = this.deps.getSessionManager();
+		if (
+			!gate.snapshot.workers.some((worker) => worker.id === taskId && worker.attemptId === attemptId) ||
+			!dispatch.receiptOrigin ||
+			!isWorkerReceiptAnchorCurrent(manager, dispatch.receiptOrigin) ||
+			manager.isPersistenceStateUncertain() ||
+			manager.getEntries().some((entry) => workerStart(entry)?.attemptId === attemptId)
+		)
+			return false;
+		const entryId = manager.appendCustomEntry(WORKER_INITIATIVE_START, {
+			workEpochKey: gate.workEpochKey,
+			attemptId,
+		});
+		return !manager.isPersisted() || manager.isEntryPersisted(entryId);
 	}
 
 	private evaluateGate() {

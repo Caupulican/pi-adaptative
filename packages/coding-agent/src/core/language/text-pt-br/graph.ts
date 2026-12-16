@@ -31,6 +31,8 @@ export const GRAPH = {
 		finished: "turno concluído",
 	},
 	peerFindings: (count: number) => `${count} ${count === 1 ? "achado do peer" : "achados do peer"}`,
+	evidenceGaps: (count: number) => `${count} ${count === 1 ? "evidência pendente" : "evidências pendentes"}`,
+	otherFindings: (count: number) => `${count} ${count === 1 ? "verificação pendente" : "verificações pendentes"}`,
 	unsure: (count: number) => `${count} em dúvida`,
 	noRunYet: "nenhuma execução ainda · o grafo se compõe quando o trabalho começa",
 	idle: {
@@ -72,7 +74,6 @@ export const GRAPH = {
 	stageHistoryLost: "Não foi possível salvar o histórico de etapas; as linhas mostradas são ao vivo.",
 	list: {
 		head: {
-			peerFindings: "ACHADOS DO PEER",
 			plan: "PLANO",
 			you: "VOCÊ",
 			systemOne: "SYSTEM ONE",
@@ -92,10 +93,8 @@ export const GRAPH = {
 			askYou: "ainda não → perguntar a você",
 		},
 		checkCount: (count: number) => `${count} ${count === 1 ? "verificação" : "verificações"}`,
-		peerCount: (count: number) => `${count} do peer`,
 		doubtCount: (count: number) => `${count} ${count === 1 ? "dúvida" : "dúvidas"}`,
 		active: (count: number) => `${count} ${count === 1 ? "ativo" : "ativos"}`,
-		activeTotal: (active: number, total: number) => `${active} ativos · ${total} no total`,
 		evaluations: (count: number) => `${count} ${count === 1 ? "avaliação" : "avaliações"}`,
 		waiting: (since: string) => `? aguardando${since}`,
 		asked: (asked: number, answered: number) => `perguntadas ${asked} · respondidas ${answered}`,
@@ -123,7 +122,6 @@ export const GRAPH = {
 		planTree: (progress: string) => `plano ${progress}`,
 		noTaskYet: "nenhuma tarefa ainda",
 		checks: (done: number, total: number, failing: boolean) => `VERIFICAÇÕES ${done}/${total}${failing ? " ✗" : ""}`,
-		peerFindings: (count: number) => `ACHADOS DO PEER ${count} ativos`,
 		advisoryDoubts: (count: number) => `DÚVIDAS CONSULTIVAS ${count}`,
 		you: "VOCÊ",
 		waitingForAnswer: "aguardando sua resposta",

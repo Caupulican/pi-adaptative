@@ -880,6 +880,34 @@ export function judgeSubmittedReport(input: {
 }
 
 /**
+ * Whether an accepted report may receive the one optional initiative pass: the work is finished and
+ * accepted, the host recorded changed files, the worker named a concrete regression risk, nothing
+ * remains open, and no verifier, routine run or leader bears the report.
+ */
+export function reportOffersInitiativePass(input: {
+	submitted: SubmittedWorkerReport;
+	verdict: WorkerHostVerdict;
+	context: WorkerReportContext;
+	capabilities: WorkerReportCapabilities;
+	changedFiles: readonly string[];
+	role?: string;
+}): boolean {
+	const { submitted, verdict: hostVerdict, context, capabilities, changedFiles, role } = input;
+	return (
+		hostVerdict.verdict === "accepted" &&
+		submitted.status === "completed" &&
+		submitted.blockers.length === 0 &&
+		submitted.report.remaining.length === 0 &&
+		submitted.report.regressions.some((risk) => risk.trim().length > 0) &&
+		changedFiles.length > 0 &&
+		!context.verifier &&
+		role !== "verifier" &&
+		!capabilities.progress &&
+		!capabilities.leaderActions
+	);
+}
+
+/**
  * Unique host receipts cited by resolved checks. Keep identity and outcome until the transcript
  * reader reaches each invocation; aggregate counts would duplicate tests and lose execution order.
  */

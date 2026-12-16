@@ -21,6 +21,7 @@ import {
 } from "../../../core/foreground-terminal-handoff-controller.ts";
 import { harnessNoticeHeadline } from "../../../core/harness-notice.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { PROACTIVE_NOTE_CUSTOM_TYPE, visibleNoteText } from "../../../core/proactivity/proactivity-review.ts";
 import { isRoutineId } from "../../../core/routines/routine-contract.ts";
 import { describeWatchFired, parseWatchFiredLine } from "../../../core/routines/watch-contract.ts";
 import { isPlainRecord } from "../../../core/util/value-guards.ts";
@@ -148,7 +149,10 @@ export class CustomMessageComponent extends Container {
 		if (headline !== undefined) {
 			text = headline;
 		} else if (typeof this.message.content === "string") {
-			text = this.message.content;
+			text =
+				this.message.customType === PROACTIVE_NOTE_CUSTOM_TYPE
+					? visibleNoteText(this.message.content)
+					: this.message.content;
 		} else {
 			text = this.message.content
 				.filter((c): c is TextContent => c.type === "text")

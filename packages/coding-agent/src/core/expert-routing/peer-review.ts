@@ -464,7 +464,7 @@ export class PeerReviewController {
 			if (record.outcome !== "reviewed") throw new Error("Only a reviewed report can be acknowledged.");
 			const verification = this.verification;
 			if (runtime.isSystemOneEnabled() && !verification) throw new Error("System One verification is unavailable.");
-			if (verification) adoptLegacyVerification(verification, reviews, scope);
+			if (verification) adoptLegacyVerification(verification, reviews);
 			// Persist the decision first. No await may switch branches between the decision and its lane closure.
 			this.recordReceipt(runtime, {
 				...record,

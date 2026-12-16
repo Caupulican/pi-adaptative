@@ -829,10 +829,35 @@ judgments, cancellation and evaluator outages cannot clear an open question. The
 this live state when a session reopens; the bounded recent-history display does not expire questions.
 Complete question identities and states are stored separately from the six-line preview, so a large
 evaluation or truncated label cannot hide a question or prevent its matching recheck from resolving it.
-These display facts do not discharge mandatory verification findings, which retain their own proof
-requirements above.
+These display facts do not discharge mandatory verification findings. The workbench separates peer
+findings, evidence gaps and other checks. Use `/verification list` for full details. A repaired checkout
+keeps the same open finding for a replay of the same report. A different report or checkout cannot
+close it. Older findings with ambiguous ownership still need individual review.
+
+Generic advisory questions are dispositioned automatically on a conservative path instead of waiting
+for the root: that includes every per-call `retention_eval_v2` question carrying a unique call id. On
+settlement, a late verdict or trace, and for older persisted history at session recovery, a branch
+change or the next evaluation, the recorder writes one immutable decision per current question
+to the session journal, then removes that question from the unresolved live state. Recovery saves
+outstanding decisions in one transaction. A failed batch stays open for retry. The decision names
+the exact evaluation, question, program and recorded uncertain reading, records `conservative_path`,
+and claims no verification pass, verdict change, new evaluation, tool call or grant; the evaluation
+record and its evidence stay unchanged. No question is cleared before its decision is saved, and a
+failed journal write leaves it unresolved for the next settlement path to retry. Status, health and uncertainty
+lists only read the recorded state and write no decisions. When the decision row limit evicts a generic
+choice before its evaluation expires, only its question key stays with that evaluation to prevent replay.
+That key cannot answer a model-fit question or serve as evidence. Foreign session scopes remain
+unowned and are never dispositioned automatically.
+
+`worker_task_fit:<fingerprint>` questions stay explicitly resolvable: automatic disposition skips
+them and rejects generic dispositions because retry consumes an explicit `evidence_based_decision` with `workerTaskFit` `adequate` or
+`inadequate`, and a generic row on that immutable question key would prevent the reasoning outcome.
+An explicit decision already stored also wins unchanged on replay.
 
 The root inspects `systemone` with `action: "uncertainties"` at turn entry and before delivery.
+Pass `next` unchanged to read the next page. For an oversized question, concatenate its `jsonFragment`
+strings while the offset stays the same. Each continuation checks the entire ordered list. If a question
+changes or closes, restart without `offset` or `id`. Listing never changes the decision journal.
 It gathers evidence within the existing grant. For a worker-task question, it gathers evidence from
 the responsible worker and may steer it to recheck; after reviewing that evidence, the owning session
 may record an advisory disposition for any current question in its own journal. Use

@@ -38,7 +38,7 @@ export interface ProviderRequestRuntimeControllerDeps {
 	parentInputs: ParentInputProjectionSource;
 	getSubmissionEpoch(): number | undefined;
 	admitGoalRequest(reportSignal?: AbortSignal, reportCallId?: string): number | undefined;
-	ordinaryWork?: Pick<OrdinaryWorkController, "enrollCurrentOwner" | "reportingRevision">;
+	ordinaryWork?: Pick<OrdinaryWorkController, "enrollCurrentOwner" | "reportingRevision" | "initiative">;
 	/** Session-wide per-response output cap; see SettingsManager.getMaxOutputTokens. */
 	maxOutputTokens(): number;
 	/**
@@ -177,6 +177,7 @@ export class ProviderRequestRuntimeController {
 		};
 		this.installedResponseMode = (context) => {
 			const continuation = context.requestOpening;
+			if (this.deps.ordinaryWork?.initiative?.answerOnly) return "answer_only";
 			if (continuation?.role === "custom" && continuation.customType === ORDINARY_WORK_CONTINUATION_TYPE) {
 				reportingRevision(continuation, this.deps.ordinaryWork?.enrollCurrentOwner());
 				if (
@@ -317,7 +318,9 @@ export class ProviderRequestRuntimeController {
 			}
 			const previous = (await previousAdmission?.(request, signal)) ?? { action: "send" as const };
 			if (previous.action === "replan") return previous;
-			reportingRevision(request.sourceContext.requestOpening, this.deps.ordinaryWork?.enrollCurrentOwner());
+			const record = this.deps.ordinaryWork?.enrollCurrentOwner();
+			reportingRevision(request.sourceContext.requestOpening, record);
+			this.deps.ordinaryWork?.initiative?.admit(record, request.model);
 			const report = request.sourceContext.committedToolReport;
 			const goalMaxTokens = this.deps.admitGoalRequest(report?.signal, report?.receipt.toolCallId);
 			// Every request carries an output cap: the session-wide per-response cap, narrowed further

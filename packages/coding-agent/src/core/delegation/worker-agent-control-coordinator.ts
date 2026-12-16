@@ -187,10 +187,7 @@ export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOpt
 		agentId: string,
 	): { readonly kind: "retained" | "abandoned"; readonly cause: string } | undefined;
 	warn?(message: string): void;
-	/** Current foreground submission epoch, or undefined when none is held. Read once, at genuine
-	 * mailbox-turn creation (gated on `prepareAgentTurn`'s own `created` signal), to stamp the new
-	 * attempt's owner epoch via `noteAttemptOwnerEpoch` -- mirrors
-	 * `WorkerDelegationControllerDeps.getCurrentSubmissionEpoch`. */
+	/** Read only on mailbox-turn creation, never replay; stamp the new attempt via noteAttemptOwnerEpoch. */
 	getCurrentSubmissionEpoch?(): number | undefined;
 	captureReceiptOrigin?(): WorkerReceiptOrigin;
 	/** The origin of the root's run in progress: a message the root writes now carries its third party's words. */
@@ -1229,7 +1226,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const pendingMessages = mailbox.pending();
 		if (pendingMessages.length > 0) {
 			if (!options.discardPending) {
-				// Name what would be lost; the caller decides with force.
 				const listed = pendingMessages
 					.slice(0, 5)
 					.map((message) => `${message.messageId} (${message.kind}, ${message.content.length} chars)`)
@@ -1239,9 +1235,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 					`Logical worker agent '${target.agentId}' has ${pendingMessages.length} pending control message${pendingMessages.length === 1 ? "" : "s"}: ${listed}${more}. Deliver them (resume or follow_up) or retire with force: true to discard them.`,
 				);
 			}
-			// The owner chose to discard these. Each is recorded first (bounded, attributed, content head) in the
-			// obligation ledger the retention sweep also uses. An unwritable ledger never blocks the owner's
-			// retire: the discard proceeds and the same bounded evidence goes to the warning channel instead.
+			// Explicit discard records a bounded receipt before removal, falling back to the warning channel.
 			mailbox.deadLetterPending("retired_with_force", (discarded) => {
 				try {
 					recordDiscardedObligations({
@@ -1263,8 +1257,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				}
 			});
 		}
-		// Replies other workers sent to this one were just dead-lettered; their sources' open acknowledgements
-		// are settled now, after the mailbox lock scope ended, instead of waiting for a later event.
+		// Settle the senders' acknowledgements outside the mailbox lock.
 		if (pendingMessages.length > 0) this.replyRouting.reconcileWorkerReplyOutboxesBestEffort();
 		const unresolvedReplyCount = mailbox.awaitingReplies().length + mailbox.listReplyAcknowledgements().length;
 		if (unresolvedReplyCount > 0) {
@@ -1272,7 +1265,12 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				`Logical worker agent '${target.agentId}' has ${unresolvedReplyCount} unresolved reply obligation${unresolvedReplyCount === 1 ? "" : "s"}.`,
 			);
 		}
-		const retired = this.options.getLifecycle().retireAgent(target.agentId);
+		// Close the gap between inspecting messages and committing retirement, including automatic eviction.
+		let retired: AgentBindingContract | undefined;
+		mailbox.withQuiescentMailbox(() => {
+			retired = this.options.getLifecycle().retireAgent(target.agentId);
+		});
+		if (!retired) throw new Error(`Logical worker agent '${target.agentId}' has an open mailbox obligation.`);
 		this.options.onAgentRetired?.(target.agentId, false);
 		this.notifyStateChangedBestEffort();
 		return { agent: this.workerAgentView(retired), retired: true, replayed: false };

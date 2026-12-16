@@ -33,7 +33,7 @@ export const PANES = {
 		plan: "Plano de trabalho",
 		orchestration: "Orquestração",
 		checks: "Verificações",
-		peerFindings: "Achados do peer",
+		peerFindings: "Verificação",
 	},
 	hide: "Ocultar",
 	showPlan: "Mostrar plano",

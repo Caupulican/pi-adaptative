@@ -1,6 +1,14 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { FitnessStore } from "../models/fitness-store.ts";
-import { formatModelRef } from "../models/model-identity.ts";
+import {
+	type InitiativeDecision,
+	type InitiativeKey,
+	type InitiativeOpportunity,
+	type InitiativeSample,
+	initiativeScope,
+	unavailableInitiative,
+} from "../models/initiative.ts";
+import { formatModelBinding, formatModelRef } from "../models/model-identity.ts";
 import {
 	type OutcomeLedgerPolicy,
 	OutcomeLedgerStore,
@@ -8,9 +16,15 @@ import {
 	outcomeTaskClass,
 	outcomeToolSurface,
 } from "../models/outcome-ledger-store.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { conversationTurnOrigin, workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
+import {
+	type AttemptRuntimeState,
+	attemptModelBinding,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 import type { LaneFitnessScore } from "../research/model-fitness.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
+import type { RevisionEvidence } from "../system-one/claim-delivery.ts";
 import type { Outcome } from "./worker-outcome-contract.ts";
 
 /** Pseudo-observations a stored fitness score contributes to a new key's prior. */
@@ -75,40 +89,129 @@ export class WorkerOutcomeLearning {
 		);
 	}
 
-	/** Record the outcome's last attempt when the outcome is settled enough to say something about the model. */
+	/** Losing this bounded cache withholds credit; earlier aggregate checks cannot prove the final revision. */
+	private readonly reports = new Map<string, { checked: boolean; corrected: boolean; voluntary: boolean }>();
+
+	report(attemptId: string, revision: RevisionEvidence, voluntary: boolean): void {
+		this.reports.set(attemptId, { checked: revision.verified, corrected: revision.failedCheck, voluntary });
+		if (this.reports.size > 128) this.reports.delete(this.reports.keys().next().value!);
+	}
+
+	decide(attempt: AttemptRuntimeState, opportunity: InitiativeOpportunity): InitiativeDecision {
+		const policy = this.policy();
+		const key = workerInitiativeKey(attempt, this.sessionId);
+		if (!policy || !key)
+			return unavailableInitiative(opportunity === "required" ? opportunity : "disabled", key?.taskClass);
+		return this.ledger().initiative(key, opportunity, policy, this.now());
+	}
+
+	/** Never count an accepted report or full coverage of a failed task as a verified result. */
 	observe(outcome: Outcome, snapshot: TaskRuntimeProjection): void {
 		const policy = this.policy();
-		if (!policy || outcome.scope !== "lane") return;
-		// More host facts are on the way: the settled re-projection is the one that counts.
-		if (outcome.nextAction.kind === "host_check" || outcome.blocker === "verification_pending") return;
-		const counts =
-			outcome.status === "succeeded" || (outcome.status !== "cancelled" && outcome.attribution === "model");
-		if (!counts) return;
+		if (
+			!policy ||
+			outcome.scope !== "lane" ||
+			outcome.nextAction.kind === "host_check" ||
+			outcome.blocker === "verification_pending"
+		)
+			return;
 		const last = outcome.attempts.at(-1);
 		const attempt = last ? snapshot.attempts[last.attemptId] : undefined;
-		const contract = attempt?.dispatch.executionContract?.worker;
-		if (!last || !contract || last.modelRef === "unknown") return;
+		if (!last || !attempt || attempt.taskId !== outcome.taskId || last.modelRef === "unknown") return;
+		const key = workerInitiativeKey(attempt, this.sessionId);
+		if (!key || key.modelRef !== last.modelRef) return;
+		const origin = conversationTurnOrigin(snapshot, attempt);
+		if (origin?.thirdParty) return;
+		const report = this.reports.get(last.attemptId);
+		const result = workerLearningResult(outcome, report);
+		if (!result) return;
 		const required = outcome.coverage.required.length;
+		const covered = outcome.coverage.covered.length;
 		const coverage =
-			outcome.status === "succeeded"
+			result === "verified"
 				? 1
-				: outcome.blocker === "evidence_contradicts_claim" || required === 0
-					? 0
-					: outcome.coverage.covered.length / required;
-		const write = contract.authority.writePaths.length > 0 && contract.profile.readOnly !== true;
+				: outcome.blocker === "requirement_uncovered" && covered < required
+					? covered / required
+					: 0;
 		const fitness = FitnessStore.forAgentDir(this.agentDir).createReportLookup();
 		this.ledger().observe(
 			{
-				modelRef: last.modelRef,
-				taskClass: outcomeTaskClass(contract.profile.role, write, required),
-				toolSurface: outcomeToolSurface(contract.authority.capabilities),
+				...key,
 				attemptId: last.attemptId,
 				sessionId: this.sessionId,
 				coverage,
+				// Legacy unlabelled attempts can still inform model ranking, but never earn optional work.
+				...(origin?.k === "owner-typed"
+					? {
+							initiative: {
+								scope: key.scope,
+								at: Date.parse(last.endedAt ?? last.startedAt),
+								result,
+								voluntary: report?.voluntary === true,
+							},
+						}
+					: {}),
 				prior: this.prior(fitness(last.modelRef)?.worker),
 			},
 			policy,
 			this.now(),
 		);
 	}
+}
+
+export function workerLearningResult(
+	outcome: Outcome,
+	report?: { readonly checked: boolean; readonly corrected: boolean },
+): InitiativeSample["result"] | undefined {
+	if (outcome.status === "cancelled") return;
+	if (outcome.status !== "succeeded")
+		return outcome.attribution !== "model"
+			? undefined
+			: outcome.blocker === "evidence_contradicts_claim" || outcome.blocker === "verification_failed"
+				? "corrected"
+				: "failed";
+	if (outcome.assurance === "unverified" || outcome.coverage.uncovered.length || outcome.nextAction.kind !== "accept")
+		return;
+	if (report?.corrected) return "corrected";
+	const { required, covered } = outcome.coverage;
+	const checked =
+		required.length > 0 &&
+		required.every((id) => covered.some((row) => row.id === id && row.by === "requirement_check"));
+	if (
+		outcome.assurance === "independently_verified" ||
+		checked ||
+		(outcome.assurance === "host_verified" && report?.checked)
+	)
+		return "verified";
+}
+
+/** A numbered worker belongs to its session, not to every new worker with the same number. */
+export function workerInitiativeKey(attempt: AttemptRuntimeState, sessionId: string): InitiativeKey | undefined {
+	const contract = attempt.dispatch.executionContract?.worker;
+	const binding = attemptModelBinding(attempt);
+	if (!contract || !binding) return;
+	const { authority, profile } = contract;
+	const write = authority.writePaths.length > 0 && !profile.readOnly;
+	const actor = workerIdForAttempt(attempt);
+	return {
+		modelRef: formatModelBinding(binding),
+		taskClass: outcomeTaskClass(profile.role, write, attempt.dispatch.requirementIds?.length ?? 0),
+		toolSurface: outcomeToolSurface(authority.capabilities),
+		scope: initiativeScope([
+			sessionId,
+			actor ?? attempt.attemptId,
+			profile.profileId,
+			contract.soul,
+			contract.botSoul,
+			binding.thinkingLevel,
+			authority.cwd,
+			...[
+				authority.toolNames,
+				authority.capabilities,
+				authority.readPaths,
+				authority.writePaths,
+				authority.deniedPaths,
+			].map((paths) => [...paths].sort()),
+		]),
+	};
 }

@@ -27,6 +27,7 @@ import {
 	type WorkerMemoryBroker,
 	type WorkerMemoryReadOptions,
 } from "../memory/worker-memory-tools.ts";
+import { InitiativeEdits } from "../models/initiative-proof.ts";
 import {
 	CapabilityGateway,
 	type GatewayInitialUsage,
@@ -161,6 +162,7 @@ export function isLaneProcessTool(name: string): boolean {
 }
 
 export interface LaneToolSurface {
+	readonly initiativeEdits?: InitiativeEdits;
 	/** Fresh tools owned by this lane only; no foreground tool instances or extension state leak in. */
 	tools: AgentTool[];
 	/** Install this attempt’s trusted task controls for the direct surface and nested calls. */
@@ -191,6 +193,8 @@ export interface LaneToolSurface {
 	): Promise<BeforeToolCallResult | undefined>;
 	/** What the lane's grant fixed about its commands and pages, for what the host keeps doing for it after it ends. */
 	shellFacts: LaneShellFacts;
+	/** A carrier can return while an aborted child is still unwinding. Waiters do not cancel this drain. */
+	pendingInvocations(): Promise<void> | undefined;
 	/** Retained fatal admission failures must be checked before accepting a lane result. */
 	assertHealthy(): void;
 	/** Register the owner of execution-admitted mutation and tool-selection attribution. */
@@ -337,6 +341,7 @@ function createLaneTools(
 	cwd: string,
 	names: readonly string[],
 	fileMutationIntents: FileMutationIntentController,
+	initiativeEdits: InitiativeEdits,
 	mutationScope: string,
 	toolUsage: LaneToolUsage,
 	privatePathBoundary?: CredentialExposureBoundary,
@@ -393,7 +398,15 @@ function createLaneTools(
 			? [[LOOKUP_TOOL_NAME, () => wrapToolDefinition(createLookupToolDefinition(nestedHost, names))] as const]
 			: []),
 		["write", () => createWriteTool(cwd, { intentController: fileMutationIntents })],
-		["edit", () => createEditTool(cwd, { ...shared.edit, intentController: fileMutationIntents })],
+		[
+			"edit",
+			() =>
+				createEditTool(cwd, {
+					...shared.edit,
+					intentController: fileMutationIntents,
+					initiativeEdits: () => initiativeEdits,
+				}),
+		],
 		...(nestedHost && getNestedTools
 			? ([
 					["search", () => createCodeModeSearchTool(getNestedTools)],
@@ -774,7 +787,25 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				};
 
 	const credentialGuardedTools = new Set<string>();
-	const pendingGrantCharges = new Map<string, { readonly charge: () => void; readonly toolName: string }>();
+	// Hold the identity from admission through the last observer, even when the body has no usage receipt.
+	type Invocation = { toolName: string; charge?: () => void; executing?: boolean };
+	const invocations = new Map<string, Invocation>();
+	let drain: PromiseWithResolvers<void> | undefined;
+	const release = (id: string, invocation: Invocation) => {
+		if (invocations.get(id) !== invocation) return;
+		invocations.delete(id);
+		if (!invocations.size) {
+			drain?.resolve();
+			drain = undefined;
+		}
+	};
+	const reserve = (id: string, toolName: string): Invocation => {
+		toolUsage.assertAvailable(id);
+		if (invocations.has(id)) throw new Error("Lane tool invocation identity is already active.");
+		const invocation = { toolName };
+		invocations.set(id, invocation);
+		return invocation;
+	};
 	const admission = new LaneToolAdmission({
 		cwd: options.cwd,
 		allowedTools: allowedToolSet,
@@ -798,7 +829,10 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		credentialBoundary: laneBoundary,
 		deferGrantCharge: (toolName, toolCallId, charge) => {
 			if (!credentialGuardedTools.has(toolName)) return false;
-			pendingGrantCharges.set(toolCallId, { charge, toolName });
+			const invocation = invocations.get(toolCallId);
+			if (!invocation || invocation.toolName !== toolName || invocation.charge)
+				throw new Error("Lane grant charge does not match its invocation.");
+			invocation.charge = charge;
 			return true;
 		},
 		assertOpen: () => toolUsage.assertOpen(),
@@ -853,7 +887,23 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	let catalog: readonly AgentTool[] = [];
 	const getNestedTools = () => catalog;
 	const executionObservers = new Set<LaneToolExecutionObserver>();
-	const activeParentToolNames = new Map<string, string>();
+	const endObservers = (
+		observers: readonly LaneToolExecutionObserver[],
+		id: string,
+		result: Parameters<LaneToolExecutionObserver["end"]>[1],
+		addNote?: (text: string) => void,
+	) => {
+		const errors: unknown[] = [];
+		for (const observer of observers) {
+			try {
+				observer.end(id, result, addNote);
+			} catch (error) {
+				errors.push(error);
+			}
+		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length) throw new AggregateError(errors, "Lane tool observers failed to settle.");
+	};
 	const nestedHost: NestedCallHost = {
 		resolveTool: (name) => laneToolsByName.get(name),
 		admit: async (parentToolCallId, call, signal) => {
@@ -862,16 +912,21 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			}
 			// Code Mode scripts parse nested tool strings in-VM; the outer `execute` boundary fences the
 			// combined return value once so inner outputs are neither broken nor double-escaped.
-			const skipUntrustedFence = activeParentToolNames.get(parentToolCallId) === CODEMODE_EXECUTE_TOOL_NAME;
+			const parent = invocations.get(parentToolCallId);
+			if (!parent?.executing) return { kind: "refused", reason: "The parent tool is no longer running." };
+			const skipUntrustedFence = parent.toolName === CODEMODE_EXECUTE_TOOL_NAME;
 			const args = getPathAliasTable ? expandParams(getPathAliasTable(), call.args, true) : call.args;
 			// The same checks a standalone call faces (grant, budget, edge, path), with no attribution of the sub-call of its own.
 			const hostTool = attemptTools?.has(call.toolName);
 			const assertReady = () => {
 				signal?.throwIfAborted();
 				toolUsage.assertOpen();
+				if (!parent.executing || invocations.get(parentToolCallId) !== parent)
+					throw new Error("The parent tool is no longer running.");
 				if (hostTool) admission.assertHealthy();
 				else admission.assertAdmittedHealthy();
 			};
+			const invocation = reserve(call.id, call.toolName);
 			let refused: BeforeToolCallResult | undefined;
 			try {
 				if (!hostTool) {
@@ -887,7 +942,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				}
 				assertReady();
 				if (refused?.block) {
-					pendingGrantCharges.delete(call.id);
+					release(call.id, invocation);
 					return {
 						kind: "refused",
 						reason: refused.reason ?? "refused by this lane's tool policy",
@@ -895,23 +950,33 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					};
 				}
 			} catch (error) {
-				pendingGrantCharges.delete(call.id);
+				release(call.id, invocation);
 				throw error;
 			}
 			const observers: LaneToolExecutionObserver[] = [];
+			let started = false;
 			const settle = (result?: Awaited<ReturnType<AgentTool["execute"]>>): string[] => {
 				const notes: string[] = [];
-				for (const observer of observers.splice(0).reverse()) {
-					observer.end(call.id, result, (text) => notes.push(text));
+				if (invocations.get(call.id) !== invocation) return notes;
+				try {
+					endObservers(observers.reverse(), call.id, result, (text) => notes.push(text));
+				} finally {
+					try {
+						if (started) toolUsage.settle(call.id, result?.usage);
+					} finally {
+						release(call.id, invocation);
+					}
 				}
-				pendingGrantCharges.delete(call.id);
-				toolUsage.settle(call.id, result?.usage);
 				return notes;
 			};
 			return {
 				kind: "admitted",
 				start() {
 					assertReady();
+					if (started || invocations.get(call.id) !== invocation)
+						throw new Error("Nested admission is no longer available.");
+					toolUsage.assertAvailable(call.id);
+					started = true;
 					for (const observer of executionObservers) {
 						observers.push(observer);
 						observer.start(call.id, call.toolName, args, parentToolCallId);
@@ -929,17 +994,20 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				abandon() {
 					settle();
 				},
-				// A lane's admission claims nothing a start would spend.
-				consume() {},
+				consume() {
+					settle();
+				},
 			};
 		},
 	};
+	const initiativeEdits = new InitiativeEdits();
 	let rawTools: AgentTool[];
 	try {
 		rawTools = createLaneTools(
 			options.cwd,
 			allowedTools,
 			fileMutationIntents,
+			initiativeEdits,
 			mutationScope,
 			toolUsage,
 			laneBoundary,
@@ -956,10 +1024,11 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			options.readOnly === true && !writeCapable,
 			(toolName) => credentialGuardedTools.add(toolName),
 			(toolCallId, args, signal) => {
-				const pending = pendingGrantCharges.get(toolCallId);
-				if (!pending) return;
-				pendingGrantCharges.delete(toolCallId);
-				admission.chargeOrDeny(pending.charge, pending.toolName, args, signal);
+				const invocation = invocations.get(toolCallId);
+				if (!invocation?.charge) return;
+				const { charge, toolName } = invocation;
+				delete invocation.charge;
+				admission.chargeOrDeny(charge, toolName, args, signal);
 			},
 		);
 	} catch (error) {
@@ -986,8 +1055,8 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
 			...executor,
 			execute: async (toolCallId, args, signal, onUpdate) => {
+				const invocation = reserve(toolCallId, tool.name);
 				try {
-					toolUsage.assertOpen();
 					const refused = await admission.admit(
 						{ toolCallId, toolName: tool.name, args, executionContext, pathAuthority },
 						signal,
@@ -1003,7 +1072,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 							const observers = [...executionObservers];
 							let started = 0;
 							let result: Awaited<ReturnType<typeof executor.execute>> | undefined;
-							activeParentToolNames.set(toolCallId, tool.name);
+							invocation.executing = true;
 							try {
 								for (const observer of observers) {
 									started++;
@@ -1018,14 +1087,14 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 								if (receipt) result = { content: [], details: receipt, isError: true };
 								throw error;
 							} finally {
-								activeParentToolNames.delete(toolCallId);
-								for (let index = 0; index < started; index++) observers[index]!.end(toolCallId, result);
+								invocation.executing = false;
+								endObservers(observers.slice(0, started), toolCallId, result);
 							}
 						},
 						UNMETERED_LOCAL_TOOLS.has(tool.name),
 					);
 				} finally {
-					pendingGrantCharges.delete(toolCallId);
+					release(toolCallId, invocation);
 				}
 			},
 		})),
@@ -1083,6 +1152,12 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		withheld,
 		...(offline ? { network: "offline" as const } : networkGranted ? { network: "granted" as const } : {}),
 		toolUsage,
+		initiativeEdits,
+		pendingInvocations() {
+			if (!invocations.size) return;
+			drain ??= Promise.withResolvers<void>();
+			return drain.promise;
+		},
 		assertHealthy: () => admission.assertHealthy(),
 		onToolAdmitted: (observer) => admission.subscribe(observer),
 		onToolExecution: (observer) => {

@@ -476,6 +476,34 @@ function receiptOutboxHeld(state: TaskRuntimeProjection, attempt: AttemptRuntime
 	);
 }
 
+/** A worker may go cold only when no turn still owes delivery, approval, a plan, a host event or a receipt. */
+export function agentsWithRetainedWork(state: TaskRuntimeProjection): ReadonlySet<string> {
+	const facts = holdFacts(state);
+	const held = new Set<string>();
+	for (const attempt of Object.values(state.attempts)) {
+		const id = nativeAgentIdForAttempt(attempt);
+		if (!id || held.has(id)) continue;
+		const { taskId, attemptId } = attempt;
+		if (
+			!terminalAttemptStatus(attempt.status) ||
+			modelTransferIsPending(attempt.modelTransfer) ||
+			!state.tasks[taskId] ||
+			!terminalTaskStatus(state.tasks[taskId].task.status) ||
+			facts.pendingNoticeAttempts.has(attemptId) ||
+			facts.pendingApprovalTasks.has(taskId) ||
+			facts.pendingApprovalAttempts.has(attemptId) ||
+			facts.custodyTasks.has(taskId) ||
+			facts.custodyAttempts.has(attemptId) ||
+			facts.openPlanTasks.has(taskId) ||
+			treeLive(state, facts, attempt) ||
+			taskAwaitsVerification(state, taskId) ||
+			receiptOutboxHeld(state, attempt)
+		)
+			held.add(id);
+	}
+	return held;
+}
+
 function treeLive(state: TaskRuntimeProjection, facts: HoldFacts, attempt: AttemptRuntimeState): boolean {
 	const root = attempt.agentId === undefined ? undefined : state.agents[attempt.agentId]?.rootAgentId;
 	return root !== undefined && facts.liveTreeRoots.has(root);
