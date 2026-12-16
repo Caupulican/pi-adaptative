@@ -272,7 +272,15 @@ export function interruptedWorkerMutationFields(
 	findings: readonly WorkerHostFinding[],
 ): Pick<WorkerClaim, "changedFiles" | "hostFindings" | "blockers" | "parentReviewRequired"> {
 	const { values: paths, overflowed } = collectBoundedWorkerClaimChangedFiles([...changedFiles]);
-	const hostFindings = boundHostFindings(overflowed ? [...findings, uncertainWorkerMutationFinding()] : findings);
+	const uncertainty = uncertainWorkerMutationFinding();
+	const isUncertainty = (finding: WorkerHostFinding): boolean =>
+		finding.code === uncertainty.code && finding.text === uncertainty.text;
+	// Keep the host's unknown mutation fact ahead of overlap details, with one copy even after replay.
+	const hostFindings = boundHostFindings(
+		overflowed || findings.some(isUncertainty)
+			? [uncertainty, ...findings.filter((finding) => !isUncertainty(finding))]
+			: findings,
+	);
 	return {
 		changedFiles: paths,
 		...(hostFindings.length > 0 ? { hostFindings, blockers: hostFindings.map(hostFindingBlockerLine) } : {}),

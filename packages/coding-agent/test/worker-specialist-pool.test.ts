@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { WorkerClaim } from "../src/core/autonomy/contracts.ts";
 import { BackgroundLaneController } from "../src/core/background-lane-controller.ts";
+import { failedWorkerClaim } from "../src/core/delegation/worker-failure-settlement.ts";
 import {
 	onSpecialistSettlement,
 	SpecialistSettlement,
@@ -13,6 +14,7 @@ import {
 } from "../src/core/delegation/worker-specialization-match.ts";
 import type { OrchestrationEvent, WorkerExecutionContract } from "../src/core/orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
+import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
 import { workerTerminalNotificationId } from "../src/core/orchestration/worker-terminal-notification.ts";
 
 const contract = {
@@ -354,4 +356,249 @@ it("does not pin on failed or superseded earlier attempts, while an earlier pend
 	expect(failed.warn).not.toHaveBeenCalled();
 	expect(superseded.warn).not.toHaveBeenCalled();
 	expect(pending.warn).not.toHaveBeenCalled();
+});
+
+function abandonFirst(f: ReturnType<typeof fixture>, status: "cancelled" | "failed" = "cancelled") {
+	const first = f.rows[0]!;
+	first.task.task.status = status;
+	first.attempt.status = first.claim.status = status;
+	Object.assign(first.attempt, { result: undefined });
+	Object.assign(first.claim, { changedFiles: [] });
+	Object.assign(first.task, {
+		outcome: {
+			v: 1,
+			attempts: [{ attemptId: first.attempt.attemptId }],
+			nextAction: { kind: "abandon", reason: "cancelled" },
+		},
+	});
+	return first;
+}
+
+it("retires an abandoned failed or cancelled specialist without consuming the successful warm pool", () => {
+	for (const status of ["cancelled", "failed"] as const) {
+		const f = fixture(1);
+		abandonFirst(f, status);
+		trimSpecialists(f.pool);
+		expect(f.retired).toEqual(["worker-1"]);
+		expect(f.warn).not.toHaveBeenCalled();
+	}
+	const f = fixture(4);
+	abandonFirst(f);
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual(["worker-1"]);
+	expect(f.choose()).toEqual({ outcome: "reuse", agentId: "worker-4" });
+});
+
+it("retains reviewed abandoned workers until usage and notification delivery finish", () => {
+	const f = fixture(1);
+	const first = abandonFirst(f);
+	const claim = failedWorkerClaim(
+		first.attempt.taskId,
+		first.attempt.attemptId,
+		new Error("stopped"),
+		["src/changed.ts"],
+		[{ code: "mutation_uncertain", text: "Unconfirmed write." }],
+	);
+	claim.status = "cancelled";
+	f.pool.claim = () => claim;
+	Object.assign(first.attempt, { usageReceipts: { receipt: {} } });
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	claim.parentReviewedAt = "2026-01-01T12:00:00Z";
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	Object.assign(first.attempt, { usageReceipts: {} });
+	first.notice.status = "pending";
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	first.notice.status = "delivered";
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual(["worker-1"]);
+	expect(claim.hostFindings).toHaveLength(1);
+	expect(claim.blockers).toHaveLength(1);
+});
+
+it("requires a matching final abandonment and rechecks failed workers after reassignment", () => {
+	const f = fixture(1);
+	const first = abandonFirst(f);
+	const outcome = (
+		first.task as unknown as { outcome: { attempts: { attemptId: string }[]; nextAction: { kind: string } } }
+	).outcome;
+	outcome.nextAction.kind = "retry_after";
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	outcome.nextAction.kind = "abandon";
+	outcome.attempts[0]!.attemptId = "previous";
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	outcome.attempts[0]!.attemptId = first.attempt.attemptId;
+	const retire = f.pool.retire;
+	f.pool.retire = (agent, check) => {
+		Object.assign(first.agent, { activeAttemptId: "next-turn" });
+		retire(agent, check);
+	};
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+});
+
+it("requires final abandonment before a reviewed earlier failed mutation releases its binding", () => {
+	const f = fixture();
+	const { earlierClaim, earlierAttempt } = addEarlierAttempt(f, {
+		attemptStatus: "failed",
+		taskStatus: "failed",
+		parentReviewRequired: true,
+		noticeStatus: "delivered",
+	});
+	const claim = failedWorkerClaim(
+		earlierAttempt.taskId,
+		earlierAttempt.attemptId,
+		new Error("stopped"),
+		["src/changed.ts"],
+		[{ code: "mutation_uncertain", text: "Unconfirmed write." }],
+	);
+	Object.assign(earlierClaim, claim, { parentReviewedAt: "2026-01-01T12:00:00Z" });
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	Object.assign(f.snapshot.tasks[earlierAttempt.taskId]!, {
+		outcome: {
+			v: 1,
+			attempts: [{ attemptId: earlierAttempt.attemptId }],
+			nextAction: { kind: "abandon", reason: "stopped" },
+		},
+	});
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual(["worker-1"]);
+	expect((earlierClaim as unknown as WorkerClaim).hostFindings).toEqual(claim.hostFindings);
+});
+
+it("retires a no-claim cancellation only with durable evidence it never entered execution", () => {
+	const f = fixture(1);
+	const first = abandonFirst(f);
+	Object.assign(first.attempt, { reasonCode: "user_cancelled", checkpointIds: [] });
+	f.pool.claim = () => undefined;
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual(["worker-1"]);
+});
+
+it("keeps no-claim cancellations with admitted execution, unknown outcomes or progress", () => {
+	for (const evidence of [
+		{ lease: { leaseId: "held-provider" } },
+		{ executionStartedAt: "2026-01-01T12:00:00Z" },
+		{ checkpointIds: ["progress"] },
+		{ usageAccounting: { total: {}, generations: {} } },
+		{ reasonCode: "worker_delegation_error" },
+		{ reasonCode: "worker_action_outcome_unknown" },
+		{ reasonCode: undefined },
+	]) {
+		const f = fixture(1);
+		const first = abandonFirst(f);
+		Object.assign(first.attempt, { reasonCode: "user_cancelled", checkpointIds: [], ...evidence });
+		f.pool.claim = () => undefined;
+		trimSpecialists(f.pool);
+		expect(f.retired, JSON.stringify(evidence)).toEqual([]);
+		expect(f.warn).not.toHaveBeenCalled();
+	}
+});
+
+it("requires reconciliation of actual failed-worker mutation findings before retirement", () => {
+	const f = fixture(1);
+	const first = abandonFirst(f, "failed");
+	const claim = failedWorkerClaim(
+		first.attempt.taskId,
+		first.attempt.attemptId,
+		new Error("execution stopped"),
+		["src/changed.ts"],
+		[{ code: "mutation_uncertain", text: "The final write state is unknown." }],
+	);
+	f.pool.claim = () => claim;
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual([]);
+	claim.parentReviewedAt = "2026-01-01T12:00:00Z";
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual(["worker-1"]);
+	expect(claim.hostFindings).toHaveLength(1);
+	expect(claim.blockers).toHaveLength(1);
+	expect(claim.status).toBe("failed");
+});
+
+it("retires exact unleased capacity refusals without claims", () => {
+	for (const reasonCode of [
+		"worker_dispatch_queue_full",
+		"write_reservation_unavailable",
+		"worker_checkpoint_capacity_exhausted",
+	]) {
+		const f = fixture(1);
+		const first = abandonFirst(f);
+		Object.assign(first.attempt, { reasonCode, checkpointIds: [] });
+		Object.assign(first.task, {
+			outcome: {
+				v: 1,
+				status: "cancelled",
+				blocker: "capacity_unavailable",
+				attempts: [{ attemptId: first.attempt.attemptId }],
+				nextAction: { kind: "abandon", reason: "cancelled" },
+			},
+		});
+		f.pool.claim = () => undefined;
+		trimSpecialists(f.pool);
+		expect(f.retired, reasonCode).toEqual(["worker-1"]);
+	}
+});
+
+it("does not require an unavailable review for a real clean cancelled result", () => {
+	const f = fixture(1);
+	const first = abandonFirst(f);
+	const claim: WorkerClaim = {
+		requestId: first.attempt.taskId,
+		terminalAttemptId: first.attempt.attemptId,
+		status: "cancelled",
+		summary: "Cancelled before work",
+		changedFiles: [],
+		parentReviewRequired: false,
+	};
+	const result = createWorkerResultContract({
+		handle: {
+			objectiveId: "objective",
+			taskId: first.attempt.taskId,
+			attemptId: first.attempt.attemptId,
+			leaseId: "cancelled-lease",
+			fencingToken: 1,
+			expiresAt: "2026-01-01T12:00:00Z",
+		},
+		claim,
+		accepted: false,
+		cwd: "/repo",
+		wallClockMs: 0,
+		toolCalls: 0,
+	});
+	expect(result.nextAction).toBe("parent_review");
+	Object.assign(first.attempt, { result });
+	f.pool.claim = () => claim;
+	trimSpecialists(f.pool);
+	expect(f.retired).toEqual(["worker-1"]);
+});
+
+it("preserves accounting and independent follow-up holds after reviewing abandoned mutations", () => {
+	for (const hold of [
+		{ blockers: ["worker_usage_unconfirmed"] },
+		{ pending: ["verification"] },
+		{ inconclusive: ["The result still needs verification"] },
+		{ ownerFollowUp: "follow-up.md" },
+		{ verification: { verdict: "inconclusive" } },
+		{ hostFindings: [{ code: "overlap", text: "Another worker owns this write." }] },
+	]) {
+		const f = fixture(1);
+		const first = abandonFirst(f, "failed");
+		const claim = failedWorkerClaim(
+			first.attempt.taskId,
+			first.attempt.attemptId,
+			new Error("stopped"),
+			["src/changed.ts"],
+			[{ code: "mutation_uncertain", text: "Unconfirmed write." }],
+		);
+		Object.assign(claim, { parentReviewedAt: "2026-01-01T12:00:00Z" }, hold);
+		f.pool.claim = () => claim;
+		trimSpecialists(f.pool);
+		expect(f.retired, JSON.stringify(hold)).toEqual([]);
+	}
 });

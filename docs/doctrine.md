@@ -345,6 +345,18 @@ with no idle checkpoint, so the tool is in the worker forbidden set rather than 
 Its projected schema has a separate 140-token allowance (aggregate 5,953 = 5,813 + 140 self_compact).
 Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts (only: gateToolCall refuses note siblings and, at forced, other tools); packages/coding-agent/src/core/worker-tool-ceiling.ts (isWorkerProcessToolAllowed denies self_compact)
 
+**Automatic compaction learns from repeated output limits within a live session.** Two length
+stops on the same automatic route, each recovered by a session-model summary, select the working
+retry settings first for comparable histories. Smaller histories can try the cheaper model again.
+Explicit selections, extension summaries and deterministic fallbacks cannot teach this shortcut.
+Enforced by: packages/coding-agent/src/core/compaction/compaction-route-memory.ts, packages/coding-agent/test/deterministic-compaction.test.ts
+
+**Opening an empty chat alone does not authorize model backfill.** Local history maintenance
+continues. Current conversation activity, new imports, turn preparation, summary retries and
+required projection rebuilds can activate the budgeted queue. Replaying already stored messages
+from an unrelated prior conversation leaves it idle. Unresolved charges keep their accounting holds.
+Enforced by: packages/coding-agent/src/core/memory/continuous-chat-runtime.ts, packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts
+
 ## Tool surfaces
 
 **A slip the harness can absorb normalizes; only real ambiguity refuses, and the refusal names the
@@ -944,6 +956,27 @@ Enforced by: prose only
 
 ## Workers
 
+**A worker can report progress without exhausting the shared checkpoint store.** A rotation
+records the new checkpoint and releases superseded summaries in one lease-checked ledger event.
+Keep each attempt's latest progress and latest cumulative usage, active resume references and
+every artifact or evidence checkpoint. Replay of older events preserves their original dependency
+lists. Reserve space for active workers and refuse additional work when pinned records fill it.
+A failed progress write cannot be a prerequisite for reporting failure. Keep observed changes,
+uncertainty and late usage receipts. A stale lease cannot cancel another execution.
+Enforced by: packages/coding-agent/test/worker-checkpoint-retention.test.ts, packages/coding-agent/test/worker-failure-settlement.test.ts
+
+**Review counts describe deliveries since the owner's last message.** Exclude only empty,
+unambiguously abandoned preflight or capacity cancellations. Keep the original sheet for inspection.
+Preserve results with evidence, unresolved edits or a review decision. Expanded handoffs use readable
+agent labels while the model retains the underlying mailbox and turn references.
+Enforced by: packages/coding-agent/test/proof-sheet.test.ts, packages/coding-agent/test/session-prompt-tui.test.ts
+
+**A new peer finding must cite the submitted artifact or evidence verbatim.** Every excerpt
+must match independently. The objective alone cannot ground a finding. Disclose discarded
+findings and keep an evidence gap when none survive. Resume interrupted older exchanges under
+their recorded policy. Equivalent new requests reuse one decision regardless of property order.
+Enforced by: packages/coding-agent/test/peer-review.test.ts
+
 **The live view is not the audit log.** The workbench counts open peer findings, missing evidence and
 other checks separately. Use `/verification list` for those details and `/verify list` for retained
 failed checks. Completing a goal does not clear a failed check. A reviewed worker mutation is not
@@ -1046,8 +1079,11 @@ The tool must not preempt that decision or silently discard options. Compatible 
 are reused automatically; independent parallel identities require an explicit justification.
 Among equivalent native workers in the same session, prefer the most recent eligible worker and
 break ties by ID. Do not silently choose between distinct worktrees or shared project contexts.
-Keep three eligible plain workers warm. Retire surplus workers only after physical release, accepted
-completion, delivery and required review. Recheck the current attempt, obligations, ownership and
+Keep three eligible plain workers warm. After physical release and delivery, retire surplus
+workers with accepted results or safely abandoned work. Keep workers with unresolved findings,
+changed files awaiting review or uncertain execution without a terminal claim. Explicit parent review
+of an abandoned attempt releases its mutation uncertainty hold while keeping the failed result,
+the finding and its blocker. Independent accounting and verification holds still apply. Recheck the current attempt, obligations, ownership and
 mailbox before retiring. Retiring a worker does not discard its transcript or mark owner notices read.
 The compact roster shows current work; the inspector retains routing and task details.
 One tool-call replay key identifies the same admitted task across branch-leaf changes.
@@ -1837,8 +1873,13 @@ Enforced by: prose only
 Startup preserves the active `repo-tiers.json` in the agent root. Archived copies stay inactive because the owner may have revoked those permissions.
 Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/migration-layout.test.ts
 
-**Local test execution is gated on explicit current-turn owner demand.** Root sessions and workers block local test-runner invocations (`vitest`, `jest`, `pytest`, `cargo test`, `npm test`, harness journey/regression runners, `node --test`) in `ToolGateController` unless the current owner prompt explicitly requests test execution, while build and static checks remain unrestricted.
-Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; packages/coding-agent/src/core/tool-gate-controller.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts
+**Local test execution requires an explicit owner request for the current task.** Only delivered
+owner instructions can grant permission. Same-task steering preserves the requested scope. A
+revocation blocks execution even while queued. Branch lineage, working directory, task identity
+and worker origin constrain reuse. Replayed history cannot grant permission after a restart.
+Check final commands before launch, including Windows test executables and compound shell commands.
+Cargo test compilation with `--no-run` before the argument separator remains a build.
+Enforced by: packages/coding-agent/src/core/autonomy/local-test-permission.ts, packages/coding-agent/src/core/autonomy/test-execution-guard.ts, packages/coding-agent/test/repo-tier-and-test-guard.test.ts, packages/coding-agent/test/lane-tool-admission.test.ts, packages/coding-agent/test/worker-execution-boundary.test.ts
 
 **The first input can arrive while tool checks are pending.** Completion starts with installed tools.
 Closing the terminal cancels its probes and prevents a late result from changing the editor.
@@ -1961,6 +2002,7 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-16 | Bound worker progress, protect failure evidence, scope test permission to delivered tasks and clarify review, compaction and history recovery. |
 | 2026-12-15 | Pin earned initiative, worker reuse and retirement, focused rosters, idle review priorities and durable advisory settlement. |
 | 2026-12-15 | Made goal instructions turn-scoped, reconciled timeout recovery with live work, and pinned delivery retry and interrupted queue ownership. Defined owner-authorized clocks, local daily windows and the last point a queued check can expire. |
 | 2026-12-05 | Kept already-accepted frozen packed bytes compacted across context-store retention epoch bumps while refreshing `retrievalAvailable` from current store availability. |

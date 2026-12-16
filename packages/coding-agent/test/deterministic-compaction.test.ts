@@ -1,5 +1,6 @@
 import type { Model } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { CompactionRouteMemory } from "../src/core/compaction/compaction-route-memory.ts";
 import { prepareBranchEntries } from "../src/kernel/compaction/branch-summarization.ts";
 import {
 	type CompactionPreparation,
@@ -184,6 +185,169 @@ function authRetryLoop(resolveModelAndAuth: CompactionLoopDeps["resolveModelAndA
 		signal,
 	} satisfies CompactionLoopDeps;
 }
+
+function automaticRoute() {
+	let sessionId: string | undefined = "session-a";
+	const memory = new CompactionRouteMemory(() => sessionId);
+	const auxiliary = { ...model, id: "cheap" };
+	const loop = authRetryLoop(async (tier) => ({ model: tier === "cheap" ? auxiliary : model, modelTier: tier }));
+	const run = (overrides: Partial<CompactionLoopDeps> = {}, automatic = true) =>
+		memory.run(auxiliary, model, automatic, { ...loop, ...overrides });
+	const recover = async () => {
+		loop.summarizeAndVerify.mockRejectedValueOnce(new Error("summary-length-stop"));
+		expect(await run()).toMatchObject({ kind: "success", cycles: 2 });
+		expect(loop.resolveModelAndAuth.mock.calls.slice(-2)).toEqual([["cheap"], ["session"]]);
+	};
+	return {
+		memory,
+		auxiliary,
+		loop,
+		run,
+		recover,
+		changeSession: (id?: string) => {
+			sessionId = id;
+		},
+	};
+}
+
+it("skips the repeatedly length-limited automatic route only for comparable histories", async () => {
+	const { memory, auxiliary, recover, run, loop } = automaticRoute();
+	await recover();
+	await recover();
+	expect(
+		await memory.run(
+			() => auxiliary,
+			model,
+			() => true,
+			loop,
+		),
+	).toMatchObject({ kind: "success", cycles: 1 });
+	expect(loop.resolveModelAndAuth.mock.calls).toEqual([["cheap"], ["session"], ["cheap"], ["session"], ["session"]]);
+	expect(loop.summarizeAndVerify).toHaveBeenLastCalledWith(
+		expect.objectContaining({ modelTier: "session", chunked: true, keepRecentTokens: 3000, summaryBudgetScale: 2 }),
+		model,
+		expect.objectContaining({ model }),
+		[],
+	);
+	expect(loop.onTransition).toHaveBeenCalledTimes(2);
+	expect(loop.apply).toHaveBeenCalledTimes(3);
+	await run({ measureLiveTokens: () => 4000 });
+	expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+	await run();
+	expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+});
+
+it("skips automatic route selection entirely without a summarizer attempt", async () => {
+	const { memory, auxiliary, loop } = automaticRoute();
+	const select = vi.fn(() => auxiliary);
+	const automatic = vi.fn(() => true);
+	await expect(memory.run(select, model, automatic, { ...loop, shouldCompact: () => false })).resolves.toMatchObject({
+		kind: "skip",
+	});
+	await expect(memory.run(select, model, automatic, { ...loop, forceDeterministic: true })).resolves.toMatchObject({
+		kind: "success",
+		result: { deterministic: { cause: "deterministic-only" } },
+	});
+	expect(select).not.toHaveBeenCalled();
+	expect(automatic).not.toHaveBeenCalled();
+	expect(loop.resolveModelAndAuth).not.toHaveBeenCalled();
+});
+
+it("recovers a throwing lazy selector on the session tier and discards the stale route", async () => {
+	const { memory, loop, recover, run } = automaticRoute();
+	await recover();
+	await recover();
+	const select = vi.fn(() => {
+		throw new Error("unavailable auxiliary model");
+	});
+	loop.resolveModelAndAuth.mockClear();
+	expect(await memory.run(select, model, true, loop)).toMatchObject({ kind: "success", cycles: 2 });
+	expect(select).toHaveBeenCalledOnce();
+	expect(loop.resolveModelAndAuth).toHaveBeenCalledExactlyOnceWith("session");
+	expect(loop.onTransition).toHaveBeenLastCalledWith({
+		cycle: 2,
+		from: "step0",
+		cause: "auth-failed",
+		failedTier: "cheap",
+	});
+	await run();
+	expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+});
+
+it("keeps extension summaries out of both route learning and recovery", async () => {
+	const { memory, auxiliary, loop, recover, run } = automaticRoute();
+	const extension = () => memory.run(auxiliary, model, true, loop, () => false);
+	await recover();
+	loop.summarizeAndVerify.mockRejectedValueOnce(new Error("summary-length-stop"));
+	expect(await extension()).toMatchObject({ kind: "success", cycles: 2 });
+	expect(await extension()).toMatchObject({ kind: "success", cycles: 1 });
+	expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+	await recover();
+	await run();
+	expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("session");
+});
+
+it.each(["explicit", "session", "model", "endpoint", "output limit"] as const)(
+	"forgets the learned route on a changed %s",
+	async (change) => {
+		const { auxiliary, recover, run, loop, changeSession } = automaticRoute();
+		await recover();
+		await recover();
+		if (change === "session") changeSession("session-b");
+		if (change === "model") auxiliary.id = "replacement";
+		if (change === "endpoint") auxiliary.baseUrl = "https://replacement.invalid";
+		if (change === "output limit") auxiliary.maxTokens *= 2;
+		await run({}, change !== "explicit");
+		expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+	},
+);
+
+it.each(["cancelled", "closed", "unverified", "rejected", "other cause"] as const)(
+	"ignores a %s recovery when learning the automatic route",
+	async (scenario) => {
+		const { recover, run, loop, changeSession } = automaticRoute();
+		await recover();
+		const abort = new AbortController();
+		loop.summarizeAndVerify.mockRejectedValueOnce(
+			new Error(scenario === "other cause" ? "gate-failed" : "summary-length-stop"),
+		);
+		if (scenario === "unverified")
+			loop.summarizeAndVerify.mockRejectedValueOnce(new Error("summary-demand-exceeds-reserve"));
+		if (scenario === "rejected")
+			loop.summarizeAndVerify.mockRejectedValueOnce(new Error("auto-compaction-cancelled"));
+		const result = await run({
+			signal: abort.signal,
+			apply: () => {
+				if (scenario === "cancelled") abort.abort();
+				if (scenario === "closed") changeSession();
+			},
+		});
+		if (scenario === "rejected") expect(result).toMatchObject({ kind: "failed", reason: "aborted" });
+		else if (scenario === "unverified")
+			expect(result).toMatchObject({
+				kind: "success",
+				result: { deterministic: { cause: "deterministic-required" } },
+			});
+		else expect(result).toMatchObject({ kind: "success" });
+		changeSession("session-a");
+		await run();
+		expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+	},
+);
+
+it("ignores a stale recovery that settles after a newer skipped run", async () => {
+	const { recover, run, loop } = automaticRoute();
+	await recover();
+	loop.summarizeAndVerify.mockRejectedValueOnce(new Error("summary-length-stop"));
+	const late = await run({
+		apply: async () => {
+			expect(await run({ shouldCompact: () => false })).toMatchObject({ kind: "skip" });
+		},
+	});
+	expect(late).toMatchObject({ kind: "success" });
+	await run();
+	expect(loop.resolveModelAndAuth).toHaveBeenLastCalledWith("cheap");
+});
 
 it.each(["throws", "refuses"])("tries the session tier when the auxiliary resolver %s", async (failure) => {
 	const loop = authRetryLoop(async (tier) => {

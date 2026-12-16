@@ -408,6 +408,47 @@ describe("ToolGateController post-hook argument re-validation", () => {
 		}
 	});
 
+	it("checks the final command for a revoked test permission before spending approval", async () => {
+		const starts: Array<() => void> = [];
+		const settle = vi.fn();
+		let revoked = false;
+		const controller = new ToolGateController({
+			getExecutionMode: () => "yolo",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => undefined,
+			recordGateOutcome: vi.fn(),
+			getExtensionRunner: () =>
+				({
+					hasHandlers: (event: string) => event === "tool_call",
+					emitToolCall: async (event: { input: Record<string, unknown> }) => {
+						event.input.command = "cargo test";
+					},
+				}) as unknown as ExtensionRunner,
+			maybeEscalateToolCall: () => undefined,
+			checkLocalTestExecution: (_tool, args, cwd) =>
+				revoked && cwd === process.cwd() && (args as { command?: string }).command === "cargo test"
+					? { block: true, reason: "Test permission revoked." }
+					: undefined,
+			settleApprovedCall: settle,
+		});
+		const args = { command: "cargo check" };
+		expect(
+			await controller.beforeToolCall({
+				toolCall: makeCall(args),
+				args,
+				assistantMessage: makeAssistantMessage(),
+				context: makeContext(),
+				registerStart: (start) => starts.push(start),
+				registerCleanup: () => {},
+			}),
+		).toBeUndefined();
+		revoked = true;
+		expect(() => {
+			for (const action of starts) action();
+		}).toThrow("Test permission revoked.");
+		expect(settle).not.toHaveBeenCalled();
+	});
+
 	it("keeps a single pass when no tool_call extension hooks are registered", async () => {
 		const checkToolApplicability = vi.fn(() => undefined);
 		const maybeEscalateToolCall = vi.fn(() => undefined);
@@ -2368,4 +2409,90 @@ it("fences public web output on direct worker calls and through Code Mode", asyn
 		await surface.dispose();
 		rmSync(temp, { recursive: true, force: true });
 	}
+});
+
+describe("worker authority at physical start", () => {
+	it("rechecks revocation after asynchronous approval without charging or attributing the refused leaf", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-worker-revoked-start-"));
+		try {
+			const gateway = new CapabilityGateway({ grant: makeGrant(directory, ["read"], 2), cwd: directory });
+			const approved = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			let permitted = true;
+			const checkBeforeStart = vi.fn(() =>
+				permitted ? undefined : { block: true as const, reason: "Testing permission revoked" },
+			);
+			const admission = makeAdmission(directory, gateway, {
+				checkEdge: async () => {
+					entered.resolve();
+					await approved.promise;
+					return undefined;
+				},
+				checkBeforeStart,
+			});
+			const observer = vi.fn();
+			admission.subscribe(observer);
+			const pending = admission.admit({ toolCallId: "read", toolName: "read", args: { path: "file" } });
+			await entered.promise;
+			permitted = false;
+			approved.resolve();
+			expect(await pending).toMatchObject({ block: true, reason: "Testing permission revoked" });
+			expect(checkBeforeStart).toHaveBeenCalledWith("read", { path: "file" }, directory);
+			expect(observer).not.toHaveBeenCalled();
+			expect(gateway.getUsage().toolCalls).toBe(0);
+			expect(() => admission.assertHealthy()).not.toThrow();
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it.each([false, true])(
+		"rechecks final arguments and current cwd before a standalone or nested effect (nested=%s)",
+		async (nested) => {
+			const directory = mkdtempSync(join(tmpdir(), "pi-worker-final-start-"));
+			writeFileSync(join(directory, "file"), "private content must not be read");
+			let permitted = true;
+			const checked: Array<{ toolName: string; args: unknown; cwd: string }> = [];
+			const surface = createLaneToolSurface({
+				cwd: directory,
+				grant: makeGrant(directory, ["read", "execute"], 5),
+				toolManifests: [makeReadManifest(), makeExecuteManifest()],
+				writeEnabled: false,
+				sharedToolOptions: { codeMode: { enabled: true } },
+				checkBeforeStart: (toolName, args, cwd) => {
+					checked.push({ toolName, args, cwd });
+					return permitted ? undefined : { block: true, reason: "Testing permission revoked" };
+				},
+			});
+			const unsubscribe = surface.onToolExecution({
+				start: (_id, toolName) => {
+					if (toolName === "read") permitted = false;
+				},
+				end: () => {},
+			});
+			try {
+				const tool = surface.tools.find((item) => item.name === (nested ? "execute" : "read"))!;
+				const run = tool.execute(
+					"physical-start",
+					nested ? { code: 'return await tools.read({path:"file"});' } : { path: "file" },
+				);
+				if (nested) {
+					const result = await run;
+					const text = result.content
+						.filter((block) => block.type === "text")
+						.map((block) => block.text)
+						.join("\n");
+					expect(text).toContain("Testing permission revoked");
+					expect(text).not.toContain("private content must not be read");
+				} else {
+					await expect(run).rejects.toThrow("Testing permission revoked");
+				}
+				expect(checked.some((call) => call.toolName === "read" && call.cwd === directory)).toBe(true);
+			} finally {
+				unsubscribe();
+				await surface.dispose();
+				rmSync(directory, { recursive: true, force: true });
+			}
+		},
+	);
 });

@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Changed
+
+- Long sessions now reuse space occupied by superseded worker progress. Pi retains resume points, evidence and cumulative usage. Upgrade all runtimes sharing a session together because older versions cannot read the new checkpoint rotation event.
+- Automatic compaction remembers when the session model twice recovered from the cheaper model's output limit. Empty chats defer model backfill until activity or required recovery.
+
+### Fixed
+
+- Workers can report failures and file changes even when saving progress fails. Pi refuses new work when retained evidence fills the store and keeps unsettled results available for review.
+- The review count skips empty, abandoned startup refusals. Expanded worker updates hide internal mailbox and turn IDs. Surplus idle workers with safely abandoned work can retire.
+- Peer reviewers can cite several separate verbatim excerpts. Pi checks each against the supplied artifact or evidence and reuses equivalent requests.
+- Local test permission follows the current task through steering and respects withdrawal. Pi distinguishes Cargo test compilation from execution and checks direct Windows test binaries.
+
 ## [0.105.36] - 2026-12-16
 
 ### Added

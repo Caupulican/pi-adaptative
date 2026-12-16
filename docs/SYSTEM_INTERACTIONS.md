@@ -2659,3 +2659,17 @@ The [group commands](../packages/coding-agent/src/core/bots/root-team-commands.t
 [Discovery](../packages/coding-agent/src/core/skill-header-discovery.ts) controls which headers can enter a turn. [The vault](../packages/coding-agent/src/core/skill-vault.ts) controls which bodies remain active. [Team design](../packages/coding-agent/src/bundled-resources/skills/design-bot-team/SKILL.md) guides decisions without conferring permissions. The headers, loaded instructions and host grants have different lifetimes.
 
 The initial push exposed failures in the existing composition contracts. The fixes above include new source coverage for membership changes, interrupted delivery, long waits, changed goals, schedule admission and skill replacement. A static review establishes the intended paths. Runtime evidence comes from the matching CI revision. A scripted model cannot establish natural-language reliability on every provider.
+
+## Worker progress, recovery and review
+
+These sequences define the failure and control cases for storage, worker handoffs and model selection.
+The corresponding contracts are listed in [the doctrine](doctrine.md).
+
+| Shared state | Failure sequence | Required control |
+| --- | --- | --- |
+| Checkpoints and retention archives | Progress fills an older session, another worker arrives, a cleanup event follows | Rotate progress under the live lease. Keep referenced evidence and usage. Replay the original and rotated dependency lists against their own archive digests. When every slot is pinned, refuse additional work before dispatch. |
+| Worker claim and accounting | A checkpoint fails after a write, and the final usage flush also fails | Settle the claim independently, preserve mutation uncertainty and accept late receipts exactly once. A superseded lease cannot cancel the resumed attempt. |
+| Worker review and retirement | An abandoned worker retains a mutation finding after the parent acknowledges it | Keep the evidence and release only that review hold. Outstanding receipts, independent blockers, undelivered results and pending decisions still hold the binding. An empty startup refusal leaves the review count unchanged. |
+| Owner test permission and tool execution | A command waits for approval, then the owner narrows the request or the worker lease changes | Recheck final arguments, task, branch, directory and worker authority before launch. A compilation-only Cargo invocation and a direct test executable have different execution effects. |
+| Compaction strategy and history queue | The cheaper summarizer repeatedly truncates, or opening an empty chat discovers old work | Learn only from actual model recoveries on the same route. Defer paid backlog work on empty startup and duplicate historical imports. Allow current-session replay, new data, retries and required rebuilds to resume the queue. |
+| Peer evidence and review identity | A reviewer adds commentary to a quote, or a repeated request changes field order | Check each excerpt against the current artifact or evidence and preserve unsupported claims as limitations. Reuse the original decision for equivalent new requests. |

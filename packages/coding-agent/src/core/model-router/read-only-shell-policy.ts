@@ -2845,20 +2845,17 @@ export function isEffectfulReadOnlyProgram(name: string): boolean {
 	return EFFECTFUL_INTERPRETERS.has(name) || SHELL_WRAPPERS.has(name);
 }
 
-/**
- * What a command line runs, read with the walk's tokenizer and compound structure: every argument vector in every
- * list, subshell, group, branch, loop, case item and command substitution, each wrapper (`sudo`, `env`, `xargs`,
- * `timeout`, `nice`, ...) together with the program it runs, the command text of a nested `bash -c`, `watch`, `env -S`
- * or `powershell -Command`, and a git alias defined on the command line (`git -c alias.p=push p`). `writes` are the
- * files its redirections write. `unjudged` says why part of what it runs cannot be read from the line: code passed as
- * text to an interpreter or `eval`, commands a shell or interpreter reads from its input (a pipe or a here-document), a
- * program named by an expansion, or a line the structure cannot be read from. A script file it runs is not read.
- */
+/** The tokenizer visits wrappers, nested lines, substitutions and branches. Dynamic code and unreadable input
+ * are reported in unjudged. Redirected files are writes. Script files are never executed or read. */
 export interface ShellExecutions {
 	readonly invocations: string[][];
 	readonly writes: string[];
 	readonly unjudged: string[];
 }
+
+/** Only a direct command in powershell.exe or pwsh.exe inherits the native Windows host. */
+const windowsPowerShell = new WeakSet<readonly string[]>();
+export const isWindowsPowerShellInvocation = (argv: readonly string[]): boolean => windowsPowerShell.has(argv);
 
 /** How deep command text nested in a line (`bash -c`, substitutions, PowerShell blocks) is read. */
 const MAX_EXECUTION_DEPTH = 4;
@@ -2889,17 +2886,18 @@ export function shellExecutions(command: string, dialect: ShellCommandDialect = 
 /** `shellExecutions` for an argument vector a tool runs without a shell (`run_process`). */
 export function argvExecutions(argv: readonly string[]): ShellExecutions {
 	const executions: ShellExecutions = { invocations: [], writes: [], unjudged: [] };
-	collectSimpleCommand(
-		argv.map((value) => ({ kind: "arg", value })),
-		[],
-		"posix",
-		0,
-		executions,
-	);
+	const words = argv.map((value): ShellToken => ({ kind: "arg", value }));
+	collectSimpleCommand(words, [], "posix", 0, executions);
 	return executions;
 }
 
-function collectLine(command: string, dialect: ShellCommandDialect, depth: number, out: ShellExecutions): void {
+function collectLine(
+	command: string,
+	shell: ShellCommandDialect | "windows",
+	depth: number,
+	out: ShellExecutions,
+): void {
+	const dialect = shell === "windows" ? "powershell" : shell;
 	if (!command.trim()) return;
 	if (depth > MAX_EXECUTION_DEPTH) {
 		out.unjudged.push("it nests command lines deeper than the gate reads");
@@ -2913,9 +2911,7 @@ function collectLine(command: string, dialect: ShellCommandDialect, depth: numbe
 	if (stripped?.unquotedWithCommandSubstitution) {
 		out.unjudged.push("it uses command substitution inside an expandable here-document");
 	}
-	const read = tokenizeShellCommand(stripped ? stripped.text : command, dialect, {
-		compound: dialect === "posix",
-	});
+	const read = tokenizeShellCommand(stripped?.text ?? command, dialect, { compound: dialect === "posix" });
 	if (!read) {
 		out.unjudged.push("it has an unterminated quote, escape or substitution");
 		return;
@@ -2937,7 +2933,7 @@ function collectLine(command: string, dialect: ShellCommandDialect, depth: numbe
 	judgeSimpleCommands(
 		tokens,
 		(words, redirections) => {
-			collectSimpleCommand(words, redirections, dialect, depth, out);
+			collectSimpleCommand(words, redirections, dialect, depth, out, shell === "windows");
 			return undefined;
 		},
 		(reason) => out.unjudged.push(reason),
@@ -3001,6 +2997,7 @@ function collectSimpleCommand(
 	dialect: ShellCommandDialect,
 	depth: number,
 	out: ShellExecutions,
+	nativePowerShell = false,
 ): void {
 	for (const word of words) collectExpansions(word, dialect, depth, out);
 	collectRedirections(redirections, dialect, depth, out);
@@ -3016,6 +3013,7 @@ function collectSimpleCommand(
 			out.unjudged.push(`it runs a program named by an expansion (${program})`);
 			return;
 		}
+		if (nativePowerShell && guard === 0) windowsPowerShell.add(args);
 		out.invocations.push(args);
 		const inner = wrappedInvocation(args, depth, out);
 		if (!inner) return;
@@ -3077,7 +3075,8 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 		case "powershell":
 		case "pwsh": {
 			const index = args.findIndex((arg) => /^-(?:c|command)$/iu.test(arg));
-			if (index > 0) collectLine(args.slice(index + 1).join(" "), "powershell", depth + 1, out);
+			const shell = /\.exe$/iu.test(args[0]!) ? "windows" : "powershell";
+			if (index > 0) collectLine(args.slice(index + 1).join(" "), shell, depth + 1, out);
 			else if (args.some((arg) => /^-(?:e|ec|encodedcommand)$/iu.test(arg)))
 				out.unjudged.push(`${name} runs an encoded command`);
 			return undefined;

@@ -250,11 +250,10 @@ export interface WorkerAttemptExecutorOptions {
  */
 export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOptions): {
 	ledger: WorkerAttemptExecutionLedger;
-	checkpointUsage(summary: string): AttemptUsageSnapshot;
+	flushUsage(): void;
+	hasAcceptedRequest(): boolean;
 	run(): Promise<WorkerAttemptExecutionResult>;
-	/** Logical cancellation may return first; this joins actual admitted inner calls separately. */
 	waitForPhysicalSettlement(): Promise<void>;
-	/** Actual drain evidence, independent of the bounded join's timeout outcome. Closes admission. */
 	whenPhysicallySettled(): Promise<void>;
 } {
 	const checkParentMessages = async (
@@ -722,7 +721,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 
 	return {
 		ledger,
-		checkpointUsage,
+		hasAcceptedRequest: () => lastRequest !== undefined,
+		flushUsage: () => options.toolSurface.gateway?.flushUsage(),
 		waitForPhysicalSettlement,
 		whenPhysicallySettled,
 		async run(): Promise<WorkerAttemptExecutionResult> {

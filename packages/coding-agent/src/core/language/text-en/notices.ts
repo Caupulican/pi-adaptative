@@ -196,9 +196,9 @@ export const NOTICES = {
 		modelTooSmall:
 			"Proactive review paused because its model's capability tier allows no background lanes. Set proactivity.model to a model with a larger context window.",
 	},
-	/** Finished results past the owner's review threshold (`review-gauge.ts`). */
-	reviewBacklog: (waiting: number) =>
-		`${waiting} finished results are waiting for your review: new work is piling up faster than it is reviewed. Consider tightening the checks or pausing new fan-out until you catch up; nothing was held.`,
+	/** Review gauge shared by notices, status and proof sheets. */
+	reviewBacklog: (count: number) =>
+		`${count} ${count === 1 ? "result" : "results"} arrived for review since your last message.`,
 	/** Routine results held for the owner's next turn by the day's wake bound (`routine-runtime-assembly.ts`). */
 	routineResultWakesHeld: (bound: number) =>
 		`Routine results started ${bound} parent turns in the last 24 hours, the routines.maxResultWakesPerDay bound; later results wait for the owner's next turn until the day has room. Raising the setting lets more start turns.`,

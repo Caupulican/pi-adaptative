@@ -24,6 +24,7 @@ import type {
 	ManagedLanePlacement,
 	OrchestrationDispatchRequest,
 	OrchestrationModelBinding,
+	WorkerCheckpointInput,
 	WorkerExecutionContract,
 	WorkerResultContract,
 	WorkerRole,
@@ -440,12 +441,7 @@ export class WorkerLifecycle {
 
 	checkpoint(
 		handle: Pick<StartedDelegationAttempt, "attemptId" | "leaseId" | "fencingToken">,
-		input: {
-			summary: string;
-			artifactIds?: readonly string[];
-			evidenceIds?: readonly string[];
-			usage?: AttemptUsageSnapshot;
-		},
+		input: WorkerCheckpointInput,
 	) {
 		// Preserve the caller's execution generation. Resolving the lane's current lease here
 		// would let a callback from before suspension checkpoint under a resumed worker's fence.
@@ -454,9 +450,9 @@ export class WorkerLifecycle {
 			leaseId: handle.leaseId,
 			fencingToken: handle.fencingToken,
 			summary: input.summary,
-			...(input.artifactIds ? { artifactIds: input.artifactIds } : {}),
-			...(input.evidenceIds ? { evidenceIds: input.evidenceIds } : {}),
-			...(input.usage ? { usage: input.usage } : {}),
+			artifactIds: input.artifactIds,
+			evidenceIds: input.evidenceIds,
+			usage: input.usage,
 		});
 	}
 
@@ -654,6 +650,36 @@ export class WorkerLifecycle {
 		if (!subject) throw new Error(`Verified worker attempt '${subjectAttemptId}' was not projected.`);
 		this.enqueueAttemptTerminalNotificationFrom(settled, settled.attempts[subjectAttemptId]!, subject);
 		return subject;
+	}
+
+	/** A failed executor can cancel only its original selected attempt and execution generation. */
+	cancelFailedExecution(
+		handle: Pick<StartedDelegationAttempt, "attemptId" | "taskId" | "leaseId" | "fencingToken">,
+		reasonCode: string,
+		reasonDetail: string,
+	): LaneRecord | undefined {
+		const snapshot = this.ledger.runtime.getSnapshot();
+		const attempt = selectedTaskAttempt(snapshot, handle.taskId);
+		if (
+			attempt?.attemptId !== handle.attemptId ||
+			!NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status) ||
+			attempt.status === "suspended" ||
+			attempt.lease?.leaseId !== handle.leaseId ||
+			attempt.lease.fencingToken !== handle.fencingToken
+		)
+			return undefined;
+		this.ledger.runtime.cancelAttempt(
+			handle.attemptId,
+			reasonCode,
+			{
+				expectedLastOrdinal: snapshot.lastOrdinal,
+				leaseId: handle.leaseId,
+				fencingToken: handle.fencingToken,
+			},
+			reasonDetail,
+		);
+		this.outcomes.record(handle.attemptId);
+		return this.getAttemptTerminalNotification(handle.attemptId)?.record;
 	}
 
 	cancel(

@@ -570,6 +570,13 @@ export interface AttemptUsageSnapshot {
 	activeWallClockMs: number;
 }
 
+export interface WorkerCheckpointInput {
+	summary: string;
+	artifactIds?: readonly string[];
+	evidenceIds?: readonly string[];
+	usage?: AttemptUsageSnapshot;
+}
+
 export interface AttemptCheckpoint {
 	checkpointId: string;
 	attemptId: string;
@@ -739,6 +746,7 @@ export const ORCHESTRATION_EVENT_TYPES = [
 	"attempt.model_moved",
 	"attempt.third_party_admitted",
 	"attempt.checkpointed",
+	"attempt.checkpoint_rotated",
 	"attempt.usage_registered",
 	"attempt.usage_recorded",
 	"attempt.usage_delivered",

@@ -25,6 +25,7 @@ import { createAgentIdentity } from "./agent-resume.ts";
 import { approvalTargetId, pendingApprovalForTask } from "./approval-transitions.ts";
 import { nextRetryStateFromValue } from "./attempt-retry-state.ts";
 import { attemptUsageRecordedEvent, beginAttemptUsageGeneration } from "./attempt-usage-generations.ts";
+import { workerCheckpointEvent } from "./checkpoint-retention.ts";
 import {
 	type AgentBindingContract,
 	type AgentIdentityContract,
@@ -49,6 +50,7 @@ import {
 	type OrchestrationModelBinding,
 	type TaskContract,
 	toJsonObject,
+	type WorkerCheckpointInput,
 	type WorkerResultContract,
 } from "./contracts.ts";
 import { assertObjectiveRouteOwner } from "./dispatch-request-fields.ts";
@@ -71,9 +73,8 @@ import {
 	assertApprovalOutcome,
 	assertNotificationTarget,
 	assertReferencedAcceptanceCriteriaRetained,
-	checkpointSummary,
+	checkpointFromValue,
 	dispatchIdentifier,
-	dispatchIdentifierArray,
 	executionGrantFromValue,
 	prepareDispatch,
 	taskFromValue,
@@ -621,38 +622,33 @@ export class DurableTaskRuntime {
 		);
 	}
 
-	checkpointAttempt(args: {
-		attemptId: string;
-		leaseId: string;
-		fencingToken: number;
-		summary: string;
-		artifactIds?: readonly string[];
-		evidenceIds?: readonly string[];
-		usage?: AttemptCheckpoint["usage"];
-	}): AttemptCheckpoint {
+	checkpointAttempt(args: AttemptUsageHandle & WorkerCheckpointInput): AttemptCheckpoint {
+		const { leaseId, attemptId, fencingToken } = args;
+		const checkpoint = checkpointFromValue(
+			{
+				attemptId,
+				fencingToken,
+				checkpointId: `checkpoint-${this.createId()}`,
+				summary: args.summary,
+				artifactIds: args.artifactIds ?? [],
+				evidenceIds: args.evidenceIds ?? [],
+				usage: args.usage,
+				createdAt: this.nowIso(),
+			},
+			"checkpoint",
+		);
 		this.refresh();
-		assertRunningAttemptLease(this.state, args.attemptId, args.leaseId, args.fencingToken, this.nowIso());
-		const summary = checkpointSummary(args.summary, "checkpoint.summary");
-		const artifactIds = dispatchIdentifierArray(args.artifactIds ?? [], "checkpoint.artifactIds");
-		const evidenceIds = dispatchIdentifierArray(args.evidenceIds ?? [], "checkpoint.evidenceIds");
-		const checkpoint: AttemptCheckpoint = {
-			checkpointId: `checkpoint-${this.createId()}`,
-			attemptId: args.attemptId,
-			fencingToken: args.fencingToken,
-			summary,
-			artifactIds,
-			evidenceIds,
-			...(args.usage ? { usage: usageFromPayload(args.usage, "checkpoint.usage") } : {}),
-			createdAt: this.nowIso(),
-		};
-		this.commit({
-			type: "attempt.checkpointed",
-			aggregateId: args.attemptId,
-			actor: "worker",
-			idempotencyKey: `attempt-checkpointed:${checkpoint.checkpointId}`,
-			payload: toJsonObject({ checkpoint, leaseId: args.leaseId }),
-		});
-		return structuredClone(checkpoint);
+		for (let retry = 0; ; retry++) {
+			const owner = assertRunningAttemptLease(this.state, attemptId, leaseId, fencingToken, this.nowIso());
+			try {
+				this.commit(workerCheckpointEvent(this.state, checkpoint, leaseId));
+				return checkpoint;
+			} catch (error) {
+				if (!(error instanceof OrchestrationConcurrencyError) || retry > 0) throw error;
+				// Another lane may change the sweep. Never promote an older report over a newer one on this lane.
+				if (this.refreshAttempt(attemptId).checkpointIds.at(-1) !== owner.checkpointIds.at(-1)) throw error;
+			}
+		}
 	}
 
 	/** Admit a usage generation before starting I/O; returns its immutable local-counter baseline. */

@@ -511,11 +511,13 @@ export class ToolGateController {
 			checkSyncArgPolicy(currentArgs, effectiveCwd) ?? (await checkAcquisitionPolicy(currentArgs));
 		const preHookSyncBlock = checkSyncArgPolicy(checkedPreHookArgs, effectiveCwd);
 		if (preHookSyncBlock) return preHookSyncBlock;
-		// Either direction of an ownership change can invalidate a prepared call before its body starts.
+		// Ownership or test permission can change while an admitted call waits for hooks and earlier calls.
 		registerStart?.(() => {
 			const refusal = this.deps.checkToolApplicability?.(toolCall.name, args, opening);
 			if (refusal?.block)
 				throw new AgentToolPolicyDeniedError(refusal.reason, refusal.terminate, refusal.correction);
+			const test = this.deps.checkLocalTestExecution?.(toolCall.name, args, effectiveCwd);
+			if (test?.block) throw new AgentToolPolicyDeniedError(test.reason, test.terminate, test.correction);
 		});
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;

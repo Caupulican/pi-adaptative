@@ -281,6 +281,7 @@ export interface ParentExecutionPolicy {
 		args: unknown,
 		executionCwd: string,
 		origin: TurnOriginRecord | undefined,
+		receipt: WorkerReceiptOrigin | undefined,
 	): BeforeToolCallResult | undefined;
 	/**
 	 * The parent's semantic duplicate review of code a worker's edit or write added. Its note is appended

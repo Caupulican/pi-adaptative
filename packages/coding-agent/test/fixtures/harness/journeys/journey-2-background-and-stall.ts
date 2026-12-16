@@ -944,8 +944,8 @@ async function verifyGoalAutoContinueWake(world: HarnessWorld): Promise<void> {
  * request. Its lease heartbeat is the only alarm on the `worker-lease` port, at a third of the lease TTL, and nothing is armed
  * on `orchestration`, the clock the lease deadline is checked on. Advancing worker-lease by the interval renews the lease,
  * warns nothing and keeps the worker running (the control). Advancing orchestration past the renewed deadline, then
- * worker-lease by the interval, fails the renewal: the heartbeat warns and aborts the lane, the expired lease refuses the
- * attempt's final usage checkpoint and its failure record, and the lane is cancelled as worker_delegation_error. Its terminal
+ * worker-lease by the interval, fails the renewal. The expired lease refuses the failure record. The held provider request
+ * proves work began even before any usage arrived, and the lane is cancelled as worker_delegation_error. Its terminal
  * handoff wakes the idle root once, with nothing left armed on either port, and the worker is idle again (the fault).
  */
 async function verifyWorkerLeaseRenewalFailure(world: HarnessWorld): Promise<void> {
@@ -1067,6 +1067,9 @@ async function verifyWorkerLeaseRenewalFailure(world: HarnessWorld): Promise<voi
 	await withDeadline(trace, `${label} wake reached`, wakeReached.promise);
 	await withDeadline(trace, `${label} wake settled`, session.waitForForegroundIdle());
 	const expired = `Attempt '${attemptId}' lease expired.`;
+	expect(session.backgroundLanes.getTaskRuntimeSnapshot()?.tasks[laneId]?.outcome).toMatchObject({
+		blocker: "action_outcome_unknown",
+	});
 	expect(
 		{
 			wake,

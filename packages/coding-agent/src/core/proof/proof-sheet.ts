@@ -9,7 +9,9 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { stripAnsi } from "../../utils/ansi.ts";
+import { isAbandonedWorkerRefusal } from "../delegation/worker-outcome-contract.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
+import { englishText } from "../language/interface-text.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { isCheckCommand, PROOF_STAKES_LEVELS, type ProofStakes, type ScriptStakes } from "./proof-stakes.ts";
@@ -89,7 +91,7 @@ export interface ProofSheetInput {
 	readonly assumptions: readonly string[];
 	readonly doneWhen?: string;
 	readonly outOfScope?: readonly string[];
-	/** Finished results delivered and not yet read by the owner, from the review gauge. */
+	/** Results delivered for review since the owner's last message, including this result. */
 	readonly reviewWaiting?: number;
 	/** Where the full record lives (an artifact path, a goal id). */
 	readonly sourceRefs?: readonly string[];
@@ -293,9 +295,7 @@ function claimedFilesLine(sheet: ProofSheet): string | undefined {
 /** The review-gauge line, or undefined when nothing waits. */
 export function reviewWaitingLine(waiting: number | undefined): string | undefined {
 	if (!waiting || waiting <= 0) return undefined;
-	return waiting === 1
-		? "1 finished result is waiting for your review."
-		: `${waiting} finished results are waiting for your review.`;
+	return englishText().notices.reviewBacklog(waiting);
 }
 
 /** Owner and model text share all evidence lines and differ only in the final quiz offer. */
@@ -438,18 +438,72 @@ function ownDetailsOf(details: unknown): Record<string, unknown> | undefined {
 }
 
 /**
+ * A worker refused before it could return anything still gets a sheet for the transcript. Only suppress it from
+ * the review count when one exact handoff confirms the refusal. A cancelled worker can still owe a mutation review.
+ * Match by lane because verifier rows and sheets that failed to build can make the two arrays differ in length.
+ */
+function workerRefusalsByLane(records: unknown): ReadonlyMap<string, boolean> | undefined {
+	if (!Array.isArray(records)) return undefined;
+	const refused = new Map<string, boolean>();
+	for (const item of records) {
+		if (!isPlainRecord(item) || typeof item.laneId !== "string") continue;
+		const outcome = item.outcome;
+		refused.set(
+			item.laneId,
+			!refused.has(item.laneId) &&
+				item.status === "canceled" &&
+				item.claim === undefined &&
+				item.outputArtifact === undefined &&
+				item.hostVerdict === undefined &&
+				isPlainRecord(outcome) &&
+				isAbandonedWorkerRefusal(outcome.status, outcome.blocker, outcome.nextAction),
+		);
+	}
+	return refused;
+}
+
+function emptyWorkerSheet(sheet: ProofSheetRecord): boolean {
+	return (
+		sheet.subject.kind === "worker" &&
+		sheet.level === "low" &&
+		sheet.stakesFacts.length === 0 &&
+		sheet.changedFileCount === 0 &&
+		sheet.changedFiles.length === 0 &&
+		sheet.uncheckedFileCount === 0 &&
+		sheet.uncheckedFiles.length === 0 &&
+		sheet.commandCount === 0 &&
+		sheet.failedCommands === 0 &&
+		sheet.checks.length === 0 &&
+		sheet.coveredRequirementIds.length === 0 &&
+		sheet.uncoveredRequirementIds.length === 0 &&
+		sheet.assumptions.length === 0
+	);
+}
+
+/**
  * The proof sheets a host delivery carries, in delivery order: one record (a goal, a plan result) or a list (one per
  * worker in a batched worker handoff). A malformed entry is dropped; an older record missing a field reads with that
  * field's default, so no stored sheet makes the quiz, the gauge or the renderer throw.
  */
-export function readProofSheetRecords(details: unknown, carrier: ProofSheetCarrier): ProofSheetRecord[] {
+export function readProofSheetRecords(
+	details: unknown,
+	carrier: ProofSheetCarrier,
+	scope: "all" | "review" = "all",
+): ProofSheetRecord[] {
 	const own = carrierHoldsSheets(carrier) ? ownDetailsOf(details) : undefined;
 	if (!own) return [];
 	const value = own[PROOF_SHEET_DETAILS_KEY];
+	const refusals =
+		scope === "review" &&
+		carrier.kind === "custom-message" &&
+		carrier.customType === BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE
+			? workerRefusalsByLane(own.records)
+			: undefined;
 	const candidates: readonly unknown[] = Array.isArray(value) ? value : [value];
 	return candidates.flatMap((candidate) => {
 		const record = validProofSheetRecord(candidate);
-		return record ? [record] : [];
+		if (!record || (refusals?.get(record.subject.id) && emptyWorkerSheet(record))) return [];
+		return [record];
 	});
 }
 

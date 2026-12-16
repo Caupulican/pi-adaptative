@@ -1,14 +1,17 @@
 /**
  * Deterministic local-test-on-demand execution guard: refuses test runners and named local trials invoked by the root
- * agent or delegated workers unless the active owner turn explicitly requested running tests.
+ * agent or delegated workers unless the owner explicitly requested tests for this task.
  * Allows static checks, linters, typecheckers, and builds cleanly.
  */
 
 import { readFileSync, statSync } from "node:fs";
 import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
+import { argvExecutions, isWindowsPowerShellInvocation } from "../model-router/read-only-shell-policy.ts";
 import { normalizeOwnerRule, type OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { commandBasename, extractToolShellArgvs } from "./edge-policy.ts";
+import type { LocalTestPermission, LocalTestScope, WorkerTestCaller } from "./local-test-permission.ts";
+import { physicalPathSync, usesWindowsPath } from "./path-scope.ts";
 
 export interface TestCommandClassification {
 	readonly matched: true;
@@ -50,16 +53,22 @@ function isTestScriptName(scriptName: string): boolean {
 	return LOCAL_TRIAL_NAME.test(lower);
 }
 
+interface TestScan {
+	readonly scripts: Map<string, string | undefined>;
+	readonly permission?: (cwd: string) => LocalTestScope | undefined;
+}
+
 function classifyPackageScript(
 	script: string,
 	cwd: string | undefined,
-	scanned: Set<string>,
+	scan: TestScan,
 	lifecycle: boolean,
 ): string | undefined {
-	if (!cwd || scanned.size >= MAX_SCANNED_PACKAGE_SCRIPTS) return undefined;
-	const key = `${cwd}\0${script}`;
-	if (scanned.has(key)) return undefined;
-	scanned.add(key);
+	if (!cwd) return;
+	const key = `${cwd}\0${lifecycle}\0${script}`;
+	if (scan.scripts.has(key)) return scan.scripts.get(key);
+	if (scan.scripts.size >= MAX_SCANNED_PACKAGE_SCRIPTS) return;
+	scan.scripts.set(key, undefined); // Break recursive scripts. Repeated calls retain their actual classification.
 	const path = nodePath.join(cwd, "package.json");
 	try {
 		if (statSync(path).size > MAX_PACKAGE_MANIFEST_BYTES) return undefined;
@@ -70,8 +79,12 @@ function classifyPackageScript(
 		for (const name of lifecycle ? [`pre${script}`, script, `post${script}`] : [script]) {
 			const command: unknown = Reflect.get(scripts, name);
 			if (typeof command !== "string") continue;
-			const nested = classifyShellTestExecution("bash", { command }, cwd, scanned);
-			if (nested) return `${script} -> ${nested.runner}`;
+			const nested = classifyShellTestExecution("bash", { command }, cwd, scan);
+			if (nested) {
+				const denied = `${script} -> ${nested.runner}`;
+				scan.scripts.set(key, denied);
+				return denied;
+			}
 		}
 	} catch {
 		// Unreadable or dynamic scripts supply no evidence that a test runner is invoked.
@@ -82,7 +95,7 @@ function classifyPackageScript(
 function classifySingleInvocation(
 	argv: readonly string[],
 	cwd: string | undefined,
-	scanned: Set<string>,
+	scan: TestScan,
 ): string | undefined {
 	if (argv.length === 0) return undefined;
 	let index = 0;
@@ -97,7 +110,24 @@ function classifySingleInvocation(
 	const rest = argv.slice(index + 1);
 	const pos = rest.filter((token) => !token.startsWith("-") && token !== "--");
 
+	if (tool === "cargo") {
+		const action = pos[0]?.startsWith("+") ? pos[1] : pos[0];
+		if (action !== "test" && action !== "t" && action !== "bench" && action !== "nextest") return;
+		// After -- the flag belongs to the test executable, not Cargo.
+		if (action !== "nextest" && beforeSeparator(rest).includes("--no-run")) return;
+		return `cargo ${action}`;
+	}
 	if (DIRECT_TEST_RUNNERS.has(tool)) return tool;
+	const executable = argv[index]!.replace(/\\/g, "/");
+	if (
+		((/\.exe$/i.test(executable) || executable.includes("/")) && LOCAL_TRIAL_NAME.test(tool)) ||
+		/(?:^|\/)target\/(?:[^/]+\/)?(?:debug|release)\/deps\/[^/]+-[a-f0-9]{16}(?:\.exe)?$/i.test(executable) ||
+		((executable.includes("/") || /(?:\.exe$|-[a-f0-9]{16}$|^\$\w+$)/i.test(executable)) &&
+			rest.some((arg) =>
+				/^--(?:test-threads(?:=|$)|nocapture$|show-output$|include-ignored$|ignored$|exact$)/.test(arg),
+			))
+	)
+		return argv[index];
 	if (
 		LOCAL_TRIAL_NAME.test(argv[index]!.replace(/\\/g, "/")) &&
 		/\.(?:[cm]?[jt]s|py|sh|ps1|cmd|bat)$/i.test(argv[index]!)
@@ -134,8 +164,11 @@ function classifySingleInvocation(
 		if (mod === "pytest" || mod === "unittest" || mod === "nose2") return `${tool} -m ${mod}`;
 	}
 
-	if (tool === "cargo" && (pos[0] === "test" || pos[0] === "nextest" || pos[0] === "bench")) return `cargo ${pos[0]}`;
-	if (tool === "go" && pos[0] === "test") return "go test";
+	if (tool === "go" && pos[0] === "test") {
+		const flags = beforeSeparator(rest);
+		const testArgs = flags.indexOf("-args");
+		if (!flags.slice(0, testArgs === -1 ? flags.length : testArgs).includes("-c")) return "go test";
+	}
 	if (tool === "dotnet" && pos[0] === "test") return "dotnet test";
 	if ((tool === "mvn" || tool === "mvnw" || tool === "gradle" || tool === "gradlew") && pos[0] === "test") {
 		return `${tool} test`;
@@ -154,32 +187,86 @@ function classifySingleInvocation(
 				return undefined;
 			}
 			const lifecycle = tool === "npm" && !rest.some((arg) => /^--ignore-scripts(?:=true)?$/.test(arg));
-			return classifyPackageScript(pos[1], cwd, scanned, lifecycle);
+			return classifyPackageScript(pos[1], cwd, scan, lifecycle);
 		}
 		if (sub === "exec" || sub === "x") {
 			const nestedIdx = rest.indexOf("--");
 			const innerArgv = nestedIdx >= 0 ? rest.slice(nestedIdx + 1) : pos.slice(1);
-			return classifySingleInvocation(innerArgv, cwd, scanned);
+			return classifySingleInvocation(innerArgv, cwd, scan);
 		}
 	}
 	return undefined;
 }
 
-/** Determine whether a tool call executes a local test suite or test runner. */
+function beforeSeparator(args: readonly string[]): readonly string[] {
+	const end = args.indexOf("--");
+	return end === -1 ? args : args.slice(0, end);
+}
+
+function windowsInvocation(argv: readonly string[]): boolean {
+	const executable = argv[0]!;
+	if (commandBasename(executable) === "cargo") {
+		const args = beforeSeparator(argv);
+		const targets = args.flatMap((arg, index) => {
+			if (arg === "--target") return [args[index + 1]];
+			return arg.startsWith("--target=") ? [arg.slice(9)] : [];
+		});
+		if (targets.length)
+			return targets.every(
+				(target) => target && /^[\w]+-(?:pc|uwp|win7)-windows-(?:msvc|gnu|gnullvm)$/i.test(target),
+			);
+	}
+	return process.platform === "win32" || /\.exe$/i.test(executable) || isWindowsPowerShellInvocation(argv);
+}
+
+function requestedInvocation(scope: LocalTestScope, argv: readonly string[], runner: string): boolean {
+	// A request for tests does not include benchmark, probe, stress, soak or fuzz trials.
+	if (/(?:^|[./\s:_-])(?:bench(?:mark)?s?|probes?|stress|soak|fuzz)(?:$|[./\s:_-])/i.test(runner)) return false;
+	if (runner.includes(" -> ") || argv.includes("bench") || argv.includes("--bench")) return false;
+	if (scope === "local") return true;
+	if (scope === "windows") return windowsInvocation(argv);
+	if (scope.runner.includes(" ")) return runner === scope.runner;
+	const offset = WRAPPED_EXEC_RUNNERS.has(commandBasename(argv[0]!)) ? 1 : 0;
+	if (!argv[offset] || commandBasename(argv[offset]) !== scope.runner) return false;
+	const first = offset + (argv[offset + 1] === "run" ? 2 : 1);
+	return !scope.target || (argv[first] === scope.target && argv.length === first + 1);
+}
+
+function changeDirectory(cwd: string | undefined, path: string | undefined): string | undefined {
+	if (!cwd || !path || path === "-" || /[$`~%]/.test(path)) return;
+	try {
+		if (process.platform !== "win32" && usesWindowsPath(path)) return;
+		return physicalPathSync(cwd, path.replace(/\\/g, "/"));
+	} catch {
+		return undefined;
+	}
+}
+
+/** Find the first invocation not covered by the task. An allowed runner never clears the rest of a compound call. */
 function classifyShellTestExecution(
 	toolName: string,
 	args: unknown,
 	cwd: string | undefined,
-	scanned: Set<string>,
+	scan: TestScan,
 ): TestCommandClassification | undefined {
 	const record = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
-	let executionCwd = typeof record.cwd === "string" ? record.cwd : cwd;
-	for (const argv of extractToolShellArgvs(toolName.toLowerCase(), record)) {
-		if (argv[0] === "cd" && argv.length === 2 && executionCwd) {
-			executionCwd = nodePath.resolve(executionCwd, argv[1]!);
+	const name = toolName.toLowerCase();
+	const calls = extractToolShellArgvs(name, record);
+	if (!calls.length) return;
+	let executionCwd = typeof record.cwd === "string" ? changeDirectory(cwd, record.cwd) : cwd;
+	const invocations =
+		name === "run_process" || name === "run-process"
+			? calls.flatMap((argv) => argvExecutions(argv).invocations)
+			: calls;
+	for (const argv of invocations) {
+		if (/^(?:cd|chdir|pushd|popd|set-location)$/i.test(argv[0]!)) {
+			executionCwd = changeDirectory(executionCwd, argv.length === 2 ? argv[1] : undefined);
 		}
-		const runner = classifySingleInvocation(argv, executionCwd, scanned);
-		if (runner) return { matched: true, runner, command: argv.join(" ") };
+		const runner = classifySingleInvocation(argv, executionCwd, scan);
+		if (!runner) continue;
+		const scope = executionCwd && scan.permission?.(executionCwd);
+		if (scope && requestedInvocation(scope, argv, runner)) continue;
+		return { matched: true, runner, command: argv.join(" ") };
 	}
 	return undefined;
 }
@@ -190,25 +277,7 @@ export function classifyTestExecutionCommand(
 	args: unknown,
 	cwd?: string,
 ): TestCommandClassification | undefined {
-	return classifyShellTestExecution(toolName, args, cwd, new Set());
-}
-
-const POSITIVE_TEST_REQUEST_RE =
-	/\b(?:run|execute|re-run|rerun|kick\s+off|verify\s+with)\s+(?:all\s+|the\s+|relevant\s+|those\s+|these\s+|local\s+|unit\s+|integration\s+|e2e\s+)*(?:tests?|test\s+suite|probes?|benchmarks?|stress\s+tests?|soak\s+tests?|fuzz\s+tests?|vitest|jest|pytest|playwright|cypress|cargo\s+(?:test|bench)|go\s+test)\b|\b(?:test\s+(?:it|this|these|that)\s+locally|use\s+tdd|tdd\s+this|test-first)\b/i;
-
-const NEGATED_TEST_REQUEST_RE =
-	/\b(?:do\s+not|don'?t|never|no|without|skip|avoid|only\s+on\s+demand|on\s+demand\s+only)\b[^.\n]{0,45}\b(?:local\s+)?(?:tests?|test\s+execution|test\s+suite|probes?|benchmarks?|vitest|jest|pytest|tdd)\b|\b(?:tests?|test\s+execution|probes?|benchmarks?)\b[^.\n]{0,30}\b(?:on\s+demand\s+only|forbidden|not\s+run)\b/i;
-
-/**
- * True ONLY when the active owner turn explicitly asks to run tests locally and does not negate
- * local test execution in the same clause.
- */
-export function ownerTurnRequestsLocalTests(ownerTurnText: string | undefined): boolean {
-	if (!ownerTurnText?.trim()) return false;
-	if (!POSITIVE_TEST_REQUEST_RE.test(ownerTurnText)) return false;
-	// If the owner prompt explicitly carries a negated rule alongside e.g. system instructions echoed back, require at least one positive clause without negation.
-	const clauses = ownerTurnText.split(/[\n.;!?]+/);
-	return clauses.some((clause) => POSITIVE_TEST_REQUEST_RE.test(clause) && !NEGATED_TEST_REQUEST_RE.test(clause));
+	return classifyShellTestExecution(toolName, args, cwd, { scripts: new Map() });
 }
 
 let cachedAgentsRule: { path: string; mtimeMs: number; size: number; active: boolean } | undefined;
@@ -260,33 +329,37 @@ export function enforceLocalTestOnDemand(input: {
 	agentDir?: string;
 	globalAgentsText?: string;
 	setting?: boolean;
-	ownerTurnText?: string;
+	permission?: (cwd: string) => LocalTestScope | undefined;
 	cwd?: string;
 }): BeforeToolCallResult | undefined {
 	if (!isLocalTestOnDemandActive(input)) return undefined;
-	const match = classifyTestExecutionCommand(input.toolName, input.args, input.cwd);
+	const match = classifyShellTestExecution(input.toolName, input.args, input.cwd, {
+		scripts: new Map(),
+		permission: input.permission,
+	});
 	if (!match) return undefined;
-	if (ownerTurnRequestsLocalTests(input.ownerTurnText)) return undefined;
 	return {
 		block: true,
-		reason: `Blocked "${match.runner}": local test execution is on demand only and was not explicitly requested in the current user turn. Verify with static checks / build instead.`,
+		reason: `Blocked "${match.runner}": local test execution is on demand only and this task has no permission for that run. Verify with static checks / build instead.`,
 	};
 }
 
-/** Build a reusable checker bound to host owner-rule and latest-user-turn providers. */
-export function createLocalTestExecutionChecker(deps: {
-	getOwnerRules: () => readonly OwnerRulePolicy[];
-	getAgentDir: () => string;
-	getOwnerTurnText: () => string | undefined;
-	getCwd?: () => string;
-}): (toolName: string, args: unknown, executionCwd?: string) => BeforeToolCallResult | undefined {
-	return (toolName, args, executionCwd) =>
+/** Root and worker calls share one task-scoped execution policy. */
+export function createLocalTestExecutionChecker(
+	deps: {
+		getOwnerRulePolicies: () => readonly OwnerRulePolicy[];
+		getAgentDir: () => string;
+		getCwd: () => string;
+	},
+	localTests: LocalTestPermission,
+) {
+	return (toolName: string, args: unknown, executionCwd?: string, worker?: WorkerTestCaller) =>
 		enforceLocalTestOnDemand({
 			toolName,
 			args,
-			ownerRules: deps.getOwnerRules(),
+			ownerRules: deps.getOwnerRulePolicies(),
 			agentDir: deps.getAgentDir(),
-			ownerTurnText: deps.getOwnerTurnText(),
-			cwd: executionCwd ?? deps.getCwd?.(),
+			permission: (cwd) => localTests.current(cwd, worker),
+			cwd: executionCwd ?? deps.getCwd(),
 		});
 }

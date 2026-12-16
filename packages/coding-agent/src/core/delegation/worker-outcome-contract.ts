@@ -266,3 +266,12 @@ export const OUTCOME_LIMITS = {
 export function isOutcomeFromNewerBuild(outcome: StoredOutcome | undefined): outcome is OutcomeFromNewerBuild {
 	return outcome !== undefined && "unsupported" in outcome;
 }
+
+/** A terminal refusal without further work, before the caller checks its execution and evidence holds. */
+export function isAbandonedWorkerRefusal(status: unknown, blocker: unknown, nextAction: unknown): boolean {
+	return (
+		status === "cancelled" &&
+		nextAction === "abandon" &&
+		(blocker === "preflight_failed" || blocker === "capacity_unavailable")
+	);
+}

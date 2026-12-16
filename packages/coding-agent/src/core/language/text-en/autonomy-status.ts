@@ -266,12 +266,9 @@ export const AUTONOMY_STATUS = {
 	},
 
 	review: {
-		waitingOne: "1 finished result arrived since your last message and is waiting for your review.",
-		waitingMany: (count: number) =>
-			`${count} finished results arrived since your last message and are waiting for your review.`,
-		none: "No finished result is waiting for your review.",
-		noticeOn: (at: number) => `One notice at ${at} waiting; nothing is ever held.`,
-		noticeOff: "The waiting-results notice is off; nothing is ever held.",
+		none: "No results arrived for review since your last message.",
+		noticeOn: (at: number) => `One notice at ${at}. Work continues.`,
+		noticeOff: "Review notices are off.",
 	},
 
 	sessionFile: {

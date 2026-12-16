@@ -20,9 +20,9 @@ import { assertAttemptAgentBinding } from "./attempt-agent-identity.ts";
 import { latestAgentAttemptByDurableOrder, selectedTaskAttempt } from "./attempt-ordering.ts";
 import { nextRetryStateFromValue } from "./attempt-retry-state.ts";
 import { projectAttemptUsageEvent } from "./attempt-usage-generations.ts";
+import { rotateWorkerCheckpoints } from "./checkpoint-retention.ts";
 import {
 	type AgentBindingContract,
-	type AttemptCheckpoint,
 	type AttemptLease,
 	type ExecutionGrant,
 	MAX_ORCHESTRATION_AGENT_BINDINGS,
@@ -858,26 +858,13 @@ export function assertAttemptLeaseRenewalTransition(
 	return attempt;
 }
 
-export function assertAttemptCheckpointTransition(
-	state: TaskRuntimeProjection,
-	aggregateId: string,
-	checkpoint: AttemptCheckpoint,
-	leaseId: string,
-	occurredAt: string,
-): AttemptRuntimeState {
-	if (aggregateId !== checkpoint.attemptId) {
-		throw new DurableTaskRuntimeError(`Checkpointed attempt '${checkpoint.attemptId}' does not match its aggregate.`);
-	}
-	return assertRunningAttemptLease(state, checkpoint.attemptId, leaseId, checkpoint.fencingToken, occurredAt);
-}
-
 /** Progress and accounting registration require the same exact live execution authority. */
 export function assertRunningAttemptLease(
 	state: TaskRuntimeProjection,
 	attemptId: string,
 	leaseId: string,
 	fencingToken: number,
-	occurredAt: string,
+	occurredAt: string | number,
 ): AttemptRuntimeState {
 	const attempt = requireAttempt(state, attemptId);
 	if (attempt.status !== "running") {
@@ -1400,24 +1387,25 @@ export function applyOrchestrationEvent(
 			attempts[attemptId] = { ...attempt, admittedTurnOrigin: turnOrigin, updatedAt: event.occurredAt };
 			break;
 		}
+		case "attempt.checkpoint_rotated":
 		case "attempt.checkpointed": {
 			const checkpoint = checkpointFromValue(event.payload.checkpoint, "checkpoint");
-			const leaseId = string(event.payload.leaseId, "attempt.checkpointed.leaseId");
-			const attempt = assertAttemptCheckpointTransition(
+			const leaseId = string(event.payload.leaseId, "checkpoint.leaseId");
+			assertEventAggregateId(event, checkpoint.attemptId, "Checkpointed attempt");
+			let attempt = assertRunningAttemptLease(
 				state,
-				event.aggregateId,
-				checkpoint,
+				checkpoint.attemptId,
 				leaseId,
+				checkpoint.fencingToken,
 				event.occurredAt,
 			);
 			if (checkpoints[checkpoint.checkpointId]) {
 				throw new DurableTaskRuntimeError(`Checkpoint '${checkpoint.checkpointId}' was recorded more than once.`);
 			}
-			assertIdentifierListHasCapacity(
-				attempt.checkpointIds,
-				MAX_ORCHESTRATION_CHECKPOINTS,
-				"attempt checkpoint list",
-			);
+			if (event.type === "attempt.checkpoint_rotated") {
+				exactRecord(event.payload, event.type, ["checkpoint", "leaseId"]);
+				attempt = rotateWorkerCheckpoints(state, checkpoint);
+			}
 			assertRecordHasCapacity(checkpoints, MAX_ORCHESTRATION_CHECKPOINTS, "checkpoint");
 			checkpoints[checkpoint.checkpointId] = checkpoint;
 			attempts[checkpoint.attemptId] = {

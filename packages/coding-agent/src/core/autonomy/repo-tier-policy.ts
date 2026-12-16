@@ -27,6 +27,7 @@ import {
 	type ProtectedWritePaths,
 } from "./edge-policy.ts";
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
+import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
 import { findRepositoryGitDirectory, readCommonGitDir } from "./path-scope.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
@@ -568,14 +569,16 @@ export function enforceRepoTierBoundary(
 }
 
 /** Build root + worker repo-tier and local-test-on-demand boundary gates for `SessionEdgeIntentController`. */
-export function createSessionBoundaryGates(deps: {
-	getCwd: () => string;
-	getAgentDir: () => string;
-	getSettingsManager: () => { getEdgeSettings(): { readonly repoTier?: RepoTier } };
-	getOwnerRulePolicies: () => readonly OwnerRulePolicy[];
-	getLastUserRequest: () => string | undefined;
-	getSessionManager: () => SessionManager;
-}): {
+export function createSessionBoundaryGates(
+	deps: {
+		getCwd: () => string;
+		getAgentDir: () => string;
+		getSettingsManager: () => { getEdgeSettings(): { readonly repoTier?: RepoTier } };
+		getOwnerRulePolicies: () => readonly OwnerRulePolicy[];
+		getSessionManager: () => SessionManager;
+	},
+	localTests: LocalTestPermission,
+): {
 	readonly edgeDeps: { getRepoTier: () => RepoTier | undefined; getProtectedWritePaths: () => ProtectedWritePaths };
 	checkLocalTestExecution: (
 		toolName: string,
@@ -587,6 +590,7 @@ export function createSessionBoundaryGates(deps: {
 		args: unknown,
 		executionCwd: string,
 		getGrants: () => readonly EdgeGrantView[],
+		worker: WorkerTestCaller,
 	) => BeforeToolCallResult | undefined;
 } {
 	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined =>
@@ -597,12 +601,7 @@ export function createSessionBoundaryGates(deps: {
 		});
 	const getProtectedWritePaths = (cwd = deps.getCwd()): ProtectedWritePaths =>
 		thirdPartyProtectedWritePaths(cwd, deps.getAgentDir(), deps.getSessionManager());
-	const checkLocalTestExecution = createLocalTestExecutionChecker({
-		getOwnerRules: deps.getOwnerRulePolicies,
-		getAgentDir: deps.getAgentDir,
-		getCwd: deps.getCwd,
-		getOwnerTurnText: deps.getLastUserRequest,
-	});
+	const checkLocalTestExecution = createLocalTestExecutionChecker(deps, localTests);
 	const checkRepoBoundary = (
 		toolName: string,
 		args: unknown,
@@ -623,8 +622,8 @@ export function createSessionBoundaryGates(deps: {
 	return {
 		edgeDeps: { getRepoTier: () => resolveRepoTierForCwd(), getProtectedWritePaths: () => getProtectedWritePaths() },
 		checkLocalTestExecution,
-		checkWorkerBoundary: (toolName, args, executionCwd, getGrants) =>
-			checkLocalTestExecution(toolName, args, executionCwd) ??
+		checkWorkerBoundary: (toolName, args, executionCwd, getGrants, worker) =>
+			checkLocalTestExecution(toolName, args, executionCwd, worker) ??
 			checkRepoBoundary(toolName, args, executionCwd, getGrants),
 	};
 }

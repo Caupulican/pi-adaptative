@@ -104,8 +104,6 @@ export interface ContinuousChatRuntimeOptions {
 	closing?: AbortSignal;
 }
 
-type AppendAttempt = { status: "appended"; results: ContinuousChatAppendResult[] };
-
 interface CausalTarget {
 	target: ContinuousChatCompactionTarget;
 	/** Exclusive end of the messages the causal view may show. */
@@ -140,6 +138,8 @@ export class ContinuousChatRuntime {
 	private serialTail: Promise<void> = Promise.resolve();
 	private nextBoundaryId = 0;
 	private started = false;
+	/** A fresh, empty session can open the project's queue without taking on its model spend. */
+	private summariesRequested = false;
 	private stopping = false;
 	/** Restart holds stop new claims without cutting already paid requests. */
 	private dispatchHolds = 0;
@@ -206,7 +206,11 @@ export class ContinuousChatRuntime {
 		signal?.throwIfAborted();
 		const runtime = new ContinuousChatRuntime(options);
 		await options.store.acquireRuntimeLease(
-			{ label: options.label, onLost: () => runtime.handleLeaseLost() },
+			{
+				label: options.label,
+				onLost: () => runtime.handleLeaseLost(),
+				onProjectionInvalidated: () => runtime.requestSummaries(),
+			},
 			signal,
 		);
 		try {
@@ -230,11 +234,17 @@ export class ContinuousChatRuntime {
 	}
 
 	/** Logs up to CONTINUOUS_CHAT_MAX_BULK_INPUTS messages in one locked publication. A batch whose every unit is already logged is answered at once. */
-	async appendMany(inputs: readonly ContinuousChatAppendInput[]): Promise<ContinuousChatAppendResult[]> {
+	async appendMany(
+		inputs: readonly ContinuousChatAppendInput[],
+		origin: "conversation" | "history" = "conversation",
+	): Promise<ContinuousChatAppendResult[]> {
 		if (inputs.length === 0) return [];
 		const answered = await this.answerIfLogged(inputs);
-		if (answered !== undefined) return answered;
-		return (await this.serial(() => this.tryAppend(inputs))).results;
+		if (answered && this.summariesRequested) return answered;
+		const results = answered ?? (await this.serial(() => this.tryAppend(inputs)));
+		// A resumed conversation can have interrupted summaries. Checking an older session only needs work if it grew the log.
+		if (origin === "conversation" || results.some((result) => !result.deduplicated)) this.requestSummaries();
+		return results;
 	}
 
 	/** Every unit of every input is already logged: the read-only answer. Undefined when any unit is new. */
@@ -267,7 +277,6 @@ export class ContinuousChatRuntime {
 		await this.store.noteArrival(this.port.recoveryKey?.());
 		this.assertRunning();
 		signal?.throwIfAborted();
-		this.requestPump();
 		return this.serial(async () => {
 			this.assertRunning();
 			signal?.throwIfAborted();
@@ -275,6 +284,7 @@ export class ContinuousChatRuntime {
 			this.assertRunning();
 			signal?.throwIfAborted();
 			this.nextBoundaryId++;
+			this.requestSummaries();
 			return this.boundaryFor(snapshot);
 		});
 	}
@@ -291,7 +301,7 @@ export class ContinuousChatRuntime {
 			if (this.leaseLost) return;
 			throw error;
 		}
-		this.requestPump();
+		this.requestSummaries();
 	}
 
 	subscribe(listener: (event: ContinuousChatRuntimeEvent) => void): () => void {
@@ -487,7 +497,7 @@ export class ContinuousChatRuntime {
 		return result;
 	}
 
-	private async tryAppend(inputs: readonly ContinuousChatAppendInput[]): Promise<AppendAttempt> {
+	private async tryAppend(inputs: readonly ContinuousChatAppendInput[]): Promise<ContinuousChatAppendResult[]> {
 		this.assertRunning();
 		// Ids are contiguous, so every id at or above the published count before this append is new.
 		const firstNewId = await this.store.totalMessages();
@@ -497,8 +507,7 @@ export class ContinuousChatRuntime {
 				if (record.id >= firstNewId) this.emit({ type: "message", id: record.id });
 			}
 		}
-		this.requestPump();
-		return { status: "appended", results };
+		return results;
 	}
 
 	private boundaryFor(snapshot: ContinuousChatTurnSnapshot): ContinuousChatTurnBoundary {
@@ -528,6 +537,12 @@ export class ContinuousChatRuntime {
 	/** New claims may be dispatched: the runtime is not stopping, no restart holds it, and its owning session is not closing. */
 	private dispatchOpen(): boolean {
 		return !this.stopping && this.dispatchHolds === 0 && this.closing?.aborted !== true;
+	}
+
+	/** A logged or recovered conversation, a turn snapshot or a retry can activate model work for this runtime. */
+	private requestSummaries(): void {
+		this.summariesRequested = true;
+		this.requestPump();
 	}
 
 	/** Starts a dispatch pass unless one is running. A pass that is running re-checks once more before it exits. */
@@ -599,7 +614,8 @@ export class ContinuousChatRuntime {
 				this.clearHoldAlarm();
 				this.holdNoticed = undefined;
 			}
-			const item = hold ? await this.store.claimLocalWork() : await this.store.claimWork();
+			const localOnly = !this.summariesRequested || hold !== undefined;
+			const item = localOnly ? await this.store.claimLocalWork() : await this.store.claimWork();
 			if (item === "advanced") {
 				await yieldToEventLoop();
 				continue;
@@ -616,7 +632,7 @@ export class ContinuousChatRuntime {
 				if (!this.leaseLost) await this.recordOrRetain(item, { kind: "release" });
 				return;
 			}
-			this.startJob(item, hold !== undefined);
+			this.startJob(item, localOnly);
 			// Each claim ends a macrotask turn, whatever its awaits cost: a backlog whose store and model reads resolve in
 			// microtasks would otherwise hold timers and other I/O for its whole length. The loop condition re-checks dispatch,
 			// close and stop, so the yield is also their check point. A counter here would not fire: each pass claims one job,

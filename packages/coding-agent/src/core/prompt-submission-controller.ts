@@ -15,6 +15,7 @@ import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts
 import { stageNextTurnMessages } from "./agent-session-message-delivery.ts";
 import type { AgentSessionWorkState } from "./agent-session-work-state.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
+import type { LocalTestPermission } from "./autonomy/local-test-permission.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
 import type { CompactionController } from "./compaction-controller.ts";
 import type { CacheCustody } from "./context/cache-custody.ts";
@@ -105,6 +106,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	readonly compaction: Pick<CompactionController, "cancelIdlePreparation">;
 	readonly ownerChannel: Pick<OwnerChannelSession, "resolvePostflightScope">;
 	readonly ownerRules: Pick<DurableOwnerRuleStore, "record">;
+	readonly localTests?: Pick<LocalTestPermission, "stage">;
 	readonly backgroundLanes: Pick<BackgroundLaneController, "clearGoalAutoContinueTimer">;
 	readonly reflectionTurnLifecycle: Pick<ReflectionTurnLifecycle, "preemptFor" | "startDueTurn">;
 	readonly foregroundRecovery: Pick<
@@ -236,10 +238,6 @@ export class PromptSubmissionController {
 		return this.lastUserRequestValue;
 	}
 
-	setLastUserRequest(value: string): void {
-		this.lastUserRequestValue = value;
-	}
-
 	/**
 	 * The owner's words submitted through `steer()`/`followUp()`: accepted exactly as a prompt's words are (see `acceptInput`),
 	 * under the next owner submission order. Returns the identity and the order their judgment carries.
@@ -273,9 +271,11 @@ export class PromptSubmissionController {
 		};
 		if (acceptedOrder !== undefined) {
 			this.deps.registerOwnerWords(acceptedOrder, words);
+			const typed = ownerTypedText(words);
+			this.deps.localTests?.stage(this.deps.ownerInputs, input.inputId, acceptedOrder, typed);
 			this.deps.ownerInputs.whenDelivered(input.inputId, ({ entryId }) => {
 				if (stillOwner === undefined || stillOwner()) {
-					this.noteOwnerSpoke(words, entryId);
+					this.noteOwnerSpoke(words, entryId, typed);
 					return;
 				}
 				input.lapsed = true;
@@ -290,10 +290,10 @@ export class PromptSubmissionController {
 	}
 
 	/** The owner's delivered words, persisted as `entryId`: recorded as a rule and judged for a goal they set. */
-	private noteOwnerSpoke(words: OwnerWords, entryId: string): void {
+	private noteOwnerSpoke(words: OwnerWords, entryId: string, typed: string): void {
 		// An owner development directive is policy, not prompt text: it is captured durably here, with the entry that carried
 		// it, before that turn can be compacted away. Only typed words state one: a pasted directive is never the owner's.
-		this.deps.ownerRules.record(ownerTypedText(words), entryId);
+		this.deps.ownerRules.record(typed, entryId);
 		// The owner's words reached the session: an operator blocker waited for exactly that.
 		if (this.deps.getOperatorBlocker() !== undefined) this.deps.setOperatorBlocker(undefined);
 		this.ownerGoalIntent.noteDelivered(words, entryId, this.deps.findLastAssistantMessage());

@@ -1,102 +1,16 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { rmSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { WorkerDelegationController } from "../src/core/delegation/worker-delegation-controller.ts";
-import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
-import { createWorkerExecutionContract } from "../src/core/orchestration/worker-execution-contract.ts";
-
-const ROOT_AGENT = "root-agent";
-const sessionId = "tree-admission-session";
-const now = "2026-11-12T00:00:00.000Z";
-
-function executionContract(maxAttempts: number) {
-	const profile = {
-		schemaVersion: 1 as const,
-		profileId: "root-budget-fixture",
-		description: "Root profile for a durable worker tree budget test.",
-		role: "explorer" as const,
-		modelPolicy: {
-			mode: "fixed" as const,
-			candidates: [{ provider: "fixture", modelId: "model", thinkingLevel: "off" as const }],
-		},
-		capabilityCeiling: [],
-		toolNames: [],
-		resourceProfileNames: [],
-		dispatchProfileIds: [],
-		budget: { maxAttempts },
-		maxConcurrent: 1,
-		leaseTtlMs: 60_000,
-		requireIndependentVerification: false,
-		createdAt: now,
-		updatedAt: now,
-	};
-	return createWorkerExecutionContract({
-		worker: {
-			profile,
-			modelBinding: { provider: "fixture", modelId: "model", thinkingLevel: "off" },
-			authority: {
-				cwd: "/workspace",
-				capabilities: [],
-				toolNames: [],
-				readPaths: ["/workspace"],
-				writePaths: [],
-				deniedPaths: [],
-				budget: { maxAttempts },
-			},
-			resourcePointers: [],
-		},
-	});
-}
-
-function lifecycleFor(maxAttempts: number): { lifecycle: WorkerLifecycle; directory: string } {
-	const directory = mkdtempSync(path.join(tmpdir(), "pi-worker-tree-admission-"));
-	const lifecycle = new WorkerLifecycle({
-		orchestrationHome: ownerOrchestrationHome(directory),
-		sessionId,
-		now: () => Date.parse(now),
-	});
-	const resumeContext = {
-		provider: "pi" as const,
-		sessionId,
-		cwd: "/workspace",
-		resourceProfileNames: [],
-		contextPointers: [],
-	};
-	lifecycle.ensureAgent({ agentId: ROOT_AGENT, role: "explorer", resumeContext });
-	lifecycle.prepare(
-		{
-			instructions: "Root task",
-			executionContract: executionContract(maxAttempts),
-			requiredCapabilities: [],
-		},
-		ROOT_AGENT,
-	);
-	const attempt = lifecycle.getActiveAttempt(ROOT_AGENT)!;
-	const objectiveId = lifecycle.getTaskRuntimeSnapshot().tasks[ROOT_AGENT]!.task.objectiveId;
-	lifecycle.bindGrant(attempt.attemptId, {
-		schemaVersion: 1,
-		grantId: "root-grant",
-		objectiveId,
-		taskId: ROOT_AGENT,
-		attemptId: attempt.attemptId,
-		subjectId: ROOT_AGENT,
-		role: "explorer",
-		capabilities: [],
-		allowedTools: [],
-		resources: [],
-		readPaths: [],
-		writePaths: [],
-		deniedPaths: [],
-		budget: { maxAttempts },
-		policyVersion: "fixture",
-		decisionTrace: [],
-		issuedAt: now,
-	});
-	lifecycle.startAgent(ROOT_AGENT, ROOT_AGENT, 60_000);
-	return { lifecycle, directory };
-}
+import type { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
+import {
+	executionContract,
+	lifecycleFor,
+	now,
+	openWorkerLifecycle,
+	ROOT_AGENT,
+	sessionId,
+	startTask,
+} from "./fixtures/worker-lifecycle.ts";
 
 function failCurrentTask(lifecycle: WorkerLifecycle, taskId: string): void {
 	const attempt = lifecycle.getActiveAttempt(taskId)!;
@@ -123,31 +37,6 @@ function failCurrentTask(lifecycle: WorkerLifecycle, taskId: string): void {
 	);
 }
 
-function startTask(lifecycle: WorkerLifecycle, taskId: string): void {
-	const attempt = lifecycle.getActiveAttempt(taskId)!;
-	const task = lifecycle.getTaskRuntimeSnapshot().tasks[taskId]!.task;
-	lifecycle.bindGrant(attempt.attemptId, {
-		schemaVersion: 1,
-		grantId: `grant-${attempt.attemptId}`,
-		objectiveId: task.objectiveId,
-		taskId,
-		attemptId: attempt.attemptId,
-		subjectId: ROOT_AGENT,
-		role: "explorer",
-		capabilities: [],
-		allowedTools: [],
-		resources: [],
-		readPaths: [],
-		writePaths: [],
-		deniedPaths: [],
-		budget: { maxAttempts: 2 },
-		policyVersion: "fixture",
-		decisionTrace: [],
-		issuedAt: now,
-	});
-	lifecycle.startAgent(taskId, ROOT_AGENT, 60_000);
-}
-
 function addFailedRerun(lifecycle: WorkerLifecycle, taskId: string): void {
 	lifecycle.prepare(
 		{
@@ -158,7 +47,7 @@ function addFailedRerun(lifecycle: WorkerLifecycle, taskId: string): void {
 		},
 		taskId,
 	);
-	startTask(lifecycle, taskId);
+	startTask(lifecycle, taskId, ROOT_AGENT, 2);
 	failCurrentTask(lifecycle, taskId);
 }
 
@@ -234,11 +123,7 @@ describe("worker tree attempt admission at materialization", () => {
 			expect(attempt.dispatch.objectiveRouteOrigin).toEqual(origin);
 			expect(attempt.firstStartedAt).toBeUndefined();
 
-			const reopened = new WorkerLifecycle({
-				orchestrationHome: ownerOrchestrationHome(directory),
-				sessionId,
-				now: () => Date.parse(now),
-			});
+			const reopened = openWorkerLifecycle(directory);
 			expect(reopened.prepareAgentTurn(assignment).created).toBe(false);
 			expect(() =>
 				reopened.prepareAgentTurn({
@@ -246,7 +131,7 @@ describe("worker tree attempt admission at materialization", () => {
 					objectiveRouteOrigin: { ...origin, cycleId: "cycle_2_12ab34cd" },
 				}),
 			).toThrow();
-			startTask(reopened, attempt.taskId);
+			startTask(reopened, attempt.taskId, ROOT_AGENT, 2);
 			failCurrentTask(reopened, attempt.taskId);
 			const finished = reopened.getTaskRuntimeSnapshot().attempts[attempt.attemptId]!;
 			expect(finished.dispatch.objectiveRouteOrigin).toEqual(origin);
@@ -280,7 +165,7 @@ describe("worker tree attempt admission at materialization", () => {
 					instructions: "A later unrelated task for the same specialist.",
 					controlMessageId: "other-task",
 				});
-				startTask(lifecycle, other.attempt.taskId);
+				startTask(lifecycle, other.attempt.taskId, ROOT_AGENT, 2);
 				failCurrentTask(lifecycle, other.attempt.taskId);
 				if (otherAttempts === 2) addFailedRerun(lifecycle, other.attempt.taskId);
 				expect(lifecycle.getAgentTurnDispatch(ROOT_AGENT)!.taskId).toBe(other.attempt.taskId);

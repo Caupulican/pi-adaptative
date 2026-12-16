@@ -27,6 +27,8 @@ export interface ModelAndAuth extends ResolvedProviderRequestAuth {
 }
 
 export interface CompactionLoopDeps {
+	/** Adapt the first summarizer strategy only after the loop admits an actual LLM compaction. */
+	getInitialCycleParams?(initial: CompactionCycleParams, observedTokens: number): CompactionCycleParams;
 	measureLiveTokens(): number;
 	shouldCompact(tokens: number): boolean;
 	getPostApplyMargin(): number;
@@ -217,7 +219,11 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 			}));
 		}
 
-		const selected = selectCycleParams(cycle, lastCause, lastParams, baseKeepRecent);
+		const initial = selectCycleParams(cycle, lastCause, lastParams, baseKeepRecent);
+		const selected =
+			cycle === 1 && !deps.forceDeterministic
+				? (deps.getInitialCycleParams?.(initial, observedTokens) ?? initial)
+				: initial;
 		const selectedParams = deps.forceDeterministic ? { ...selected, deterministicOnly: true } : selected;
 		let params = enforceMonotonicProgress(selectedParams, lastParams, observedTokens, lastObservedTokens, lastCause);
 		lastObservedTokens = observedTokens;
@@ -316,6 +322,17 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 	return { kind: "failed", reason: "exhausted-compaction-cycles", cycles: MAX_CYCLES };
 }
 
+/** Retry a truncated summary with the established larger budget and smaller, chunked history. */
+export function compactionLengthRetryParams(params: CompactionCycleParams): CompactionCycleParams {
+	return {
+		...params,
+		modelTier: "session",
+		chunked: true,
+		keepRecentTokens: Math.max(1, Math.floor(params.keepRecentTokens / 2)),
+		summaryBudgetScale: Math.min(MAX_SUMMARY_BUDGET_SCALE, params.summaryBudgetScale * 2),
+	};
+}
+
 function selectCycleParams(
 	cycle: number,
 	cause: string,
@@ -348,13 +365,7 @@ function selectCycleParams(
 	};
 
 	if (cause === "length-stop") {
-		// The checkpoint ran past its output cap. A larger tier may have a bigger cap (the loop keeps the
-		// old tier when it resolves to the same model), but the change that actually lands is a bigger
-		// output budget over a smaller, chunked input: same-request retries only length-stop again.
-		params.modelTier = "session";
-		params.chunked = true;
-		params.keepRecentTokens = Math.max(1, Math.floor(lastParams.keepRecentTokens / 2));
-		params.summaryBudgetScale = Math.min(MAX_SUMMARY_BUDGET_SCALE, lastParams.summaryBudgetScale * 2);
+		return compactionLengthRetryParams(params);
 	} else if (cause === "gate-failed" || cause === "auth-failed") {
 		params.modelTier = "session";
 	} else if (cause === "input-overflow") {

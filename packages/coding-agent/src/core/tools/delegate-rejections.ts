@@ -10,6 +10,7 @@
 import { type CommsErrRecord, commsErr } from "../comms/comms-records.ts";
 import { MAX_WORKER_MESSAGE_CHARS } from "../delegation/worker-agent-message-options.ts";
 import { laneWorkerRefusalSkipRemedy } from "../model-capability.ts";
+import { WORKER_CHECKPOINT_CAPACITY } from "../orchestration/checkpoint-retention.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import type { CommsErrCode, CommsHintCode } from "../provider-prompt-contracts.ts";
 import { WORKER_BRIEF_GUIDANCE } from "./assign-tool-name.ts";
@@ -392,6 +393,13 @@ export function delegateStartRejection(reason: string): CommsErrRecord {
 			c: "E_LIMIT",
 			h: "REUSE",
 			m: "worker_agent_session_limit_reached: expected policy capacity, not instability.",
+		});
+	}
+	if (reason === WORKER_CHECKPOINT_CAPACITY) {
+		return commsErr({
+			c: "E_LIMIT",
+			h: "ASK_OWNER",
+			m: "Worker evidence and resume points fill this session's checkpoint store. No worker started. Reconcile outstanding work before delegating again. Changing models cannot free space.",
 		});
 	}
 	if (reason === "orchestration_projection_capacity_exhausted") {

@@ -14,12 +14,7 @@ import {
 	prepareCompaction,
 	shouldCompact,
 } from "../kernel/compaction/compaction.ts";
-import {
-	type CompactionCycleParams,
-	type CompactionLoopDeps,
-	NothingToCompactError,
-	runCompactionLoop,
-} from "../kernel/compaction/loop.ts";
+import { type CompactionCycleParams, NothingToCompactError } from "../kernel/compaction/loop.ts";
 import { MessageTokenTotals } from "../kernel/compaction/message-tokens.ts";
 import type { CompactionOwnerHistoryPort } from "../kernel/compaction/owner-history.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
@@ -48,10 +43,12 @@ import { combineUsage } from "../kernel/usage.ts";
 import { MaintenanceUsageRetentionError, type UsageComponent } from "../kernel/usage-components.ts";
 import { formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { compactionToolActivationDetails } from "./compaction/compaction-entry-details.ts";
+import { CompactionRouteMemory } from "./compaction/compaction-route-memory.ts";
 import { compactionCallOrigin } from "./compaction/compaction-spend.ts";
 import {
 	compactionCauseWords,
 	compactionFailureWords,
+	compactionRetryHandler,
 	EARLY_COMPACTION_DEFERRAL_WORDS,
 } from "./compaction/compaction-words.ts";
 import {
@@ -95,7 +92,6 @@ import type { ExtensionRunner, SessionBeforeCompactResult } from "./extensions/i
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
 import { type ContinuousChatWire, resolveContinuousChatTurnStart } from "./memory/continuous-chat-projection.ts";
 import type { IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts";
-import type { RequestAuth } from "./request-auth.ts";
 import type { RuntimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { LatestCompactionEntryScan } from "./session-entry-index.ts";
@@ -301,7 +297,6 @@ export interface CompactionControllerDeps {
 	 */
 	commitPendingTurnMessages?(): void;
 	getCompactionModelSetting(): string;
-	getRequestAuth(model: Model<Api>): Promise<RequestAuth>;
 	resolveModelAndAuth: CompactionSupport["resolveModelAndAuth"];
 	resolveModel(sessionModel: Model<Api>): Model<Api>;
 	getSelectionReason(): string | undefined;
@@ -460,6 +455,9 @@ export class CompactionController {
 
 	/** Set by {@link close}: the session is closing and no new provider call starts from this owner. */
 	private closed = false;
+	private readonly compactionRoutes = new CompactionRouteMemory(() =>
+		this.closed ? undefined : this.deps.sessionManager.getSessionId(),
+	);
 	/** Manual compactions in flight, so a closing session can wait for them (see {@link settled}). */
 	private readonly manualRuns = new Set<Promise<CompactionResult>>();
 
@@ -1278,16 +1276,14 @@ export class CompactionController {
 		await this.planEvidenceRetention(signal);
 
 		const selectedCompactionModel = this.deps.resolveModel(sessionModel);
-		if (this.deps.isRawStream()) await this.deps.getRequestAuth(selectedCompactionModel);
 		const selectionReason = this.deps.getSelectionReason() ?? "unknown";
 		const settings = this.deps.getAdaptedSettings();
 		const initialBranch = this.getCompactionBranch();
 		const initialPreparation = this.prepareCompactionWithPackedHostRecords(initialBranch, settings);
 		if (!initialPreparation) {
 			const lastEntry = initialBranch[initialBranch.length - 1];
-			if (lastEntry?.type === "compaction" && isWholePathCompaction(initialBranch, lastEntry)) {
+			if (lastEntry?.type === "compaction" && isWholePathCompaction(initialBranch, lastEntry))
 				throw new Error("Already compacted");
-			}
 			throw new Error("Nothing to compact (session too small)");
 		}
 		this.beginCompactionLifecycle(initialPreparation, "manual");
@@ -1304,42 +1300,48 @@ export class CompactionController {
 		}
 
 		let appliedResult: CompactionResult | undefined;
-		const outcome = await runCompactionLoop({
-			measureLiveTokens: () => Math.max(this.deps.estimateCurrentContextTokens(this.deps.agent.state.messages), 1),
-			shouldCompact: () => true,
-			getPostApplyMargin: () => 0,
-			getBranch: () => this.getCompactionBranch(),
-			getBaseKeepRecentTokens: () => settings.keepRecentTokens,
-			resolveModelAndAuth: (tier) =>
-				this.deps.resolveModelAndAuth(tier === "cheap" ? selectedCompactionModel : sessionModel, sessionModel),
-			summarizeAndVerify: async (params, model, auth, branch) => {
-				const preparation = this.prepareRetry(branch, settings, params, "manual");
-				const thinking = this.deps.resolveThinkingLevel(model, sessionModel);
-				const result = await this.retrySummary(
-					preparation,
-					model,
-					sessionModel,
-					auth,
-					instructions,
-					signal,
-					() => thinking,
-					params,
-				);
-				return { result };
+		const outcome = await this.compactionRoutes.run(
+			selectedCompactionModel,
+			sessionModel,
+			selectionReason === "router_cheap",
+			{
+				measureLiveTokens: () =>
+					Math.max(this.deps.estimateCurrentContextTokens(this.deps.agent.state.messages), 1),
+				shouldCompact: () => true,
+				getPostApplyMargin: () => 0,
+				getBranch: () => this.getCompactionBranch(),
+				getBaseKeepRecentTokens: () => settings.keepRecentTokens,
+				resolveModelAndAuth: (tier) =>
+					this.deps.resolveModelAndAuth(tier === "cheap" ? selectedCompactionModel : sessionModel, sessionModel),
+				summarizeAndVerify: async (params, model, auth, branch) => {
+					const preparation = this.prepareRetry(branch, settings, params, "manual");
+					const thinking = this.deps.resolveThinkingLevel(model, sessionModel);
+					const result = await this.retrySummary(
+						preparation,
+						model,
+						sessionModel,
+						auth,
+						instructions,
+						signal,
+						() => thinking,
+						params,
+					);
+					return { result };
+				},
+				buildDeterministicCheckpoint: (params) => {
+					const preparation = this.prepareRetry(initialBranch, settings, params, "manual");
+					return { result: createDeterministicCompaction(preparation) };
+				},
+				apply: async (result) => {
+					if (signal.aborted) throw new Error("Compaction cancelled");
+					await this.applyResult(result, false);
+					appliedResult = result;
+				},
+				verifyPostApplyEffect: () => false,
+				onTransition: this.onCompactionRetry,
+				signal,
 			},
-			buildDeterministicCheckpoint: (params) => {
-				const preparation = this.prepareRetry(initialBranch, settings, params, "manual");
-				return { result: createDeterministicCompaction(preparation) };
-			},
-			apply: async (result) => {
-				if (signal.aborted) throw new Error("Compaction cancelled");
-				await this.applyResult(result, false);
-				appliedResult = result;
-			},
-			verifyPostApplyEffect: () => false,
-			onTransition: this.onCompactionRetry,
-			signal,
-		});
+		);
 		this.markCompactionLoopEnded();
 
 		if (outcome.kind === "failed") {
@@ -1352,9 +1354,8 @@ export class CompactionController {
 			}));
 			throw new Error(compactionFailureWords(outcome.reason));
 		}
-		if (outcome.kind === "skip" || !appliedResult) {
+		if (outcome.kind === "skip" || !appliedResult)
 			throw new Error(outcome.kind === "skip" ? outcome.reason : "Compaction failed");
-		}
 		this.finishAppliedCompaction("manual", appliedResult, false);
 		return appliedResult;
 	}
@@ -1377,20 +1378,10 @@ export class CompactionController {
 			message: `Compaction fell back to a facts-only summary because ${compactionCauseWords(cause)}: the narrative summary was lost and only files and task facts were kept. The model will re-read what it needs; expect slower turns until it recovers context.`,
 		});
 	}
-
-	/** A checkpoint attempt failed and the run tries again: the owner hears why in words; the raw cause, detail and summarizer stay in the log. */
-	private readonly onCompactionRetry: CompactionLoopDeps["onTransition"] = ({ cycle: attempt, cause, detail }) => {
-		harnessLog.debug("ui", "a compaction attempt failed and is retried", () => ({
-			attempt,
-			cause,
-			detail: detail ?? null,
-			summarizer: this.deps.describeSummarizer(),
-		}));
-		this.deps.emit({
-			type: "warning",
-			message: `Retrying the compaction (attempt ${attempt}) because ${compactionCauseWords(cause)}.`,
-		});
-	};
+	private readonly onCompactionRetry = compactionRetryHandler(
+		() => this.deps.describeSummarizer(),
+		(message) => this.deps.emit({ type: "warning", message }),
+	);
 
 	async check(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 		const settings = this.deps.getAdaptedSettings();
@@ -1645,63 +1636,70 @@ export class CompactionController {
 				);
 				if (preflightPreparation) this.beginCompactionLifecycle(preflightPreparation, reason);
 			}
-			const outcome = await runCompactionLoop({
-				getBranch: () => this.getCompactionBranch(),
-				measureLiveTokens: () => options.initialTokens ?? this.measureLiveContextTokens(),
-				shouldCompact:
-					reason === "threshold"
-						? (tokens) => shouldCompact(tokens, contextWindow, settings, model.autoCompactionTriggerTokens)
-						: () => true,
-				getPostApplyMargin: () => margin,
-				getBaseKeepRecentTokens: () => settings.keepRecentTokens,
-				resolveModelAndAuth: async (modelTier) =>
-					this.deps.resolveModelAndAuth(modelTier === "session" ? model : this.deps.resolveModel(model), model),
-				summarizeAndVerify: async (params, compactModel, auth, branchEntries) => {
-					fromExtension = false;
-					const preparation = this.prepareRetry(branchEntries, settings, params, reason);
-					// One event-driven handoff per compaction run; every retry reuses this bounded value.
-					if (!instructionsReady) {
-						instructions = await this.buildCompactionInstructions();
-						instructionsReady = true;
-					}
-					const thinking = this.deps.resolveThinkingLevel(compactModel, model);
-					const extension = await this.getExtensionCompaction(preparation, branchEntries, instructions, signal);
-					if (extension.cancelled) {
-						extensionCancelled = true;
-						throw new Error("auto-compaction-cancelled");
-					}
-					if (extension.result) {
-						fromExtension = true;
-						return { result: extension.result };
-					}
-					const result = await this.retrySummary(
-						preparation,
-						compactModel,
-						model,
-						auth,
-						instructions,
-						signal,
-						() => thinking,
-						params,
-					);
-					return { result };
+			let auxiliary = model;
+			const outcome = await this.compactionRoutes.run(
+				() => (auxiliary = this.deps.resolveModel(model)),
+				model,
+				() => this.deps.getSelectionReason() === "router_cheap",
+				{
+					getBranch: () => this.getCompactionBranch(),
+					measureLiveTokens: () => options.initialTokens ?? this.measureLiveContextTokens(),
+					shouldCompact:
+						reason === "threshold"
+							? (tokens) => shouldCompact(tokens, contextWindow, settings, model.autoCompactionTriggerTokens)
+							: () => true,
+					getPostApplyMargin: () => margin,
+					getBaseKeepRecentTokens: () => settings.keepRecentTokens,
+					resolveModelAndAuth: async (modelTier) =>
+						this.deps.resolveModelAndAuth(modelTier === "session" ? model : auxiliary, model),
+					summarizeAndVerify: async (params, compactModel, auth, branchEntries) => {
+						fromExtension = false;
+						const preparation = this.prepareRetry(branchEntries, settings, params, reason);
+						// One event-driven handoff per compaction run; every retry reuses this bounded value.
+						if (!instructionsReady) {
+							instructions = await this.buildCompactionInstructions();
+							instructionsReady = true;
+						}
+						const thinking = this.deps.resolveThinkingLevel(compactModel, model);
+						const extension = await this.getExtensionCompaction(preparation, branchEntries, instructions, signal);
+						if (extension.cancelled) {
+							extensionCancelled = true;
+							throw new Error("auto-compaction-cancelled");
+						}
+						if (extension.result) {
+							fromExtension = true;
+							return { result: extension.result };
+						}
+						const result = await this.retrySummary(
+							preparation,
+							compactModel,
+							model,
+							auth,
+							instructions,
+							signal,
+							() => thinking,
+							params,
+						);
+						return { result };
+					},
+					buildDeterministicCheckpoint: (params) => {
+						const branch = this.getCompactionBranch();
+						const preparation = this.prepareRetry(branch, settings, params, reason);
+						fromExtension = false;
+						return { result: createDeterministicCompaction(preparation) };
+					},
+					apply: async (result) => {
+						lastCompaction = result;
+						await this.applyResult(result, fromExtension);
+					},
+					verifyPostApplyEffect: reason !== "threshold" || options.singlePass ? () => false : undefined,
+					allowTrailingCompactionAsPrevious: options.allowTrailingCompactionAsPrevious,
+					forceDeterministic: options.forceDeterministic,
+					onTransition: this.onCompactionRetry,
+					signal,
 				},
-				buildDeterministicCheckpoint: (params) => {
-					const branch = this.getCompactionBranch();
-					const preparation = this.prepareRetry(branch, settings, params, reason);
-					fromExtension = false;
-					return { result: createDeterministicCompaction(preparation) };
-				},
-				apply: async (result) => {
-					lastCompaction = result;
-					await this.applyResult(result, fromExtension);
-				},
-				verifyPostApplyEffect: reason !== "threshold" || options.singlePass ? () => false : undefined,
-				allowTrailingCompactionAsPrevious: options.allowTrailingCompactionAsPrevious,
-				forceDeterministic: options.forceDeterministic,
-				onTransition: this.onCompactionRetry,
-				signal,
-			});
+				() => !fromExtension,
+			);
 			this.markCompactionLoopEnded();
 
 			if (outcome.kind === "skip") {

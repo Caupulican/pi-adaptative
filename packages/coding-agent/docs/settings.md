@@ -200,7 +200,7 @@ Fitness applicability is intentionally split by autonomy level:
 
 - Class A autonomous adoption requires proof on this host: executor direct uses `toolCall`, curation uses `digest`, and scout `"auto"` uses `research` + `toolCall`.
 - Class B routed turns are subtractive and opt-in via `modelRouter.fitnessGate`: cheap uses `research` + `toolCall`; medium/expensive use `worker` + `toolCall`. Unprobed tier models pass. Routing itself is judged by System One, not a fitness-gated lane.
-- Compaction summarizer auto-selection is always-on subtractive composition: when `compaction.model` is `auto`, a router cheap model with a probed failed `digest` lane falls back to the session model; unprobed cheap models still pass, and exhausted explicit/cheap summarizers fall back visibly.
+- Compaction summarizer auto-selection is always-on subtractive composition: when `compaction.model` is `auto`, a router cheap model with a probed failed `digest` lane falls back to the session model; unprobed cheap models still pass, and exhausted explicit/cheap summarizers fall back visibly. After two automatic summaries hit the output limit and recover on the session model, Pi starts with those working settings for similar histories in this session. A history less than half the size can try the cheaper model again.
 - Class C explicit user choices are sovereign: explicit `/model` and explicit `scout.model` patterns are not router-gated, except for the existing all-lanes-failed adoption backstop and runtime output checks.
 - Worker task-fitness judgments require `modelRouter.fitnessGate: true`, the router, and System One. Ordinary bot creation by the owner or root does not opt in. With the gate off, startup, queued dispatch, and execution do not require a task-fitness judgment. Authentication, model availability, permissions, capacity, and lifecycle checks still apply. With the gate on, all worker models require accepted task fitness; there are no model-specific waivers.
 
@@ -642,11 +642,11 @@ The host's task_steps checklist page is packed the same way and is recognized by
 
 ### Proof sheets
 
-When a goal completes, a worker's result arrives or a plan's combined result settles, the host shows a proof sheet before the model's words: the commands that ran, which check covered which requirement, the changed files no check touched, assumptions, the brief's done line and out-of-scope items, and the stakes. `/status` counts the results with a proof sheet that arrived since your last message.
+When a goal completes, a worker's result arrives or a plan's combined result settles, the host shows a proof sheet before the model's words: the commands that ran, which check covered which requirement, the changed files no check touched, assumptions, the brief's done line and out-of-scope items, and the stakes. `/status` counts reviewable results delivered since your last message. Empty cancellations from abandoned startup or capacity refusals stay in the transcript and do not add to the count.
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `proofSheets.reviewWaitingNoticeAt` | number | `5` | Give one notice when this many results wait since your last message (at most 100; `0` turns the notice off). It never holds work. |
+| `proofSheets.reviewWaitingNoticeAt` | number | `5` | Give one notice when this many reviewable results arrive since your last message (up to 100, with `0` turning the notice off). It never holds work. |
 
 ### Explanation style
 
@@ -659,6 +659,8 @@ When a goal completes, a worker's result arrives or a plan's combined result set
 Use `/memory system` to inspect the selected system, `/memory system icm` to select ICM explicitly, and `/memory system okf` to opt in to OKF. Switching applies to the current directory profile and requires an idle session; it rebuilds memory providers and tools rather than requiring a process restart. A failed switch is reported as a failure, not as successful activation.
 
 **ICM mode** stores persistent Markdown memory in the user catalog under `~/.pi/agent/memory` and stores reusable pipelines under `~/.pi/agent/pipelines`. The current workspace remains the project source and task-artifact boundary; ICM does not scaffold memory or pipeline folders there unless the user explicitly requests project-local artifacts. Only routing and scoped path pointers are surfaced automatically; references and working artifacts are read or searched on demand with native tools. Large files remain on disk and can be read in pages. Read-response and model-context limits are resource controls, not storage quotas. Reference contents remain evidence, not tool authority or new security instructions.
+
+Opening an empty chat leaves queued model summaries idle. Pi can still maintain local history. Current conversation activity, newly imported history, a summary retry or a required rebuild can start background summaries under the configured budget. Replaying an already imported prior session alone does not start them.
 
 The legacy file-store and OKF stores, memory CRUD actions, automatic memory retrieval and prompt memory blocks, persona and automatic memory reflection are inactive in ICM mode. Existing legacy files are preserved unchanged; switching does not migrate or delete them. Switching back restores their availability. Historical generated legacy recall is excluded from the active ICM provider view without deleting the session transcript.
 

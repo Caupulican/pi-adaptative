@@ -180,17 +180,15 @@ export interface ContinuousChatRuntimeLeaseOptions {
 	label?: string;
 	/** Called once, when this store finds its lease taken or removed. Nothing is written after it. */
 	onLost: () => void;
+	/** A changed history projection needs a new summary suffix, even during startup. */
+	onProjectionInvalidated?: () => void;
 }
 
 /** The key of the store's one retained runtime-lease release. */
 const RUNTIME_LEASE_RELEASE_KEY = "runtime-lease";
 
 /** The lease this store holds. `releaseAtExit` is the registered best-effort release for process exit. */
-interface HeldRuntimeLease {
-	token: string;
-	onLost: () => void;
-	releaseAtExit: () => void;
-}
+type HeldRuntimeLease = ContinuousChatRuntimeLeaseOptions & { token: string; releaseAtExit: () => void };
 
 /** Views caught up to the root revision they were settled against. */
 interface SettledViews {
@@ -440,7 +438,7 @@ export class ContinuousChatStore {
 		const record = createContinuousChatLeaseRecord({ label: options.label, now: new Date() });
 		const token = record.token;
 		const releaseAtExit = (): void => releaseContinuousChatLeaseSync(this.leaseFile, token);
-		const candidate: HeldRuntimeLease = { token, onLost: options.onLost, releaseAtExit };
+		const candidate: HeldRuntimeLease = { ...options, token, releaseAtExit };
 		try {
 			await this.withProjectLock(async () => {
 				// Another acquisition may have passed the first check while this one waited for the lock.
@@ -1062,6 +1060,7 @@ export class ContinuousChatStore {
 			await this.reconcileNodeIndexesLocked(root.nextId, signal);
 			await this.reconcileQueueLocked(root, signal);
 			this.requireScheduler().invalidateSuffix(cutoff);
+			this.lease?.onProjectionInvalidated?.();
 			this.clearReadCaches();
 			root = await this.writeRootLocked({ ...root, revision: root.revision + 1 });
 		}

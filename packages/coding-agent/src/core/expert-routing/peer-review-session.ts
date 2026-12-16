@@ -31,6 +31,7 @@ import {
 } from "./peer-session-store.ts";
 
 const systemPrompt = buildPeerReviewSystemPrompt(JSON.stringify(reportSchema));
+const CITATION_POLICY = "verbatim";
 const MAX_HISTORY_TOKENS = 24_000;
 const MAX_REPLY_TOKENS = 8_192;
 
@@ -49,20 +50,28 @@ export function bindPeerSession(cwd: string, model: Model<Api>): PeerSessionBind
 	};
 }
 
-export function peerSnapshot(input: PeerReviewRequest, objective: unknown, loop?: PeerReviewLoopSummary): string {
-	return JSON.stringify({
-		roundGuidance: peerReviewRoundInstructions(loop),
+/** The caller's part of the review, in the same field order for the paid request and its replay identity. */
+export function peerReviewMaterial(input: PeerReviewRequest) {
+	return {
 		stage: input.stage,
 		objective: input.objective,
-		rootObjective: objective,
 		artifact: input.artifact,
 		evidence: input.evidence,
 		...(input.newlyModifiedFiles?.length ? { newlyModifiedFiles: input.newlyModifiedFiles } : {}),
+	};
+}
+
+export function peerSnapshot(input: PeerReviewRequest, objective: unknown, loop?: PeerReviewLoopSummary): string {
+	return JSON.stringify({
+		citationPolicy: CITATION_POLICY,
+		roundGuidance: peerReviewRoundInstructions(loop),
+		...peerReviewMaterial(input),
+		rootObjective: objective,
 	});
 }
 
 /** Never let a quotation from an older consultation ground today's finding. Recovery uses the identical rule. */
-function assess(request: string, text: string) {
+function assess(request: string, text: string, recovery = false) {
 	if (text.length > 24_000) throw new Error("Peer review exceeds the bounded response limit");
 	const report = parsePeerReviewReport(text, reportSchema);
 	const input: unknown = JSON.parse(request);
@@ -73,9 +82,18 @@ function assess(request: string, text: string) {
 		typeof input.evidence !== "string"
 	)
 		throw new Error("Malformed peer review snapshot.");
+	const snapshot = { artifact: input.artifact, evidence: input.evidence };
+	if (input.citationPolicy === CITATION_POLICY) return groundPeerFindings(report, snapshot);
+	// Only unversioned, string-only exchanges saved before this policy may use the old quotation rules.
+	if (
+		!recovery ||
+		input.citationPolicy !== undefined ||
+		report.findings.some((finding) => Array.isArray(finding.evidence))
+	)
+		throw new Error("Unknown peer review citation policy.");
 	const root =
 		typeof input.rootObjective === "string" ? input.rootObjective : (JSON.stringify(input.rootObjective) ?? "");
-	return groundPeerFindings(report, [input.objective, root, input.artifact, input.evidence]);
+	return groundPeerFindings(report, { ...snapshot, legacyObjectives: [input.objective, root] });
 }
 
 function prompt(request: string, timestamp: number): UserMessage {
@@ -229,5 +247,5 @@ export function consultPeer(store: PeerSessionStore, call: Consultation) {
 }
 
 export function recoveredAssessment(saved: NonNullable<ReturnType<PeerSessionStore["recover"]>>) {
-	return assess(saved.turn.request, assistantResultText({ content: saved.turn.answer }));
+	return assess(saved.turn.request, assistantResultText({ content: saved.turn.answer }), true);
 }

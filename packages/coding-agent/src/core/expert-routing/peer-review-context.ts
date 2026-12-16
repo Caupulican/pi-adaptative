@@ -19,7 +19,7 @@ import { TASK_DIRECTORY_STATE_CUSTOM_TYPE } from "../tasks/session-task-director
 import { restoreTaskDirectoryState } from "../tasks/task-directory-state.ts";
 import { resolveToCwd } from "../tools/path-utils.ts";
 import { type ConsultationExcerpt, captureConsultation } from "./peer-consultation.ts";
-import type { PeerConsultation } from "./peer-review-contract.ts";
+import type { PeerConsultation, PeerReport, PeerResponse } from "./peer-review-contract.ts";
 import { PeerReviewJournal, type PeerReviewScope } from "./peer-review-journal.ts";
 import type { PeerVerification } from "./peer-review-verification.ts";
 import { PeerSessionStore } from "./peer-session-store.ts";
@@ -345,7 +345,8 @@ export function filterAdditionalVerificationScopes(
 	return [...new Set(scopes)];
 }
 
-function comparableText(text: string): string {
+/** Preserve the original disposition when recovering an interrupted, pre-verbatim paid exchange. */
+function legacyComparableText(text: string): string {
 	return text
 		.split(/\r?\n/)
 		.map((line) => line.replace(/^\s*\d+[:|]\s?/, ""))
@@ -356,8 +357,8 @@ function comparableText(text: string): string {
 		.trim();
 }
 
-function quoteMatchesHaystack(rawQuote: string, haystack: readonly string[]): boolean {
-	const quote = comparableText(rawQuote);
+function legacyQuoteMatches(rawQuote: string, haystack: readonly string[]): boolean {
+	const quote = legacyComparableText(rawQuote);
 	if (quote.length === 0) return false;
 	if (haystack.some((text) => text.includes(quote))) return true;
 	const segments = quote
@@ -372,33 +373,36 @@ function quoteMatchesHaystack(rawQuote: string, haystack: readonly string[]): bo
  * dropped and disclosed in the limitations, so one ungrounded quote does not discard a paid review's grounded findings. A review
  * whose findings all drop becomes insufficient evidence, never a clean one.
  */
-export function groundPeerFindings<
-	TReport extends {
-		verdict: string;
-		findings: { summary: string; evidence: string; requiredCheck: string }[];
-		limitations: string[];
-	},
->(
-	report: TReport,
-	snapshot: readonly string[],
-): { report: TReport; dropped: { summary: string; quotedEvidence: string }[] } {
-	const haystack = snapshot.map(comparableText);
-	const kept: TReport["findings"] = [];
+export function groundPeerFindings(
+	report: PeerResponse,
+	snapshot: { artifact: string; evidence: string; legacyObjectives?: readonly string[] },
+): { report: PeerReport; dropped: { summary: string; quotedEvidence: string }[] } {
+	const legacy = snapshot.legacyObjectives?.concat(snapshot.artifact, snapshot.evidence).map(legacyComparableText);
+	const kept: PeerReport["findings"] = [];
 	const dropped: { summary: string; quotedEvidence: string }[] = [];
 	for (const finding of report.findings) {
-		if (quoteMatchesHaystack(finding.evidence, haystack)) kept.push(finding);
-		else dropped.push({ summary: finding.summary, quotedEvidence: finding.evidence.slice(0, 200) });
+		const quotes = Array.isArray(finding.evidence) ? finding.evidence : [finding.evidence];
+		// Check each literal before joining. Punctuation, short tokens and spread syntax are part of the evidence.
+		const grounded = quotes.every((quote) =>
+			legacy
+				? legacyQuoteMatches(quote, legacy)
+				: quote.trim() && (snapshot.artifact.includes(quote) || snapshot.evidence.includes(quote)),
+		);
+		const evidence = quotes.join(" … ");
+		if (grounded) kept.push({ ...finding, evidence });
+		else dropped.push({ summary: finding.summary, quotedEvidence: evidence.slice(0, 200) });
 	}
-	if (dropped.length === 0) return { report, dropped };
 	const disclosure = dropped.map((entry) =>
 		`Not verified, quote absent from the supplied snapshot: ${entry.summary}`.slice(0, 1000),
 	);
 	const limitations = [...disclosure, ...report.limitations];
 	return {
-		report:
-			kept.length > 0
-				? { ...report, findings: kept, limitations }
-				: { ...report, verdict: "insufficient_evidence", findings: [], limitations },
+		report: {
+			...report,
+			verdict: dropped.length && !kept.length ? "insufficient_evidence" : report.verdict,
+			findings: kept,
+			limitations,
+		},
 		dropped,
 	};
 }

@@ -229,7 +229,7 @@ function applyAccountingEvent(state: HistoricalWorkerAccountingState, event: Orc
 		if (attempt && payload.agentId !== undefined) attempt.agentId = identity(payload.agentId, "leased agent");
 		return;
 	}
-	if (event.type === "attempt.checkpointed") {
+	if (event.type === "attempt.checkpointed" || event.type === "attempt.checkpoint_rotated") {
 		const checkpoint = record(payload.checkpoint, "checkpoint");
 		const attempt = state.attempts.get(identity(checkpoint.attemptId, "checkpoint attempt"));
 		if (attempt && !attempt.accounting && checkpoint.usage !== undefined) attempt.usage = usage(checkpoint.usage);

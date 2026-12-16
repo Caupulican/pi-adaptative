@@ -1,4 +1,4 @@
-import { type Static, Type } from "typebox";
+import { type Static, type TSchema, Type } from "typebox";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
 import { MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "./system-one-choice.ts";
 
@@ -123,17 +123,30 @@ export const peerConsultationSchema = Type.Object(
 );
 export type PeerConsultation = Static<typeof peerConsultationSchema>;
 
-/** One finding contract for provider responses and durable advisor receipts. */
-export const peerFindingsSchema = Type.Array(
-	Type.Object(
-		{
-			summary: Type.String({ minLength: 1, maxLength: 1000 }),
-			evidence: Type.String({ minLength: 1, maxLength: 1000 }),
-			requiredCheck: Type.String({ minLength: 1, maxLength: 1000 }),
-		},
-		{ additionalProperties: false },
-	),
-	{ maxItems: 8 },
+function findingsSchema<T extends TSchema>(evidence: T) {
+	return Type.Array(
+		Type.Object(
+			{
+				summary: Type.String({ minLength: 1, maxLength: 1000 }),
+				evidence,
+				requiredCheck: Type.String({ minLength: 1, maxLength: 1000 }),
+			},
+			{ additionalProperties: false },
+		),
+		{ maxItems: 8 },
+	);
+}
+
+const quotation = Type.String({ minLength: 1, maxLength: 1000 });
+export const peerFindingsSchema = findingsSchema(quotation);
+
+// Eight short excerpts plus their separators fit the journal's existing 1,000-character field.
+const reviewerEvidence = Type.Union(
+	[quotation, Type.Array(Type.String({ minLength: 1, maxLength: 120 }), { minItems: 1, maxItems: 8 })],
+	{
+		description:
+			"Copy one verbatim passage from the current artifact or evidence. For separate passages use an array of exact strings. Put explanations and source labels in summary. Do not add prose, markup or ellipses to quotations.",
+	},
 );
 
 export const reportSchema = Type.Object(
@@ -144,9 +157,10 @@ export const reportSchema = Type.Object(
 			Type.Literal("insufficient_evidence"),
 		]),
 		summary: Type.String({ minLength: 1, maxLength: 2000 }),
-		findings: peerFindingsSchema,
+		findings: findingsSchema(reviewerEvidence),
 		limitations: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 8 }),
 	},
 	{ additionalProperties: false },
 );
-export type PeerReport = Static<typeof reportSchema>;
+export type PeerResponse = Static<typeof reportSchema>;
+export type PeerReport = Omit<PeerResponse, "findings"> & { findings: Static<typeof peerFindingsSchema> };

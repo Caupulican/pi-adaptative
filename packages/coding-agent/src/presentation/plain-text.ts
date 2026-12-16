@@ -28,6 +28,23 @@ export function plainName(id: string): string {
 	return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
+const WORKER_TURN_ID = /^(?:mailbox|native)-turn-[a-f0-9]{64}$/;
+
+function visibleWorkerName(value?: string): string | undefined {
+	return typeof value === "string" && !WORKER_TURN_ID.test(stripVTControlCharacters(value).trim()) ? value : undefined;
+}
+
+/** An expanded delegate row keeps ordinary lane names but omits per-turn routing keys from both title and metadata. */
+export function workerPanelIdentity(worker: { label?: string; laneId?: string }) {
+	const title = visibleWorkerName(worker.label);
+	const lane = visibleWorkerName(worker.laneId);
+	return {
+		label:
+			title ?? lane ?? (worker.laneId || worker.label ? interfaceText().agentsOverlay.unnamedTask : "worker lane"),
+		metaId: title ? lane : undefined,
+	};
+}
+
 /** Compact work title, never a routing key, model payload or fan-out's shared instructions. */
 export function workerTitle(label: string | undefined): string {
 	const text = stripVTControlCharacters(label ?? "")
@@ -35,12 +52,7 @@ export function workerTitle(label: string | undefined): string {
 		.trim();
 	const tag = /^\[([^/\]]+)\/([^\]]+)\](?: |$)/.exec(text);
 	if (tag && FANOUT_GROUP_ID_PATTERN.test(tag[1]!) && isFanoutMemberId(tag[2]!)) return plainName(tag[2]!);
-	if (
-		!text ||
-		isGeneratedWorkerLaneId(text) ||
-		/^(?:mailbox|native)-turn-[a-f0-9]{64}$/.test(text) ||
-		isModelFacingText(text)
-	)
+	if (!text || isGeneratedWorkerLaneId(text) || WORKER_TURN_ID.test(text) || isModelFacingText(text))
 		return interfaceText().agentsOverlay.unnamedTask;
 	return truncateToWidth(text, 44, "…");
 }

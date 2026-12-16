@@ -333,12 +333,9 @@ export const AUTONOMY_STATUS = {
 	},
 
 	review: {
-		waitingOne: "1 resultado concluído chegou desde a sua última mensagem e espera a sua revisão.",
-		waitingMany: (count: number) =>
-			`${count} resultados concluídos chegaram desde a sua última mensagem e esperam a sua revisão.`,
-		none: "Nenhum resultado concluído espera a sua revisão.",
-		noticeOn: (at: number) => `Um aviso ao chegar a ${at} resultados esperando; nada fica retido.`,
-		noticeOff: "O aviso de resultados esperando está desligado; nada fica retido.",
+		none: "Nenhum resultado chegou para revisão desde a sua última mensagem.",
+		noticeOn: (at: number) => `Um aviso ao atingir ${at}. O trabalho continua.`,
+		noticeOff: "Os avisos de revisão estão desativados.",
 	},
 
 	sessionFile: {

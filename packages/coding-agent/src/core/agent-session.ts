@@ -720,9 +720,11 @@ export class AgentSession {
 			accountModelCatalogOf(config.modelRegistry, () => stockRequest && this.canReuseAccountIdentity());
 		this._executionLoopMode = config.executionLoopMode;
 		this._objectiveExecutionController = config.objectiveExecutionController;
-		// Share lazy reads across controllers so they observe the current session bindings.
 		const isDisposed = () => this._disposed;
 		const getSessionManager = () => this.sessionManager;
+		const setOperatorBlocker = (blocker: string | undefined) => {
+			this._operatorBlocker = blocker;
+		};
 		const getCwd = () => this._cwd;
 		const getModel = () => this.model;
 		const getContextUsage = () => this.getContextUsage();
@@ -827,7 +829,7 @@ export class AgentSession {
 			getAgentDir,
 			standing: this._caps,
 			sessionStanding: config.standing,
-			getForegroundToolNames: () => this.getActiveToolNames(),
+			getForegroundToolNames: getActiveToolNames,
 			getSessionConfinement: () => this._runtimeBuilder.sessionConfinement,
 			isDisposed,
 			getReflectionAbortSignal: () => this._reflectionAbort.signal,
@@ -835,6 +837,7 @@ export class AgentSession {
 			systemOne: this._semanticPlane,
 			getDecisionLedger: () => this.getDecisionLedger(),
 			getCurrentSubmissionEpoch: () => this._foregroundRecovery.getCurrentSubmissionEpoch(),
+			getTestTask: () => this._goals.getOwnershipGoalId() ?? this.ordinaryWork.activeOpeningEntryId(),
 			getLastUserRequest: () => this._promptSubmission?.lastUserRequest ?? "",
 			getOwnerRulePolicies: () => this._ownerRules.list(),
 			getProjectRules: () => this._projectRules,
@@ -845,9 +848,7 @@ export class AgentSession {
 			withTaskDirectoryContext: (...args) => this._runtimeBuilder.withTaskDirectoryContext(...args),
 			noteSystemOneTaskDirectoryUnavailable: (err) => this._agentEvents.noteSystemOneTaskDirectoryUnavailable(err),
 			pushPendingNextTurnMessage: (msg) => this._pendingNextTurnMessages.push(msg),
-			setOperatorBlocker: (blocker) => {
-				this._operatorBlocker = blocker;
-			},
+			setOperatorBlocker,
 			emitWarning: (msg) => this._emit({ type: "warning", message: msg }),
 			getForegroundRun: () => this._foregroundRecovery,
 			getHarnessNotices: () => this._harnessNotices,
@@ -1189,6 +1190,7 @@ export class AgentSession {
 			getOwnerEvidence: () => this._reflection.ownerEvidence,
 			hasDurableGoalObjective: (id) => this._backgroundLanes.hasDurableGoalObjective(id),
 			synchronizeGoalState: (state) => {
+				this._edgeIntent.localTests.noteGoal(state, this._reflection.ownerEvidence);
 				this._unsettledLadder.noteGoalState(state); // owner items a paused goal held post on resume; never throws
 				this._backgroundLanes.synchronizeGoalState(state);
 				this.ordinaryWork.settleGoalHandoff(state);
@@ -1233,9 +1235,9 @@ export class AgentSession {
 			ownerInputs: this._ownerInputs,
 			onUndeliveredEchoWithdrawn: (message) => this._emit({ type: "user_message_withdrawn", message }),
 		});
-		// A queued message's goal starts when its user entry persists (with that entry's owner source), never on a mere read.
 		this._ownerInputs.onDelivered((d) => this._goals.activateQueuedOwnerChatGoal(d, this.agent.state.messages));
 		this._ownerInputs.onDelivered((delivery) => this.ordinaryWork.noteOwnerInput(delivery));
+		this._ownerInputs.onDelivered(this._edgeIntent.localTests.delivered);
 		this._queuedInputPersistence.restoreRecordedQueuedInput();
 		this._harnessNotices = new HarnessNoticeController({
 			getSessionManager,
@@ -1600,7 +1602,6 @@ export class AgentSession {
 			getContinuousChatTurn: () => this._memory.continuousChatHost()?.turns.current(),
 			commitPendingTurnMessages: () => this._foregroundLifecycle.commitRoutedMessages("prefix"),
 			getCompactionModelSetting: () => this.settingsManager.getCompactionModel(),
-			getRequestAuth: (model) => this._compactionSupport.getRequestAuth(model),
 			resolveModelAndAuth: (compactionModel, sessionModel) =>
 				this._compactionSupport.resolveModelAndAuth(compactionModel, sessionModel),
 			resolveModel: (sessionModel) => this._compactionSupport.resolveModel(sessionModel),
@@ -2488,6 +2489,7 @@ export class AgentSession {
 			compaction: this._compaction,
 			ownerChannel: this.ownerChannel,
 			ownerRules: this._ownerRules,
+			localTests: this._edgeIntent.localTests,
 			backgroundLanes: this._backgroundLanes,
 			reflectionTurnLifecycle: this._reflectionTurnLifecycle,
 			foregroundRecovery: this._foregroundRecovery,
@@ -2519,9 +2521,7 @@ export class AgentSession {
 			getSemanticDecisionEngine: () => this._semanticDecisionEngine(),
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
 			getOperatorBlocker: () => this._operatorBlocker,
-			setOperatorBlocker: (blocker) => {
-				this._operatorBlocker = blocker;
-			},
+			setOperatorBlocker,
 			holdUndeliveredQueue: () => {
 				this._pendingQueue.holdUndelivered();
 				this._emitQueueUpdate();

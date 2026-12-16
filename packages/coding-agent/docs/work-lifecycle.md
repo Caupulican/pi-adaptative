@@ -89,6 +89,18 @@ When checks are green and the owner requested or authorized a checkpoint, create
 
 **Exit condition:** every required criterion has trusted evidence, integrated review is clean, no active work remains, authorized local checkpointing is complete, and either delivery is complete or Pi is explicitly waiting at an external authorization boundary. Any failed criterion loops to Contract, Plan/Route, or Execute.
 
+## Long-running workers and recovery
+
+Pi keeps up to 4,096 worker checkpoints in the active session. At 512 checkpoints it begins replacing superseded progress reports in batches. It keeps the latest progress and cumulative usage for each attempt, resume points and all checkpoints with artifact or evidence references. Later archives include the retained checkpoints. Worker transcripts and usage receipts have separate lifecycles.
+
+If those retained records leave no room for another worker, Pi refuses the start before dispatch. Review and settle existing work before retrying. Switching models cannot free this capacity. A worker that already began executing can report failure, observed file changes and unsettled accounting without saving another progress report.
+
+Upgrade every runtime sharing a session together. The first rotation writes an `attempt.checkpoint_rotated` event. Older runtimes that do not recognize this event may reject the session during replay or snapshot loading.
+
+## Local test permission
+
+When local testing is on demand, ask explicitly for the run on the current task. For example, “run the tests” grants local testing and “use Windows for tests” restricts execution to Windows. An ordinary follow-up on the same task preserves that scope. “Stop running tests” withdraws it. New tasks, other branches and restored history need their own permission. Unsupported narrow requests stay blocked. Cargo's `test --no-run` builds test executables. Launching those executables still needs permission.
+
 ## Worker completion handshake
 
 A worker that is about to stop with something the host can check (task requirement ids, commands it ran, files it changed) is asked once for a report instead of being taken at its word. The host records what it saw (a receipt per command: tool, bounded credential-free command head, error state, exit code, output path; the files it changed) and sends one request: submit a report through `submit_report`, with a status for each requirement id, the checks it ran citing receipt names (`c1`, `c2`), the files it changed and what each does, what remains, what it assumed, what could regress. `submit_report` is a per-attempt tool outside the worker's granted surface (it records its arguments and ends the run through the loop's ordinary tool-batch termination, so the transcript keeps a complete call and result). A worker is never forced: a plain text answer is accepted and parsed as before (`outputFormat` `unstructured_after_request`, host verdict `unverified`), one repair request is allowed, and no request is made when the provider-turn budget leaves no room. `workerDelegation.reportHandshake: false` restores the plain text path.

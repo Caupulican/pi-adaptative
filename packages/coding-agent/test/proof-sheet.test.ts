@@ -3,6 +3,14 @@ import { expect, it, vi } from "vitest";
 import { CHANNEL_REPLY_TOOL_NAME } from "../src/core/channels/channel-tool-names.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { buildGoalProofSheet } from "../src/core/proof/goal-proof-sheet.ts";
+import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE, reviewWaitingLine } from "../src/core/proof/proof-sheet.ts";
+import {
+	entryProofSheets,
+	latestProofSheet,
+	proofSheetsAwaitingReview,
+	reviewGaugeNotice,
+	reviewGaugeStatusLine,
+} from "../src/core/proof/review-gauge.ts";
 import { readSessionCommandReceipts } from "../src/core/proof/session-command-receipts.ts";
 import {
 	buildWorkerProofSheet,
@@ -10,6 +18,88 @@ import {
 	workerResultStakes,
 } from "../src/core/proof/worker-proof-sheet.ts";
 import type { SessionEntry, SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
+
+it("counts results for review without counting empty refused starts or hiding their proof sheets", () => {
+	const timestamp = "2026-01-02T00:00:00.000Z";
+	const refusal = (laneId: string, blocker = "preflight_failed") => ({
+		laneId,
+		status: "canceled",
+		outcome: { status: "cancelled", blocker, nextAction: "abandon" },
+	});
+	const sheet = (laneId: string) => buildWorkerProofSheet({ laneId, title: "Review" }).record;
+	const records = [
+		{ laneId: "verifier", status: "succeeded" },
+		{ laneId: "done", status: "succeeded" },
+		refusal("empty"),
+		{ ...refusal("uncertain"), claim: { parentReviewRequired: true, blockers: ["unknown write"] } },
+		refusal("changed"),
+		refusal("interrupted", "interrupted"),
+		refusal("capacity", "capacity_unavailable"),
+	];
+	const proofSheet = [
+		sheet("done"),
+		sheet("empty"),
+		sheet("uncertain"),
+		{ ...sheet("changed"), changedFileCount: 1, changedFiles: ["file.ts"] },
+		sheet("interrupted"),
+		sheet("capacity"),
+	];
+	const custom = {
+		customType: BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE,
+		content: "result",
+		display: true,
+		details: { records, proofSheet },
+	};
+	const entry = { type: "custom_message", id: "delivery", timestamp, parentId: null, ...custom } as const;
+	const wrapped: SessionMessageEntry = {
+		type: "message",
+		id: "wrapped",
+		timestamp,
+		parentId: null,
+		message: {
+			role: "custom",
+			timestamp: 1,
+			...custom,
+			details: { parentInput: {}, originalDetails: custom.details },
+		},
+	};
+	for (const delivery of [entry, wrapped]) {
+		const waiting = proofSheetsAwaitingReview([delivery]);
+		expect(waiting.map((item) => item.subject.id)).toEqual(["interrupted", "changed", "uncertain", "done"]);
+		expect(reviewGaugeNotice(waiting.length, 5)).toBe("clear");
+		expect(entryProofSheets(delivery)).toEqual(proofSheet);
+		expect(latestProofSheet([delivery])).toEqual(sheet("capacity"));
+	}
+	const owner: SessionMessageEntry = {
+		type: "message",
+		id: "owner",
+		timestamp,
+		parentId: entry.id,
+		message: { role: "user", timestamp: 2, content: "Continue" },
+	};
+	expect(proofSheetsAwaitingReview([entry, owner])).toEqual([]);
+	const capacity = refusal("decision", "capacity_unavailable");
+	const ambiguous = {
+		...entry,
+		details: {
+			records: [
+				refusal("same"),
+				{ laneId: "same", status: "succeeded" },
+				{ ...capacity, outcome: { ...capacity.outcome, nextAction: "ask_owner" } },
+			],
+			proofSheet: [sheet("same"), sheet("decision"), sheet("missing")],
+		},
+	};
+	expect(proofSheetsAwaitingReview([ambiguous])).toEqual([sheet("missing"), sheet("decision"), sheet("same")]);
+});
+
+it("describes deliveries since owner input consistently across notices, sheets and status", () => {
+	const text = "1 result arrived for review since your last message.";
+	expect(reviewGaugeNotice(1, 1)).toMatchObject({ text, ownerText: reviewGaugeStatusLine(1) });
+	expect(reviewWaitingLine(1)).toBe(text);
+	expect(reviewWaitingLine(2)).toBe("2 results arrived for review since your last message.");
+	expect(reviewGaugeNotice(2, 0)).toBe("clear");
+});
 
 it("uses the settled worker stakes and budgets both renderings including the cut notice", () => {
 	const input: WorkerProofSheetInput = {

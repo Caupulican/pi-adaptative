@@ -1,4 +1,5 @@
 /** Presentation of delegate command outcomes in the orchestration panel. */
+import { workerPanelIdentity } from "../../presentation/plain-text.ts";
 import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { DelegateToolDetails } from "./delegate.ts";
 import { delegateEventPanelModel } from "./delegate-events.ts";
@@ -41,7 +42,9 @@ export function delegatePanelModel(details: DelegateToolDetails | undefined): Or
 	}
 	const laneStatus = details.status ?? "queued";
 	const rowStatus: OrchestrationRowStatus = laneStatus;
+	const { label, metaId } = workerPanelIdentity(details);
 	const meta = [
+		metaId,
 		details.profileId ? `profile ${details.profileId}` : undefined,
 		details.modelRef ? `model ${details.modelRef}` : undefined,
 		details.thinkingLevel ? `thinking ${details.thinkingLevel}` : undefined,
@@ -68,10 +71,8 @@ export function delegatePanelModel(details: DelegateToolDetails | undefined): Or
 		rows: [
 			{
 				status: rowStatus,
-				label: details.label ?? details.laneId ?? "worker lane",
-				meta: [details.label ? details.laneId : undefined, ...meta].filter(
-					(value): value is string => value !== undefined,
-				),
+				label,
+				meta,
 				details: detailsLines,
 			},
 		],

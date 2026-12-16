@@ -302,6 +302,8 @@ export interface LaneToolSurfaceOptions {
 		/** What a host call is made for (a watch's check), for the operation gate's notice. */
 		purpose?: NestedCallPurpose,
 	) => Promise<BeforeToolCallResult | undefined> | BeforeToolCallResult | undefined;
+	/** Synchronous authority check of final arguments immediately before physical execution. */
+	checkBeforeStart?: (toolName: string, args: unknown, cwd: string) => BeforeToolCallResult | undefined;
 	/** Host-owned path alias table getter for expanding alias tokens in tool arguments. */
 	getPathAliasTable?: () => PathAliasTable;
 	/** Root's tool mechanics, shared (see {@link SharedLaneToolOptions}). */
@@ -837,6 +839,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		},
 		assertOpen: () => toolUsage.assertOpen(),
 		checkEdge: options.checkEdge,
+		checkBeforeStart: options.checkBeforeStart,
 	});
 
 	// A process tool saves its full output in the worker's scratch directory, the one place its read-only shell may
@@ -975,12 +978,14 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					assertReady();
 					if (started || invocations.get(call.id) !== invocation)
 						throw new Error("Nested admission is no longer available.");
+					admission.assertBeforeStart(call.toolName, args);
 					toolUsage.assertAvailable(call.id);
 					started = true;
 					for (const observer of executionObservers) {
 						observers.push(observer);
 						observer.start(call.id, call.toolName, args, parentToolCallId);
 					}
+					if (observers.length) admission.assertBeforeStart(call.toolName, args);
 				},
 				finish: async (result, isError) => {
 					const notes = settle(result);
@@ -1027,6 +1032,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				const invocation = invocations.get(toolCallId);
 				if (!invocation?.charge) return;
 				const { charge, toolName } = invocation;
+				admission.assertBeforeStart(toolName, args);
 				delete invocation.charge;
 				admission.chargeOrDeny(charge, toolName, args, signal);
 			},
@@ -1066,6 +1072,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					admission.assertAdmittedHealthy();
 					if (refused?.block)
 						throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
+					admission.assertBeforeStart(tool.name, args);
 					return await toolUsage.run(
 						toolCallId,
 						async () => {
@@ -1078,6 +1085,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 									started++;
 									observer.start(toolCallId, tool.name, args);
 								}
+								admission.assertBeforeStart(tool.name, args);
 								const rawResult = await executor.execute(toolCallId, args, signal, onUpdate);
 								const content = fenceToolOutput(tool.name, rawResult.content);
 								result = content === rawResult.content ? rawResult : { ...rawResult, content };

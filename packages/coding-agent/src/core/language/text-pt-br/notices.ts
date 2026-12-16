@@ -185,8 +185,8 @@ export const NOTICES = {
 		modelTooSmall:
 			"A revisão proativa está pausada porque a faixa de capacidade do modelo dela não permite trilhas em segundo plano. Defina proactivity.model como um modelo com janela de contexto maior.",
 	},
-	reviewBacklog: (waiting: number) =>
-		`${waiting} resultados prontos esperam a sua revisão: trabalho novo se acumula mais rápido do que é revisado. Considere apertar as verificações ou pausar novas ramificações até pôr a revisão em dia; nada foi retido.`,
+	reviewBacklog: (count: number) =>
+		`${count} ${count === 1 ? "resultado chegou" : "resultados chegaram"} para revisão desde a sua última mensagem.`,
 	routineResultWakesHeld: (bound: number) =>
 		`Resultados de rotinas iniciaram ${bound} turnos da sessão principal nas últimas 24 horas, o limite routines.maxResultWakesPerDay; os próximos resultados esperam o seu próximo turno até o dia ter espaço. Aumentar a configuração deixa mais deles iniciarem turnos.`,
 	workerLogin: {

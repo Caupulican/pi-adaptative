@@ -410,6 +410,7 @@ export function attemptModelBinding(
 
 export type AttemptCancellationGuard =
 	| { expectedLastOrdinal: number; unleasedOnly: true }
+	| { expectedLastOrdinal: number; leaseId: string; fencingToken: number }
 	| { transferCommandId: string };
 
 /** The commit ordinal extends the exact observed cancellation precondition across the append lock. */
@@ -419,7 +420,15 @@ export function assertCancellationGuard(
 	guard?: AttemptCancellationGuard,
 ): void {
 	if (!guard) return;
-	if ("unleasedOnly" in guard) {
+	if ("leaseId" in guard) {
+		if (
+			!isLeasedOrRunningAttemptStatus(attempt.status) ||
+			ordinal !== guard.expectedLastOrdinal ||
+			attempt.lease?.leaseId !== guard.leaseId ||
+			attempt.lease.fencingToken !== guard.fencingToken
+		)
+			throw new DurableTaskRuntimeError("Worker failure cancellation lease changed.");
+	} else if ("unleasedOnly" in guard) {
 		if (ordinal !== guard.expectedLastOrdinal || attempt.lease)
 			throw new DurableTaskRuntimeError("Unleased cancellation evidence changed.");
 	} else if (

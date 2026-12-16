@@ -44,7 +44,13 @@ import {
 	type PeerSelection,
 	type PeerSelectionSource,
 } from "./peer-review-selection.ts";
-import { bindPeerSession, consultPeer, peerSnapshot, recoveredAssessment } from "./peer-review-session.ts";
+import {
+	bindPeerSession,
+	consultPeer,
+	peerReviewMaterial,
+	peerSnapshot,
+	recoveredAssessment,
+} from "./peer-review-session.ts";
 import { assessPeerStrength } from "./peer-review-strength.ts";
 import {
 	adoptLegacyVerification,
@@ -82,6 +88,7 @@ interface ReviewedPeerResult {
 	stage: PeerReviewRequest["stage"];
 	requestSha256: string;
 	reviewerSession: ReviewerSession;
+	nextAction?: string;
 	historyWarning?: string;
 	review: PeerReport;
 	/** Ungrounded defect candidates. They remain unverified; their missing evidence is a separate obligation. */
@@ -592,7 +599,13 @@ export class PeerReviewController {
 				status: "unavailable",
 				reason: "Consult accepts only an optional nonblank question and recover flag.",
 			};
-		return this.submit({ consultation: input }, signal);
+		const result = await this.submit({ consultation: input }, signal);
+		if (result.status !== "reviewed" || result.review.verdict !== "insufficient_evidence") return result;
+		return {
+			...result,
+			nextAction:
+				"Consult omits source and tool output. Investigate the missing proof locally. If another review is useful, use peer review with the relevant change, callers and permitted check output. Repeating consult cannot supply those excerpts.",
+		};
 	}
 
 	async review(request: PeerReviewRequest, signal?: AbortSignal): Promise<PeerReviewResult> {
@@ -674,17 +687,30 @@ export class PeerReviewController {
 			};
 		const bound: BoundPeerReviewRequest = { ...packet, peer: selected.peer, thinkingLevel: selected.thinkingLevel };
 		const admitted = { request: bound, lead: selected.lead, model: selected.model };
-		const { recover: _recover, cwd: _cwd, scope: _scope, ...content } = bound;
-		const contentId = sha256Json({
-			content,
-			scope: context.scope,
-			lead: admitted.lead,
-			...(settings.model !== undefined || settings.thinkingLevel !== undefined
-				? { advisor: { model: settings.model, thinkingLevel: settings.thinkingLevel } }
-				: {}),
-		});
 		const reviews = runtime.journal.read();
-		const key = scopedReviewId(reviews, contentId, operationCwd, captureOpts.operationCwd === undefined);
+		const keyFor = (content: BoundPeerReviewRequest) => {
+			const contentId = sha256Json({
+				content,
+				scope: context.scope,
+				lead: admitted.lead,
+				...(settings.model !== undefined || settings.thinkingLevel !== undefined
+					? { advisor: { model: settings.model, thinkingLevel: settings.thinkingLevel } }
+					: {}),
+			});
+			return scopedReviewId(reviews, contentId, operationCwd, captureOpts.operationCwd === undefined);
+		};
+		let key = keyFor({
+			...peerReviewMaterial(bound),
+			...(bound.selection === "stronger" && { selection: bound.selection }),
+			peer: bound.peer,
+			thinkingLevel: bound.thinkingLevel,
+		});
+		// Older journals hashed the caller's field order and explicit defaults. Keep their exact retries recoverable.
+		if (reviews.length && !reviews.some((record) => record.key === key)) {
+			const { recover: _recover, cwd: _cwd, scope: _scope, ...original } = bound;
+			const legacy = keyFor(original);
+			if (reviews.some((record) => record.key === legacy)) key = legacy;
+		}
 		const projectReviews = reviews.filter(
 			(record) =>
 				sameReviewCheckout(record.operationCwd, operationCwd) ||

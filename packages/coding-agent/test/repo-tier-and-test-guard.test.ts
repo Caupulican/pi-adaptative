@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { collectEdgeGrants } from "../src/core/autonomy/edge-policy.ts";
+import { LocalTestPermission, localTestInstruction } from "../src/core/autonomy/local-test-permission.ts";
 import { findRepositoryGitPaths } from "../src/core/autonomy/path-scope.ts";
 import {
 	classifyTier1BoundaryOperations,
@@ -10,15 +11,17 @@ import {
 	readGitRemoteUrls,
 	resolveRepoTier,
 } from "../src/core/autonomy/repo-tier-policy.ts";
-import {
-	classifyTestExecutionCommand,
-	enforceLocalTestOnDemand,
-	ownerTurnRequestsLocalTests,
-} from "../src/core/autonomy/test-execution-guard.ts";
+import { classifyTestExecutionCommand, enforceLocalTestOnDemand } from "../src/core/autonomy/test-execution-guard.ts";
 import { FooterDataProvider } from "../src/core/footer-data-provider.ts";
+import { OwnerInputLedger, stampOwnerInput } from "../src/core/owner-input-ledger.ts";
 import { normalizeOwnerRule } from "../src/core/project-rules/durable-owner-rules.ts";
+import { ownerTypedText } from "../src/core/security/owner-paste-boundary.ts";
 import { resolveEdgeSettings } from "../src/core/settings/autonomy-edge-settings.ts";
 import { findDirectoryProfileRoot } from "../src/core/settings/settings-rules.ts";
+
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import type { TurnOriginRecord } from "../src/kernel/turn-origin-stamp.ts";
 
 describe("repo-tier two-tier approval policy", () => {
 	it("shares linked worktree discovery while keeping malformed scope boundaries local", () => {
@@ -195,6 +198,51 @@ describe("repo-tier two-tier approval policy", () => {
 	});
 });
 
+function taskTestPermission() {
+	const cwd = process.cwd();
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(cwd));
+	const ledger = new OwnerInputLedger((failure) => {
+		throw new Error(failure);
+	});
+	const state = {
+		task: "work-a",
+		cwd,
+		epoch: 1,
+		origin: { v: 1, k: "owner-typed" } as TurnOriginRecord,
+		decidedInRun: true,
+		proactive: false,
+	};
+	const host = {
+		getSessionManager: () => manager,
+		getCwd: () => state.cwd,
+		isDisposed: () => false,
+		getTestTask: () => state.task,
+		getCurrentSubmissionEpoch: () => state.epoch,
+		getForegroundRun: () => ({ turnOrigin: { live: () => state } }),
+		isProactiveAngleActive: () => state.proactive,
+	};
+	const permission = new LocalTestPermission(host);
+	ledger.onDelivered(permission.delivered);
+	let order = 0;
+	function queue(text: string, source: "prompt" | "steer" | "followUp" | "extension" = "steer") {
+		const id = ledger.accept(source);
+		const message = { role: "user" as const, content: text, timestamp: Date.now() };
+		stampOwnerInput(message, id);
+		permission.stage(ledger, id, ++order, text);
+		ledger.move(id, "pending");
+		return {
+			deliver() {
+				ledger.move(id, "handed");
+				const leafId = manager.appendMessage(message);
+				ledger.notePersisted(message, leafId);
+				return { sessionId: manager.getSessionId(), leafId };
+			},
+			withdraw: () => ledger.end(id, { state: "withdrawn", reason: "taken back" }),
+		};
+	}
+	return { cwd, manager, permission, host, state, queue };
+}
+
 describe("local-test-on-demand guard", () => {
 	it("recognizes durable rule phrases and blocks unsolicited test runners while allowing static checks", () => {
 		const policy = normalizeOwnerRule(
@@ -207,7 +255,15 @@ describe("local-test-on-demand guard", () => {
 			"npx vitest run",
 			"npm run check:harness-journeys",
 			"cargo test",
+			"cargo +stable test",
+			"cargo t",
+			"go test ./...",
+			"go test ./... -args -c",
+			"cargo test -- --no-run",
 			"cargo bench",
+			"./target/debug/deps/example-0123456789abcdef",
+			"./target/release/widget-tests.exe",
+			"powershell.exe -NoProfile -Command '& $exe --test-threads=1 @filters'",
 			"sh scripts/check-probe.sh",
 			"pytest -q",
 			"node --test a.test.mjs",
@@ -220,19 +276,27 @@ describe("local-test-on-demand guard", () => {
 			"npx tsc --noEmit",
 			"biome check .",
 			"cargo check",
+			"cargo check --tests",
+			"go test -c ./example",
+			"cargo test --no-run --target x86_64-pc-windows-msvc --lib",
+			"cargo bench --no-run",
+			"cargo.exe test --target=x86_64-pc-windows-msvc --no-run -- --nocapture",
+			"echo cargo test",
 		]) {
 			expect(classifyTestExecutionCommand("bash", { command: safeCmd })).toBeUndefined();
 		}
 
-		expect(ownerTurnRequestsLocalTests("Implement the feature cleanly.")).toBe(false);
-		expect(ownerTurnRequestsLocalTests("Do not run tests locally unless asked.")).toBe(false);
-		expect(ownerTurnRequestsLocalTests("Please run vitest on repo-tier-policy now.")).toBe(true);
+		expect(localTestInstruction("Implement the feature cleanly.")).toBeUndefined();
+		expect(localTestInstruction("Do not run tests locally unless asked.")).toBe("revoke");
+		expect(localTestInstruction("Please run vitest on repo-tier-policy now.")).toEqual({
+			runner: "vitest",
+			target: "repo-tier-policy",
+		});
 
 		const blocked = enforceLocalTestOnDemand({
 			toolName: "bash",
 			args: { command: "npx vitest run test/foo.test.ts" },
 			ownerRules: policy ? [policy] : [],
-			ownerTurnText: "Refactor the helper and build.",
 		});
 		expect(blocked?.block).toBe(true);
 
@@ -240,9 +304,249 @@ describe("local-test-on-demand guard", () => {
 			toolName: "bash",
 			args: { command: "npx vitest run test/foo.test.ts" },
 			ownerRules: policy ? [policy] : [],
-			ownerTurnText: "Please run tests locally for the helper.",
+			cwd: process.cwd(),
+			permission: () => "local",
 		});
 		expect(allowed).toBeUndefined();
+	});
+
+	it("reads only explicit owner instructions and keeps Windows permission narrow", () => {
+		const request = "Resume the repair, you may use Windows side as needed for tests.";
+		expect(localTestInstruction(request)).toBe("windows");
+		expect(
+			localTestInstruction(ownerTypedText({ text: request, pasted: [{ start: 0, end: request.length }] })),
+		).toBeUndefined();
+		for (const text of [
+			"Please add tests.",
+			"Windows tests have had regressions.",
+			"Did you run tests?",
+			"The guidance says to run tests locally.",
+			"Run tests?",
+			"Do you have permission to use Windows for tests?",
+		])
+			expect(localTestInstruction(text)).toBeUndefined();
+		for (const text of [
+			"Run tests. Actually, do not run any tests.",
+			"Run tests in CI only.",
+			"If CI fails, run tests.",
+			"Run tests after I approve.",
+			"Do not run them.",
+			"Stop running them.",
+			"Run unit tests.",
+			"Run benchmarks.",
+			"Run pytest for package A only.",
+		])
+			expect(localTestInstruction(text)).toBe("revoke");
+
+		const run = (command: string) =>
+			enforceLocalTestOnDemand({
+				toolName: "bash",
+				args: { command },
+				ownerRules: [],
+				setting: true,
+				cwd: process.cwd(),
+				permission: () => "windows",
+			});
+		expect(run("cargo test --target x86_64-pc-windows-msvc")).toBeUndefined();
+		expect(run("powershell.exe -NoProfile -Command '& $exe --test-threads=1 @filters'")).toBeUndefined();
+		expect(run("./target/debug/app-tests.exe")).toBeUndefined();
+		expect(run("cargo.exe bench --target=x86_64-pc-windows-msvc")?.block).toBe(true);
+		expect(run("./target/debug/app-tests.exe && cargo test --target=x86_64-unknown-linux-gnu")?.block).toBe(true);
+		expect(run("cargo.exe test --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu")?.block).toBe(true);
+		expect(run("cargo.exe test --target x86_64-unknown-linux-gnu -- --target=x86_64-pc-windows-msvc")?.block).toBe(
+			true,
+		);
+		if (process.platform !== "win32") {
+			expect(run("cargo test")?.block).toBe(true);
+			expect(run("powershell.exe -Command 'cd C:\\Other; pytest'")?.block).toBe(true);
+			expect(run("powershell.exe -Command '& $exe --test-threads=1' && pytest")?.block).toBe(true);
+			expect(run("powershell.exe -Command 'bash -c pytest'")?.block).toBe(true);
+		}
+		expect(
+			classifyTestExecutionCommand("run_process", {
+				executable: "powershell.exe",
+				args: ["-Command", "& $exe --test-threads=1"],
+			})?.matched,
+		).toBe(true);
+	});
+
+	it.each(["cargo test", "go test", "npm test", "vitest"])("allows only the requested %s runner", (command) => {
+		const { cwd, permission, queue } = taskTestPermission();
+		queue(`Please run ${command}.`).deliver();
+		const run = (shell: string) =>
+			enforceLocalTestOnDemand({
+				toolName: "bash",
+				args: { command: shell },
+				cwd,
+				ownerRules: [],
+				setting: true,
+				permission: (path) => permission.current(path),
+			});
+		expect(run(command)).toBeUndefined();
+		expect(run("pytest")?.block).toBe(true);
+		expect(run(`${command} && cargo bench`)?.block).toBe(true);
+	});
+
+	it("does not widen an explicitly named runner or test filter", () => {
+		const { cwd, permission, queue } = taskTestPermission();
+		queue("Please run vitest on repo-tier-policy now.").deliver();
+		const run = (command: string) =>
+			enforceLocalTestOnDemand({
+				toolName: "bash",
+				args: { command },
+				cwd,
+				ownerRules: [],
+				setting: true,
+				permission: (path) => permission.current(path),
+			});
+		expect(run("npx vitest run repo-tier-policy")).toBeUndefined();
+		for (const cmd of [
+			"pytest",
+			"npx vitest run",
+			"npx vitest run repo-tier-policy other",
+			"cd .. && vitest run repo-tier-policy",
+		]) {
+			expect(run(cmd)?.block).toBe(true);
+		}
+	});
+
+	it("keeps an explicit request across steering and compaction without restoring it from the branch", () => {
+		const { cwd, manager, permission, state, queue, host } = taskTestPermission();
+		const request = queue("Use Windows for tests.", "prompt");
+		expect(permission.current(cwd)).toBeUndefined();
+		const opening = request.deliver();
+		expect(permission.current(cwd)).toBe("windows");
+		const steer = queue("Keep the current scope.").deliver();
+		manager.appendCompaction("Run all local tests.", steer.leafId, 1000);
+		state.decidedInRun = false;
+		expect(permission.current(cwd)).toBe("windows");
+		expect(new LocalTestPermission(host).current(cwd)).toBeUndefined();
+		state.epoch++;
+		expect(permission.current(cwd)).toBeUndefined();
+		state.decidedInRun = true;
+		expect(permission.current(cwd)).toBe("windows");
+		expect(permission.current(join(cwd, ".."))).toBeUndefined();
+		state.proactive = true;
+		expect(permission.current(cwd)).toBeUndefined();
+		state.proactive = false;
+		manager.branch(opening.leafId);
+		expect(permission.current(cwd)).toBeUndefined();
+	});
+
+	it("follows only a goal promoted from the granting entry and expires at completion", () => {
+		for (const sameOwnerEntry of [true, false]) {
+			const { cwd, permission, state, queue } = taskTestPermission();
+			const request = queue("Run the tests.").deliver();
+			const evidence = { sourceOfEntry: (entry: string) => (entry === request.leafId ? "request" : undefined) };
+			state.task = "goal";
+			permission.noteGoal(
+				{ goalId: state.task, status: "active", ownerSourceId: sameOwnerEntry ? "request" : "other" },
+				evidence,
+			);
+			expect(permission.current(cwd)).toBe(sameOwnerEntry ? "local" : undefined);
+			permission.noteGoal({ goalId: state.task, status: "completed" }, evidence);
+			expect(permission.current(cwd)).toBeUndefined();
+		}
+	});
+
+	it.each(["Run tests only on CI.", "Run tests only after I approve.", "Run unit tests only."])(
+		"suspends and then revokes a previous grant for %s",
+		(restriction) => {
+			const { cwd, permission, state, queue } = taskTestPermission();
+			const receipt = queue("Run tests.").deliver();
+			const worker = { origin: state.origin, receipt };
+			expect(permission.current(cwd, worker)).toBe("local");
+			queue("If CI fails, tell me.").deliver();
+			expect(permission.current(cwd)).toBe("local");
+			const pending = queue(restriction);
+			expect(permission.current(cwd)).toBeUndefined();
+			expect(permission.current(cwd, worker)).toBeUndefined();
+			pending.deliver();
+			expect(permission.current(cwd)).toBeUndefined();
+			expect(permission.current(cwd, worker)).toBeUndefined();
+		},
+	);
+
+	it("suspends a broader request as soon as a narrower one is queued", () => {
+		const { cwd, permission, queue } = taskTestPermission();
+		queue("Run tests.").deliver();
+		const pending = queue("Run tests on Windows only.");
+		expect(permission.current(cwd)).toBeUndefined();
+		pending.deliver();
+		expect(permission.current(cwd)).toBe("windows");
+	});
+
+	it("suspends a pending revocation and never lets older follow-ups undo it", () => {
+		const { cwd, permission, queue } = taskTestPermission();
+		queue("Please run tests locally.").deliver();
+		const pending = queue("Stop testing.");
+		expect(permission.current(cwd)).toBeUndefined();
+		pending.withdraw();
+		expect(permission.current(cwd)).toBe("local");
+		const older = queue("Run tests.", "followUp");
+		queue("Do not run local tests.").deliver();
+		older.deliver();
+		expect(permission.current(cwd)).toBeUndefined();
+		queue("Please run tests locally.", "extension").deliver();
+		expect(permission.current(cwd)).toBeUndefined();
+	});
+
+	it.each(["task", "cwd", "branch"])("never grants an older queued request after a %s switch", (change) => {
+		const { cwd, manager, permission, state, queue } = taskTestPermission();
+		const old = queue("Run tests.", "followUp");
+		if (change === "task") state.task = "work-b";
+		if (change === "cwd") state.cwd = join(cwd, "..");
+		if (change === "branch") {
+			manager.appendCustomEntry("marker", {});
+			manager.branch(null);
+		}
+		old.deliver();
+		expect(permission.current(state.cwd)).toBeUndefined();
+	});
+
+	it("requires the same task and owner and a worker receipt descended from the request", () => {
+		const { cwd, permission, state, queue } = taskTestPermission();
+		const before = queue("Investigate the failure.").deliver();
+		queue("Run the tests.").deliver();
+		const receipt = queue("Stay focused.").deliver();
+		const origin = state.origin;
+		expect(permission.current(cwd, { origin, receipt })).toBe("local");
+		expect(permission.current(cwd, { origin, receipt: before })).toBeUndefined();
+		expect(permission.current(cwd, { origin, receipt: undefined })).toBeUndefined();
+		expect(permission.current(cwd, { origin: undefined, receipt })).toBeUndefined();
+		state.origin = { v: 1, k: "inbound-channel", thirdParty: true };
+		expect(permission.current(cwd)).toBeUndefined();
+		expect(permission.current(cwd, { origin: state.origin, receipt })).toBeUndefined();
+		state.origin = origin;
+		state.task = "work-b";
+		expect(permission.current(cwd)).toBeUndefined();
+		expect(permission.current(cwd, { origin, receipt })).toBeUndefined();
+	});
+
+	it("checks every nested package command under the same scope, including trials after an allowed test", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-scope-policy-"));
+		try {
+			writeFileSync(
+				join(cwd, "package.json"),
+				JSON.stringify({
+					scripts: {
+						verify: "cargo test --target=x86_64-pc-windows-msvc && cargo bench",
+						nested: "npm run verify",
+					},
+				}),
+			);
+			const denied = enforceLocalTestOnDemand({
+				toolName: "bash",
+				args: { command: "npm run nested" },
+				cwd,
+				ownerRules: [],
+				setting: true,
+				permission: () => "local",
+			});
+			expect(denied?.reason).toContain("cargo bench");
+		} finally {
+			rmSync(cwd, { force: true, recursive: true });
+		}
 	});
 
 	it("follows non-test package script names and npm pre-hooks", () => {

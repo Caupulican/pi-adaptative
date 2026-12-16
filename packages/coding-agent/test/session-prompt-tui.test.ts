@@ -1,9 +1,14 @@
 import { stripVTControlCharacters } from "node:util";
 import { beforeAll, expect, it } from "vitest";
-import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import type { DelegateToolDetails } from "../src/core/tools/delegate.ts";
+import { delegatePanelModel } from "../src/core/tools/delegate-panel.ts";
+import { executeDelegateStatusAction } from "../src/core/tools/delegate-status.ts";
+import { renderOrchestrationPanelLines } from "../src/core/tools/orchestration-panel.ts";
 import { ROUTINE_SESSION_PROMPT_TYPE } from "../src/kernel/session/parent-input-custom-types.ts";
 import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
+import { theme } from "../src/presentation/theme-model.ts";
 
 beforeAll(() => initTheme("dark"));
 
@@ -107,6 +112,35 @@ it("keeps mailbox IDs and quoted claims in the model handoff, not the agent noti
 		expect(row(tool)).toBe("• 1 background task succeeded [build]");
 	} finally {
 		await setInterfaceLanguage(previous);
+	}
+});
+
+it("hides routing keys in expanded delegate rows while keeping model status and review identities intact", () => {
+	const expanded = (details: DelegateToolDetails) =>
+		renderOrchestrationPanelLines(theme, delegatePanelModel(details), 300, true)
+			.map(stripVTControlCharacters)
+			.join("\n");
+	for (const prefix of ["mailbox", "native"]) {
+		const laneId = `${prefix}-turn-${"a".repeat(64)}`;
+		const label = "Check release notes";
+		const deps = {
+			getLaneRecords: () => [{ laneId, label, type: "worker" as const, status: "succeeded" as const }],
+			getWorkerClaimSnapshot: () => undefined,
+			acknowledgeWorkerReview: (requestId: string) => ({ ok: true as const, requestId, reviewedAt: "2026-01-01" }),
+		};
+		for (const action of ["status", "review"] as const) {
+			const result = executeDelegateStatusAction(action, { laneId }, deps);
+			const text = expanded(result.details);
+			expect(text).toContain(action === "status" ? label : interfaceText().agentsOverlay.unnamedTask);
+			expect(text).not.toContain(laneId);
+			expect(result.content[0].text).toContain(laneId);
+			expect(result.details.laneId).toBe(laneId);
+		}
+		const dispatch = { started: true, laneId, label };
+		expect(expanded(dispatch)).toContain(label);
+		expect(expanded(dispatch)).not.toContain(laneId);
+		expect(expanded({ ...dispatch, label: laneId })).toContain(interfaceText().agentsOverlay.unnamedTask);
+		expect(expanded({ ...dispatch, laneId: "worker-1" })).toContain("worker-1");
 	}
 });
 

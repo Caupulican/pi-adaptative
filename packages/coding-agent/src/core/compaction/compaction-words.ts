@@ -3,6 +3,9 @@
  * give. The raw codes stay in the harness log.
  */
 
+import type { CompactionLoopDeps } from "../../kernel/compaction/loop.ts";
+import { harnessLog } from "../../kernel/harness-log.ts";
+
 /** The owner's clause for a checkpoint cause (the loop's closed cause codes); the raw code stays in the harness log. */
 const COMPACTION_CAUSE_WORDS: Partial<Record<string, string>> = {
 	"auth-failed": "the summary model had no usable credentials or quota",
@@ -35,3 +38,19 @@ export const EARLY_COMPACTION_DEFERRAL_WORDS: Readonly<
 	insufficient_evidence: "early compaction waits until its cost can be measured",
 	insufficient_savings: "early compaction waits because resuming costs less for now",
 };
+
+/** Retry notifications keep provider diagnostics in the log and explain the cause to the owner. */
+export function compactionRetryHandler(
+	describeSummarizer: () => unknown,
+	emitWarning: (message: string) => void,
+): CompactionLoopDeps["onTransition"] {
+	return ({ cycle: attempt, cause, detail }) => {
+		harnessLog.debug("ui", "a compaction attempt failed and is retried", () => ({
+			attempt,
+			cause,
+			detail: detail ?? null,
+			summarizer: describeSummarizer(),
+		}));
+		emitWarning(`Retrying the compaction (attempt ${attempt}) because ${compactionCauseWords(cause)}.`);
+	};
+}

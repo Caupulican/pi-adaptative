@@ -508,7 +508,7 @@ export class ContinuousChatIngestor {
 				const target = mode === "legacy" && !asNote ? derived : batch;
 				target.push(appendInput(sessionId, entry, piece, asNote));
 				if (!asNote && target.length === CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
-					await this.deps.appender.appendMany(target);
+					await this.deps.appender.appendMany(target, "history");
 					signal?.throwIfAborted();
 					if (target === derived) derived = [];
 					else batch = [];
@@ -521,8 +521,8 @@ export class ContinuousChatIngestor {
 		if (mode === "legacy" && batch.length > maxLegacyParts) {
 			batch = batch.slice(-maxLegacyParts);
 		}
-		if (batch.length > 0) await this.deps.appender.appendMany(batch);
-		if (derived.length > 0) await this.deps.appender.appendMany(derived);
+		if (batch.length > 0) await this.deps.appender.appendMany(batch, "history");
+		if (derived.length > 0) await this.deps.appender.appendMany(derived, "history");
 		signal?.throwIfAborted();
 	}
 }

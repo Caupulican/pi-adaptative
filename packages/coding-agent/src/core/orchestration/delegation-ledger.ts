@@ -13,6 +13,7 @@ import { type KnowledgeGrantReference, parseKnowledgeGrantReferences } from "../
 import { agentBasisTurnOrigin, agentNativeTurnCount, agentTurnBasis } from "./agent-turn-basis.ts";
 import { conversationTurnOrigin, nativeAgentIdForAttempt } from "./attempt-agent-identity.ts";
 import { projectAttemptUsage } from "./attempt-usage.ts";
+import { assertWorkerCheckpointRoom, WorkerCheckpointCapacityError } from "./checkpoint-retention.ts";
 import type {
 	AttemptUsageSnapshot,
 	HarnessCapability,
@@ -88,8 +89,9 @@ export class RungRefusedError extends DurableTaskRuntimeError {
 }
 
 /** The start's skip reason for a ledger error raised while persisting a dispatch: a rung refusal keeps its own token. */
-export function ledgerSkip(error: unknown): string {
-	return error instanceof RungRefusedError ? error.message : "orchestration_ledger_error";
+export function ledgerSkip(error: unknown, fallback = "orchestration_ledger_error"): string {
+	if (error instanceof WorkerCheckpointCapacityError) return error.code;
+	return error instanceof RungRefusedError ? error.message : fallback;
 }
 
 export interface DelegationLedgerOptions {
@@ -798,6 +800,8 @@ export class DelegationOrchestrationLedger {
 			)
 				throw identityConflict(`Task '${input.laneId}' has conflicting initial event subscriptions.`);
 		}
+		if (!activeAttemptBeforeWrites && input.dispatchMetadata?.executionKind !== "managed-process")
+			assertWorkerCheckpointRoom(snapshot, 1);
 		this.runtime.assertProjectionHeadroom({
 			objectives: snapshot.objectives[objectiveId] ? 0 : 1,
 			tasks: taskStateBeforeWrites ? 0 : 1,

@@ -20,7 +20,8 @@ import {
 	peerReportId,
 	peerReportObligationGroups,
 } from "../src/core/expert-routing/peer-review-contract.ts";
-import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
+import { PeerReviewJournal, scopedReviewId } from "../src/core/expert-routing/peer-review-journal.ts";
+import { recoveredAssessment } from "../src/core/expert-routing/peer-review-session.ts";
 import { PeerSessionStore } from "../src/core/expert-routing/peer-session-store.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model-resolver.ts";
@@ -38,6 +39,7 @@ import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts
 import { Agent } from "../src/kernel/agent.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { sha256Json } from "../src/kernel/utils/sha256.ts";
 import { AdvisorSettingsSubmenu } from "../src/modes/interactive/components/advisor-settings-submenu.ts";
 import { modelPickerOptions } from "../src/modes/interactive/model-picker-options.ts";
 import {
@@ -530,6 +532,104 @@ describe("independent peer review", () => {
 		},
 	);
 
+	it("grounds single and multi-part quotations only in verbatim artifact or evidence text", async () => {
+		const finding = report.findings[0]!;
+		const quotes = ["persist(...rows)", 'return "ok"'];
+		const objective = "Compare return values.";
+		const { controller, journal, runCompletion } = reviewHarness(
+			JSON.stringify({
+				...report,
+				findings: [
+					{ ...finding, evidence: quotes },
+					{ ...finding, summary: "Extra token", evidence: [quotes[0], "no"] },
+					{ ...finding, summary: "Punctuation changed", evidence: [quotes[0], "return ok"] },
+					{ ...finding, summary: "Single punctuation change", evidence: "return ok" },
+					{ ...finding, summary: "Only in objective", evidence: [objective] },
+					{ ...finding, summary: "Single objective", evidence: objective },
+					{ ...finding, summary: "Root objective", evidence: request.objective },
+					{ ...finding, summary: "Missing suffix", evidence: "receivedBatch() … no" },
+				],
+			}),
+		);
+		const result = await controller.review({
+			...request,
+			stage: "delivery",
+			objective,
+			artifact: "persist(...rows);",
+			evidence: 'receivedBatch(); if (saved) return "ok";',
+		});
+		if (result.status !== "reviewed") throw new Error(result.reason);
+		expect(result.review.verdict).toBe("findings");
+		expect(result.review.findings).toEqual([{ ...finding, evidence: quotes.join(" … ") }]);
+		expect(result.droppedFindings).toHaveLength(7);
+		expect(result.review.limitations).toHaveLength(7);
+		expect(journal.read()[0]?.findings).toEqual(result.review.findings);
+		expect(runCompletion.mock.calls[0]![0].systemPrompt).toContain("array of exact strings");
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("recovers an interrupted paid report under its original citation policy without retrying", async () => {
+		const { controller, deps, journal, runCompletion, completion } = reviewHarness();
+		runCompletion.mockImplementationOnce(async () => {
+			vi.spyOn(journal, "record").mockImplementationOnce(() => {
+				throw new Error("journal unavailable");
+			});
+			return completion;
+		});
+		const failed = await controller.review({
+			...request,
+			objective: report.findings[0]!.evidence,
+			artifact: "flush(record)",
+			evidence: "flush(record)",
+		});
+		expect(failed).toMatchObject({ status: "unavailable", retainedReview: { verdict: "insufficient_evidence" } });
+		const saved = deps.runtime!.sessions.recover(journal.read()[0]!.sessionBinding!, failed.reviewId!)!;
+		expect(recoveredAssessment(saved).report.verdict).toBe("insufficient_evidence");
+		const snapshot = JSON.parse(saved.turn.request);
+		delete snapshot.citationPolicy;
+		saved.turn.request = JSON.stringify(snapshot);
+		expect(recoveredAssessment(saved).report).toEqual(report);
+		saved.turn.request = JSON.stringify({ ...snapshot, citationPolicy: "unknown" });
+		expect(() => recoveredAssessment(saved)).toThrow("Unknown peer review citation policy");
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("checks the original snapshot on recovery and keeps a failed multi-part citation inconclusive", async () => {
+		const { controller, deps, runCompletion, completion, journal } = reviewHarness();
+		await controller.review(request);
+		runCompletion.mockImplementationOnce(async () => {
+			vi.spyOn(journal, "record").mockImplementationOnce(() => {
+				throw new Error("journal unavailable");
+			});
+			return {
+				...completion,
+				text: JSON.stringify({
+					...report,
+					findings: [{ ...report.findings[0], evidence: ["flush(record)", "persist(record)"] }],
+				}),
+			};
+		});
+		const failed = await controller.review({
+			...request,
+			stage: "delivery",
+			artifact: "flush(record)",
+			evidence: "flush(record)",
+		});
+		const unverified = {
+			verdict: "insufficient_evidence",
+			findings: [],
+			limitations: [expect.stringContaining("quote absent")],
+		};
+		expect(failed).toMatchObject({ status: "unavailable", retainedReview: unverified });
+		const reopened = new PeerReviewController(deps);
+		expect(await reopened.recoverResult(failed.reviewId!, "Restored storage.")).toMatchObject({
+			status: "review_recovered",
+			review: unverified,
+			leadMustResolve: true,
+		});
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
 	it("keeps plan findings advisory and registers delivery evidence only after the paid report is durable", async () => {
 		const { controller, deps, journal, verification } = reviewHarness();
 		deps.runtime!.isSystemOneEnabled = () => true;
@@ -767,6 +867,52 @@ describe("independent peer review", () => {
 		const reviewed = await first;
 		expect(await same).toMatchObject({ reviewId: reviewed.reviewId, replayed: true });
 		expect(runCompletion).toHaveBeenCalledTimes(1);
+	});
+
+	it("shares a single paid review across reordered fields and explicit defaults but admits new material", async () => {
+		const { controller, deps, runCompletion } = reviewHarness();
+		const alternate = {
+			peer: peerRef,
+			thinkingLevel: "high" as const,
+			selection: "independent" as const,
+			...request,
+			newlyModifiedFiles: [],
+		};
+		const [first, second] = await Promise.all([controller.review(alternate), controller.review(request)]);
+		expect(first.status).toBe("reviewed");
+		expect(second).toMatchObject({ status: "reviewed", reviewId: first.reviewId });
+		expect([first.replayed, second.replayed]).toContain(true);
+		const reopened = new PeerReviewController(deps);
+		expect(await reopened.review(alternate)).toMatchObject({ replayed: true, reviewId: first.reviewId });
+		expect(runCompletion).toHaveBeenCalledOnce();
+		expect((await reopened.review({ ...request, evidence: "persist(record); flush();" })).status).toBe("reviewed");
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
+	it("finds a legacy journal key for a retry in its original field order", async () => {
+		const { controller, deps, journal, captureContext, runCompletion } = reviewHarness();
+		const prior = { peer: peerRef, ...request, selection: "independent" as const, thinkingLevel: "high" as const };
+		const { scope, operationCwd } = await captureContext();
+		const id = sha256Json({
+			content: prior,
+			scope,
+			lead: deps.getLead(),
+			advisor: { model: peerRef, thinkingLevel: "high" },
+		});
+		const key = scopedReviewId([], id, operationCwd, true);
+		journal.record({
+			key,
+			operationCwd,
+			scope,
+			peer: peerRef,
+			stage: "plan",
+			outcome: "unavailable",
+			summary: "Provider unavailable.",
+			findings: [],
+			limitations: [],
+		});
+		expect(await controller.review(prior)).toMatchObject({ status: "unavailable", replayed: true, reviewId: key });
+		expect(runCompletion).not.toHaveBeenCalled();
 	});
 
 	it("does not transfer an admission across ordinary openings while capturing a candidate", async () => {
@@ -1427,6 +1573,29 @@ describe("advisor controls", () => {
 });
 
 describe("peer consult tool", () => {
+	it("directs missing source evidence to an explicit review without an automatic follow-up", async () => {
+		const { controller, runCompletion } = consultationHarness();
+		runCompletion.mockResolvedValueOnce({
+			text: JSON.stringify({
+				verdict: "insufficient_evidence",
+				summary: "Missing source.",
+				findings: [],
+				limitations: ["Need the caller."],
+			}),
+			stopReason: "stop",
+			messages: [],
+			usage: createEmptyUsage(),
+		});
+		const consult = {
+			status: "reviewed",
+			leadMustResolve: false,
+			nextAction: expect.stringContaining("use peer review"),
+		};
+		expect(await controller.consult()).toMatchObject(consult);
+		expect(await controller.consult()).toMatchObject({ ...consult, replayed: true });
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
 	it("captures the active root excerpt without a packet, keeps it advisory, and replays in the same reviewer", async () => {
 		for (const pinned of [false, true]) {
 			const { controller, credentialBoundary, runCompletion } = consultationHarness({

@@ -28,6 +28,7 @@ import {
 	standingEdgeGrants,
 } from "./agent-session-edge.ts";
 import { EDGE_CLASSES, type EdgeClass, type EdgeGrantView } from "./autonomy/edge-policy.ts";
+import { LocalTestPermission } from "./autonomy/local-test-permission.ts";
 import { appendOutwardDraftReleased, registerOutwardDraftRelease } from "./autonomy/owner-draft-decisions.ts";
 import { createSessionBoundaryGates } from "./autonomy/repo-tier-policy.ts";
 import type { WorkerEdgeSource } from "./delegation/worker-edge-policy.ts";
@@ -228,6 +229,7 @@ export interface SessionEdgeIntentControllerDeps extends DirectorySource {
 	readonly systemOne: Pick<SessionSemanticPlaneController, "semanticDecisionEngine" | "configured">;
 	getDecisionLedger(): DecisionLedgerStore | undefined;
 	getCurrentSubmissionEpoch(): number | undefined;
+	getTestTask?(): string | undefined;
 	getLastUserRequest(): string;
 	getOwnerRulePolicies(): readonly OwnerRulePolicy[];
 	getProjectRules(): SessionProjectRules;
@@ -261,6 +263,7 @@ export interface SessionEdgeIntentControllerDeps extends DirectorySource {
 
 export class SessionEdgeIntentController {
 	private readonly deps: SessionEdgeIntentControllerDeps;
+	readonly localTests: LocalTestPermission;
 	private readonly boundaryGates: ReturnType<typeof createSessionBoundaryGates>;
 	readonly ownerPolicy: OwnerPolicyQueue<OwnerRequestClassificationOutcome>;
 	readonly modelPolicy: OwnerModelPolicy;
@@ -276,22 +279,13 @@ export class SessionEdgeIntentController {
 	private delegationGateInstance?: DelegationGate;
 	/** The committed optional-tool judgment in flight (one at a time: the owner-policy queue runs them); its paused entry heads the chain. */
 	private committedIntentAbort?: AbortController;
-	/**
-	 * Owner words accepted with a submission order and not yet held by the committed optional-tool chain. A turn's own words
-	 * are judged where they are read (its first tool call), so a queued input judged before them reads them as
-	 * `pending_owner_requests`; delivered words no committed entry holds are read by the next committed judgment. Words leave
-	 * when an entry covers them (`coverOwnerWords`) or when they never become owner input (`releaseOwnerWords`).
-	 */
+	/** Accepted words awaiting delivery or optional-tool judgment. Released by coverOwnerWords or releaseOwnerWords. */
 	private readonly ownerWords = new Map<number, RegisteredOwnerWords>();
 	/** The committed chain of the current session; replaced when the session changes. */
 	private intentChain?: OptionalIntentChain;
 	/** Queued inputs' optional-tool intents, by submission order, waiting for their delivery (`promoteDeliveredIntents`). */
 	private readonly stagedIntents = new Map<number, StagedOptionalIntent>();
-	/**
-	 * The owner submission order that last decided each owner-policy axis (handoff, delivery, rule authority, each model
-	 * pool). Owner words are applied where they are delivered, and a steer is delivered ahead of an older follow-up, so
-	 * older words can be applied after newer ones: they then decide only what no newer owner words decided.
-	 */
+	/** A steer can arrive before an older follow-up. The last submitted decision wins on each owner-policy axis. */
 	private readonly ownerDecisionOrders = new Map<string, number>();
 	private lastOptionalIntentWarning?: string;
 	private localCommitBranchValue?: string;
@@ -305,7 +299,8 @@ export class SessionEdgeIntentController {
 
 	constructor(deps: SessionEdgeIntentControllerDeps) {
 		this.deps = deps;
-		this.boundaryGates = createSessionBoundaryGates(deps);
+		this.localTests = new LocalTestPermission(deps);
+		this.boundaryGates = createSessionBoundaryGates(deps, this.localTests);
 		this.ownerPolicy = new OwnerPolicyQueue<OwnerRequestClassificationOutcome>({
 			classify: async (words) => {
 				const note = await this.deps.withTaskDirectoryContext(
@@ -464,8 +459,11 @@ export class SessionEdgeIntentController {
 			getOperationGate: () => this.operationGate,
 			localCommitBranch: () => this.localCommitBranch(),
 			getModelPolicy: () => this.modelPolicy,
-			checkWorkerBoundary: (tool, args, cwd, origin) =>
-				this.boundaryGates.checkWorkerBoundary(tool, args, cwd, () => ownerEdgeGrants(this.edgeDeps(), origin)),
+			checkWorkerBoundary: (tool, args, cwd, origin, receipt) =>
+				this.boundaryGates.checkWorkerBoundary(tool, args, cwd, () => ownerEdgeGrants(this.edgeDeps(), origin), {
+					origin,
+					receipt,
+				}),
 		};
 	}
 

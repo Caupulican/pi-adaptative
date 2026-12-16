@@ -30,6 +30,7 @@ export const WORKER_WRITE_SCOPE_GUIDANCE =
 	"A worker writes only inside its working directory plus the roots its dispatcher granted with writePaths. Do not route around this: finish what is in scope and report to the parent the absolute path you need to write and why, so it can start a new worker with writePaths for it (a worker's own write scope cannot be widened).";
 
 const WRITE_TOOLS: ReadonlySet<string> = new Set(["write", "edit"]);
+const META_CARRIERS: ReadonlySet<string> = new Set([...CODEMODE_PROMPT_TOOL_NAMES, LOOKUP_TOOL_NAME]);
 
 export interface LaneToolAdmissionEvent {
 	readonly toolCallId: string;
@@ -75,6 +76,7 @@ interface LaneToolAdmissionOptions {
 	readonly yoloWriteScopeEnvelope?: CapabilityEnvelope;
 	readonly credentialBoundary?: CredentialExposureBoundary;
 	readonly deferGrantCharge?: (toolName: string, toolCallId: string, charge: () => void) => boolean;
+	checkBeforeStart?(toolName: string, args: unknown, cwd: string): BeforeToolCallResult | undefined;
 	assertOpen(): void;
 	/** `purpose` names what a host call is made for (a watch's check), for the operation gate's notice. */
 	checkEdge?(
@@ -253,8 +255,7 @@ export class LaneToolAdmission {
 		const facts = this.options.callFacts?.(toolName, args);
 		const structural = this.check(toolName, args, facts);
 		if (structural?.block) return structural;
-		const isMetaCarrier =
-			CODEMODE_PROMPT_TOOL_NAMES.some((name) => name === toolName) || toolName === LOOKUP_TOOL_NAME;
+		const isMetaCarrier = META_CARRIERS.has(toolName);
 		if (this.options.credentialBoundary && !isMetaCarrier) {
 			const refusal = credentialToolLexicalBlockReason(
 				toolName,
@@ -286,6 +287,8 @@ export class LaneToolAdmission {
 		this.assertHealthy();
 		this.options.assertOpen();
 		if (edge?.block) return edge;
+		const fresh = isMetaCarrier ? undefined : this.options.checkBeforeStart?.(toolName, args, cwd);
+		if (fresh?.block) return fresh;
 		if (gateway && manifest) {
 			const charge = () => gateway.authorizeToolCall(manifest, toolName, args, facts);
 			if (!(!isMetaCarrier && toolCallId && this.options.deferGrantCharge?.(toolName, toolCallId, charge))) {
@@ -293,6 +296,13 @@ export class LaneToolAdmission {
 			}
 		}
 		return undefined;
+	}
+
+	/** Re-read synchronous authority using the final arguments immediately before physical execution. */
+	assertBeforeStart(toolName: string, args: unknown): void {
+		if (META_CARRIERS.has(toolName)) return;
+		const refused = this.options.checkBeforeStart?.(toolName, args, this.options.cwd);
+		if (refused?.block) throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
 	}
 
 	/** Execute a deferred grant charge right before tool execution, projecting any denial. */

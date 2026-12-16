@@ -72,6 +72,7 @@ import {
 	workerIdForAttempt,
 } from "../orchestration/attempt-agent-identity.ts";
 import { providerUsageFromAttemptUsage } from "../orchestration/attempt-usage.ts";
+import { assertWorkerCheckpointRoom } from "../orchestration/checkpoint-retention.ts";
 import type {
 	AgentBindingContract,
 	AttemptUsageSnapshot,
@@ -215,6 +216,7 @@ import type { WorkerDelegationResourceSnapshot } from "./worker-delegation-resou
 import { WorkerDirectoryAdmission, workerPreflightSignal } from "./worker-directory-admission.ts";
 import { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
 import { admittedRerunPlacement, lanePlacementAt, taskAndSuccessors } from "./worker-escalation.ts";
+import { workerExecutionBoundary } from "./worker-execution-boundary.ts";
 import {
 	compileWorkerExecutionGrant,
 	contextFilesWithinReadScope,
@@ -225,6 +227,12 @@ import {
 	workerMemoryScopeRefusal,
 	workerPlanReadsKnowledge,
 } from "./worker-execution-policy.ts";
+import {
+	failedWorkerClaim,
+	settleFailedWorkerClaim,
+	workerFailureDetail,
+	workerFailureReason,
+} from "./worker-failure-settlement.ts";
 import {
 	deriveFanoutGroups,
 	type FanoutGroupReport,
@@ -2628,13 +2636,15 @@ export class WorkerDelegationController {
 		contract: WorkerExecutionContract,
 		request?: WorkerDelegationRequest,
 	): string | undefined {
-		const pending = pendingVerifierSlots(this.lifecycle.getTaskRuntimeSnapshot(), request ? [request] : undefined);
+		const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
+		const pending = pendingVerifierSlots(snapshot, request ? [request] : undefined);
 		const slots = 1 + pending + (contract.verifier ? 1 : 0);
 		try {
+			assertWorkerCheckpointRoom(snapshot, slots);
 			this.lifecycle.ledger.runtime.assertProjectionHeadroom({ tasks: slots, attempts: slots });
 			return undefined;
-		} catch {
-			return "orchestration_projection_capacity_exhausted";
+		} catch (error) {
+			return ledgerSkip(error, "orchestration_projection_capacity_exhausted");
 		}
 	}
 
@@ -4775,11 +4785,12 @@ export class WorkerDelegationController {
 						);
 		} catch (error) {
 			this.writeReservations.release(prepared.record.laneId);
+			const skipReason = ledgerSkip(error, "worker_start_unavailable");
 			if (prepared.attempt.status !== "suspended") {
 				try {
 					const cancellation = this.cancelUnleasedAndPublish(
 						prepared.record.laneId,
-						"worker_start_unavailable",
+						skipReason,
 						prepared.attempt.attemptId,
 					);
 					if (!cancellation.cancelled && cancellation.record) {
@@ -4791,7 +4802,7 @@ export class WorkerDelegationController {
 				}
 			}
 			this.safeWarn(`Worker start failed: ${causeHeadline(error)}`);
-			return { started: false, skipReason: "worker_start_unavailable" };
+			return { started: false, skipReason };
 		}
 		// The account window and metered reservation are taken when the attempt is leased, never while it only queues:
 		// a queued lane counting its own claim against the window it waits on could never be admitted.
@@ -4974,6 +4985,12 @@ export class WorkerDelegationController {
 				)
 			: undefined;
 		const edge = this.deps.getSettingsManager().getEdgeSettings();
+		const checkWorkerBoundary = workerExecutionBoundary(
+			() => lifecycle.getTaskRuntimeSnapshot(),
+			durableHandle,
+			this.deps.getTimers().port("orchestration"),
+			this.deps.checkWorkerBoundary,
+		);
 		const toolSurface = createLaneToolSurface({
 			workerLabel: agentId,
 			...(protectedPathWatch ? { protectedPathWatch } : {}),
@@ -5022,6 +5039,7 @@ export class WorkerDelegationController {
 			meteredSpend: () => this.costBounds.isMeteredModel(model),
 			toolManifests: executionPlan.toolManifests,
 			...(workerToolAdapters ? { workerToolAdapters } : {}),
+			checkBeforeStart: (tool, args, cwd) => checkWorkerBoundary(tool, args, cwd).refusal,
 			checkEdge: async (toolName, args, executionCwd, purpose) => {
 				await this.deps.settleOwnerPolicy?.();
 				// A local-commit branch is the owner's integration setup, not a permission prompt: YOLO keeps it.
@@ -5031,15 +5049,8 @@ export class WorkerDelegationController {
 					args,
 				);
 				if (refusedPush) return refusedPush;
-				const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
-				const attempt = snapshot.attempts[durableHandle.attemptId];
-				const conversationOrigin = attempt ? conversationTurnOrigin(snapshot, attempt) : undefined;
-				const carriesThirdParty = conversationOrigin?.thirdParty === true;
-				const origin = carriesThirdParty
-					? conversationOrigin
-					: (attempt?.dispatch.turnOrigin ?? conversationOrigin);
-				const boundaryRefusal = this.deps.checkWorkerBoundary?.(toolName, args, executionCwd, origin);
-				if (boundaryRefusal) return boundaryRefusal;
+				const { carriesThirdParty, refusal } = checkWorkerBoundary(toolName, args, executionCwd);
+				if (refusal) return refusal;
 				const edgeGrants = this.deps.getEdgeGrants?.(carriesThirdParty) ?? [];
 				// YOLO is no grant: a run carrying a third party's words acts only under the owner's standing grants, on
 				// the session gate's outward classification (`enforceThirdPartyEdge`), refused instead of prepared. The
@@ -5816,47 +5827,34 @@ export class WorkerDelegationController {
 				) {
 					return { started: true, record: lifecycle.getRecord(startedRecord.laneId) };
 				}
+				const reasonCode = workerFailureReason(error, executor.ledger.getUsage, executor.hasAcceptedRequest());
 				if (isLeasedOrRunningAttemptStatus(durableState?.status)) {
 					this.runTeardownStep(
 						`seal worker mutation state ${startedRecord.laneId}`,
 						() => executor.ledger.sealChangedFiles(),
 						"warn",
 					);
-					const failureClaim: WorkerClaim = {
-						requestId: startedRecord.laneId,
-						terminalAttemptId: durableHandle.attemptId,
-						status: "failed",
-						summary: `Worker delegation failed: ${causeHeadline(error)}`,
-						...interruptedWorkerMutationFields(
-							executor.ledger.changedFiles,
-							this.inFlightLedgers.get(startedRecord.laneId)?.getHostFindings() ?? [],
-						),
-						createdAt: new Date().toISOString(),
-					};
+					let failureClaim = failedWorkerClaim(
+						startedRecord.laneId,
+						durableHandle.attemptId,
+						error,
+						executor.ledger.changedFiles,
+						this.inFlightLedgers.get(startedRecord.laneId)?.getHostFindings() ?? [],
+					);
 					let finalized = false;
 					try {
-						const failureUsage = executor.checkpointUsage(
-							"Persisted cumulative usage while recording worker failure.",
-						);
-						const reportedUsage = providerUsageFromAttemptUsage(failureUsage);
-						finalizeWorkerClaim(lifecycle, {
+						failureClaim = settleFailedWorkerClaim(lifecycle, executor, {
 							reviewOf: resolvedReviewOf(request.reviewOf, prepared.attempt?.dispatch.reviewScope),
 							handle: durableHandle,
 							claim: failureClaim,
-							accepted: false,
-							costUsd: failureUsage.costUsd,
 							cwd: executionPlan.cwd,
-							inputTokens: failureUsage.inputTokens,
-							outputTokens: failureUsage.outputTokens,
-							totalTokens: reportedUsage.totalTokens,
-							wallClockMs: failureUsage.activeWallClockMs,
-							toolCalls: failureUsage.toolCalls,
-							reasonCode: "worker_delegation_error",
+							reasonCode,
+							warn: (message) => this.safeWarn(message),
 						});
 						finalized = true;
 					} catch (persistError) {
 						this.safeWarn(
-							`Failed to persist durable worker failure ${startedRecord.laneId}: ${causeHeadline(persistError)}`,
+							`Failed to persist durable worker failure ${startedRecord.laneId}: ${workerFailureDetail(persistError)}`,
 						);
 					}
 					// Saved only once the fenced failure is durable: a snapshot must never claim a terminal
@@ -5869,17 +5867,16 @@ export class WorkerDelegationController {
 							});
 						} catch (saveError) {
 							this.safeWarn(
-								`Failed to persist worker claim ${startedRecord.laneId}: ${causeHeadline(saveError)}`,
+								`Failed to persist worker claim ${startedRecord.laneId}: ${workerFailureDetail(saveError)}`,
 							);
 						}
 					}
 				}
+				const message = workerFailureDetail(error);
 				let record = lifecycle.getRecord(startedRecord.laneId);
-				if (!fenceSuperseded && isActiveLaneStatus(record?.status)) {
-					record = this.cancelAndPublish(startedRecord.laneId, "worker_delegation_error");
-				}
+				if (this.ownsProjectLane(startedRecord.laneId) && isActiveLaneStatus(record?.status))
+					record = lifecycle.cancelFailedExecution(durableHandle, reasonCode, message);
 				if (record && !this.deps.isDisposed()) this.publishTerminalRecord(record);
-				const message = causeHeadline(error);
 				this.deps.emit({ type: "warning", message: `Worker delegation failed: ${message}` });
 				return { started: true, record };
 			} finally {

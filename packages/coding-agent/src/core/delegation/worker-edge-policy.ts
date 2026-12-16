@@ -7,8 +7,6 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
-import type { BeforeToolCallResult } from "../../kernel/index.ts";
-import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { ModelPoolPolicyView } from "../model-router/owner-model-policy.ts";
 import type { OperationGate } from "../system-one/operation-gate.ts";
@@ -25,12 +23,7 @@ export interface WorkerEdgeSource {
 	/** Settles the owner's queued words; a host without owner words has none. */
 	settleOwnerPolicy?(): Promise<void>;
 	/** Repo-tier Tier 1 and local-test-on-demand boundary check shared with delegated workers. */
-	checkWorkerBoundary?(
-		toolName: string,
-		args: unknown,
-		executionCwd: string,
-		origin: TurnOriginRecord | undefined,
-	): BeforeToolCallResult | undefined;
+	checkWorkerBoundary?: ParentExecutionPolicy["checkWorkerBoundary"];
 }
 
 export function createWorkerEdgePolicy(
@@ -42,11 +35,7 @@ export function createWorkerEdgePolicy(
 	return {
 		getEdgeGrants: (standingOnly) => source.getEdgeGrants(standingOnly),
 		...(settleOwnerPolicy ? { settleOwnerPolicy: () => settleOwnerPolicy() } : {}),
-		...(checkWorkerBoundary
-			? {
-					checkWorkerBoundary: (tool, args, cwd, origin) => checkWorkerBoundary(tool, args, cwd, origin),
-				}
-			: {}),
+		...(checkWorkerBoundary ? { checkWorkerBoundary } : {}),
 		checkOperation: (tool, args, cwd, thirdParty, purpose) =>
 			source
 				.getOperationGate()

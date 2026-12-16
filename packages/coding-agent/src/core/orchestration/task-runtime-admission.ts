@@ -1,5 +1,6 @@
 /** Synchronous authority checks on the immutable projection protected by the event store's ordinal lock. */
 import type { HostEventRuntimeTransaction } from "../events/host-event-runtime.ts";
+import { assertCheckpointAdmission } from "./checkpoint-retention.ts";
 import type { AppendOrchestrationEventInput, OrchestrationEvent } from "./contracts.ts";
 import { applyOrchestrationEvent } from "./task-runtime-reducer.ts";
 import { DurableTaskRuntimeError, type TaskRuntimeProjection } from "./task-runtime-state.ts";
@@ -27,6 +28,7 @@ export class TaskRuntimeAdmission {
 	): TaskRuntimeProjection {
 		const next = applyOrchestrationEvent(base, event, "admission");
 		assertWorkTreeCapacity(base, next, treeCeiling, event);
+		assertCheckpointAdmission(base, next, event);
 		if (assertAdmission) this.inspect(base, () => assertAdmission(event.occurredAt));
 		return next;
 	}

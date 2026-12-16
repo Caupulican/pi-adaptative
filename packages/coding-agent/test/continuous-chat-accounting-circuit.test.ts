@@ -10,6 +10,7 @@ import {
 	ContinuousChatCompactionCoordinator,
 } from "../src/core/memory/continuous-chat-compaction.ts";
 import { ContinuousChatCompactionAdapter } from "../src/core/memory/continuous-chat-compaction-adapter.ts";
+import { ContinuousChatIngestor } from "../src/core/memory/continuous-chat-ingest.ts";
 import { ContinuousChatRuntime } from "../src/core/memory/continuous-chat-runtime.ts";
 import { validateContinuousChatSummaryModel } from "../src/core/memory/continuous-chat-settings.ts";
 import { ContinuousChatSpendMeter } from "../src/core/memory/continuous-chat-spend.ts";
@@ -261,6 +262,49 @@ function setup(fs?: FaultableFs) {
 	};
 }
 
+function openRuntime(h: ReturnType<typeof setup>, warn = vi.fn()) {
+	return ContinuousChatRuntime.open({
+		store: new ContinuousChatStore({ agentDir: h.directory, projectKey: "0123456789abcdef" }),
+		port: h.adapter,
+		timers: h.timers,
+		prefixHead: () => prefix,
+		warn,
+	});
+}
+
+async function replaySession(runtime: ContinuousChatRuntime, contents: string[], sourceKind: "current" | "prior") {
+	const entries = contents.map((content, index) => ({
+		type: "message" as const,
+		id: String(index),
+		parentId: index ? String(index - 1) : null,
+		timestamp: "2026-11-19T15:37:50.000Z",
+		message: { role: "user" as const, content, timestamp: index },
+	}));
+	const source = {
+		sessionId: "session-a",
+		readEntries: async () => new Map(),
+		findAncestors: async () => [],
+		isAncestor: async () => false,
+		entries: (async function* () {
+			yield* entries;
+		})(),
+		close: async () => {},
+	};
+	const ingestor = new ContinuousChatIngestor({
+		appender: runtime,
+		readEntry: (id) => entries[Number(id)],
+		getParentInputConsumptionSource: () => source,
+		warn: vi.fn(),
+	});
+	if (sourceKind === "current") {
+		ingestor.ingestEntries(
+			source.sessionId,
+			entries.map((entry) => entry.id),
+		);
+		await ingestor.flush();
+	} else await ingestor.recoverSession(source.sessionId, source, "canonical");
+}
+
 describe("continuous chat response accounting circuit", () => {
 	it.each(["cap", "unknown", "pending acknowledgement", "healthy"] as const)(
 		"rechecks %s accounting after a reserved request waits",
@@ -361,16 +405,58 @@ describe("continuous chat response accounting circuit", () => {
 		expect(h.unresolved).toHaveLength(0);
 	});
 
+	it.each(["turn", "conversation replay", "new historical record", "explicit retry"] as const)(
+		"runs local work on an empty open and defers the previous owner's model backlog until demand from %s",
+		async (demand) => {
+			const h = setup();
+			const history = ["A".repeat(4096), "short"];
+			const previous = await openRuntime(h);
+			try {
+				await replaySession(previous, history, "current");
+			} finally {
+				await previous.stop();
+			}
+			if (demand !== "conversation replay") h.switchSession("session-b");
+			const runtime = await openRuntime(h);
+			let settled = 0;
+			try {
+				const events = vi.fn();
+				runtime.subscribe(events);
+				// An interrupted previous owner can leave an active ledger entry even when every message was saved.
+				if (demand !== "conversation replay") await replaySession(runtime, history, "prior");
+				await runtime.appendMany([]);
+				await expect(runtime.reserveTurnBoundary(AbortSignal.abort())).rejects.toThrow();
+				runtime.start();
+				await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }));
+				expect(h.ticketCount()).toBe(0);
+				expect(await runtime.store.readNode({ level: 0, ordinal: 1 })).toMatchObject({ text: "user: short" });
+				expect(await runtime.store.readNode({ level: 0, ordinal: 0 })).toBeUndefined();
+				expect(await runtime.store.readQueue()).toMatchObject({ running: [], builtLeafPrefix: 0 });
+
+				if (demand === "turn") (await runtime.reserveTurnBoundary()).release();
+				else if (demand === "conversation replay") await replaySession(runtime, history, "current");
+				else if (demand === "new historical record") await replaySession(runtime, [...history, "new"], "prior");
+				else await runtime.retryFailedWork();
+
+				expect(await runtime.store.totalMessages()).toBe(demand === "new historical record" ? 3 : 2);
+				await vi.waitFor(() => expect(h.ticketCount()).toBe(1));
+				h.settle(settled++, measured);
+				await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "node", level: 1, ordinal: 0 }));
+				expect(await runtime.store.readNode({ level: 0, ordinal: 0 })).toMatchObject({ text: "summary" });
+				expect(h.ticketCount()).toBe(1);
+				expect(h.retained).toHaveLength(1);
+			} finally {
+				const stopped = runtime.stop();
+				while (settled < h.ticketCount()) h.settle(settled++, measured);
+				await stopped;
+			}
+		},
+	);
+
 	it("rechecks queued work on completion without warning or advancing the live request's alarm", async () => {
 		const h = setup();
 		const warn = vi.fn();
-		const runtime = await ContinuousChatRuntime.open({
-			store: new ContinuousChatStore({ agentDir: h.directory, projectKey: "0123456789abcdef" }),
-			port: h.adapter,
-			timers: h.timers,
-			prefixHead: () => prefix,
-			warn,
-		});
+		const runtime = await openRuntime(h, warn);
 		const input = { kind: "user", date: "2026-11-19T15:37:50.000Z", text: "A".repeat(4096) } as const;
 		let settled = 0;
 		try {

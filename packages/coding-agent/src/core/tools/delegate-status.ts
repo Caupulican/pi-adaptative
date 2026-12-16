@@ -1,3 +1,4 @@
+import { workerPanelIdentity } from "../../presentation/plain-text.ts";
 import type { Finding, WorkerClaim } from "../autonomy/contracts.ts";
 import { normalizeEvidenceFinding } from "../autonomy/evidence-finding-projection.ts";
 import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
@@ -511,8 +512,9 @@ export function formatDelegateFanoutStatus(
 }
 
 function lanePanelRow(view: DelegateStatusLaneView, details?: DelegateStatusToolDetails): OrchestrationPanelRow {
+	const { label, metaId } = workerPanelIdentity(view);
 	const meta = [
-		view.label ? view.laneId : undefined,
+		metaId,
 		view.profileId ? `profile ${view.profileId}` : undefined,
 		view.modelRef ? `model ${view.modelRef}` : undefined,
 		view.thinkingLevel ? `thinking ${view.thinkingLevel}` : undefined,
@@ -530,7 +532,7 @@ function lanePanelRow(view: DelegateStatusLaneView, details?: DelegateStatusTool
 	].filter((value): value is string => value !== undefined);
 	return {
 		status: view.status,
-		label: view.label ?? view.laneId,
+		label,
 		meta,
 		details: expandedDetails,
 	};
@@ -554,7 +556,7 @@ export function delegateStatusPanelModel(details: DelegateStatusToolDetails): Or
 				? [
 						{
 							status: details.reviewed ? "reviewed" : "blocked",
-							label: details.laneId,
+							label: workerPanelIdentity(details).label,
 							meta: details.reviewedAt ? [`reviewed ${details.reviewedAt}`] : undefined,
 						},
 					]

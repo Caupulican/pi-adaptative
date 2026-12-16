@@ -11,6 +11,7 @@ import type {
 import { WORKER_UNCERTAIN_MUTATION_OBSERVATION } from "../autonomy/host-findings.ts";
 import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
+import { WORKER_CHECKPOINT_CAPACITY } from "../orchestration/checkpoint-retention.ts";
 import type { ArtifactContract } from "../orchestration/contracts.ts";
 import { attemptReviewVerdict } from "../orchestration/review-verdict.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
@@ -149,7 +150,8 @@ const EXACT_SOURCE_CODES: Readonly<Record<string, BlockerCode>> = {
 	worker_task_fitness_binding_unavailable: "preflight_failed",
 	worker_task_model_unconfirmed: "model_fit_open",
 	worker_task_model_fit_open: "model_fit_open",
-	worker_delegation_error: "preflight_failed",
+	worker_delegation_error: "action_outcome_unknown",
+	[WORKER_CHECKPOINT_CAPACITY]: "capacity_unavailable",
 	// cancellation
 	user_cancelled: "cancelled_by_owner",
 	agent_cancelled: "cancelled_by_owner",
