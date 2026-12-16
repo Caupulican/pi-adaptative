@@ -46,8 +46,10 @@ Enforced by: packages/coding-agent/src/kernel/transient-records.ts; packages/cod
 prefix against the admitted history once. A visible path outside the slice can support its alias.
 A withheld parent note or an excluded local shell command cannot. Do not rewrite the saved history.
 When the legend and stored table name the same unresolved path in the same directory, check each
-new text once for both.
-Enforced by: packages/coding-agent/src/kernel/messages.ts; packages/coding-agent/src/core/compaction-support.ts; packages/coding-agent/test/active-work-proactivity.test.ts
+new text once for both. The pipeline opens a session's alias index under its context-store lease.
+An existing directory without a matching ownership manifest is not a session store. With aliasing
+turned off, sanitize retained legends without creating the index.
+Enforced by: packages/coding-agent/src/kernel/messages.ts; packages/coding-agent/src/core/compaction-support.ts; packages/coding-agent/src/core/context-pipeline.ts; packages/coding-agent/src/utils/work-directory.ts; packages/coding-agent/test/active-work-proactivity.test.ts
 
 **Query visibility preserves prefix custody and reports its signed cost.** A relevance verdict is
 scoped to the exact query and bounded evidence revision it judged. An unsent stale result may become

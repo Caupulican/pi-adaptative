@@ -21,7 +21,7 @@ import { COMMS_RECORD_VERSION } from "../src/core/comms/comms-records.ts";
 import { type PathAliasLegendRecord, renderPathAliasLegend } from "../src/core/comms/host-injection-records.ts";
 import { compactionToolActivationDetails } from "../src/core/compaction/compaction-entry-details.ts";
 import { sessionLaneSummarizerRequest } from "../src/core/compaction-support.ts";
-import { getContextStoreDir } from "../src/core/context/context-store-retention.ts";
+import { acquireContextStoreRetention, getContextStoreDir } from "../src/core/context/context-store-retention.ts";
 import { PathAliasRuntime } from "../src/core/context/path-alias-session.ts";
 import { expandParams, expandText } from "../src/core/context/path-alias-table.ts";
 import {
@@ -29,7 +29,7 @@ import {
 	type PathAliasExpandableTool,
 	wrapToolWithPathAliasExpansion,
 } from "../src/core/context/path-alias-tool-wrap.ts";
-import { createSqlitePathAliasStore } from "../src/core/context/sqlite-runtime-index.ts";
+import { createSqlitePathAliasStore, type SqlitePathAliasRow } from "../src/core/context/sqlite-runtime-index.ts";
 import { applyContextGc } from "../src/core/context-gc.ts";
 import { ContextPipeline } from "../src/core/context-pipeline.ts";
 import { WorkerAgentControlCoordinator } from "../src/core/delegation/worker-agent-control-coordinator.ts";
@@ -104,6 +104,16 @@ import {
 } from "../src/kernel/session/parent-input-ledger.ts";
 import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+// A populated index without the local-shell exclusion stamp models a pre-v0.105.20 session.
+function seedLegacyAliases(databasePath: string, rows: readonly SqlitePathAliasRow[]): void {
+	const store = createSqlitePathAliasStore({ databasePath });
+	try {
+		store.upsertMany(rows);
+	} finally {
+		store.close();
+	}
+}
 
 function removeAngleRoot(root: string) {
 	return rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -2695,14 +2705,20 @@ describe("Active-work empirical proactivity", () => {
 						throw new Error("Unused");
 					},
 				});
-				const constrainedA = pipeline.applyPathAliases(historyA);
-				const constrainedAStr = JSON.stringify(constrainedA.messages);
-				expect(constrainedAStr).not.toContain("p/excl=");
-				expect(constrainedAStr).toContain(`p/inc=${includedRelPath}`);
-				const constrainedB = pipeline.applyPathAliases(historyB);
-				expect(constrainedB.messages.some(isSuppressedPathAliasLegend)).toBe(true);
-				expect(convertToLlm(constrainedB.messages)).toHaveLength(2);
-				expect(existsSync(join(constrainedAgentDir, "context-store"))).toBe(false);
+				try {
+					const constrainedA = pipeline.applyPathAliases(historyA);
+					const constrainedAStr = JSON.stringify(constrainedA.messages);
+					expect(constrainedAStr).not.toContain("p/excl=");
+					expect(constrainedAStr).toContain(`p/inc=${includedRelPath}`);
+					const constrainedB = pipeline.applyPathAliases(historyB);
+					expect(constrainedB.messages.some(isSuppressedPathAliasLegend)).toBe(true);
+					expect(convertToLlm(constrainedB.messages)).toHaveLength(2);
+					expect(
+						existsSync(getContextStoreDir(constrainedAgentDir, "index", constrainedManager.getSessionId())),
+					).toBe(false);
+				} finally {
+					pipeline.releaseContextStorageOnDispose();
+				}
 
 				// 4. Compaction summarizer (sessionLaneSummarizerRequest) & branch summary (prepareBranchEntries -> convertToLlm).
 				const sumA = sessionLaneSummarizerRequest({
@@ -2793,12 +2809,11 @@ describe("Active-work empirical proactivity", () => {
 					writeFileSync(abs, "export {};\n");
 				}
 				const legacyDbPath = join(root, "legacy-runtime.sqlite");
-				const legacyStore = createSqlitePathAliasStore({ databasePath: legacyDbPath });
-				legacyStore.upsertMany([
+				const legacyRows = [
 					{ fullPath: join(root, longExclPath), aliasId: "p/excl", createdAtTurn: 1 },
 					{ fullPath: join(root, longInclPath), aliasId: "p/inc", createdAtTurn: 1 },
-				]);
-				legacyStore.close();
+				];
+				seedLegacyAliases(legacyDbPath, legacyRows);
 
 				const legacyRuntime = new PathAliasRuntime(
 					() => root,
@@ -3004,35 +3019,42 @@ describe("Active-work empirical proactivity", () => {
 				}
 				const interleaveAgentDir = join(root, "interleave-agent");
 				const interleaveMgr = SessionManager.inMemory(ownerSessionStorageRoots(root), root);
-				const interleaveDbPath = join(
-					getContextStoreDir(interleaveAgentDir, "index", interleaveMgr.getSessionId()),
-					"runtime.sqlite",
+				const createSeededPipeline = (
+					agentDir: string,
+					manager: SessionManager,
+					rows: readonly SqlitePathAliasRow[],
+					isPathAliasingEnabled: () => boolean,
+				) => {
+					const lease = acquireContextStoreRetention(agentDir, manager.getSessionId());
+					try {
+						seedLegacyAliases(join(lease.indexDir, "runtime.sqlite"), rows);
+					} finally {
+						lease.release();
+					}
+					return new ContextPipeline({
+						getTurnIndex: () => 2,
+						getSessionManager: () => manager,
+						getSettingsManager: () => SettingsManager.inMemory({}),
+						getModelRegistry: () => ModelRegistry.inMemory(AuthStorage.inMemory()),
+						getModel: () => model,
+						getAgentDir: () => agentDir,
+						getCwd: () => root,
+						getActiveToolNames: () => ["read"],
+						isDisposed: () => false,
+						isPathAliasingEnabled,
+						getMemoryManager: () => ({ getContextMarkers: () => [] }),
+						addSpawnedUsage: () => undefined,
+						runIsolatedCompletion: async () => {
+							throw new Error("Unused");
+						},
+					});
+				};
+				const activePipeline = createSeededPipeline(
+					interleaveAgentDir,
+					interleaveMgr,
+					[...legacyRows, { fullPath: join(root, fgOnlyRelPath), aliasId: "p/fg_only", createdAtTurn: 1 }],
+					() => true,
 				);
-				mkdirSync(dirname(interleaveDbPath), { recursive: true });
-				const interleaveStore = createSqlitePathAliasStore({ databasePath: interleaveDbPath });
-				interleaveStore.upsertMany([
-					{ fullPath: join(root, longExclPath), aliasId: "p/excl", createdAtTurn: 1 },
-					{ fullPath: join(root, longInclPath), aliasId: "p/inc", createdAtTurn: 1 },
-					{ fullPath: join(root, fgOnlyRelPath), aliasId: "p/fg_only", createdAtTurn: 1 },
-				]);
-				interleaveStore.close();
-				const activePipeline = new ContextPipeline({
-					getTurnIndex: () => 2,
-					getSessionManager: () => interleaveMgr,
-					getSettingsManager: () => SettingsManager.inMemory({}),
-					getModelRegistry: () => ModelRegistry.inMemory(AuthStorage.inMemory()),
-					getModel: () => model,
-					getAgentDir: () => interleaveAgentDir,
-					getCwd: () => root,
-					getActiveToolNames: () => ["read"],
-					isDisposed: () => false,
-					isPathAliasingEnabled: () => true,
-					getMemoryManager: () => ({ getContextMarkers: () => [] }),
-					addSpawnedUsage: () => undefined,
-					runIsolatedCompletion: async () => {
-						throw new Error("Unused");
-					},
-				});
 				try {
 					const legacyLongLegend = immutableHistoryMessage(
 						createCustomMessage(
@@ -3422,35 +3444,13 @@ describe("Active-work empirical proactivity", () => {
 					// Constrained-model branch switch clears stale foreground acceptedTable on commit(), while unconstrained control keeps p/inc.
 					const branchAgentDir = join(root, "branch-switch-agent");
 					const branchMgr = SessionManager.inMemory(ownerSessionStorageRoots(root), root);
-					const branchDbPath = join(
-						getContextStoreDir(branchAgentDir, "index", branchMgr.getSessionId()),
-						"runtime.sqlite",
-					);
-					mkdirSync(dirname(branchDbPath), { recursive: true });
-					const branchStore = createSqlitePathAliasStore({ databasePath: branchDbPath });
-					branchStore.upsertMany([
-						{ fullPath: join(root, longExclPath), aliasId: "p/excl", createdAtTurn: 1 },
-						{ fullPath: join(root, longInclPath), aliasId: "p/inc", createdAtTurn: 1 },
-					]);
-					branchStore.close();
 					let branchAliasingEnabled = true;
-					const branchPipeline = new ContextPipeline({
-						getTurnIndex: () => 2,
-						getSessionManager: () => branchMgr,
-						getSettingsManager: () => SettingsManager.inMemory({}),
-						getModelRegistry: () => ModelRegistry.inMemory(AuthStorage.inMemory()),
-						getModel: () => model,
-						getAgentDir: () => branchAgentDir,
-						getCwd: () => root,
-						getActiveToolNames: () => ["read"],
-						isDisposed: () => false,
-						isPathAliasingEnabled: () => branchAliasingEnabled,
-						getMemoryManager: () => ({ getContextMarkers: () => [] }),
-						addSpawnedUsage: () => undefined,
-						runIsolatedCompletion: async () => {
-							throw new Error("Unused");
-						},
-					});
+					const branchPipeline = createSeededPipeline(
+						branchAgentDir,
+						branchMgr,
+						legacyRows,
+						() => branchAliasingEnabled,
+					);
 					try {
 						const branchController = new ProviderRequestContextController({
 							applyContextGc: (history) => applyContextGc(history, { enabled: false }),
@@ -3538,15 +3538,14 @@ describe("Active-work empirical proactivity", () => {
 					// Isolated admitExtraEvidence scaling: same fixed history checks 1 vs 4 wire texts & 2 vs 8 table entries without extendPathAliasTable triggers.
 					const measureAdmitWork = (entryCount: number, wireTexts: readonly string[]) => {
 						const tableDbPath = join(root, `admit-size-${entryCount}-${wireTexts.length}.sqlite`);
-						const s = createSqlitePathAliasStore({ databasePath: tableDbPath });
-						s.upsertMany(
+						seedLegacyAliases(
+							tableDbPath,
 							Array.from({ length: entryCount }, (_, idx) => ({
 								fullPath: join(root, `src/packages/feature/deep/module-name/table-item-${idx}.ts`),
 								aliasId: `p/t${idx}`,
 								createdAtTurn: 1,
 							})),
 						);
-						s.close();
 						const rt = new PathAliasRuntime(
 							() => root,
 							() => tableDbPath,
@@ -3970,15 +3969,9 @@ describe("Active-work empirical proactivity", () => {
 					// The stored alias and the legend share one evidence cursor for the same path and cwd.
 					const unmatchedPath = "src/packages/feature/deep/module-name/legacy-unmatched.ts";
 					const m2DbPath = join(root, "medium2-checks.sqlite");
-					const m2SeedStore = createSqlitePathAliasStore({ databasePath: m2DbPath });
-					m2SeedStore.upsertMany([
-						{
-							fullPath: join(root, unmatchedPath),
-							aliasId: "p/leg",
-							createdAtTurn: 1,
-						},
+					seedLegacyAliases(m2DbPath, [
+						{ fullPath: join(root, unmatchedPath), aliasId: "p/leg", createdAtTurn: 1 },
 					]);
-					m2SeedStore.close();
 					const m2Runtime = new PathAliasRuntime(
 						() => root,
 						() => m2DbPath,
@@ -4044,14 +4037,12 @@ describe("Active-work empirical proactivity", () => {
 
 					// Round 32 Medium 1: populated legacy SQLite store reuses single request-scoped baseSupportedIds across M uncached rows.
 					const legReuseDbPath = join(root, "r32-legacy-reuse.sqlite");
-					const legSeed = createSqlitePathAliasStore({ databasePath: legReuseDbPath });
 					const legacyRowsK = Array.from({ length: 8 }, (_, idx) => ({
 						fullPath: join(root, `src/packages/feature/deep/module-name/legacy-item-${idx}.ts`),
 						aliasId: `p/l${idx}`,
 						createdAtTurn: 1,
 					}));
-					legSeed.upsertMany(legacyRowsK);
-					legSeed.close();
+					seedLegacyAliases(legReuseDbPath, legacyRowsK);
 					const legRuntime = new PathAliasRuntime(
 						() => root,
 						() => legReuseDbPath,
