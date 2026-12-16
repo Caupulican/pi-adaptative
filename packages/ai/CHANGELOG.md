@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Command Code catalog generation and runtime discovery share model validation, aliases, plan hints and prices. Discovery rejects redirects and skips models that require an unsupported behavior profile.
+
 ## [0.105.37] - 2026-12-16
 
 ## [0.105.36] - 2026-12-16

@@ -2,6 +2,11 @@
 import { findCatalogAlias } from "@caupulican/pi-ai/models";
 import type { Api, Model } from "@caupulican/pi-ai/types";
 
+/** A qualified subscription ID never becomes a literal ID on another service. */
+export function isCommandCodeReference(reference: string): boolean {
+	return reference.trim().toLowerCase().startsWith("command-code/");
+}
+
 export function findProviderModelReplacement(
 	models: readonly Model<Api>[],
 	provider: string,
@@ -33,6 +38,7 @@ export function findRenamedFreeTierModel(
 		? models.filter((m) => m.kind !== "judge" && m.provider.toLowerCase() === providerNorm)
 		: models.filter((m) => m.kind !== "judge");
 	const siblingFree = candidates.filter((m) => {
+		if (m.provider === "command-code") return false;
 		const id = m.id.toLowerCase();
 		if (!id.startsWith(familyPrefix) || !id.endsWith(":free")) return false;
 		const variantSuffix = id.slice(familyPrefix.length, -":free".length);

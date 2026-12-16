@@ -21,7 +21,7 @@ export interface ModelSelectorModelSource {
 	find(provider: string, modelId: string): Model<Api> | undefined;
 	getAvailable(): Model<Api>[];
 	getError(): string | undefined;
-	refresh(): void;
+	refreshForDiscovery(): Promise<void>;
 	isUsingSubscription(model: Model<Api>): boolean;
 	isUsingOAuth(model: Model<Api>): boolean;
 	getProviderAuthStatus(provider: string): AuthStatus;
@@ -197,6 +197,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		onCancel: () => void,
 		initialSearchInput?: string,
 		onSelectAsDefault?: (model: Model<any>) => void,
+		discovery?: Promise<void>,
 	) {
 		super();
 
@@ -238,29 +239,26 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		this.addChild(new DynamicBorder());
 
 		// Load models and do initial render
-		this.loadModels().then(() => {
+		this.loadModels(discovery).then(() => {
 			this.loading = false;
 			this.refreshScope(this.scope, true);
 			tui.requestRender();
 		});
 	}
 
-	private async loadModels(): Promise<void> {
+	private async loadModels(discovery?: Promise<void>): Promise<void> {
 		let models: Model<Api>[];
 
-		// Refresh to pick up any changes to models.json
-		this.modelRegistry.refresh();
-		this.providerAuth.clear();
-
-		// Check for models.json errors
-		const loadError = this.modelRegistry.getError();
-		if (loadError) {
-			harnessLog.debug("ui", "models.json could not be loaded", () => ({ error: loadError }));
-			this.errorMessage = interfaceText().selectors.model.loadFailed;
-		}
-
-		// Load available models (built-in models still work even if models.json failed)
 		try {
+			// A failed exact /model lookup and its fallback picker are one discovery attempt.
+			await (discovery ?? this.modelRegistry.refreshForDiscovery());
+			this.providerAuth.clear();
+			// Built-in models still work when models.json failed to load.
+			const loadError = this.modelRegistry.getError();
+			if (loadError) {
+				harnessLog.debug("ui", "models.json could not be loaded", () => ({ error: loadError }));
+				this.errorMessage = interfaceText().selectors.model.loadFailed;
+			}
 			models = await this.modelRegistry.getAvailable();
 		} catch (error) {
 			harnessLog.debug("ui", "the model list could not be loaded", () => ({
@@ -272,7 +270,11 @@ export class ModelSelectorComponent extends SearchableListSurface {
 
 		this.allModels = groupAntigravityModels(models, this.currentModel);
 		this.scopedModelItems = groupAntigravityModels(
-			this.scopedModels.map(({ model }) => this.modelRegistry.find(model.provider, model.id) ?? model),
+			this.scopedModels.flatMap(({ model }) => {
+				// A retired or out-of-scope subscription row cannot be restored from the old selection.
+				if (model.provider === "command-code") return models.filter((item) => modelsAreEqual(item, model));
+				return [this.modelRegistry.find(model.provider, model.id) ?? model];
+			}),
 			this.currentModel,
 		);
 	}

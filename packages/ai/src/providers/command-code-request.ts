@@ -21,7 +21,7 @@ import type { ToolNameMap } from "../utils/tool-names.ts";
 import { uuidv7 } from "../utils/uuid.ts";
 import { joinTextContent, transformMessages } from "./transform-messages.ts";
 
-export const COMMAND_CODE_BASE_URL = "https://api.commandcode.ai";
+export { COMMAND_CODE_BASE_URL } from "./command-code-catalog.ts";
 export const COMMAND_CODE_GENERATE_ROUTE = "/v1/generate";
 /** The Command Code client release whose wire protocol this adapter speaks. */
 export const COMMAND_CODE_CLIENT_VERSION = "1.96.0";

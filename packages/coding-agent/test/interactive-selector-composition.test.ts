@@ -30,7 +30,11 @@ import {
 	ProfileMenuController,
 	type ProfileMenuControllerUi,
 } from "../src/modes/interactive/profile-menu-controller.ts";
-import { type SessionFlowHost, showModelsSelector } from "../src/modes/interactive/session-flow-commands.ts";
+import {
+	handleModelCommand,
+	type SessionFlowHost,
+	showModelsSelector,
+} from "../src/modes/interactive/session-flow-commands.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
 
@@ -170,7 +174,7 @@ function useModelKeys(bindings = new KeybindingsManager()): void {
 	onTestFinished(() => setKeybindings(previous));
 }
 
-function modelPicker(models: Model<Api>[], favorites: Model<Api>[] = []) {
+function modelPicker(models: Model<Api>[], favorites: Model<Api>[] = [], scoped: Model<Api>[] = []) {
 	useModelKeys();
 	const select = vi.fn();
 	const rendered = Promise.withResolvers<void>();
@@ -179,21 +183,80 @@ function modelPicker(models: Model<Api>[], favorites: Model<Api>[] = []) {
 		models[0],
 		SettingsManager.inMemory({ modelFavorites: favorites.map(({ provider, id }) => ({ provider, modelId: id })) }),
 		{
-			refresh: vi.fn(),
+			refreshForDiscovery: vi.fn(),
 			getError: () => undefined,
 			getAvailable: () => models,
-			find: () => undefined,
+			find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
 			isUsingSubscription: () => false,
 			isUsingOAuth: () => false,
 			getProviderAuthStatus: () => ({ configured: true }),
 			getProviderDisplayName: (provider) => provider,
 		},
-		[],
+		scoped.map((model) => ({ model })),
 		select,
 		vi.fn(),
 	);
 	return { picker, models, select, rendered: rendered.promise };
 }
+
+it("does not reinsert a retired Command Code ID into the scoped picker after discovery", async () => {
+	const old = pickerModel("example/flash", "command-code");
+	const other = pickerModel("example/flash-fast", "command-code");
+	const { picker, select, rendered } = modelPicker([other], [], [old]);
+	await rendered;
+	picker.handleInput("\r");
+	expect(select).not.toHaveBeenCalled();
+});
+
+it("selects the refreshed price, not the scoped model snapshot", async () => {
+	const old = pickerModel("example/flash", "command-code");
+	const current = { ...old, cost: { input: 3, output: 5, cacheRead: 1, cacheWrite: 0 } };
+	const { picker, select, rendered } = modelPicker([current], [], [old]);
+	await rendered;
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(current);
+});
+
+it.each(["new", "updated", "retired", "restricted", "switched"])(
+	"resolves direct Command Code choices against the current session and catalog: %s",
+	async (state) => {
+		const previous = pickerModel("example/flash", "command-code");
+		const current = { ...previous, name: "New metadata" };
+		const setModel = vi.fn();
+		const modelScope = new SessionModelScope({
+			scopedModels: state === "new" ? undefined : state === "restricted" ? [] : [{ model: previous }],
+		});
+		const session = { setModel, modelScope, scopedModels: modelScope.cycling ?? [] };
+		const available = state === "new" ? [] : [previous];
+		const host = {
+			session,
+			getModelCandidates: async () => [previous],
+			modelRegistry: {
+				refreshForDiscovery: async () => {
+					if (state === "switched") host.session = { ...session };
+					available.splice(0, available.length, ...(state === "retired" ? [] : [current]));
+				},
+				getAvailable: () => available,
+			},
+			extensionRunner: { emit: vi.fn() },
+			showSelector: vi.fn(),
+			showError: vi.fn(),
+			footer: { invalidate: vi.fn() },
+			updateEditorBorderColor: vi.fn(),
+			showStatus: vi.fn(),
+			maybeWarnAboutAnthropicSubscriptionAuth: vi.fn(),
+			checkDaxnutsEasterEgg: vi.fn(),
+		};
+		await handleModelCommand(
+			host as unknown as SessionFlowHost,
+			state === "updated" ? previous.id : "command-code/example/flash",
+		);
+		expect(host.showError).not.toHaveBeenCalled();
+		if (state === "new" || state === "updated") expect(setModel).toHaveBeenCalledExactlyOnceWith(current);
+		else expect(setModel).not.toHaveBeenCalled();
+		expect(host.showSelector).toHaveBeenCalledTimes(state === "retired" || state === "restricted" ? 1 : 0);
+	},
+);
 
 it("uses the live search when the model catalog finishes loading", async () => {
 	const { picker, models, select, rendered } = modelPicker([pickerModel("axe"), pickerModel("azure")]);
@@ -348,7 +411,7 @@ it.each(["keep", "clear", "switch"])(
 		const replacement = editorSession(new SessionModelScope({}));
 		const host = {
 			session,
-			modelRegistry: { refresh: vi.fn(), getAvailable: () => models },
+			modelRegistry: { refreshForDiscovery: vi.fn(), getAvailable: () => models },
 			settingsManager: { getEnabledModels: () => undefined },
 			updateAvailableProviderCount: vi.fn(),
 			ui: { requestRender: vi.fn() },
@@ -400,7 +463,7 @@ it.each(["cli_models", "sdk_models"] as const)(
 		let reopen = false;
 		const host = {
 			session,
-			modelRegistry: { refresh: vi.fn(), getAvailable: vi.fn(() => models) },
+			modelRegistry: { refreshForDiscovery: vi.fn(), getAvailable: vi.fn(() => models) },
 			settingsManager,
 			updateAvailableProviderCount: vi.fn(),
 			ui: { requestRender: vi.fn() },
@@ -456,7 +519,7 @@ it("keeps saved unavailable models in their configured positions when reopening 
 		session: editorSession(new SessionModelScope({})),
 		updateAvailableProviderCount: vi.fn(),
 		ui: { requestRender: vi.fn() },
-		modelRegistry: { refresh: vi.fn(), getAvailable: vi.fn(() => models) },
+		modelRegistry: { refreshForDiscovery: vi.fn(), getAvailable: vi.fn(() => models) },
 		settingsManager,
 		showStatus: vi.fn(),
 		showSelector: ((create) => {
@@ -480,7 +543,7 @@ it("restores automatic cycling across an unsaved reopen without rereading a stal
 	let reopen = false;
 	const host = {
 		session: editorSession(scope),
-		modelRegistry: { refresh: vi.fn(), getAvailable: () => models },
+		modelRegistry: { refreshForDiscovery: vi.fn(), getAvailable: () => models },
 		settingsManager,
 		updateAvailableProviderCount: vi.fn(),
 		ui: { requestRender: vi.fn() },
@@ -529,7 +592,7 @@ it("retries only unresolved scope entries after sign-in without rematching a mis
 	const settingsManager = { setEnabledModels: vi.fn() };
 	const host = {
 		session: editorSession(scope),
-		modelRegistry: { refresh: vi.fn(), getAvailable: () => models },
+		modelRegistry: { refreshForDiscovery: vi.fn(), getAvailable: () => models },
 		settingsManager,
 		updateAvailableProviderCount: vi.fn(),
 		ui: { requestRender: vi.fn() },

@@ -20,7 +20,7 @@ import type {
 } from "@caupulican/pi-ai/types";
 import { formatValidationPath } from "@caupulican/pi-ai/validation-path";
 import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { dirname, join } from "path";
 import { Compile } from "typebox/compile";
 import { isDeepStrictEqual } from "util";
 import { getAgentDir } from "../config.ts";
@@ -36,6 +36,11 @@ import {
 	type ResolvedRequestAuth,
 } from "./model-registry-contract.ts";
 import { findProviderModelReplacement } from "./models/catalog-reference.ts";
+import {
+	cachedCommandCodeModels,
+	commandCodeCatalogPath,
+	refreshCommandCodeCatalog,
+} from "./models/command-code-catalog.ts";
 import { modelIdentityKey } from "./models/model-identity.ts";
 import {
 	type ModelOverride,
@@ -263,7 +268,11 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 export const clearApiKeyCache = clearConfigValueCache;
 type OAuthModifier = OAuthProviderInterface["modifyModels"];
 type ProviderAuthScan = { models: Model<Api>[]; revision: number; results: Map<string, boolean> };
-const reloadSnapshotModifiers = new WeakMap<ModelRegistryReloadSnapshot, Map<string, OAuthModifier>>();
+type CatalogBase = { config: CustomModelsResult; commandCodePath?: string; models: Model<Api>[] };
+const reloadSources = new WeakMap<
+	ModelRegistryReloadSnapshot,
+	{ modifiers: Map<string, OAuthModifier>; base: CatalogBase }
+>();
 let nextModelRegistryId = 1;
 
 /**
@@ -274,7 +283,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	private readonly integrationSourcePrefix = `model-registry:${nextModelRegistryId++}:`;
 	private readonly integrationSources = new Set<string>();
 	private readonly oauthIntegrationProviders = new Set<string>();
-	private baseModels: Model<Api>[] = [];
+	private base: CatalogBase;
 	private models: Model<Api>[] = [];
 	private providerRequestConfigs: Map<string, ProviderRequestConfig> = new Map();
 	private modelRequestHeaders: Map<string, Record<string, string>> = new Map();
@@ -289,14 +298,16 @@ export class ModelRegistry implements ModelRegistryContract {
 	private syncedAuthRevision = -1;
 	private syncedOAuthProviders: readonly OAuthProviderInterface[] = [];
 	private readonly detachedModels = new WeakSet<Model<Api>>();
-	private loadError: string | undefined = undefined;
 	readonly authStorage: AuthStorage;
-	private modelsJsonPath: string | undefined;
+	private readonly modelsJsonPath: string | undefined;
+	private readonly agentDir: string | undefined;
 
 	private constructor(authStorage: AuthStorage, modelsJsonPath: string | undefined) {
 		this.authStorage = authStorage;
 		this.modelsJsonPath = modelsJsonPath ? normalizePath(modelsJsonPath) : undefined;
-		this.loadModels();
+		this.agentDir = this.modelsJsonPath && dirname(this.modelsJsonPath);
+		this.base = this.loadBaseModels(this.commandCodePath);
+		this.recomputeModels();
 	}
 
 	static create(authStorage: AuthStorage, modelsJsonPath: string = join(getAgentDir(), "models.json")): ModelRegistry {
@@ -317,11 +328,8 @@ export class ModelRegistry implements ModelRegistryContract {
 	refresh(): void {
 		this.providerRequestConfigs.clear();
 		this.modelRequestHeaders.clear();
-		this.loadError = undefined;
-
 		this.clearOwnedIntegrations();
-
-		this.loadBaseModels();
+		this.base = this.loadBaseModels(this.commandCodePath);
 
 		for (const [providerName, config] of this.registeredProviders.entries()) {
 			this.applyProviderRequestConfig(providerName, config);
@@ -338,39 +346,35 @@ export class ModelRegistry implements ModelRegistryContract {
 	 * Get any error from loading models.json (undefined if no error).
 	 */
 	getError(): string | undefined {
-		return this.loadError;
+		return this.base.config.error;
 	}
 
-	private loadModels(): void {
-		this.loadBaseModels();
-		this.recomputeModels();
+	/** Refresh public metadata only for an explicit picker, never for synchronous reloads. */
+	async refreshForDiscovery(): Promise<void> {
+		await refreshCommandCodeCatalog(this.agentDir, this.authStorage);
+		this.refresh();
 	}
 
-	private loadBaseModels(): void {
-		// Load custom models and overrides from models.json
-		const {
-			models: customModels,
-			overrides,
-			modelOverrides,
-			error,
-		} = this.modelsJsonPath ? this.loadCustomModels(this.modelsJsonPath) : emptyCustomModelsResult();
+	private get commandCodePath(): string | undefined {
+		return commandCodeCatalogPath(this.agentDir, this.authStorage);
+	}
 
-		if (error) {
-			this.loadError = error;
-			// Keep built-in models even if custom models failed to load
-		}
-
-		const builtInModels = this.loadBuiltInModels(overrides, modelOverrides);
-		this.baseModels = this.mergeCustomModels(builtInModels, customModels);
+	private modifierCredential(provider: string): OAuthCredential | undefined {
+		// Command Code's registered OAuth modifier and its public catalog must yield to the same key.
+		if (provider === "command-code" && this.authStorage.getRuntimeApiKey(provider)) return undefined;
+		const cred = this.authStorage.get(provider);
+		return cred?.type === "oauth" ? cred : undefined;
 	}
 
 	private computeModels(registeredProviders: ReadonlyMap<string, ProviderConfigInput>, withoutOAuthProvider?: string) {
-		let models = this.baseModels.slice();
+		// Reapply the original local configuration when access changes, even during provider registration.
+		const path = withoutOAuthProvider === "command-code" ? undefined : this.commandCodePath;
+		const base = this.base.commandCodePath === path ? this.base : this.loadBaseModels(path, this.base.config);
+		let models = base.models.slice();
 		const synced = new Map<string, OAuthCredential | undefined>();
 		const modifiers = new Map<string, OAuthModifier>();
 		const syncOAuth = (id: string, oauthProvider: Pick<OAuthProviderInterface, "modifyModels">) => {
-			const cred = this.authStorage.get(id);
-			const clonedCred = cred?.type === "oauth" ? structuredClone(cred) : undefined;
+			const clonedCred = cloneOptionalCred(this.modifierCredential(id));
 			if (clonedCred) models = applyOAuthModelModifier(models, clonedCred, oauthProvider);
 			synced.set(id, clonedCred);
 			modifiers.set(id, oauthProvider.modifyModels);
@@ -390,25 +394,21 @@ export class ModelRegistry implements ModelRegistryContract {
 			if (providerName !== withoutOAuthProvider && config.oauth?.modifyModels) syncOAuth(providerName, config.oauth);
 		}
 		models = models.filter((model) => !retiredDaybreakModelError(model.provider, model.id));
-		return { models, synced, modifiers };
+		return { base, models, synced, modifiers };
 	}
 
 	private recomputeModels(): void {
-		const { models, synced, modifiers } = this.computeModels(this.registeredProviders);
-		this.publishModels(models, synced, modifiers);
+		this.publishModels(this.computeModels(this.registeredProviders));
 	}
 
-	private publishModels(
-		models: Model<Api>[],
-		synced: Map<string, OAuthCredential | undefined>,
-		modifiers: Map<string, OAuthModifier>,
-	): void {
+	private publishModels({ base, models, synced, modifiers }: ReturnType<ModelRegistry["computeModels"]>): void {
 		const previous = Map.groupBy(this.models, (model) => model.provider);
 		const next = Map.groupBy(models, (model) => model.provider);
 		for (const p of new Set([...previous.keys(), ...next.keys()])) {
 			if (!isDeepStrictEqual(previous.get(p), next.get(p)))
 				this.providerCatalogGenerations.set(p, (this.providerCatalogGenerations.get(p) ?? 0) + 1);
 		}
+		this.base = base;
 		this.models = models;
 		this.syncedOAuthCredentials = synced;
 		this.syncedOAuthModifiers = modifiers;
@@ -424,14 +424,15 @@ export class ModelRegistry implements ModelRegistryContract {
 		activeModifierIds: Set<string>,
 	): boolean {
 		activeModifierIds.add(providerId);
-		const cred = this.authStorage.get(providerId);
-		const oauthCred = cred?.type === "oauth" ? cred : undefined;
+		const oauthCred = this.modifierCredential(providerId);
 		if (!this.syncedOAuthCredentials.has(providerId)) return oauthCred !== undefined;
 		if (!isDeepStrictEqual(this.syncedOAuthCredentials.get(providerId), oauthCred)) return true;
 		return oauthCred !== undefined && this.syncedOAuthModifiers.get(providerId) !== modifyModels;
 	}
 
 	private hasUnsyncedOAuthModels(): boolean {
+		// Expiry need not change the credential revision. No file or network access on this path.
+		if (this.base.commandCodePath !== this.commandCodePath) return true;
 		const oauthProviders = this.authStorage.getOAuthProviders();
 		const overridden = (id: string) =>
 			this.oauthIntegrationProviders.has(id) || this.registeredProviders.get(id)?.oauth !== undefined;
@@ -467,46 +468,35 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.recomputeModels();
 	}
 
-	/** Load built-in models and apply provider/model overrides */
-	private loadBuiltInModels(
-		overrides: Map<string, ProviderOverride>,
-		modelOverrides: Map<string, Map<string, ModelOverride>>,
-	): Model<Api>[] {
-		return getProviders().flatMap((provider) => {
-			const models = getModels(provider as KnownProvider) as Model<Api>[];
-			const providerOverride = overrides.get(provider);
-			const perModelOverrides = modelOverrides.get(provider);
+	/** Public metadata precedes provider overrides, per-model overrides, then explicit custom models. */
+	private loadBaseModels(
+		commandCodePath: string | undefined,
+		config = this.modelsJsonPath ? this.loadCustomModels(this.modelsJsonPath) : emptyCustomModelsResult(),
+	): CatalogBase {
+		const discovered = cachedCommandCodeModels(commandCodePath);
+		const merged = getProviders().flatMap((provider) => {
+			const models = provider === "command-code" && discovered ? discovered : getModels(provider);
+			const providerOverride = config.overrides.get(provider);
+			const perModelOverrides = config.modelOverrides.get(provider);
 
-			return models.map((m) => {
-				let model = m;
-
-				// Apply provider-level baseUrl/headers/compat override
-				if (providerOverride) {
-					model = {
-						...model,
-						baseUrl: providerOverride.baseUrl ?? model.baseUrl,
-						compat: mergeCompat(model.compat, providerOverride.compat),
-					};
-				}
-
-				// Apply per-model override
-				const modelOverride = perModelOverrides?.get(m.id);
-				if (modelOverride) model = applyModelOverride(model, modelOverride);
-
-				return model;
+			return models.map((base) => {
+				const model = providerOverride
+					? {
+							...base,
+							baseUrl: providerOverride.baseUrl ?? base.baseUrl,
+							compat: mergeCompat(base.compat, providerOverride.compat),
+						}
+					: base;
+				const override = perModelOverrides?.get(base.id);
+				return override ? applyModelOverride(model, override) : model;
 			});
 		});
-	}
-
-	/** Merge custom models into built-in list by provider+id (custom wins on conflicts). */
-	private mergeCustomModels(builtInModels: Model<Api>[], customModels: Model<Api>[]): Model<Api>[] {
-		const merged = [...builtInModels];
-		for (const customModel of customModels) {
+		for (const customModel of config.models) {
 			const existingIndex = merged.findIndex((m) => m.provider === customModel.provider && m.id === customModel.id);
 			if (existingIndex >= 0) merged[existingIndex] = customModel;
 			else merged.push(customModel);
 		}
-		return merged;
+		return { config, commandCodePath, models: merged };
 	}
 
 	private loadCustomModels(modelsJsonPath: string): CustomModelsResult {
@@ -618,25 +608,12 @@ export class ModelRegistry implements ModelRegistryContract {
 
 	private parseModels(config: ModelsConfig): Model<Api>[] {
 		const models: Model<Api>[] = [];
-		const builtInProviders = new Set<string>(getProviders());
-
-		// Cache built-in defaults (api, baseUrl) per provider, extracted from first model.
-		const builtInDefaultsCache = new Map<string, { api: string; baseUrl: string }>();
-		const getBuiltInDefaults = (providerName: string): { api: string; baseUrl: string } | undefined => {
-			if (!builtInProviders.has(providerName)) return undefined;
-			if (builtInDefaultsCache.has(providerName)) return builtInDefaultsCache.get(providerName);
-			const builtIn = getModels(providerName as KnownProvider) as Model<Api>[];
-			if (builtIn.length === 0) return undefined;
-			const defaults = { api: builtIn[0].api, baseUrl: builtIn[0].baseUrl };
-			builtInDefaultsCache.set(providerName, defaults);
-			return defaults;
-		};
 
 		for (const [providerName, providerConfig] of Object.entries(config.providers)) {
 			const modelDefs = providerConfig.models ?? [];
 			if (modelDefs.length === 0) continue; // Override-only, no custom models
 
-			const builtInDefaults = getBuiltInDefaults(providerName);
+			const builtInDefaults = getModels(providerName as KnownProvider)[0];
 
 			for (const modelDef of modelDefs) {
 				const api = modelDef.api ?? providerConfig.api ?? builtInDefaults?.api;
@@ -846,9 +823,24 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.modelRequestHeaders.set(key, headers);
 	}
 
-	/**
-	 * Get API key and request headers for a model.
-	 */
+	private catalogWithoutOAuth(provider: string): Model<Api>[] {
+		let catalog = this.nonOAuthRequestCatalogs.get(provider);
+		if (!catalog) {
+			catalog = this.computeModels(this.registeredProviders, provider).models;
+			this.nonOAuthRequestCatalogs.set(provider, catalog);
+		}
+		return catalog;
+	}
+
+	/** Resolve the same identity before installing a runtime override, without reading a key. */
+	resolveRuntimeKeyModel(model: Model<Api>): Model<Api> {
+		const current = this.find(model.provider, model.id);
+		if (!current || current.id !== model.id || !this.isModelInProviderScope(current))
+			throw new Error(`Model ${model.provider}/${model.id} is unavailable for this key`);
+		return this.requestModels.resolve(current, this.catalogWithoutOAuth(model.provider), undefined, undefined);
+	}
+
+	/** Get API key and request headers for a model. */
 	async getApiKeyAndHeaders(model: Model<Api>, options?: { accountListing?: boolean }): Promise<ResolvedRequestAuth> {
 		try {
 			const previousCredential = structuredClone(this.authStorage.get(model.provider));
@@ -876,15 +868,8 @@ export class ModelRegistry implements ModelRegistryContract {
 			if (oauthCredential && oauthProvider?.getApiKey(oauthCredential) !== apiKeyFromAuthStorage) {
 				throw new Error(`Credentials changed while resolving ${model.provider}/${model.id}; retry the request`);
 			}
-			let catalog = this.models;
-			if (runtimeOverride && credential?.type === "oauth") {
-				let nonOAuthCatalog = this.nonOAuthRequestCatalogs.get(model.provider);
-				if (!nonOAuthCatalog) {
-					nonOAuthCatalog = this.computeModels(this.registeredProviders, model.provider).models;
-					this.nonOAuthRequestCatalogs.set(model.provider, nonOAuthCatalog);
-				}
-				catalog = nonOAuthCatalog;
-			}
+			const catalog =
+				runtimeOverride && credential?.type === "oauth" ? this.catalogWithoutOAuth(model.provider) : this.models;
 			const requestModel = this.requestModels.resolve(model, catalog, oauthProvider, oauthCredential);
 
 			const headersFor = (id: string) => this.modelRequestHeaders.get(modelIdentityKey(model.provider, id));
@@ -1083,43 +1068,51 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		this.applyProviderRequestConfig(providerName, mergedConfig);
 		this.registeredProviders = nextRegisteredProviders;
-		this.publishModels(computed.models, computed.synced, computed.modifiers);
+		this.publishModels(computed);
 	}
 
 	/** Capture all mutable registry state before a runtime generation is rebuilt. */
 	createReloadSnapshot(): ModelRegistryReloadSnapshot {
 		const snapshot: ModelRegistryReloadSnapshot = {
-			baseModels: cloneModels(this.baseModels),
+			baseModels: cloneModels(this.base.models),
 			models: cloneModels(this.models),
 			providerRequestConfigs: cloneMapValues(this.providerRequestConfigs, (config) => ({ ...config })),
 			modelRequestHeaders: cloneMapValues(this.modelRequestHeaders, (headers) => ({ ...headers })),
 			registeredProviders: cloneMapValues(this.registeredProviders, cloneProviderConfigInput),
 			providerModelScopes: cloneMapValues(this.providerModelScopes, (modelIds) => new Set(modelIds)),
 			syncedOAuthCredentials: cloneMapValues(this.syncedOAuthCredentials, cloneOptionalCred),
-			loadError: this.loadError,
+			loadError: this.base.config.error,
 		};
-		reloadSnapshotModifiers.set(snapshot, new Map(this.syncedOAuthModifiers));
+		reloadSources.set(snapshot, { modifiers: new Map(this.syncedOAuthModifiers), base: this.base });
 		return snapshot;
 	}
 
 	/** Restore a captured generation, including global API/OAuth registrations. */
 	restoreReloadSnapshot(snapshot: ModelRegistryReloadSnapshot): void {
-		this.baseModels = cloneModels(snapshot.baseModels);
 		this.providerRequestConfigs = cloneMapValues(snapshot.providerRequestConfigs, (config) => ({ ...config }));
 		this.modelRequestHeaders = cloneMapValues(snapshot.modelRequestHeaders, (headers) => ({ ...headers }));
 		this.registeredProviders = cloneMapValues(snapshot.registeredProviders, cloneProviderConfigInput);
 		this.providerModelScopes = cloneMapValues(snapshot.providerModelScopes, (modelIds) => new Set(modelIds));
-		this.loadError = snapshot.loadError;
 
 		this.clearOwnedIntegrations();
 		for (const [providerName, config] of this.registeredProviders)
 			this.registerProviderIntegrations(providerName, config);
 		this.syncedOAuthCredentials = cloneMapValues(snapshot.syncedOAuthCredentials, cloneOptionalCred);
-		this.syncedOAuthModifiers = new Map(reloadSnapshotModifiers.get(snapshot) ?? []);
+		const restored = reloadSources.get(snapshot);
+		this.base = restored
+			? { ...restored.base, models: cloneModels(snapshot.baseModels) }
+			: this.loadBaseModels(this.commandCodePath, this.base.config);
+		this.syncedOAuthModifiers = new Map(restored?.modifiers);
 		this.syncedAuthRevision = -1;
 		this.syncedOAuthProviders = [];
-		if (this.hasUnsyncedOAuthModels()) this.recomputeModels();
-		else this.publishModels(cloneModels(snapshot.models), this.syncedOAuthCredentials, this.syncedOAuthModifiers);
+		if (!restored || this.hasUnsyncedOAuthModels()) this.recomputeModels();
+		else
+			this.publishModels({
+				base: this.base,
+				models: cloneModels(snapshot.models),
+				synced: this.syncedOAuthCredentials,
+				modifiers: this.syncedOAuthModifiers,
+			});
 	}
 
 	/**

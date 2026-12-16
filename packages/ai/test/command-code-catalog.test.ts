@@ -1,12 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { commandCodeModels, readCommandCodeCatalog } from "../scripts/command-code-catalog.ts";
-import { findCatalogAlias } from "../src/models.ts";
+import { findCatalogAlias, getSupportedThinkingLevels } from "../src/models.ts";
 import { formatCommandCodePlanLabel, getCommandCodePlanMonthlyCredits } from "../src/providers/command-code-account.ts";
+import {
+	COMMAND_CODE_CATALOG_BYTES,
+	commandCodeModels,
+	fetchCommandCodeCatalog,
+	projectCommandCodeCatalog,
+	readCommandCodeCatalog,
+} from "../src/providers/command-code-catalog.ts";
 
 const rates = { inputCost: 1, outputCost: 2, cacheReadCost: 0.1, cacheWriteCost: 0.5 };
 const row = {
 	id: "example/model",
 	name: "Example",
+	behaviorProfile: "standard-v1",
 	context_length: 100_000,
 	maxOutputTokens: null,
 	inputModalities: ["text", "image", "file"],
@@ -65,6 +72,59 @@ describe("Command Code catalog admission", () => {
 		);
 		expect(models).toEqual([]);
 		expect(warn).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps case aliases on one row, not on competing rows, and excludes unsupported profiles", () => {
+		const variant = row.id.toUpperCase();
+		expect(read(catalog({ ...row, aliases: [variant] }))[0].catalogAliases).toEqual([variant]);
+		expect(() => read(catalog(row, { id: variant, hidden: true }))).toThrow("duplicate id");
+		expect(read(catalog({ ...row, behaviorProfile: "future-v2" }))).toEqual([]);
+		expect(() => read(catalog({ ...row, behaviorProfile: null }))).toThrow("profile");
+		expect(() => read(catalog({ ...row, name: "broken\nrow" }))).toThrow("name");
+	});
+
+	it("refuses incomplete snapshots and header-unsafe versions", () => {
+		const snapshot = {
+			...catalog(row),
+			object: "list",
+			catalogVersion: "v1",
+			refreshAfterSeconds: 900,
+			roles: { default: row.id },
+		};
+		expect(projectCommandCodeCatalog(snapshot).models[0].id).toBe(row.id);
+		for (const reasoningEfforts of [null, [], ["high"], ["high", "future"]]) {
+			const { models } = projectCommandCodeCatalog({ ...snapshot, data: [{ ...row, reasoningEfforts }] });
+			expect(getSupportedThinkingLevels(models[0])).toEqual(reasoningEfforts?.length ? ["high"] : ["off"]);
+		}
+		for (const change of [
+			{ roles: { default: "absent" } },
+			{ catalogVersion: "v1\r\n" },
+			{ refreshAfterSeconds: 0 },
+			{ data: [{ ...row, pricing: null }] },
+			{ data: [{ ...row, reasoningEfforts: [""] }] },
+			{ data: [{ ...row, reasoningEfforts: ["future"] }] },
+		]) {
+			expect(() => projectCommandCodeCatalog({ ...snapshot, ...change })).toThrow("Command Code catalogue:");
+		}
+	});
+
+	it("bounds the response and rejects redirects, partial content and unmatched revalidation", async () => {
+		const request = vi.spyOn(globalThis, "fetch");
+		try {
+			for (const response of [
+				new Response(null, { status: 304 }),
+				new Response(null, { status: 302 }),
+				new Response("{}", { status: 206 }),
+				new Response(`${" ".repeat(COMMAND_CODE_CATALOG_BYTES)}{}`),
+			]) {
+				request.mockResolvedValueOnce(response);
+				await expect(fetchCommandCodeCatalog(new AbortController().signal)).rejects.toThrow();
+			}
+			request.mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"other"' } }));
+			await expect(fetchCommandCodeCatalog(new AbortController().signal, "v1")).rejects.toThrow();
+		} finally {
+			request.mockRestore();
+		}
 	});
 
 	it("rejects duplicate IDs even when either row is hidden", () => {

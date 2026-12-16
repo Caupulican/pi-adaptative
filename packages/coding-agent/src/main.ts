@@ -48,6 +48,7 @@ import {
 	resolveProfileModelSettings,
 } from "./core/model-resolver.ts";
 import { collectModelRouterConfigDiagnostics } from "./core/model-router/config-diagnostics.ts";
+import { isCommandCodeReference } from "./core/models/catalog-reference.ts";
 import type { OrchestrationProfile } from "./core/orchestration/contracts.ts";
 import { resolveConfiguredOrchestrationModel } from "./core/orchestration/model-binding.ts";
 import { OrchestrationProfileStore } from "./core/orchestration/profile-store.ts";
@@ -264,6 +265,51 @@ async function createSessionManager(
 
 	if (parsed.continue) return continueRecentSession(cwd, sessionDir);
 	return createSession(cwd, sessionDir, { id: parsed.sessionId });
+}
+
+function selectsCommandCode(parsed: Pick<Args, "provider" | "model">): boolean {
+	return parsed.provider
+		? parsed.provider.toLowerCase() === "command-code"
+		: isCommandCodeReference(parsed.model ?? "");
+}
+
+/** @internal Validate the selected identity before binding a CLI override to its final provider. */
+export function bindCliRuntimeKey(
+	parsed: Pick<Args, "provider" | "model" | "apiKey">,
+	registry: ModelRegistry,
+	model: CreateAgentSessionOptions["model"],
+	diagnostics: AgentSessionRuntimeDiagnostic[],
+): CreateAgentSessionOptions["model"] {
+	if (!parsed.apiKey) return model;
+	if (!model) {
+		diagnostics.push({
+			type: "error",
+			message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
+		});
+		return undefined;
+	}
+	// A failed explicit lookup can leave a profile or scoped fallback in the session options.
+	if (selectsCommandCode(parsed)) {
+		const failure = diagnostics.find((item) => item.type === "error");
+		if (failure || model.provider !== "command-code")
+			throw new Error(failure?.message ?? "The requested Command Code model is unavailable");
+	}
+	const resolved = model.provider === "command-code" ? registry.resolveRuntimeKeyModel(model) : model;
+	registry.authStorage.setRuntimeApiKey(resolved.provider, parsed.apiKey);
+	return resolved;
+}
+
+/** @internal Public discovery precedes both CLI registries, not ordinary session startup. */
+export async function refreshCliCommandCodeCatalog(
+	parsed: Pick<Args, "listModels" | "provider" | "model" | "models" | "apiKey">,
+	agentDir: string,
+	authStorage: AuthStorage,
+): Promise<void> {
+	if (parsed.apiKey) return;
+	if (parsed.listModels === undefined && !selectsCommandCode(parsed) && !parsed.models?.some(isCommandCodeReference))
+		return;
+	const { refreshCommandCodeCatalog } = await import("./core/models/command-code-catalog.ts");
+	await refreshCommandCodeCatalog(agentDir, authStorage);
 }
 
 /** @internal Fast `--list-models` gate: only bypass extension loading when no explicit extensions or factories are requested. */
@@ -593,6 +639,7 @@ export async function main(args: string[], options?: MainOptions) {
 	const authStorage = AuthStorage.create();
 	if (!offlineMode && !parsed.help) {
 		await (await import("./cli/auth-check.ts")).refreshStaleModelCatalogs(authStorage);
+		await refreshCliCommandCodeCatalog(parsed, agentDir, authStorage);
 	}
 	if (canUseFastListModelsPath(parsed, resolvedExtensionPaths, options?.extensionFactories)) {
 		const modelRegistry = await prepareFastListModelsRegistry({
@@ -733,18 +780,13 @@ export async function main(args: string[], options?: MainOptions) {
 					}
 
 					// A profiled session's model comes from the profile, not from sessionOptions.
-					const launchModel = orchestrationModel?.model ?? sessionOptions.model;
-					if (parsed.apiKey) {
-						if (!launchModel) {
-							diagnostics.push({
-								type: "error",
-								message:
-									"--api-key requires a model to be specified via --model, --provider/--model, or --models",
-							});
-						} else {
-							authStorage.setRuntimeApiKey(launchModel.provider, parsed.apiKey);
-						}
-					}
+					const launchModel = bindCliRuntimeKey(
+						parsed,
+						modelRegistry,
+						orchestrationModel?.model ?? sessionOptions.model,
+						diagnostics,
+					);
+					if (!orchestrationModel) sessionOptions.model = launchModel;
 					const created = await activatePreparedCliSession({
 						services,
 						sessionManager: freshManager,

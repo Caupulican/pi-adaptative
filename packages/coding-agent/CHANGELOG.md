@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- With a Command Code login, listing or picking models and explicitly selecting Command Code on the CLI refresh the public catalog when stale. Offline sessions can use the last valid list. Unknown Command Code IDs no longer borrow another model’s capabilities or select another provider.
+
 ## [0.105.37] - 2026-12-16
 
 ### Changed

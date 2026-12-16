@@ -42,6 +42,11 @@
 			"pi-source": "./src/providers/command-code.ts",
 			"import": "./dist/providers/command-code.js"
 		},
+		"./command-code-catalog": {
+			"types": "./dist/providers/command-code-catalog.d.ts",
+			"pi-source": "./src/providers/command-code-catalog.ts",
+			"import": "./dist/providers/command-code-catalog.js"
+		},
 		"./google": {
 			"types": "./dist/providers/google.d.ts",
 			"pi-source": "./src/providers/google.ts",

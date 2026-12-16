@@ -12,7 +12,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { Api, Model } from "@caupulican/pi-ai";
+import { type Api, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { EditorComponent } from "@caupulican/pi-tui";
 import { type Component, type Container, Loader, Spacer, type TUI } from "@caupulican/pi-tui";
 import { sessionsDir } from "../../core/agent-paths.ts";
@@ -42,6 +42,7 @@ import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
+import { isCommandCodeReference } from "../../core/models/catalog-reference.ts";
 import { modelScopeEditor } from "../../core/models/session-model-scope.ts";
 import { refuseHostedSession, SessionHostedError } from "../../core/orchestration/session-bundle-lifecycle.ts";
 import { sessionStorageRootsOfFile } from "../../core/orchestration-homes.ts";
@@ -158,7 +159,12 @@ async function applyModel(
 	}
 }
 
-export async function showModelSelector(host: SessionFlowHost, initialSearchInput?: string): Promise<void> {
+export async function showModelSelector(
+	host: SessionFlowHost,
+	initialSearchInput?: string,
+	discovery?: Promise<void>,
+): Promise<void> {
+	const session = host.session;
 	try {
 		await host.extensionRunner.emit({
 			type: "model_selector_open",
@@ -171,6 +177,7 @@ export async function showModelSelector(host: SessionFlowHost, initialSearchInpu
 		return;
 	}
 
+	if (host.session !== session) return;
 	host.showSelector((done) => {
 		const selector = new ModelSelectorComponent(
 			host.ui,
@@ -182,6 +189,7 @@ export async function showModelSelector(host: SessionFlowHost, initialSearchInpu
 			() => finishSelectorCancellation(host, done),
 			initialSearchInput,
 			(model) => applyModel(host, model, done, true),
+			discovery,
 		);
 		return { component: selector, focus: selector };
 	});
@@ -189,7 +197,8 @@ export async function showModelSelector(host: SessionFlowHost, initialSearchInpu
 
 export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 	const session = host.session;
-	host.modelRegistry.refresh();
+	await host.modelRegistry.refreshForDiscovery();
+	if (host.session !== session) return;
 	const allModels = host.modelRegistry.getAvailable();
 	const { selection } = session.modelScope;
 	const patterns = selection === undefined ? host.settingsManager.getEnabledModels() : selection;
@@ -578,8 +587,28 @@ export async function handleResumeSession(
 
 export async function handleModelCommand(host: SessionFlowHost, searchTerm?: string): Promise<void> {
 	if (!searchTerm) return showModelSelector(host);
-	const model = findExactModelReferenceMatch(searchTerm, await host.getModelCandidates());
-	return model ? applyModel(host, model) : showModelSelector(host, searchTerm);
+	const session = host.session;
+	const qualified = isCommandCodeReference(searchTerm);
+	let model = qualified ? undefined : findExactModelReferenceMatch(searchTerm, await host.getModelCandidates());
+	if (host.session !== session) return;
+	let discovery: Promise<void> | undefined;
+	if (qualified || model?.provider === "command-code") {
+		// An exact selection bypasses the picker. Resolve it again with current prices and permissions.
+		discovery = host.modelRegistry.refreshForDiscovery();
+		await discovery;
+		if (host.session !== session) return;
+		const scope = session.scopedModels;
+		const unrestricted = scope.length === 0 && session.modelScope.selection == null;
+		const available = host.modelRegistry
+			.getAvailable()
+			.filter(
+				(item) =>
+					item.provider === "command-code" &&
+					(unrestricted || scope.some(({ model }) => modelsAreEqual(item, model))),
+			);
+		model = findExactModelReferenceMatch(searchTerm, available);
+	}
+	return model ? applyModel(host, model) : showModelSelector(host, searchTerm, discovery);
 }
 
 export async function handleThinkingCommand(host: SessionFlowHost, arg?: string): Promise<void> {

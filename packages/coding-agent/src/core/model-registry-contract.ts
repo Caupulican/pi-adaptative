@@ -61,6 +61,8 @@ export interface ModelRegistryReloadSnapshot {
 export interface ModelRegistryContract {
 	readonly authStorage: AuthStorage;
 	refresh(): void;
+	refreshForDiscovery(): Promise<void>;
+	resolveRuntimeKeyModel(model: Model<Api>): Model<Api>;
 	subscribeRefresh?(listener: () => void): () => void;
 	getError(): string | undefined;
 	getAll(): Model<Api>[];

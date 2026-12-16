@@ -12,7 +12,7 @@ import {
 import type { Api, KnownProvider, Model } from "@caupulican/pi-ai/types";
 import { Minimatch } from "minimatch";
 import type { ThinkingLevel } from "../kernel/index.ts";
-import { findRenamedFreeTierModel } from "./models/catalog-reference.ts";
+import { findRenamedFreeTierModel, isCommandCodeReference } from "./models/catalog-reference.ts";
 import { selectLatestProviderModel } from "./models/latest-model-selector.ts";
 import { formatModelRef, modelIdentityKey } from "./models/model-identity.ts";
 import type { SettingsManager } from "./settings-manager.ts";
@@ -24,6 +24,7 @@ export interface ModelResolverModelSource {
 	getAll(): Model<Api>[];
 	getAvailable(): Model<Api>[];
 	hasConfiguredAuth(model: Model<Api>): boolean;
+	isModelInProviderScope?(model: Model<Api>): boolean;
 }
 
 /** Provider priority when selecting an initial or fallback model across multiple authenticated providers. */
@@ -179,6 +180,7 @@ export function exactModelReferenceMatches(reference: string, models: readonly M
 				.trim(),
 		);
 		if (alias) return [alias];
+		if (provider === "command-code") return [];
 	}
 	return models.filter((model) => model.id.toLowerCase() === lower);
 }
@@ -222,6 +224,8 @@ function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], prov
 		const alias = findCatalogAlias(availableModels, provider, modelPattern);
 		if (alias) return alias;
 	}
+	// A removed Flash ID is not a request for its Fast or Ultrafast sibling.
+	if (provider === "command-code" || (!provider && isCommandCodeReference(modelPattern))) return undefined;
 
 	// No exact match - fall back to partial matching
 	const query = modelPattern.toLowerCase();
@@ -331,7 +335,7 @@ export function parseModelPattern(
 		return result;
 	} else {
 		// Invalid suffix
-		const allowFallback = options?.allowInvalidThinkingLevelFallback ?? true;
+		const allowFallback = options?.allowInvalidThinkingLevelFallback ?? !isCommandCodeReference(pattern);
 		if (!allowFallback) {
 			// In strict mode (CLI --model parsing), treat it as part of the model id and fail.
 			// This avoids accidentally resolving to a different model.
@@ -440,8 +444,10 @@ export async function resolveModelScopeWithDiagnostics(
 
 			// A glob matching an already included model is still a match.
 			const glob = new Minimatch(globPattern, { nocase: true });
+			const commandCode = isCommandCodeReference(globPattern);
 			let matched = false;
 			for (const model of availableModels) {
+				if (commandCode && model.provider !== "command-code") continue;
 				if (!glob.match(formatModelRef(model)) && !glob.match(model.id)) continue;
 				matched = true;
 				include(model, thinkingLevel);
@@ -518,7 +524,9 @@ export function resolveCliModel(options: {
 
 	// Important: use *all* models here, not just models with pre-configured auth.
 	// This allows "--api-key" to be used for first-time setup.
-	const availableModels = modelRegistry.getAll();
+	const availableModels = modelRegistry
+		.getAll()
+		.filter((model) => model.provider !== "command-code" || modelRegistry.isModelInProviderScope?.(model) !== false);
 	if (availableModels.length === 0) {
 		return {
 			model: undefined,
@@ -627,7 +635,7 @@ export function resolveCliModel(options: {
 	// fall back to matching the full input as a raw model id across all models.
 	// This handles OpenRouter-style IDs like "openai/gpt-4o:extended" where "openai"
 	// looks like a provider but the full string is actually a model id on openrouter.
-	if (inferredProvider) {
+	if (inferredProvider && provider !== "command-code") {
 		const lower = cliModel.toLowerCase();
 		const exact = availableModels.find(
 			(m) => m.id.toLowerCase() === lower || formatModelRef(m).toLowerCase() === lower,
@@ -649,8 +657,8 @@ export function resolveCliModel(options: {
 		}
 	}
 
-	// Antigravity only accepts ids discovery returned. A cloned custom id is sent to Google as if it were real.
-	if (provider && provider !== "google-antigravity") {
+	// Never invent prices and capabilities for an unlisted Command Code or Antigravity ID.
+	if (provider && provider !== "google-antigravity" && provider !== "command-code") {
 		const fallbackModel = buildFallbackModel(provider, pattern, availableModels);
 		if (fallbackModel) {
 			const fallbackWarning = warning

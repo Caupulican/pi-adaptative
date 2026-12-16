@@ -1791,6 +1791,15 @@ label cannot authorize a request. Incomplete pricing stays marked, and reported 
 when the provider reports zero.
 Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts
 
+**Command Code discovery updates public metadata, not account access.** An active login lets
+explicit listing, picking or Command Code CLI selection revalidate the public catalog. No key,
+project settings or account header goes to discovery. Offline mode never requests a refresh.
+The generator and registry share admission and pricing rules. An invalid response or failed save
+keeps the last usable snapshot or bundled rows. Apply local overrides and provider scopes after
+projection. An explicit Command Code ID must resolve within that provider, never by copying a
+sibling model's limits or falling back to a different service.
+Enforced by: packages/ai/test/command-code-catalog.test.ts; packages/coding-agent/test/command-code-catalog.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts
+
 **Sign-in state describes the active credential and its local lifetime.** A runtime override wins
 for requests. Logout shows the saved credential it would remove. A refused renewal leaves an
 unexpired access token usable until expiry. Expired credentials stay available for on-demand
