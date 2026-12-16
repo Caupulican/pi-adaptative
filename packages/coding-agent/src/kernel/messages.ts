@@ -166,7 +166,15 @@ export function createCustomMessage(
  * - Custom extensions and tools
  */
 export function convertToLlm(messages: AgentMessage[]): Message[] {
-	return convertMessageRows(sanitizeLegacyPathAliasLegends(messages), convertMessage);
+	return convertTranscriptSlice(messages);
+}
+
+/** Check legacy aliases once against the visible history, even when only a slice goes on the wire. */
+export function convertTranscriptSlice(
+	messages: readonly AgentMessage[],
+	evidenceMessages?: readonly AgentMessage[],
+): Message[] {
+	return convertMessageRows(sanitizeLegacyPathAliasLegends(messages, { evidenceMessages }), convertMessage);
 }
 
 type MessageConverter = (messages: AgentMessage[]) => Message[] | Promise<Message[]>;

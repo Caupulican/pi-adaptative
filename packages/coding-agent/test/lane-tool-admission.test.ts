@@ -1212,16 +1212,16 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 			sym: Symbol("secret"),
 			items: [1, () => "drop", { c: true }],
 		};
-		Object.defineProperty(input, "accessor", {
-			enumerable: true,
-			get() {
-				throw new Error("accessor must not run");
-			},
+		const accessor = vi.fn(() => {
+			throw new Error("accessor must not run");
 		});
+		Object.defineProperty(input, "accessor", { enumerable: true, get: accessor });
 		input.self = input;
 
 		const cloned = cloneToolEventArgs(input) as Record<string, unknown>;
-		expect(cloned).not.toBe(input);
+		// Do not pass the accessor-bearing input to a matcher that may inspect it.
+		expect(Object.is(cloned, input)).toBe(false);
+		expect(accessor).not.toHaveBeenCalled();
 		expect(cloned.nested).not.toBe(nested);
 		expect(cloned).toEqual({
 			a: 1,

@@ -273,13 +273,11 @@ it("waits for both admissions and rechecks the surplus after ownership changes",
 });
 
 it("retains earlier obligations, an outstanding verifier, and unacknowledged writes even after a later turn", () => {
-	const { rows, pool, retired, snapshot, warn } = fixture();
+	const f = fixture();
+	const { rows, pool, retired, warn } = f;
 	const first = rows[0]!;
-	const earlier = { ...first.attempt, attemptId: "earlier", taskId: "past", parentWrites: { claim: {} } };
-	Object.assign(snapshot.tasks, {
-		past: { ...first.task, task: { ...first.task.task, taskId: "past" }, attemptIds: ["earlier"] },
-	});
-	snapshot.attempts = { earlier, ...snapshot.attempts };
+	const { earlierAttempt: earlier } = addEarlierAttempt(f, { attemptStatus: "completed", nextAction: "accept" });
+	Object.assign(earlier, { parentWrites: { claim: {} } });
 	trimSpecialists(pool);
 	expect(retired).toEqual([]);
 	Object.assign(earlier, { parentWrites: {} });
@@ -290,6 +288,7 @@ it("retains earlier obligations, an outstanding verifier, and unacknowledged wri
 	trimSpecialists(pool);
 	expect(retired).toEqual([]);
 	first.attempt.result.nextAction = "independent_verification_required";
+	expect(earlier.result.nextAction).toBe("accept");
 	trimSpecialists(pool);
 	expect(retired).toEqual([]);
 	Object.assign(first.attempt, { verification: { verdict: "accepted", subjectAttemptId: first.attempt.attemptId } });

@@ -546,7 +546,10 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 		() => sessionC.prompt("Have a reader look at the notes."),
 		true,
 	);
-	expect(ownerReader.dispatch?.turnOrigin, "the owner's own run hands no origin to its worker").toBeUndefined();
+	expect(ownerReader.dispatch?.turnOrigin, "the owner's worker retains explicit owner provenance").toEqual({
+		v: 1,
+		k: "owner-typed",
+	});
 	expect(ownerReader.completion, "the owner's worker's report is the owner's automation").toEqual({
 		v: 1,
 		k: "worker-result",

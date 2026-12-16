@@ -37,6 +37,11 @@ This placement creates no new delivery or consumption record. It ends when that 
 request window or the submission ends.
 Enforced by: packages/coding-agent/src/core/context/path-alias-table.ts; packages/coding-agent/src/core/context/prefix-stability.ts; packages/coding-agent/src/core/parent-input-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/parent-note-request-loop.test.ts
 
+**Legacy path aliases need visible evidence.** Check a summary slice or a continuation of a sent
+prefix against the admitted history once. A visible path outside the slice can support its alias.
+A withheld parent note or an excluded local shell command cannot. Do not rewrite the saved history.
+Enforced by: packages/coding-agent/src/kernel/messages.ts; packages/coding-agent/src/core/compaction-support.ts; packages/coding-agent/test/active-work-proactivity.test.ts
+
 **Query visibility preserves prefix custody and reports its signed cost.** A relevance verdict is
 scoped to the exact query and bounded evidence revision it judged. An unsent stale result may become
 hidden, short, long or full; an already-sent raw result stays byte-identical; and evidence context GC
@@ -940,6 +945,11 @@ Enforced by: packages/coding-agent/test/return-brief.test.ts; packages/coding-ag
 before admission. Neither a duplicate nor a cancelled waiter can release a live reservation. Check
 that the original request still owns the call before consuming approval or starting the body.
 Enforced by: packages/coding-agent/test/lane-tool-admission.test.ts
+
+**Worker dispatch preserves who initiated the work.** A typed owner request carries explicit owner
+provenance. A peer request stays third-party through the worker's report. Missing provenance does not
+earn an optional pass. A reported change without a matching host record requires correction, not initiative.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-1-pi-chat.ts; packages/coding-agent/test/worker-initiative.test.ts
 
 **Competence is not permission.** Comparable, verified outcomes can earn one bounded review of an
 agent's own work. Older evidence loses weight. Replays, unsupported claims and checks made before

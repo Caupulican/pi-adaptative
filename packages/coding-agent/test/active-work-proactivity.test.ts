@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -12,7 +13,7 @@ import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
@@ -103,6 +104,10 @@ import {
 } from "../src/kernel/session/parent-input-ledger.ts";
 import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+function removeAngleRoot(root: string) {
+	return rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
 
 describe("Active-work empirical proactivity", () => {
 	it("resolves activeWork settings with defaults and clamped bounds", () => {
@@ -1447,6 +1452,7 @@ describe("Active-work empirical proactivity", () => {
 		expect(activated.has("normal_deferred_tool")).toBe(true);
 
 		const root = mkdtempSync(join(tmpdir(), "pi-angle-sdk-"));
+		onTestFinished(() => removeAngleRoot(root));
 		const agentDir = join(root, "agent");
 		const authStorage = AuthStorage.inMemory();
 		authStorage.setRuntimeApiKey("openai", "test-key");
@@ -1697,8 +1703,7 @@ describe("Active-work empirical proactivity", () => {
 			await session.reload();
 			expect(runtimeBuilder.getToolSourceInfo("read")?.source).toBe("sdk");
 		} finally {
-			await session.dispose();
-			rmSync(root, { recursive: true, force: true });
+			await session.disposeAndWait();
 		}
 	});
 
@@ -1834,7 +1839,7 @@ describe("Active-work empirical proactivity", () => {
 				materialize,
 			});
 		} finally {
-			rmSync(root, { recursive: true, force: true });
+			await removeAngleRoot(root);
 		}
 	}
 
@@ -2873,7 +2878,7 @@ describe("Active-work empirical proactivity", () => {
 						},
 					),
 				)!;
-				const sumHidden = sessionLaneSummarizerRequest({
+				const hiddenRequest = {
 					compactionModel: model,
 					sessionModel: model,
 					systemPrompt: "Summarize.",
@@ -2884,7 +2889,8 @@ describe("Active-work empirical proactivity", () => {
 					textToolCallProtocol: undefined,
 					sessionId: "upgrade-hidden-note",
 					hiddenParentDeliveryIds: new Set(["withheld-note-1"]),
-				});
+				};
+				const sumHidden = sessionLaneSummarizerRequest(hiddenRequest);
 				const sumHiddenStr = JSON.stringify(sumHidden?.context.messages ?? []);
 				expect(sumHiddenStr).not.toContain(excludedRelPath);
 				expect(sumHiddenStr).not.toContain("p/excl=");
@@ -2895,18 +2901,29 @@ describe("Active-work empirical proactivity", () => {
 					timestamp: 8,
 				})!;
 				const sumAdmitted = sessionLaneSummarizerRequest({
+					...hiddenRequest,
+					liveMessages: [preLegendCustom, hiddenParentNote, ordinaryEvidenceMsg, exclOnlyLegend],
+				});
+				const admittedPrefix = [preLegendCustom, ordinaryEvidenceMsg];
+				const cached = sessionLaneSummarizerRequest({
 					compactionModel: model,
 					sessionModel: model,
 					systemPrompt: "Summarize.",
 					tools: [],
 					messagesToSummarize: [exclOnlyLegend],
-					liveMessages: [preLegendCustom, ordinaryEvidenceMsg, exclOnlyLegend],
-					lastSent: undefined,
+					liveMessages: [...admittedPrefix, exclOnlyLegend],
+					lastSent: {
+						model,
+						sourceMessages: admittedPrefix,
+						context: { systemPrompt: "Summarize.", tools: [], messages: convertToLlm(admittedPrefix) },
+					},
 					textToolCallProtocol: undefined,
 					sessionId: "upgrade-admitted-evidence",
-					hiddenParentDeliveryIds: new Set(["withheld-note-1"]),
 				});
-				expect(JSON.stringify(sumAdmitted?.context.messages ?? [])).toContain(`p/excl=${excludedRelPath}`);
+				const admittedAlias = `p/excl=${excludedRelPath}`;
+				expect(JSON.stringify(sumAdmitted?.context.messages ?? [])).toContain(admittedAlias);
+				expect(JSON.stringify(cached?.sentContext?.messages.at(-1) ?? [])).toContain(admittedAlias);
+				expect(convertToLlm([exclOnlyLegend])).toEqual([]);
 
 				// 8. Clean modern session with actual path rewrite preserves oldRowsRead === 0 on append and copiedRows <= 2 in sync().
 				const rewriteTarget = "src/packages/feature/deep/module-name/rewrite-control-path.ts";

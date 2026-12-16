@@ -21,10 +21,9 @@ import {
 } from "../kernel/compaction/compaction.ts";
 import type { ModelAndAuth } from "../kernel/compaction/loop.ts";
 import type { AgentLoopConfig, ResolvedProviderRequestAuth } from "../kernel/index.ts";
-import { sanitizeLegacyPathAliasLegends } from "../kernel/legacy-path-alias-legend.ts";
 import type { ProviderRequestSnapshotContext, StreamFn } from "../kernel/loop-config.ts";
 import { messageContentRevision, sameMessageContents } from "../kernel/message-revision.ts";
-import { convertToLlm } from "../kernel/messages.ts";
+import { convertTranscriptSlice } from "../kernel/messages.ts";
 import { toolActivationHistory } from "../kernel/provider-tool-projection.ts";
 import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
@@ -173,7 +172,7 @@ export function sessionLaneSummarizerRequest(input: {
 	const context = materialize(
 		{
 			systemPrompt: input.systemPrompt,
-			messages: convertToLlm(sanitizeLegacyPathAliasLegends(input.messagesToSummarize, { evidenceMessages })),
+			messages: convertTranscriptSlice(input.messagesToSummarize, evidenceMessages),
 			tools: input.tools,
 		},
 		toolActivationHistory(input.liveMessages, input.excludeToolActivation),
@@ -186,7 +185,7 @@ export function sessionLaneSummarizerRequest(input: {
 		(newer) =>
 			materialize({
 				...(input.lastSent?.context ?? {}),
-				messages: convertToLlm(sanitizeLegacyPathAliasLegends(newer, { evidenceMessages })),
+				messages: convertTranscriptSlice(newer, evidenceMessages),
 			}).messages,
 	);
 	return {

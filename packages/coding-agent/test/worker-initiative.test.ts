@@ -70,7 +70,9 @@ function report(
 	};
 	return {
 		status: overrides.status ?? "completed",
-		summary: "Raised the limit and verified the caller.",
+		summary: baseReport.changes.length
+			? "Raised the limit and verified the caller."
+			: "Inspected the caller without editing.",
 		blockers: [],
 		inconclusive: [],
 		findings: [],
@@ -209,7 +211,7 @@ it("withholds the optional pass when the worker, report, role, budget, cancellat
 			submitted?: SubmittedWorkerReport;
 		}
 	> = [
-		{ changedFiles: () => [] },
+		{ changedFiles: () => [], submitted: report({ report: { changes: [] } }) },
 		{ submitted: report({ report: { regressions: [] } }) },
 		{ submitted: report({ report: { remaining: ["unfinished"] } }) },
 		{ verifier: true, submitted: { ...report(), verdict: "accepted", reasonCodes: ["checked"] } },
@@ -228,6 +230,17 @@ it("withholds the optional pass when the worker, report, role, budget, cancellat
 		expect(calls()).toBe(0);
 		expect(controller.restrictToolCall("bash", {})).toBeUndefined();
 	}
+});
+
+it("requests a correction for an unrecorded change and accepts the corrected report without an initiative pass", () => {
+	const { capture, controller, calls } = setup({ changedFiles: () => [] });
+	capture.submitted = report();
+	expect(messageContent(controller.followUp(state))).toContain("host recorded no change");
+	expect(capture.submitted).toBeUndefined();
+	capture.submitted = report({ report: { changes: [] } });
+	expect(controller.followUp(state)).toEqual([]);
+	expect(controller.settle().hostVerdict?.verdict).toBe("accepted");
+	expect(calls()).toBe(0);
 });
 
 it("keeps mandatory needs-more rounds ahead of the optional pass", () => {
