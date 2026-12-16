@@ -135,7 +135,8 @@ An open delivery finding stays with its checkout across edits and objectives. A 
 cannot clear it. The lead uses the report's public `reviewId` to recover a saved result or
 record an explicit decision, which remains distinct from receipt-based validation. An ordinary
 request can spend one existing continuation on its pending reports. If they remain open, the
-request stays unverified. A different request cannot inherit that continuation. An ordinary
+request stays unverified. A fulfilled request remains in the ledger and leaves active work
+and recovery. A different request cannot inherit its continuation. An ordinary
 stop review takes the newest contiguous set of complete call and result pairs that fit the
 evidence budget. A long call may fit even when a short preview would truncate it. The first
 gap ends the evidence window so a newer contradiction cannot be skipped. Citations must
@@ -369,6 +370,7 @@ required projection rebuilds can activate the budgeted queue. Replaying already 
 from an unrelated prior conversation leaves it idle. Unresolved charges keep their accounting holds.
 At session close, keep already admitted history requests counted while they settle for up
 to four seconds within the memory shutdown budget. Start no new summary or correction.
+If cleanup outlasts the budget, keep its provider slots until memory actually shuts down.
 Reload and lease loss still cancel immediately. Missing usage stays unknown until an exact
 receipt arrives. A later attempt at the same node cannot settle a different request.
 Exercise both startup and recovery through the history store, scheduler and accounting adapter.

@@ -78,9 +78,6 @@ it("still reports the worker settlement failure after the independent producer g
 			expect(abort).toHaveBeenCalledOnce();
 			workerSettlement.reject(failure);
 			await rejected;
-			expect(duringShutdown).toEqual([1, 1]);
-			expect(release).toHaveBeenCalledOnce();
-			expect(ledger.countInflight(account).total).toBe(0);
 		} finally {
 			workerSettlement.resolve();
 			vi.useRealTimers();
@@ -94,6 +91,10 @@ it("still reports the worker settlement failure after the independent producer g
 			abort.mockRestore();
 			warning.mockRestore();
 		}
+		// A worker rejection can precede physical memory cleanup. The bundle stays held until both have ended.
+		expect(duringShutdown).toEqual([1, 1]);
+		expect(release).toHaveBeenCalledOnce();
+		expect(ledger.countInflight(account).total).toBe(0);
 	} finally {
 		rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}

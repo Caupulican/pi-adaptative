@@ -655,7 +655,13 @@ describe("ordinary stop canonical host evidence", () => {
 				expect(await stop()).toBeUndefined();
 				if (!outstanding) {
 					expect(decideOrdinaryWorkStop).toHaveBeenCalledOnce();
-					expect(work.current()).toMatchObject({ status: "fulfilled", continuationCount: 1 });
+					expect(ledger.ordinaryWork.get(opening.sessionId, opening.openingEntryId)).toMatchObject({
+						status: "fulfilled",
+						reason: "fulfilled",
+						continuationCount: 1,
+					});
+					expect(work.current()).toBeUndefined();
+					expect(work.recover()).toBeUndefined();
 					expect(warn).not.toHaveBeenCalled();
 					return;
 				}
