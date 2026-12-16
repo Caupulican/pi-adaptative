@@ -418,6 +418,8 @@ describe("continuous chat response accounting circuit", () => {
 			}
 			if (demand !== "conversation replay") h.switchSession("session-b");
 			const runtime = await openRuntime(h);
+			// The real history store commits queued work to disk. Only provider time is controlled by the fixture.
+			const storeWait = { timeout: 5_000 };
 			let settled = 0;
 			try {
 				const events = vi.fn();
@@ -427,7 +429,7 @@ describe("continuous chat response accounting circuit", () => {
 				await runtime.appendMany([]);
 				await expect(runtime.reserveTurnBoundary(AbortSignal.abort())).rejects.toThrow();
 				runtime.start();
-				await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }));
+				await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), storeWait);
 				expect(h.ticketCount()).toBe(0);
 				expect(await runtime.store.readNode({ level: 0, ordinal: 1 })).toMatchObject({ text: "user: short" });
 				expect(await runtime.store.readNode({ level: 0, ordinal: 0 })).toBeUndefined();
@@ -439,9 +441,12 @@ describe("continuous chat response accounting circuit", () => {
 				else await runtime.retryFailedWork();
 
 				expect(await runtime.store.totalMessages()).toBe(demand === "new historical record" ? 3 : 2);
-				await vi.waitFor(() => expect(h.ticketCount()).toBe(1));
+				await vi.waitFor(() => expect(h.ticketCount()).toBe(1), storeWait);
 				h.settle(settled++, measured);
-				await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "node", level: 1, ordinal: 0 }));
+				await vi.waitFor(
+					() => expect(events).toHaveBeenCalledWith({ type: "node", level: 1, ordinal: 0 }),
+					storeWait,
+				);
 				expect(await runtime.store.readNode({ level: 0, ordinal: 0 })).toMatchObject({ text: "summary" });
 				expect(h.ticketCount()).toBe(1);
 				expect(h.retained).toHaveLength(1);

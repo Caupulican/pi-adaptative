@@ -349,12 +349,14 @@ Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controlle
 stops on the same automatic route, each recovered by a session-model summary, select the working
 retry settings first for comparable histories. Smaller histories can try the cheaper model again.
 Explicit selections, extension summaries and deterministic fallbacks cannot teach this shortcut.
+The ordinary harness journeys exercise selection and retry together using offline model responses.
 Enforced by: packages/coding-agent/src/core/compaction/compaction-route-memory.ts, packages/coding-agent/test/deterministic-compaction.test.ts
 
 **Opening an empty chat alone does not authorize model backfill.** Local history maintenance
 continues. Current conversation activity, new imports, turn preparation, summary retries and
 required projection rebuilds can activate the budgeted queue. Replaying already stored messages
 from an unrelated prior conversation leaves it idle. Unresolved charges keep their accounting holds.
+Exercise both startup and recovery through the history store, scheduler and accounting adapter.
 Enforced by: packages/coding-agent/src/core/memory/continuous-chat-runtime.ts, packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts
 
 ## Tool surfaces
@@ -963,12 +965,14 @@ every artifact or evidence checkpoint. Replay of older events preserves their or
 lists. Reserve space for active workers and refuse additional work when pinned records fill it.
 A failed progress write cannot be a prerequisite for reporting failure. Keep observed changes,
 uncertainty and late usage receipts. A stale lease cannot cancel another execution.
-Enforced by: packages/coding-agent/test/worker-checkpoint-retention.test.ts, packages/coding-agent/test/worker-failure-settlement.test.ts
+Recheck the source tree's attempt budget when starting work that was admitted earlier.
+Enforced by: packages/coding-agent/test/worker-checkpoint-retention.test.ts, packages/coding-agent/test/worker-failure-settlement.test.ts, packages/coding-agent/test/worker-tree-attempt-admission.test.ts
 
 **Review counts describe deliveries since the owner's last message.** Exclude only empty,
 unambiguously abandoned preflight or capacity cancellations. Keep the original sheet for inspection.
 Preserve results with evidence, unresolved edits or a review decision. Expanded handoffs use readable
 agent labels while the model retains the underlying mailbox and turn references.
+The notice and the status line use the owner's interface language. The model sees the same count in English.
 Enforced by: packages/coding-agent/test/proof-sheet.test.ts, packages/coding-agent/test/session-prompt-tui.test.ts
 
 **A new peer finding must cite the submitted artifact or evidence verbatim.** Every excerpt

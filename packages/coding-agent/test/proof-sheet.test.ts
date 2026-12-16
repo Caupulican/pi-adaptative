@@ -2,6 +2,7 @@ import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { CHANNEL_REPLY_TOOL_NAME } from "../src/core/channels/channel-tool-names.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
+import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { buildGoalProofSheet } from "../src/core/proof/goal-proof-sheet.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE, reviewWaitingLine } from "../src/core/proof/proof-sheet.ts";
 import {
@@ -93,12 +94,24 @@ it("counts results for review without counting empty refused starts or hiding th
 	expect(proofSheetsAwaitingReview([ambiguous])).toEqual([sheet("missing"), sheet("decision"), sheet("same")]);
 });
 
-it("describes deliveries since owner input consistently across notices, sheets and status", () => {
+it("describes deliveries since owner input consistently across notices, sheets and status", async () => {
 	const text = "1 result arrived for review since your last message.";
-	expect(reviewGaugeNotice(1, 1)).toMatchObject({ text, ownerText: reviewGaugeStatusLine(1) });
-	expect(reviewWaitingLine(1)).toBe(text);
-	expect(reviewWaitingLine(2)).toBe("2 results arrived for review since your last message.");
-	expect(reviewGaugeNotice(2, 0)).toBe("clear");
+	const previous = interfaceLanguage();
+	try {
+		await setInterfaceLanguage("en");
+		expect(reviewGaugeNotice(1, 1)).toMatchObject({ text, ownerText: text });
+		expect(reviewGaugeStatusLine(1)).toBe(text);
+		expect(reviewWaitingLine(2)).toBe("2 results arrived for review since your last message.");
+		expect(reviewGaugeNotice(2, 0)).toBe("clear");
+		await setInterfaceLanguage("pt-BR");
+		const ownerText = "1 resultado chegou para revisão desde a sua última mensagem.";
+		expect(reviewGaugeNotice(1, 1)).toMatchObject({ text, ownerText });
+		expect(reviewGaugeStatusLine(1)).toBe(ownerText);
+		expect(reviewGaugeStatusLine(2)).toBe("2 resultados chegaram para revisão desde a sua última mensagem.");
+		expect(reviewWaitingLine(1)).toBe(text);
+	} finally {
+		await setInterfaceLanguage(previous);
+	}
 });
 
 it("uses the settled worker stakes and budgets both renderings including the cut notice", () => {
