@@ -25,20 +25,34 @@ const NEGATED_REQUEST =
 const TEST_SUBJECT = /\b(?:tests?|testing|probes?|benchmarks?|vitest|jest|pytest)\b/i;
 const CONDITIONAL =
 	/\b(?:if|unless|when|after|before|once|until|later|should|would|ci|remote(?:ly)?|approval|approve)\b/i;
+// A short follow-up can restrict a previous request without repeating its subject.
+const ONLY_PLATFORM = /^(?:only\s+(?:(?:on|in)\s+)?(windows|ci)|(windows|ci)[\s-]+only)$/i;
+const EXECUTION_HOLD =
+	/^(?:not\s+yet|(?:wait\s+for|(?:only\s+)?(?:after|when|once|until)|wait\s+until)\s+(?:(?:my\s+)?approval|i\s+approve))$/i;
 const WINDOWS_REQUEST =
 	/^(?:you\s+(?:may|can)\s+|please\s+)?use\s+(?:the\s+)?windows(?:\s+side)?(?:\s+as\s+needed)?\s+for\s+(?:the\s+)?(?:tests?|testing)(?:\s+as\s+needed)?$/i;
 const RUN_TESTS = /^(?:(?:all\s+)?(?:the\s+)?(?:local\s+)?tests?(?:\s+locally)?|the\s+test\s+suite)$/i;
-const RUN_WINDOWS_TESTS = /^(?:the\s+)?(?:windows\s+tests?|tests?\s+on\s+windows)(?:\s+only)?$/i;
+const RUN_WINDOWS_TESTS =
+	/^(?:the\s+)?(?:windows(?:[-\s]only)?\s+tests?|tests?\s+(?:only\s+)?on\s+windows)(?:\s+only)?$/i;
 const RUN_COMMAND = /^(?:cargo|go|npm|pnpm|yarn|bun|deno|dotnet)\s+test$/i;
 const RUN_NAMED = /^(vitest|jest|pytest)(?:\s+on\s+([a-z0-9_][\w./-]*))?$/i;
 
 /** Whole requests only. Conditional, quoted, indirect and unsupported narrower scopes do not mint authority. */
 export function localTestInstruction(typed: string): Instruction | undefined {
 	if (NEGATED_REQUEST.test(typed)) return "revoke";
-	if (/[?`"“”<>]/.test(typed)) return;
+	const ambiguous = /[?`"“”<>]/.test(typed);
 	let scope: LocalTestScope | undefined;
-	for (const part of typed.split(/(?:[.!;](?=\s|$)|\n)/)) {
+	let windowsOnly = false;
+	for (const part of typed.split(/(?:[.!;?](?=\s|$)|\n)/)) {
 		const clause = part.trim();
+		const fragment = clause.replace(/^please\s+/i, "");
+		if (EXECUTION_HOLD.test(fragment)) return "revoke";
+		const platform = ONLY_PLATFORM.exec(fragment);
+		if (platform) {
+			if ((platform[1] ?? platform[2])?.toLowerCase() === "ci") return "revoke";
+			windowsOnly = true;
+			continue;
+		}
 		const tests = TEST_SUBJECT.test(clause);
 		if (CONDITIONAL.test(clause)) {
 			// A new constraint supersedes an older grant even though it cannot itself authorize a run.
@@ -46,6 +60,7 @@ export function localTestInstruction(typed: string): Instruction | undefined {
 				return "revoke";
 			continue;
 		}
+		if (ambiguous) continue;
 		const windows = clause.includes(",") ? clause.slice(clause.lastIndexOf(",") + 1).trim() : clause;
 		if (WINDOWS_REQUEST.test(windows) && (windows === clause || /^you\s+(?:may|can)\b/i.test(windows))) {
 			if (scope && scope !== "windows") return "revoke";
@@ -68,6 +83,8 @@ export function localTestInstruction(typed: string): Instruction | undefined {
 		else if (named && !named[2]?.includes("..")) scope = { runner: named[1]!.toLowerCase(), target: named[2] };
 		else if (tests) return "revoke";
 	}
+	// A platform fragment can narrow an explicit request in this input, never create or renew one.
+	if (windowsOnly) return scope === "local" || scope === "windows" ? "windows" : "revoke";
 	return scope;
 }
 

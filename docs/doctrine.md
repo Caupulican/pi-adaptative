@@ -1874,8 +1874,10 @@ Startup preserves the active `repo-tiers.json` in the agent root. Archived copie
 Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/migration-layout.test.ts
 
 **Local test execution requires an explicit owner request for the current task.** Only delivered
-owner instructions can grant permission. Same-task steering preserves the requested scope. A
-revocation blocks execution even while queued. Branch lineage, working directory, task identity
+owner instructions can grant permission. Same-task steering preserves the requested scope.
+A restriction can refer to the earlier request in a separate sentence or follow-up. A CI-only
+instruction or a requirement to wait for approval suspends local execution as soon as it is
+queued and revokes the grant on delivery. Branch lineage, working directory, task identity
 and worker origin constrain reuse. Replayed history cannot grant permission after a restart.
 Check final commands before launch, including Windows test executables and compound shell commands.
 Cargo test compilation with `--no-run` before the argument separator remains a build.

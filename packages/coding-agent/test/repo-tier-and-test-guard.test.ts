@@ -323,11 +323,24 @@ describe("local-test-on-demand guard", () => {
 			"The guidance says to run tests locally.",
 			"Run tests?",
 			"Do you have permission to use Windows for tests?",
+			"Wait for approval before publishing.",
+			"If CI fails, tell me.",
+			"Run tests. Is this a question?",
+			'The log says "Run tests."',
 		])
 			expect(localTestInstruction(text)).toBeUndefined();
 		for (const text of [
 			"Run tests. Actually, do not run any tests.",
 			"Run tests in CI only.",
+			"Run tests. CI only.",
+			"Run tests. Only after I approve.",
+			"Run tests. Wait for my approval.",
+			"Run tests. Not yet.",
+			"Run tests. Windows only. CI only.",
+			"Run tests. Only after I approve. Okay?",
+			"Can you confirm? CI only.",
+			'Run tests. CI only. The log said "go".',
+			"Run vitest. Windows only.",
 			"If CI fails, run tests.",
 			"Run tests after I approve.",
 			"Do not run them.",
@@ -337,6 +350,11 @@ describe("local-test-on-demand guard", () => {
 			"Run pytest for package A only.",
 		])
 			expect(localTestInstruction(text)).toBe("revoke");
+
+		expect(localTestInstruction("Run tests. Windows only.")).toBe("windows");
+		expect(localTestInstruction("Run tests on Windows only.")).toBe("windows");
+		expect(localTestInstruction("Run Windows-only tests.")).toBe("windows");
+		expect(localTestInstruction("Windows only.")).toBe("revoke");
 
 		const run = (command: string) =>
 			enforceLocalTestOnDemand({
@@ -449,23 +467,30 @@ describe("local-test-on-demand guard", () => {
 		}
 	});
 
-	it.each(["Run tests only on CI.", "Run tests only after I approve.", "Run unit tests only."])(
-		"suspends and then revokes a previous grant for %s",
-		(restriction) => {
-			const { cwd, permission, state, queue } = taskTestPermission();
-			const receipt = queue("Run tests.").deliver();
-			const worker = { origin: state.origin, receipt };
-			expect(permission.current(cwd, worker)).toBe("local");
-			queue("If CI fails, tell me.").deliver();
-			expect(permission.current(cwd)).toBe("local");
-			const pending = queue(restriction);
-			expect(permission.current(cwd)).toBeUndefined();
-			expect(permission.current(cwd, worker)).toBeUndefined();
-			pending.deliver();
-			expect(permission.current(cwd)).toBeUndefined();
-			expect(permission.current(cwd, worker)).toBeUndefined();
-		},
-	);
+	it.each([
+		"Run tests only on CI.",
+		"Run tests only after I approve.",
+		"Run unit tests only.",
+		"Only after I approve.",
+		"CI only.",
+		"CI-only.",
+		"Windows-only.",
+		"Wait for approval.",
+		"Not yet.",
+	])("suspends and then revokes a previous grant for %s", (restriction) => {
+		const { cwd, permission, state, queue } = taskTestPermission();
+		const receipt = queue("Run tests.").deliver();
+		const worker = { origin: state.origin, receipt };
+		expect(permission.current(cwd, worker)).toBe("local");
+		queue("If CI fails, tell me.").deliver();
+		expect(permission.current(cwd)).toBe("local");
+		const pending = queue(restriction);
+		expect(permission.current(cwd)).toBeUndefined();
+		expect(permission.current(cwd, worker)).toBeUndefined();
+		pending.deliver();
+		expect(permission.current(cwd)).toBeUndefined();
+		expect(permission.current(cwd, worker)).toBeUndefined();
+	});
 
 	it("suspends a broader request as soon as a narrower one is queued", () => {
 		const { cwd, permission, queue } = taskTestPermission();
