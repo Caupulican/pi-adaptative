@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,6 +9,8 @@ import {
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { discoverBundledSkillPaths, replaceBundledSkillPaths } from "../src/core/skill-discovery.ts";
+import { SkillVaultController } from "../src/core/skill-vault.ts";
+import { SkillFrontmatterCache } from "../src/core/skills.ts";
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -52,6 +54,57 @@ it("refreshes bundled inventory after removal and addition without bypassing the
 		expect(names).toContain("replacement");
 		expect(names).not.toContain("removed");
 		expect(names).not.toContain("blocked");
+	} finally {
+		await loader.dispose();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("explains an exact user link into a disabled project without reading or advertising its target", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-skill-project-alias-"));
+	vi.stubEnv("PI_PACKAGE_DIR", dir);
+	const cwd = join(dir, "project");
+	const agentDir = join(dir, "agent");
+	const user = join(agentDir, "skills");
+	const link = join(user, "linked");
+	const settingsManager = SettingsManager.inMemory({ projectContextFiles: "off" });
+	const loader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		noExtensions: true,
+		installMissingPackages: false,
+	});
+	try {
+		mkdirSync(user, { recursive: true });
+		writeSkill(cwd, "private-target");
+		symlinkSync(join(cwd, "private-target"), link, "junction");
+		const read = vi.spyOn(SkillFrontmatterCache.prototype, "read");
+		const refreshSkills = vi.fn(loader.refreshSkills.bind(loader));
+		const vault = new SkillVaultController({ getSkills: () => loader.getActiveSkills(), refreshSkills });
+		const batch = vault.loadMany(["unknown", "linked"], "model");
+		expect(batch).toMatchObject({
+			ok: false,
+			failed: [
+				{ name: "unknown", reason: "not_found" },
+				{
+					name: "linked",
+					reason: "project_context_off",
+					message: expect.stringContaining("Project instructions are disabled"),
+				},
+			],
+		});
+		expect(refreshSkills).toHaveBeenCalledOnce();
+		expect(read).not.toHaveBeenCalledWith(join(link, "SKILL.md"));
+		expect(JSON.stringify(batch)).not.toContain("private-target");
+		expect(vault.read("private-target")).toMatchObject({ ok: false, reason: "not_found" });
+		expect(vault.read("linked", "model", true)).toMatchObject({ ok: false, reason: "not_found" });
+		const profile = vi.spyOn(settingsManager, "isResourceAllowedByProfile").mockReturnValue(false);
+		expect(vault.read("linked")).toMatchObject({ ok: false, reason: "not_found" });
+		profile.mockRestore();
+		unlinkSync(link);
+		writeSkill(user, "linked");
+		expect(vault.load("linked", "model")).toMatchObject({ ok: true });
 	} finally {
 		await loader.dispose();
 		rmSync(dir, { recursive: true, force: true });

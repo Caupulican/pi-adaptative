@@ -8,6 +8,7 @@ import { getKeybindings, setKeybindings } from "@caupulican/pi-tui";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { buildCommandCodeRequest } from "../../ai/src/providers/command-code-request.ts";
 import { createToolNameMap } from "../../ai/src/utils/tool-names.ts";
+import { parseArgs } from "../src/cli/args.ts";
 import { listModels } from "../src/cli/list-models.ts";
 import { cacheFile, configFile } from "../src/core/agent-paths.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -15,9 +16,18 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { refreshCommandCodeCatalog } from "../src/core/models/command-code-catalog.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { withFileLock } from "../src/core/util/atomic-file.ts";
-import { bindCliRuntimeKey, prepareFastListModelsRegistry, refreshCliCommandCodeCatalog } from "../src/main.ts";
+import { SessionManager } from "../src/kernel/node.ts";
+import {
+	bindCliRuntimeKey,
+	buildSessionOptions,
+	cliModelSource,
+	prepareFastListModelsRegistry,
+	refreshCliCommandCodeCatalog,
+} from "../src/main.ts";
 import { handleModelCommand, type SessionFlowHost } from "../src/modes/interactive/session-flow-commands.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
@@ -146,7 +156,7 @@ it("checks only explicit subscription discovery before CLI selection", async () 
 	const saved = registry.createReloadSnapshot();
 	const key = { model: "command-code/example/new-flash", apiKey: "override-fixture" };
 	const bind = vi.spyOn(storage, "setRuntimeApiKey");
-	expect(() => bindCliRuntimeKey(key, registry, selected, [])).toThrow("no longer uniquely available");
+	expect(() => bindCliRuntimeKey(key, registry, selected, [])).toThrow("is unavailable for this key");
 	expect(() => bindCliRuntimeKey(key, registry, registry.find("openai", "gpt-4o"), [])).toThrow("unavailable");
 	expect(() =>
 		bindCliRuntimeKey(key, registry, registry.find(provider, flash), [{ type: "error", message: "missing" }]),
@@ -181,6 +191,107 @@ it("checks only explicit subscription discovery before CLI selection", async () 
 	storage.logout(provider);
 	expect(registry.find(provider, added)).toBeUndefined();
 	expect(request).toHaveBeenCalledTimes(3);
+});
+
+it("resolves a key-only CLI identity before binding, without consulting or replacing an OAuth-only row", async () => {
+	const { dir, storage, request, modelsFile } = setup();
+	const registry = ModelRegistry.create(storage, modelsFile);
+	const keyOnly = `${flash}-fast`;
+	const bundled = registry.find(provider, keyOnly)!;
+	expect(bundled).toBeDefined();
+	request.mockResolvedValueOnce(Response.json(snapshot));
+	await registry.refreshForDiscovery();
+	expect(registry.find(provider, keyOnly)).toBeUndefined();
+	const settings = SettingsManager.inMemory();
+	const bind = vi.spyOn(storage, "setRuntimeApiKey");
+	const launch = async (...args: string[]) => {
+		const parsed = parseArgs(["--api-key", "fixture-override", ...args]);
+		const source = cliModelSource(parsed, registry);
+		const scope = parsed.models && (await resolveModelScopeWithDiagnostics(parsed.models, source));
+		const { options, diagnostics } = buildSessionOptions(parsed, scope, false, source, settings, dir);
+		return { parsed, model: options.model, diagnostics };
+	};
+	const qualified = await launch("--model", `command-code/${keyOnly}`);
+	for (const selected of [
+		qualified,
+		await launch("--provider", provider, "--model", keyOnly),
+		await launch("--models", `command-code/${keyOnly}`),
+	]) {
+		expect(selected.model).toEqual(bundled);
+		expect(selected.diagnostics).toEqual([]);
+	}
+	const listing = cliModelSource({ apiKey: "fixture-override", listModels: provider }, registry);
+	const unrelated = registry.find("openai", "gpt-4o")!;
+	for (const flags of [{ listModels: provider }, { help: true }]) {
+		expect(bindCliRuntimeKey({ apiKey: "fixture-override", ...flags }, registry, unrelated, [])).toBe(unrelated);
+	}
+	expect(bind).not.toHaveBeenCalled();
+	expect(listing.getAvailable().some((model) => model.provider === provider && model.id === keyOnly)).toBe(true);
+	expect((await launch("--model", `command-code/${added}`)).model).toBeUndefined();
+	expect(registry.find(provider, added)).toBeDefined();
+	registry.setProviderModelScope(provider, [flash]);
+	expect((await launch("--model", `command-code/${keyOnly}`)).model).toBeUndefined();
+	expect(() => bindCliRuntimeKey(qualified.parsed, registry, qualified.model, qualified.diagnostics)).toThrow(
+		"unavailable for this key",
+	);
+	expect(bind).not.toHaveBeenCalled();
+	registry.setProviderModelScope(provider, undefined);
+	expect(bindCliRuntimeKey(qualified.parsed, registry, qualified.model, qualified.diagnostics)).toEqual(bundled);
+	expect(bind).toHaveBeenCalledExactlyOnceWith(provider, "fixture-override");
+	expect(registry.find(provider, added)).toBeUndefined();
+	expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("cycles the current scoped catalog and never persists a retired or superseded selection", async () => {
+	const { dir, storage, request, modelsFile, expire } = setup();
+	const registry = ModelRegistry.create(storage, modelsFile);
+	const third = { ...row, id: "example/other" };
+	request.mockResolvedValueOnce(Response.json({ ...snapshot, data: [...snapshot.data, third] }));
+	await registry.refreshForDiscovery();
+	const current = registry.find(provider, flash)!;
+	const retired = registry.find(provider, added)!;
+	const previous = registry.find(provider, third.id)!;
+	const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(dir), dir);
+	const settings = SettingsManager.inMemory();
+	const { session } = await createAgentSession({
+		cwd: dir,
+		agentDir: dir,
+		sessionManager,
+		authStorage: storage,
+		modelRegistry: registry,
+		settingsManager: settings,
+		systemOneEnabled: false,
+		tools: [],
+		model: current,
+		scopedModels: [{ model: current }, { model: retired }, { model: previous, thinkingLevel: "high" }],
+	});
+	try {
+		const save = vi.spyOn(settings, "setDefaultModelAndProvider");
+		expire();
+		const updated = { ...third, name: "Updated", aliases: [added], pricing: { ...row.pricing, inputCost: 7 } };
+		request.mockResolvedValueOnce(Response.json({ ...snapshot, catalogVersion: "v2", data: [row, updated] }));
+		await registry.refreshForDiscovery();
+		expect(registry.find(provider, added)?.id).toBe(third.id);
+		expect(registry.resolveSelectionModel(retired)).toBeUndefined();
+		const custom = { ...previous, baseUrl: "https://caller.invalid" };
+		expect(registry.resolveSelectionModel(custom)).toBe(custom);
+		const edits = sessionManager.getBranch().length;
+		await expect(session.setModel(retired)).rejects.toThrow("no longer available");
+		await expect(session.setModel(previous, { isCurrent: () => false })).rejects.toThrow("superseded");
+		expect(sessionManager.getBranch()).toHaveLength(edits);
+		expect(save).not.toHaveBeenCalled();
+		await expect(session.cycleModel()).resolves.toMatchObject({
+			model: { provider, id: third.id, cost: { input: 7 } },
+			thinkingLevel: "high",
+			isScoped: true,
+		});
+		expect(save).toHaveBeenCalledExactlyOnceWith(provider, third.id);
+		registry.setProviderModelScope(provider, [third.id]);
+		await expect(session.cycleModel()).resolves.toBeUndefined();
+		expect(save).toHaveBeenCalledTimes(1);
+	} finally {
+		await session.disposeAndWait();
+	}
 });
 
 it.each(["memory", "disk"])(

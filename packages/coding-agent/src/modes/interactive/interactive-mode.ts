@@ -29,7 +29,7 @@ import {
 } from "../../core/cache-miss-notice.ts";
 import type { CiStatusSource } from "../../core/ci-status-view.ts";
 import { expandArgumentsForDisplay, expandMessageForDisplay } from "../../core/context/path-alias-display.ts";
-import type { AutocompleteProviderFactory, ExtensionCommandContext } from "../../core/extensions/index.ts";
+import type { AutocompleteProviderFactory } from "../../core/extensions/index.ts";
 import { FooterDataProvider } from "../../core/footer-data-provider.ts";
 import { configureHttpDispatcher } from "../../core/http-dispatcher.ts";
 import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts";
@@ -1136,9 +1136,7 @@ export class InteractiveMode {
 					);
 					return { cancelled: false };
 				},
-				switchSession: async (sessionPath, options) => {
-					return this.handleResumeSession(sessionPath, options);
-				},
+				switchSession: (path, options) => sessionFlows.handleResumeSession(this.sessionFlowHost(), path, options),
 				reload: async () => {
 					await this.slashCommands.handleReloadCommand();
 				},
@@ -1429,7 +1427,7 @@ export class InteractiveMode {
 			cycleThinkingLevel: () => this.cycleThinkingLevel().catch((error: Error) => this.showError(error.message)),
 			cycleModel: (direction) => this.cycleModel(direction),
 			handleDebugCommand: () => this.slashCommands.handleDebugCommand(),
-			showModelSelector: (input) => this.showModelSelector(input),
+			showModelSelector: (input) => sessionFlows.showModelSelector(this.sessionFlowHost(), input),
 			loadTuiHistoryOnDemand: () => this.loadTuiHistoryOnDemand(),
 			toggleToolOutputExpansion: () => this.toggleToolOutputExpansion(),
 			showTranscriptPager: () => this.showTranscriptPager(),
@@ -1446,27 +1444,33 @@ export class InteractiveMode {
 		};
 	}
 
-	private handleClipboardImagePaste(): Promise<void> {
+	private captureEditorContext(): () => boolean {
 		const generation = this.subscriptionGeneration;
 		const draft = this.draftGeneration;
+		const overlay = this.overlayHost.generation;
 		const session = this.session;
 		const editor = this.editor;
 		const focus = this.ui.getFocusedComponent();
 		const target = this.botTeamChat.getActiveTarget();
-		const selectedModel = session.model;
+		return () =>
+			generation === this.subscriptionGeneration &&
+			draft === this.draftGeneration &&
+			overlay === this.overlayHost.generation &&
+			session === this.session &&
+			!this.runtimeHost.isReplacing &&
+			!this.signals.isShuttingDown &&
+			editor === this.editor &&
+			focus === this.ui.getFocusedComponent() &&
+			target === this.botTeamChat.getActiveTarget();
+	}
+
+	private handleClipboardImagePaste(): Promise<void> {
+		const selectedModel = this.session.model;
 		const modelCannotSeeImages = selectedModel ? !selectedModel.input.includes("image") : false;
 		return clipboardInput.handleClipboardImagePaste(
 			clipboardInput.bindClipboardQueue(this.clipboardQueue, {
-				isCurrent: () =>
-					generation === this.subscriptionGeneration &&
-					draft === this.draftGeneration &&
-					session === this.session &&
-					!this.runtimeHost.isReplacing &&
-					!this.signals.isShuttingDown &&
-					editor === this.editor &&
-					focus === this.ui.getFocusedComponent() &&
-					target === this.botTeamChat.getActiveTarget(),
-				editor,
+				isCurrent: this.captureEditorContext(),
+				editor: this.editor,
 				ui: this.ui,
 				autoResizeImages: this.settingsManager.getImageAutoResize(),
 				blockImages: this.settingsManager.getBlockImages() || modelCannotSeeImages,
@@ -1586,7 +1590,7 @@ export class InteractiveMode {
 			showSettingsSelector: (initialItemId) => this.showSettingsSelector(initialItemId),
 			showUserMessageSelector: (newSessionName) => this.showUserMessageSelector(newSessionName),
 			showTreeSelector: (initialSelectedId) => this.showTreeSelector(initialSelectedId),
-			showTrustSelector: () => this.showTrustSelector(),
+			showTrustSelector: () => sessionFlows.showTrustSelector(this.sessionFlowHost()),
 			showSessionSelector: () => this.showSessionSelector(),
 			shutdown: (options) => this.shutdown(options),
 			takeClipboardImagesForText: (text) => this.takeClipboardImagesForText(text),
@@ -2202,6 +2206,7 @@ export class InteractiveMode {
 	}
 
 	private async cycleThinkingLevel(): Promise<void> {
+		this.draftGeneration++;
 		const newLevel = await this.session.cycleThinkingLevel();
 		const words = interfaceText().interactive;
 		if (newLevel === undefined) {
@@ -2214,6 +2219,7 @@ export class InteractiveMode {
 	}
 
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
+		this.draftGeneration++;
 		try {
 			const result = await this.session.cycleModel(direction);
 			if (result === undefined) {
@@ -2397,6 +2403,7 @@ export class InteractiveMode {
 			set loadingAnimation(value) {
 				self.loadingAnimation = value;
 			},
+			captureSelectionContext: () => this.captureEditorContext(),
 			showSelector: (create) => this.showSelector(create),
 			showStatus: (message) => this.showStatus(message),
 			showError: (message) => this.showError(message),
@@ -2539,21 +2546,14 @@ export class InteractiveMode {
 	}
 
 	private handleModelRouterAction(action: string): Promise<void> {
-		// A superseded Models editor means another overlay owns the screen; Router Setup must not
-		// displace it, so the reopen is skipped in that case only.
-		let modelsEditorSuperseded = false;
 		return modelRouterSetupCommands.handleModelRouterAction(
 			{
 				session: this.session,
 				modelRegistry: this.modelRegistry,
 				settingsManager: this.settingsManager,
 				...this.presentationHost(),
-				showModelsSelector: async () => {
-					modelsEditorSuperseded = (await this.slashCommands.showModelsSelector()) === "superseded";
-				},
-				reopenModelRouterSetup: () => {
-					if (!modelsEditorSuperseded) this.showSettingsSelector("model-router");
-				},
+				showModelsSelector: () => this.slashCommands.showModelsSelector(),
+				reopenModelRouterSetup: () => this.showSettingsSelector("model-router"),
 				runFitnessAndAssign: (modelRef) => this.runFitnessAndAssign(modelRef),
 			},
 			action,
@@ -2620,10 +2620,6 @@ export class InteractiveMode {
 		}
 	}
 
-	private async showModelSelector(initialSearchInput?: string): Promise<void> {
-		await sessionFlows.showModelSelector(this.sessionFlowHost(), initialSearchInput);
-	}
-
 	private showUserMessageSelector(newSessionName?: string): void {
 		sessionFlows.showUserMessageSelector(this.sessionFlowHost(), newSessionName);
 	}
@@ -2632,19 +2628,8 @@ export class InteractiveMode {
 		sessionFlows.showTreeSelector(this.sessionFlowHost(), initialSelectedId);
 	}
 
-	private showTrustSelector(): void {
-		sessionFlows.showTrustSelector(this.sessionFlowHost());
-	}
-
 	private showSessionSelector(): void {
 		sessionFlows.showSessionSelector(this.sessionFlowHost());
-	}
-
-	private handleResumeSession(
-		sessionPath: string,
-		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
-	): Promise<{ cancelled: boolean }> {
-		return sessionFlows.handleResumeSession(this.sessionFlowHost(), sessionPath, options);
 	}
 
 	// =========================================================================

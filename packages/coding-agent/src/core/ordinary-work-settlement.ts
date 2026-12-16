@@ -186,7 +186,7 @@ export async function reviewOrdinaryWork(
 		background.push(report);
 		available -= report.length + 1;
 	}
-	const complete = toolResultEvidence(evidence.messages, available).results.filter((receipt) => receipt.complete);
+	const complete = toolResultEvidence(evidence.messages, available, "complete").results;
 	const receiptParts = complete.length < resultCount || reports.length > background.length ? [note] : [];
 	const receiptSources: NonNullable<OrdinaryWorkStopEvidence["receiptSources"]>[number][] = [];
 	let receiptOffset = receiptParts.length ? note.length + 1 : 0;

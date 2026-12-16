@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { OAuthCredentials, OAuthProviderInterface } from "@caupulican/pi-ai/oauth";
 import type { Api, Model } from "@caupulican/pi-ai/types";
+import { findProviderModelReplacement } from "./models/catalog-reference.ts";
+import { modelIdentityKey } from "./models/model-identity.ts";
 
 /** One detached execution path for account-derived model changes, including caller-owned definitions. */
 export function applyOAuthModelModifier(
@@ -16,10 +18,63 @@ type RequestModelOrigin = { kind: "registry" } | { kind: "caller"; baseline: Mod
 
 /** Retains model ownership without retaining obsolete catalog generations or credential-derived caller state. */
 export class RequestModelSnapshots {
+	private readonly detachedModels = new WeakSet<Model<Api>>();
 	private readonly origins = new WeakMap<Model<Api>, RequestModelOrigin>();
+	private readonly selectionIndexes = new WeakMap<Model<Api>[], Map<string, number>>();
 
 	publishRegistry(models: readonly Model<Api>[]): void {
 		for (const model of models) this.origins.set(model, { kind: "registry" });
+	}
+
+	private isRegistryModel(model: Model<Api>): boolean {
+		return this.origins.get(model)?.kind === "registry";
+	}
+
+	/** A scope can span the catalog. Index each published generation at most once, without resolving aliases. */
+	currentSelection(models: Model<Api>[], selected: Model<Api>): Model<Api> | undefined {
+		if (!this.isRegistryModel(selected)) return selected;
+		let positions = this.selectionIndexes.get(models);
+		if (!positions) {
+			positions = new Map();
+			for (const [index, model] of models.entries()) {
+				const key = modelIdentityKey(model.provider, model.id);
+				positions.set(key, positions.has(key) ? -1 : index);
+			}
+			this.selectionIndexes.set(models, positions);
+		}
+		const at = positions.get(modelIdentityKey(selected.provider, selected.id));
+		if (at === undefined || at < 0) return undefined;
+		const model = models[at]!;
+		return model.provider === selected.provider && model.id === selected.id
+			? this.detachModelAt(at, models)
+			: undefined;
+	}
+
+	private detachModelAt(index: number, models: Model<Api>[]): Model<Api> {
+		const model = models[index]!;
+		if (this.detachedModels.has(model)) return model;
+		const cloned = structuredClone(model);
+		models[index] = cloned;
+		this.detachedModels.add(cloned);
+		this.publishRegistry([cloned]);
+		return cloned;
+	}
+
+	conversationalModels(models: Model<Api>[], allowed?: (model: Model<Api>) => boolean): Model<Api>[] {
+		const listed: Model<Api>[] = [];
+		for (let i = 0; i < models.length; i++) {
+			const model = models[i]!;
+			if (model.kind === "judge" || (allowed && !allowed(model))) continue;
+			listed.push(this.detachModelAt(i, models));
+		}
+		return listed;
+	}
+
+	find(models: Model<Api>[], provider: string, modelId: string): Model<Api> | undefined {
+		const exact = models.findIndex((m) => m.provider === provider && m.id === modelId);
+		if (exact >= 0) return this.detachModelAt(exact, models);
+		const match = findProviderModelReplacement(models, provider, modelId);
+		return match ? this.detachModelAt(models.indexOf(match), models) : undefined;
 	}
 
 	bindAccountListing(
@@ -31,7 +86,7 @@ export class RequestModelSnapshots {
 	): (target: Model<Api>) => boolean {
 		let routes: Map<string, Model<Api> | undefined> | undefined;
 		const registeredRoute = (id: string) => {
-			if (id === selected.id && this.origins.get(selected)?.kind === "registry") return effective;
+			if (id === selected.id && this.isRegistryModel(selected)) return effective;
 			if (!routes) {
 				routes = new Map();
 				for (const model of catalog) {

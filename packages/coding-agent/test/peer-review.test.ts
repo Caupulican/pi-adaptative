@@ -12,7 +12,7 @@ import {
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../src/core/agent-session-contracts.ts";
 import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
-import { advisorBadge } from "../src/core/codemode/wiring.ts";
+import { advisorBadge, codeModePrompt } from "../src/core/codemode/wiring.ts";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
 import { capturePeerReviewContext, createPeerReviewRuntime } from "../src/core/expert-routing/peer-review-context.ts";
 import {
@@ -1573,14 +1573,28 @@ describe("advisor controls", () => {
 });
 
 describe("peer consult tool", () => {
+	it("shows how to submit plan evidence in tool discovery and both prompts before charging for advice", () => {
+		const { controller, runCompletion } = consultationHarness();
+		const tool = createPeerReviewToolDefinition(controller);
+		const { summary } = searchCodeModeCatalog([tool], { query: "peer" }).matches[0]!;
+		expect(summary).toMatch(/stage "plan".*artifact.*verbatim.*caller.*evidence/);
+		for (const names of [["peer"], ["search", "execute", "peer"]]) {
+			const prompt = codeModePrompt(names, []);
+			expect(prompt).toContain(summary);
+			expect(prompt).toContain("Consult omits source and tool output");
+		}
+		expect(runCompletion).not.toHaveBeenCalled();
+	});
+
 	it("directs missing source evidence to an explicit review without an automatic follow-up", async () => {
 		const { controller, runCompletion } = consultationHarness();
+		const limitation = "Need the caller. ".repeat(50);
 		runCompletion.mockResolvedValueOnce({
 			text: JSON.stringify({
 				verdict: "insufficient_evidence",
 				summary: "Missing source.",
 				findings: [],
-				limitations: ["Need the caller."],
+				limitations: [limitation],
 			}),
 			stopReason: "stop",
 			messages: [],
@@ -1593,6 +1607,14 @@ describe("peer consult tool", () => {
 		};
 		expect(await controller.consult()).toMatchObject(consult);
 		expect(await controller.consult()).toMatchObject({ ...consult, replayed: true });
+		const receipt = await guardedPeer(controller).execute("bounded-consult", { action: "consult" });
+		expect(receipt.details).toMatchObject({ ...consult, review: { verdict: "insufficient_evidence" } });
+		const block = receipt.content[0];
+		if (block?.type !== "text") throw new Error("Missing consultation receipt");
+		const prefix = block.text.slice(0, 320);
+		expect(prefix).toContain("Insufficient evidence");
+		expect(prefix).toMatch(/use peer review.*artifact.*caller.*evidence/);
+		expect(JSON.parse(block.text).review.limitations[0].trim()).toEqual(limitation.trim());
 		expect(runCompletion).toHaveBeenCalledOnce();
 	});
 

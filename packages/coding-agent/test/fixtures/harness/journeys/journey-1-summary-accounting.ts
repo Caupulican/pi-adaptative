@@ -5,7 +5,10 @@ import { continuousChatSpendFile } from "../../../../src/core/agent-paths.ts";
 import { journalSlotOf } from "../../../../src/core/cost/semantic-usage-journal.ts";
 import { createSessionManagerLedgerPort } from "../../../../src/core/cost/session-ledger-port.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE } from "../../../../src/core/cost/usage-records.ts";
-import { CONTINUOUS_CHAT_FOREGROUND_QUIET_MS } from "../../../../src/core/memory/continuous-chat-runtime.ts";
+import {
+	CONTINUOUS_CHAT_CLOSE_GRACE_MS,
+	CONTINUOUS_CHAT_FOREGROUND_QUIET_MS,
+} from "../../../../src/core/memory/continuous-chat-runtime.ts";
 import { createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { runSummaryPricingJourney } from "./journey-1-summary-pricing.ts";
@@ -673,7 +676,7 @@ async function runFlightCrashCut(world: HarnessWorld): Promise<void> {
 	const sqlite = world.guard.snapshotSqlite();
 	const warnings = world.warnings.length;
 	const checks = crashCutChecks("the cut owner disposes cleanly");
-	const fresh = await world.restart({
+	const restarting = world.restart({
 		owner: owner.session,
 		sessionFile,
 		cut: { manifest, capture },
@@ -701,6 +704,26 @@ async function runFlightCrashCut(world: HarnessWorld): Promise<void> {
 		},
 		reopen: { agentDir, settings },
 	});
+	// The cut holds a paid response. Only expiry of the owner's closing grace should cancel it.
+	const stopWaiting = new AbortController();
+	try {
+		await withDeadline(
+			world.trace,
+			"summary closing grace is armed",
+			Promise.race([
+				restarting,
+				(async () => {
+					while (!world.timers.armedDelays("continuous-chat").includes(CONTINUOUS_CHAT_CLOSE_GRACE_MS))
+						await world.timers.nextArmed("continuous-chat", stopWaiting.signal);
+				})(),
+			]),
+		);
+	} finally {
+		stopWaiting.abort();
+	}
+	expect(cancelledTerminal).toBeUndefined();
+	expect(world.timers.advance("continuous-chat", CONTINUOUS_CHAT_CLOSE_GRACE_MS)).toBe(1);
+	const fresh = await restarting;
 	expect(world.processTable.self).not.toBe(flight.owner.pid);
 	expect(
 		crashRow(),

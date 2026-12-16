@@ -110,7 +110,10 @@ export interface SessionFlowHost extends SessionReplacementHost {
 	readonly extensionUiHost: ExtensionUiHost;
 	readonly keybindings: KeybindingsManager;
 	loadingAnimation: Loader | undefined;
-	showSelector(create: (done: () => void) => { component: Component; focus: Component }): void;
+	captureSelectionContext?(): () => boolean;
+	showSelector(
+		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
+	): void;
 	refreshAutonomyFooterStatus(): void;
 	renderInitialMessages(options?: { forceHistoryLoad?: boolean }): Promise<void>;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
@@ -138,15 +141,40 @@ function finishSelectorError(
 	host.showError(error instanceof Error ? error.message : String(error));
 }
 
+const modelSelectionIntents = new WeakMap<AgentSession, object>();
+
+function beginModelSelection(host: SessionFlowHost) {
+	const session = host.session;
+	const token = {};
+	modelSelectionIntents.set(session, token);
+	let context = host.captureSelectionContext?.();
+	const isCurrent = () =>
+		host.session === session && modelSelectionIntents.get(session) === token && (context?.() ?? true);
+	return {
+		isCurrent,
+		report: (error: unknown) => {
+			if (isCurrent()) finishSelectorError(host, undefined, error);
+		},
+		mounted: () => {
+			context = host.captureSelectionContext?.();
+		},
+		invalidate: () => {
+			if (modelSelectionIntents.get(session) === token) modelSelectionIntents.delete(session);
+		},
+	};
+}
+
 async function applyModel(
 	host: SessionFlowHost,
 	model: Model<Api>,
+	isCurrent: () => boolean,
 	done?: () => void,
 	setDefault = false,
 ): Promise<void> {
 	try {
-		if (setDefault) host.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
-		await host.session.setModel(model);
+		if (!isCurrent()) return;
+		await host.session.setModel(model, { isCurrent });
+		if (!isCurrent()) return;
 		host.footer.invalidate();
 		host.updateEditorBorderColor();
 		done?.();
@@ -155,7 +183,7 @@ async function applyModel(
 		void host.maybeWarnAboutAnthropicSubscriptionAuth(model);
 		host.checkDaxnutsEasterEgg(model);
 	} catch (error) {
-		finishSelectorError(host, done, error);
+		if (isCurrent()) finishSelectorError(host, done, error);
 	}
 }
 
@@ -163,8 +191,8 @@ export async function showModelSelector(
 	host: SessionFlowHost,
 	initialSearchInput?: string,
 	discovery?: Promise<void>,
+	intent = beginModelSelection(host),
 ): Promise<void> {
-	const session = host.session;
 	try {
 		await host.extensionRunner.emit({
 			type: "model_selector_open",
@@ -173,55 +201,81 @@ export async function showModelSelector(
 			initialSearchInput,
 		});
 	} catch (error) {
-		host.showError(error instanceof Error ? error.message : String(error));
+		intent.report(error);
 		return;
 	}
 
-	if (host.session !== session) return;
+	if (!intent.isCurrent()) return;
 	host.showSelector((done) => {
+		let revision = 0;
+		const choose = (model: Model<Api>, setDefault: boolean) => {
+			const choice = ++revision;
+			return applyModel(host, model, () => choice === revision && intent.isCurrent(), done, setDefault);
+		};
 		const selector = new ModelSelectorComponent(
 			host.ui,
 			host.session.model,
 			host.settingsManager,
 			host.modelRegistry,
 			host.session.scopedModels,
-			(model) => applyModel(host, model, done),
-			() => finishSelectorCancellation(host, done),
+			(model) => choose(model, false),
+			() => {
+				if (!intent.isCurrent()) return;
+				intent.invalidate();
+				finishSelectorCancellation(host, done);
+			},
 			initialSearchInput,
-			(model) => applyModel(host, model, done, true),
+			(model) => choose(model, true),
 			discovery,
 		);
-		return { component: selector, focus: selector };
+		return { component: selector, focus: selector, onSuperseded: intent.invalidate };
 	});
+	intent.mounted();
 }
 
-export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
+export async function showModelsSelector(host: SessionFlowHost): Promise<"mounted" | "empty" | "superseded"> {
 	const session = host.session;
-	await host.modelRegistry.refreshForDiscovery();
-	if (host.session !== session) return;
-	const allModels = host.modelRegistry.getAvailable();
-	const { selection } = session.modelScope;
-	const patterns = selection === undefined ? host.settingsManager.getEnabledModels() : selection;
-	const editor = await modelScopeEditor(allModels, patterns);
+	const intent = beginModelSelection(host);
+	const selection = session.modelScope.selection;
+	let allModels: Model<Api>[];
+	let editor: Awaited<ReturnType<typeof modelScopeEditor>>;
+	try {
+		await host.modelRegistry.refreshForDiscovery();
+		if (!intent.isCurrent() || session.modelScope.selection !== selection) return "superseded";
+		allModels = host.modelRegistry.getAvailable();
+		const patterns = selection === undefined ? host.settingsManager.getEnabledModels() : selection;
+		editor = await modelScopeEditor(allModels, patterns);
+	} catch (error) {
+		intent.report(error);
+		return "superseded";
+	}
 	const { initial } = editor;
-	if (host.session !== session || session.modelScope.selection !== selection) return;
+	if (!intent.isCurrent() || session.modelScope.selection !== selection) return "superseded";
 	if (!allModels.length && !initial?.size) {
 		host.showStatus(interfaceText().sessions.model.noneAvailable);
-		return;
+		return "empty";
 	}
 
 	let revision = 0;
 	let active = selection;
-	const current = () => host.session === session && session.modelScope.selection === active;
-	const updateSessionModels = async (enabledIds: string[] | null) => {
-		const edit = ++revision;
-		// Coalesce synchronous edits before changing either cycling or routing.
-		await Promise.resolve();
-		if (!current() || edit !== revision) return;
-		session.modelScope.apply(editor.select(enabledIds));
+	let pending: string[] | null | undefined;
+	const current = () => intent.isCurrent() && session.modelScope.selection === active;
+	const applyPending = async () => {
+		if (pending === undefined || !current()) return;
+		const edit = revision;
+		session.modelScope.apply(editor.select(pending));
+		pending = undefined;
 		active = session.modelScope.selection;
 		await host.updateAvailableProviderCount();
 		if (current() && edit === revision) host.ui.requestRender();
+	};
+	const updateSessionModels = async (enabledIds: string[] | null) => {
+		if (!current()) return;
+		++revision;
+		pending = enabledIds;
+		// Coalesce synchronous edits, but commit the last one before a normal close.
+		await Promise.resolve();
+		await applyPending();
 	};
 
 	host.showSelector((done) => {
@@ -240,12 +294,17 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 					host.showStatus(interfaceText().sessions.model.selectionSaved);
 				},
 				onCancel: () => {
+					if (!intent.isCurrent()) return;
+					void applyPending();
+					intent.invalidate();
 					finishSelectorCancellation(host, done);
 				},
 			},
 		);
-		return { component: selector, focus: selector };
+		return { component: selector, focus: selector, onSuperseded: intent.invalidate };
 	});
+	intent.mounted();
+	return "mounted";
 }
 
 export function showUserMessageSelector(host: SessionFlowHost, newSessionName?: string): void {
@@ -588,27 +647,32 @@ export async function handleResumeSession(
 export async function handleModelCommand(host: SessionFlowHost, searchTerm?: string): Promise<void> {
 	if (!searchTerm) return showModelSelector(host);
 	const session = host.session;
-	const qualified = isCommandCodeReference(searchTerm);
-	let model = qualified ? undefined : findExactModelReferenceMatch(searchTerm, await host.getModelCandidates());
-	if (host.session !== session) return;
-	let discovery: Promise<void> | undefined;
-	if (qualified || model?.provider === "command-code") {
-		// An exact selection bypasses the picker. Resolve it again with current prices and permissions.
-		discovery = host.modelRegistry.refreshForDiscovery();
-		await discovery;
-		if (host.session !== session) return;
-		const scope = session.scopedModels;
-		const unrestricted = scope.length === 0 && session.modelScope.selection == null;
-		const available = host.modelRegistry
-			.getAvailable()
-			.filter(
-				(item) =>
-					item.provider === "command-code" &&
-					(unrestricted || scope.some(({ model }) => modelsAreEqual(item, model))),
-			);
-		model = findExactModelReferenceMatch(searchTerm, available);
+	const intent = beginModelSelection(host);
+	try {
+		const qualified = isCommandCodeReference(searchTerm);
+		let model = qualified ? undefined : findExactModelReferenceMatch(searchTerm, await host.getModelCandidates());
+		if (!intent.isCurrent()) return;
+		let discovery: Promise<void> | undefined;
+		if (qualified || model?.provider === "command-code") {
+			// An exact selection bypasses the picker. Resolve it again with current prices and permissions.
+			discovery = host.modelRegistry.refreshForDiscovery();
+			await discovery;
+			if (!intent.isCurrent()) return;
+			const scope = session.scopedModels;
+			const unrestricted = scope.length === 0 && session.modelScope.selection == null;
+			const available = host.modelRegistry
+				.getAvailable()
+				.filter(
+					(item) =>
+						item.provider === "command-code" &&
+						(unrestricted || scope.some(({ model }) => modelsAreEqual(item, model))),
+				);
+			model = findExactModelReferenceMatch(searchTerm, available);
+		}
+		return model ? applyModel(host, model, intent.isCurrent) : showModelSelector(host, searchTerm, discovery, intent);
+	} catch (error) {
+		intent.report(error);
 	}
-	return model ? applyModel(host, model) : showModelSelector(host, searchTerm, discovery);
 }
 
 export async function handleThinkingCommand(host: SessionFlowHost, arg?: string): Promise<void> {

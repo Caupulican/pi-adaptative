@@ -713,7 +713,7 @@ describe("ordinary stop canonical host evidence", () => {
 		}
 	});
 
-	it.each(["interrupted", "delivered", "omitted", "background", "ambiguous", "report"] as const)(
+	it.each(["interrupted", "delivered", "omitted", "background", "ambiguous", "report", "code-mode"] as const)(
 		"projects the %s receipt frontier without inventing background ownership",
 		async (scenario) => {
 			const dir = mkdtempSync(join(tmpdir(), "pi-ordinary-stop-evidence-"));
@@ -729,33 +729,38 @@ describe("ordinary stop canonical host evidence", () => {
 				const id = "prompt:read-report" as OwnerInputId;
 				stampOwnerInput(message, id);
 				const opening = work.noteOwnerInput({ id, message, entryId: manager.appendMessage(message) })!;
+				const tool =
+					scenario === "code-mode"
+						? { name: "execute", arguments: { code: `return read([${'"a",'.repeat(1700)}"report.txt"].at(-1))` } }
+						: { name: "read", arguments: { path: "report.txt" } };
 				const assistant: AssistantMessage = {
 					role: "assistant",
 					api: "openai-completions",
 					provider: "fixture",
 					model: "fixture",
-					content: [{ type: "toolCall", id: "read-report", name: "read", arguments: { path: "report.txt" } }],
+					content: [{ type: "toolCall", id: "read-report", ...tool }],
 					stopReason: "toolUse",
 					usage: createEmptyUsage(),
 					timestamp: 2,
 				};
 				const assistantEntry = manager.appendMessage(assistant);
 				if (scenario === "ambiguous")
-					manager.appendForegroundToolStart("read-request", assistantEntry, "read-report", "read");
+					manager.appendForegroundToolStart("read-request", assistantEntry, "read-report", tool.name);
 				if (scenario !== "ambiguous") {
 					manager.appendMessage({
 						role: "toolResult",
-						toolName: "read",
+						toolName: tool.name,
 						toolCallId: "read-report",
 						content: [{ type: "text", text: scenario === "omitted" ? "x".repeat(13_000) : "Report title" }],
 						isError: false,
 						timestamp: 3,
 					});
 				}
+				const delivered = scenario === "delivered" || scenario === "code-mode";
 				manager.appendMessage({
 					...assistant,
-					content: scenario === "delivered" ? [{ type: "text", text: "Report title" }] : [],
-					stopReason: scenario === "delivered" ? "stop" : "aborted",
+					content: delivered ? [{ type: "text", text: "Report title" }] : [],
+					stopReason: delivered ? "stop" : "aborted",
 					timestamp: 4,
 				});
 				if (scenario === "background") {
@@ -792,8 +797,8 @@ describe("ordinary stop canonical host evidence", () => {
 					const projection = decide.mock.calls[0]![0];
 					expect(projection.hostFacts).toEqual({
 						interrupted: true,
-						terminalStopReason: scenario === "delivered" ? "stop" : "aborted",
-						finalAnswerPresent: scenario === "delivered",
+						terminalStopReason: delivered ? "stop" : "aborted",
+						finalAnswerPresent: delivered,
 						foregroundCallsSettled: true,
 						foregroundReceipts: { recorded: 1, included: scenario === "omitted" ? 0 : 1 },
 						backgroundReports: {
@@ -803,6 +808,20 @@ describe("ordinary stop canonical host evidence", () => {
 						pendingBackgroundWork: "not_checked",
 					});
 					expect(projection.hasCompleteReceipt).toBe(scenario !== "omitted");
+					if (scenario === "code-mode") {
+						const header = `[execute ${JSON.stringify(tool.arguments)}] `;
+						expect(projection.receipts).toBe(`${header}Report title`);
+						const state = ordinaryStopState(projection, (text) => text);
+						expect(state?.receiptCalls).toEqual([
+							{
+								callId: "read-report",
+								receiptStart: 0,
+								resultStart: header.length,
+								resultEnd: projection.receipts.length,
+							},
+						]);
+						expect(work.current()).toMatchObject({ status: "unverified", reason: "answer_recorded_unverified" });
+					}
 					expect(work.current()?.continuationCount).toBe(scenario === "report" ? 1 : 0);
 					if (scenario !== "report") expect(work.recover()).toBeUndefined();
 					if (scenario === "report") {

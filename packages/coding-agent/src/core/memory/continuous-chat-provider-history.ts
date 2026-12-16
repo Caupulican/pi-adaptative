@@ -74,6 +74,11 @@ interface HistoryOffer {
 	tokens: number;
 }
 
+interface HistoryLimit {
+	readonly reason: "history_message_limit" | "history_token_limit" | "optional_history_budget";
+	readonly measured: number;
+}
+
 interface AcceptedRequest {
 	handle: IcmTurnHandle;
 	dependencies: ContinuousChatMessageDependencies;
@@ -291,13 +296,13 @@ export class ContinuousChatProviderHistory {
 		frame: ProviderHistoryFrame,
 		dependencies: ContinuousChatMessageDependencies,
 		canUseHistory: () => boolean,
-		noteFrame: (frame: readonly AgentMessage[], lineageStartedAt?: number) => void,
+		noteFrame: (frame: readonly AgentMessage[], lineageStartedAt?: number, loss?: HistoryLimit | "unproven") => void,
 	): RetentionPlan {
+		let active = this.active;
 		const previous =
-			this.active?.handle === handle
-				? this.active.previous
-				: this.previousTurn(handle, messages, start, sourceMessage);
+			active?.handle === handle ? active.previous : this.previousTurn(handle, messages, start, sourceMessage);
 		let selected: HistoryOffer | undefined;
+		let declined: { candidate: ProviderHistoryCandidate; limit: HistoryLimit } | undefined;
 		let offeredAliases: readonly PathAliasLegendEntry[] | undefined;
 		let committed: AcceptedRequest | undefined;
 		let continuation: ProviderHistoryContinuation | undefined;
@@ -333,7 +338,7 @@ export class ContinuousChatProviderHistory {
 					!aliasesCurrent(aliases) ||
 					(aliases.length > 0 && previous.request.verifyAliases?.(aliases) !== true) ||
 					(offeredAliases !== undefined && !aliasesCurrent(offeredAliases)) ||
-					(selected !== undefined && !this.tokensAllowed(selected.model, selected.tokens))
+					(selected !== undefined && this.tokenLimit(selected.model, selected.tokens) !== undefined)
 				)
 					return undefined;
 				return this.source.proveContinuation(
@@ -355,6 +360,7 @@ export class ContinuousChatProviderHistory {
 			trackDependencies: (messages) => dependencies.add(messages),
 			offer: (candidate) => {
 				selected = undefined;
+				declined = undefined;
 				offeredAliases = undefined;
 				continuation = undefined;
 				handoff = undefined;
@@ -407,7 +413,7 @@ export class ContinuousChatProviderHistory {
 				const merged = mergeRetainedAliases(previous.request.aliases, offeredAliases);
 				if (!merged) return undefined;
 				const additions = (frame.legend ?? []).filter(({ id }) => !priorMappings.has(id));
-				selected = this.extend(
+				const extension = this.extend(
 					previous,
 					candidate,
 					scope,
@@ -418,6 +424,11 @@ export class ContinuousChatProviderHistory {
 					continuation,
 					handoffs,
 				);
+				if (extension && "reason" in extension) {
+					declined = { candidate, limit: extension };
+					return undefined;
+				}
+				selected = extension;
 				if (selected) {
 					dependencies.add(selected.messages.slice(previous.request.messages.length, selected.frameLength));
 					if (!dependencies.complete) {
@@ -429,17 +440,34 @@ export class ContinuousChatProviderHistory {
 				return selected;
 			},
 			isCurrent: () =>
+				active === this.active &&
 				dependencies.isCurrent() &&
+				(declined?.limit.reason !== "optional_history_budget" ||
+					this.tokenLimit(declined.candidate.model, declined.limit.measured) !== undefined) &&
 				handoffsCurrent(selected?.handoffs ?? handoffEvidence()) &&
 				(selected ? authorized() : offeredAliases === undefined || aliasesCurrent(offeredAliases)),
 			accept: (candidate, messages, lastSource) => {
+				if (active !== this.active) return;
 				const retained = selected?.messages === messages ? selected : undefined;
-				this.active = { handle, previous: retained ? previous : undefined };
+				// An offer alone cannot authorize a cache break. Recheck the retained evidence at commit.
+				const lost = !retained && active?.handle === handle && previous;
+				const limit =
+					lost &&
+					declined?.candidate === candidate &&
+					messages === candidate.context.messages &&
+					this.accepted?.dependencies.isCurrent() &&
+					authorized() &&
+					handoffsCurrent(handoffEvidence(previous))
+						? declined.limit
+						: undefined;
+				declined = undefined;
+				active = { handle, previous: retained ? previous : undefined };
+				this.active = active;
 				committed = undefined;
 				this.accepted = undefined;
 				if (retained && previous) {
 					noteFrame(messages.slice(0, retained.frameLength), previous.request.handle.lineageStartedAt);
-				} else noteFrame([]);
+				} else noteFrame([], undefined, lost ? (limit ?? "unproven") : undefined);
 				if (
 					!canUseHistory() ||
 					!dependencies.complete ||
@@ -448,7 +476,7 @@ export class ContinuousChatProviderHistory {
 					!candidate.nativeHistory ||
 					!offeredAliases ||
 					!aliasesCurrent(offeredAliases) ||
-					(!retained && this.eligibleTokens(candidate, candidate.context) === undefined)
+					(!retained && typeof this.measureHistory(candidate, candidate.context) !== "number")
 				)
 					return;
 				const scope = providerHistoryScope(candidate);
@@ -571,7 +599,7 @@ export class ContinuousChatProviderHistory {
 		endId: number,
 		continuation: ProviderHistoryContinuation,
 		handoffs: HistoryOffer["handoffs"],
-	): HistoryOffer | undefined {
+	): HistoryOffer | HistoryLimit | undefined {
 		const fresh = candidate.context;
 		const old = previous.request.envelope;
 		const start = candidate.requestOnly.start;
@@ -642,18 +670,24 @@ export class ContinuousChatProviderHistory {
 			markImageFreeProviderMessages(messages);
 		}
 		const context = { ...fresh, messages };
-		const tokens = this.eligibleTokens(candidate, context, certified);
-		return tokens === undefined
-			? undefined
-			: {
-					messages: context.messages,
-					requestOnly: previous.request.requestOnly,
-					frameLength,
-					skillHeaders: headers,
-					handoffs,
-					model: candidate.model,
-					tokens,
-				};
+		const tokens = this.measureHistory(candidate, context, certified);
+		if (typeof tokens !== "number") {
+			// A budget exit cannot explain a concurrent rewrite inside the running turn.
+			if (tokens && this.active?.previous === previous) {
+				const sent = this.accepted?.messages.slice(previous.request.messages.length);
+				if (!sent || !equalWireMessages(sent, tail.slice(0, sent.length))) return undefined;
+			}
+			return tokens;
+		}
+		return {
+			messages: context.messages,
+			requestOnly: previous.request.requestOnly,
+			frameLength,
+			skillHeaders: headers,
+			handoffs,
+			model: candidate.model,
+			tokens,
+		};
 	}
 
 	private copyMessages(messages: readonly Message[]): Message[] | undefined {
@@ -666,26 +700,23 @@ export class ContinuousChatProviderHistory {
 		return rows;
 	}
 
-	private eligibleTokens(
+	private measureHistory(
 		candidate: ProviderHistoryCandidate,
 		context: Context,
 		imageFree = false,
-	): number | undefined {
-		if (
-			!candidate.nativeHistory ||
-			candidate.accountKey === undefined ||
-			context.messages.length >= MAX_RETAINED_MESSAGES ||
-			(!imageFree && hasImages(context.messages))
-		)
-			return undefined;
+	): number | HistoryLimit | undefined {
+		if (!candidate.nativeHistory || candidate.accountKey === undefined) return undefined;
+		if (context.messages.length >= MAX_RETAINED_MESSAGES)
+			return { reason: "history_message_limit", measured: context.messages.length };
+		if (!imageFree && hasImages(context.messages)) return undefined;
 		const tokens = estimateProviderRequestTokens(context, candidate.model);
-		return this.tokensAllowed(candidate.model, tokens) ? tokens : undefined;
+		if (!Number.isFinite(tokens)) return undefined;
+		return this.tokenLimit(candidate.model, tokens) ?? tokens;
 	}
 
-	private tokensAllowed(model: Model<Api>, tokens: number): boolean {
-		return (
-			tokens <= MAX_HISTORY_INPUT_TOKENS &&
-			(this.source.allowsHistoryTokens?.(model, tokens) ?? tokens <= model.contextWindow / 3)
-		);
+	private tokenLimit(model: Model<Api>, tokens: number): HistoryLimit | undefined {
+		if (tokens > MAX_HISTORY_INPUT_TOKENS) return { reason: "history_token_limit", measured: tokens };
+		if (this.source.allowsHistoryTokens?.(model, tokens) ?? tokens <= model.contextWindow / 3) return undefined;
+		return { reason: "optional_history_budget", measured: tokens };
 	}
 }

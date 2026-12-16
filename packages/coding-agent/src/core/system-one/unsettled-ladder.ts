@@ -304,7 +304,8 @@ interface ToolResultEvidence {
 /**
  * The tool results in a transcript, each with the call that produced it, newest last, bounded from the
  * end. A result alone ("exitCode=0") says nothing about what ran; the call's arguments (the command,
- * the path) are what make it evidence for a claim.
+ * the path) are what make it evidence for a claim. A stop review needs whole receipts, including
+ * long Code Mode calls. Stop at the first gap so an older success cannot outlive a newer contradiction.
  */
 export function toolResultEvidence(
 	messages: readonly {
@@ -315,6 +316,7 @@ export function toolResultEvidence(
 		readonly isError?: unknown;
 	}[],
 	maxChars = 12_000,
+	mode: "preview" | "complete" = "preview",
 ): ToolResultEvidence {
 	const calls = new Map<string, unknown>();
 	for (const message of messages) {
@@ -327,7 +329,11 @@ export function toolResultEvidence(
 	let remaining = maxChars;
 	for (let index = messages.length - 1; index >= 0 && remaining > 0; index--) {
 		const message = messages[index]!;
-		if (message.role !== "toolResult" || !Array.isArray(message.content)) continue;
+		if (message.role !== "toolResult") continue;
+		if (!Array.isArray(message.content)) {
+			if (mode === "complete") break;
+			continue;
+		}
 		const text = message.content
 			.map((block: { type?: unknown; text?: unknown }) =>
 				block?.type === "text" && typeof block.text === "string" ? block.text : "",
@@ -336,8 +342,9 @@ export function toolResultEvidence(
 		const name = typeof message.toolName === "string" ? message.toolName : "tool";
 		const args = typeof message.toolCallId === "string" ? calls.get(message.toolCallId) : undefined;
 		const argText = args === undefined ? undefined : JSON.stringify(args);
-		const call = argText === undefined ? "" : ` ${argText.slice(0, 600)}`;
-		if (!text.trim() && !call) continue;
+		const argLimit = mode === "complete" ? remaining : 600;
+		const call = argText === undefined ? "" : ` ${argText.slice(0, argLimit)}`;
+		if (!text.trim() && !call && mode === "preview") continue;
 		const header = `[${name}${call}${message.isError === true ? " (error)" : ""}] `;
 		const receipt = `${header}${text.trim()}`;
 		if (results.length) remaining--; // separator before the newer result
@@ -345,9 +352,10 @@ export function toolResultEvidence(
 		const complete =
 			receipt.length <= remaining &&
 			argText !== undefined &&
-			argText.length <= 600 &&
+			argText.length <= argLimit &&
 			typeof message.isError === "boolean" &&
 			message.content.every((block) => block?.type === "text" && typeof block.text === "string");
+		if (!complete && mode === "complete") break;
 		results.push({
 			text: receipt.slice(-remaining),
 			complete,

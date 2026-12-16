@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model, ProviderResponseTicket, Usage } from "@caupulican/pi-ai";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../src/core/agent-session-contracts.ts";
 import type { SessionSemanticUsageDelivery } from "../src/core/cost/semantic-usage-delivery.ts";
 import {
@@ -16,6 +16,7 @@ import { validateContinuousChatSummaryModel } from "../src/core/memory/continuou
 import { ContinuousChatSpendMeter } from "../src/core/memory/continuous-chat-spend.ts";
 import { ContinuousChatStore } from "../src/core/memory/continuous-chat-store.ts";
 import type { TimerPort } from "../src/core/util/timer-port.ts";
+import { harnessLog } from "../src/kernel/harness-log.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
 
 const model = {
@@ -61,6 +62,7 @@ function setup(fs?: FaultableFs) {
 	let releasePaused: (() => void) | undefined;
 	const cancelled: string[] = [];
 	const tickets: ProviderResponseTicket[] = [];
+	const signals: (AbortSignal | undefined)[] = [];
 	const finish: Array<(result: IsolatedCompletionResult) => void> = [];
 	const reject: Array<(error: Error) => void> = [];
 	const unresolved: string[] = [];
@@ -166,6 +168,7 @@ function setup(fs?: FaultableFs) {
 					return Promise.resolve({ text: "", usage: missing, stopReason: "error" });
 				}
 				tickets.push(ticket);
+				signals.push(options.signal);
 				return new Promise<IsolatedCompletionResult>((resolve, fail) => {
 					finish.push(resolve);
 					reject.push(fail);
@@ -215,6 +218,7 @@ function setup(fs?: FaultableFs) {
 		unresolved,
 		retained,
 		cancelled,
+		signals,
 		ticketCount: () => tickets.length,
 		pauseNext: () => {
 			pauseNext = true;
@@ -262,11 +266,12 @@ function setup(fs?: FaultableFs) {
 	};
 }
 
-function openRuntime(h: ReturnType<typeof setup>, warn = vi.fn()) {
+function openRuntime(h: ReturnType<typeof setup>, warn = vi.fn(), closing?: AbortSignal) {
 	return ContinuousChatRuntime.open({
 		store: new ContinuousChatStore({ agentDir: h.directory, projectKey: "0123456789abcdef" }),
 		port: h.adapter,
 		timers: h.timers,
+		closing,
 		prefixHead: () => prefix,
 		warn,
 	});
@@ -487,13 +492,73 @@ describe("continuous chat response accounting circuit", () => {
 		}
 	});
 
+	it.each(["settle", "deadline", "reload"] as const)(
+		"closes summary admission and preserves physical accounting on %s",
+		async (mode) => {
+			const h = setup();
+			const closing = new AbortController();
+			const runtime = await openRuntime(h, vi.fn(), closing.signal);
+			const events = vi.fn();
+			runtime.subscribe(events);
+			let stopped: Promise<void> | undefined;
+			let settled = 0;
+			try {
+				await replaySession(runtime, ["A".repeat(4096), "B".repeat(4096)], "current");
+				runtime.start();
+				await vi.waitFor(() => expect(h.ticketCount()).toBe(1), { timeout: 5_000 });
+				if (mode !== "reload") closing.abort();
+				stopped = runtime.stop();
+				expect(h.signals[0]?.aborted).toBe(mode === "reload");
+				if (mode === "deadline") {
+					h.runNextTimer();
+					await vi.waitFor(() => expect(h.signals[0]?.aborted).toBe(true));
+				}
+				h.settle(settled++, measured);
+				await stopped;
+				expect(h.ticketCount()).toBe(1);
+				expect(h.retained).toHaveLength(1);
+				expect(h.unresolved).toEqual([]);
+				expect(h.pendingTimers()).toBe(0);
+				const node = { type: "node", level: 0, ordinal: 0 };
+				if (mode === "settle") expect(events).toHaveBeenCalledWith(node);
+				else expect(events).not.toHaveBeenCalledWith(node);
+			} finally {
+				stopped ??= runtime.stop();
+				while (settled < h.ticketCount()) h.settle(settled++, measured);
+				await stopped;
+			}
+		},
+	);
+
+	it("refuses a summary that is still waiting for physical admission when the session closes", async () => {
+		const h = setup();
+		const closing = new AbortController();
+		h.pauseNext();
+		const first = h.adapter.open(prefix, { level: 0, ordinal: 0 }, closing.signal).send({ task: "summarize" });
+		closing.abort();
+		h.releasePaused();
+		await expect(first).rejects.toThrow();
+		expect(h.ticketCount()).toBe(0);
+		expect(h.unresolved).toEqual([]);
+		expect(h.retained).toEqual([]);
+	});
+
 	it("holds a backlog, admits one half-open request, and only releases it after measured retention", async () => {
 		const h = setup();
+		const log = vi.spyOn(harnessLog, "warn").mockImplementation(() => {});
+		onTestFinished(() => log.mockRestore());
 		const first = h.start();
 		await expect(h.start()).rejects.toBeInstanceOf(ContinuousChatAccountingHold);
 		h.settle(0, missing);
 		await expect(first).rejects.toThrow("without reporting measured usage");
 		expect(h.unresolved).toHaveLength(1);
+		expect(log).toHaveBeenCalledWith("cost", "history summary usage is unknown", {
+			requestId: h.unresolved[0],
+			node: "node-0-0",
+			terminal: "stop",
+			closing: false,
+			cancelled: false,
+		});
 		expect(h.adapter.dispatchHold()).toBeDefined();
 		await expect(h.start()).rejects.toBeInstanceOf(ContinuousChatAccountingHold);
 		h.advance(120_000);

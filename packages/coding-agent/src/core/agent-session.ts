@@ -214,7 +214,7 @@ import type { ModelPoolPolicy } from "./model-router/owner-model-policy.ts";
 import type { LiveRoutePreview, RoutePreview } from "./model-router/route-preview.ts";
 import { isLocalOrManagedRouterModel } from "./model-router/tool-escalation.ts";
 import { type ForegroundRouteSnapshot, ModelRouterController } from "./model-router-controller.ts";
-import { ModelSelectionController } from "./model-selection-controller.ts";
+import { ModelSelectionController, type ModelSelectionOptions } from "./model-selection-controller.ts";
 import { ModelAdaptationStore, type ModelToolProbe } from "./models/adaptation-store.ts";
 import type { StoredFitnessReport } from "./models/fitness-store.ts";
 import type { PrismLlamaCppRuntime } from "./models/llamacpp-runtime.ts";
@@ -1026,7 +1026,7 @@ export class AgentSession {
 		this._skillVault = new SkillVaultController({
 			getSkills: () => skillsForSessionRole(this._resourceLoader.getActiveSkills()),
 			getFullSkills: () => skillsForSessionRole(this._resourceLoader.getSkills().skills),
-			refreshSkills: () => this._resourceLoader.refreshSkills?.(),
+			refreshSkills: (onBlocked) => this._resourceLoader.refreshSkills?.(onBlocked),
 			requestLiveRefresh: (apply) => this._cache.liveReload.deferWhileBusy("skills-vault", apply),
 			getSemanticEngine: () => this._semanticPlane.recordingSemanticEngine(),
 			getSemanticProvider: () => config.systemOne?.provider ?? this.settingsManager.getSystemOneSettings().provider,
@@ -3469,7 +3469,6 @@ export class AgentSession {
 		this._runtimeAdmission.close();
 		trackRequired(async () => this._compaction.cancelIdlePreparation());
 		trackRequired(async () => this._pendingQueue.close());
-		trackRequired(async () => this._providerAdmissionLedger.releaseAll());
 
 		safely(() => this._backgroundLanes.clearGoalAutoContinueTimer());
 		safely(() => this._usageReset.dispose());
@@ -3571,7 +3570,10 @@ export class AgentSession {
 					this._closingConsumerReleased = true;
 				},
 				shutdownMemory: () => this._memory.shutdown(),
-				disposeSemanticUsage: () => safely(() => this._semanticUsage.dispose()),
+				disposeSemanticUsage: () => {
+					safely(() => this._semanticUsage.dispose());
+					this._providerAdmissionLedger.releaseAll();
+				},
 				disposeAnalytics: () =>
 					this.sessionManager.settleBackgroundAppends().finally(() => this._analytics.dispose()),
 				holdWarning: (message) => this._foregroundLifecycle.hold(message),
@@ -4069,17 +4071,14 @@ export class AgentSession {
 		};
 	}
 
-	/**
-	 * An explicit model selection (`/model`, a model cycle, RPC, an extension): the selected model becomes
-	 * the conversation's talker, so the opening route never replaces it.
-	 */
-	async setModel(model: Model<Api>, options: { persistSettings?: boolean } = {}): Promise<void> {
+	/** An explicit selection pins the conversation's talker against opening-route changes. */
+	async setModel(model: Model<Api>, options: ModelSelectionOptions = {}): Promise<void> {
 		return this._setModel(model, options);
 	}
 
 	private async _setModel(
 		model: Model<Api>,
-		options: { persistSettings?: boolean },
+		options: ModelSelectionOptions,
 		assertCurrent?: () => void,
 	): Promise<void> {
 		const reader = assertCurrent ? undefined : await this._runtimeAdmission.admit("model", "model selection");
@@ -4096,7 +4095,7 @@ export class AgentSession {
 
 	private async _switchSessionModel(
 		model: Model<Api>,
-		options: { persistSettings?: boolean },
+		options: ModelSelectionOptions,
 		assertCurrent?: () => void,
 	): Promise<void> {
 		this._compaction.cancelIdlePreparation();

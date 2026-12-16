@@ -11,6 +11,10 @@ import { formatModelRef } from "../models/model-identity.ts";
 /** Maximum consecutive failed review rounds before the lead must reconsider its approach. */
 export const MAX_FAILED_REVIEW_ROUNDS = 3;
 
+// Code Mode discovery shows just the first sentence, capped at 140 characters.
+export const PEER_PLAN_GUIDANCE =
+	'For plans in one checkout, use peer review with stage "plan", the proposal in artifact and verbatim code and caller excerpts in evidence. Consult omits source and tool output. A question alone cannot ground a finding.';
+
 export const LEAD_REVIEW_RULE = `For non-trivial work, consult the project peer after orientation and before choosing an approach. Its separate reviewer session can use the same model. Revisit it when stuck, when evidence conflicts, when changing direction and before delivery. Ask it to flag similar bugs together. Check its advice and fix confirmed defects. Focus follow-ups on newly modified code, callers and regressions. Use current evidence for delivery review and resolve findings before another round. Stop and reconsider the underlying approach after ${MAX_FAILED_REVIEW_ROUNDS} failed rounds. If peer is unavailable, use read-only plan verification or delegate when allowed.`;
 
 const MAX_LISTED_DELTA_FILES = 24;

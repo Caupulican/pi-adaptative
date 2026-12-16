@@ -7,6 +7,7 @@
 
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { AsyncRetainedReleases, type ReleaseOutcome } from "../util/resource-release.ts";
@@ -57,6 +58,9 @@ export interface ContinuousChatTurnBoundary {
  * it keeps them waiting, so the burst of a conversation's turns is one pause.
  */
 export const CONTINUOUS_CHAT_FOREGROUND_QUIET_MS = 2_000;
+
+/** Leave a second of the session's five-second memory shutdown budget for cancellation and lease release. */
+export const CONTINUOUS_CHAT_CLOSE_GRACE_MS = 4_000;
 
 /** The earliest a hold's wake fires, so a hold that still reports itself at its own wake cannot spin dispatch. */
 const CONTINUOUS_CHAT_HOLD_MIN_WAKE_MS = 1_000;
@@ -386,6 +390,12 @@ export class ContinuousChatRuntime {
 		return this.foreground?.isForegroundBusy() === true || this.quietTimer !== undefined;
 	}
 
+	/** With admission closed, join any outstanding claim before taking the final set of jobs. */
+	private async joinWork(): Promise<void> {
+		await this.pumpTask;
+		await Promise.all(this.jobs.values());
+	}
+
 	/** Holds new dispatch until released and joins existing work without aborting its requests. */
 	async pauseAndDrain(signal?: AbortSignal): Promise<() => void> {
 		this.assertRunning();
@@ -403,8 +413,7 @@ export class ContinuousChatRuntime {
 			await new Promise<void>((resolve, reject) => {
 				const onAbort = () => reject(waiting.reason);
 				waiting.addEventListener("abort", onAbort, { once: true });
-				const drained = this.pumpTask.then(() => Promise.all([...this.jobs.values()]));
-				void drained.then(
+				void this.joinWork().then(
 					() => {
 						waiting.removeEventListener("abort", onAbort);
 						resolve();
@@ -426,13 +435,17 @@ export class ContinuousChatRuntime {
 	}
 
 	/**
-	 * Aborts in-flight compactions, releases their claimed work, refuses further appends and turns, then releases the
-	 * project lease. A lease already lost releases nothing.
+	 * Close admission first. On session exit let already paid work settle before aborting it. A reload or lost
+	 * lease still cancels immediately. Keep the lease while releasing claims and recording measured usage.
 	 */
 	async stop(): Promise<void> {
-		this.refuseWork();
-		await this.pumpTask;
-		await Promise.all([...this.jobs.values()]);
+		this.stopAccepting();
+		const drained = this.joinWork();
+		if (this.closing?.aborted && !this.abort.signal.aborted && this.jobs.size > 0) {
+			await runSettlesWithin(drained, CONTINUOUS_CHAT_CLOSE_GRACE_MS, this.timers);
+		}
+		this.abort.abort();
+		await drained;
 		// Last pass for claims that could not be recorded; one still unrecorded stays claimed for the next owner's recovery.
 		this.workReleases.close();
 		const unrecorded = await this.workReleases.retry({ report: false, lastChance: true });
@@ -471,8 +484,13 @@ export class ContinuousChatRuntime {
 		harnessLog.warn("memory", "project chat lost its lease; dispatch stopped");
 	}
 
-	/** Stops accepting work. `stopped` resolves at the first call; later calls change nothing. */
 	private refuseWork(reason?: unknown): void {
+		this.stopAccepting();
+		this.abort.abort(reason);
+	}
+
+	/** Stops accepting work. `stopped` resolves at the first call; later calls change nothing. */
+	private stopAccepting(): void {
 		this.stopping = true;
 		this.unfollowForeground?.();
 		this.unfollowForeground = undefined;
@@ -480,7 +498,6 @@ export class ContinuousChatRuntime {
 		this.quietTimer = undefined;
 		this.clearHoldAlarm();
 		this.resolveStopped();
-		this.abort.abort(reason);
 	}
 
 	private assertRunning(): void {

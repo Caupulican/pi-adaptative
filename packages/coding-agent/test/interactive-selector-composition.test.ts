@@ -11,7 +11,10 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { AskQuestionDialog } from "../src/core/tools/ask-question.ts";
 import { BotTeamSelectorComponent } from "../src/modes/interactive/components/bot-team-selector.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
-import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
+import {
+	ModelSelectorComponent,
+	type ModelSelectorModelSource,
+} from "../src/modes/interactive/components/model-selector.ts";
 import { ProfileResourceEditorComponent } from "../src/modes/interactive/components/profile-resource-editor.ts";
 import { ScopedModelsSelectorComponent } from "../src/modes/interactive/components/scoped-models-selector.ts";
 import { ModelSelectionSubmenu } from "../src/modes/interactive/components/settings-submenu-primitives.ts";
@@ -35,6 +38,7 @@ import {
 	type SessionFlowHost,
 	showModelsSelector,
 } from "../src/modes/interactive/session-flow-commands.ts";
+import { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
 
@@ -174,6 +178,19 @@ function useModelKeys(bindings = new KeybindingsManager()): void {
 	onTestFinished(() => setKeybindings(previous));
 }
 
+function pickerRegistry(models: Model<Api>[]): ModelSelectorModelSource {
+	return {
+		refreshForDiscovery: vi.fn(),
+		getError: () => undefined,
+		getAvailable: () => models,
+		find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
+		isUsingSubscription: () => false,
+		isUsingOAuth: () => false,
+		getProviderAuthStatus: () => ({ configured: true }),
+		getProviderDisplayName: (provider) => provider,
+	};
+}
+
 function modelPicker(models: Model<Api>[], favorites: Model<Api>[] = [], scoped: Model<Api>[] = []) {
 	useModelKeys();
 	const select = vi.fn();
@@ -182,16 +199,7 @@ function modelPicker(models: Model<Api>[], favorites: Model<Api>[] = [], scoped:
 		{ requestRender: rendered.resolve } as unknown as TUI,
 		models[0],
 		SettingsManager.inMemory({ modelFavorites: favorites.map(({ provider, id }) => ({ provider, modelId: id })) }),
-		{
-			refreshForDiscovery: vi.fn(),
-			getError: () => undefined,
-			getAvailable: () => models,
-			find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
-			isUsingSubscription: () => false,
-			isUsingOAuth: () => false,
-			getProviderAuthStatus: () => ({ configured: true }),
-			getProviderDisplayName: (provider) => provider,
-		},
+		pickerRegistry(models),
 		scoped.map((model) => ({ model })),
 		select,
 		vi.fn(),
@@ -252,11 +260,116 @@ it.each(["new", "updated", "retired", "restricted", "switched"])(
 			state === "updated" ? previous.id : "command-code/example/flash",
 		);
 		expect(host.showError).not.toHaveBeenCalled();
-		if (state === "new" || state === "updated") expect(setModel).toHaveBeenCalledExactlyOnceWith(current);
+		if (state === "new" || state === "updated")
+			expect(setModel).toHaveBeenCalledExactlyOnceWith(current, { isCurrent: expect.any(Function) });
 		else expect(setModel).not.toHaveBeenCalled();
 		expect(host.showSelector).toHaveBeenCalledTimes(state === "retired" || state === "restricted" ? 1 : 0);
 	},
 );
+
+it.each(["match", "miss", "failure", "overlay", "scope"])(
+	"discards superseded model discovery in the same session (%s)",
+	async (result) => {
+		const first = pickerModel("example/flash", "command-code");
+		const second = pickerModel("second");
+		const pending = Promise.withResolvers<void>();
+		let generation = 0;
+		const setModel = vi.fn();
+		const host = {
+			session: { modelScope: new SessionModelScope({}), scopedModels: [], setModel },
+			getModelCandidates: async () => [second],
+			modelRegistry: {
+				refreshForDiscovery: () => pending.promise,
+				getAvailable: () => (result === "miss" ? [] : [first]),
+			},
+			captureSelectionContext: () => {
+				const atStart = generation;
+				return () => atStart === generation;
+			},
+			showSelector: vi.fn(),
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+			extensionRunner: { emit: vi.fn() },
+			footer: { invalidate: vi.fn() },
+			updateEditorBorderColor: vi.fn(),
+			maybeWarnAboutAnthropicSubscriptionAuth: vi.fn(),
+			checkDaxnutsEasterEgg: vi.fn(),
+		};
+		const flow = host as unknown as SessionFlowHost;
+		const earlier =
+			result === "scope" ? showModelsSelector(flow) : handleModelCommand(flow, "command-code/example/flash");
+		if (result === "overlay") generation++;
+		else await handleModelCommand(flow, "ollama/second");
+		if (result === "failure") pending.reject(new Error("obsolete reply"));
+		else pending.resolve();
+		await earlier;
+		expect(host.showSelector).not.toHaveBeenCalled();
+		expect(host.showError).not.toHaveBeenCalled();
+		if (result === "overlay") expect(setModel).not.toHaveBeenCalled();
+		else expect(setModel).toHaveBeenCalledExactlyOnceWith(second, { isCurrent: expect.any(Function) });
+	},
+);
+
+it("reports a superseded scope lookup to Router Setup before a selector has mounted", async () => {
+	const pending = Promise.withResolvers<void>();
+	let active = true;
+	const showSelector = vi.fn();
+	const commands = new SlashCommandController({
+		showSelector,
+		sessionFlowHost: () => ({
+			session: editorSession(new SessionModelScope({})),
+			captureSelectionContext: () => () => active,
+			modelRegistry: { refreshForDiscovery: () => pending.promise },
+		}),
+	} as unknown as ConstructorParameters<typeof SlashCommandController>[0]);
+	const result = commands.showModelsSelector();
+	active = false;
+	pending.resolve();
+	await expect(result).resolves.toBe("superseded");
+	expect(showSelector).not.toHaveBeenCalled();
+});
+
+it("only commits the last choice from a mounted model picker", async () => {
+	useModelKeys();
+	const model = pickerModel("one");
+	const rendered = Promise.withResolvers<void>();
+	const first = Promise.withResolvers<void>();
+	const last = Promise.withResolvers<void>();
+	const setModel = vi
+		.fn<(_model: Model<Api>, options: { isCurrent(): boolean }) => Promise<void>>()
+		.mockReturnValueOnce(first.promise)
+		.mockReturnValueOnce(last.promise);
+	const done = vi.fn();
+	let mounted!: ReturnType<Parameters<SessionFlowHost["showSelector"]>[0]>;
+	const host = {
+		session: { model, scopedModels: [], setModel },
+		modelRegistry: pickerRegistry([model]),
+		settingsManager: SettingsManager.inMemory(),
+		ui: { requestRender: rendered.resolve },
+		extensionRunner: { emit: vi.fn() },
+		showSelector: ((create) => {
+			mounted = create(done);
+		}) satisfies SessionFlowHost["showSelector"],
+		showStatus: vi.fn(),
+		showError: vi.fn(),
+		footer: { invalidate: vi.fn() },
+		updateEditorBorderColor: vi.fn(),
+		maybeWarnAboutAnthropicSubscriptionAuth: vi.fn(),
+		checkDaxnutsEasterEgg: vi.fn(),
+	};
+	await handleModelCommand(host as unknown as SessionFlowHost);
+	await rendered.promise;
+	mounted.focus.handleInput?.("\r");
+	mounted.focus.handleInput?.("\x13");
+	expect(setModel.mock.calls.map(([, { isCurrent }]) => isCurrent())).toEqual([false, true]);
+	last.resolve();
+	await last.promise;
+	first.reject(new Error("superseded"));
+	await Promise.resolve();
+	expect(done).toHaveBeenCalledOnce();
+	expect(host.showError).not.toHaveBeenCalled();
+	expect(host.showStatus).toHaveBeenCalledExactlyOnceWith(interfaceText().sessions.model.defaultChosen(model.id));
+});
 
 it("uses the live search when the model catalog finishes loading", async () => {
 	const { picker, models, select, rendered } = modelPicker([pickerModel("axe"), pickerModel("azure")]);
@@ -400,6 +513,38 @@ function editorSession(scope: SessionModelScope) {
 		},
 	};
 }
+
+it.each(["close", "superseded"])("settles a pending scope edit on %s", async (action) => {
+	useModelKeys();
+	const scope = new SessionModelScope({});
+	const session = editorSession(scope);
+	let generation = 0;
+	let mounted!: ReturnType<Parameters<SessionFlowHost["showSelector"]>[0]>;
+	const host = {
+		session,
+		settingsManager: { getEnabledModels: () => undefined },
+		modelRegistry: { refreshForDiscovery: vi.fn(), getAvailable: () => [pickerModel("one"), pickerModel("two")] },
+		captureSelectionContext: () => {
+			const captured = generation;
+			return () => generation === captured;
+		},
+		updateAvailableProviderCount: vi.fn(),
+		ui: { requestRender: vi.fn() },
+		showSelector: ((create) => {
+			mounted = create(() => {
+				generation++;
+			});
+			generation++;
+		}) satisfies SessionFlowHost["showSelector"],
+	};
+	await showModelsSelector(host as unknown as SessionFlowHost);
+	mounted.focus.handleInput?.("\r");
+	if (action === "close") mounted.focus.handleInput?.("\x1b");
+	else mounted.onSuperseded?.();
+	await Promise.resolve();
+	expect(session.modelScope.apply).toHaveBeenCalledTimes(action === "close" ? 1 : 0);
+	expect(scope.cycling?.map(({ model }) => model.id)).toEqual(action === "close" ? ["one"] : undefined);
+});
 
 it.each(["keep", "clear", "switch"])(
 	"commits only the current session's latest model subset after %s",

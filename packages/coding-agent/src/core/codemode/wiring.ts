@@ -1,5 +1,6 @@
 /** Composes Code Mode tool surfaces, nested admission, and the operator-facing discovery contract. */
 import type { AgentTool } from "../../kernel/types.ts";
+import { PEER_PLAN_GUIDANCE } from "../delegation/review-loop.ts";
 import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
 import {
 	type CodeModeExecuteToolOptions,
@@ -81,7 +82,7 @@ export function codeModePrompt(
 			? 'await tools.peer({action:"consult"})'
 			: 'peer({action:"consult"})';
 		sections.push(
-			`Advisor/peer configured: ${advisor?.model ?? "Agent chooses"}${advisor?.thinkingLevel ? ` [${advisor.thinkingLevel}]` : ""}. Use ${call} for critique. Add question if useful. Pi shares a redacted excerpt of active work with the project reviewer. New calls incur usage. Use review with explicit evidence for delivery.`,
+			`Advisor/peer configured: ${advisor?.model ?? "Agent chooses"}${advisor?.thinkingLevel ? ` [${advisor.thinkingLevel}]` : ""}. Use ${call} for general advice on a redacted excerpt of active work. ${PEER_PLAN_GUIDANCE} Use review with explicit evidence for delivery. New calls incur usage.`,
 		);
 	}
 	return sections.join("\n");

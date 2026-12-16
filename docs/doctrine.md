@@ -123,7 +123,10 @@ review needs a distinct model and a higher effort. A saved session reuses the re
 history within the same checkout, host home and provider binding. A root consultation uses only
 bounded, redacted material from the active request, stays on the lead provider, API and endpoint
 and yields advisory plan feedback. Its receipt follows the selected branch, request and observations.
-Consulting cannot certify delivery or settle earlier findings. The lead's resolution flag follows
+Consulting cannot certify delivery or settle earlier findings. A plan review that needs source
+must include the proposal, verbatim code and caller excerpts as evidence. Discovery and the
+start of a shortened insufficient-evidence response explain how to provide them.
+The lead's resolution flag follows
 the receiving lane's outstanding delivery findings, including on replay. Only the current snapshot can
 ground a finding. The requesting branch owns the paid report until disposition, independently
 of reviewer history rotation. Declared changes in multiple checkouts need separate reviews,
@@ -132,8 +135,12 @@ An open delivery finding stays with its checkout across edits and objectives. A 
 cannot clear it. The lead uses the report's public `reviewId` to recover a saved result or
 record an explicit decision, which remains distinct from receipt-based validation. An ordinary
 request can spend one existing continuation on its pending reports. If they remain open, the
-request stays unverified. A different request cannot inherit that continuation.
-Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/peer-consultation.test.ts; packages/coding-agent/test/peer-session-store.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts
+request stays unverified. A different request cannot inherit that continuation. An ordinary
+stop review takes the newest contiguous set of complete call and result pairs that fit the
+evidence budget. A long call may fit even when a short preview would truncate it. The first
+gap ends the evidence window so a newer contradiction cannot be skipped. Citations must
+match the result itself, and acknowledging a finding supplies no proof that it was fixed.
+Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/peer-consultation.test.ts; packages/coding-agent/test/peer-session-store.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts; packages/coding-agent/test/unsettled-ladder-budget.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
 before publishing the migration marker. After validation, persist the listing cutoff and any
@@ -145,7 +152,11 @@ skill has a stable record identity and rides in the turn body. A fresh frame can
 exact unchanged journal record after the turn opens without adding another journal row. Replay
 uses an immutable snapshot tied to the original record's revision. An accepted
 extension carries its prior headers forward and appends only changes or clears. An unexplained
-disappearance or authority change requires a fresh frame. A tail-only parent-input wake can
+disappearance or authority change requires a fresh frame. Optional history can leave an
+active turn at a measured token or message limit. Record the limit and size on acceptance.
+Only a preserved active tail and a change inside that lane's rebuilt frame can explain the
+resulting cache break. Rejected and superseded requests earn no such authorization.
+A tail-only parent-input wake can
 extend an accepted frame. An empty error or abort can retain it only with the same provider and
 terminal identity and either its exact durable terminal or the accepted input endpoint.
 A prior request-only suffix, a partial reply, or a tool call disqualifies empty-failure recovery. Goal triggers and tool-failure directives preserve frozen rows.
@@ -356,8 +367,12 @@ Enforced by: packages/coding-agent/src/core/compaction/compaction-route-memory.t
 continues. Current conversation activity, new imports, turn preparation, summary retries and
 required projection rebuilds can activate the budgeted queue. Replaying already stored messages
 from an unrelated prior conversation leaves it idle. Unresolved charges keep their accounting holds.
+At session close, keep already admitted history requests counted while they settle for up
+to four seconds within the memory shutdown budget. Start no new summary or correction.
+Reload and lease loss still cancel immediately. Missing usage stays unknown until an exact
+receipt arrives. A later attempt at the same node cannot settle a different request.
 Exercise both startup and recovery through the history store, scheduler and accounting adapter.
-Enforced by: packages/coding-agent/src/core/memory/continuous-chat-runtime.ts, packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts
+Enforced by: packages/coding-agent/src/core/memory/continuous-chat-runtime.ts, packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts, packages/coding-agent/test/session-shutdown.test.ts
 
 ## Tool surfaces
 
@@ -963,7 +978,9 @@ records the new checkpoint and releases superseded summaries in one lease-checke
 Keep each attempt's latest progress and latest cumulative usage, active resume references and
 every artifact or evidence checkpoint. Replay of older events preserves their original dependency
 lists. Reserve space for active workers and refuse additional work when pinned records fill it.
-A failed progress write cannot be a prerequisite for reporting failure. Keep observed changes,
+A failed progress write cannot be a prerequisite for reporting failure. Even at the legacy
+limit, a sibling can rotate its own progress after the failure settles. Replay must retain each
+terminal notification and usage receipt exactly once. Keep observed changes,
 uncertainty and late usage receipts. A stale lease cannot cancel another execution.
 Recheck the source tree's attempt budget when starting work that was admitted earlier.
 Enforced by: packages/coding-agent/test/worker-checkpoint-retention.test.ts, packages/coding-agent/test/worker-failure-settlement.test.ts, packages/coding-agent/test/worker-tree-attempt-admission.test.ts
@@ -1707,12 +1724,11 @@ root-relative names did the same, `ls` output minted 759 legend lines nothing me
 Python `f = p/name` was refused as an invented alias.
 Enforced by: packages/coding-agent/src/core/context/path-alias-tool-wrap.ts (assertNoUnmintedAliases refuses unminted alias ids before execution; minting rules are prose only)
 
-**A skill on disk is loadable in the session that wrote it.** A `skill` load, read or search that
-misses re-scans the skill roots once before refusing, the refusal says the roots were re-scanned,
-and search names the skills the loader could not index. Why: measured live, a skill written by
-`skillify` mid-session was refused twice, 45 minutes apart, while its SKILL.md existed the whole
-time.
-Enforced by: prose only
+**An eligible skill on disk is loadable in the session that wrote it.** A missing skill
+triggers one new scan per lookup batch. If a user link resolves into a project whose instructions
+are disabled, skip its metadata and explain the restriction only for a requested, profile-allowed
+alias. Withhold the target path. Workers and excluded profiles gain no visibility.
+Enforced by: packages/coding-agent/test/bundled-skill-refresh.test.ts; packages/coding-agent/test/resource-loader-symlink-skills.test.ts
 
 **Credentials remain local execution data.** The host may read and use authorized credentials;
 model-facing text contains redacted values rather than credentials. The credential boundary gathers
@@ -1797,7 +1813,12 @@ project settings or account header goes to discovery. Offline mode never request
 The generator and registry share admission and pricing rules. An invalid response or failed save
 keeps the last usable snapshot or bundled rows. Apply local overrides and provider scopes after
 projection. An explicit Command Code ID must resolve within that provider, never by copying a
-sibling model's limits or falling back to a different service.
+sibling model's limits or falling back to a different service. Preview an explicit key's
+catalog before selection and validate the exact identity and provider scope again before
+binding. Listing models never binds a key. A newer model command or overlay supersedes
+pending discovery. At commit, resolve scoped registry models by current identity, preserving
+caller-owned definitions and explicit effort choices. A retired ID cannot become an alias
+or default through cycling. A normal editor close commits the latest outstanding scope edit.
 Enforced by: packages/ai/test/command-code-catalog.test.ts; packages/coding-agent/test/command-code-catalog.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts
 
 **Sign-in state describes the active credential and its local lifetime.** A runtime override wins

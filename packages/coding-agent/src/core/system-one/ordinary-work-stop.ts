@@ -27,7 +27,7 @@ export function ordinaryStopState(evidence: OrdinaryWorkStopEvidence, redact: (t
 		return undefined;
 	let receipts = "";
 	let cursor = 0;
-	const receiptCalls: { callId: string; call: string; resultStart: number; resultEnd: number }[] = [];
+	const receiptCalls: NonNullable<OrdinaryWorkStopEvidence["receiptSources"]>[number][] = [];
 	const callIds = new Set<string>();
 	for (const source of evidence.receiptSources ?? []) {
 		if (
@@ -56,7 +56,12 @@ export function ordinaryStopState(evidence: OrdinaryWorkStopEvidence, redact: (t
 			result.trim() &&
 			!/\[REDACTED(?:_SECRET)?\]/.test(call + result)
 		)
-			receiptCalls.push({ callId: source.callId, call, resultStart, resultEnd: receipts.length });
+			receiptCalls.push({
+				callId: source.callId,
+				receiptStart: resultStart - call.length,
+				resultStart,
+				resultEnd: receipts.length,
+			});
 		cursor = source.resultEnd;
 	}
 	receipts += redact(evidence.receipts.slice(cursor));
@@ -135,7 +140,13 @@ function hasOrdinaryResultCitation(
 	const { callId, quote } = citation;
 	const trimmed = quote.trim();
 	if (!trimmed || quote.length > ORDINARY_WORK_EVIDENCE_CHARS) return false;
-	if (state.receiptCalls.some((entry) => trimmed === entry.callId || trimmed === entry.call.trim())) return false;
+	if (
+		state.receiptCalls.some(
+			(entry) =>
+				trimmed === entry.callId || trimmed === state.receipts.slice(entry.receiptStart, entry.resultStart).trim(),
+		)
+	)
+		return false;
 	const source = state.receiptCalls.find((entry) => entry.callId === callId);
 	if (!source) return false;
 	const result = state.receipts.slice(source.resultStart, source.resultEnd);

@@ -2,6 +2,11 @@ import { rmSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { readHistoricalWorkerAccountingState } from "../src/core/cost/worker-accounting-state.ts";
+import {
+	failedWorkerClaim,
+	settleFailedWorkerClaim,
+	workerFailureReason,
+} from "../src/core/delegation/worker-failure-settlement.ts";
 import { EMPTY_ATTEMPT_USAGE, projectAttemptUsage } from "../src/core/orchestration/attempt-usage.ts";
 import {
 	assertWorkerCheckpointRoom,
@@ -268,6 +273,73 @@ it("reserves the last ordinary slot for live work and refuses excess pinned evid
 			expect(reopened.cancelFailedExecution(handle, "worker_delegation_error", "Interrupted")?.status).toBe(
 				"canceled",
 			);
+		} finally {
+			reopened.closeSession();
+		}
+	});
+});
+
+it("settles a real capacity refusal while another worker keeps rotating a full legacy store", () => {
+	withWorker(({ directory, lifecycle, store, handle }) => {
+		const other = startWorker(lifecycle, "another", 2);
+		const full = legacySnapshot(lifecycle.getTaskRuntimeSnapshot(), true);
+		// Only two old summaries can be replaced, one slot for each live attempt.
+		for (const id of full.attempts[handle.attemptId]!.checkpointIds.slice(-2)) full.checkpoints[id]!.artifactIds = [];
+		expect(store.compactIfNeeded(full.lastOrdinal, carriedPlansFold(full), undefined, true)).toBe(true);
+		const reopened = openWorkerLifecycle(directory);
+		try {
+			const prior = projectAttemptUsage(full.attempts[handle.attemptId]!, full.checkpoints)!;
+			const accounting = reopened.beginUsageAccounting(handle, prior);
+			const usage = { ...prior, toolCalls: prior.toolCalls + 1, inputTokens: 5, totalTokens: 5 };
+			const saved = reopened.checkpoint(handle, { summary: "Recovered progress", usage });
+			const first = reopened.checkpoint(other, { summary: "Sibling progress" });
+			const before = reopened.getTaskRuntimeSnapshot();
+			expect(Object.keys(before.checkpoints)).toHaveLength(MAX_ORCHESTRATION_CHECKPOINTS);
+			let refusal: unknown;
+			try {
+				reopened.checkpoint(handle, { summary: "Another pinned item", evidenceIds: ["overflow"] });
+			} catch (error) {
+				refusal = error;
+			}
+			expect(refusal).toBeInstanceOf(WorkerCheckpointCapacityError);
+			expect(reopened.getTaskRuntimeSnapshot()).toBe(before);
+			const ledger = { getUsage: () => usage };
+			const warn = vi.fn();
+			settleFailedWorkerClaim(
+				reopened,
+				{ ledger, flushUsage: () => accounting.record(usage, undefined, { final: true }) },
+				{
+					handle,
+					cwd: directory,
+					reasonCode: workerFailureReason(refusal, ledger.getUsage),
+					claim: failedWorkerClaim(handle.taskId, handle.attemptId, refusal, [], []),
+					warn,
+				},
+			);
+			expect(warn).not.toHaveBeenCalled();
+			const latest = reopened.checkpoint(other, {
+				summary: "Still running",
+				usage: { ...EMPTY_ATTEMPT_USAGE, toolCalls: 2 },
+			});
+			const recovered = new DurableTaskRuntime({ store, now: () => Date.parse(now) }).getSnapshot();
+			expect(recovered.attempts[handle.attemptId]?.result).toMatchObject({
+				status: "failed",
+				reasonCode: "worker_checkpoint_capacity_exhausted",
+				usage: { toolCalls: usage.toolCalls },
+			});
+			expect(recovered.checkpoints[saved.checkpointId]).toEqual(saved);
+			expect(recovered.checkpoints[first.checkpointId]).toBeUndefined();
+			expect(recovered.attempts[other.attemptId]).toMatchObject({
+				status: "running",
+				checkpointIds: [latest.checkpointId],
+			});
+			expect(Object.keys(recovered.checkpoints)).toHaveLength(MAX_ORCHESTRATION_CHECKPOINTS);
+			expect(Object.keys(recovered.notifications)).toHaveLength(1);
+			const history = readHistoricalWorkerAccountingState(store);
+			const failed = history.attempts.get(handle.attemptId)!;
+			expect(failed.usage).toMatchObject(usage);
+			expect(failed.usageReceipts.size).toBe(1);
+			expect(history.attempts.get(other.attemptId)?.usage?.toolCalls).toBe(2);
 		} finally {
 			reopened.closeSession();
 		}

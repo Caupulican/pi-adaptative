@@ -24,6 +24,18 @@ describe("settlement with oversized evidence", () => {
 	const quote = "tests passed";
 	const consult = async () => ({ kind: "fact" as const, fact: quote, model: "consult" });
 
+	it("only offers the uninterrupted suffix of whole receipts to a stop review", () => {
+		const older = callAndResult("a", "run checks", quote);
+		const failed = callAndResult("b", "run checks", "failed");
+		const latest = callAndResult("c", "check status", "checking");
+		const messages = [...older, ...failed, ...latest];
+		const expected = toolResultEvidence(latest);
+		expect(toolResultEvidence(messages, expected.text.length, "complete")).toEqual(expected);
+		expect(toolResultEvidence(messages, expected.text.length - 1, "complete").results).toEqual([]);
+		const gap = [...older, ...failed.slice(1), ...latest];
+		expect(toolResultEvidence(gap, 12_000, "complete")).toEqual(expected);
+	});
+
 	it("keeps the producing command when asking the judge about a selected quote", async () => {
 		const evidence = toolResultEvidence(callAndResult("a", "echo 'tests passed'", quote));
 		const evaluate = vi

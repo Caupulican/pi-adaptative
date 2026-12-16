@@ -71,6 +71,12 @@ export interface ModelSelectionControllerDeps {
 	getLocalRuntime(modelBaseUrl: string): OllamaRuntime;
 }
 
+export interface ModelSelectionOptions {
+	persistSettings?: boolean;
+	/** A pending interactive choice may be superseded before its queued mutation starts. */
+	isCurrent?: () => boolean;
+}
+
 export class ModelSelectionController {
 	private readonly deps: ModelSelectionControllerDeps;
 
@@ -98,25 +104,27 @@ export class ModelSelectionController {
 	 * Validates that auth is configured, saves to session and settings.
 	 * @throws Error if no auth is configured for the model
 	 */
-	async setModel(
-		model: Model<Api>,
-		options: { persistSettings?: boolean } = {},
-		assertCurrent?: () => void,
-	): Promise<void> {
+	async setModel(model: Model<Api>, options: ModelSelectionOptions = {}, assertCurrent?: () => void): Promise<void> {
 		await this._selectModel("set", () => ({ model }), assertCurrent, options);
 	}
 
 	/** Choose against the model at commit time, then notify observers outside the mutation queue. */
 	private async _selectModel(
 		source: "set" | "cycle",
-		choose: (current: Model<Api> | undefined) => ScopedModel,
+		choose: (current: Model<Api> | undefined) => ScopedModel | undefined,
 		assertCurrent?: () => void,
-		options: { persistSettings?: boolean } = {},
-	): Promise<Model<Api>> {
-		const { previousModel, model } = await this.deps.getSessionManager().queueMutation(() => {
+		options: ModelSelectionOptions = {},
+	): Promise<Model<Api> | undefined> {
+		const selection = await this.deps.getSessionManager().queueMutation(() => {
 			assertCurrent?.();
+			if (options.isCurrent?.() === false) throw new Error("Model selection was superseded");
 			const previousModel = this.deps.getModel();
-			const { model, thinkingLevel: explicitLevel } = choose(previousModel);
+			const chosen = choose(previousModel);
+			if (!chosen) return undefined;
+			const { thinkingLevel: explicitLevel } = chosen;
+			const model =
+				source === "set" ? this.deps.getModelRegistry().resolveSelectionModel(chosen.model) : chosen.model;
+			if (!model) throw new Error(`Model ${formatModelRef(chosen.model)} is no longer available`);
 			if (this.deps.modelAccess?.().pinned && previousModel && !modelsAreEqual(previousModel, model)) {
 				throw new Error(
 					interfaceText().sessions.model.pinned(formatModelRef(previousModel), formatModelRef(model)),
@@ -136,6 +144,8 @@ export class ModelSelectionController {
 			return { previousModel, model };
 		});
 
+		if (!selection) return undefined;
+		const { previousModel, model } = selection;
 		await this._emitModelSelect(model, previousModel, source);
 		this.deps.checkContextWindowUsageWarning();
 		await this._warnIfManualModelChoiceIsRisky(model);
@@ -227,15 +237,19 @@ export class ModelSelectionController {
 		direction: "forward" | "backward" = "forward",
 		assertCurrent?: () => void,
 	): Promise<ModelCycleResult | undefined> {
-		const scoped = this.deps.getScopedModels();
-		const registry = this.deps.getModelRegistry();
-		const choices = scoped?.filter(({ model }) => registry.hasConfiguredAuth(model));
-		const models = choices ? choices.map((entry) => entry.model) : await registry.getAvailable();
-		if (models.length <= 1) return undefined;
-
+		let isScoped = false;
 		const model = await this._selectModel(
 			"cycle",
 			(current) => {
+				const scoped = this.deps.getScopedModels();
+				const registry = this.deps.getModelRegistry();
+				const choices = scoped?.flatMap((entry) => {
+					const model = registry.resolveSelectionModel(entry.model);
+					return model && registry.hasConfiguredAuth(model) ? [{ ...entry, model }] : [];
+				});
+				isScoped = choices !== undefined;
+				const models = choices ? choices.map((entry) => entry.model) : registry.getAvailable();
+				if (models.length <= 1) return undefined;
 				const index = Math.max(
 					0,
 					models.findIndex((candidate) => modelsAreEqual(candidate, current)),
@@ -246,7 +260,7 @@ export class ModelSelectionController {
 			},
 			assertCurrent,
 		);
-		return { model, thinkingLevel: this.deps.getThinkingLevel(), isScoped: choices !== undefined };
+		return model ? { model, thinkingLevel: this.deps.getThinkingLevel(), isScoped } : undefined;
 	}
 
 	/**

@@ -207,25 +207,25 @@ export class SlashCommandController {
 	 * hands its component.
 	 */
 	async showModelsSelector(): Promise<"closed" | "superseded"> {
-		let settle: (outcome: "closed" | "superseded") => void = () => {};
-		const left = new Promise<"closed" | "superseded">((resolve) => {
-			settle = resolve;
-		});
-		let mounted = false;
+		const left = Promise.withResolvers<"closed" | "superseded">();
 		const host = this.host.sessionFlowHost();
 		host.showSelector = (create) => {
-			mounted = true;
 			this.host.showSelector((done) => {
 				const selector = create(() => {
 					done();
-					settle("closed");
+					left.resolve("closed");
 				});
-				return { ...selector, onSuperseded: () => settle("superseded") };
+				return {
+					...selector,
+					onSuperseded: () => {
+						left.resolve("superseded");
+						selector.onSuperseded?.();
+					},
+				};
 			});
 		};
-		await sessionFlows.showModelsSelector(host);
-		// Nothing was mounted (no models to edit): there is no editor to wait for.
-		return mounted ? await left : "closed";
+		const result = await sessionFlows.showModelsSelector(host);
+		return result === "mounted" ? left.promise : result === "empty" ? "closed" : result;
 	}
 
 	handleCloneCommand(newSessionName?: string): Promise<void> {

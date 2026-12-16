@@ -1,6 +1,7 @@
 import type { OAuthProviderInterface } from "@caupulican/pi-ai/oauth";
 import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@caupulican/pi-ai/types";
 import type { AuthStatus, AuthStorage, OAuthCredential } from "./auth-storage.ts";
+import type { ModelResolverModelSource } from "./model-resolver.ts";
 import type { ModelOverride, ProviderRequestConfig } from "./models-config-schema.ts";
 import type { RequestAuth } from "./request-auth.ts";
 
@@ -62,7 +63,9 @@ export interface ModelRegistryContract {
 	readonly authStorage: AuthStorage;
 	refresh(): void;
 	refreshForDiscovery(): Promise<void>;
+	runtimeKeyModelSource(provider: string): ModelResolverModelSource & { getError(): string | undefined };
 	resolveRuntimeKeyModel(model: Model<Api>): Model<Api>;
+	resolveSelectionModel(model: Model<Api>): Model<Api> | undefined;
 	subscribeRefresh?(listener: () => void): () => void;
 	getError(): string | undefined;
 	getAll(): Model<Api>[];

@@ -267,20 +267,28 @@ async function createSessionManager(
 	return createSession(cwd, sessionDir, { id: parsed.sessionId });
 }
 
-function selectsCommandCode(parsed: Pick<Args, "provider" | "model">): boolean {
-	return parsed.provider
-		? parsed.provider.toLowerCase() === "command-code"
-		: isCommandCodeReference(parsed.model ?? "");
+type CliModelTarget = Pick<Args, "provider" | "model" | "models" | "apiKey" | "listModels" | "help">;
+
+function selectsCommandCode(parsed: CliModelTarget): boolean {
+	if (parsed.provider) return parsed.provider.toLowerCase() === "command-code";
+	if (parsed.model) return isCommandCodeReference(parsed.model);
+	if (parsed.models?.length) return parsed.models.every(isCommandCodeReference);
+	return typeof parsed.listModels === "string" && parsed.listModels.toLowerCase() === "command-code";
+}
+
+/** @internal Preview only an unambiguous key target. Binding still requires a valid final selection. */
+export function cliModelSource(parsed: CliModelTarget, registry: ModelRegistry) {
+	return parsed.apiKey && selectsCommandCode(parsed) ? registry.runtimeKeyModelSource("command-code") : registry;
 }
 
 /** @internal Validate the selected identity before binding a CLI override to its final provider. */
 export function bindCliRuntimeKey(
-	parsed: Pick<Args, "provider" | "model" | "apiKey">,
+	parsed: CliModelTarget,
 	registry: ModelRegistry,
 	model: CreateAgentSessionOptions["model"],
 	diagnostics: AgentSessionRuntimeDiagnostic[],
 ): CreateAgentSessionOptions["model"] {
-	if (!parsed.apiKey) return model;
+	if (!parsed.apiKey || parsed.help || parsed.listModels !== undefined) return model;
 	if (!model) {
 		diagnostics.push({
 			type: "error",
@@ -301,7 +309,7 @@ export function bindCliRuntimeKey(
 
 /** @internal Public discovery precedes both CLI registries, not ordinary session startup. */
 export async function refreshCliCommandCodeCatalog(
-	parsed: Pick<Args, "listModels" | "provider" | "model" | "models" | "apiKey">,
+	parsed: CliModelTarget,
 	agentDir: string,
 	authStorage: AuthStorage,
 ): Promise<void> {
@@ -647,7 +655,7 @@ export async function main(args: string[], options?: MainOptions) {
 			settingsManager: startupSettingsManager,
 			agentDir,
 		});
-		await runListModels(modelRegistry, parsed.listModels!);
+		await runListModels(cliModelSource(parsed, modelRegistry), parsed.listModels!);
 		return;
 	}
 	const [
@@ -744,10 +752,11 @@ export async function main(args: string[], options?: MainOptions) {
 				})),
 			];
 
+			const modelSource = cliModelSource(parsed, modelRegistry);
 			const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
 			const scope =
 				modelPatterns !== undefined
-					? await resolveModelScopeWithDiagnostics(modelPatterns, modelRegistry)
+					? await resolveModelScopeWithDiagnostics(modelPatterns, modelSource)
 					: undefined;
 			for (const { message } of scope?.diagnostics ?? []) diagnostics.push({ type: "warning", message });
 			return prepareAgentSessionRuntime({
@@ -756,7 +765,7 @@ export async function main(args: string[], options?: MainOptions) {
 						parsed,
 						scope,
 						freshManager.readSessionContext(({ messages }) => messages.length > 0),
-						modelRegistry,
+						modelSource,
 						settingsManager,
 						cwd,
 					);
@@ -1009,7 +1018,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	if (parsed.listModels !== undefined) {
-		await runListModels(modelRegistry, parsed.listModels);
+		await runListModels(cliModelSource(parsed, modelRegistry), parsed.listModels);
 		await disposeRuntimeAndExit(runtime, 0, "completed");
 		return;
 	}

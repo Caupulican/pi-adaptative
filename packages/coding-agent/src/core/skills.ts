@@ -151,6 +151,8 @@ export interface LoadSkillsResult {
 	diagnostics: ResourceDiagnostic[];
 }
 
+export type ReportBlockedSkillAlias = (alias: string) => void;
+
 export function validateSkillName(name: string): string[] {
 	const errors: string[] = [];
 

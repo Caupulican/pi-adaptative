@@ -31,6 +31,8 @@ export type CacheBreakClassification =
 export interface CustodyTarget {
 	readonly conversation?: string;
 	readonly lane?: string;
+	/** A frame rebuild covers only a changed user row in that leading frame. */
+	readonly userFrameLength?: number;
 }
 
 /** The prompt revision and memory variant a foreground request actually sent. */
@@ -55,11 +57,9 @@ export interface DeferredBreak {
 	readonly sanctionOnApply?: false;
 }
 
-interface Token {
+interface Token extends Pick<CustodyTarget, "lane" | "userFrameLength"> {
 	readonly kind: string;
 	readonly reason: string;
-	/** Undefined: any lane of the conversation (a compaction rewrites every lane's history). */
-	readonly lane?: string;
 }
 
 const SESSION_CONVERSATION = "";
@@ -82,7 +82,7 @@ export class CacheCustody {
 	sanction(kind: string, reason: string, target: CustodyTarget = {}): void {
 		const conversation = target.conversation ?? SESSION_CONVERSATION;
 		const list = this.tokens.get(conversation) ?? [];
-		list.push({ kind, reason, ...(target.lane !== undefined ? { lane: target.lane } : {}) });
+		list.push({ kind, reason, lane: target.lane, userFrameLength: target.userFrameLength });
 		this.tokens.set(conversation, list);
 	}
 
@@ -186,9 +186,16 @@ export class CacheCustody {
 		const retained = pending.filter((candidate) => candidate.lane !== undefined && candidate.lane !== facts.lane);
 		if (retained.length > 0) this.tokens.set(conversation, retained);
 		else this.tokens.delete(conversation);
+		const matches = ({ userFrameLength }: Token) =>
+			userFrameLength === undefined ||
+			(!reasoningChanged &&
+				facts.firstDivergentKind === "user" &&
+				facts.firstDivergentIndex !== undefined &&
+				facts.firstDivergentIndex >= 0 &&
+				facts.firstDivergentIndex < userFrameLength);
 		const token =
-			pending.find((candidate) => candidate.lane === facts.lane) ??
-			pending.find((candidate) => candidate.lane === undefined);
+			pending.find((candidate) => candidate.lane === facts.lane && matches(candidate)) ??
+			pending.find((candidate) => candidate.lane === undefined && matches(candidate));
 		const unknownPrefix = facts.prefixIntact === "unknown" || facts.prefixIntact === undefined;
 		// Nothing to compare against: the lane's first request in this process.
 		if (!previous && unknownPrefix) return { classification: "first" };

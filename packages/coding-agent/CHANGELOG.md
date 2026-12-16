@@ -3,6 +3,15 @@
 ### Changed
 
 - With a Command Code login, listing or picking models and explicitly selecting Command Code on the CLI refresh the public catalog when stale. Offline sessions can use the last valid list. Unknown Command Code IDs no longer borrow another model’s capabilities or select another provider.
+- Pi explains how to supply source and callers for a plan review, including when a short tool response would otherwise cut off the guidance.
+
+### Fixed
+
+- Delayed model discovery respects newer selections and open dialogs. Cycling skips retired models and uses current prices and limits. An explicit Command Code API key can select a bundled model missing from a saved login's catalog.
+- Completion reviews can use long, complete Code Mode calls within the existing evidence budget. A gap stops the review from relying on older results.
+- Pi records when optional chat history leaves the prompt at a measured limit. Unexplained cache changes remain visible.
+- On exit, Pi gives an in-flight history summary up to four seconds to report usage. It starts no further calls and keeps missing usage marked unknown.
+- Pi explains when a linked user skill is unavailable because its target is in a project with instructions disabled.
 
 ## [0.105.37] - 2026-12-16
 

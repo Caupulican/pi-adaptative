@@ -5,6 +5,7 @@ import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import {
 	finalizePeerReviewLoop,
+	PEER_PLAN_GUIDANCE,
 	type PeerReviewLoopSummary,
 	summarizePeerReviewLoop,
 } from "../delegation/review-loop.ts";
@@ -602,9 +603,9 @@ export class PeerReviewController {
 		const result = await this.submit({ consultation: input }, signal);
 		if (result.status !== "reviewed" || result.review.verdict !== "insufficient_evidence") return result;
 		return {
+			// A bounded Code Mode result can end halfway through the report.
+			nextAction: `Insufficient evidence. Inspect the missing proof locally before another review. ${PEER_PLAN_GUIDANCE}`,
 			...result,
-			nextAction:
-				"Consult omits source and tool output. Investigate the missing proof locally. If another review is useful, use peer review with the relevant change, callers and permitted check output. Repeating consult cannot supply those excerpts.",
 		};
 	}
 

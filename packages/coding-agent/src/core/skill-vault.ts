@@ -39,6 +39,7 @@ import {
 	isWorkerEligibleSkill,
 	MAX_ACTIVE_SKILL_BODY_BYTES,
 	MAX_SKILL_FRONTMATTER_BYTES,
+	type ReportBlockedSkillAlias,
 	type Skill,
 	type SkillFrontmatter,
 	skillFrontmatterMatches,
@@ -103,7 +104,7 @@ export type SkillLoadResult =
 	  }
 	| {
 			ok: false;
-			reason: "not_found" | "body_too_large" | "invalid_body" | "read_failed" | "capacity" | "excluded";
+			reason: SkillReadFailure["reason"] | "capacity";
 			message: string;
 	  };
 
@@ -127,7 +128,7 @@ export type SkillReadResult =
 	| { ok: true; name: string; description: string; body: string }
 	| {
 			ok: false;
-			reason: "not_found" | "body_too_large" | "invalid_body" | "read_failed" | "excluded";
+			reason: "not_found" | "body_too_large" | "invalid_body" | "read_failed" | "excluded" | "project_context_off";
 			message: string;
 	  };
 
@@ -154,7 +155,7 @@ export interface SkillVaultControllerOptions {
 	 * the session (by `skillify`, a write, or the owner) must be loadable in that session (measured
 	 * live: two refusals 45 minutes apart for a skill that existed on disk the whole time).
 	 */
-	refreshSkills?: () => void;
+	refreshSkills?: (onBlocked?: ReportBlockedSkillAlias) => void;
 	requestLiveRefresh?: (apply: () => void) => boolean;
 	getSemanticEngine?(): SemanticDecisionEngine | undefined;
 	getSemanticProvider?(): string | undefined;
@@ -263,7 +264,7 @@ export class SkillVaultController {
 	private readonly getSkills: () => readonly Skill[];
 	private readonly getFullSkills: () => readonly Skill[];
 	private readonly requestLiveRefresh: SkillVaultControllerOptions["requestLiveRefresh"];
-	private readonly refreshSkills: (() => void) | undefined;
+	private readonly refreshSkills: SkillVaultControllerOptions["refreshSkills"];
 	private readonly discovery: SkillDiscovery;
 	private readonly getSemanticEngine?: SkillVaultControllerOptions["getSemanticEngine"];
 	private readonly getSemanticProvider?: SkillVaultControllerOptions["getSemanticProvider"];
@@ -583,19 +584,32 @@ export class SkillVaultController {
 		name: string,
 		requester: SkillVaultRequester,
 		worker = false,
-		refresh = this.refreshSkills,
+		scan: { requested?: ReadonlySet<string>; blocked?: Set<string> } = {},
 	): Skill | SkillReadFailure {
 		if (this.isExcluded(name)) return this.exclusionError(name);
 		const eligible = (candidate: Skill) => candidate.name === name && this.isEligible(candidate, requester, worker);
 		let found = this.getSkills().find(eligible);
-		if (!found && refresh) {
+		if (!found && this.refreshSkills) {
 			const sessionId = this.cachedSessionId;
-			refresh();
+			if (!scan.blocked) {
+				const blocked = new Set<string>();
+				this.refreshSkills((alias) => {
+					if (alias === name || scan.requested?.has(alias)) blocked.add(alias);
+				});
+				scan.blocked = blocked;
+			}
 			this.syncExclusions();
 			if (sessionId !== this.cachedSessionId)
 				return { ok: false, reason: "read_failed", message: "Session changed during skill lookup." };
 			if (this.exclusions.has(name.trim())) return this.exclusionError(name);
 			found = this.getSkills().find(eligible);
+			if (!found && !worker && scan.blocked.has(name)) {
+				return {
+					ok: false,
+					reason: "project_context_off",
+					message: `The user skill link ${JSON.stringify(name)} resolves inside the project. Project instructions are disabled. Repeating discovery cannot enable it.`,
+				};
+			}
 		}
 		return found ?? this.notFound(name, requester, worker);
 	}
@@ -675,14 +689,9 @@ export class SkillVaultController {
 		const maxBodyBytes = this.resolveMaxBodyBytes();
 		const prepared = new Map<string, SkillSlotState>();
 		const failed: SkillBatchFailure[] = [];
-		let refreshed = false;
-		const refresh = () => {
-			if (refreshed) return;
-			refreshed = true;
-			this.refreshSkills?.();
-		};
+		const scan = { requested: names };
 		for (const name of names) {
-			const skill = this.findEligible(name, requester, false, refresh);
+			const skill = this.findEligible(name, requester, false, scan);
 			if (!("filePath" in skill)) {
 				failed.push({ name, ...skill });
 				continue;

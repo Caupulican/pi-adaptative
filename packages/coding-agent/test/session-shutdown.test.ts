@@ -52,6 +52,18 @@ it("still reports the worker settlement failure after the independent producer g
 			authStorage: AuthStorage.inMemory({ openai: { type: "api_key", key: "synthetic-shutdown-fixture" } }),
 		});
 		const workerSettlement = Promise.withResolvers<void>();
+		const ledger = session["_providerAdmissionLedger"];
+		const memory = session["_memory"];
+		const closeMemory = memory.shutdown.bind(memory);
+		const account = "summary-fixture";
+		ledger.acquire(account, "background");
+		const release = vi.spyOn(ledger, "releaseAll");
+		const duringShutdown: number[] = [];
+		vi.spyOn(memory, "shutdown").mockImplementation(async () => {
+			duringShutdown.push(ledger.countInflight(account).total);
+			await closeMemory();
+			duringShutdown.push(ledger.countInflight(account).total);
+		});
 		const failure = new Error("Worker fixture attempt physical settlement timed out after 5000ms");
 		const closeLanes = session.backgroundLanes.abortInFlightLanes.bind(session.backgroundLanes);
 		const abort = vi
@@ -66,6 +78,9 @@ it("still reports the worker settlement failure after the independent producer g
 			expect(abort).toHaveBeenCalledOnce();
 			workerSettlement.reject(failure);
 			await rejected;
+			expect(duringShutdown).toEqual([1, 1]);
+			expect(release).toHaveBeenCalledOnce();
+			expect(ledger.countInflight(account).total).toBe(0);
 		} finally {
 			workerSettlement.resolve();
 			vi.useRealTimers();

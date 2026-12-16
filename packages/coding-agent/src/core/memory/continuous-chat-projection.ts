@@ -4,12 +4,15 @@
  */
 
 import type { TextContent } from "@caupulican/pi-ai";
+import { modelsAreEqual } from "@caupulican/pi-ai/models";
+import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentContextPlanFn } from "../../kernel/loop-config.ts";
 import { immutableHistoryMessage, messageSourceOf } from "../../kernel/message-revision.ts";
 import { createCustomMessage } from "../../kernel/messages.ts";
 import { isContextPlanDispatchCurrent } from "../../kernel/provider-request-planner.ts";
 import { recordedTransientKinds } from "../../kernel/transient-records.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import type { CustodyTarget } from "../context/cache-custody.ts";
 import { cacheLaneKey } from "../context/cache-observation-recorder.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
 import type { ContinuousChatAudit } from "../extensions/builtin.ts";
@@ -33,8 +36,8 @@ const VIEW_CLOSING_TAG = "</chat>";
 /** The running turn, with the live state fixed for its whole duration. */
 export interface ContinuousChatProjectionSource extends Partial<ProviderHistoryRetentionSource> {
 	current(): { handle: IcmTurnHandle; stateText: string } | undefined;
-	/** Called when a new ICM turn commits a rebuilt frame instead of extending the previous turn's wire prefix. */
-	onTurnFrameRebuilt?(reason: string, target?: { lane?: string }): void;
+	/** A new turn rebuilt its frame, or the active turn reached a proven optional-history limit. */
+	onTurnFrameRebuilt?(reason: string, target?: CustodyTarget): void;
 }
 
 /** The turn's live state: its start instant in RFC 3339. Fixed per turn, so every plan of the turn stays current. */
@@ -376,7 +379,8 @@ export function createContinuousChatPlanWrapper(
 		// turn view, state or carried head mentions), never to rewrite it. The same frame objects ride every request of the
 		// turn and state, so what a reader derives from them is computed once.
 		const frameMessages = frameFor(handle, stateText);
-		const memoized = carried?.handle === handle ? carried : undefined;
+		const priorHead = carried;
+		const memoized = priorHead?.handle === handle ? priorHead : undefined;
 		const dependencies = retention ? captureTurnDependencies(turnMessages, request.sourceMessage) : undefined;
 		dependencies?.add(frameMessages);
 		if (memoized) {
@@ -453,20 +457,26 @@ export function createContinuousChatPlanWrapper(
 			if (request.attempt !== 0) return "retry_attempt";
 			if ((plan.nonCompactableHead ?? 0) !== 0) return "non_compactable_head";
 			if (candidateNativeHistory === false) return "non_native_history";
-			if (carried && carried.model !== request.model) return "model_changed";
-			if (carried && carried.account !== request.providerAccountKey) return "account_changed";
-			if (lastCommittedTurnHandle && lastCommittedTurnHandle.turnId + 1 !== handle.turnId) return "turn_gap";
+			if (priorHead?.model && !modelsAreEqual(priorHead.model, request.model)) return "model_changed";
+			if (priorHead && priorHead.account !== request.providerAccountKey) return "account_changed";
+			if (
+				lastCommittedTurnHandle &&
+				lastCommittedTurnHandle !== handle &&
+				lastCommittedTurnHandle.turnId + 1 !== handle.turnId
+			)
+				return "turn_gap";
 			if (lastCommittedTurnHandle?.latestCompaction !== undefined) return "prior_turn_compacted";
 			if (!sawOffer) return "offer_not_called";
 			return offerAccepted ? "retention_commit_refused" : "retention_offer_refused";
 		};
-		const notifyTurnFrameRebuilt = (): void => {
+		const notifyTurnFrameRebuilt = (loss?: string): void => {
 			const lane = request.model
 				? cacheLaneKey(request.model.api, request.model.provider, request.model.id)
 				: undefined;
+			if (loss && !lane) return;
 			source.onTurnFrameRebuilt?.(
-				`ICM rebuilt the turn frame (${explainRetentionRefusal()})`,
-				lane ? { lane } : undefined,
+				`ICM rebuilt the turn frame (${loss ?? explainRetentionRefusal()})`,
+				lane ? { lane, ...(loss && { userFrameLength: freshFrame.length }) } : undefined,
 			);
 		};
 		const baseHistory =
@@ -494,15 +504,19 @@ export function createContinuousChatPlanWrapper(
 					(!legend || !isFrameLegend(legend) || frameLegend !== undefined) &&
 					request.attempt === 0 &&
 					(plan.nonCompactableHead ?? 0) === 0,
-				(frame, lineage) => {
-					const rebuiltNewTurn =
-						lastCommittedTurnHandle !== undefined &&
-						handle !== lastCommittedTurnHandle &&
-						frame.length === 0 &&
-						handle.latestCompaction === undefined;
-					if (rebuiltNewTurn) notifyTurnFrameRebuilt();
+				(frame, lineage, loss) => {
+					if (!isTurnCurrent()) return;
+					if (lastCommittedTurnHandle && frame.length === 0 && !handle.latestCompaction) {
+						if (handle !== lastCommittedTurnHandle) notifyTurnFrameRebuilt();
+						else if (loss === "unproven") {
+							harnessLog.warn("context", "ICM dropped retained history without a proven limit", () => ({
+								turnId: handle.turnId,
+								reason: explainRetentionRefusal(),
+							}));
+						} else if (loss) notifyTurnFrameRebuilt(`${loss.reason}=${loss.measured}`);
+					}
 					lastCommittedTurnHandle = handle;
-					if (isTurnCurrent()) handle.noteFrame(frame.length > 0 ? frame : freshFrame, lineage);
+					handle.noteFrame(frame.length > 0 ? frame : freshFrame, lineage);
 				},
 			);
 		const history = baseHistory && {

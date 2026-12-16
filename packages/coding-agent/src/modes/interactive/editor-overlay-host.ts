@@ -39,12 +39,19 @@ export interface EditorOverlaySwapOptions {
  * interactive mode uses to show overlays (selectors, dialogs, loaders) in place
  * of the editor and to restore the editor afterwards.
  *
- * The host is stateless beyond its container/ui references: every swap names the
- * component to mount, so a changing active editor never has to be tracked here.
+ * A generation identifies the mounted content even if a later swap restores
+ * the very same editor while a selector is loading.
  */
 export class EditorOverlayHost {
 	private readonly container: Container;
 	private readonly ui: EditorOverlayUi;
+	private revision = 0;
+
+	/** Changes whenever the mounted editor content is replaced. */
+	get generation(): number {
+		return this.revision;
+	}
+
 	private mountedOnUnmount: (() => void) | undefined;
 
 	constructor(container: Container, ui: EditorOverlayUi) {
@@ -71,6 +78,7 @@ export class EditorOverlayHost {
 	 * focus a target, and (by default) request a render.
 	 */
 	swap(component: Component, options: EditorOverlaySwapOptions = {}): void {
+		this.revision++;
 		this.notifyMountedUnmount();
 		this.container.clear();
 		this.container.addChild(component);
@@ -126,6 +134,7 @@ export class EditorOverlayHost {
 
 	/** Settle and remove the currently mounted component without mounting a replacement. */
 	unmount(): void {
+		this.revision++;
 		this.notifyMountedUnmount();
 		this.container.clear();
 	}

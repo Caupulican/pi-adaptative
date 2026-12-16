@@ -83,6 +83,7 @@ export interface ContinuousChatCompactionPort {
 	open(
 		prefix: ContinuousChatCompactionPrefix,
 		target: ContinuousChatNodeCoordinate,
+		closing?: AbortSignal,
 	): ContinuousChatCompactionConversation;
 }
 
@@ -186,15 +187,15 @@ export class ContinuousChatCompactionCoordinator {
 	}
 
 	private async compose(job: ContinuousChatCompactionJob): Promise<ContinuousChatCompactionOutcome> {
-		const { target, signal } = job;
-		if (signal?.aborted || this.port.dispatchHold?.()) return { status: "cancelled", replies: 0 };
+		const { target, signal, closing } = job;
+		const held = () => signal?.aborted || closing?.aborted || this.port.dispatchHold?.();
+		if (held()) return { status: "cancelled", replies: 0 };
 		const prefix = typeof job.prefix === "function" ? await job.prefix() : job.prefix;
-		if (prefix === undefined || signal?.aborted || this.port.dispatchHold?.())
-			return { status: "cancelled", replies: 0 };
+		if (prefix === undefined || held()) return { status: "cancelled", replies: 0 };
 		assertChatPrefix(prefix);
 		let conversation: ContinuousChatCompactionConversation;
 		try {
-			conversation = this.port.open(prefix, targetCoordinate(target));
+			conversation = this.port.open(prefix, targetCoordinate(target), closing);
 		} catch (error) {
 			return portFailure(job, 0, error);
 		}
@@ -206,7 +207,7 @@ export class ContinuousChatCompactionCoordinator {
 		let replies = 0;
 		let shortest: ContinuousChatCompactionCandidate | undefined;
 		while (replies < CONTINUOUS_CHAT_COMPACTION_MAX_REPLIES) {
-			if (signal?.aborted || this.port.dispatchHold?.()) return { status: "cancelled", replies };
+			if (held()) return { status: "cancelled", replies };
 			let reply: string;
 			try {
 				reply = await conversation.send(correction === undefined ? { task } : { task, correction }, signal);

@@ -52,7 +52,7 @@ export interface ModelRouterSetupHost {
 	 * The existing Models configuration UI (the router's pool source). Resolves when the operator
 	 * closes that editor, so the caller can act on the edited pool.
 	 */
-	showModelsSelector(): Promise<void>;
+	showModelsSelector(): Promise<"closed" | "superseded">;
 	/** Reopen Router Setup on a freshly built candidate pool (after the Models editor closed). */
 	reopenModelRouterSetup(): void;
 	/** The existing fitness probe + role assignment flow for one model. */
@@ -200,7 +200,7 @@ export async function handleModelRouterAction(host: ModelRouterSetupHost, action
 		// The Models editor owns the pool. When it closes (saved or cancelled), Router Setup comes
 		// back on a freshly built pool view, so the summary, calibration rows, tier pickers and the
 		// preview all describe the edited pool without a second operator round trip.
-		await host.showModelsSelector();
+		if ((await host.showModelsSelector()) === "superseded") return;
 		host.reopenModelRouterSetup();
 		host.showStatus(words.poolFollowsModels);
 		return;

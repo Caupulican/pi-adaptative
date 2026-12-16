@@ -35,7 +35,6 @@ import {
 	type ProviderConfigInput,
 	type ResolvedRequestAuth,
 } from "./model-registry-contract.ts";
-import { findProviderModelReplacement } from "./models/catalog-reference.ts";
 import {
 	cachedCommandCodeModels,
 	commandCodeCatalogPath,
@@ -297,7 +296,6 @@ export class ModelRegistry implements ModelRegistryContract {
 	private readonly recoveredOAuthGuards = new Map<string, NonNullable<SimpleStreamOptions["requestGuard"]>>();
 	private syncedAuthRevision = -1;
 	private syncedOAuthProviders: readonly OAuthProviderInterface[] = [];
-	private readonly detachedModels = new WeakSet<Model<Api>>();
 	readonly authStorage: AuthStorage;
 	private readonly modelsJsonPath: string | undefined;
 	private readonly agentDir: string | undefined;
@@ -649,41 +647,25 @@ export class ModelRegistry implements ModelRegistryContract {
 		return models;
 	}
 
-	private detachModelAt(index: number, models = this.models): Model<Api> {
-		const model = models[index]!;
-		if (this.detachedModels.has(model)) return model;
-		const cloned = structuredClone(model);
-		models[index] = cloned;
-		this.detachedModels.add(cloned);
-		this.requestModels.publishRegistry([cloned]);
-		return cloned;
-	}
-
 	private startAuthScan(): ProviderAuthScan {
 		return { models: this.models, revision: this.authStorage.changeRevision, results: new Map() };
 	}
 
-	private conversationalModels(availableOnly: boolean): Model<Api>[] {
-		this.syncOAuthModels();
-		const models = this.models;
-		const scan = availableOnly ? this.startAuthScan() : undefined;
-		const listed: Model<Api>[] = [];
-		for (let i = 0; i < models.length; i++) {
-			const model = models[i]!;
-			if (model.kind === "judge" || (scan && !this.hasScopedAuth(model, scan))) continue;
-			listed.push(this.detachModelAt(i, models));
-		}
-		return listed;
-	}
-
 	/** Built-in and custom conversational models. Only find() resolves System One judges by ID. */
 	getAll(): Model<Api>[] {
-		return this.conversationalModels(false);
+		this.syncOAuthModels();
+		return this.requestModels.conversationalModels(this.models);
 	}
 
 	/** Share stable auth checks within one listing. Scope and headers belong to each model. */
 	getAvailable(): Model<Api>[] {
-		return this.conversationalModels(true);
+		this.syncOAuthModels();
+		return this.availableModels(this.models);
+	}
+
+	private availableModels(models: Model<Api>[], keyProvider?: string): Model<Api>[] {
+		const scan = this.startAuthScan();
+		return this.requestModels.conversationalModels(models, (model) => this.hasScopedAuth(model, scan, keyProvider));
 	}
 
 	/** Known request credentials for the exposure boundary, without refreshing providers or running commands. */
@@ -738,15 +720,16 @@ export class ModelRegistry implements ModelRegistryContract {
 		return scope ? [...scope] : undefined;
 	}
 
-	/**
-	 * Find by canonical ID, provider-declared alias, or a unique renamed `:free` catalog variant.
-	 */
+	/** Find by canonical ID, provider-declared alias, or a unique renamed `:free` variant. */
 	find(provider: string, modelId: string): Model<Api> | undefined {
 		this.syncOAuthModels();
-		const exact = this.models.findIndex((m) => m.provider === provider && m.id === modelId);
-		if (exact >= 0) return this.detachModelAt(exact);
-		const match = findProviderModelReplacement(this.models, provider, modelId);
-		return match ? this.detachModelAt(this.models.indexOf(match)) : undefined;
+		return this.requestModels.find(this.models, provider, modelId);
+	}
+
+	/** Retired IDs cannot become aliases. An SDK caller's own definition keeps its route. */
+	resolveSelectionModel(model: Model<Api>): Model<Api> | undefined {
+		this.syncOAuthModels();
+		return this.requestModels.currentSelection(this.models, model);
 	}
 
 	/** Whether the provider's verified model scope, when one is set, offers this model. */
@@ -759,9 +742,9 @@ export class ModelRegistry implements ModelRegistryContract {
 		return this.hasScopedAuth(model);
 	}
 
-	private hasScopedAuth(model: Model<Api>, scan?: ProviderAuthScan): boolean {
+	private hasScopedAuth(model: Model<Api>, scan?: ProviderAuthScan, keyProvider?: string): boolean {
 		if (!this.isModelInProviderScope(model)) return false;
-		return model.provider === "llama-cpp" || this.hasCredential(model, scan);
+		return model.provider === keyProvider || model.provider === "llama-cpp" || this.hasCredential(model, scan);
 	}
 
 	private hasCredential(model: Model<Api>, scan?: ProviderAuthScan): boolean {
@@ -832,9 +815,25 @@ export class ModelRegistry implements ModelRegistryContract {
 		return catalog;
 	}
 
-	/** Resolve the same identity before installing a runtime override, without reading a key. */
+	/** Resolve explicit CLI choices without binding a key or applying this provider's saved login. */
+	runtimeKeyModelSource(provider: string) {
+		const catalog = () => {
+			this.syncOAuthModels();
+			return this.catalogWithoutOAuth(provider);
+		};
+		return {
+			getAll: () => this.requestModels.conversationalModels(catalog()),
+			getAvailable: () => this.availableModels(catalog(), provider),
+			find: (name: string, id: string) => this.requestModels.find(catalog(), name, id),
+			hasConfiguredAuth: (model: Model<Api>) => this.hasScopedAuth(model, undefined, provider),
+			isModelInProviderScope: (model: Model<Api>) => this.isModelInProviderScope(model),
+			getError: () => this.getError(),
+		};
+	}
+
+	/** Validate against the key catalog again at binding, including changes since discovery. */
 	resolveRuntimeKeyModel(model: Model<Api>): Model<Api> {
-		const current = this.find(model.provider, model.id);
+		const current = this.runtimeKeyModelSource(model.provider).find(model.provider, model.id);
 		if (!current || current.id !== model.id || !this.isModelInProviderScope(current))
 			throw new Error(`Model ${model.provider}/${model.id} is unavailable for this key`);
 		return this.requestModels.resolve(current, this.catalogWithoutOAuth(model.provider), undefined, undefined);

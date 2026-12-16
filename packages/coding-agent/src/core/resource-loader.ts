@@ -43,7 +43,13 @@ import type {
 	Settings,
 } from "./settings/settings-schema.ts";
 import { discoverBundledSkillPaths, replaceBundledSkillPaths, resolveSkillEntryPath } from "./skill-discovery.ts";
-import { loadSkills, type Skill, SkillFrontmatterCache } from "./skills.ts";
+import {
+	type LoadSkillsResult,
+	loadSkills,
+	type ReportBlockedSkillAlias,
+	type Skill,
+	SkillFrontmatterCache,
+} from "./skills.ts";
 import { createSyntheticSourceInfo, type PathMetadata, type SourceInfo, syntheticSourceName } from "./source-info.ts";
 import { readWorkerExtensionToolGrants } from "./worker-extension-grants.ts";
 
@@ -91,7 +97,7 @@ export interface ResourceReloadOptions {
 
 export interface ResourceLoader {
 	getExtensions(): LoadExtensionsResult;
-	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
+	getSkills(): LoadSkillsResult;
 	/** Skills allowed by the currently active resource profile — use for selection/invocation/agent-visibility. */
 	getActiveSkills(): Skill[];
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
@@ -122,7 +128,7 @@ export interface ResourceLoader {
 	 * Re-scan skill files so a just-written or archived skill is selectable this session.
 	 * Full `/reload` is not required. Optional on custom loaders.
 	 */
-	refreshSkills?(): void;
+	refreshSkills?(onBlocked?: ReportBlockedSkillAlias): void;
 	commitReload?(): void | Promise<void>;
 	rollbackReload?(): void | Promise<void>;
 	/** Release the current (and any deferred) extension generation. Session dispose must call this. */
@@ -392,10 +398,7 @@ export interface DefaultResourceLoaderOptions {
 	systemPrompt?: string;
 	appendSystemPrompt?: string[];
 	extensionsOverride?: (base: LoadExtensionsResult) => LoadExtensionsResult;
-	skillsOverride?: (base: { skills: Skill[]; diagnostics: ResourceDiagnostic[] }) => {
-		skills: Skill[];
-		diagnostics: ResourceDiagnostic[];
-	};
+	skillsOverride?: (base: LoadSkillsResult) => LoadSkillsResult;
 	promptsOverride?: (base: { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] }) => {
 		prompts: PromptTemplate[];
 		diagnostics: ResourceDiagnostic[];
@@ -431,10 +434,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private systemPromptSource?: string;
 	private appendSystemPromptSource?: string[];
 	private extensionsOverride?: (base: LoadExtensionsResult) => LoadExtensionsResult;
-	private skillsOverride?: (base: { skills: Skill[]; diagnostics: ResourceDiagnostic[] }) => {
-		skills: Skill[];
-		diagnostics: ResourceDiagnostic[];
-	};
+	private skillsOverride?: DefaultResourceLoaderOptions["skillsOverride"];
 	private promptsOverride?: (base: { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] }) => {
 		prompts: PromptTemplate[];
 		diagnostics: ResourceDiagnostic[];
@@ -535,24 +535,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return this.extensionsResult;
 	}
 
-	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] } {
+	getSkills(): LoadSkillsResult {
 		return { skills: this.skills, diagnostics: this.skillDiagnostics };
 	}
 
 	/**
-	 * Skills permitted by the CURRENTLY active resource profile (the loaded set intersected with the
-	 * live profile filter). Use this everywhere a skill can be SELECTED, INVOKED, or shown to the
-	 * agent — so neither the user (autocomplete / typed `/skill:`) nor the agent (system prompt /
-	 * expansion / command API / RPC) can use a skill the active profile blocks, including after a
-	 * runtime profile switch (router-managed / `/profile`). The full loaded set (`getSkills`) is
-	 * reserved for the profile editor and resource listings, which must show blockable skills.
+	 * Selection, invocation and agent visibility always use the live profile, including after a switch.
+	 * The full loaded set (`getSkills`) is reserved for the profile editor and resource listings.
 	 */
 	getActiveSkills(): Skill[] {
 		return this.filterByProfile(this.skills, "skills", (s) => s.filePath);
 	}
 
 	/** Re-scan bundled and user skills without a full extension reload. */
-	refreshSkills(): void {
+	refreshSkills(onBlocked?: ReportBlockedSkillAlias): void {
 		if (this.noSkills) return;
 		const userSkillsDir = resourceDir("skills", this.agentDir);
 		const root = getBundledSkillsDir();
@@ -566,7 +562,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			replaceBundledSkillPaths(this.discoverableSkillPaths, root, bundled, additional),
 		);
 		this.lastSkillPaths = nextPaths;
-		this.updateSkillsFromPaths(nextPaths);
+		this.updateSkillsFromPaths(nextPaths, undefined, onBlocked);
 	}
 
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] } {
@@ -1366,24 +1362,27 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 	}
 
-	private updateSkillsFromPaths(skillPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
-		const admittedSkillPaths = skillPaths.filter((path) =>
-			this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope),
-		);
-		let skillsResult: { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
-		if (this.noSkills && admittedSkillPaths.length === 0) {
-			skillsResult = { skills: [], diagnostics: [] };
-		} else {
-			skillsResult = loadSkills({
-				cwd: this.cwd,
-				agentDir: this.agentDir,
-				skillPaths: admittedSkillPaths,
-				includeDefaults: false,
-				includeProjectDefaults: false,
-				frontmatterCache: this.skillFrontmatter,
-				isPathAllowed: (path) => this.settingsManager.isResourceAllowedByProfile("skills", path, this.cwd),
-			});
-		}
+	private updateSkillsFromPaths(
+		skillPaths: string[],
+		metadataByPath?: Map<string, PathMetadata>,
+		onBlocked?: ReportBlockedSkillAlias,
+	): void {
+		const userSkillsDir = resourceDir("skills", this.agentDir);
+		const skillsResult = loadSkills({
+			cwd: this.cwd,
+			agentDir: this.agentDir,
+			skillPaths: this.filterInstructionPaths(skillPaths, metadataByPath),
+			includeDefaults: false,
+			frontmatterCache: this.skillFrontmatter,
+			isPathAllowed: (path) => {
+				if (!this.settingsManager.isResourceAllowedByProfile("skills", path, this.cwd)) return false;
+				// A directory scan can encounter a link into the project beneath an admitted user root.
+				if (this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope)) return true;
+				if (basename(path) === "SKILL.md" && dirname(dirname(path)) === userSkillsDir && !isWorkerSession())
+					onBlocked?.(basename(dirname(path)));
+				return false;
+			},
+		});
 		const resolvedSkills = this.skillsOverride ? this.skillsOverride(skillsResult) : skillsResult;
 		this.skills = resolvedSkills.skills
 			.filter((skill) => this.isInstructionPathAdmitted(skill.filePath, skill.sourceInfo?.scope))

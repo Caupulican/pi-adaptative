@@ -16,7 +16,7 @@ import {
 	renderPathAliasLegend,
 	renderPathAliasLegendFrame,
 } from "../src/core/comms/host-injection-records.ts";
-import { CacheCustody } from "../src/core/context/cache-custody.ts";
+import { CacheCustody, type CustodyTarget } from "../src/core/context/cache-custody.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
 import { applyContextGc } from "../src/core/context-gc.ts";
 import {
@@ -32,7 +32,10 @@ import {
 	CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE,
 	ContinuousChatIngestor,
 } from "../src/core/memory/continuous-chat-ingest.ts";
-import { ContinuousChatMessageDependencies } from "../src/core/memory/continuous-chat-message-dependencies.ts";
+import {
+	ContinuousChatMessageDependencies,
+	MAX_RETAINED_MESSAGES,
+} from "../src/core/memory/continuous-chat-message-dependencies.ts";
 import {
 	continuousChatRequestHistory,
 	createContinuousChatPlanWrapper,
@@ -102,7 +105,7 @@ function fixture(certified = false) {
 		totalMessages: 0,
 		transform: async (messages: AgentMessage[]) =>
 			certified ? messages.map((message) => immutableHistoryMessage(message)!) : messages,
-		onTurnFrameRebuilt: undefined as ((reason: string, target?: { lane?: string }) => void) | undefined,
+		onTurnFrameRebuilt: undefined as ((reason: string, target?: CustodyTarget) => void) | undefined,
 	};
 	const turns = new IcmTurnCoordinator({
 		started: Promise.resolve(),
@@ -908,18 +911,22 @@ it("requires a live session message for every intervening project record", async
 	).toBeUndefined();
 });
 
-it("sanctions intentional new-turn ICM frame rebuilds without sanctioning mid-turn prefix breaks", async () => {
-	const f = fixture();
+function trackFrameChanges(f: ReturnType<typeof fixture>) {
 	const custody = new CacheCustody();
-	const rebuilds: Array<{ reason: string; lane?: string }> = [];
+	const rebuilds: Array<{ reason: string; target?: CustodyTarget }> = [];
 	f.controls.onTurnFrameRebuilt = (reason, target) => {
-		rebuilds.push({ reason, lane: target?.lane });
+		rebuilds.push({ reason, target });
 		custody.sanction("icm_turn_frame", reason, target);
 	};
+	return { custody, rebuilds, lane: cacheLaneKey(model.api, model.provider, model.id) };
+}
+
+it("sanctions a new-turn ICM frame rebuild only once", async () => {
+	const f = fixture();
+	const { custody, rebuilds, lane } = trackFrameChanges(f);
 	await f.begin("Turn 1");
 	await f.send();
 	expect(rebuilds).toEqual([]);
-	const lane = cacheLaneKey(model.api, model.provider, model.id);
 	expect(custody.classify({ lane, prefixIntact: "unknown" }).classification).toBe("first");
 
 	// Turn 2 intentionally declines prefix reuse because coverage changed: sanctioned as icm_turn_frame.
@@ -935,7 +942,123 @@ it("sanctions intentional new-turn ICM frame rebuilds without sanctioning mid-tu
 	});
 	expect(verdict).toMatchObject({ classification: "sanctioned", kind: "icm_turn_frame" });
 
-	// A second request in the SAME turn never emits an icm_turn_frame sanction.
+	// Once the prior turn has left the wire, later requests cannot claim the same break again.
 	await f.send();
 	expect(rebuilds).toHaveLength(1);
+});
+
+it("drops an extended prefix only when the accepted request still exceeds the optional history budget", async () => {
+	const f = fixture(true);
+	const { custody, rebuilds, lane } = trackFrameChanges(f);
+	await f.begin("Previous evidence. ".repeat(100));
+	await f.send();
+	const turn = await f.begin("Keep this task.");
+	await f.send();
+	const initial = f.wires[0]!.messages;
+	expect(f.wires[1]!.messages.slice(0, initial.length)).toEqual(initial);
+	custody.classify({ lane, prefixIntact: "unknown" });
+
+	f.controls.budget = estimateProviderRequestTokens(f.wires[1]!, model);
+	f.config.admitProviderRequest = async () => {
+		throw new Error("Cancelled before commit");
+	};
+	await expect(f.send()).rejects.toThrow("Cancelled before commit");
+	const proposals: Context[] = [];
+	f.config.admitProviderRequest = async ({ context }) => {
+		proposals.push(context);
+		f.controls.budget = 48_000;
+		return { action: "send" };
+	};
+	await f.send();
+	expect(proposals).toHaveLength(2);
+	expect(JSON.stringify(proposals[0])).not.toContain("Previous evidence.");
+	expect(f.wires[2]!.messages.slice(0, initial.length)).toEqual(initial);
+	expect(rebuilds).toEqual([]);
+
+	f.config.admitProviderRequest = undefined;
+	f.controls.budget = estimateProviderRequestTokens(f.wires[2]!, model);
+	await f.send();
+	expect(JSON.stringify(f.wires[3])).not.toContain("Previous evidence.");
+	expect(JSON.stringify(f.wires[3])).toContain("Keep this task.");
+	expect(turn.lineageStartedAt).toBe(turn.startedAt);
+	expect(rebuilds).toEqual([
+		{ reason: expect.stringMatching(/optional_history_budget=\d+/), target: { lane, userFrameLength: 2 } },
+	]);
+	const change = { lane, prefixIntact: false, firstDivergentKind: "user", firstDivergentIndex: 1 } as const;
+	expect(custody.classify(change)).toMatchObject({ classification: "sanctioned", kind: "icm_turn_frame" });
+	f.controls.budget = 48_000;
+	await f.send();
+	expect(JSON.stringify(f.wires[4])).not.toContain("Previous evidence.");
+	expect(custody.classify(change).classification).toBe("unsanctioned");
+});
+
+it("records the row bound and prevents an older in-flight plan from restoring the discarded window", async () => {
+	const f = fixture();
+	const { rebuilds } = trackFrameChanges(f);
+	await f.begin("Old window");
+	await f.send();
+	await f.begin("Current request");
+	await f.send();
+	const stale = await f.config.planContext!({
+		model,
+		messages: f.source.messages,
+		sourceMessage: (message) => message,
+		attempt: 0,
+		sentPrefixCount: 0,
+	});
+	expect(stale.isCurrent?.()).toBe(true);
+	for (let index = f.wires[1]!.messages.length; index < MAX_RETAINED_MESSAGES; index++)
+		f.source.messages.push({ role: "user", content: `Evidence ${index}`, timestamp: index + 10 });
+	await f.send();
+	expect(rebuilds[0]?.reason).toContain("history_message_limit=");
+	expect(stale.isCurrent?.()).toBe(false);
+	expect(JSON.stringify(f.wires[2])).not.toContain("Old window");
+});
+
+it.each(["lost coverage", "rewritten turn", "late edit"])(
+	"does not excuse %s when capacity is also tight",
+	async (cause) => {
+		const f = fixture();
+		const { rebuilds } = trackFrameChanges(f);
+		await f.begin("Old window");
+		await f.send();
+		await f.begin("Current request");
+		await f.send();
+		expect(JSON.stringify(f.wires[1])).toContain("Old window");
+		if (cause === "lost coverage") f.controls.covered = false;
+		if (cause === "rewritten turn")
+			f.controls.transform = async (messages) =>
+				messages.map((message) => (message.role === "user" ? { ...message, content: "Changed request" } : message));
+		if (cause === "late edit") {
+			const current = f.source.messages.find(
+				(message) => message.role === "user" && message.content === "Current request",
+			)!;
+			f.config.admitProviderRequest = async () => {
+				f.config.admitProviderRequest = undefined;
+				advanceMessageContentRevision(current);
+				return { action: "send" };
+			};
+		}
+		f.controls.budget = 1;
+		await f.send();
+		expect(JSON.stringify(f.wires[2])).not.toContain("Old window");
+		expect(rebuilds).toEqual([]);
+	},
+);
+
+it("a frame limit cannot authorize a different request surface or a changed message in the body", () => {
+	const custody = new CacheCustody();
+	const lane = "primary";
+	const change = { lane, prefixIntact: false, firstDivergentKind: "user", firstDivergentIndex: 1 } as const;
+	custody.classify({ lane, prefixIntact: "unknown" });
+	for (const other of [
+		{ firstDivergentKind: "system", firstDivergentIndex: -1 },
+		{ firstDivergentKind: "tools", firstDivergentIndex: -1 },
+		{ firstDivergentIndex: 2 },
+		{ reasoning: "high" },
+	]) {
+		custody.sanction("icm_turn_frame", "history cap", { lane, userFrameLength: 2 });
+		expect(custody.classify({ ...change, ...other }).classification).toBe("unsanctioned");
+		expect(custody.classify(change).classification).toBe("unsanctioned");
+	}
 });

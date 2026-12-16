@@ -41,106 +41,108 @@ function pasteHost(queue: ClipboardQueueState, isCurrent: () => boolean, autoRes
 	});
 }
 
-it.each(["submit", "streaming submit", "compacting submit", "streaming follow-up", "compacting follow-up", "rebind"])(
-	"drops a delayed read after %s while accepting the next draft's image in the same editor",
-	async (transition) => {
-		const queue = { pendingClipboardImages: [], clipboardImageCounter: 0 };
-		const text = "!send this";
-		const pasted = [{ start: 1, end: 5 }];
-		const editor = {
-			insertTextAtCursor: vi.fn(),
-			setText: vi.fn(),
-			addToHistory: vi.fn(),
-			getText: () => text,
-			getPastedRanges: () => pasted,
-		};
-		const target = { kind: "root" };
-		const session = {
-			isStreaming: transition.startsWith("streaming"),
-			isCompacting: transition.startsWith("compacting"),
-			getSessionWorkState: () => ({ foregroundBusy: true }),
-			keepQueuedInput: vi.fn(),
-			prompt: vi.fn(),
-		};
-		const settingsManager = { getImageAutoResize: () => false, getBlockImages: () => false };
-		const store = { write: vi.fn(() => ({ sequence: 1 })), resolveReferences: () => [] };
-		// Exercise the mode's actual paste and submit callbacks without starting a terminal or a session.
-		const mode = Object.create(InteractiveMode.prototype) as {
-			setupEditorSubmitHandler: InteractiveMode["setupEditorSubmitHandler"];
-			handleClipboardImagePaste: InteractiveMode["handleClipboardImagePaste"];
-			handleFollowUp: InteractiveMode["handleFollowUp"];
-			defaultEditor: InteractiveMode["defaultEditor"];
-			subscriptionGeneration: number;
-		};
-		const host = mode as unknown as EditorSubmitHost;
-		const queuedMessages = new QueuedMessageController(host);
-		const display = vi.spyOn(queuedMessages, "updatePendingMessagesDisplay").mockImplementation(() => {});
-		Object.assign(mode, {
-			defaultEditor: editor,
-			editor,
-			ui: { getFocusedComponent: () => editor, requestRender: vi.fn() },
-			signals: { isShuttingDown: false },
-			runtimeHost: { session, services: { settingsManager } },
-			botTeamChat: { getActiveTarget: () => target },
-			clipboardQueue: queue,
-			clipboardImageStore: store,
-			subscriptionGeneration: 1,
-			draftGeneration: 0,
-			submitRouter:
-				transition === "submit"
-					? { route: vi.fn() }
-					: new EditorSubmitRouter(host, {} as SlashCommandController, queuedMessages),
-			queuedMessages,
-			compactionQueuedMessages: [],
-			showStatus: vi.fn(),
-			showWarning: vi.fn(),
-			refreshAutonomyFooterStatus: vi.fn(),
-		});
-		mode.setupEditorSubmitHandler();
-		const pending = Promise.withResolvers<ClipboardImage | null>();
-		vi.mocked(readClipboardImage).mockReturnValueOnce(pending.promise);
-		const paste = mode.handleClipboardImagePaste();
-		if (transition.endsWith("submit")) await mode.defaultEditor.onSubmit?.(text, pasted);
-		else if (transition === "rebind") mode.subscriptionGeneration++;
-		else await mode.handleFollowUp();
-		if (session.isStreaming || session.isCompacting) {
-			const followUp = transition.endsWith("follow-up");
-			const behavior = followUp ? "followUp" : "steer";
-			expect(editor.addToHistory).toHaveBeenCalledExactlyOnceWith(text, pasted);
-			expect(editor.setText).toHaveBeenCalledExactlyOnceWith("");
-			if (session.isCompacting) {
-				expect(session.keepQueuedInput).toHaveBeenCalledExactlyOnceWith(
-					behavior,
-					text,
-					undefined,
-					undefined,
-					pasted,
-				);
-				expect(display).toHaveBeenCalledOnce();
-				expect(session.prompt).not.toHaveBeenCalled();
-			} else {
-				expect(session.prompt).toHaveBeenCalledExactlyOnceWith(text, {
-					streamingBehavior: behavior,
-					images: undefined,
-					pasted,
-					...(followUp ? {} : { processSlashCommands: false }),
-				});
-				expect(display).toHaveBeenCalledTimes(2);
-			}
+it.each([
+	"submit",
+	"streaming submit",
+	"compacting submit",
+	"streaming follow-up",
+	"compacting follow-up",
+	"rebind",
+	"overlay",
+])("drops a delayed read after %s while accepting the next draft's image in the same editor", async (transition) => {
+	const queue = { pendingClipboardImages: [], clipboardImageCounter: 0 };
+	const text = "!send this";
+	const pasted = [{ start: 1, end: 5 }];
+	const editor = {
+		insertTextAtCursor: vi.fn(),
+		setText: vi.fn(),
+		addToHistory: vi.fn(),
+		getText: () => text,
+		getPastedRanges: () => pasted,
+	};
+	const target = { kind: "root" };
+	const session = {
+		isStreaming: transition.startsWith("streaming"),
+		isCompacting: transition.startsWith("compacting"),
+		getSessionWorkState: () => ({ foregroundBusy: true }),
+		keepQueuedInput: vi.fn(),
+		prompt: vi.fn(),
+	};
+	const settingsManager = { getImageAutoResize: () => false, getBlockImages: () => false };
+	const store = { write: vi.fn(() => ({ sequence: 1 })), resolveReferences: () => [] };
+	// Exercise the mode's actual paste and submit callbacks without starting a terminal or a session.
+	const mode = Object.create(InteractiveMode.prototype) as {
+		setupEditorSubmitHandler: InteractiveMode["setupEditorSubmitHandler"];
+		handleClipboardImagePaste: InteractiveMode["handleClipboardImagePaste"];
+		handleFollowUp: InteractiveMode["handleFollowUp"];
+		defaultEditor: InteractiveMode["defaultEditor"];
+		subscriptionGeneration: number;
+		overlayHost: { generation: number };
+	};
+	const host = mode as unknown as EditorSubmitHost;
+	const queuedMessages = new QueuedMessageController(host);
+	const display = vi.spyOn(queuedMessages, "updatePendingMessagesDisplay").mockImplementation(() => {});
+	Object.assign(mode, {
+		defaultEditor: editor,
+		editor,
+		ui: { getFocusedComponent: () => editor, requestRender: vi.fn() },
+		overlayHost: { generation: 0 },
+		signals: { isShuttingDown: false },
+		runtimeHost: { session, services: { settingsManager } },
+		botTeamChat: { getActiveTarget: () => target },
+		clipboardQueue: queue,
+		clipboardImageStore: store,
+		subscriptionGeneration: 1,
+		draftGeneration: 0,
+		submitRouter:
+			transition === "submit"
+				? { route: vi.fn() }
+				: new EditorSubmitRouter(host, {} as SlashCommandController, queuedMessages),
+		queuedMessages,
+		compactionQueuedMessages: [],
+		showStatus: vi.fn(),
+		showWarning: vi.fn(),
+		refreshAutonomyFooterStatus: vi.fn(),
+	});
+	mode.setupEditorSubmitHandler();
+	const pending = Promise.withResolvers<ClipboardImage | null>();
+	vi.mocked(readClipboardImage).mockReturnValueOnce(pending.promise);
+	const paste = mode.handleClipboardImagePaste();
+	if (transition.endsWith("submit")) await mode.defaultEditor.onSubmit?.(text, pasted);
+	else if (transition === "rebind") mode.subscriptionGeneration++;
+	else if (transition === "overlay") mode.overlayHost.generation++;
+	else await mode.handleFollowUp();
+	if (session.isStreaming || session.isCompacting) {
+		const followUp = transition.endsWith("follow-up");
+		const behavior = followUp ? "followUp" : "steer";
+		expect(editor.addToHistory).toHaveBeenCalledExactlyOnceWith(text, pasted);
+		expect(editor.setText).toHaveBeenCalledExactlyOnceWith("");
+		if (session.isCompacting) {
+			expect(session.keepQueuedInput).toHaveBeenCalledExactlyOnceWith(behavior, text, undefined, undefined, pasted);
+			expect(display).toHaveBeenCalledOnce();
+			expect(session.prompt).not.toHaveBeenCalled();
+		} else {
+			expect(session.prompt).toHaveBeenCalledExactlyOnceWith(text, {
+				streamingBehavior: behavior,
+				images: undefined,
+				pasted,
+				...(followUp ? {} : { processSlashCommands: false }),
+			});
+			expect(display).toHaveBeenCalledTimes(2);
 		}
-		vi.mocked(readClipboardImage).mockResolvedValueOnce({ ...image, bytes: Uint8Array.of(2) });
-		await mode.handleClipboardImagePaste();
-		pending.resolve(image);
-		await paste;
+	}
+	vi.mocked(readClipboardImage).mockResolvedValueOnce({ ...image, bytes: Uint8Array.of(2) });
+	await mode.handleClipboardImagePaste();
+	pending.resolve(image);
+	await paste;
 
-		expect(store.write).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(2), image.mimeType);
-		expect(editor.insertTextAtCursor).toHaveBeenCalledExactlyOnceWith("[Image #1] ");
-		expect(takeClipboardImagesForText(queue, "[Image #1]")).toEqual([
-			{ type: "image", data: "Ag==", mimeType: image.mimeType },
-		]);
-		expect(takeClipboardImagesForText(queue, "[Image #1]")).toBeUndefined();
-	},
-);
+	expect(store.write).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(2), image.mimeType);
+	expect(editor.insertTextAtCursor).toHaveBeenCalledExactlyOnceWith("[Image #1] ");
+	expect(takeClipboardImagesForText(queue, "[Image #1]")).toEqual([
+		{ type: "image", data: "Ag==", mimeType: image.mimeType },
+	]);
+	expect(takeClipboardImagesForText(queue, "[Image #1]")).toBeUndefined();
+});
 
 it("runs a direct Alt+Enter extension before compaction and keeps its pasted argument in history", async () => {
 	const session = { isCompacting: true, prompt: vi.fn(), keepQueuedInput: vi.fn() };
