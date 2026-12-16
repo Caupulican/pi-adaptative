@@ -20,6 +20,8 @@ import {
 	advanceMessageContentRevision,
 	createVersionedMessageHistory,
 	immutableHistoryMessage,
+	messageHistoryVersion,
+	messageSourceOf,
 } from "../src/kernel/message-revision.ts";
 import { convertToLlm, createCustomMessage, createProviderMessageConverter } from "../src/kernel/messages.ts";
 import { estimateProviderRequestTokens } from "../src/kernel/provider-request-estimator.ts";
@@ -31,8 +33,8 @@ import {
 
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
 import { createToolFailureContextMemory } from "../src/kernel/tool-failure-memory.ts";
-import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
-import type { AgentEvent } from "../src/kernel/types.ts";
+import { HOST_REQUEST_ONLY_DETAILS, isCommittedPlannerRecord } from "../src/kernel/transient-records.ts";
+import type { AgentEvent, AgentMessage } from "../src/kernel/types.ts";
 
 const visionModel: Model<Api> = {
 	id: "vision",
@@ -509,6 +511,40 @@ it.each(["account", "model", "prompt", "tools"] as const)(
 		expect(providerMessagePrefix(changed.dispatched!.messages)?.count).toBe(0);
 	},
 );
+
+it.each([true, false])("preserves planner record provenance on commit (isolated: %s)", async (isolated) => {
+	const fixture = providerProjectionFixture(6);
+	if (!isolated) fixture.messages[0] = { role: "user", content: "Mutable source", timestamp: 0 };
+	const note = createCustomMessage("planner-note", "Accepted note", false, undefined, new Date(0).toISOString());
+	fixture.config.planContext = async ({ messages }) => ({ messages, transientMessages: [note] });
+	const emitted: AgentMessage[] = [];
+	fixture.config.onTransientRecordsCommitted = (records) => {
+		emitted.push(...records);
+	};
+	const first = await fixture.send();
+	expect(emitted).toHaveLength(1);
+	const live = emitted[0]!;
+	const row = fixture.messages.at(-1)!;
+	expect(isCommittedPlannerRecord(live)).toBe(true);
+	expect(isCommittedPlannerRecord(row)).toBe(true);
+	expect(isCommittedPlannerRecord({ ...row })).toBe(false);
+	expect(messageHistoryVersion(fixture.messages) !== undefined).toBe(isolated);
+	if (!isolated) {
+		expect(row).toBe(live);
+		return;
+	}
+	expect(messageSourceOf(row)).toBe(live);
+	if (live.role !== "custom") throw new Error("Expected a planner note");
+	live.content = "Edited public event";
+	fixture.messages.push(fixture.userRow("Continue."));
+	const append = await fixture.send();
+	expect(append.work.oldRowsRead).toBe(0);
+	expect(append.dispatched!.messages.slice(0, -1)).toEqual(first.dispatched!.messages);
+	const replay = await fixture.send();
+	expect(replay.work).toMatchObject({ oldRowsRead: 0, providerRowsConverted: 0 });
+	expect(replay.dispatched!.messages).toEqual(append.dispatched!.messages);
+	expect(emitted).toHaveLength(1);
+});
 
 it("does not retain evidence from mutable caller rows", async () => {
 	const fixture = providerProjectionFixture(100);

@@ -2950,12 +2950,14 @@ describe("Active-work empirical proactivity", () => {
 				]);
 				const firstRewriteWire = await send(rewriteHistory);
 				expect(JSON.stringify(firstRewriteWire.messages)).toContain(rewriteTarget);
+				expect(rewriteHistory.at(-1)).toMatchObject({ role: "custom", customType: PATH_ALIAS_LEGEND_CUSTOM_TYPE });
 				rewriteHistory.push(
 					immutableHistoryMessage({ role: "user", content: "Clean rewrite append", timestamp: 10 })!,
 				);
 				const rewriteWork = observeHistoryWork(rewriteHistory);
-				await send(rewriteHistory);
+				const appendedWire = await send(rewriteHistory);
 				expect(rewriteWork.oldRowsRead).toBe(0);
+				expect(appendedWire.messages.slice(0, -1)).toEqual(firstRewriteWire.messages);
 
 				const directRewriteRuntime = new PathAliasRuntime(
 					() => root,
@@ -3965,12 +3967,13 @@ describe("Active-work empirical proactivity", () => {
 						preRuntime.close();
 					}
 
-					// Round 29 Medium 2: observeHistoryWork BEFORE sync on 1 vs 4 appended non-matching blocks meters auditArtifactRefsChecked 2 vs 8 with 0 oldRowsRead.
+					// The stored alias and the legend share one evidence cursor for the same path and cwd.
+					const unmatchedPath = "src/packages/feature/deep/module-name/legacy-unmatched.ts";
 					const m2DbPath = join(root, "medium2-checks.sqlite");
 					const m2SeedStore = createSqlitePathAliasStore({ databasePath: m2DbPath });
 					m2SeedStore.upsertMany([
 						{
-							fullPath: join(root, "src/packages/feature/deep/module-name/legacy-unmatched.ts"),
+							fullPath: join(root, unmatchedPath),
 							aliasId: "p/leg",
 							createdAtTurn: 1,
 						},
@@ -3986,7 +3989,7 @@ describe("Active-work empirical proactivity", () => {
 						const legacyUnmatchedRecord: PathAliasLegendRecord = {
 							v: 1,
 							k: "path_alias_legend",
-							entries: [{ id: "p/leg", path: "src/packages/feature/deep/module-name/legacy-unmatched.ts" }],
+							entries: [{ id: "p/leg", path: unmatchedPath }],
 						};
 						const legacyUnmatchedLegend = immutableHistoryMessage(
 							createCustomMessage(
@@ -4007,9 +4010,12 @@ describe("Active-work empirical proactivity", () => {
 							immutableHistoryMessage({ role: "user", content: "Appended unrelated 1", timestamp: 272 })!,
 						);
 						const workAppended1 = observeHistoryWork(m2Hist);
-						m2Runtime.sync(m2Hist, true).commitTable?.();
+						const unmatched = m2Runtime.sync(m2Hist, true);
+						unmatched.commitTable?.();
 						expect(workAppended1.oldRowsRead).toBe(0);
-						expect(workAppended1.auditArtifactRefsChecked).toBe(2);
+						expect(workAppended1.auditArtifactRefsChecked).toBe(1);
+						expect(isSuppressedPathAliasLegend(unmatched.messages[0]!)).toBe(true);
+						expect(m2Runtime.peekTable().entries).toEqual([]);
 
 						for (let k = 1; k <= 4; k++) {
 							m2Hist.push(
@@ -4023,7 +4029,15 @@ describe("Active-work empirical proactivity", () => {
 						const workAppended4 = observeHistoryWork(m2Hist);
 						m2Runtime.sync(m2Hist, true).commitTable?.();
 						expect(workAppended4.oldRowsRead).toBe(0);
-						expect(workAppended4.auditArtifactRefsChecked).toBe(8);
+						expect(workAppended4.auditArtifactRefsChecked).toBe(4);
+
+						m2Hist.push(immutableHistoryMessage({ role: "user", content: unmatchedPath, timestamp: 277 })!);
+						const matchWork = observeHistoryWork(m2Hist);
+						const matched = m2Runtime.sync(m2Hist, true);
+						matched.commitTable?.();
+						expect(matchWork.auditArtifactRefsChecked).toBe(1);
+						expect(matched.messages[0]).toBe(legacyUnmatchedLegend);
+						expect(m2Runtime.peekTable().entries).toEqual(legacyUnmatchedRecord.entries);
 					} finally {
 						m2Runtime.close();
 					}
@@ -4062,32 +4076,35 @@ describe("Active-work empirical proactivity", () => {
 							),
 						]);
 						let renderEntryMapCalls = 0;
-						let renderSupportedIdsCount: number | undefined;
-						const origRenderFrozen = Reflect.get(legRuntime, "renderFrozen") as (...args: unknown[]) => unknown;
-						Reflect.set(legRuntime, "renderFrozen", function (this: unknown, ...args: unknown[]) {
-							const ctx = args[2] as { readonly supportedIds?: ReadonlySet<string> } | undefined;
-							renderSupportedIdsCount = ctx?.supportedIds?.size;
-							const origMap = Array.prototype.map;
-							Array.prototype.map = function <T, U>(
-								this: T[],
-								callbackfn: (value: T, index: number, array: T[]) => U,
-								thisArg?: unknown,
-							): U[] {
-								const first = this[0] as { id?: unknown; path?: unknown } | undefined;
-								if (typeof first?.id === "string" && typeof first?.path === "string") renderEntryMapCalls++;
-								return origMap.call(this, callbackfn, thisArg) as U[];
-							};
-							try {
-								return origRenderFrozen.apply(this, args);
-							} finally {
-								Array.prototype.map = origMap;
-							}
-						});
+						const renderSupportedIds: string[][] = [];
+						const origRenderFrozen = Reflect.get(legRuntime, "renderFrozen") as PathAliasRuntime["renderFrozen"];
+						Reflect.set(
+							legRuntime,
+							"renderFrozen",
+							function (this: PathAliasRuntime, ...args: Parameters<typeof origRenderFrozen>) {
+								renderSupportedIds.push([...(args[3].supportedIds ?? [])]);
+								const origMap = Array.prototype.map;
+								Array.prototype.map = function <T, U>(
+									this: T[],
+									callbackfn: (value: T, index: number, array: T[]) => U,
+									thisArg?: unknown,
+								): U[] {
+									const first = this[0] as { id?: unknown; path?: unknown } | undefined;
+									if (typeof first?.id === "string" && typeof first?.path === "string") renderEntryMapCalls++;
+									return origMap.call(this, callbackfn, thisArg) as U[];
+								};
+								try {
+									return origRenderFrozen.apply(this, args);
+								} finally {
+									Array.prototype.map = origMap;
+								}
+							},
+						);
 
 						const legWork = observeHistoryWork(legHist);
 						legRuntime.sync(legHist, true).commitTable?.();
 						expect(legWork.auditRowsMaterialized).toBe(16);
-						expect(renderSupportedIdsCount).toBe(1);
+						expect(renderSupportedIds).toEqual([["p/l0"]]);
 						expect(renderEntryMapCalls).toBe(0);
 						const legendIds = Reflect.get(legRuntime, "legendIds") as Set<string>;
 						expect(legendIds.has("p/l0")).toBe(true);
@@ -4104,6 +4121,7 @@ describe("Active-work empirical proactivity", () => {
 						legRuntime.sync(legHist, true).commitTable?.();
 						expect(legSuffixWork.oldRowsRead).toBe(0);
 						expect(legSuffixWork.auditRowsMaterialized).toBe(16);
+						expect(renderSupportedIds).toEqual([["p/l0"], ["p/l0"]]);
 						expect(renderEntryMapCalls).toBe(0);
 					} finally {
 						legRuntime.close();

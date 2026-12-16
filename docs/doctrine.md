@@ -37,9 +37,16 @@ This placement creates no new delivery or consumption record. It ends when that 
 request window or the submission ends.
 Enforced by: packages/coding-agent/src/core/context/path-alias-table.ts; packages/coding-agent/src/core/context/prefix-stability.ts; packages/coding-agent/src/core/parent-input-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/parent-note-request-loop.test.ts
 
+**Planner records preserve an isolated request's history.** Commit a data-only snapshot of each new
+record to the isolated history. Keep the original for public events and persistence. An ordinary
+append or replay must not rescan the accepted prefix. Mutable rows cannot certify reuse.
+Enforced by: packages/coding-agent/src/kernel/transient-records.ts; packages/coding-agent/test/provider-request-budget-work.test.ts
+
 **Legacy path aliases need visible evidence.** Check a summary slice or a continuation of a sent
 prefix against the admitted history once. A visible path outside the slice can support its alias.
 A withheld parent note or an excluded local shell command cannot. Do not rewrite the saved history.
+When the legend and stored table name the same unresolved path in the same directory, check each
+new text once for both.
 Enforced by: packages/coding-agent/src/kernel/messages.ts; packages/coding-agent/src/core/compaction-support.ts; packages/coding-agent/test/active-work-proactivity.test.ts
 
 **Query visibility preserves prefix custody and reports its signed cost.** A relevance verdict is

@@ -15,6 +15,7 @@
 
 - The workbench groups open findings by source. Use `/verification list` for details. Replaying a review after a repair no longer duplicates an open finding.
 - The return brief groups repeated questions and skips obsolete or already reviewed worker requests.
+- Compaction keeps path aliases supported by visible messages. Saving an alias legend no longer forces Pi to reread an unchanged request history.
 - System One records conservative decisions for routine uncertainty instead of letting the counter grow. Pending model-fit questions and failed saves remain visible.
 - Pi can continue authorized work after a one-shot command or HTTP check. The owner session receives the match without external text and checks the current result before acting.
 

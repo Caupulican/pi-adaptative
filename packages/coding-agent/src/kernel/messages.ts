@@ -169,7 +169,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	return convertTranscriptSlice(messages);
 }
 
-/** Check legacy aliases once against the visible history, even when only a slice goes on the wire. */
+/** Convert only the selected rows, checking path aliases against the full visible history. */
 export function convertTranscriptSlice(
 	messages: readonly AgentMessage[],
 	evidenceMessages?: readonly AgentMessage[],

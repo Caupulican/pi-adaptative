@@ -1,4 +1,5 @@
 import type { AgentContext } from "./loop-config.ts";
+import { immutableHistoryMessage, messageHistoryVersion } from "./message-revision.ts";
 import { createCustomMessage } from "./messages.ts";
 import { PrefixFoldByFirstItem } from "./prefix-fold.ts";
 import {
@@ -617,8 +618,16 @@ export async function commitTransientRecords(
 	onCommitted: ((records: AgentMessage[]) => void | Promise<void>) | undefined,
 ): Promise<AgentContext> {
 	if (pendingRecords.length === 0) return sourceContext;
-	const committed: AgentContext = { ...sourceContext, messages: [...sourceContext.messages, ...pendingRecords] };
-	for (const record of pendingRecords) committedPlannerRecords.add(record);
+	// Keep public event records live. An isolated request needs its own immutable rows to prove the next append.
+	const isolated = messageHistoryVersion(sourceContext.messages) !== undefined;
+	const messages = [...sourceContext.messages];
+	for (const record of pendingRecords) {
+		const row = isolated ? (immutableHistoryMessage(record) ?? record) : record;
+		committedPlannerRecords.add(record);
+		if (row !== record) committedPlannerRecords.add(row);
+		messages.push(row);
+	}
+	const committed: AgentContext = { ...sourceContext, messages };
 	await onCommitted?.(pendingRecords);
 	return committed;
 }
