@@ -75,7 +75,7 @@ export const peerReviewRequestSchema = Type.Object(
 		recover: Type.Optional(
 			Type.Boolean({
 				description:
-					"Explicitly retry a previously unavailable review after its cause was addressed; never reroll a completed review.",
+					"Retry an unavailable or disposed attempt after addressing its cause. Unresolved attempts cannot be retried.",
 			}),
 		),
 		stage: Type.Union([Type.Literal("plan"), Type.Literal("delivery")]),

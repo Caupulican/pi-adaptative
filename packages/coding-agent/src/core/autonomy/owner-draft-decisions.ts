@@ -6,7 +6,7 @@
  */
 
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import { SessionAppendCommittedError } from "../../kernel/session/session-append-receipt.ts";
+import { appendCommittedCustomEntry } from "../../kernel/session/session-append-receipt.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import {
 	type EdgeCall,
@@ -151,16 +151,5 @@ export function appendOutwardDraftReleased(
 		at: new Date().toISOString(),
 		...(others.length ? { alsoReleased: others } : {}),
 	};
-	try {
-		manager.appendCustomEntry(OUTWARD_DRAFT_STATE_CUSTOM_TYPE, released);
-	} catch (error) {
-		if (!(error instanceof SessionAppendCommittedError) || error.receipt.entries.length !== 1) throw error;
-		const committed = manager.getEntry(error.receipt.entries[0]!.id);
-		if (
-			committed?.type !== "custom" ||
-			committed.customType !== OUTWARD_DRAFT_STATE_CUSTOM_TYPE ||
-			committed.data !== released
-		)
-			throw error;
-	}
+	appendCommittedCustomEntry(manager, OUTWARD_DRAFT_STATE_CUSTOM_TYPE, released);
 }

@@ -1000,6 +1000,29 @@ findings and keep an evidence gap when none survive. Resume interrupted older ex
 their recorded policy. Equivalent new requests reuse one decision regardless of property order.
 Enforced by: packages/coding-agent/test/peer-review.test.ts
 
+**Each paid peer attempt owns its report.** Join the same live attempt. A timeout without a
+saved result leaves its outcome unresolved. Require an explicit disposition after inspection
+before paying for a retry. Recover a retained result by its original binding. Reporting,
+verification registration and resolution are separate decisions.
+Enforced by: packages/coding-agent/test/peer-review.test.ts
+
+**Foreground ownership follows the submission epoch.** Release exclusive history access as
+cleanup starts. Keep the turn busy until cleanup finishes. A borrowed history reader or an
+older callback cannot release a newer submission.
+Enforced by: packages/coding-agent/test/session-work-state.test.ts
+
+**A committed checkpoint survives cancellation.** Reject work that lost its branch or chat
+before commit. Keep checkpoint identity independent of whether the turn should continue.
+After commit, report the applied outcome once, including on shutdown or a failed notification.
+Enforced by: packages/coding-agent/test/compaction-operation.test.ts
+
+**Session replacement has one owner.** If pending input cannot transfer, discard the
+candidate before retiring the current session. After retirement, either finish activation,
+restore the previous session, or report failed
+recovery. Shutdown prevents an unfinished activation from committing. Cleanup failures cannot
+undo a completed activation or a successful restoration.
+Enforced by: packages/coding-agent/test/agent-session-runtime.test.ts; packages/coding-agent/test/queued-message-send-now.test.ts
+
 **The live view is not the audit log.** The workbench counts open peer findings, missing evidence and
 other checks separately. Use `/verification list` for those details and `/verify list` for retained
 failed checks. Completing a goal does not clear a failed check. A reviewed worker mutation is not
@@ -1015,9 +1038,15 @@ Enforced by: packages/tui/test/terminal-render-diff.test.ts; packages/tui/test/p
 **Reading and following are distinct states.** Keep the visible entry across new output,
 resizing, live eviction and same-branch compaction. The action transcript has its own position.
 Count displayed rows across saved pages, including ranges where tool records project to no
-prose. Cancel superseded reads. Retry a failed automatic read only after an explicit gesture
+prose. Bind reads to the branch, direction and boundary. Cancel superseded reads.
+Retry a failed automatic read only after an explicit gesture
 or a change to the underlying view. Follow again on reaching the tail or choosing Latest.
 Enforced by: packages/coding-agent/test/workbench-history-pager.test.ts; packages/coding-agent/test/session-history-page.test.ts; packages/coding-agent/test/transcript-pager.test.ts; packages/coding-agent/test/tui-transcript-retention.test.ts; packages/coding-agent/test/workbench-panes.test.ts
+
+**Capture and dispatch must agree on the mouse owner.** Give each gesture to the terminal,
+workbench or focused transcript. Cancel an unfinished gesture when ownership changes or
+navigation replaces the displayed target.
+Enforced by: packages/coding-agent/test/transcript-pager.test.ts; packages/coding-agent/test/workbench-panes.test.ts
 
 **The active control must stay visible and act on the displayed target.** Size pickers from
 the available rows and keep the active choice with its search cursor when both fit. During
@@ -1025,7 +1054,10 @@ rename, the cursor must be on the row showing the name being edited. Suppress
 hidden destructive confirmations. Page through selectable entries even when a resource group
 or a message takes several rows. Preserve the editor and active work before optional widgets.
 Use the active key bindings and copy from the selected chat. Discard a stale copy if its target changes.
-Enforced by: packages/coding-agent/test/workbench-dock.test.ts; packages/coding-agent/test/workbench-status-bar.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/session-selector-cache.test.ts; packages/coding-agent/test/tree-config-viewport.test.ts; packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/bot-chat-visibility-and-notices.test.ts; packages/coding-agent/test/interactive-command-composition.test.ts
+Keep edits with the selected destination while history loads. Only the latest selection can
+commit, restore the prior draft or hand an addressed message to Root. Keep a superseded
+message recoverable on its original chat until that draft is visible again.
+Enforced by: packages/coding-agent/test/workbench-dock.test.ts; packages/coding-agent/test/workbench-status-bar.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/session-selector-cache.test.ts; packages/coding-agent/test/tree-config-viewport.test.ts; packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/bot-chat-visibility-and-notices.test.ts; packages/coding-agent/test/interactive-command-composition.test.ts; packages/coding-agent/test/chat-draft-preservation.test.ts
 
 **Status and actions must agree with the evidence.** A successful wrapper can contain failures
 or refusals. Identify them even when output is clipped. Distinguish unknown execution from work
@@ -1033,6 +1065,9 @@ that never ran, and a pending review attempt from a saved report. A background h
 still in progress. A success mark or inferred write diff requires a successful operation receipt.
 Show a question only if it reached the user and offer Send now only when the current queue
 can be delivered that way. Undelivered input belongs to its original session and chat.
+Send now waits for the original turn to drain. Honor the delivery ledger once. Never
+resubmit uncertain or withdrawn input. Restore pasted ranges and images with their text
+and transfer each undelivered entry to the retiring session only once.
 When a turn ends with input still queued, preserve the failure or cancellation label and
 the applicable queue action before showing cost details.
 Enforced by: packages/coding-agent/test/workbench-tool-preview.test.ts; packages/coding-agent/test/tool-failure-text.test.ts; packages/coding-agent/test/question-conversation.test.ts; packages/coding-agent/test/workbench-conversation.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/workbench-status.test.ts; packages/coding-agent/test/queued-message-send-now.test.ts

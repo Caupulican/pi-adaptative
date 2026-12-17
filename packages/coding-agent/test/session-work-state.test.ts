@@ -1,11 +1,119 @@
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { AgentSessionMessageDelivery } from "../src/core/agent-session-message-delivery.ts";
 import { AgentSessionWorkState } from "../src/core/agent-session-work-state.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
 import { runningBackgroundToolTaskCount } from "../src/core/background-tool-task-views.ts";
+import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
+import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
+import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { RuntimeGenerationAdmission, type RuntimeMutationHandoff } from "../src/core/runtime-generation-admission.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { Agent, AgentBusyError } from "../src/kernel/agent.ts";
 import { SessionAppendCommittedError } from "../src/kernel/session/session-append-receipt.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+it("keeps one foreground lease across recovery and cleanup, then fences stale callbacks", async () => {
+	using home = mkdtempDisposableSync(join(tmpdir(), "pi-foreground-lease-"));
+	const agent = new Agent();
+	const prompt = vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
+	const resume = vi.spyOn(agent, "continue").mockResolvedValue(undefined);
+	const abort = vi.spyOn(agent, "abort");
+	const runtimeAdmission = new RuntimeGenerationAdmission();
+	let expired: (() => RuntimeMutationHandoff) | undefined;
+	let released = 0;
+	const foreground = new ForegroundRecoveryController({
+		agent,
+		runtimeAdmission,
+		settingsManager: SettingsManager.inMemory(),
+		modelRegistry: ModelRegistry.inMemory(AuthStorage.inMemory()),
+		failureCorpus: new FailureCorpusRecorder({ filePath: join(home.path, "failures.jsonl") }),
+		getContextWindow: () => 8192,
+		getInheritedOrigin: () => undefined,
+		emit: () => {},
+		checkCompaction: async () => false,
+		onSuccessfulAssistant: () => {},
+		applyFailoverModel: () => undefined,
+		prepareRun: async () => {},
+		settleRuntimeUpdate: async (_, begin) => {
+			expect(foreground.hasLiveConsumer).toBe(true);
+			expect(() => foreground.beginHistoryRewrite()).toThrow(/while a turn is running/);
+			if (expired) {
+				expect(expired).toThrow(AgentBusyError);
+				return undefined;
+			}
+			expired = begin;
+			runtimeAdmission.tryBeginMutation({ action: "update", ownerHandoff: begin() }).release();
+			return "continue";
+		},
+		afterRun: async (begin) => {
+			expect(foreground.isRunActive).toBe(true);
+			expect(foreground.hasLiveConsumer).toBe(false);
+			expect(foreground.tryAcquireSubmission()).toBeUndefined();
+			foreground.beginHistoryRewrite().release();
+			runtimeAdmission.tryBeginMutation({ action: "reload", ownerHandoff: begin() }).release();
+			expired = begin;
+		},
+		onSubmissionReleased: (lease) => {
+			expect(foreground.ownsSubmission(lease)).toBe(true);
+			if (++released === 1) expect(() => foreground.releaseSubmission(lease)).toThrow(AgentBusyError);
+			if (released === 3) expect(() => foreground.beginHistoryRewrite()).toThrow(/while a turn is running/);
+		},
+	});
+	const stale = new AbortController();
+	const lease = foreground.tryAcquireSubmission()!;
+	const detach = foreground.bindSubmissionSignal(stale.signal);
+	try {
+		foreground.beginHistoryRewrite().release();
+		foreground.beginTurnPreparation(lease);
+		expect(() => foreground.beginHistoryRewrite()).toThrow(/while a turn is running/);
+		const completion = foreground.runAgentPrompt({ role: "user", content: "work", timestamp: 1 }, lease);
+		expect(() => foreground.releaseSubmission(lease)).toThrow(AgentBusyError);
+		expect(foreground.hasLiveConsumer).toBe(false);
+		const idle = vi.fn();
+		const settled = foreground.waitForIdle().then(idle);
+		await completion;
+		expect(prompt).toHaveBeenCalledOnce();
+		expect(resume).toHaveBeenCalledOnce();
+		expect(expired).toThrow(AgentBusyError);
+		expect(foreground.getResourceSnapshot()).toMatchObject({ submissionEpoch: lease.epoch, activeRuns: 0 });
+		expect(idle).not.toHaveBeenCalled();
+		foreground.releaseSubmission(lease);
+		await settled;
+		expect(idle).toHaveBeenCalledOnce();
+		const reader = runtimeAdmission.tryAdmitWork({ kind: "foreground", label: "borrowed" })!;
+		const next = foreground.tryAcquireSubmission(reader)!;
+		expect(next.epoch).toBeGreaterThan(lease.epoch);
+		stale.abort();
+		expect(abort).not.toHaveBeenCalled();
+		expect(() => foreground.releaseSubmission(lease)).toThrow(/another caller/);
+		expect(foreground.ownsSubmission(next)).toBe(true);
+		const rewrite = foreground.beginHistoryRewrite();
+		const cancelled = foreground.runAgentContinuation(next);
+		foreground.abortSubmission("cancel history wait");
+		rewrite.release();
+		await cancelled;
+		expect(abort).toHaveBeenCalledExactlyOnceWith("cancel history wait");
+		expect(resume).toHaveBeenCalledOnce();
+		expect(foreground.getResourceSnapshot()).toMatchObject({ activeRuns: 0, idleWaiters: 0 });
+		foreground.releaseSubmission(next);
+		expect(released).toBe(2);
+		reader.assertCurrent();
+		reader.release();
+		const undispatched = foreground.tryAcquireSubmission()!;
+		foreground.beginTurnPreparation(undispatched);
+		foreground.releaseSubmission(undispatched);
+		expect(released).toBe(3);
+		foreground.beginHistoryRewrite().release();
+		runtimeAdmission.tryBeginMutation({ action: "check release" }).release();
+	} finally {
+		detach();
+		foreground.shutdown();
+	}
+});
 
 it("checks foreground custody and any turn armed by the watchdog before settlement", async () => {
 	let busy = true;

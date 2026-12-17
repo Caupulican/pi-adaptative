@@ -35,6 +35,14 @@ function goalStatusWord(status: string): string {
 }
 
 export const SESSIONS = {
+	replacement: {
+		restartRequired: "A recuperação da sessão falhou. Reinicie o Pi antes de trocar de sessão.",
+		failure: {
+			teardown: "O Pi não conseguiu encerrar a sessão anterior.",
+			activation: "O Pi não conseguiu iniciar a nova sessão.",
+		},
+		incompleteCleanup: "Sua sessão anterior está ativa novamente. Algumas etapas da limpeza falharam.",
+	},
 	hosted: {
 		phone: (pid: number) =>
 			`Esta é a sessão do telefone; o daemon em segundo plano (pid ${pid}) a hospeda. Pare o daemon para abri-la aqui (\`/bot daemon stop\`).`,

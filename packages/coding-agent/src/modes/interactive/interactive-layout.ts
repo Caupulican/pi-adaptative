@@ -2,7 +2,7 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage } from "@caupulican/pi-ai";
-import { type Container, type EditorComponent, isMouseSequence, type TUI } from "@caupulican/pi-tui";
+import { type Component, type Container, type EditorComponent, isMouseSequence, type TUI } from "@caupulican/pi-tui";
 import { APP_NAME } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../../core/autonomy/lane-tracker.ts";
@@ -192,32 +192,59 @@ export interface HumanInputTally {
 	answered: number;
 }
 
+type MouseOwner =
+	| { kind: "terminal" | "detached" }
+	| { kind: "workbench"; focus: Component | null }
+	| { kind: "transcript"; focus: TranscriptPager };
+
 /** Mouse capture and dispatch must agree on which surface owns the next report. */
 export function bindWorkbenchInput(
 	ui: TUI,
 	controller: Pick<WorkbenchController, "cancelPointerGesture" | "handleInput">,
 	isInteractive: () => boolean,
 	mouseEnabled: () => boolean,
+	cancelPendingPaste?: () => void,
 ): () => void {
-	const transcriptOwnsMouse = () => {
-		const focused = ui.getFocusedComponent?.();
-		if (!(focused instanceof TranscriptPager)) return false;
-		if (mouseEnabled()) return true;
-		focused.clearSelection();
-		return false;
+	const terminal = { kind: "terminal" } as const;
+	let owner: MouseOwner = terminal;
+	const transfer = (next: MouseOwner): MouseOwner => {
+		const previous = owner;
+		owner = next;
+		if (previous.kind === "workbench") {
+			controller.cancelPointerGesture();
+			cancelPendingPaste?.();
+		} else if (previous.kind === "transcript" && previous.focus.focused) {
+			// Disabling capture can end a selection without blurring the pager.
+			previous.focus.clearSelection();
+		}
+		return owner;
 	};
-	ui.setMouseSuspendedPredicate?.(() => {
-		if (isInteractive()) return false;
-		controller.cancelPointerGesture();
-		return !transcriptOwnsMouse();
-	});
+	const resolve = (): MouseOwner => {
+		if (owner.kind === "detached") return owner;
+		if (!mouseEnabled()) return transfer(terminal);
+		const focus = ui.getFocusedComponent?.();
+		if (focus instanceof TranscriptPager) {
+			return owner.kind === "transcript" && owner.focus === focus ? owner : transfer({ kind: "transcript", focus });
+		}
+		if (!isInteractive()) return transfer(terminal);
+		return owner.kind === "workbench" && owner.focus === focus ? owner : transfer({ kind: "workbench", focus });
+	};
+	ui.setMouseSuspendedPredicate?.(() => resolve().kind === "terminal");
+	ui.terminal.setMouseTracking?.(mouseEnabled());
 	const stop = ui.addInputListener((data) => {
-		// Let the TUI deliver captured reports to the focused pager without waking background panes.
-		if (isMouseSequence(data) && transcriptOwnsMouse()) return undefined;
-		return controller.handleInput(data);
+		if (owner.kind === "detached") return undefined;
+		if (!isMouseSequence(data)) return controller.handleInput(data);
+		const target = resolve();
+		if (target.kind === "transcript") return undefined; // TUI delivers to the focused pager.
+		if (target.kind === "workbench") controller.handleInput(data);
+		// A final report can arrive after capture stops. Never pass protocol bytes to the editor.
+		return { consume: true };
 	});
 	return () => {
+		if (owner.kind === "detached") return;
+		transfer({ kind: "detached" });
 		stop();
+		ui.terminal.setMouseTracking?.(false);
 		ui.setMouseSuspendedPredicate?.(undefined);
 	};
 }
@@ -960,6 +987,7 @@ export class InteractiveLayout {
 				set: (enabled) => {
 					port.getSettings().setWorkbenchSetting("mouse", enabled ? "on" : "off");
 					port.ui.terminal.setMouseTracking?.(enabled);
+					port.ui.syncMouseSuspension?.();
 				},
 			},
 			// Only the operator changes the work area; what they chose last time is where it starts.
@@ -1014,7 +1042,15 @@ export class InteractiveLayout {
 		const stored = port.getSettings().getWorkbenchSettings();
 		view.setMouseMode(stored.mouse === "on");
 		view.applyGeometry(stored);
-		this.workbenchInputCleanup = bindWorkbenchInput(port.ui, this.workbenchController, isInteractive, mouseEnabled);
+		this.workbenchInputCleanup = bindWorkbenchInput(
+			port.ui,
+			this.workbenchController,
+			isInteractive,
+			mouseEnabled,
+			() => {
+				this.pasteRequestId++;
+			},
+		);
 		port.ui.addChild(view);
 	}
 }

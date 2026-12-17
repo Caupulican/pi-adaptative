@@ -17,6 +17,7 @@ import { CustomEditor } from "../src/modes/interactive/components/custom-editor.
 import { type EditorSubmitHost, EditorSubmitRouter } from "../src/modes/interactive/editor-submit-router.ts";
 import type { QueuedMessageController } from "../src/modes/interactive/queued-message-controller.ts";
 import type { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
+import type { ClipboardQueueState } from "../src/presentation/clipboard-input.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { getEditorTheme } from "../src/presentation/theme-model.ts";
 
@@ -29,7 +30,7 @@ afterEach(() => {
 });
 
 function setupHarness(
-	overrides: Partial<Pick<BotTeamChatHost, "renderRootConversation">> & {
+	overrides: Partial<Pick<BotTeamChatHost, "renderRootConversation" | "onActiveTargetChanged" | "showStatus">> & {
 		sendBot?: () => Promise<{ delivered: boolean; incarnation: number }>;
 	} = {},
 ) {
@@ -42,6 +43,7 @@ function setupHarness(
 	const keybindings = KeybindingsManager.create(dir);
 	const tui = { requestRender: vi.fn() } as unknown as TUI;
 	const editor = new CustomEditor(tui, getEditorTheme(), keybindings);
+	const clipboard: ClipboardQueueState = { pendingClipboardImages: [], clipboardImageCounter: 0 };
 
 	const sendTeam = vi.fn(async () => ({ deliveries: [] }));
 	const resolveModelSpec = vi.fn(() => ({ provider: "fixture", modelId: "default" }));
@@ -89,16 +91,17 @@ function setupHarness(
 			}) as never,
 		renderRootConversation: overrides.renderRootConversation ?? (async () => {}),
 		appendRenderedMessageToTarget() {},
-		showStatus() {},
+		showStatus: overrides.showStatus ?? (() => {}),
 		showWarning: (message) => warnings.push(message),
 		showError: (message) => errors.push(message),
 		promptForEdit: async () => undefined,
 		openSelectorModal() {},
-		getEditorDraft: () => captureEditorDraft(editor),
-		setEditorDraft: (draft) => restoreEditorDraft(editor, draft),
+		onActiveTargetChanged: overrides.onActiveTargetChanged,
+		getEditorDraft: () => captureEditorDraft(editor, clipboard),
+		setEditorDraft: (draft) => restoreEditorDraft(editor, draft, clipboard),
 	});
 
-	return { store, editor, controller, sendTeam, resolveModelSpec, errors, warnings, dir };
+	return { store, editor, clipboard, controller, sendTeam, resolveModelSpec, errors, warnings, dir };
 }
 
 describe("BotTeamChatController per-target draft preservation (M7)", () => {
@@ -331,6 +334,193 @@ describe("BotTeamChatController per-target draft preservation (M7)", () => {
 		expect(editor.getPastedRanges()).toEqual([{ start: 0, end: "root draft".length }]);
 	});
 
+	it.each(["plain words", "@root plain words", "@unknown plain words"])(
+		"hands off Root text and ranges before a subsequent selection can run for %s",
+		async (input) => {
+			const { controller, editor } = setupHarness();
+			const deliverUserInput = vi.fn();
+			const router = new EditorSubmitRouter(
+				{
+					botTeamChat: controller,
+					editor,
+					session: { getSessionWorkState: () => ({ foregroundBusy: false }), getForegroundActivity: () => ({}) },
+					buildUserInputSubmission: (text: string) => ({ text }),
+					deliverUserInput,
+				} as unknown as EditorSubmitHost,
+				{} as SlashCommandController,
+				{ flushPendingBashComponents: vi.fn() } as unknown as QueuedMessageController,
+			);
+			const start = input.indexOf("words");
+			const routing = router.route(input, [{ start, end: start + 5 }]);
+			const text = input.replace(/^@root /, "");
+			const shifted = text.indexOf("words");
+			expect(deliverUserInput).toHaveBeenCalledExactlyOnceWith({
+				text,
+				pasted: [{ start: shifted, end: shifted + 5 }],
+			});
+			await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+			await routing;
+			expect(editor.getExpandedText()).toBe("");
+		},
+	);
+
+	it.each(["target callback", "router await", "session replacement"] as const)(
+		"keeps the addressed draft and images at their source on a change during %s",
+		async (when) => {
+			let supersede = () => {};
+			const { controller, editor, clipboard, warnings } = setupHarness({
+				onActiveTargetChanged: (target) => {
+					if (target.kind === "root" && when === "target callback") supersede();
+				},
+				showStatus: () => {
+					if (when !== "target callback") queueMicrotask(supersede);
+				},
+			});
+			const deliverUserInput = vi.fn();
+			const submitLiveMessage = vi.fn();
+			const session = {
+				sessionId: "source",
+				getSessionWorkState: () => ({ foregroundBusy: when === "session replacement" }),
+				getForegroundActivity: () => ({}),
+			};
+			const host = {
+				botTeamChat: controller,
+				editor,
+				session,
+				clipboardQueue: clipboard,
+				buildUserInputSubmission: (text: string) => ({ text }),
+				takeClipboardImagesForText: vi.fn(),
+				deliverUserInput,
+			};
+			const router = new EditorSubmitRouter(
+				host as unknown as EditorSubmitHost,
+				{} as SlashCommandController,
+				{ flushPendingBashComponents: vi.fn(), submitLiveMessage } as unknown as QueuedMessageController,
+			);
+			const source = { kind: "bot" as const, agentId: "bot-a" };
+			await controller.switchTarget(source);
+			const attachment = {
+				label: "[Attachment #1]",
+				content: { type: "image" as const, mimeType: "image/png", data: "AQ==" },
+			};
+			clipboard.pendingClipboardImages.push(attachment);
+			clipboard.clipboardImageCounter = 1;
+			const text = `@root work ${attachment.label}`;
+			const pasted = [{ start: 6, end: 10 }];
+			let switched: Promise<void> | undefined;
+			supersede = () => {
+				if (when === "session replacement") host.session = { ...session };
+				else switched = controller.switchTarget({ kind: "bot", agentId: "bot-b" });
+			};
+			await router.route(text, pasted);
+			await switched;
+			expect(deliverUserInput).not.toHaveBeenCalled();
+			expect(submitLiveMessage).not.toHaveBeenCalled();
+			expect(host.takeClipboardImagesForText).not.toHaveBeenCalled();
+			expect(warnings).toEqual([interfaceText().chat.rootSendInterrupted]);
+			expect(controller.hasPendingAddressedInput()).toBe(true);
+			host.session = session;
+			await controller.switchTarget(source);
+			expect(controller.hasPendingAddressedInput()).toBe(false);
+			expect(editor.getExpandedText()).toBe(text);
+			expect(editor.getPastedRanges()).toEqual(pasted);
+			expect(clipboard.pendingClipboardImages).toEqual([attachment]);
+		},
+	);
+
+	it("sends only the addressed image when the next draft pastes the same label during loading", async () => {
+		const loading = Promise.withResolvers<void>();
+		const { controller, editor, clipboard } = setupHarness({ renderRootConversation: () => loading.promise });
+		const deliverUserInput = vi.fn();
+		const router = new EditorSubmitRouter(
+			{
+				botTeamChat: controller,
+				editor,
+				clipboardQueue: clipboard,
+				session: { getSessionWorkState: () => ({ foregroundBusy: false }), getForegroundActivity: () => ({}) },
+				deliverUserInput,
+			} as unknown as EditorSubmitHost,
+			{} as SlashCommandController,
+			{ flushPendingBashComponents: vi.fn() } as unknown as QueuedMessageController,
+		);
+		const source = { kind: "bot" as const, agentId: "bot-a" };
+		await controller.switchTarget(source);
+		const label = "[Attachment #1]";
+		const sent = { type: "image" as const, mimeType: "image/png", data: "AQ==" };
+		const next = { label, content: { ...sent, data: "Ag==" } };
+		clipboard.pendingClipboardImages.push({ label, content: sent });
+		clipboard.clipboardImageCounter = 1;
+		const sending = router.route(`@root send ${label}`);
+		expect(controller.hasPendingAddressedInput()).toBe(true);
+		expect(clipboard.pendingClipboardImages).toEqual([]);
+		editor.setText(`later ${label}`);
+		clipboard.pendingClipboardImages.push(next);
+		clipboard.clipboardImageCounter = 1;
+		loading.resolve();
+		await sending;
+		expect(controller.hasPendingAddressedInput()).toBe(false);
+		expect(deliverUserInput).toHaveBeenCalledExactlyOnceWith({ text: `send ${label}`, images: [sent], pasted: [] });
+		expect(editor.getExpandedText()).toBe(`later ${label}`);
+		expect(clipboard.pendingClipboardImages).toEqual([next]);
+		await controller.switchTarget(source);
+		expect(editor.getExpandedText()).toBe("");
+		expect(clipboard.pendingClipboardImages).toEqual([]);
+	});
+
+	it("keeps an interrupted send pending until the source is visible, even when the old history finishes later", async () => {
+		const loading = Promise.withResolvers<void>();
+		const { controller, editor } = setupHarness({ renderRootConversation: () => loading.promise });
+		const source = { kind: "bot" as const, agentId: "bot-a" };
+		editor.setText("ordinary Root text");
+		await controller.switchTarget(source);
+		expect(controller.hasPendingAddressedInput()).toBe(false);
+		const sending = controller.tryInterceptSubmission("@root interrupted");
+		expect(controller.hasPendingAddressedInput()).toBe(true);
+		await controller.switchTarget({ kind: "bot", agentId: "bot-b" });
+		expect(controller.hasPendingAddressedInput()).toBe(true);
+		await controller.switchTarget(source);
+		expect(editor.getExpandedText()).toBe("@root interrupted");
+		expect(controller.hasPendingAddressedInput()).toBe(false);
+		loading.resolve();
+		expect(await sending).toBe(true);
+		expect(editor.getExpandedText()).toBe("@root interrupted");
+		expect(controller.hasPendingAddressedInput()).toBe(false);
+	});
+
+	it.each(["editor", "history"])(
+		"releases retirement after a failed %s returns the submission to its source",
+		async (step) => {
+			const { controller, editor } = setupHarness({
+				renderRootConversation: async () => {
+					throw new Error("history");
+				},
+			});
+			await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+			if (step === "editor")
+				vi.spyOn(editor, "setText").mockImplementationOnce(() => {
+					throw new Error("editor");
+				});
+			await expect(controller.tryInterceptSubmission("@root failed")).rejects.toThrow(step);
+			expect(editor.getExpandedText()).toBe("@root failed");
+			expect(controller.hasPendingAddressedInput()).toBe(false);
+		},
+	);
+
+	it.each(["command", "store"])("does not block retirement for a source removed by the %s", async (how) => {
+		const loading = Promise.withResolvers<void>();
+		const { controller, store } = setupHarness({ renderRootConversation: () => loading.promise });
+		store.upsertTeam({ teamId: "squad", memberAgentIds: ["bot-a"] });
+		await controller.switchTarget({ kind: "team", teamId: "squad" });
+		const sending = controller.tryInterceptSubmission("@root interrupted");
+		expect(controller.hasPendingAddressedInput()).toBe(true);
+		if (how === "command") await controller.handleTargetCommand("team", "delete squad");
+		else store.deleteTeam("squad");
+		expect(controller.hasPendingAddressedInput()).toBe(false);
+		loading.resolve();
+		expect(await sending).toBe(true);
+		expect(controller.hasPendingAddressedInput()).toBe(false);
+	});
+
 	it("preserves large compressed pastes, pasted ranges, and per-target undo history without leaking undo across targets", async () => {
 		const { editor, controller } = setupHarness();
 
@@ -374,7 +564,7 @@ describe("BotTeamChatController per-target draft preservation (M7)", () => {
 		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
 		expect(editor.getText()).toBe("");
 
-		// User sends an @root message from bot-a: switches to Root with preserveDraft: false so caller can submit & clear.
+		// An addressed return to Root parks the saved draft until the next ordinary visit.
 		editor.setText("@root deploy check");
 		const consumed = await controller.tryInterceptSubmission("@root deploy check");
 		expect(consumed).toBe(false);
@@ -440,7 +630,7 @@ describe("BotTeamChatController per-target draft preservation (M7)", () => {
 		expect(midSwitchText).toBe("root base pasted-token done");
 
 		// Pressing Enter while history is pending routes to Root (not bot-a).
-		await expect(controller.tryInterceptSubmission(midSwitchText)).resolves.toBe(false);
+		expect(controller.tryInterceptSubmission(midSwitchText)).toBe(false);
 
 		await vi.waitFor(() => expect(resolveRootHistory).toBeTypeOf("function"));
 		resolveRootHistory?.();

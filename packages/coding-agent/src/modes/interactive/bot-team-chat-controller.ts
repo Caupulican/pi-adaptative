@@ -1,4 +1,4 @@
-import type { Container, EditorComponent, EditorTextRange, TUI } from "@caupulican/pi-tui";
+import type { Container, EditorComponent, TUI } from "@caupulican/pi-tui";
 import { isChatBot } from "../../core/bots/bot-roster.ts";
 import type { AwayChannelStatus } from "../../core/channels/away-channels.ts";
 import type { BotExecutionRoute } from "../../core/delegation/bot-creation.ts";
@@ -28,6 +28,7 @@ import {
 	type UpsertPersistentTeamInput,
 } from "../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import type { OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { isModelReference } from "../../core/model-resolver.ts";
 import type { WorkerReceiptOrigin } from "../../core/orchestration/worker-receipt-origin.ts";
@@ -43,7 +44,8 @@ import { describeBotDaemonStatusLines } from "./bot-daemon-status.ts";
 import { currentActivity, TargetChatViewRegistry } from "./bot-team-chat-target-view.ts";
 import { formatBotList, formatBotSend, formatRoutineList, formatTeamList, formatTeamSend } from "./bot-team-lines.ts";
 import { chatRoutine, parseBotSchedule, routineScheduleLabel } from "./chat-routines.ts";
-import { type ChatBadgeSource, formatActiveChatTargetBadge, targetKey } from "./chat-target-badge.ts";
+import { type ChatEditorDraft, ChatSwitch, type ChatSwitchHost, ROOT_TARGET } from "./chat-switch.ts";
+import { type ChatBadgeSource, formatActiveChatTargetBadge } from "./chat-target-badge.ts";
 import { botDisplayText, botStateGlyph, REMOTE_MARK } from "./components/bot-state-mark.ts";
 import { editorWords } from "./components/custom-editor.ts";
 import { teamSpeakerTone } from "./components/custom-message.ts";
@@ -93,12 +95,7 @@ export interface BotTeamChatSessionPort extends ChatBadgeSource {
 	};
 }
 
-export interface ChatEditorDraft {
-	text: string;
-	pasted?: readonly EditorTextRange[];
-	undoState?: unknown;
-	clipboard?: ClipboardQueueState;
-}
+export type { ChatEditorDraft } from "./chat-switch.ts";
 
 function cloneUndoStack(raw: unknown): unknown {
 	if (!raw || typeof raw !== "object") return undefined;
@@ -143,7 +140,7 @@ export function restoreEditorDraft(
 	if (undo) Reflect.set(editor, "undoStack", cloneUndoStack(draft.undoState) ?? new undo.constructor());
 }
 
-export interface BotTeamChatHost {
+export interface BotTeamChatHost extends ChatSwitchHost {
 	readonly ui: TUI;
 	getSessionPort(): BotTeamChatSessionPort;
 	renderRootConversation(): Promise<void>;
@@ -159,13 +156,7 @@ export interface BotTeamChatHost {
 	/** Opens a multi-line editor panel with `prefill`; undefined when the owner cancels. Text is returned exactly as typed. */
 	promptForEdit(title: string, prefill: string): Promise<string | undefined>;
 	openSelectorModal(): void;
-	getEditorDraft?: () => ChatEditorDraft;
-	setEditorDraft?: (draft: ChatEditorDraft) => void;
-	onRootDraftRestored?(): void;
-	onActiveTargetChanged?(target: ActiveChatTarget): void;
 }
-
-const ROOT_TARGET: ActiveChatTarget = { kind: "root" };
 
 /** Split off the first whitespace-delimited token; the remainder keeps its interior spacing. */
 function splitHead(text: string): [string, string] {
@@ -178,18 +169,19 @@ function splitHead(text: string): [string, string] {
 }
 
 export class BotTeamChatController {
-	private activeTarget: ActiveChatTarget = ROOT_TARGET;
-	private committedTarget: ActiveChatTarget = ROOT_TARGET;
-	private activeTargetCustodyKey = "__root__";
-	private committedTargetCustodyKey = "__root__";
-	private switchGeneration = 0;
+	private readonly selection: ChatSwitch;
 	private unsubscribeUpdates?: () => void;
-	private refreshQueued = false;
+	private refreshQueued?: ChatSwitch["editor"];
 	private readonly host: BotTeamChatHost;
 	private readonly targetViews = new TargetChatViewRegistry();
 
 	constructor(host: BotTeamChatHost) {
 		this.host = host;
+		this.selection = new ChatSwitch(host, (target) => this.targetCustodyKey(target));
+	}
+
+	private get activeTarget(): ActiveChatTarget {
+		return this.selection.editor.target;
 	}
 
 	getActiveContainer(): Container | undefined {
@@ -200,9 +192,8 @@ export class BotTeamChatController {
 	getTargetMessagesForCopy(): readonly AgentMessage[] | undefined {
 		const target = this.activeTarget;
 		const changed = interfaceText().panes.executionPane.copyChatChanged;
-		if (target !== this.committedTarget) throw new Error(changed);
+		if (!this.selection.canCopy) throw new Error(changed);
 		if (target.kind === "root") return undefined;
-		if (this.targetCustodyKey(target) !== this.committedTargetCustodyKey) throw new Error(changed);
 		const port = this.host.getSessionPort();
 		const messages =
 			target.kind === "bot" ? this.botChatMessages(port, target.agentId) : port.readTeamChatMessages(target.teamId);
@@ -222,22 +213,11 @@ export class BotTeamChatController {
 		this.targetViews.reset();
 	}
 
-	/** Per-target unsent editor drafts (expanded text, pasted ranges, undo stack) so switching chats preserves them. */
-	private readonly drafts = new Map<string, ChatEditorDraft>();
-	private skippedRestoreKey?: string;
-
 	/** A replaced session must not keep painting into the previous one's chat, so the view returns to Root. */
 	private resetTargetToRoot(): void {
-		this.drafts.clear();
-		this.skippedRestoreKey = undefined;
+		this.refreshQueued = undefined;
 		this.resetViews();
-		const needsNotify = targetKey(this.committedTarget) !== undefined;
-		this.switchGeneration++;
-		this.activeTarget = ROOT_TARGET;
-		this.committedTarget = ROOT_TARGET;
-		this.activeTargetCustodyKey = "__root__";
-		this.committedTargetCustodyKey = "__root__";
-		if (needsNotify) this.host.onActiveTargetChanged?.(this.activeTarget);
+		this.selection.reset();
 	}
 
 	private targetCustodyKey(target: ActiveChatTarget): string {
@@ -251,14 +231,6 @@ export class BotTeamChatController {
 		if (bot && !bot.retired) return `bot:${target.agentId}:${bot.createdAt}`;
 		const view = port.listPersistentBots().find((b) => b.agentId === target.agentId);
 		return view && view.state !== "retired" ? `bot:${target.agentId}:live` : `bot:${target.agentId}:none`;
-	}
-
-	private purgeDraftsForTarget(kind: "bot" | "team", id: string): void {
-		const prefix = `${kind}:${id}:`;
-		for (const key of this.drafts.keys()) {
-			if (key.startsWith(prefix)) this.drafts.delete(key);
-		}
-		if (this.skippedRestoreKey?.startsWith(prefix)) this.skippedRestoreKey = undefined;
 	}
 
 	/** Subscribe to bot and team updates. Re-binding replaces the previous subscription. */
@@ -287,7 +259,6 @@ export class BotTeamChatController {
 	dispose(): void {
 		this.unsubscribeUpdates?.();
 		this.unsubscribeUpdates = undefined;
-		this.refreshQueued = false;
 		this.resetTargetToRoot();
 	}
 
@@ -301,7 +272,11 @@ export class BotTeamChatController {
 
 	/** An addressed return to Root can leave its existing draft parked until the next normal switch. */
 	isRootDraftActive(): boolean {
-		return this.isRootChatActive() && this.skippedRestoreKey !== this.activeTargetCustodyKey;
+		return this.selection.rootDraftActive;
+	}
+
+	hasPendingAddressedInput(): boolean {
+		return this.selection.hasPendingAddressedInput();
 	}
 
 	/** Routes interactive target picks from pane/selector UI through the surfaced error boundary. */
@@ -347,59 +322,8 @@ export class BotTeamChatController {
 		};
 	}
 
-	async switchTarget(target: ActiveChatTarget, options?: { preserveDraft?: boolean }): Promise<void> {
-		const prevKey = this.activeTargetCustodyKey;
-		const nextKey = this.targetCustodyKey(target);
-		if (targetKey(this.activeTarget) === targetKey(target) && prevKey === nextKey) return;
-		const preserveDraft = options?.preserveDraft !== false && Boolean(this.host.setEditorDraft);
-		const prevSkippedRestoreKey = this.skippedRestoreKey;
-		const hadCommittedMatch = this.committedTargetCustodyKey === prevKey;
-
-		// Swap draft custody synchronously before awaiting history load so mid-switch edits belong to `target`.
-		if (preserveDraft && this.host.setEditorDraft) {
-			if (this.host.getEditorDraft) {
-				const outgoing = this.host.getEditorDraft();
-				const hasText = Boolean(outgoing.text || outgoing.pasted?.length);
-				const hasUndo = Boolean((outgoing.undoState as { length?: number } | undefined)?.length);
-				if (hasText || (this.skippedRestoreKey !== prevKey && hasUndo)) this.drafts.set(prevKey, outgoing);
-				else if (this.skippedRestoreKey !== prevKey) this.drafts.delete(prevKey);
-			}
-			if (this.skippedRestoreKey === prevKey || this.skippedRestoreKey === nextKey)
-				this.skippedRestoreKey = undefined;
-			this.host.setEditorDraft(this.drafts.get(nextKey) ?? { text: "" });
-		} else if (!preserveDraft && this.drafts.has(nextKey)) {
-			// Remember an un-restored saved draft (e.g. Root before @root return) so a later empty leave does not erase it.
-			this.skippedRestoreKey = nextKey;
-		}
-
-		const generation = ++this.switchGeneration;
-		this.activeTarget = target;
-		this.activeTargetCustodyKey = nextKey;
-		try {
-			if (preserveDraft && this.isRootDraftActive()) this.host.onRootDraftRestored?.();
-			await this.refreshActiveChatView();
-		} catch (error) {
-			if (this.switchGeneration === generation) {
-				const rollbackKey = this.committedTargetCustodyKey;
-				this.activeTarget = this.committedTarget;
-				this.activeTargetCustodyKey = rollbackKey;
-				if (preserveDraft && this.host.setEditorDraft) {
-					if (this.host.getEditorDraft) {
-						const midFlight = this.host.getEditorDraft();
-						if (midFlight.text || midFlight.pasted?.length) this.drafts.set(nextKey, midFlight);
-					}
-					if (hadCommittedMatch && prevSkippedRestoreKey === prevKey)
-						this.skippedRestoreKey = prevSkippedRestoreKey;
-					this.host.setEditorDraft(this.drafts.get(rollbackKey) ?? { text: "" });
-					if (this.isRootDraftActive()) this.host.onRootDraftRestored?.();
-				}
-			}
-			throw error;
-		}
-		if (this.switchGeneration !== generation) return;
-		this.committedTarget = target;
-		this.committedTargetCustodyKey = nextKey;
-		this.host.onActiveTargetChanged?.(target);
+	async switchTarget(target: ActiveChatTarget): Promise<void> {
+		await this.selection.select(target, () => this.refreshActiveChatView());
 	}
 
 	async refreshActiveChatView(): Promise<void> {
@@ -409,11 +333,32 @@ export class BotTeamChatController {
 		this.renderTeamChat(target.teamId);
 	}
 
+	/** After the last await, transfer only the original session's still-current addressed draft. */
+	claimRootDelivery(original: OwnerWords, sessionCurrent: boolean): ChatEditorDraft | undefined {
+		const draft = this.selection.finishAddress(original, sessionCurrent ? "submit" : "cancel");
+		if (!draft) this.host.showWarning(interfaceText().chat.rootSendInterrupted);
+		return draft;
+	}
+
+	private async addressRoot(rawText: string, original?: OwnerWords): Promise<boolean> {
+		const input = original ?? { text: rawText };
+		const destination = await this.selection.select(ROOT_TARGET, () => this.refreshActiveChatView(), input);
+		if (!destination || this.selection.editor !== destination) {
+			this.host.showWarning(interfaceText().chat.rootSendInterrupted);
+			return true;
+		}
+		this.host.showStatus(interfaceText().chat.switchedToRoot);
+		// A direct caller takes ownership on return. The router has another await before delivery.
+		return !original && !this.claimRootDelivery(input, true);
+	}
+
 	/**
 	 * Route a submitted prompt. Returns true when the controller consumed it. Returns false when the
 	 * caller should submit normally; for an `@root` address the caller submits the text from `rootAddressBodyStart(rawText)`.
 	 */
-	async tryInterceptSubmission(rawText: string): Promise<boolean> {
+	tryInterceptSubmission(rawText: string, original?: OwnerWords): boolean | Promise<boolean> {
+		// Enter already cleared the editor. Ordinary Root input must reach its owner in this same turn.
+		if (this.isRootChatActive() && !rawText.trimStart().startsWith("@")) return false;
 		const port = this.host.getSessionPort();
 		const knownBotIds = new Set(port.listPersistentBots().map((b) => b.agentId));
 		const knownTeamIds = new Set(port.listPersistentTeams().map((t) => t.teamId));
@@ -423,11 +368,7 @@ export class BotTeamChatController {
 			const target = addressed.target;
 			switch (target.kind) {
 				case "root":
-					if (!this.isRootChatActive()) {
-						await this.switchTarget(ROOT_TARGET, { preserveDraft: false });
-						this.host.showStatus(interfaceText().chat.switchedToRoot);
-					}
-					return false;
+					return this.isRootChatActive() ? false : this.addressRoot(rawText, original);
 				case "bot":
 				case "team":
 					if (target.kind === "bot" && this.activeTarget.kind === "team")
@@ -551,7 +492,7 @@ export class BotTeamChatController {
 							this.host.showStatus(interfaceText().botTeam.teamDeleted(teamId));
 							if (this.activeTarget.kind === "team" && this.activeTarget.teamId === teamId)
 								await this.switchTarget(ROOT_TARGET);
-							this.purgeDraftsForTarget("team", teamId);
+							this.selection.purge("team", teamId);
 						} else this.host.showWarning(interfaceText().botTeam.teamNotFound(teamId));
 						return;
 					}
@@ -596,7 +537,7 @@ export class BotTeamChatController {
 						if (this.activeTarget.kind === "bot" && this.activeTarget.agentId === normId)
 							await this.switchTarget(ROOT_TARGET);
 						else if (!this.isRootChatActive()) await this.refreshActiveChatView();
-						this.purgeDraftsForTarget("bot", normId);
+						this.selection.purge("bot", normId);
 					} else this.host.showWarning(result.detail);
 					return;
 				}
@@ -611,11 +552,16 @@ export class BotTeamChatController {
 	}
 
 	private scheduleRefresh(): void {
-		if (this.refreshQueued) return;
-		this.refreshQueued = true;
+		const editor = this.selection.editor;
+		if (this.refreshQueued === editor) return;
+		this.refreshQueued = editor;
 		queueMicrotask(() => {
-			this.refreshQueued = false;
-			this.refreshActiveChatView().catch((error: unknown) => this.host.showError(causeHeadline(error)));
+			if (this.refreshQueued !== editor) return;
+			this.refreshQueued = undefined;
+			if (this.selection.editor !== editor) return;
+			this.refreshActiveChatView().catch((error: unknown) => {
+				if (this.selection.editor === editor) this.host.showError(causeHeadline(error));
+			});
 		});
 	}
 
@@ -748,6 +694,7 @@ export class BotTeamChatController {
 		body: string,
 		options: { refreshOnly?: boolean; mode?: "follow_up" | "queue" } = {},
 	): Promise<boolean> {
+		const editor = this.selection.editor;
 		try {
 			let status: () => string;
 			if (target.kind === "bot") {
@@ -762,7 +709,7 @@ export class BotTeamChatController {
 				const result = await port.sendOperatorMessageToTeam(target.teamId, body);
 				status = () => formatTeamSend(target.teamId, result.deliveries);
 			}
-			if (!this.isRootChatActive()) await this.refreshActiveChatView();
+			if (this.selection.editor === editor && !this.isRootChatActive()) await this.refreshActiveChatView();
 			if (!options.refreshOnly) this.host.showStatus(status());
 		} catch (error) {
 			this.host.showError(causeHeadline(error));

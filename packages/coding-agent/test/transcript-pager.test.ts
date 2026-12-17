@@ -4,10 +4,10 @@ import { type Component, Container, InputOnlyTerminal, TUI, visibleWidth } from 
 import { beforeAll, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ActionTranscriptComponent } from "../src/modes/interactive/components/action-transcript.ts";
+import { reflowAnchorRow } from "../src/modes/interactive/components/history-reader.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { openTranscriptOverlay } from "../src/modes/interactive/components/transcript-overlay.ts";
 import {
-	reflowAnchorRow,
 	type TranscriptHistoryNavigation,
 	TranscriptPager,
 	type TranscriptPagerOptions,
@@ -116,6 +116,22 @@ it("tracks the same visible text across narrower and wider layouts", () => {
 	expect(read()).toEqual(["reading here", "next", "more"]);
 });
 
+it("holds the first visible archive window when a scroll began on an empty projection", () => {
+	const source = new Container();
+	const { pager, read } = transcript(source);
+	expect(read()).toEqual(["", "", ""]);
+	pager.handleInput("\x1b[A");
+	expect(pager.following).toBe(false);
+	source.addChild({ render: () => ["earlier", "first", "second", "third"], invalidate: vi.fn() });
+	pager.scroll(-1);
+	expect(read()).toEqual(["first", "second", "third"]);
+	source.addChild({ render: () => ["incoming"], invalidate: vi.fn() });
+	expect(read()).toEqual(["first", "second", "third"]);
+	pager.handleInput("\x1b[F");
+	expect(pager.following).toBe(true);
+	expect(read()).toEqual(["second", "third", "incoming"]);
+});
+
 it("prefers nearest exact text, skips decorations and bounds lazy resize reads", () => {
 	expect(reflowAnchorRow(["repeat", "other", "repeat", "repeat extra"], 3, "│ repeat │")).toBe(2);
 	expect(reflowAnchorRow(["first", "second", ""], 1, " ─── ")).toBe(1);
@@ -147,7 +163,8 @@ it("keeps closing and the return to live output discoverable with remapped keys 
 
 it("routes wheel and page keys through the same saved-history seams, then follows the live tail", () => {
 	const root = new Container();
-	const live = { render: () => ["live-1", "live-2", "live-3", "live-4"], invalidate: vi.fn() };
+	const liveRows = ["live-1", "live-2", "live-3", "live-4"];
+	const live = { render: () => liveRows.slice(), invalidate: vi.fn() };
 	root.addChild(live);
 	const archive = new Container();
 	const saved = { render: () => ["saved-1", "saved-2", "saved-3", "saved-4"], invalidate: vi.fn() };
@@ -202,6 +219,12 @@ it("routes wheel and page keys through the same saved-history seams, then follow
 	pager.handleInput("\x1b[F");
 	expect(read()).toEqual(["live-2", "live-3", "live-4"]);
 	expect(pager.following).toBe(true);
+	pager.handleInput("\x1b[H");
+	expect(read()).toEqual(["saved-1", "saved-2", "saved-3"]);
+	liveRows.push("live-5", "live-6");
+	pager.handleInput("\x1b[F");
+	pager.handleInput("\x1b[A");
+	expect(read()).toEqual(["live-3", "live-4", "live-5"]);
 	pager.dispose();
 	expect(history.dispose).toHaveBeenCalledOnce();
 });
@@ -218,7 +241,8 @@ it("gives the wheel only to a focused transcript when the operator has enabled c
 		() => !ui.hasOverlay(),
 		() => enabled,
 	);
-	const { pager, read } = transcript({ render: () => ["a", "b", "c", "d", "e", "f"], invalidate: vi.fn() });
+	const copy = vi.fn(async (_text: string) => {});
+	const { pager, read } = transcript({ render: () => ["a", "b", "c", "d", "e", "f"], invalidate: vi.fn() }, { copy });
 	ui.start();
 	try {
 		const dispatch = start.mock.calls[0]![0];
@@ -229,20 +253,79 @@ it("gives the wheel only to a focused transcript when the operator has enabled c
 		dispatch("\x1b[<64;1;2M");
 		expect(controller.handleInput).not.toHaveBeenCalled();
 		expect(read()).toEqual(["a", "b", "c"]);
-		const modal = ui.showOverlay(new Container());
+		const modalInput = vi.fn();
+		const modal = ui.showOverlay(Object.assign(new Container(), { handleInput: modalInput }));
 		expect(terminal.setMouseSuspended).toHaveBeenLastCalledWith(true);
 		dispatch("\x1b[<65;1;2M");
+		expect(modalInput).not.toHaveBeenCalled();
 		modal.hide();
 		expect(terminal.setMouseSuspended).toHaveBeenLastCalledWith(false);
 		expect(read()).toEqual(["a", "b", "c"]);
+		dispatch("\x1b[<0;1;2M");
+		dispatch("\x1b[<32;1;3M");
 		enabled = false;
 		ui.syncMouseSuspension();
 		expect(terminal.setMouseSuspended).toHaveBeenLastCalledWith(true);
 		dispatch("\x1b[<65;1;2M");
 		expect(read()).toEqual(["a", "b", "c"]);
-		expect(controller.handleInput).toHaveBeenCalledTimes(2);
+		enabled = true;
+		ui.syncMouseSuspension();
+		dispatch("\x1b[<0;1;3m");
+		expect(copy).not.toHaveBeenCalled();
+		expect(controller.handleInput).not.toHaveBeenCalled();
 		transcriptHandle.hide();
 		expect(terminal.setMouseSuspended).toHaveBeenLastCalledWith(false);
+	} finally {
+		detach();
+		ui.stop();
+	}
+});
+
+it("releases workbench gestures on focus change, disabled capture and detach without forwarding stale reports", () => {
+	const terminal = Object.assign(new InputOnlyTerminal(), { setMouseSuspended: vi.fn(), setMouseTracking: vi.fn() });
+	const start = vi.spyOn(terminal, "start").mockImplementation(() => {});
+	const ui = new TUI(terminal);
+	const editorInput = vi.fn();
+	const editor = Object.assign(new Container(), { handleInput: editorInput });
+	ui.setFocus(editor);
+	const controller = { cancelPointerGesture: vi.fn(), handleInput: vi.fn(() => ({ consume: true as const })) };
+	const cancelPaste = vi.fn();
+	let enabled = true;
+	const detach = bindWorkbenchInput(
+		ui,
+		controller,
+		() => true,
+		() => enabled,
+		cancelPaste,
+	);
+	ui.start();
+	try {
+		const dispatch = start.mock.calls[0]![0];
+		const down = "\x1b[<0;1;2M";
+		dispatch(down);
+		expect(controller.handleInput).toHaveBeenCalledExactlyOnceWith(down);
+		ui.syncMouseSuspension();
+		expect(controller.cancelPointerGesture).not.toHaveBeenCalled();
+		ui.setFocus(Object.assign(new Container(), { handleInput: editorInput }));
+		expect(controller.cancelPointerGesture).toHaveBeenCalledOnce();
+		expect(cancelPaste).toHaveBeenCalledOnce();
+		enabled = false;
+		ui.syncMouseSuspension();
+		expect(terminal.setMouseSuspended).toHaveBeenLastCalledWith(true);
+		dispatch("\x1b[<0;1;2m");
+		expect(controller.handleInput).toHaveBeenCalledOnce();
+		expect(editorInput).not.toHaveBeenCalled();
+		expect(controller.cancelPointerGesture).toHaveBeenCalledTimes(2);
+		dispatch("\x1b[109;3:1u");
+		expect(controller.handleInput).toHaveBeenLastCalledWith("\x1b[109;3:1u");
+		enabled = true;
+		ui.syncMouseSuspension();
+		expect(terminal.setMouseSuspended).toHaveBeenLastCalledWith(false);
+		dispatch(down);
+		detach();
+		expect(controller.cancelPointerGesture).toHaveBeenCalledTimes(3);
+		expect(cancelPaste).toHaveBeenCalledTimes(3);
+		expect(terminal.setMouseTracking).toHaveBeenLastCalledWith(false);
 	} finally {
 		detach();
 		ui.stop();

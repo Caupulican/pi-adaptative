@@ -654,20 +654,19 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this.deps.record?.recordOwnTurnInput(this._recordableEntries(this._preparing));
 	}
 
-	/**
-	 * Keep owner input that cannot be submitted yet (the interactive queue while compaction runs): it is pending, held from
-	 * its acceptance and in the durable record, so it is shown, takeable and restored held after a restart, and nothing
-	 * hands it on by itself; `resubmit` or `takeKept` submits it. `existing` is returned while it is still kept, so input
-	 * returned to that queue keeps its identity and place.
-	 */
+	/** Keep input held for resubmission. Notify custody after insertion, before persistence and presentation callbacks. */
 	keep(
 		kind: "steer" | "followUp",
 		text: string,
 		images?: ImageContent[],
 		existing?: PendingInputHandle,
 		pasted?: readonly OwnerTextRange[],
+		onKept?: () => void,
 	): PendingInputHandle {
-		if (existing && this._keptEntry(existing)) return existing;
+		if (existing && this._keptEntry(existing)) {
+			onKept?.();
+			return existing;
+		}
 		const inputId = this.deps.ownerInputs.accept(kind);
 		this.deps.ownerInputs.end(inputId, { state: "held", reason: "kept until it can be submitted" });
 		const entry = this._newEntry(
@@ -678,6 +677,7 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			true,
 		);
 		(kind === "steer" ? this._steering : this._followUp).push(entry);
+		onKept?.();
 		this._changed();
 		return { id: entry.id, inputId, signal: entry.abort.signal };
 	}

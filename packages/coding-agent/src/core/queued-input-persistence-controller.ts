@@ -123,8 +123,9 @@ export class QueuedInputPersistenceController implements PendingInputRecord {
 		images: ImageContent[] | undefined,
 		existing: PendingInputHandle | undefined,
 		pasted?: readonly OwnerTextRange[],
+		onKept?: () => void,
 	): PendingInputHandle {
-		const kept = this.deps.getPendingQueue().keep(kind, text, images, existing, pasted);
+		const kept = this.deps.getPendingQueue().keep(kind, text, images, existing, pasted, onKept);
 		this.deps.emitQueueUpdate();
 		return kept;
 	}

@@ -261,16 +261,14 @@ function showPeerStatus(host: PeerCommandHost): void {
 	}
 
 	if (status) {
-		// A timeout can leave a pending attempt even when there is no completed report to resolve.
-		const pending = status.reviews.filter(
-			(review) =>
-				review.outcome === "pending" &&
-				!review.attemptDisposition &&
-				!status.retainedReviews?.some((saved) => saved.reviewId === review.reviewId) &&
-				!status.recoveryErrors?.some((issue) => issue.reviewId === review.reviewId),
-		);
+		const words = screenText().statuses;
+		const saved = status.reviews.findLast((review) => review.attemptState === "registration_pending");
+		if (saved) lines.unshift(words.peerRegistrationPending(saved.reviewId));
+		const retained = status.reviews.findLast((review) => review.attemptState === "retained");
+		if (retained) lines.unshift(words.peerRetained(retained.reviewId));
+		const pending = status.reviews.filter((review) => review.attemptState === "unresolved");
 		const attempt = pending.at(-1);
-		if (attempt) lines.unshift(screenText().statuses.peerPendingAttempt(pending.length, attempt.reviewId));
+		if (attempt) lines.unshift(words.peerPendingAttempt(pending.length, attempt.reviewId));
 		const last = status.reviews.findLast((review) => review.reviewerSession)?.reviewerSession;
 		if (last) {
 			const persistence = last.persistent ? "persistent" : "in memory";

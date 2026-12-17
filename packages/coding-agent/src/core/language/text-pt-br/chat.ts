@@ -21,6 +21,10 @@ export const CHAT = {
 	switchCount: (count: number) => `Conversas (${count})`,
 	switchChip: "Conversas",
 	switchedToRoot: "A conversa ativa agora é com a Mente (raiz).",
+	sessionSwitching: "Mensagem não enviada. Aguarde a troca de sessão e confira o destino antes de enviar.",
+	rootSendInterrupted: "A conversa mudou antes do envio para a Mente. Você pode reenviar a mensagem com segurança.",
+	rootSendPending:
+		"Antes de trocar de sessão, aguarde o envio da mensagem para a Mente ou reabra a conversa original para recuperar o rascunho.",
 	sentRemote: (agentId: string) => `Enviado para ${agentId}; a resposta volta aqui.`,
 	sentStarted: "ele começou a trabalhar nisso",
 	sentFollowedUp: "adicionado à conversa dele",

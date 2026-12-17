@@ -21,6 +21,11 @@ export const CHAT = {
 	switchCount: (count: number) => `Chats (${count})`,
 	switchChip: "Chats",
 	switchedToRoot: "Switched live chat to Brain (root).",
+	sessionSwitching:
+		"Message not sent. Wait for the session switch to finish and check the destination before sending.",
+	rootSendInterrupted: "Your chat changed before the message was sent to Brain. You can safely resend it.",
+	rootSendPending:
+		"Before switching sessions, let the message to Brain finish sending or reopen the original chat to recover your draft.",
 	/** What happened to the message an operator sent a bot. */
 	sentRemote: (agentId: string) => `Sent to ${agentId}; its answer comes back here.`,
 	sentStarted: "it started on it",

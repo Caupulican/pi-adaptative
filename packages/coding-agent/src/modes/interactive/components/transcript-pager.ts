@@ -13,10 +13,10 @@ import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { primaryKeyText } from "../../../presentation/keybinding-hints.ts";
 import { getSelectionStyle, theme } from "../../../presentation/theme-model.ts";
-import { stripAnsi } from "../../../utils/ansi.ts";
 import type { HistoryViewport } from "../workbench-history-pager.ts";
 import { ActionTranscriptComponent, expandedActionRevision } from "./action-transcript.ts";
 import type { ConversationHistoryNavigation } from "./conversation-window.ts";
+import { HistoryReader } from "./history-reader.ts";
 import { ViewportSelection, wheelScrollDelta } from "./viewport-selection.ts";
 import { metaRow, paneHeaderRow, surfaceRow } from "./workbench-pane.ts";
 
@@ -51,35 +51,6 @@ export function transcriptRowRevision(
 			return undefined;
 	}
 	return component.renderRevision;
-}
-
-function anchorText(line: string): string {
-	return stripAnsi(line)
-		.replace(/[\s\u2500-\u257f]+/gu, " ")
-		.trim();
-}
-
-/** On resize, look near the previous row for the text the reader saw before wrapping changed. */
-export function reflowAnchorRow(rows: TerminalRows, oldRow: number, oldLine: string): number {
-	const fallback = Math.max(0, Math.min(oldRow, rows.length - 1));
-	const text = anchorText(oldLine);
-	if (!/[\p{L}\p{N}]/u.test(text)) return fallback;
-	let partial: number | undefined;
-	// A lazy tool result can span thousands of rows. Never materialize it to relocate one line.
-	for (let distance = 0; distance <= 64; distance++) {
-		for (const row of distance === 0 ? [fallback] : [fallback - distance, fallback + distance]) {
-			if (row < 0 || row >= rows.length) continue;
-			const candidate = anchorText(rows.at(row) ?? "");
-			if (candidate === text) return row;
-			if (
-				partial === undefined &&
-				Math.min(candidate.length, text.length) >= 6 &&
-				(candidate.includes(text.slice(0, 16)) || text.startsWith(candidate))
-			)
-				partial = row;
-		}
-	}
-	return partial ?? fallback;
 }
 
 interface MeasuredChild {
@@ -123,12 +94,10 @@ export class TranscriptPager implements Component, HistoryViewport {
 	private copyStatus?: "success" | "error";
 	private active = true;
 	private scrollTop = 0;
-	private followTail = true;
+	private readonly reader = new HistoryReader();
 	private lastPageRows = 1;
 	private lastMaxScroll = 0;
 	private width = 1;
-	/** Where a non-tail viewport starts: a child identity plus a row inside it, so a prepended prefix never moves it. */
-	private anchor?: { child: Component; row: number; line: string };
 	private layout: MeasuredChild[] = [];
 	private childCache = new WeakMap<Component, { width: number; revision: number; rows: TerminalRows }>();
 
@@ -160,7 +129,7 @@ export class TranscriptPager implements Component, HistoryViewport {
 	}
 
 	get following(): boolean {
-		return this.followTail && !this.selection.frame;
+		return this.reader.following && !this.selection.frame;
 	}
 
 	pageRows(segment: Container, limit: number): number {
@@ -178,7 +147,7 @@ export class TranscriptPager implements Component, HistoryViewport {
 		for (const { child, root, start, rows } of this.layout) {
 			if (!root) continue;
 			const visible = start < this.scrollTop + this.lastPageRows && start + rows.length > this.scrollTop;
-			if (visible || child === this.anchor?.child) yield root;
+			if (visible || child === this.reader.top?.component) yield root;
 		}
 	}
 
@@ -190,7 +159,7 @@ export class TranscriptPager implements Component, HistoryViewport {
 		if (!this.selection.frame) {
 			this.lastPageRows = contentRows;
 			const total = this.measure(width);
-			if (this.active && this.followTail && total < contentRows) this.history?.move(-1, 0);
+			if (this.active && this.following && total < contentRows) this.history?.move(-1, 0);
 			this.content = [];
 			for (const { start, rows } of this.layout) {
 				if (start >= this.scrollTop + contentRows) break;
@@ -209,7 +178,7 @@ export class TranscriptPager implements Component, HistoryViewport {
 		const footer = pagerFooter(width, this.options.keybindings);
 		if (height === 2) return [...content, footer];
 		const { conversation: text, panes } = interfaceText();
-		let status = this.followTail ? theme.fg("success", text.liveTail) : theme.fg("accent", panes.reading);
+		let status = this.following ? theme.fg("success", text.liveTail) : theme.fg("accent", panes.reading);
 		if (this.history?.loading) status = theme.fg("accent", panes.loadingHistory);
 		if (this.copyStatus === "error") status = theme.fg("error", text.pagerCopyFailed);
 		if (this.copyStatus === "success") status = theme.fg("success", panes.executionPane.copySelection);
@@ -231,7 +200,6 @@ export class TranscriptPager implements Component, HistoryViewport {
 		}
 		if (keybindings.matches(data, "app.transcript.top")) {
 			this.clearSelection();
-			this.followTail = false;
 			this.scrollTop = 0;
 			this.captureAnchor();
 			this.history?.top();
@@ -292,7 +260,6 @@ export class TranscriptPager implements Component, HistoryViewport {
 			this.clearSelection();
 			return;
 		}
-		this.followTail = false;
 		this.captureAnchor();
 		void this.copySelection(text);
 	}
@@ -357,18 +324,16 @@ export class TranscriptPager implements Component, HistoryViewport {
 	private measure(width: number): number {
 		const layout: MeasuredChild[] = [];
 		let start = 0;
-		const anchor = this.anchor;
-		this.anchor = undefined;
+		const anchor = this.reader.top;
+		let retained = false;
 		const append = (child: Component, rows: TerminalRows, root?: Component) => {
 			if (!rows.length) return false;
 			layout.push({ child, root, start, rows });
-			if (child === anchor?.child && !this.anchor) {
-				anchor.row =
-					this.width === width
-						? Math.min(anchor.row, rows.length - 1)
-						: reflowAnchorRow(rows, anchor.row, anchor.line);
-				this.scrollTop = start + anchor.row;
-				this.anchor = anchor;
+			if (child === anchor?.component && !retained) {
+				const row = this.reader.rowAt(child, rows, width);
+				this.scrollTop = start + row;
+				if (anchor.width !== width || anchor.row !== row) this.reader.paint({ ...anchor, row, width });
+				retained = true;
 			}
 			start += rows.length;
 			return false;
@@ -377,21 +342,15 @@ export class TranscriptPager implements Component, HistoryViewport {
 		this.layout = layout;
 		this.width = width;
 		this.lastMaxScroll = Math.max(0, start - this.lastPageRows);
-		if (!this.followTail && !this.anchor) {
+		if (!this.reader.following && !retained) {
 			this.scrollTop = Math.min(this.scrollTop, this.lastMaxScroll);
 			this.captureAnchor();
 		}
-		if (
-			this.active &&
-			!this.followTail &&
-			this.anchor &&
-			start - this.scrollTop < this.lastPageRows &&
-			this.history?.fillNewer()
-		) {
+		if (this.active && this.reader.top && start - this.scrollTop < this.lastPageRows && this.history?.fillNewer()) {
 			// The current page ends here, but the transcript continues. Hold the anchor until those rows arrive.
 			this.lastMaxScroll = Math.max(this.lastMaxScroll, this.scrollTop);
 		}
-		this.scrollTop = this.followTail ? this.lastMaxScroll : Math.min(this.scrollTop, this.lastMaxScroll);
+		this.scrollTop = this.reader.following ? this.lastMaxScroll : Math.min(this.scrollTop, this.lastMaxScroll);
 		return start;
 	}
 
@@ -399,25 +358,26 @@ export class TranscriptPager implements Component, HistoryViewport {
 	private captureAnchor(): void {
 		const entry = this.layout.findLast(({ start }) => start <= this.scrollTop);
 		if (!entry) {
-			this.anchor = undefined;
+			this.reader.read(undefined);
 			return;
 		}
 		const row = this.scrollTop - entry.start;
-		this.anchor = { child: entry.child, row, line: entry.rows.at(row) ?? "" };
+		this.reader.read({ component: entry.child, row, width: this.width, line: entry.rows.at(row) });
 	}
 
 	private follow(): void {
 		this.clearSelection();
+		this.reader.follow();
 		this.history?.follow();
-		this.followTail = true;
-		this.anchor = undefined;
+		// Latest can unmount every measured page before the next scroll key arrives.
+		if (this.history) this.layout = [];
 		this.scrollTop = this.lastMaxScroll;
 	}
 
 	/** A newly mounted page changes the offsets before the pending scroll can continue. */
 	scroll(delta: number): void {
 		if (!this.active || this.selection.frame) return;
-		const hadAnchor = this.anchor !== undefined;
+		const hadAnchor = this.reader.top !== undefined;
 		this.measure(this.width);
 		// A live source with no visible rows enters the first saved page from its newest end.
 		if (delta < 0 && !hadAnchor && this.layout.length) {
@@ -431,8 +391,8 @@ export class TranscriptPager implements Component, HistoryViewport {
 	private scrollBy(delta: number): void {
 		this.clearSelection();
 		this.history?.scrolling(delta);
-		if (this.followTail && delta > 0) return;
-		this.followTail = false;
+		if (this.reader.following && delta > 0) return;
+		if (this.reader.following && !this.layout.length) this.measure(this.width);
 		const next = this.scrollTop + delta;
 		this.scrollTop = Math.max(0, Math.min(this.lastMaxScroll, next));
 		this.captureAnchor();

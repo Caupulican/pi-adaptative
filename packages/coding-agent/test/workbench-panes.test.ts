@@ -753,6 +753,78 @@ it.each(["Execution", "Conversation"])("copies the %s frame from button-down eve
 	expect(copy).toHaveBeenCalledExactlyOnceWith("before");
 });
 
+it.each(["Execution", "Conversation"])("unfreezes an interrupted %s drag and ignores its late release", (pane) => {
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller, conversation } = setup(() => 40, { copy });
+	const source = new Text("before", 0, 0);
+	if (pane === "Execution") view.setExecution(source);
+	else conversation.addChild(source);
+	const { column, row } = textCell(view, "before", 120);
+	const press = mouse(0, column, row);
+	const release = mouse(0, column + 6, row, "m");
+	controller.handleInput(press);
+	controller.handleInput(mouse(32, column + 6, row));
+	expect(controller.selectionText()).toBe("before");
+	source.setText("second");
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("before");
+	controller.cancelPointerGesture();
+	controller.handleInput(release);
+	expect(copy).not.toHaveBeenCalled();
+	expect(controller.selectionText()).toBeUndefined();
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("second");
+
+	controller.handleInput(press);
+	controller.handleInput(release);
+	controller.cancelPointerGesture();
+	expect(copy).toHaveBeenCalledExactlyOnceWith("second");
+	expect(controller.selectionText()).toBe("second");
+});
+
+it.each([
+	{ key: "\x1b[5;3~", action: "Page Up" },
+	{ key: "\x1b[6;3~", action: "Page Down" },
+	{ key: "\x1b[1;5F", action: "Latest" },
+])("abandons a conversation press when the operator chooses $action", ({ key, action }) => {
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller, conversation } = setup(() => 40, { copy });
+	conversation.addChild(new Text(Array.from({ length: 60 }, (_, n) => `record ${n}`).join("\n"), 0, 0));
+	view.render(140);
+	if (action !== "Page Up") view.conversation.scroll(-3);
+	const { column, row } = textCell(view, "record ", 140);
+	controller.handleInput(mouse(0, column, row));
+	expect(controller.handleInput(key)).toEqual({ consume: true });
+	view.render(140);
+	controller.handleInput(mouse(32, column + 6, row));
+	controller.handleInput(mouse(0, column + 6, row, "m"));
+	expect(copy).not.toHaveBeenCalled();
+	expect(controller.selectionText()).toBeUndefined();
+	expect(view.conversation.following).toBe(action !== "Page Up");
+});
+
+it.each([
+	{ key: "\x1bp", action: "layout" },
+	{ key: "\x1b.", action: "sidebar width" },
+])("cancels a header click when a shortcut changes $action but leaves other keys alone", ({ key }) => {
+	const onOpenTranscript = vi.fn();
+	const { view, controller, saved } = setup(undefined, {
+		onOpenTranscript,
+		keybindings: new KeybindingsManager({ "app.transcript.open": "f4" }),
+	});
+	view.setMouseMode(true);
+	const { column, row } = textCell(view, "Transcript f4", 140);
+	const press = mouse(0, column, row);
+	const release = mouse(0, column, row, "m");
+	controller.handleInput(press);
+	expect(controller.handleInput("q")).toBeUndefined();
+	controller.handleInput(release);
+	expect(onOpenTranscript).toHaveBeenCalledOnce();
+	controller.handleInput(press);
+	expect(controller.handleInput(key)).toEqual({ consume: true });
+	expect(saved).toHaveLength(1);
+	controller.handleInput(release);
+	expect(onOpenTranscript).toHaveBeenCalledOnce();
+});
+
 it("keeps the original Conversation columns when the sidebar closes during a press", () => {
 	const copy = vi.fn(async (_text: string) => {});
 	const { view, controller, conversation } = setup(() => 40, { copy });

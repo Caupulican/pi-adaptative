@@ -364,13 +364,10 @@ export class InteractiveMode {
 		this.options = options;
 		options.terminalWarnings?.hold();
 		this.hasHumanAudience = (options.hasHumanAudience ?? true) && getSessionRole() === "main";
-		this.runtimeHost.setBeforeSessionInvalidate(() => {
-			try {
-				this.queuedMessages.holdPendingRootInput();
-			} finally {
-				this.extensionUiHost.resetExtensionUI();
-			}
-		});
+		this.runtimeHost.setBeforeSessionInvalidate(
+			() => this.extensionUiHost.resetExtensionUI(),
+			(phase) => this.queuedMessages.prepareSessionRetirement(phase),
+		);
 		this.runtimeHost.setRebindSession(async () => {
 			await this.rebindCurrentSession();
 		});

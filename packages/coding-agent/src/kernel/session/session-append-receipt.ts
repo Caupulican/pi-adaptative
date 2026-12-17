@@ -1,6 +1,6 @@
 import { sha256Hex } from "../utils/sha256.ts";
 import type { SessionEntry } from "./session-entries.ts";
-import type { SessionMessageBatchEntry } from "./session-manager.ts";
+import type { SessionManager, SessionMessageBatchEntry } from "./session-manager.ts";
 
 export interface SessionAppendEntryIdentity {
 	readonly id: string;
@@ -105,6 +105,22 @@ export class SessionAppendCommittedError extends Error {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 		this.name = "SessionAppendCommittedError";
 		this.receipt = receipt;
+	}
+}
+
+/** Accept a failed notification only for this exact custom entry. The caller owns any durability requirement. */
+export function appendCommittedCustomEntry(
+	manager: Pick<SessionManager, "appendCustomEntry" | "getEntry">,
+	customType: string,
+	data: object,
+): string {
+	try {
+		return manager.appendCustomEntry(customType, data);
+	} catch (error) {
+		if (!(error instanceof SessionAppendCommittedError) || error.receipt.entries.length !== 1) throw error;
+		const committed = manager.getEntry(error.receipt.entries[0]!.id);
+		if (committed?.type !== "custom" || committed.customType !== customType || committed.data !== data) throw error;
+		return committed.id;
 	}
 }
 

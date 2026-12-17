@@ -1697,6 +1697,18 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 		rejectNextRoot = true;
 		await expect(controller.switchTarget({ kind: "root" })).rejects.toThrow("root render failed");
 		expect(controller.getActiveTarget()).toEqual({ kind: "bot", agentId: "bot-a" });
+
+		// Asking for the very same object still starts a new switch while the Root view is pending.
+		const original = controller.getActiveTarget();
+		const leaving = controller.switchTarget({ kind: "root" });
+		const returning = controller.switchTarget(original);
+		expect(() => controller.getTargetMessagesForCopy()).toThrow();
+		await returning;
+		expect(controller.getTargetMessagesForCopy()).toEqual(displayed);
+		resolveRoot();
+		await leaving;
+		expect(controller.getActiveTarget()).toEqual(original);
+		expect(controller.getActiveTarget()).not.toBe(original);
 	});
 
 	it("matches bot replies/notices strictly by ID, preserves state on upserts/mark-all-read, and ignores text-only clones", async () => {

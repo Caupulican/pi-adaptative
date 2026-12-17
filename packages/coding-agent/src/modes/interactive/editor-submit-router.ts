@@ -10,11 +10,14 @@ import {
 	type BuiltinCommandName,
 	parseSlashCommand,
 } from "../../core/slash-commands.ts";
-import type { UserInputSubmission } from "../../presentation/clipboard-input.ts";
+import {
+	buildUserInputSubmission,
+	takeClipboardImagesForText,
+	type UserInputSubmission,
+} from "../../presentation/clipboard-input.ts";
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { AuthDialogsController } from "./auth-dialogs-controller.ts";
-import type { BotTeamChatController } from "./bot-team-chat-controller.ts";
-import { targetKey } from "./chat-target-badge.ts";
+import type { BotTeamChatController, ChatEditorDraft } from "./bot-team-chat-controller.ts";
 import { expandedEditorText } from "./components/custom-editor.ts";
 import { handleEdgeCommand } from "./edge-commands.ts";
 import { handleFastModeCommand } from "./fast-mode-command.ts";
@@ -113,14 +116,34 @@ export class EditorSubmitRouter {
 			if (!text) return;
 		}
 
+		let claimRoot: (() => ChatEditorDraft | undefined) | undefined;
 		if (!text.startsWith("/") && !text.startsWith("!")) {
+			// Retirement may already have checked the outgoing drafts. Never create a new handoff during teardown.
+			if (this.host.runtimeHost?.isReplacing) {
+				this.host.editor.setText(original.text, original.pasted);
+				this.host.showStatus(interfaceText().chat.sessionSwitching);
+				return;
+			}
 			const originatingTarget = this.host.botTeamChat.getActiveTarget();
+			const rootAddress = this.host.botTeamChat.rootAddressBodyStart(text);
+			if (rootAddress && originatingTarget.kind !== "root") {
+				const session = this.host.session;
+				const { sessionId, sessionFile } = session;
+				claimRoot = () =>
+					this.host.botTeamChat.claimRootDelivery(
+						original,
+						this.host.session === session &&
+							session.sessionId === sessionId &&
+							session.sessionFile === sessionFile &&
+							!this.host.runtimeHost?.isReplacing,
+					);
+			}
 			const editorUndoLen = () =>
 				(Reflect.get(this.host.editor, "undoStack") as { length?: number } | undefined)?.length ?? 0;
 			let preCleared = false;
 			if (
 				!this.host.botTeamChat.isRootChatActive() &&
-				this.host.botTeamChat.rootAddressBodyStart(text) === 0 &&
+				rootAddress === 0 &&
 				expandedEditorText(this.host.editor) === text
 			) {
 				this.host.editor.addToHistory?.(original.text, original.pasted);
@@ -129,12 +152,15 @@ export class EditorSubmitRouter {
 			}
 			const beforeText = expandedEditorText(this.host.editor);
 			const beforeUndoLen = editorUndoLen();
-			const intercepted = await this.host.botTeamChat.tryInterceptSubmission(text);
+			const routing = this.host.botTeamChat.tryInterceptSubmission(text, original);
+			const intercepted = typeof routing === "boolean" ? routing : await routing;
 			if (intercepted) {
+				// A cancelled @root handoff already returned the input to its source.
+				if (rootAddress) return;
 				const currentTarget = this.host.botTeamChat.getActiveTarget();
 				if (
 					!preCleared &&
-					targetKey(originatingTarget) === targetKey(currentTarget) &&
+					originatingTarget === currentTarget &&
 					expandedEditorText(this.host.editor) === beforeText &&
 					editorUndoLen() === beforeUndoLen
 				) {
@@ -143,7 +169,7 @@ export class EditorSubmitRouter {
 				}
 				return;
 			}
-			({ text, pasted } = trimOwnerWords({ text, pasted }, this.host.botTeamChat.rootAddressBodyStart(text)));
+			({ text, pasted } = trimOwnerWords({ text, pasted }, rootAddress));
 		}
 
 		// Other input submitted during work is steering. Slash/bang text must not execute
@@ -167,16 +193,21 @@ export class EditorSubmitRouter {
 			return;
 		}
 		if (!builtin && workState.foregroundBusy && (!isCommandText || foregroundTurnLive)) {
+			const submission = claimRoot
+				? this.claimSubmission(text, claimRoot)
+				: { images: this.host.takeClipboardImagesForText(text) };
+			if (!submission) return;
 			return this.queue.submitLiveMessage(
 				text,
 				{
 					streamingBehavior: queueAsFollowUp ? "followUp" : "steer",
-					images: this.host.takeClipboardImagesForText(text),
+					images: submission.images,
 					pasted,
 					processSlashCommands: false,
 					...literal,
 				},
 				original,
+				claimRoot ? "preserve" : undefined,
 			);
 		}
 
@@ -203,12 +234,28 @@ export class EditorSubmitRouter {
 		// First, move any pending bash components to chat
 		this.queue.flushPendingBashComponents();
 
+		const submission = claimRoot ? this.claimSubmission(text, claimRoot) : this.host.buildUserInputSubmission(text);
+		if (!submission) return;
 		this.host.deliverUserInput({
-			...this.host.buildUserInputSubmission(text),
+			...submission,
 			pasted,
 			...literal,
 		});
 		this.host.editor.addToHistory?.(original.text, original.pasted);
+	}
+
+	private claimSubmission(text: string, claim: () => ChatEditorDraft | undefined): UserInputSubmission | undefined {
+		const source = claim();
+		if (!source) return;
+		// An addressed message brings its own attachments, even if Root acquired the same label while loading.
+		const clipboard = source.clipboard ?? { pendingClipboardImages: [], clipboardImageCounter: 0 };
+		return buildUserInputSubmission(
+			{
+				takeClipboardImagesForText: (body) =>
+					takeClipboardImagesForText({ ...clipboard, clipboardImageStore: this.host.clipboardImageStore }, body),
+			},
+			text,
+		);
 	}
 }
 

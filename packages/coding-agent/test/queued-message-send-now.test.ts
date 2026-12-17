@@ -34,6 +34,7 @@ import {
 import { type EditorSubmitHost, EditorSubmitRouter } from "../src/modes/interactive/editor-submit-router.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
 import type { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
+import { runtimeFixture } from "./fixtures/session-runtime.ts";
 
 // The consumer is explicit. Normal prompts never select a script from owner text.
 async function runToolkitHit(
@@ -65,7 +66,11 @@ function createQueuedHost(
 
 	const host = {
 		runtimeHost: { isReplacing: false },
-		botTeamChat: { isRootChatActive: () => true, isRootDraftActive: () => true },
+		botTeamChat: {
+			isRootChatActive: () => true,
+			isRootDraftActive: () => true,
+			hasPendingAddressedInput: () => false,
+		},
 		session: {
 			sessionId: "original",
 			sessionFile: "original.jsonl",
@@ -141,11 +146,17 @@ function createQueuedHost(
 
 function attachChats({ host, controller }: ReturnType<typeof createQueuedHost>) {
 	const chats = new BotTeamChatController({
-		getSessionPort: () => ({ listPersistentBots: () => [], subscribeBotTeamUpdates: () => () => {} }),
+		getSessionPort: () => ({
+			listPersistentBots: () => [{ agentId: "source", state: "idle" }],
+			listPersistentTeams: () => [],
+			subscribeBotTeamUpdates: () => () => {},
+		}),
 		getEditorDraft: () => captureEditorDraft(host.editor, host.clipboardQueue),
 		setEditorDraft: (draft: ReturnType<typeof captureEditorDraft>) =>
 			restoreEditorDraft(host.editor, draft, host.clipboardQueue),
 		onRootDraftRestored: () => controller.restorePendingRootDraft(),
+		showWarning: host.showError,
+		showStatus: host.showStatus,
 	} as unknown as BotTeamChatHost);
 	vi.spyOn(chats, "refreshActiveChatView").mockResolvedValue(undefined);
 	Object.assign(host, { botTeamChat: chats });
@@ -225,6 +236,181 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		expect(getEditorText()).toBe(`${prefix}new root ${label}`);
 	});
 
+	it.each(["streaming", "compacting"])("preserves a newer Root draft during a %s addressed handoff", async (mode) => {
+		const fixture = createQueuedHost(async () => {});
+		const { host, controller, getEditorText, promptCalls } = fixture;
+		const chats = attachChats(fixture);
+		const router = new EditorSubmitRouter(host as EditorSubmitHost, {} as SlashCommandController, controller);
+		Object.assign(host.session, {
+			isStreaming: mode === "streaming",
+			isCompacting: mode === "compacting",
+			getSessionWorkState: () => ({ foregroundBusy: true }),
+			getForegroundActivity: () => ({ epoch: 1 }),
+		});
+		await chats.switchTarget({ kind: "bot", agentId: "source" });
+		const loading = Promise.withResolvers<void>();
+		vi.mocked(chats.refreshActiveChatView).mockReturnValueOnce(loading.promise);
+		const label = "[Attachment #1]";
+		const sent = { type: "image" as const, mimeType: "image/png", data: "AQ==" };
+		const next = { label, content: { ...sent, data: "Ag==" } };
+		host.clipboardQueue.pendingClipboardImages.push({ label, content: sent });
+		host.clipboardQueue.clipboardImageCounter = 1;
+		const sending = router.route(`@root work ${label}`, [{ start: 6, end: 10 }]);
+		const pasted = [{ start: 0, end: 5 }];
+		host.editor.setText(`later ${label}`, pasted);
+		host.clipboardQueue.pendingClipboardImages.push(next);
+		host.clipboardQueue.clipboardImageCounter = 1;
+		loading.resolve();
+		await sending;
+		const original = { images: [sent], pasted: [{ start: 0, end: 4 }] };
+		if (mode === "streaming") {
+			expect(promptCalls).toMatchObject([{ text: `work ${label}`, options: original }]);
+		} else {
+			expect(host.compactionQueuedMessages).toMatchObject([{ text: `work ${label}`, ...original }]);
+			expect(promptCalls).toEqual([]);
+		}
+		expect(getEditorText()).toBe(`later ${label}`);
+		expect(host.editor.getPastedRanges?.()).toEqual(pasted);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([next]);
+	});
+
+	it("keeps input on the sending chat if a second switch overtakes an addressed Root submit", async () => {
+		const fixture = createQueuedHost(async () => {});
+		const { host, controller, getEditorText, errors, statuses } = fixture;
+		const chats = attachChats(fixture);
+		const deliver = vi.fn();
+		Object.assign(host, { deliverUserInput: deliver });
+		const router = new EditorSubmitRouter(host as EditorSubmitHost, {} as SlashCommandController, controller);
+		const source = { kind: "bot" as const, agentId: "source" };
+		host.editor.setText("parked root");
+		await chats.switchTarget(source);
+		const label = "[Attachment #1]";
+		const attachment = { label, content: { type: "image" as const, mimeType: "image/png", data: "AQ==" } };
+		host.clipboardQueue.pendingClipboardImages.push(attachment);
+		host.clipboardQueue.clipboardImageCounter = 1;
+		const loading = Promise.withResolvers<void>();
+		vi.mocked(chats.refreshActiveChatView).mockReturnValueOnce(loading.promise);
+		const text = `>> @root work ${label}`;
+		const pasted = [{ start: 9, end: 13 }];
+		const sending = router.route(text, pasted);
+		expect(chats.isRootChatActive()).toBe(true);
+		expect(() => controller.prepareSessionRetirement("admission")).toThrow(interfaceText().chat.rootSendPending);
+		expect(() => controller.prepareSessionRetirement("shutdown")).not.toThrow();
+		await chats.switchTarget({ kind: "bot", agentId: "other" });
+		host.editor.setText("other draft");
+		loading.resolve();
+		await sending;
+		expect(deliver).not.toHaveBeenCalled();
+		expect(errors).toEqual([interfaceText().chat.rootSendInterrupted]);
+		expect(statuses).toEqual([]);
+		expect(getEditorText()).toBe("other draft");
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([]);
+		expect(() => controller.prepareSessionRetirement("admission")).toThrow(interfaceText().chat.rootSendPending);
+		await chats.switchTarget(source);
+		expect(() => controller.prepareSessionRetirement("admission")).not.toThrow();
+		expect(getEditorText()).toBe(text);
+		expect(host.editor.getPastedRanges?.()).toEqual(pasted);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([attachment]);
+		await chats.switchTarget({ kind: "root" });
+		expect(getEditorText()).toBe("parked root");
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([]);
+	});
+
+	it("refuses a new addressed send after replacement admission while shutdown is stopping resources", async () => {
+		const { runtime, resource } = runtimeFixture();
+		const fixture = createQueuedHost(async () => {});
+		const { host, controller, getEditorText, statuses } = fixture;
+		const chats = attachChats(fixture);
+		const deliver = vi.fn();
+		Object.assign(host, { runtimeHost: runtime, deliverUserInput: deliver });
+		const router = new EditorSubmitRouter(host as EditorSubmitHost, {} as SlashCommandController, controller);
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		resource.stop.mockImplementationOnce(async () => {
+			started.resolve();
+			await finish.promise;
+		});
+		runtime.setBeforeSessionInvalidate(undefined, (phase) => controller.prepareSessionRetirement(phase));
+		runtime.setRebindSession(async () => chats.bindSession());
+		const source = { kind: "bot" as const, agentId: "source" };
+		await chats.switchTarget(source);
+		const replacing = runtime.newSession();
+		await started.promise;
+		try {
+			const text = "@root check";
+			const pasted = [{ start: 6, end: 11 }];
+			await router.route(text, pasted);
+			expect(chats.getActiveTarget()).toEqual(source);
+			expect(chats.hasPendingAddressedInput()).toBe(false);
+			expect(getEditorText()).toBe(text);
+			expect(host.editor.getPastedRanges?.()).toEqual(pasted);
+			expect(statuses).toContain(interfaceText().chat.sessionSwitching);
+		} finally {
+			finish.resolve();
+			await replacing;
+			await runtime.dispose();
+		}
+		expect(chats.isRootChatActive()).toBe(true);
+		expect(deliver).not.toHaveBeenCalled();
+		expect(host.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("invalidates an addressed return even when a replacement binds another Root before history resolves", async () => {
+		const fixture = createQueuedHost(async () => {});
+		const chats = attachChats(fixture);
+		const source = { kind: "bot" as const, agentId: "source" };
+		await chats.switchTarget(source);
+		vi.mocked(chats.refreshActiveChatView).mockImplementationOnce(async () => chats.bindSession());
+		await expect(chats.tryInterceptSubmission("@root private words")).resolves.toBe(true);
+		expect(fixture.errors).toEqual([interfaceText().chat.rootSendInterrupted]);
+		expect(fixture.statuses).toEqual([]);
+		await chats.switchTarget(source);
+		expect(fixture.getEditorText()).toBe("");
+	});
+
+	it("keeps a mid-load deletion and replacement image with the destination after a failed switch", async () => {
+		const fixture = createQueuedHost(async () => {});
+		const { host, getEditorText } = fixture;
+		const chats = attachChats(fixture);
+		host.editor.setText("old Root draft");
+		const bot = { kind: "bot" as const, agentId: "source" };
+		await chats.switchTarget(bot);
+		host.editor.setText("bot draft");
+		const loading = Promise.withResolvers<void>();
+		vi.mocked(chats.refreshActiveChatView).mockReturnValueOnce(loading.promise);
+		const switching = chats.switchTarget({ kind: "root" });
+		const attachment = {
+			label: "[Attachment #1]",
+			content: { type: "image" as const, mimeType: "image/png", data: "AQ==" },
+		};
+		host.editor.setText("");
+		host.clipboardQueue.pendingClipboardImages.push(attachment);
+		host.clipboardQueue.clipboardImageCounter = 1;
+		loading.reject(new Error("history unavailable"));
+		await expect(switching).rejects.toThrow("history unavailable");
+		expect(getEditorText()).toBe("bot draft");
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([]);
+		await chats.switchTarget({ kind: "root" });
+		expect(getEditorText()).toBe("");
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([attachment]);
+	});
+
+	it("does not copy outgoing text into a destination the editor failed to install", async () => {
+		const fixture = createQueuedHost(async () => {});
+		const chats = attachChats(fixture);
+		const editor = fixture.host.editor;
+		editor.setText("root draft");
+		await chats.switchTarget({ kind: "bot", agentId: "source" });
+		editor.setText("bot draft");
+		vi.spyOn(editor, "setText").mockImplementationOnce(() => {
+			throw new Error("editor unavailable");
+		});
+		await expect(chats.switchTarget({ kind: "root" })).rejects.toThrow("editor unavailable");
+		expect(fixture.getEditorText()).toBe("bot draft");
+		await chats.switchTarget({ kind: "root" });
+		expect(fixture.getEditorText()).toBe("root draft");
+	});
+
 	it.each(["abort", "waitForForegroundIdle"] as const)(
 		"keeps a failed %s in the original session when Root never regains its draft",
 		async (step) => {
@@ -259,6 +445,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 				images,
 				undefined,
 				pasted,
+				expect.any(Function),
 			);
 			Object.assign(host, { session: { ...original, sessionId: "replacement" } });
 			chats.bindSession();
@@ -298,12 +485,57 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 				undefined,
 				undefined,
 				[],
+				expect.any(Function),
 			);
 			expect(original.prompt).not.toHaveBeenCalled();
 			expect(rebound.prompt).not.toHaveBeenCalled();
 			expect(rebound.keepQueuedInput).not.toHaveBeenCalled();
 			expect(getEditorText()).toBe("rebound draft");
 			expect(errors).toEqual([interfaceText().queue.checkOriginalSession]);
+		},
+	);
+
+	it.each(["before insertion", "after insertion"])(
+		"retires only the accepted part of a batch on failure %s",
+		async (stage) => {
+			const { controller, host, getEditorText } = createQueuedHost(async () => {});
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const accepted: string[] = [];
+			Object.assign(host.session, {
+				takeQueuedMessages: () => ({
+					steering: [{ text: "first" }],
+					followUp: [{ text: "second" }, { text: "last" }],
+				}),
+				abort: async () => {
+					started.resolve();
+					await finish.promise;
+				},
+				keepQueuedInput: (...args: Parameters<typeof host.session.keepQueuedInput>) => {
+					const [, text, , , , onKept] = args;
+					if (text === "second" && stage === "before insertion") throw new Error("cannot accept");
+					accepted.push(text);
+					onKept?.();
+					if (text === "first" && stage === "after insertion") throw new Error("observer failed");
+				},
+			});
+			const sending = controller.sendQueuedMessagesNow();
+			await started.promise;
+			try {
+				Object.assign(host.runtimeHost, { isReplacing: true });
+				expect(() => controller.prepareSessionRetirement("admission")).toThrow(AggregateError);
+				expect(getEditorText()).toBe(stage === "before insertion" ? "second\n\nlast" : "");
+				Object.assign(host.runtimeHost, { isReplacing: false });
+				controller.restorePendingRootDraft();
+				controller.holdPendingRootInput();
+				controller.restorePendingRootDraft();
+			} finally {
+				finish.resolve();
+				await sending;
+			}
+			expect(accepted).toEqual(stage === "before insertion" ? ["first"] : ["first", "second", "last"]);
+			expect(getEditorText()).toBe(stage === "before insertion" ? "second\n\nlast" : "");
+			expect(host.session.prompt).not.toHaveBeenCalled();
 		},
 	);
 
@@ -417,6 +649,65 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		};
 		await controller.sendQueuedMessagesNow();
 		expect(set).toHaveBeenCalledExactlyOnceWith("steer me\n\ndraft", [{ start: 10, end: 15 }]);
+	});
+
+	it("claims a recovered Root draft before an editor callback can reenter restoration", async () => {
+		const { controller, host, getEditorText } = createQueuedHost(async () => {});
+		const write = host.editor.setText;
+		const set = vi.spyOn(host.editor, "setText").mockImplementationOnce((text, pasted) => {
+			write(text, pasted);
+			controller.restorePendingRootDraft();
+		});
+		await controller.sendQueuedMessagesNow();
+		expect(set).toHaveBeenCalledOnce();
+		expect(getEditorText()).toBe("steer me");
+	});
+
+	it("keeps restored text, pasted ranges and images when a change notification throws after the write", async () => {
+		const { host, controller, getEditorText } = createQueuedHost(async () => {});
+		const image = { type: "image" as const, mimeType: "image/png", data: "AQ==" };
+		const label = "[Attachment #1]";
+		const text = `root ${label}`;
+		const pasted = [{ start: 0, end: 4 }];
+		host.session.takeQueuedMessages = () => ({ steering: [{ text, pasted, images: [image] }], followUp: [] });
+		const write = host.editor.setText;
+		const set = vi.spyOn(host.editor, "setText").mockImplementationOnce((next, ranges) => {
+			write(next, ranges);
+			throw new Error("change notification failed");
+		});
+		await controller.sendQueuedMessagesNow();
+		controller.restorePendingRootDraft();
+		expect(set).toHaveBeenCalledOnce();
+		expect(getEditorText()).toBe(text);
+		expect(host.editor.getPastedRanges?.()).toEqual(pasted);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([{ label, content: image }]);
+	});
+
+	it("retries a failed editor write without duplicating the recovered image", async () => {
+		const { host, controller, getEditorText } = createQueuedHost(async () => {});
+		const image = { type: "image" as const, mimeType: "image/png", data: "AQ==" };
+		const label = "[Attachment #1]";
+		host.session.takeQueuedMessages = () => ({ steering: [{ text: label, images: [image] }], followUp: [] });
+		vi.spyOn(host.editor, "setText").mockImplementationOnce(() => {
+			throw new Error("editor unavailable");
+		});
+		await controller.sendQueuedMessagesNow();
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([]);
+		expect(host.clipboardQueue.clipboardImageCounter).toBe(0);
+		controller.restorePendingRootDraft();
+		expect(getEditorText()).toBe(label);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([{ label, content: image }]);
+	});
+
+	it.each(["held", "withdrawn"] as const)("a late refusal cannot reopen an input already %s", async (state) => {
+		const fixture = createQueuedHost(async (_text, options) => {
+			options?.onEnded?.({ state, reason: "already settled" });
+			options?.preflightResult?.(false, { state: "refused", reason: "stale" });
+		});
+		await fixture.controller.sendQueuedMessagesNow();
+		fixture.controller.restorePendingRootDraft();
+		expect(fixture.getEditorText()).toBe("");
+		expect(fixture.statuses).toEqual([]);
 	});
 
 	it("passes streamingBehavior: 'steer' and skips editor restore when onDispatched fires", async () => {

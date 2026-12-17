@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import { isContextOverflow } from "@caupulican/pi-ai/overflow";
 import type { Agent } from "../kernel/agent.ts";
@@ -43,6 +42,14 @@ import { combineUsage } from "../kernel/usage.ts";
 import { MaintenanceUsageRetentionError, type UsageComponent } from "../kernel/usage-components.ts";
 import { formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { compactionToolActivationDetails } from "./compaction/compaction-entry-details.ts";
+import {
+	type ActiveCompaction,
+	type AutoCompactionReason,
+	type AutomaticCompactionDecision,
+	boundedCompactionLifecycleError,
+	CompactionOperation,
+	type CompactionTrigger,
+} from "./compaction/compaction-operation.ts";
 import { CompactionRouteMemory } from "./compaction/compaction-route-memory.ts";
 import { compactionCallOrigin } from "./compaction/compaction-spend.ts";
 import {
@@ -62,7 +69,6 @@ import {
 } from "./compaction/early-compaction-economics.ts";
 import {
 	type CompactionAuditStats,
-	type EvidenceRetentionDecision,
 	EvidenceRetentionPlanner,
 	type DecisionEngine as RetentionDecisionEngine,
 } from "./compaction/evidence-retention-planner.ts";
@@ -78,7 +84,6 @@ import {
 	type CompactionSupport,
 	compactionAuthStream,
 	type LastSentRequest,
-	resolveCompactionEndFields,
 	sameCacheLane,
 	sessionLaneSummarizerRequest,
 } from "./compaction-support.ts";
@@ -103,7 +108,7 @@ export interface CompactionControllerSettingsSource {
 	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number };
 }
 
-export type AutoCompactionReason = "overflow" | "provider_recovery" | "threshold";
+export type { AutoCompactionReason };
 
 export interface ProviderRequestCompactionInput {
 	model?: Model<Api>;
@@ -127,8 +132,6 @@ interface AutoCompactionRunOptions {
 	allowTrailingCompactionAsPrevious?: boolean;
 	forceDeterministic?: boolean;
 	recordThresholdFrontier?: boolean;
-	/** Told why the run compacted nothing when it ends as a skip, so the caller can name that reason. */
-	onSkip?(reason: string): void;
 }
 
 export class ProviderRequestEnvelopeOverflowError extends Error {
@@ -172,23 +175,6 @@ interface PendingRequestFrontier extends ThresholdFrontierSettings {
 	compactionEntryId: string;
 }
 
-/** What started a compaction: an owner or self-compaction request, or an automatic reason. */
-type CompactionTrigger = "manual" | AutoCompactionReason;
-
-interface ActiveCompactionLifecycle {
-	usageComponents: UsageComponent[];
-	compactionId: string;
-	latestCompactionEntryId?: string;
-	/** How the committed compaction ends (a deterministic fallback keeps its outcome and cause), known once its entry is durable. */
-	committedOutcome?: "success" | "fallback";
-	committedCause?: string;
-	endAttempted: boolean;
-	trigger: CompactionTrigger;
-	startedAt: number;
-	/** Set once the compaction loop has returned: the loop logs its run's own end, so the controller does not repeat it. */
-	loopEnded: boolean;
-}
-
 export interface EarlyCompactionFeedback {
 	readonly predictedSavingsUsd: number;
 	readonly tokensBefore: number;
@@ -199,50 +185,6 @@ export interface EarlyCompactionFeedback {
 	baselineProjectedCostUsd?: number;
 	actualSavedUsd?: number;
 	predictionErrorUsd?: number;
-}
-
-type CompactionLifecycleOutcome = "success" | "failure" | "cancelled" | "fallback";
-
-/** The one line that opens a compaction the controller admits: what triggered it and its token counts, never text. */
-function logCompactionTriggered(
-	trigger: CompactionTrigger,
-	tokensBefore: number,
-	summarizerInputTokens?: number,
-): void {
-	harnessLog.info("compaction", "compaction triggered", () => ({
-		trigger,
-		tokensBefore,
-		summarizerInputTokens: summarizerInputTokens ?? null,
-	}));
-}
-
-/** One line at the end of a compaction the loop did not log: the controller's own finish, failure or cancel. */
-function logCompactionEnded(
-	lifecycle: ActiveCompactionLifecycle,
-	outcome: CompactionLifecycleOutcome,
-	error?: string,
-): void {
-	harnessLog.log(
-		outcome === "success" || outcome === "cancelled" ? "info" : "warn",
-		"compaction",
-		"compaction ended",
-		() => ({
-			trigger: lifecycle.trigger,
-			outcome,
-			durationMs: Date.now() - lifecycle.startedAt,
-			reason: error ?? null,
-		}),
-	);
-}
-
-function boundedCompactionLifecycleError(error: unknown): string {
-	const message = error instanceof Error ? error.message : typeof error === "string" ? error : "compaction failed";
-	const sanitized = message
-		.replace(/[\u0000-\u001F\u007F]/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	if (!sanitized) return "compaction failed";
-	return sanitized.length > 500 ? `${sanitized.slice(0, 500)}…` : sanitized;
 }
 
 function formatRequestTokenBreakdown(input: ProviderRequestCompactionInput): string {
@@ -420,9 +362,7 @@ export class CompactionController {
 		() => this.deps.agent.streamFn,
 		() => this.deps.agent.requestGuard,
 	);
-	private manualAbortController: AbortController | undefined;
-	private automaticRun?: { abort: AbortController; done: Promise<boolean>; prepared: boolean };
-	private activeCompactionLifecycle: ActiveCompactionLifecycle | undefined;
+	private active?: ActiveCompaction;
 	private readonly latestCompactionScan = new LatestCompactionEntryScan();
 	private overflowRecoveryAttempted = false;
 	private providerRecoveryAttempted = false;
@@ -449,7 +389,6 @@ export class CompactionController {
 	};
 	private earlyCompactionFeedback?: EarlyCompactionFeedback;
 	private retentionPlanner?: EvidenceRetentionPlanner;
-	private activeRetentionDecisions?: readonly EvidenceRetentionDecision[];
 	private lastAppliedRetentionAudit?: AppliedRetentionAudit;
 	private readonly deps: CompactionControllerDeps;
 
@@ -458,9 +397,6 @@ export class CompactionController {
 	private readonly compactionRoutes = new CompactionRouteMemory(() =>
 		this.closed ? undefined : this.deps.sessionManager.getSessionId(),
 	);
-	/** Manual compactions in flight, so a closing session can wait for them (see {@link settled}). */
-	private readonly manualRuns = new Set<Promise<CompactionResult>>();
-
 	constructor(deps: CompactionControllerDeps = {} as CompactionControllerDeps) {
 		this.deps = deps;
 		if (deps?.retentionPlanner) {
@@ -488,11 +424,11 @@ export class CompactionController {
 	 * Plans evidence retention for this compaction run, once, before any branch is prepared.
 	 *
 	 * Deterministic pinning happens first and the planner only ever sees pairs that survived it.
-	 * A planner failure leaves `activeRetentionDecisions` unset, so the run compacts exactly as it
+	 * A planner failure leaves the operation’s decisions unset, so the run compacts exactly as it
 	 * would have without retention: a failure here deletes nothing.
 	 */
-	private async planEvidenceRetention(signal: AbortSignal): Promise<void> {
-		this.activeRetentionDecisions = undefined;
+	private async planEvidenceRetention(operation: CompactionOperation): Promise<void> {
+		operation.assertCurrent();
 		const decisionEngine = this.deps.getRetentionDecisionEngine?.();
 		if (!decisionEngine) return;
 		const pins = this.deps.getRetentionPins?.() ?? {};
@@ -512,9 +448,10 @@ export class CompactionController {
 					activeTask: this.deps.getActiveTask?.() ?? null,
 					unresolvedProofObligations: pins.unresolvedProofObligations ?? [],
 				},
-				signal,
+				signal: operation.signal,
 			});
-			this.activeRetentionDecisions = plan.decisions;
+			operation.assertCurrent();
+			operation.retention = plan.decisions;
 			const projection = applyRetentionDecisionsToBranch(rawBranch, plan.decisions);
 			const audit: AppliedRetentionAudit = {
 				stats: plan.stats,
@@ -527,7 +464,8 @@ export class CompactionController {
 			this.deps.persistRetentionAudit?.(audit);
 		} catch (error) {
 			// Jev or planner failure must delete nothing; the existing compaction continues unchanged.
-			this.activeRetentionDecisions = undefined;
+			operation.assertCurrent();
+			operation.retention = undefined;
 			this.deps.emit({
 				type: "warning",
 				message: `evidence-preserving compaction planning failed (${error instanceof Error ? error.message : String(error)}); compacting without retention pruning`,
@@ -741,7 +679,7 @@ export class CompactionController {
 		return value;
 	}
 	isRunning(): boolean {
-		return this.manualAbortController !== undefined || this.automaticRun !== undefined;
+		return this.active !== undefined;
 	}
 
 	/** Open durable compaction only after preparation; summarizer reads packed projection, never full stale host records. */
@@ -749,7 +687,7 @@ export class CompactionController {
 		...[branch, settings, options]: Parameters<typeof prepareCompaction>
 	): ReturnType<typeof prepareCompaction> {
 		const activeTask = this.deps.getActiveTask?.();
-		const retentionDecisions = this.activeRetentionDecisions;
+		const retentionDecisions = this.active?.operation.retention;
 		const sourceBranch = retentionDecisions ? this.getRawCompactionBranch() : branch;
 		// Under ICM a session-replacement checkpoint keeps the running turn's start before its summary, whatever its role:
 		// the turn's branch begins there, and a turn started by a host message has no user message of its own.
@@ -794,51 +732,23 @@ export class CompactionController {
 		return coveredThroughEntryId ? { ...preparation, coveredThroughEntryId } : preparation;
 	}
 
-	private beginCompactionLifecycle(
-		{
-			firstKeptEntryId,
-			tokensBefore,
-			summarizerInputTokens,
-		}: Pick<CompactionPreparation, "firstKeptEntryId" | "tokensBefore" | "summarizerInputTokens">,
-		trigger: CompactionTrigger,
-	): ActiveCompactionLifecycle {
-		if (this.closed) throw new Error("Compaction cancelled");
-		if (this.activeCompactionLifecycle) return this.activeCompactionLifecycle;
-		const compactionId = randomUUID();
-		const lifecycle: ActiveCompactionLifecycle = {
-			compactionId,
-			endAttempted: false,
-			usageComponents: [],
-			trigger,
-			startedAt: Date.now(),
-			loopEnded: false,
+	private captureCompactionScope(): () => void {
+		const wire = this.deps.getContinuousChatWire?.()?.kind;
+		const turn = wire ? this.deps.getContinuousChatTurn?.() : undefined;
+		return () => {
+			if (
+				wire !== this.deps.getContinuousChatWire?.()?.kind ||
+				(wire && turn !== this.deps.getContinuousChatTurn?.())
+			)
+				throw new Error("Compaction cannot be applied: the active chat turn changed.");
 		};
-		// Persisted-entry observers may close the session before the append returns.
-		this.deps.sessionManager.appendCompactionStart(
-			compactionId,
-			firstKeptEntryId,
-			tokensBefore,
-			summarizerInputTokens,
-			() => {
-				this.activeCompactionLifecycle = lifecycle;
-			},
-		);
+	}
+
+	private admitOperation(trigger: CompactionTrigger, abort?: AbortController): CompactionOperation {
+		const assertScope = this.captureCompactionScope();
 		if (this.closed) throw new Error("Compaction cancelled");
-		logCompactionTriggered(trigger, tokensBefore, summarizerInputTokens);
-		return lifecycle;
-	}
-
-	/** The loop has returned and logged its run's end; the lifecycle's own end line is then not written again. */
-	private markCompactionLoopEnded(): void {
-		if (this.activeCompactionLifecycle) this.activeCompactionLifecycle.loopEnded = true;
-	}
-
-	private recordAppliedCompaction(compactionEntryId: string, applied: CompactionResult): void {
-		const lifecycle = this.activeCompactionLifecycle;
-		if (!lifecycle) return;
-		lifecycle.latestCompactionEntryId = compactionEntryId;
-		lifecycle.committedOutcome = applied.deterministic ? "fallback" : "success";
-		lifecycle.committedCause = applied.deterministic?.cause;
+		if (this.active) throw new Error("Compaction already in progress");
+		return new CompactionOperation(trigger, this.deps.sessionManager, assertScope, abort);
 	}
 
 	/**
@@ -875,34 +785,9 @@ export class CompactionController {
 	 */
 	private getCompactionBranch(): ReturnType<SessionManager["getBranch"]> {
 		const branch = this.getRawCompactionBranch();
-		if (!this.activeRetentionDecisions) return branch;
-		return applyRetentionDecisionsToBranch(branch, this.activeRetentionDecisions).branch as ReturnType<
-			SessionManager["getBranch"]
-		>;
-	}
-
-	/**
-	 * Close the one transaction for this compaction retry ladder. The marker is attempted at most once;
-	 * an append failure is allowed to propagate because success must never be inferred from an unrecorded
-	 * terminal. A successful terminal always points at the canonical persisted compaction entry.
-	 */
-	private finishCompactionLifecycle(outcome: CompactionLifecycleOutcome, error?: unknown): void {
-		const lifecycle = this.activeCompactionLifecycle;
-		if (!lifecycle || lifecycle.endAttempted) return;
-		lifecycle.endAttempted = true;
-		const { terminalOutcome, terminalError, invalidSuccess, extra } = resolveCompactionEndFields(
-			lifecycle,
-			outcome,
-			error,
-			boundedCompactionLifecycleError,
-		);
-		try {
-			this.deps.sessionManager.appendCompactionEnd(lifecycle.compactionId, terminalOutcome, extra);
-		} finally {
-			if (this.activeCompactionLifecycle === lifecycle) this.activeCompactionLifecycle = undefined;
-			if (!lifecycle.loopEnded) logCompactionEnded(lifecycle, terminalOutcome, terminalError);
-		}
-		if (invalidSuccess) throw new Error(terminalError);
+		const decisions = this.active?.operation.retention;
+		if (!decisions) return branch;
+		return applyRetentionDecisionsToBranch(branch, decisions).branch as ReturnType<SessionManager["getBranch"]>;
 	}
 
 	resetOverflowRecovery(): void {
@@ -1015,34 +900,26 @@ export class CompactionController {
 			);
 		}
 
-		const latestBefore = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id;
-		// Written by the run's skip callback; a holder, since a closure assignment does not widen a narrowed local.
-		const skipped: { reason?: string } = {};
-		await this.runAuto("threshold", false, {
+		const { checkpointId, skipReason } = await this.runAutomatic("threshold", false, {
 			model,
 			initialTokens: input.requestTokens,
 			singlePass: true,
 			allowTrailingCompactionAsPrevious: input.attempt > 0,
 			forceDeterministic: input.attempt > 0,
 			recordThresholdFrontier: false,
-			onSkip: (reason) => {
-				skipped.reason = reason;
-			},
 		});
-		const latestAfter = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id;
-		if (latestAfter && latestAfter !== latestBefore) {
-			this.pendingRequestFrontier = this.pendingFrontier(latestAfter, model, settings);
+		if (checkpointId) {
+			this.pendingRequestFrontier = this.pendingFrontier(checkpointId, model, settings);
 			return { action: "replan" };
 		}
 		if (requestNeed === "early") return { action: "send" };
 		throw new ProviderRequestEnvelopeOverflowError(
-			`Provider request needs about ${formatRequestTokenBreakdown(input)}, but bounded compaction of ${this.historyDescription()} made no progress${skipped.reason === undefined ? "" : ` (${skipped.reason})`}. Reduce retained history or select a larger-context model.`,
+			`Provider request needs about ${formatRequestTokenBreakdown(input)}, but bounded compaction of ${this.historyDescription()} made no progress${skipReason === undefined ? "" : ` (${skipReason})`}. Reduce retained history or select a larger-context model.`,
 		);
 	}
 
 	abort(): void {
-		this.manualAbortController?.abort();
-		this.automaticRun?.abort.abort();
+		this.active?.operation.abort();
 	}
 
 	/**
@@ -1058,7 +935,7 @@ export class CompactionController {
 		// record is the evidence. The later cancellation path finds the lifecycle already ended and appends no duplicate. If that
 		// terminal append itself is refused (a fenced or failed session file), the start record stays without a terminal, which is
 		// the preserved evidence of an interrupted compaction; the refusal is thrown to the closing sequence, which discloses it.
-		this.finishCompactionLifecycle("cancelled");
+		this.active?.operation.finish("cancelled");
 	}
 
 	checkContextWindowUsageWarning(): void {
@@ -1087,22 +964,12 @@ export class CompactionController {
 		}
 	}
 
-	async compact(customInstructions?: string): Promise<CompactionResult> {
-		const run = this.runManual(customInstructions);
-		this.manualRuns.add(run);
-		try {
-			return await run;
-		} finally {
-			this.manualRuns.delete(run);
-		}
-	}
-
-	/** Resolves once every manual and automatic compaction that was running has ended, whatever its outcome. */
+	/** Resolves when the admitted operation has cleaned up, whatever its terminal outcome. */
 	async settled(): Promise<void> {
-		await Promise.allSettled([...this.manualRuns, ...(this.automaticRun ? [this.automaticRun.done] : [])]);
+		if (this.active) await Promise.allSettled([this.active.done]);
 	}
 
-	private async runManual(customInstructions?: string): Promise<CompactionResult> {
+	async compact(customInstructions?: string): Promise<CompactionResult> {
 		if (this.closed) throw new Error("Compaction cancelled");
 		const wire = this.deps.getContinuousChatWire?.();
 		if (wire?.kind === "blocked") {
@@ -1125,8 +992,9 @@ export class CompactionController {
 		}
 		this.deps.assertCanStartManualCompaction();
 		// Admission and occupancy publication stay synchronous: a history rewrite must see this compaction before it starts.
-		const abortController = new AbortController();
-		this.manualAbortController = abortController;
+		const operation = this.admitOperation("manual");
+		const settled = Promise.withResolvers<void>();
+		this.active = { kind: "manual", operation, done: settled.promise };
 		this.ineffectiveThresholdFrontier = undefined;
 		this.pendingRequestFrontier = undefined;
 		let result: CompactionResult | undefined;
@@ -1139,14 +1007,18 @@ export class CompactionController {
 			await this.deps.abortForeground();
 			// The foreground wait can outlive the session: a compaction that arrives here after the close plans nothing and starts
 			// nothing (retention planning included), before any lifecycle record.
-			if (this.closed) throw new Error("Compaction cancelled");
-			result = await this.runManualCompaction(customInstructions, abortController.signal);
+			operation.prepare();
+			result = await this.runManualCompaction(customInstructions, operation);
 		} catch (error) {
 			primaryError = error;
 			const message = error instanceof Error ? error.message : String(error);
-			const aborted = message === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
+			const aborted =
+				!operation.checkpoint &&
+				(operation.signal.aborted ||
+					message === "Compaction cancelled" ||
+					(error instanceof Error && error.name === "AbortError"));
 			try {
-				this.finishCompactionLifecycle(aborted ? "cancelled" : "failure", aborted ? undefined : error);
+				operation.finish(aborted ? "cancelled" : "failure", aborted ? undefined : error);
 			} catch (lifecycleError) {
 				primaryError = new AggregateError(
 					[primaryError, lifecycleError],
@@ -1156,21 +1028,19 @@ export class CompactionController {
 			this.deps.emit({
 				type: "compaction_end",
 				reason: "manual",
-				result: undefined,
+				result: operation.checkpoint?.result,
 				aborted,
 				willRetry: false,
 				errorMessage: aborted ? undefined : `Compaction failed: ${message}`,
 			});
 		} finally {
-			this.activeRetentionDecisions = undefined;
-			if (this.manualAbortController === abortController) {
-				this.manualAbortController = undefined;
-			}
 			try {
 				this.deps.reconnectAgent();
 			} catch (error) {
 				cleanupError = error;
 			} finally {
+				this.active = undefined;
+				settled.resolve();
 				try {
 					this.deps.onCompactionSettled?.();
 				} catch (error) {
@@ -1188,7 +1058,7 @@ export class CompactionController {
 		branch: SessionEntry[],
 		settings: CompactionSettings,
 		params: CompactionCycleParams,
-		reason: CompactionTrigger,
+		operation: CompactionOperation,
 	): CompactionPreparation {
 		const preparation = this.prepareCompactionWithPackedHostRecords(
 			branch,
@@ -1197,9 +1067,11 @@ export class CompactionController {
 		);
 		if (!preparation)
 			throw new NothingToCompactError(
-				reason === "manual" ? "Nothing to compact (session too small)" : this.nothingToCompactReason(branch),
+				operation.trigger === "manual"
+					? "Nothing to compact (session too small)"
+					: this.nothingToCompactReason(branch),
 			);
-		if (reason !== "manual") this.beginCompactionLifecycle(preparation, reason);
+		operation.generate(preparation);
 		return preparation;
 	}
 
@@ -1209,13 +1081,12 @@ export class CompactionController {
 		sessionModel: Model<Api>,
 		auth: ResolvedProviderRequestAuth,
 		instructions: string | undefined,
-		signal: AbortSignal,
+		work: Pick<CompactionOperation, "signal" | "usageComponents" | "assertCurrent">,
 		thinking: () => ThinkingLevel | undefined,
 		params: Pick<CompactionCycleParams, "chunked" | "summaryBudgetScale">,
-		idleUsage?: UsageComponent[],
 	): Promise<CompactionResult> {
+		const { signal, usageComponents } = work;
 		const executionOptions = (): CompactionExecutionOptions => {
-			const usageComponents = idleUsage ?? this.activeCompactionLifecycle?.usageComponents;
 			const sm = this.deps.sessionManager;
 			const angleIds = sm.getProactiveAngleWakeEntryIds();
 			const structuredRequest = sessionLaneSummarizerRequest({
@@ -1240,13 +1111,14 @@ export class CompactionController {
 				...(this.deps.recordMaintenanceUsage ? { usageReceiptOwned: true as const } : {}),
 				onUsage: (component: UsageComponent) => {
 					this.deps.recordMaintenanceUsage?.(component, "compaction", compactionCallOrigin(origin, component));
-					usageComponents?.push(component);
+					usageComponents.push(component);
 				},
 			};
 		};
 		return runCompactionWithRetry({
-			run: () =>
-				compact(
+			run: () => {
+				work.assertCurrent();
+				return compact(
 					preparation,
 					model,
 					auth.apiKey,
@@ -1257,7 +1129,8 @@ export class CompactionController {
 					this.streamWithFrozenAuth(auth),
 					this.deps.buildPreDigest(),
 					executionOptions(),
-				),
+				);
+			},
 			signal,
 			provider: model.provider,
 			getRetrySettings: () => this.deps.settingsManager.getRetrySettings(),
@@ -1268,12 +1141,13 @@ export class CompactionController {
 
 	private async runManualCompaction(
 		customInstructions: string | undefined,
-		signal: AbortSignal,
+		operation: CompactionOperation,
 	): Promise<CompactionResult> {
+		const { signal } = operation;
 		this.deps.emit({ type: "compaction_start", reason: "manual" });
 		const sessionModel = this.deps.getModel();
 		if (!sessionModel) throw new Error(formatNoModelSelectedMessage());
-		await this.planEvidenceRetention(signal);
+		await this.planEvidenceRetention(operation);
 
 		const selectedCompactionModel = this.deps.resolveModel(sessionModel);
 		const selectionReason = this.deps.getSelectionReason() ?? "unknown";
@@ -1286,20 +1160,20 @@ export class CompactionController {
 				throw new Error("Already compacted");
 			throw new Error("Nothing to compact (session too small)");
 		}
-		this.beginCompactionLifecycle(initialPreparation, "manual");
+		operation.generate(initialPreparation);
 
 		// Resolve once for the complete retry ladder. Provider hooks can perform durable flushes and
 		// must not be repeated for every summarizer/gate retry.
 		const instructions = await this.buildCompactionInstructions(customInstructions);
+		operation.assertCurrent();
 		const extension = await this.getExtensionCompaction(initialPreparation, initialBranch, instructions, signal);
+		operation.assertCurrent();
 		if (extension.cancelled) throw new Error("Compaction cancelled");
 		if (extension.result) {
-			await this.applyResult(extension.result, true);
-			this.finishAppliedCompaction("manual", extension.result, false);
-			return extension.result;
+			await this.applyResult(operation, extension.result, true);
+			return this.finishAppliedCompaction(operation, false);
 		}
 
-		let appliedResult: CompactionResult | undefined;
 		const outcome = await this.compactionRoutes.run(
 			selectedCompactionModel,
 			sessionModel,
@@ -1314,7 +1188,7 @@ export class CompactionController {
 				resolveModelAndAuth: (tier) =>
 					this.deps.resolveModelAndAuth(tier === "cheap" ? selectedCompactionModel : sessionModel, sessionModel),
 				summarizeAndVerify: async (params, model, auth, branch) => {
-					const preparation = this.prepareRetry(branch, settings, params, "manual");
+					const preparation = this.prepareRetry(branch, settings, params, operation);
 					const thinking = this.deps.resolveThinkingLevel(model, sessionModel);
 					const result = await this.retrySummary(
 						preparation,
@@ -1322,27 +1196,25 @@ export class CompactionController {
 						sessionModel,
 						auth,
 						instructions,
-						signal,
+						operation,
 						() => thinking,
 						params,
 					);
 					return { result };
 				},
 				buildDeterministicCheckpoint: (params) => {
-					const preparation = this.prepareRetry(initialBranch, settings, params, "manual");
+					const preparation = this.prepareRetry(initialBranch, settings, params, operation);
 					return { result: createDeterministicCompaction(preparation) };
 				},
 				apply: async (result) => {
-					if (signal.aborted) throw new Error("Compaction cancelled");
-					await this.applyResult(result, false);
-					appliedResult = result;
+					await this.applyResult(operation, result, false);
 				},
 				verifyPostApplyEffect: () => false,
 				onTransition: this.onCompactionRetry,
 				signal,
 			},
 		);
-		this.markCompactionLoopEnded();
+		operation.loopLoggedEnd();
 
 		if (outcome.kind === "failed") {
 			if (outcome.reason === "aborted") throw new Error("Compaction cancelled");
@@ -1354,16 +1226,17 @@ export class CompactionController {
 			}));
 			throw new Error(compactionFailureWords(outcome.reason));
 		}
-		if (outcome.kind === "skip" || !appliedResult)
-			throw new Error(outcome.kind === "skip" ? outcome.reason : "Compaction failed");
-		this.finishAppliedCompaction("manual", appliedResult, false);
-		return appliedResult;
+		if (outcome.kind === "skip") throw new Error(outcome.reason);
+		return this.finishAppliedCompaction(operation, false);
 	}
 
-	private finishAppliedCompaction(reason: CompactionTrigger, result: CompactionResult, willRetry: boolean): void {
-		this.finishCompactionLifecycle("success");
+	private finishAppliedCompaction(operation: CompactionOperation, willRetry: boolean): CompactionResult {
+		operation.finish("success");
+		const result = operation.checkpoint?.result;
+		if (!result) throw new Error("Compaction finished without a committed checkpoint");
 		if (result.deterministic) this.emitDeterministicFallbackWarning(result.deterministic.cause);
-		this.deps.emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+		this.deps.emit({ type: "compaction_end", reason: operation.trigger, result, aborted: false, willRetry });
+		return result;
 	}
 
 	/**
@@ -1551,72 +1424,91 @@ export class CompactionController {
 		return this.isRunning();
 	}
 
-	runAuto(reason: AutoCompactionReason, willRetry: boolean, options: AutoCompactionRunOptions = {}): Promise<boolean> {
-		if (this.closed) return Promise.resolve(false);
-		const active = this.automaticRun;
-		if (active) {
-			if (!active.prepared) return active.done;
-			// Prepared admission reports whether history changed. Recovery reports whether to continue the turn.
-			return active.done.then((applied) => {
-				if (this.closed || active.abort.signal.aborted) return false;
-				if (!applied) return this.runAuto(reason, willRetry, options);
-				return willRetry || this.deps.agent.hasQueuedMessages();
-			});
-		}
-		this.cancelIdlePreparation();
-		if (this.manualAbortController) return Promise.resolve(this.deps.agent.hasQueuedMessages());
+	async runAuto(
+		reason: AutoCompactionReason,
+		willRetry: boolean,
+		options: AutoCompactionRunOptions = {},
+	): Promise<boolean> {
+		return (await this.runAutomatic(reason, willRetry, options)).continueTurn;
+	}
 
-		return this.trackAutomaticCompaction((signal) => this.runAutoOnce(reason, willRetry, signal, options));
+	private async runAutomatic(
+		reason: AutoCompactionReason,
+		willRetry: boolean,
+		options: AutoCompactionRunOptions,
+	): Promise<AutomaticCompactionDecision> {
+		if (this.closed) return { continueTurn: false };
+		const active = this.active;
+		if (active?.kind === "manual") return { continueTurn: this.deps.agent.hasQueuedMessages() };
+		if (active?.kind === "automatic") return active.done;
+		if (active?.kind === "prepared") {
+			const decision = await active.done;
+			if (this.closed || active.operation.signal.aborted) return decision;
+			if (!decision.checkpointId) return this.runAutomatic(reason, willRetry, options);
+			return { ...decision, continueTurn: willRetry || this.deps.agent.hasQueuedMessages() };
+		}
+		return this.trackAutomaticCompaction("automatic", reason, (operation) =>
+			this.runAutoOnce(reason, willRetry, operation, options),
+		);
 	}
 
 	private trackAutomaticCompaction(
-		run: (signal: AbortSignal) => Promise<boolean>,
-		preparedAbort?: AbortController,
-	): Promise<boolean> {
-		const abortController = preparedAbort ?? new AbortController();
-		const runPromise = Promise.resolve()
-			.then(() => run(abortController.signal))
+		kind: "automatic" | "prepared",
+		reason: AutoCompactionReason,
+		run: (operation: CompactionOperation) => Promise<AutomaticCompactionDecision>,
+		abort?: AbortController,
+	): Promise<AutomaticCompactionDecision> {
+		const operation = this.admitOperation(reason, abort);
+		const done = Promise.resolve()
+			.then(() => run(operation))
 			.finally(() => {
-				if (this.automaticRun?.done === runPromise) this.automaticRun = undefined;
+				if (this.active?.operation === operation) this.active = undefined;
 				this.deps.onCompactionSettled?.();
 			});
-		this.automaticRun = { abort: abortController, done: runPromise, prepared: preparedAbort !== undefined };
-		return runPromise;
+		this.active = { kind, operation, done };
+		if (kind === "automatic") this.cancelIdlePreparation();
+		return done;
 	}
 
 	private async runAutoOnce(
 		reason: AutoCompactionReason,
 		willRetry: boolean,
-		signal: AbortSignal,
+		operation: CompactionOperation,
 		options: AutoCompactionRunOptions,
-	): Promise<boolean> {
+	): Promise<AutomaticCompactionDecision> {
+		const { signal } = operation;
 		const model = options.model ?? this.deps.getModel();
 		const settings = this.deps.getAdaptedSettings(model);
 		this.deps.emit({ type: "compaction_start", reason });
 		const hadQueuedMessages = this.deps.agent.hasQueuedMessages();
+		const decision = (retry = false, skipReason?: string) =>
+			operation.decision(retry || hadQueuedMessages || this.deps.agent.hasQueuedMessages(), skipReason);
+		const skip = (skipReason: string) => {
+			operation.finish("failure", skipReason);
+			this.deps.emit({
+				type: "compaction_end",
+				reason,
+				result: undefined,
+				aborted: false,
+				willRetry: false,
+				skipReason,
+			});
+			return decision(false, skipReason);
+		};
 		let fromExtension = false;
-		let lastCompaction: CompactionResult | undefined;
 		let extensionCancelled = false;
 		let instructions: string | undefined;
 		let instructionsReady = false;
 		try {
+			operation.prepare();
 			const scope = this.compactionScope();
 			if (scope.kind === "none") {
+				operation.finish("failure", scope.reason);
 				this.emitUnscopedEnd(reason, scope.reason);
-				return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
+				return decision(false, scope.reason);
 			}
-			if (model) await this.planEvidenceRetention(signal);
-			if (!model) {
-				this.deps.emit({
-					type: "compaction_end",
-					reason,
-					result: undefined,
-					aborted: false,
-					willRetry: false,
-					skipReason: "no model selected",
-				});
-				return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
-			}
+			if (!model) return skip("no model selected");
+			await this.planEvidenceRetention(operation);
 
 			const contextWindow = model.contextWindow;
 			const margin = Math.max(0, Math.floor(0.01 * contextWindow));
@@ -1634,7 +1526,7 @@ export class CompactionController {
 					settings,
 					options.allowTrailingCompactionAsPrevious ? COMPACTION_RETRY_PREPARATION_OPTIONS : undefined,
 				);
-				if (preflightPreparation) this.beginCompactionLifecycle(preflightPreparation, reason);
+				if (preflightPreparation) operation.generate(preflightPreparation);
 			}
 			let auxiliary = model;
 			const outcome = await this.compactionRoutes.run(
@@ -1654,14 +1546,16 @@ export class CompactionController {
 						this.deps.resolveModelAndAuth(modelTier === "session" ? model : auxiliary, model),
 					summarizeAndVerify: async (params, compactModel, auth, branchEntries) => {
 						fromExtension = false;
-						const preparation = this.prepareRetry(branchEntries, settings, params, reason);
+						const preparation = this.prepareRetry(branchEntries, settings, params, operation);
 						// One event-driven handoff per compaction run; every retry reuses this bounded value.
 						if (!instructionsReady) {
 							instructions = await this.buildCompactionInstructions();
 							instructionsReady = true;
 						}
+						operation.assertCurrent();
 						const thinking = this.deps.resolveThinkingLevel(compactModel, model);
 						const extension = await this.getExtensionCompaction(preparation, branchEntries, instructions, signal);
+						operation.assertCurrent();
 						if (extension.cancelled) {
 							extensionCancelled = true;
 							throw new Error("auto-compaction-cancelled");
@@ -1676,7 +1570,7 @@ export class CompactionController {
 							model,
 							auth,
 							instructions,
-							signal,
+							operation,
 							() => thinking,
 							params,
 						);
@@ -1684,13 +1578,12 @@ export class CompactionController {
 					},
 					buildDeterministicCheckpoint: (params) => {
 						const branch = this.getCompactionBranch();
-						const preparation = this.prepareRetry(branch, settings, params, reason);
+						const preparation = this.prepareRetry(branch, settings, params, operation);
 						fromExtension = false;
 						return { result: createDeterministicCompaction(preparation) };
 					},
 					apply: async (result) => {
-						lastCompaction = result;
-						await this.applyResult(result, fromExtension);
+						await this.applyResult(operation, result, fromExtension);
 					},
 					verifyPostApplyEffect: reason !== "threshold" || options.singlePass ? () => false : undefined,
 					allowTrailingCompactionAsPrevious: options.allowTrailingCompactionAsPrevious,
@@ -1700,21 +1593,9 @@ export class CompactionController {
 				},
 				() => !fromExtension,
 			);
-			this.markCompactionLoopEnded();
+			operation.loopLoggedEnd();
 
-			if (outcome.kind === "skip") {
-				options.onSkip?.(outcome.reason);
-				this.finishCompactionLifecycle("failure", outcome.reason);
-				this.deps.emit({
-					type: "compaction_end",
-					reason,
-					result: undefined,
-					aborted: false,
-					willRetry: false,
-					skipReason: outcome.reason,
-				});
-				return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
-			}
+			if (outcome.kind === "skip") return skip(outcome.reason);
 			if (outcome.kind === "failed" && outcome.reason !== "aborted") {
 				harnessLog.debug("ui", "an automatic compaction ended after its retry ladder", {
 					reason: outcome.reason,
@@ -1722,13 +1603,12 @@ export class CompactionController {
 				throw new Error(compactionFailureWords(outcome.reason));
 			}
 			if (outcome.kind === "failed" || extensionCancelled || signal.aborted) {
-				this.finishCompactionLifecycle("cancelled");
-				this.deps.emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
-				return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
+				operation.finish("cancelled");
+				const result = operation.checkpoint?.result;
+				this.deps.emit({ type: "compaction_end", reason, result, aborted: !result, willRetry: false });
+				return decision();
 			}
 
-			const result = outcome.kind === "success" ? outcome.result : lastCompaction;
-			if (!result) throw new Error("Auto-compaction succeeded without a result");
 			if (reason === "threshold" && options.recordThresholdFrontier !== false) {
 				this.recordThresholdFrontier(model, settings, margin);
 			} else {
@@ -1736,37 +1616,31 @@ export class CompactionController {
 			}
 			this.pendingRequestFrontier =
 				reason === "threshold"
-					? this.pendingFrontier(
-							this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id,
-							model,
-							settings,
-						)
+					? this.pendingFrontier(operation.checkpoint?.latestCompactionEntryId, model, settings)
 					: undefined;
 			if (willRetry) {
 				this.dropTrailingAssistantErrors();
 				if (reason === "provider_recovery") this.appendProviderRecoveryContinuation();
 			}
-			this.finishAppliedCompaction(reason, result, willRetry);
-			if (willRetry) return true;
-			return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
+			this.finishAppliedCompaction(operation, willRetry);
+			return decision(willRetry);
 		} catch (error) {
-			this.failAutomaticCompaction(reason, error, extensionCancelled || signal.aborted, fromExtension);
-			return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
-		} finally {
-			this.activeRetentionDecisions = undefined;
+			this.failAutomaticCompaction(operation, error, extensionCancelled, fromExtension);
+			return decision();
 		}
 	}
 
 	private failAutomaticCompaction(
-		reason: AutoCompactionReason,
+		operation: CompactionOperation,
 		error: unknown,
 		cancelled: boolean,
 		fromExtension: boolean,
-		prepared?: { committed: boolean; result: CompactionResult },
 	): void {
+		const reason = operation.trigger;
 		const errorMessage = boundedCompactionLifecycleError(error);
-		const aborted = cancelled || errorMessage === "Compaction cancelled";
-		this.finishCompactionLifecycle(aborted ? "cancelled" : "failure", aborted ? undefined : error);
+		const aborted =
+			!operation.checkpoint && (cancelled || operation.signal.aborted || errorMessage === "Compaction cancelled");
+		operation.finish(aborted ? "cancelled" : "failure", aborted ? undefined : error);
 		if (!aborted)
 			this.deps.emit({
 				type: "session_compact_failed",
@@ -1776,17 +1650,18 @@ export class CompactionController {
 				willRetry: false,
 				fromExtension,
 			});
-		const label = prepared
-			? "Prepared compaction"
-			: reason === "overflow"
-				? "Context overflow recovery"
-				: reason === "provider_recovery"
-					? "Provider failure recovery"
-					: "Auto-compaction";
+		const label =
+			this.active?.kind === "prepared"
+				? "Prepared compaction"
+				: reason === "overflow"
+					? "Context overflow recovery"
+					: reason === "provider_recovery"
+						? "Provider failure recovery"
+						: "Auto-compaction";
 		this.deps.emit({
 			type: "compaction_end",
 			reason,
-			result: prepared?.committed ? prepared.result : undefined,
+			result: operation.checkpoint?.result,
 			aborted,
 			willRetry: false,
 			errorMessage: aborted ? undefined : `${label} failed: ${errorMessage}`,
@@ -2067,8 +1942,7 @@ export class CompactionController {
 		plannedModel: Model<Api>,
 		settingsKey: string,
 	): Promise<boolean> {
-		if (signal.aborted || this.closed || (this.isRunning() && this.automaticRun?.abort.signal !== signal))
-			return false;
+		if (signal.aborted || this.closed || (this.isRunning() && this.active?.operation.signal !== signal)) return false;
 		const model = this.deps.getModel();
 		const settings = this.deps.getAdaptedSettings();
 		if (
@@ -2081,8 +1955,10 @@ export class CompactionController {
 		)
 			return false;
 		const scope = this.compactionScope();
+		if (scope.kind === "none") return false;
 		const scopeStartEntryId = scope.kind === "turn" ? scope.startEntryId : undefined;
-		const sessionId = this.deps.sessionManager.getSessionId();
+		const assertScope = this.captureCompactionScope();
+		const assertBranch = this.deps.sessionManager.captureBranchContext();
 		const readLeafId = this.deps.sessionManager.getLeafEntry()?.id;
 		const preparation = this.prepareCompactionWithPackedHostRecords(this.getRawCompactionBranch(), settings);
 		if (!preparation || readLeafId === undefined) return false;
@@ -2094,6 +1970,11 @@ export class CompactionController {
 		if (auth.failure) throw new Error(auth.failure);
 		if (signal.aborted || this.closed) return false;
 		const usageComponents: UsageComponent[] = [];
+		const assertCurrent = () => {
+			assertBranch();
+			assertScope();
+			if (signal.aborted || this.closed) throw new Error("Compaction cancelled");
+		};
 		const runIdleCompact = (summaryBudgetScale = 1) =>
 			this.retrySummary(
 				preparation,
@@ -2101,10 +1982,9 @@ export class CompactionController {
 				model,
 				auth,
 				undefined,
-				signal,
+				{ signal, usageComponents, assertCurrent },
 				() => this.deps.resolveThinkingLevel(auth.model, model),
 				{ chunked: false, summaryBudgetScale },
-				usageComponents,
 			);
 		let result: CompactionResult;
 		try {
@@ -2116,9 +1996,8 @@ export class CompactionController {
 		}
 		// Record it only on the history it read: the same session, whose branch still leads from the entry
 		// the preparation read up to, with no new conversational entry, request, or compaction since.
-		if (signal.aborted || this.deps.sessionManager.getSessionId() !== sessionId || !this.leadsFrom(readLeafId)) {
-			return false;
-		}
+		if (signal.aborted || this.closed || !this.leadsFrom(readLeafId)) return false;
+		assertCurrent();
 		const coveredThroughEntryId = result.coveredThroughEntryId ?? preparation.coveredThroughEntryId ?? readLeafId;
 		const record: PreparedCompactionRecord = {
 			result: {
@@ -2202,7 +2081,7 @@ export class CompactionController {
 		settingsKey: string,
 		nonCompactableTokens?: number,
 	): Promise<boolean> {
-		if (this.isRunning() || this.activeCompactionLifecycle) return false;
+		if (this.closed || this.isRunning()) return false;
 		const candidate = this.idle.job;
 		const inFlight =
 			candidate && !candidate.abort.signal.aborted && candidate.settingsKey === settingsKey ? candidate : undefined;
@@ -2239,50 +2118,60 @@ export class CompactionController {
 		if (this.closed || this.isRunning()) return false;
 		// Publish occupancy before yielding to preparation or a start listener. Re-read the live branch
 		// instead of applying the result of a promise that may belong to a superseded turn.
-		return this.trackAutomaticCompaction(async (signal) => {
-			if (!recorded && !(await inFlight?.done)) return false;
-			if (signal.aborted || this.closed) return false;
-			const prepared = this.findPreparedCompaction(model, settingsKey);
-			if (!prepared || (recorded && recorded.entryId !== prepared.entryId)) return false;
-			// Keep the durable prepared entry immutable. Older records were appended as a child of
-			// the leaf the summary read, so restore that implicit coverage only on the applied copy.
-			const result = { ...prepared.record.result };
-			if (result.summarizedGapEntryIds) result.summarizedGapEntryIds = [...result.summarizedGapEntryIds];
-			if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && prepared.parentId)
-				result.coveredThroughEntryId = prepared.parentId;
-			let lifecycle: ActiveCompactionLifecycle | undefined;
-			try {
-				this.deps.emit({ type: "compaction_start", reason: "threshold" });
-				if (
-					signal.aborted ||
-					this.closed ||
-					this.deps.sessionManager.getSessionId() !== sessionId ||
-					this.idlePreparationKey(this.deps.getAdaptedSettings(model)) !== settingsKey ||
-					this.findPreparedCompaction(model, settingsKey)?.entryId !== prepared.entryId
-				)
-					throw new Error("Compaction cancelled");
-				lifecycle = this.beginCompactionLifecycle(result, "threshold");
-				if (signal.aborted) throw new Error("Compaction cancelled");
-				const entryId = await this.applyResult(result, false);
-				this.pendingRequestFrontier = this.pendingFrontier(entryId, model, settings);
-				this.finishCompactionLifecycle("success");
-			} catch (error) {
-				const committed = lifecycle?.latestCompactionEntryId !== undefined;
-				this.failAutomaticCompaction("threshold", error, signal.aborted && !committed, false, {
-					committed,
-					result,
+		const decision = await this.trackAutomaticCompaction(
+			"prepared",
+			"threshold",
+			async (operation) => {
+				const available = recorded || (await inFlight?.done);
+				const prepared =
+					available && !operation.signal.aborted && !this.closed
+						? this.findPreparedCompaction(model, settingsKey)
+						: undefined;
+				if (!prepared || (recorded && recorded.entryId !== prepared.entryId)) {
+					operation.finish("cancelled");
+					return operation.decision();
+				}
+				// Keep the durable prepared entry immutable. Older records were appended as a child of
+				// the leaf the summary read, so restore that implicit coverage only on the applied copy.
+				const result = { ...prepared.record.result };
+				if (result.summarizedGapEntryIds) result.summarizedGapEntryIds = [...result.summarizedGapEntryIds];
+				if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && prepared.parentId)
+					result.coveredThroughEntryId = prepared.parentId;
+				try {
+					this.deps.emit({ type: "compaction_start", reason: "threshold" });
+					operation.prepare();
+					if (
+						this.deps.sessionManager.getSessionId() !== sessionId ||
+						this.idlePreparationKey(this.deps.getAdaptedSettings(model)) !== settingsKey ||
+						this.findPreparedCompaction(model, settingsKey)?.entryId !== prepared.entryId
+					)
+						throw new Error("Compaction cancelled");
+					operation.generate(result);
+					const entryId = await this.applyResult(operation, result, false);
+					this.pendingRequestFrontier = this.pendingFrontier(entryId, model, settings);
+					operation.finish("success");
+				} catch (error) {
+					this.failAutomaticCompaction(operation, error, false, false);
+					return operation.decision();
+				}
+				this.idle.cancel({
+					state: "resumed",
+					fresh: true,
+					...(verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {}),
+					at: now,
 				});
-				return committed;
-			}
-			this.idle.cancel({
-				state: "resumed",
-				fresh: true,
-				...(verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {}),
-				at: now,
-			});
-			this.deps.emit({ type: "compaction_end", reason: "threshold", result, aborted: false, willRetry: false });
-			return true;
-		}, inFlight?.abort ?? new AbortController());
+				this.deps.emit({
+					type: "compaction_end",
+					reason: "threshold",
+					result: operation.checkpoint?.result,
+					aborted: false,
+					willRetry: false,
+				});
+				return operation.decision();
+			},
+			inFlight?.abort,
+		);
+		return decision.checkpointId !== undefined;
 	}
 
 	private idlePreparationKey(settings: CompactionSettings): string {
@@ -2406,10 +2295,12 @@ export class CompactionController {
 					: result,
 		};
 	}
-	private async applyResult(result: CompactionResult, fromExtension: boolean): Promise<string> {
-		// The one commit point of every compaction path: a result that arrives after the session closed (an extension's
-		// `session_before_compact` handler that was still running across the quit) is cancelled here and writes nothing.
-		if (this.closed) throw new Error("Compaction cancelled");
+	private async applyResult(
+		operation: CompactionOperation,
+		result: CompactionResult,
+		fromExtension: boolean,
+	): Promise<string> {
+		operation.assertCurrent();
 		// A result is applied only over the scope it was read from: under ICM, the running turn's entries.
 		const scope = this.compactionScope();
 		if (scope.kind === "none") throw new Error(`Compaction cannot be applied: ${scope.reason}.`);
@@ -2419,20 +2310,23 @@ export class CompactionController {
 				`Compaction cannot be applied: it was read from the scope starting at entry ${result.scopeStartEntryId}, but the current scope ${scopeStartEntryId === undefined ? "is the whole session" : `starts at entry ${scopeStartEntryId}`}.`,
 			);
 		}
-		let applied: CompactionResult = { ...result };
-		const received = this.activeCompactionLifecycle?.usageComponents;
-		if (!fromExtension && received?.length)
-			applied = {
-				...applied,
+		let receipt: CompactionResult = { ...result };
+		if (result.deterministic) receipt.deterministic = { ...result.deterministic };
+		const received = operation.usageComponents;
+		if (!fromExtension && received.length)
+			receipt = {
+				...receipt,
 				usageComponents: [...received],
 				usage: combineUsage(...received.map((component) => component.usage)),
 				...(this.deps.recordMaintenanceUsage ? { usageReceiptOwned: true as const } : {}),
 			};
+		// The JSON event transports the receipt verbatim. Keep host-only annotations on the applied checkpoint.
+		let applied: CompactionResult = { ...receipt, scopeStartEntryId };
 		if (this.deps.decorateCompactionDetails) applied.details = this.deps.decorateCompactionDetails(applied.details);
 		const sessionModel = this.deps.getModel();
 		applied.details = compactionToolActivationDetails(
 			this.deps.sessionManager.getBranch(),
-			{ ...applied, scopeStartEntryId },
+			applied,
 			{ model: sessionModel, tools: this.deps.agent.state.tools },
 			this.deps.sessionManager.getSessionId(),
 		);
@@ -2456,10 +2350,7 @@ export class CompactionController {
 			scopeStartEntryId,
 			applied.usageComponents,
 			applied.usageReceiptOwned,
-			(entryId) => {
-				if (received) received.length = 0;
-				this.recordAppliedCompaction(entryId, applied);
-			},
+			operation.beginApply(applied, receipt),
 		);
 		if (this.closed) return compactionEntryId;
 		// Telemetry only: the messages compaction could shrink, before and after. A turn whose start no longer resolves

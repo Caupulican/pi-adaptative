@@ -12,6 +12,7 @@ import { RunToolManifests } from "./autonomy-status/tool-manifest.ts";
 import type { BillingFailoverControllerDeps } from "./billing-failover-controller.ts";
 import { BillingFailoverController, ExhaustedProviderRegistry } from "./billing-failover-controller.ts";
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
+import { ForegroundSubmission, type ForegroundSubmissionLease } from "./foreground-submission.ts";
 import { FOREGROUND_WAIT_OVERDUE_MS, watchForegroundWait } from "./foreground-wait.ts";
 import type { IcmTurnCoordinator } from "./memory/continuous-chat-turn-coordinator.ts";
 import type { ModelRegistry } from "./model-registry.ts";
@@ -29,6 +30,7 @@ import { runAsyncReleaseSteps, runReleaseSteps } from "./util/resource-release.t
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import { type WaitEndReason, type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
+export type { ForegroundSubmissionLease } from "./foreground-submission.ts";
 export { FOREGROUND_WAIT_OVERDUE_MS } from "./foreground-wait.ts";
 
 /** Owner steers never end retry backoff: the retry continuation delivers queued steering; ending early just re-hits the limit. */
@@ -53,17 +55,6 @@ type ForegroundRoundDecision =
 	| { kind: "recover" | "runtime" | "unauthorized" }
 	| { kind: "ordinary"; message: AgentMessage }
 	| { kind: "stop"; reason?: "runtime" | "usage" };
-
-const foregroundSubmissionLeaseMarker: unique symbol = Symbol("foregroundSubmissionLease");
-
-/** Identity-bound authority to prepare and execute one logical foreground submission. */
-export interface ForegroundSubmissionLease {
-	readonly [foregroundSubmissionLeaseMarker]: true;
-	/** Cancellation belongs to the submission, including preparation before an Agent run exists. */
-	readonly signal: AbortSignal;
-	/** Monotonic submission epoch assigned when this lease was acquired (`ForegroundRecoveryController.getCurrentSubmissionEpoch`). */
-	readonly epoch: number;
-}
 
 /** Ephemeral authority for accepting input; borrowed runtime work remains the caller's responsibility. */
 export interface ForegroundSubmissionAdmission {
@@ -145,17 +136,9 @@ export class ForegroundRecoveryController {
 	private readonly billingFailover: BillingFailoverController;
 	private lastAssistantMessage: AssistantMessage | undefined;
 	private pendingCompactionRetryKey: string | undefined;
-	private activeRuns = 0;
-	/** Set while a run consumes queued input from first provider round through stranded-input delivery. */
-	private consumingRun = false;
-	private recoveryRoundSignal: AbortSignal | undefined;
+	private submission: ForegroundSubmission | undefined;
 	/** Active history rewrites excluding concurrent execution (`beginHistoryRewrite`). */
 	private readonly historyRewrites = new Set<symbol>();
-	private runOwnsHistory = false;
-	/** Held across turn preparation until history is claimed or foreground is released, blocking navigation. */
-	private preparingTurn: ForegroundSubmissionLease | undefined;
-	private submissionLease: ForegroundSubmissionLease | undefined;
-	private submissionAbort: AbortController | undefined;
 	/** Monotonic submission epoch; starts at 1 and increases across releases. */
 	private nextSubmissionEpoch = 1;
 	private shutdownReason: Error | undefined;
@@ -169,7 +152,6 @@ export class ForegroundRecoveryController {
 	private readonly idleWaiters = new Set<() => void>();
 	private readonly activityListeners = new IndependentObserverSet<() => void>();
 	private readonly deps: ForegroundRecoveryControllerDeps;
-	private readonly runtimeLeases = new Map<ForegroundSubmissionLease, { lease: RuntimeWorkLease; owned: boolean }>();
 	private readonly unsubscribeRuntime: () => void;
 	private readonly unsubscribeTurnOrigin: () => void;
 	/** The authority of the run in progress, from the messages that open and steer it (`turn-origin.ts`). */
@@ -248,7 +230,7 @@ export class ForegroundRecoveryController {
 	}
 
 	get isRunActive(): boolean {
-		return this.activeRuns > 0;
+		return this.submission?.running === true;
 	}
 
 	get isBusy(): boolean {
@@ -262,8 +244,7 @@ export class ForegroundRecoveryController {
 
 	private hasForegroundOccupancy(): boolean {
 		return (
-			this.submissionLease !== undefined ||
-			this.isRunActive ||
+			this.submission !== undefined ||
 			this.deps.agent.state.isStreaming ||
 			this.isRetrying ||
 			this.historyRewrites.size > 0 ||
@@ -288,21 +269,19 @@ export class ForegroundRecoveryController {
 			this.deps.runtimeAdmission.assertOwnWorkCurrent(reader);
 			if (this.shutdownReason || this.hasForegroundOccupancy())
 				throw new AgentBusyError("Foreground ownership changed during admission.");
-			const cancellation = new AbortController();
-			lease = {
-				[foregroundSubmissionLeaseMarker]: true,
-				epoch: this.nextSubmissionEpoch++,
-				signal: cancellation.signal,
-			};
-			this.submissionAbort = cancellation;
-			this.submissionLease = lease;
-			this.runtimeLeases.set(lease, { lease: reader, owned: runtimeLease === undefined });
+			this.submission = new ForegroundSubmission(
+				this.nextSubmissionEpoch++,
+				reader,
+				runtimeLease === undefined,
+				() => this.notifyActivity(),
+			);
+			lease = this.submission.lease;
 			this.notifyActivity();
 			return lease;
 		} catch (error) {
 			try {
 				if (lease && this.ownsSubmission(lease)) this.releaseSubmission(lease);
-				else if (!runtimeLease) reader.release();
+				else if (!lease && !runtimeLease) reader.release();
 			} catch (releaseError) {
 				throw new AggregateError([error, releaseError], "Foreground admission and release failed.");
 			}
@@ -319,7 +298,7 @@ export class ForegroundRecoveryController {
 	 * callers gate on the owner epoch being defined before reaching this getter at all.
 	 */
 	getCurrentSubmissionEpoch(): number | undefined {
-		return this.submissionLease?.epoch;
+		return this.submission?.lease.epoch;
 	}
 
 	getActivitySnapshot(sessionId: string): { sessionId: string; epoch?: number; busy: boolean } {
@@ -330,8 +309,8 @@ export class ForegroundRecoveryController {
 	getResourceSnapshot(): ForegroundRecoveryResourceSnapshot {
 		return {
 			shutdown: this.shutdownReason !== undefined,
-			activeRuns: this.activeRuns,
-			submissionEpoch: this.submissionLease?.epoch,
+			activeRuns: this.isRunActive ? 1 : 0,
+			submissionEpoch: this.getCurrentSubmissionEpoch(),
 			idleWaiters: this.idleWaiters.size,
 			activityListeners: this.activityListeners.size,
 			retrying: this.retry.isRetrying,
@@ -340,7 +319,9 @@ export class ForegroundRecoveryController {
 
 	/** Attach before the caller checks aborted; preparation still needs the level-triggered run gate. */
 	bindSubmissionSignal(signal: AbortSignal): () => void {
+		const owner = this.submission;
 		const onAbort = () => {
+			if (!owner || owner !== this.submission) return;
 			this.abortRetry();
 			this.deps.agent.abort(typeof signal.reason === "string" ? signal.reason : "submission superseded");
 		};
@@ -363,8 +344,8 @@ export class ForegroundRecoveryController {
 	/** What holds the foreground right now, as an overdue foreground wait reports it. */
 	private foregroundHolder(): string {
 		const holders = [
-			this.submissionLease ? `submission #${this.submissionLease.epoch}` : undefined,
-			this.activeRuns > 0 ? "a run" : undefined,
+			this.submission ? `submission #${this.submission.lease.epoch}` : undefined,
+			this.isRunActive ? "a run" : undefined,
 			this.deps.agent.state.isStreaming ? "a streaming response" : undefined,
 			this.isRetrying ? "a provider retry" : undefined,
 			this.historyRewrites.size > 0 ? `${this.historyRewrites.size} history rewrite(s)` : undefined,
@@ -574,14 +555,7 @@ export class ForegroundRecoveryController {
 	 * an answer under evaluation and an armed continuation are busy without any consumer either.
 	 */
 	get hasLiveConsumer(): boolean {
-		return this.consumingRun || this.deps.agent.state.isStreaming || this.isRetrying;
-	}
-
-	/** Every change of the consumer state is an activity change: a submission waiting to join a live run wakes on it. */
-	private setConsumingRun(consuming: boolean): void {
-		if (this.consumingRun === consuming) return;
-		this.consumingRun = consuming;
-		this.notifyActivity();
+		return this.submission?.consuming === true || this.deps.agent.state.isStreaming || this.isRetrying;
 	}
 
 	/**
@@ -666,7 +640,7 @@ export class ForegroundRecoveryController {
 			throw new Error(
 				"Cannot rewrite session history while compaction is running. Wait for compaction to finish first.",
 			);
-		if (this.runOwnsHistory || this.preparingTurn !== undefined)
+		if (this.submission?.ownsHistory)
 			throw new Error(
 				"Cannot navigate the session tree while a turn is running. Wait for the turn to finish or interrupt it first.",
 			);
@@ -698,7 +672,7 @@ export class ForegroundRecoveryController {
 	 * navigation starts between them. Woken by the rewrite's release, the submission's abort or shutdown, never polled.
 	 * False when the submission closes while it waits.
 	 */
-	private async claimRunHistory(signal?: AbortSignal): Promise<boolean> {
+	private async claimRunHistory(owner: ForegroundSubmission, signal: AbortSignal): Promise<boolean> {
 		const watch = watchForegroundWait(
 			this.deps.timers,
 			(event) => this.deps.emit(event),
@@ -708,7 +682,7 @@ export class ForegroundRecoveryController {
 			"the waiting run reads owner input once it owns the history; ending this wait would end the run instead",
 		);
 		const closed = (): WaitEndReason =>
-			this.shutdownReason !== undefined ? { kind: "disposed" } : { kind: "aborted", reason: signal?.reason };
+			this.shutdownReason !== undefined ? { kind: "disposed" } : { kind: "aborted", reason: signal.reason };
 		let end: WaitEndReason = { kind: "satisfied", by: "history.release" };
 		try {
 			while (this.historyRewrites.size > 0) {
@@ -721,12 +695,12 @@ export class ForegroundRecoveryController {
 					const stop = (): void => {
 						unsubscribe();
 						this.idleWaiters.delete(stop);
-						signal?.removeEventListener("abort", stop);
+						signal.removeEventListener("abort", stop);
 						resolve();
 					};
 					const unsubscribe = this.activityListeners.subscribe(stop);
 					this.idleWaiters.add(stop);
-					signal?.addEventListener("abort", stop, { once: true });
+					signal.addEventListener("abort", stop, { once: true });
 					// Register first, then recheck, so a release landing before the registration is not lost.
 					if (this.isClosing(signal) || this.historyRewrites.size === 0) stop();
 				});
@@ -735,9 +709,7 @@ export class ForegroundRecoveryController {
 				end = closed();
 				return false;
 			}
-			this.runOwnsHistory = true;
-			// From here the run owns the history: the turn it prepared for is no longer only being prepared.
-			this.preparingTurn = undefined;
+			owner.advance("claim");
 			return true;
 		} finally {
 			watch.end(end);
@@ -745,48 +717,44 @@ export class ForegroundRecoveryController {
 	}
 
 	ownsSubmission(lease: ForegroundSubmissionLease | undefined): boolean {
-		return lease !== undefined && lease === this.submissionLease;
+		return lease !== undefined && lease === this.submission?.lease;
+	}
+
+	private submissionFor(lease: ForegroundSubmissionLease): ForegroundSubmission {
+		if (!this.submission || this.submission.lease !== lease)
+			throw new AgentBusyError("Foreground submission authority is no longer active.");
+		return this.submission;
 	}
 
 	/** Revalidate both logical ownership and its actual runtime generation before a physical effect. */
 	assertSubmissionCurrent(lease: ForegroundSubmissionLease): void {
-		if (!this.ownsSubmission(lease) || lease.signal.aborted)
-			throw new AgentBusyError("Foreground submission authority is no longer active.");
-		const runtime = this.runtimeLeases.get(lease);
-		if (!runtime) throw new AgentBusyError("Foreground submission has no runtime generation authority.");
-		this.deps.runtimeAdmission.assertOwnWorkCurrent(runtime.lease);
+		const owner = this.submissionFor(lease);
+		if (lease.signal.aborted) throw new AgentBusyError("Foreground submission authority is no longer active.");
+		this.deps.runtimeAdmission.assertOwnWorkCurrent(owner.runtime);
 	}
 
 	/** Cancel the held submission without releasing authority before its actual cleanup ends. */
 	abortSubmission(reason: string): void {
-		this.submissionAbort?.abort(reason);
+		this.submission?.abort(reason);
 	}
 
 	/** The submission holding `lease` takes the turn so no history navigation rewrites it until released. */
 	beginTurnPreparation(lease: ForegroundSubmissionLease): void {
-		if (!this.ownsSubmission(lease)) throw new AgentBusyError("Foreground submission authority is no longer active.");
-		this.preparingTurn = lease;
-		this.runtimeLeases.get(lease)?.lease.beginTurnPreparation();
+		this.submissionFor(lease).advance("prepare");
 	}
 
 	releaseSubmission(lease: ForegroundSubmissionLease): void {
-		if (!this.ownsSubmission(lease))
+		const owner = this.submission;
+		if (!owner || owner.lease !== lease)
 			throw new Error("Cannot release foreground submission authority owned by another caller");
+		owner.advance("release");
 		try {
 			// Held until released; release wakes waiters after clearing ownership.
 			this.deps.onSubmissionReleased?.(lease);
 		} finally {
-			const runtime = this.runtimeLeases.get(lease);
-			this.runtimeLeases.delete(lease);
-			if (this.preparingTurn === lease) this.preparingTurn = undefined;
-			this.submissionLease = undefined;
-			this.submissionAbort = undefined;
+			this.submission = undefined;
 			runReleaseSteps(
-				[
-					() => (runtime?.owned ? runtime.lease.release() : undefined),
-					() => this.notifyActivity(),
-					() => this.resolveIdleWaiters(),
-				],
+				[() => owner.advance("settle"), () => this.notifyActivity(), () => this.resolveIdleWaiters()],
 				"Foreground submission release effects failed.",
 			);
 		}
@@ -911,8 +879,8 @@ export class ForegroundRecoveryController {
 	}
 
 	private async atRuntimeMutationBoundary<T>(
-		lease: ForegroundSubmissionLease,
-		cleanup: boolean,
+		owner: ForegroundSubmission,
+		boundary: "recovering" | "releasing",
 		operation: (begin: () => RuntimeMutationHandoff) => Promise<T>,
 	): Promise<T> {
 		let active = true;
@@ -921,17 +889,14 @@ export class ForegroundRecoveryController {
 			return await operation(() => {
 				if (
 					!active ||
-					!this.ownsSubmission(lease) ||
-					this.activeRuns !== 1 ||
+					owner !== this.submission ||
+					owner.phase !== boundary ||
 					this.deps.agent.state.isStreaming ||
 					this.isRetrying ||
-					this.deps.isCompacting?.() === true ||
-					(cleanup && (this.consumingRun || this.runOwnsHistory))
+					this.deps.isCompacting?.() === true
 				)
 					throw new AgentBusyError("Runtime mutation requires the owned settled foreground boundary.");
-				const reader = this.runtimeLeases.get(lease)?.lease;
-				if (!reader) throw new AgentBusyError("Runtime mutation requires active generation ownership.");
-				const handoff = this.deps.runtimeAdmission.beginMutationHandoff(reader);
+				const handoff = this.deps.runtimeAdmission.beginMutationHandoff(owner.runtime);
 				handoffs.push(handoff);
 				return handoff;
 			});
@@ -945,13 +910,13 @@ export class ForegroundRecoveryController {
 	}
 
 	private async settleRuntimeUpdate(
-		lease: ForegroundSubmissionLease,
+		owner: ForegroundSubmission,
 		signal: AbortSignal | undefined,
 	): Promise<"continue" | "stop" | undefined> {
-		const result = await this.atRuntimeMutationBoundary(lease, false, async (begin) =>
+		const result = await this.atRuntimeMutationBoundary(owner, "recovering", async (begin) =>
 			this.deps.settleRuntimeUpdate?.(signal, begin),
 		);
-		this.runtimeLeases.get(lease)?.lease.assertCurrent();
+		owner.runtime.assertCurrent();
 		if (result === "continue") await this.deps.prepareRun();
 		return result;
 	}
@@ -960,35 +925,26 @@ export class ForegroundRecoveryController {
 		mode: "prompt" | "committed" | "continue",
 		messages: AgentMessage | AgentMessage[] | undefined,
 		submissionLease?: ForegroundSubmissionLease,
-		signal?: AbortSignal,
+		requestedSignal?: AbortSignal,
 		beforeStart?: () => boolean,
 		onDispatched?: () => void,
 		isAuthorized?: () => boolean,
 		inheritedOrigin?: TurnOriginRecord,
 	): Promise<void> {
-		let lease = submissionLease;
-		const releaseLease = !lease;
-		if (lease && !this.ownsSubmission(lease))
-			throw new AgentBusyError("Foreground submission authority is no longer active.");
-		if (!lease) {
-			lease = this.tryAcquireSubmission();
-			if (!lease) throw new AgentBusyError("Agent is already processing.");
-		}
-		if (this.activeRuns > 0) {
-			if (releaseLease && lease) this.releaseSubmission(lease);
-			throw new AgentBusyError("Agent is already processing.");
-		}
-		signal = signal ? AbortSignal.any([signal, lease.signal]) : lease.signal;
-		const detachAbort = this.bindSubmissionSignal(signal);
-
-		this.activeRuns++;
-		let deliveredStranded = false;
+		const lease = submissionLease ?? this.tryAcquireSubmission();
+		if (!lease) throw new AgentBusyError("Agent is already processing.");
+		const owner = this.submissionFor(lease);
+		owner.advance("start");
+		let signal = lease.signal;
+		let detachAbort: (() => void) | undefined;
 		let primary: { readonly error: unknown } | undefined;
 		let endChatTurn: (() => void) | undefined;
 		try {
-			this.runtimeLeases.get(lease)?.lease.beginTurnPreparation();
+			if (requestedSignal) signal = AbortSignal.any([requestedSignal, lease.signal]);
+			detachAbort = this.bindSubmissionSignal(signal);
+			owner.runtime.beginTurnPreparation();
 			const maxGoalLoopRounds = this.deps.settingsManager.getAutonomySettings().maxStallTurns;
-			if (!(await this.claimRunHistory(signal))) return;
+			if (!(await this.claimRunHistory(owner, signal))) return;
 			await this.deps.prepareRun();
 			if (this.isClosing(signal)) return;
 			const chatTurn = await this.beginChatTurn(signal);
@@ -1014,24 +970,24 @@ export class ForegroundRecoveryController {
 				!unauthorized() && !this.deps.agent.hasQueuedMessages() && !this.input?.hasHandableInput();
 			let goalLoopRounds = 1;
 			const atRoundCap = (): boolean => maxGoalLoopRounds !== 0 && goalLoopRounds >= maxGoalLoopRounds;
-			const decideNextRound = async (lease: ForegroundSubmissionLease): Promise<ForegroundRoundDecision> => {
-				const failed = this.lastAssistantMessage?.stopReason === "error" && !signal?.aborted;
+			const decideNextRound = async (): Promise<ForegroundRoundDecision> => {
+				const failed = this.lastAssistantMessage?.stopReason === "error" && !signal.aborted;
 				// Failure recovery has priority over a runtime update. Other turns settle the runtime first.
 				if (!failed) {
-					const update = await this.settleRuntimeUpdate(lease, signal);
+					const update = await this.settleRuntimeUpdate(owner, signal);
 					if (update === "stop") return { kind: "stop", reason: "runtime" };
 					if (update === "continue") return { kind: "runtime" };
 				} else if (atRoundCap()) {
 					this.finishRetry(false, this.lastAssistantMessage?.errorMessage);
 					this.lastAssistantMessage = undefined;
-					await this.settleRuntimeUpdate(lease, signal);
+					await this.settleRuntimeUpdate(owner, signal);
 					return { kind: "stop" };
 				}
 				if (failed ? cancelUnauthorized() : unauthorized()) return { kind: "unauthorized" };
 				const answer = this.lastAssistantMessage;
-				const recovery = atRoundCap() ? "end" : await this.handlePostAgentRun();
+				const recovery = atRoundCap() ? "end" : await this.handlePostAgentRun(signal);
 				if (recovery === "recover") return { kind: "recover" };
-				if (failed) await this.settleRuntimeUpdate(lease, signal);
+				if (failed) await this.settleRuntimeUpdate(owner, signal);
 				if (recovery === "usage_limit_stop") return { kind: "stop", reason: "usage" };
 				if (failed) return { kind: "stop" };
 				const next = await reviewForegroundStop(
@@ -1047,12 +1003,12 @@ export class ForegroundRecoveryController {
 				return next ? { kind: "ordinary", message: next } : { kind: "stop" };
 			};
 			let stoppedReason: "runtime" | "usage" | undefined;
-			this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
 			this.activeRunAuthorized = isAuthorized;
 			const inherited = inheritedOrigin ?? this.deps.getInheritedOrigin();
 			this.turnOrigin.begin(opening, inherited, inheritedOrigin !== undefined);
-			this.setConsumingRun(true);
-			this.toolManifests.beginRoot(lease?.epoch, this.turnOrigin.origin(), Date.now());
+			owner.advance("execute", atRoundCap() ? undefined : signal);
+			if (this.isClosing(signal)) return;
+			this.toolManifests.beginRoot(lease.epoch, this.turnOrigin.origin(), Date.now());
 			if (mode === "continue") await this.deps.agent.continue();
 			else if (!messages) throw new Error("Foreground prompt execution requires messages.");
 			else {
@@ -1061,7 +1017,8 @@ export class ForegroundRecoveryController {
 				if (mode !== "committed" && !this.deps.agent.state.errorMessage) onDispatched?.();
 			}
 			while (!this.deps.hasPendingCompactionHandoff?.()) {
-				const next = await decideNextRound(lease);
+				owner.advance("recover");
+				const next = await decideNextRound();
 				if (next.kind === "stop") {
 					stoppedReason = next.reason;
 					break;
@@ -1079,35 +1036,30 @@ export class ForegroundRecoveryController {
 					break;
 				}
 				if (next.kind !== "runtime") goalLoopRounds++;
-				this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
+				owner.advance("execute", atRoundCap() ? undefined : signal);
 				if (next.kind === "ordinary") {
 					this.lastAssistantMessage = undefined;
 					await this.deps.agent.continueWith(next.message);
 				} else await this.deps.agent.continue();
 			}
 			// Clear open retry windows before any stranded delivery round runs.
-			this.recoveryRoundSignal = undefined;
 			if (this.retry.attempt > 0) this.finishRetry(false, "The run ended before the retry recovered.");
-			if (!stoppedReason) {
-				await this.deliverStrandedInput(signal, () => !unauthorized());
-				deliveredStranded = true;
-			}
+			if (!stoppedReason) await this.deliverStrandedInput(owner, signal, () => !unauthorized());
 		} catch (error: unknown) {
 			primary = { error };
 			throw error;
 		} finally {
-			this.runOwnsHistory = false;
-			this.recoveryRoundSignal = undefined;
 			this.activeRunAuthorized = undefined;
 			this.lastAssistantMessage = undefined;
+			const needsHold = owner.phase !== "drained" || primary !== undefined;
 			let deliveryReleaseFailure: { readonly error: unknown } | undefined;
 			try {
-				this.setConsumingRun(false);
+				owner.advance("cleanup");
 			} catch (error) {
 				deliveryReleaseFailure = { error };
 			}
 			const holdUndeliveredQueue = () => {
-				if (!deliveredStranded && this.deps.agent.hasQueuedMessages()) this.deps.holdUndeliveredQueue?.();
+				if (needsHold && this.deps.agent.hasQueuedMessages()) this.deps.holdUndeliveredQueue?.();
 			};
 			const failure = primary?.error;
 			await runAsyncReleaseSteps(
@@ -1120,7 +1072,7 @@ export class ForegroundRecoveryController {
 							this.finishRetry(false, failure instanceof Error ? failure.message : String(failure));
 					},
 					holdUndeliveredQueue,
-					() => this.atRuntimeMutationBoundary(lease, true, (begin) => this.deps.afterRun(begin, signal)),
+					() => this.atRuntimeMutationBoundary(owner, "releasing", (begin) => this.deps.afterRun(begin, signal)),
 					() => {
 						if (primary) holdUndeliveredQueue();
 					},
@@ -1130,9 +1082,9 @@ export class ForegroundRecoveryController {
 								() => endChatTurn?.(),
 								() => this.toolManifests.endRoot(Date.now()),
 								() => this.turnOrigin.end(),
-								detachAbort,
-								() => --this.activeRuns,
-								() => releaseLease && lease && this.ownsSubmission(lease) && this.releaseSubmission(lease),
+								() => detachAbort?.(),
+								() => owner.advance("finish"),
+								() => !submissionLease && this.releaseSubmission(lease),
 								() => this.resolveIdleWaiters(),
 							],
 							"Could not release all foreground run resources.",
@@ -1150,22 +1102,28 @@ export class ForegroundRecoveryController {
 	}
 
 	/** Drain admitted input until delivery stalls, cancellation holds it, or a saved handoff claims the next round. */
-	private async deliverStrandedInput(signal?: AbortSignal, mayContinue?: () => boolean): Promise<void> {
+	private async deliverStrandedInput(
+		owner: ForegroundSubmission,
+		signal: AbortSignal,
+		mayContinue: () => boolean,
+	): Promise<void> {
 		const { agent } = this.deps;
+		owner.advance("drain");
 		try {
 			while (
 				agent.hasQueuedMessages() &&
 				!this.isClosing(signal) &&
 				!this.deps.hasPendingCompactionHandoff?.() &&
-				(mayContinue?.() !== false || agent.state.messages.at(-1)?.role === "assistant")
+				(mayContinue() || agent.state.messages.at(-1)?.role === "assistant")
 			) {
 				const before = agent.queuedInputProgress;
+				owner.runtime.assertCurrent();
 				await agent.continue();
 				if (agent.queuedInputProgress === before) break;
 			}
 		} finally {
 			// The run's last queue check: from here it consumes nothing, so later input waits for the next run instead.
-			this.setConsumingRun(false);
+			owner.advance("stopDelivery");
 			// A scheduled handoff is the next consumer of admitted input. Cancellation still holds that input for its owner.
 			if (agent.hasQueuedMessages() && (this.isClosing(signal) || !this.deps.hasPendingCompactionHandoff?.()))
 				this.deps.holdUndeliveredQueue?.();
@@ -1198,12 +1156,7 @@ export class ForegroundRecoveryController {
 					end = { kind: "disposed" };
 					return;
 				}
-				if (
-					this.submissionLease !== undefined ||
-					this.activeRuns > 0 ||
-					this.historyRewrites.size > 0 ||
-					this.deps.isCompacting?.() === true
-				) {
+				if (this.submission !== undefined || this.historyRewrites.size > 0 || this.deps.isCompacting?.() === true) {
 					watch.blocked();
 					await new Promise<void>((resolve) => this.idleWaiters.add(resolve));
 					continue;
@@ -1231,7 +1184,7 @@ export class ForegroundRecoveryController {
 
 	shutdown(): void {
 		this.shutdownReason ??= new Error("Session disposed before foreground submission authority was acquired");
-		this.submissionAbort?.abort("session dispose");
+		this.abortSubmission("session dispose");
 		this.unsubscribeRuntime();
 		this.unsubscribeTurnOrigin();
 		for (const resolve of this.idleWaiters) resolve();
@@ -1240,7 +1193,7 @@ export class ForegroundRecoveryController {
 	}
 
 	private resolveIdleWaiters(): void {
-		if (this.submissionLease !== undefined || this.activeRuns > 0) return;
+		if (this.submission !== undefined) return;
 		for (const resolve of this.idleWaiters) resolve();
 		this.idleWaiters.clear();
 	}
@@ -1284,7 +1237,7 @@ export class ForegroundRecoveryController {
 	}
 
 	willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		const signal = this.recoveryRoundSignal;
+		const signal = this.submission?.recoverySignal;
 		if (!signal || this.isClosing(signal)) return false;
 		for (let index = event.messages.length - 1; index >= 0; index--) {
 			const message = event.messages[index];
@@ -1298,11 +1251,10 @@ export class ForegroundRecoveryController {
 	 * compaction, or queued input), "end" when none does, "usage_limit_stop" when the provider refused the model for its
 	 * usage limit and the work stays on that exhausted model, so no round of this run may go to it.
 	 */
-	private async handlePostAgentRun(): Promise<"recover" | "end" | "usage_limit_stop"> {
+	private async handlePostAgentRun(signal: AbortSignal): Promise<"recover" | "end" | "usage_limit_stop"> {
 		const message = this.lastAssistantMessage;
 		this.lastAssistantMessage = undefined;
-		const signal = this.recoveryRoundSignal;
-		if (!message || !signal || this.isClosing(signal)) return "end";
+		if (!message || this.isClosing(signal)) return "end";
 
 		const classified = this.retry.classifyAssistantError(message);
 		if (classified)

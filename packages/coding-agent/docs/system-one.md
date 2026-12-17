@@ -564,8 +564,8 @@ Use `review` with selected evidence for another endpoint or checkout.
 
 Each new consultation incurs provider usage. Enabling the peer starts no calls. An unchanged
 retry reuses the receipt. A new owner request or fresh observation can require a new call even
-when its wording matches. Use top-level `recover: true` only after fixing the cause of an unavailable
-attempt. Use `recover_result` to recover a saved response.
+when its wording matches. Use top-level `recover: true` only after addressing an unavailable
+or explicitly disposed attempt. Use `recover_result` to recover a saved response.
 
 Consultations are advisory plan reviews. They share the project reviewer with explicit reviews
 under the same binding. Only current evidence can ground a new finding. Before delivery, use
@@ -641,6 +641,21 @@ Use the tool's `status` action to inspect attempts, findings and limitations. Th
 `pendingReviewIds` list names delivery reports awaiting action. Identical live requests share
 one execution. Replay never charges usage twice. Disabling the peer blocks new paid calls and
 preserves existing findings and recovery paths.
+
+Read `reviews[].attemptState` before choosing the next action. The journal preserves each
+attempt's original outcome across restarts. Pi derives the current state from that receipt,
+the live call and any saved response belonging to the same attempt.
+
+| Attempt state | Next action |
+|---|---|
+| `reserved`, `running`, `recovering` | Wait for the active operation. Identical requests join it. |
+| `unresolved` | Check that the original call has stopped. A timeout alone cannot authorize another paid call. |
+| `unreadable` | Repair storage and inspect status again. |
+| `retained` | Use `recover_result` on the owning branch to publish the original response. |
+| `report_saved` | Read the journal report. Check its freshness, findings and limitations separately. |
+| `registration_pending` | Fix the registration failure and use `recover_result` to retry registration. |
+| `registered` | Check outstanding findings in the receiving verification lane. |
+| `unavailable`, `disposed` | After addressing the cause, explicitly request a retry with `recover: true`. |
 
 Pi first records the planned attempt on the lead's branch. After a valid reply, it saves a
 separate recovery copy in the owning session bundle before updating the rolling project history.

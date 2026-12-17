@@ -206,8 +206,12 @@ export const SETTINGS_SCREEN = {
 			`Provedor do System One definido como ${provider}; a próxima avaliação o usa.`,
 		peerError: (error: string) => `Erro na configuração do peer: ${error}`,
 		peerSelectionDisabled: "desativado",
+		peerRetained: (id: string) =>
+			`Relatório do peer preservado. Após corrigir o armazenamento, use recover_result para ${id}.`,
+		peerRegistrationPending: (id: string) =>
+			`Relatório do peer salvo. Use recover_result para tentar registrar a verificação de ${id} novamente.`,
 		peerPendingAttempt: (count: number, id: string) =>
-			`${count} ${count === 1 ? "tentativa pendente" : "tentativas pendentes"} de revisão sem relatório salvo. Verifique se a última ainda está em andamento antes de tentar de novo. ID da revisão ${id}`,
+			`${count} ${count === 1 ? "tentativa pendente" : "tentativas pendentes"} de revisão sem relatório salvo. Confira a última tentativa. Use dispose_attempt apenas se estiver inativa. ID da revisão ${id}`,
 		peerSelection: (model: string, effort: string) => `${model} (${effort})`,
 		peerOtherScope: (scope: string, activeScope: string, selection: string) =>
 			`Peer salvo no escopo ${scope}; a configuração ativa do escopo ${activeScope} continua ${selection}.`,

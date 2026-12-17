@@ -7,6 +7,7 @@
 import { harnessLog } from "../kernel/harness-log.ts";
 import { readSessionHeaderResult } from "../kernel/session/session-header.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { causeHeadline } from "../kernel/utils/error-text.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import type { HolderPlace } from "./language/text-en/sessions.ts";
@@ -17,6 +18,7 @@ import {
 	type SessionLeaseHolderRef,
 	type SessionStorageRoots,
 } from "./orchestration/session-bundle-lifecycle.ts";
+import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
 
 /** Owner words for the step a session switch failed in; the phase name itself stays in the debug log. */
 const SWITCH_STEP_WORDS: Readonly<Record<SessionReplacementRuntimeError["phase"], string>> = {
@@ -30,6 +32,7 @@ export class SessionReplacementRuntimeError extends Error {
 	readonly phase: "admission" | "teardown" | "activation";
 	readonly recovered: boolean;
 	readonly transitionError: unknown;
+	/** May hold incomplete cleanup after a successful restoration. Keep raw causes out of the UI. */
 	readonly recoveryError: unknown | undefined;
 	/** Warnings of the discarded session that no live session could take: a failed restore leaves none to show them on. */
 	readonly undeliveredWarnings: readonly string[];
@@ -44,21 +47,26 @@ export class SessionReplacementRuntimeError extends Error {
 		const transitionMessage =
 			transitionError instanceof SessionHostedError
 				? hostedSessionRefusal(transitionError)
-				: transitionError instanceof Error
-					? transitionError.message
-					: String(transitionError);
-		const warnings = undeliveredWarnings.length > 0 ? `. ${undeliveredWarnings.join(" ")}` : "";
+				: causeHeadline(transitionError);
+		let message: string;
+		if (phase === "admission") {
+			message =
+				transitionError instanceof SessionHostedError
+					? transitionMessage
+					: `Switching sessions failed ${SWITCH_STEP_WORDS.admission}; the previous session remains active: ${transitionMessage}`;
+		} else if (!recovered) {
+			const warnings = undeliveredWarnings.length > 0 ? `. ${undeliveredWarnings.join(" ")}` : "";
+			message = `Switching sessions failed ${SWITCH_STEP_WORDS[phase]}, and the previous session could not be restored safely: ${transitionMessage}${warnings}`;
+		} else if (recoveryError !== undefined) {
+			const words = interfaceText().sessions.replacement;
+			message = [words.failure[phase], words.incompleteCleanup, boundedRedactedDiagnosticText(transitionMessage)]
+				.filter(Boolean)
+				.join(" ");
+		} else {
+			message = `Switching sessions failed ${SWITCH_STEP_WORDS[phase]}; the previous session was restored: ${transitionMessage}`;
+		}
 		harnessLog.debug("ui", "a session switch failed", () => ({ phase, recovered }));
-		super(
-			// A session a channel or bot host holds is refused with its own one message; nothing was opened.
-			phase === "admission" && transitionError instanceof SessionHostedError
-				? transitionMessage
-				: phase === "admission"
-					? `Switching sessions failed ${SWITCH_STEP_WORDS.admission}; the previous session remains active: ${transitionMessage}`
-					: recovered
-						? `Switching sessions failed ${SWITCH_STEP_WORDS[phase]}; the previous session was restored: ${transitionMessage}`
-						: `Switching sessions failed ${SWITCH_STEP_WORDS[phase]}, and the previous session could not be restored safely: ${transitionMessage}${warnings}`,
-		);
+		super(message);
 		this.name = "SessionReplacementRuntimeError";
 		this.phase = phase;
 		this.recovered = recovered;

@@ -81,6 +81,19 @@ const HEADER_HITS: ReadonlySet<WorkbenchHit> = new Set([
 ]);
 
 type ResizeAxis = "rows" | "split" | "columns" | "graph";
+type SelectionPress = ViewportSelectionPoint & ViewportSelectionFrame & { phase: "pressed" | "selecting" };
+type PointerGesture =
+	| (SelectionPress & { surface: "conversation"; screenRow: number; screenColumn: number })
+	| (SelectionPress & { surface: "viewport"; bounds?: ViewportSelectionBounds; click?: () => void })
+	| {
+			surface: "resize";
+			kind: ResizeAxis;
+			phase: "pressed" | "off-axis" | "resizing";
+			startRow: number;
+			startColumn: number;
+			origin: WorkbenchGeometry;
+	  };
+
 const resizeHandles: Partial<Record<WorkbenchHit, ResizeAxis>> = {
 	divider: "rows",
 	split: "split",
@@ -204,21 +217,7 @@ export class WorkbenchController {
 	private readonly runningPreviews = new Map<string, Component>();
 	/** Evidence of the previous cycle stays on screen until the new cycle produces its own. */
 	private staleEvidence = false;
-	private selecting = false;
-	/** Left button went down inside the conversation; a drag from here selects, a plain click does not. */
-	private pressPoint?: ViewportSelectionPoint & ViewportSelectionFrame & { screenRow: number; screenColumn: number };
-	private viewportPress?: ViewportSelectionPoint & ViewportSelectionFrame & { bounds?: ViewportSelectionBounds };
-	private selectingViewport = false;
-	private pendingClick?: () => void;
-	/** Left button went down on a resize handle; a drag resizes, a still click on the divider toggles collapse. */
-	private geometryDrag?: {
-		kind: ResizeAxis;
-		startRow: number;
-		startColumn: number;
-		moved: boolean;
-		pointerMoved: boolean;
-		origin: WorkbenchGeometry;
-	};
+	private gesture?: PointerGesture;
 	private snapshot?: AgentsOverlaySnapshot;
 	private workTitle?: string;
 	private disposed = false;
@@ -628,10 +627,8 @@ export class WorkbenchController {
 	}
 
 	cancelPointerGesture(): void {
-		this.selecting = this.selectingViewport = false;
-		this.pressPoint = this.viewportPress = undefined;
-		this.geometryDrag = undefined;
-		this.pendingClick = undefined;
+		if (this.gesture?.phase === "selecting") this.clearSelections();
+		this.gesture = undefined;
 	}
 
 	private clearSelections(): void {
@@ -699,7 +696,9 @@ export class WorkbenchController {
 	private pressLeft(hit: WorkbenchHit, column: number, row: number): void {
 		this.cancelPointerGesture();
 		if (hit === "conversation") {
-			this.pressPoint = {
+			this.gesture = {
+				surface: "conversation",
+				phase: "pressed",
 				screenRow: row,
 				screenColumn: column,
 				...this.view.toConversationPoint(column, row),
@@ -710,30 +709,39 @@ export class WorkbenchController {
 		if (hit === "upper" || hit === "graph") {
 			const bounds = this.view.paneBoundsAt(column, row);
 			const selection = this.view.viewportSelection;
-			this.viewportPress = {
+			this.gesture = {
+				surface: "viewport",
+				phase: "pressed",
 				column,
 				row,
 				frameLines: [...selection.displayedLines(this.view.frameLines, bounds)],
 				frameWidth: this.view.frameWidth,
 				bounds,
+				click: selection.isFrozen() ? undefined : this.paneClick(column, row, hit === "graph"),
 			};
-			if (!selection.isFrozen()) this.pendingClick = this.paneClick(column, row, hit === "graph");
 			return;
 		}
 		if (HEADER_HITS.has(hit)) {
-			this.viewportPress = { column, row, frameLines: [], frameWidth: 0 };
-			this.pendingClick = this.headerOrTitleClick(hit, column, row);
+			this.gesture = {
+				surface: "viewport",
+				phase: "pressed",
+				column,
+				row,
+				frameLines: [],
+				frameWidth: 0,
+				click: this.headerOrTitleClick(hit, column, row),
+			};
 			return;
 		}
 		this.clearSelections();
 		const kind = resizeHandles[hit];
 		if (kind) {
-			this.geometryDrag = {
+			this.gesture = {
+				surface: "resize",
+				phase: "pressed",
 				kind,
 				startRow: row,
 				startColumn: column,
-				moved: false,
-				pointerMoved: false,
 				origin: this.view.geometry(),
 			};
 		}
@@ -767,12 +775,16 @@ export class WorkbenchController {
 			this.clearSelections();
 			return mouseSequence ? { consume: true } : undefined;
 		}
-		if (keys.matches(data, "app.conversation.pageUp"))
-			conversation.scroll(-Math.max(1, this.view.conversationHeight - 1));
-		else if (keys.matches(data, "app.conversation.pageDown"))
-			conversation.scroll(Math.max(1, this.view.conversationHeight - 1));
-		else if (!keyRepeat && keys.matches(data, "app.conversation.latest")) conversation.latest();
-		else if (keys.matches(data, "app.conversation.copy")) void this.copy(true);
+		const page = keys.matches(data, "app.conversation.pageUp")
+			? -1
+			: keys.matches(data, "app.conversation.pageDown")
+				? 1
+				: 0;
+		if (page || (!keyRepeat && keys.matches(data, "app.conversation.latest"))) {
+			this.cancelPointerGesture();
+			if (page) conversation.scroll(page * Math.max(1, this.view.conversationHeight - 1));
+			else conversation.latest();
+		} else if (keys.matches(data, "app.conversation.copy")) void this.copy(true);
 		else if (!keyRepeat && keys.matches(data, "app.execution.toggle"))
 			this.changeGeometry(() => this.view.toggleUpper());
 		else if (keys.matches(data, "app.workbench.grow")) this.changeGeometry(() => this.view.growUpper());
@@ -787,11 +799,9 @@ export class WorkbenchController {
 			this.changeGeometry(() => this.view.toggleInspector());
 		else if (!keyRepeat && keys.matches(data, "app.workbench.layout"))
 			this.changeGeometry(() => this.view.toggleLayout());
-		else if (keys.matches(data, "app.graph.narrow") || keys.matches(data, "app.graph.widen")) {
-			if (this.view.stepLeftPaneWidth(keys.matches(data, "app.graph.narrow") ? -1 : 1)) {
-				this.ports.geometry?.save(this.view.geometry());
-			}
-		} else if (!keyRepeat && keys.matches(data, "app.graph.view"))
+		else if (keys.matches(data, "app.graph.narrow") || keys.matches(data, "app.graph.widen"))
+			this.changeGeometry(() => this.view.stepLeftPaneWidth(keys.matches(data, "app.graph.narrow") ? -1 : 1));
+		else if (!keyRepeat && keys.matches(data, "app.graph.view"))
 			this.changeGeometry(() => this.view.cycleGraphView());
 		else if (!keyRepeat && keys.matches(data, "app.graph.follow"))
 			this.changeGeometry(() => this.view.followCurrentGraph());
@@ -802,6 +812,9 @@ export class WorkbenchController {
 			if (!mouse) return undefined;
 			const { button, action, column, row } = mouse;
 			const hit = this.view.hitTest(column, row);
+			const gesture = button === "left" && (action === "drag" || action === "up") ? this.gesture : undefined;
+			// End the press before a copy or click can transfer focus. Completed selections stay visible.
+			if (gesture && action === "up") this.gesture = undefined;
 			if (action === "down" && button === "left") {
 				this.pressLeft(hit, column, row);
 			} else if (action === "scroll") {
@@ -816,11 +829,12 @@ export class WorkbenchController {
 							: this.view.scrollUpper(column, row, delta);
 					if (scrolled) this.view.viewportSelection.markPendingPaint();
 				}
-			} else if (this.geometryDrag && (action === "drag" || action === "up") && button === "left") {
-				const drag = this.geometryDrag;
-				if (row !== drag.startRow || column !== drag.startColumn) drag.pointerMoved = true;
-				if (drag.kind === "rows" ? row !== drag.startRow : column !== drag.startColumn) drag.moved = true;
-				if (drag.moved) {
+			} else if (gesture?.surface === "resize") {
+				const drag = gesture;
+				if (drag.kind === "rows" ? row !== drag.startRow : column !== drag.startColumn) drag.phase = "resizing";
+				else if (drag.phase === "pressed" && (row !== drag.startRow || column !== drag.startColumn))
+					drag.phase = "off-axis";
+				if (drag.phase === "resizing") {
 					const origin = drag.origin;
 					if (drag.kind === "rows") {
 						if (row === drag.startRow) {
@@ -838,53 +852,49 @@ export class WorkbenchController {
 					else this.view.resizeInspectorFromPointer(column);
 				}
 				if (action === "up") {
-					if (!drag.pointerMoved && drag.kind === "rows") this.changeGeometry(() => this.view.toggleUpper());
-					else if (drag.moved) this.ports.geometry?.save(this.view.geometry());
-					this.geometryDrag = undefined;
+					if (drag.phase === "pressed" && drag.kind === "rows") this.changeGeometry(() => this.view.toggleUpper());
+					else if (drag.phase === "resizing") this.ports.geometry?.save(this.view.geometry());
 				}
-			} else if (this.viewportPress && button === "left" && (action === "drag" || action === "up")) {
-				const origin = this.viewportPress;
+			} else if (gesture?.surface === "viewport") {
+				const origin = gesture;
 				const selection = this.view.viewportSelection;
 				const moved = origin.column !== column || origin.row !== row;
-				if (moved && !this.selectingViewport) {
-					this.pendingClick = undefined;
+				if (moved && origin.phase === "pressed") {
+					origin.click = undefined;
 					if (origin.bounds) {
 						conversation.clearSelection();
 						selection.select(origin, true, origin.frameLines, origin.frameWidth, origin.bounds);
-						this.selectingViewport = true;
+						origin.phase = "selecting";
 					}
 				}
-				if (this.selectingViewport) selection.select({ column, row }, false, origin.frameLines, origin.frameWidth);
+				if (origin.phase === "selecting")
+					selection.select({ column, row }, false, origin.frameLines, origin.frameWidth);
 				if (action === "up") {
-					if (this.selectingViewport) void this.copy(false);
+					if (origin.phase === "selecting") void this.copy(false);
 					else {
 						this.clearSelections();
-						if (!moved) this.pendingClick?.();
+						origin.click?.();
 					}
-					this.cancelPointerGesture();
 				}
 			} else if (action === "down" && button === "right") {
 				// The terminal cannot paste while the workbench owns the mouse, so the workbench does.
 				void this.ports.paste?.();
-			} else if (this.pressPoint && button === "left" && (action === "drag" || action === "up")) {
-				const origin = this.pressPoint;
+			} else if (gesture?.surface === "conversation") {
+				const origin = gesture;
 				const moved = row !== origin.screenRow || column !== origin.screenColumn;
 				const point = {
 					row: origin.row + (row - origin.screenRow),
 					column: origin.column + (column - origin.screenColumn),
 				};
-				if (!this.selecting && moved) {
+				if (origin.phase === "pressed" && moved) {
 					this.view.viewportSelection.clear();
 					conversation.select(origin, true, origin);
-					this.selecting = true;
+					origin.phase = "selecting";
 				}
-				if (this.selecting) conversation.select(point, false);
+				if (origin.phase === "selecting") conversation.select(point, false);
 				if (action === "up") {
-					// Copy on release, as the terminal would have: the selection is the operator's intent.
-					if (this.selecting) void this.copy(false);
+					if (origin.phase === "selecting") void this.copy(false);
 					else this.clearSelections();
-					this.selecting = false;
-					this.pressPoint = undefined;
 				}
 			}
 			// Consume terminal mouse reports even outside the pane; never insert protocol bytes into input.
@@ -894,9 +904,10 @@ export class WorkbenchController {
 	}
 
 	/** Every operator change to the work area is applied to the view and persisted in one step. */
-	private changeGeometry(mutate: () => void): void {
+	private changeGeometry(mutate: (() => void) | (() => boolean)): void {
+		this.cancelPointerGesture();
+		if (mutate() === false) return;
 		this.view.viewportSelection.clear();
-		mutate();
 		if (this.snapshot) this.publishSections(this.snapshot);
 		this.ports.geometry?.save(this.view.geometry());
 	}

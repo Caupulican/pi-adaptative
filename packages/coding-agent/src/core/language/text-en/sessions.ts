@@ -13,6 +13,14 @@ export interface HolderPlace {
 }
 
 export const SESSIONS = {
+	replacement: {
+		restartRequired: "Session recovery failed. Restart Pi before switching sessions.",
+		failure: {
+			teardown: "Pi could not close the previous session.",
+			activation: "Pi could not start the new session.",
+		},
+		incompleteCleanup: "Your previous session is active again. Some cleanup steps failed.",
+	},
 	/** A session another process hosts is refused here: by the daemon as the phone session, or by its bot's host. */
 	hosted: {
 		phone: (pid: number) =>

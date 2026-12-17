@@ -5,6 +5,8 @@
 - The workbench gives more room to conversation, keeps live work and the editor ahead of optional widgets, and exposes Transcript and Latest in the conversation header when space permits.
 - Pickers, nested settings and keyboard help adapt to short terminals and configured shortcuts. Tab pages through long setting descriptions.
 - Execution shows failures and refusals inside successful tool responses. Queue actions reflect what Pi can send now, and `/peer status` distinguishes an unfinished attempt from a report awaiting review.
+- Peer status identifies running, unresolved and recoverable reviews. An interrupted attempt without a saved report must be inspected and disposed before a paid retry.
+- Pi asks you to finish or recover a pending `@root` message before switching sessions. A new Root draft stays intact while the addressed message is delivered.
 
 ### Fixed
 
@@ -12,6 +14,8 @@
 - Copying a conversation respects the active chat. Requests that never reached the user no longer appear as unanswered questions.
 - Background handoffs no longer show a completed call. An unconfirmed write no longer appears as an applied diff.
 - If Send now fails while you switch to another chat, the undelivered text and images stay with the original draft.
+- A late chat switch, page read or mouse release can no longer act on an abandoned view. Keyboard navigation cancels an unfinished selection.
+- Foreground cleanup keeps the session busy until release. A session switch interrupted during resource startup rolls back, and shutdown preserves any history checkpoint already committed.
 
 ## [0.105.38] - 2026-12-16
 

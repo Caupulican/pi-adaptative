@@ -1,5 +1,9 @@
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import {
+	appendCommittedCustomEntry,
+	SessionAppendCommittedError,
+} from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
@@ -8,7 +12,7 @@ import { type PeerReport, peerFindingsSchema } from "./peer-review-contract.ts";
 import { peerSessionBindingSchema, reviewerSessionSchema } from "./peer-session-store.ts";
 
 const CUSTOM_TYPE = "pi_root_peer_reviews";
-const MAX_REVIEWS = 32;
+export const MAX_REVIEWS = 32;
 const scopeSchema = Type.Object({
 	sessionId: Type.String(),
 	objectiveId: Type.Optional(Type.String()),
@@ -49,6 +53,19 @@ const receiptSchema = Type.Object({
 	disposedCandidateId: Type.Optional(Type.String()),
 });
 export type PeerReviewReceipt = Static<typeof receiptSchema>;
+
+/** An explicit retry can reuse the review key, but never the paid attempt's binding. */
+export function samePeerAttempt(
+	left: Pick<PeerReviewReceipt, "key" | "sessionBinding">,
+	right: Pick<PeerReviewReceipt, "key" | "sessionBinding">,
+): boolean {
+	return (
+		left.key === right.key &&
+		left.sessionBinding !== undefined &&
+		left.sessionBinding.attempt === right.sessionBinding?.attempt &&
+		left.sessionBinding.partition === right.sessionBinding.partition
+	);
+}
 const journalSchema = Type.Object({
 	version: Type.Literal(1),
 	sessionId: Type.String(),
@@ -129,19 +146,23 @@ export class PeerReviewJournal {
 		return entry.data.reviews;
 	}
 
+	/** Verify the exact branch receipt after any asynchronous handoff. */
+	unchangedReviews(record: PeerReviewReceipt, message: string) {
+		const reviews = this.read();
+		const current = reviews.find((item) => item.key === record.key);
+		if (!current || sha256Json(current) !== sha256Json(record)) throw new Error(message);
+		return reviews;
+	}
+
 	/**
 	 * A branch can descend from the pending entry before another branch publishes the paid result.
 	 * Only that exact attempt can read the immutable report back from the append-only session.
 	 * Never inherit a sibling's disposition, verification, or completion credit.
 	 */
 	publishedAttempt(pending: PeerReviewReceipt) {
-		const binding = pending.sessionBinding;
-		if (pending.outcome !== "pending" || !binding || pending.attemptDisposition) return;
+		if (pending.outcome !== "pending" || !pending.sessionBinding || pending.attemptDisposition) return;
 		const manager = this.manager();
-		const matches = (review: PeerReviewReceipt) =>
-			review.key === pending.key &&
-			review.sessionBinding?.attempt === binding.attempt &&
-			review.sessionBinding.partition === binding.partition;
+		const matches = (review: PeerReviewReceipt) => samePeerAttempt(review, pending);
 		if (
 			pending.scope.sessionId !== manager.getSessionId() ||
 			!this.read().some((review) => review.outcome === "pending" && !review.attemptDisposition && matches(review))
@@ -197,13 +218,18 @@ export class PeerReviewJournal {
 			}
 			reviews.push(receipt);
 		}
-		const entryId = manager.appendCustomEntry(CUSTOM_TYPE, {
+		const entryId = appendCommittedCustomEntry(manager, CUSTOM_TYPE, {
 			version: 1,
 			sessionId: manager.getSessionId(),
 			reviews,
 		});
 		// A buffered first entry cannot anchor a paid dispatch or supersede its recovery copy.
-		manager.flushBufferedEntries();
+		try {
+			manager.flushBufferedEntries();
+		} catch (error) {
+			if (!(error instanceof SessionAppendCommittedError) || error.receipt.sessionId !== receipt.scope.sessionId)
+				throw error;
+		}
 		if (!manager.isEntryOnDurableBranch(entryId)) throw new Error("Peer receipt is not on the durable branch.");
 		return entryId;
 	}

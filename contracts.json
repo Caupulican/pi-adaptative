@@ -41,6 +41,7 @@
 		"packages/coding-agent/test/chat-transport.test.ts",
 		"packages/coding-agent/test/clipboard-paste-lifetime.test.ts",
 		"packages/coding-agent/test/command-code-catalog.test.ts",
+		"packages/coding-agent/test/compaction-operation.test.ts",
 		"packages/coding-agent/test/completion-account-composition.test.ts",
 		"packages/coding-agent/test/completion-coordinator.test.ts",
 		"packages/coding-agent/test/composition-contract.test.ts",

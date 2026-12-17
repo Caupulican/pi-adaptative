@@ -3898,8 +3898,7 @@ export class AgentSession {
 
 	/**
 	 * Keep owner input that cannot be submitted yet (the interactive queue while compaction runs) as held pending input:
-	 * shown, takeable and recorded with the ranges of it the owner pasted, so a restart restores it held. `prompt()` with
-	 * `heldInput` sends it; `existing` is returned while it is still kept.
+	 * shown and recorded with pasted ranges for resume. `heldInput` submits it; `existing` preserves its identity.
 	 */
 	keepQueuedInput(
 		kind: "steer" | "followUp",
@@ -3907,8 +3906,9 @@ export class AgentSession {
 		images?: ImageContent[],
 		existing?: PendingInputHandle,
 		pasted?: QueuedInput["pasted"],
+		onKept?: () => void,
 	) {
-		return this._queuedInputPersistence.keepQueuedInput(kind, text, images, existing, pasted);
+		return this._queuedInputPersistence.keepQueuedInput(kind, text, images, existing, pasted, onKept);
 	}
 
 	/**

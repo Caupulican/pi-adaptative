@@ -214,8 +214,11 @@ export const SETTINGS_SCREEN = {
 			`System One provider set to ${provider}; the next evaluation uses it.`,
 		peerError: (error: string) => `Peer configuration error: ${error}`,
 		peerSelectionDisabled: "disabled",
+		peerRetained: (id: string) => `Peer report retained. After repairing storage, use recover_result for ${id}.`,
+		peerRegistrationPending: (id: string) =>
+			`Peer report saved. Use recover_result to retry verification registration for ${id}.`,
 		peerPendingAttempt: (count: number, id: string) =>
-			`${count} pending peer ${count === 1 ? "attempt has" : "attempts have"} no saved report. Check whether the latest attempt is still running before retrying. Review ID ${id}`,
+			`${count} pending peer ${count === 1 ? "attempt has" : "attempts have"} no saved report. Inspect the latest attempt. Use dispose_attempt only if it is inactive. Review ID ${id}`,
 		peerSelection: (model: string, effort: string) => `${model} (${effort})`,
 		peerOtherScope: (scope: string, activeScope: string, selection: string) =>
 			`Peer saved to ${scope}; active ${activeScope} configuration remains ${selection}.`,

@@ -4,12 +4,13 @@
  */
 import type { Container, EditorComponent, Keybinding, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import type { AgentSessionRuntime, SessionRetirementPhase } from "../../core/agent-session-runtime.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { joinOwnerWords, type OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { SessionImageStore } from "../../core/session-image-store.ts";
 import { parseSlashCommand } from "../../core/slash-commands.ts";
+import { defineMachine } from "../../kernel/machine-spec.ts";
 import * as clipboardInput from "../../presentation/clipboard-input.ts";
 import type { BotTeamChatController } from "./bot-team-chat-controller.ts";
 import * as compactionQueue from "./compaction-queue.ts";
@@ -20,7 +21,7 @@ import { editorWords, recalledMessage } from "./components/custom-editor.ts";
 export interface QueuedMessageHost {
 	readonly session: AgentSession;
 	readonly runtimeHost: AgentSessionRuntime;
-	readonly botTeamChat: Pick<BotTeamChatController, "isRootDraftActive">;
+	readonly botTeamChat: Pick<BotTeamChatController, "isRootDraftActive" | "hasPendingAddressedInput">;
 	readonly ui: TUI;
 	readonly editor: EditorComponent;
 	readonly chatContainer: Container;
@@ -45,12 +46,75 @@ export function isQueueTurnActive(
 	return foregroundBusy || session.isStreaming || session.isRetrying;
 }
 
+const transferStates = [
+	"interrupting",
+	"waitingForIdle",
+	"submitting",
+	"dispatched",
+	"uncertain",
+	"withdrawn",
+	"held",
+	"draft",
+	"restoring",
+	"restored",
+	"retiring",
+	"retired",
+] as const;
+type TransferState = (typeof transferStates)[number];
+type TransferEvent =
+	| "interrupted"
+	| "idle"
+	| "dispatched"
+	| "uncertain"
+	| "withdrawn"
+	| "held"
+	| "undelivered"
+	| "restore"
+	| "restored"
+	| "restoreFailed"
+	| "retirementCancelled"
+	| "retire";
+
+/** Dispatch transfers custody to the prompt. Only its ledger can subsequently establish delivery. */
+const SEND_NOW = defineMachine<TransferState, TransferEvent>({
+	name: "send-now",
+	states: transferStates,
+	initial: "interrupting",
+	transitions: {
+		interrupting: { interrupted: "waitingForIdle", undelivered: "draft", retire: "retiring" },
+		waitingForIdle: { idle: "submitting", undelivered: "draft", retire: "retiring" },
+		submitting: {
+			dispatched: "dispatched",
+			uncertain: "uncertain",
+			withdrawn: "withdrawn",
+			held: "held",
+			undelivered: "draft",
+		},
+		draft: { restore: "restoring", retire: "retiring" },
+		restoring: { restored: "restored", restoreFailed: "draft" },
+		dispatched: {},
+		uncertain: {},
+		withdrawn: {},
+		held: {},
+		restored: {},
+		retiring: { retire: "retired", retirementCancelled: "draft" },
+		retired: {},
+	},
+});
+
 interface RootTransfer {
 	readonly session: AgentSession;
 	readonly sessionId: string;
 	readonly sessionFile: string | undefined;
 	readonly messages: ReturnType<AgentSession["takeQueuedMessages"]>;
-	state: "preparing" | "draft" | "held" | "restored";
+	state: TransferState;
+}
+
+function advanceTransfer(input: RootTransfer, event: TransferEvent): boolean {
+	const next = SEND_NOW.next(input.state, event);
+	if (!next) return false;
+	input.state = next;
+	return true;
 }
 
 export class QueuedMessageController {
@@ -108,17 +172,56 @@ export class QueuedMessageController {
 		);
 	}
 
+	/** A failed admission keeps this session live, so return any unaccepted remainder to its owner. */
+	prepareSessionRetirement(phase: SessionRetirementPhase): void {
+		if (phase === "admission" && this.host.botTeamChat.hasPendingAddressedInput())
+			throw new Error(interfaceText().chat.rootSendPending);
+		try {
+			this.holdPendingRootInput();
+		} catch (error) {
+			if (phase === "admission" && this.host.botTeamChat.isRootDraftActive()) this.restoreOwnedDraft();
+			throw error;
+		}
+	}
+
 	/** The runtime calls this while the retiring session can still record held input for resume. */
 	holdPendingRootInput(): void {
+		const errors: unknown[] = [];
 		for (const input of this.pendingRoot) {
-			this.pendingRoot.delete(input);
+			if (input.state !== "retiring" && !advanceTransfer(input, "retire")) continue;
 			if (!this.ownsSession(input)) continue;
-			input.state = "held";
-			for (const entry of input.messages.steering)
-				input.session.keepQueuedInput("steer", entry.text, entry.images, undefined, entry.pasted);
-			for (const entry of input.messages.followUp)
-				input.session.keepQueuedInput("followUp", entry.text, entry.images, undefined, entry.pasted);
+			transfer: for (const kind of ["steering", "followUp"] as const) {
+				const messages = input.messages[kind];
+				while (messages.length) {
+					const entry = messages[0]!;
+					let kept = false;
+					const transferred = () => {
+						if (kept) return;
+						kept = true;
+						messages.shift();
+					};
+					try {
+						input.session.keepQueuedInput(
+							kind === "steering" ? "steer" : "followUp",
+							entry.text,
+							entry.images,
+							undefined,
+							entry.pasted,
+							transferred,
+						);
+						transferred();
+					} catch (error) {
+						errors.push(error);
+						if (!kept) break transfer;
+					}
+				}
+			}
+			if (!input.messages.steering.length && !input.messages.followUp.length) {
+				advanceTransfer(input, "retire");
+				this.pendingRoot.delete(input);
+			}
 		}
+		if (errors.length) throw new AggregateError(errors, "Queued input transfer needs attention.");
 	}
 
 	/** Restore images only once the editor belongs to Root. The displayed bot/team clipboard never owns them. */
@@ -128,13 +231,34 @@ export class QueuedMessageController {
 			this.holdPendingRootInput();
 			return;
 		}
-		const ready = [...this.pendingRoot].filter((input) => input.state === "draft" && this.ownsSession(input));
+		this.restoreOwnedDraft();
+	}
+
+	private restoreOwnedDraft(): void {
+		const ready = [...this.pendingRoot].filter((input) => {
+			if (!this.ownsSession(input)) return false;
+			if (input.state === "retiring") advanceTransfer(input, "retirementCancelled");
+			return advanceTransfer(input, "restore");
+		});
 		if (!ready.length) return;
 		const entries = ready.flatMap(({ messages }) => [...messages.steering, ...messages.followUp]);
-		this.restoreEntriesToEditor(this.restoreInputImages(entries));
-		for (const input of ready) {
-			input.state = "restored";
-			this.pendingRoot.delete(input);
+		const previousClipboard = { ...this.host.clipboardQueue };
+		let restored = false;
+		const committed = () => {
+			restored = true;
+			for (const input of ready) {
+				advanceTransfer(input, "restored");
+				this.pendingRoot.delete(input);
+			}
+		};
+		try {
+			this.restoreEntriesToEditor(this.restoreInputImages(entries), undefined, [], committed);
+		} catch (error) {
+			if (restored) throw error;
+			if (this.ownsSession(ready[0]) && this.host.botTeamChat.isRootDraftActive())
+				Object.assign(this.host.clipboardQueue, previousClipboard);
+			for (const input of ready) advanceTransfer(input, "restoreFailed");
+			throw error;
 		}
 	}
 
@@ -154,44 +278,40 @@ export class QueuedMessageController {
 			sessionId: session.sessionId,
 			sessionFile: session.sessionFile,
 			messages: session.takeQueuedMessages(),
-			state: "preparing",
+			state: SEND_NOW.initial,
 		};
 		this.host.compactionQueuedMessages = [];
 		const entries = [...input.messages.steering, ...input.messages.followUp];
 		if (entries.length === 0) return;
 		this.pendingRoot.add(input);
-		const current = () => this.ownsSession(input) && !runtimeHost.isReplacing && input.state !== "held";
-		let dispatched = false;
-		let uncertain = false;
-		let endedState: OwnerInputEnd["state"] | undefined;
+		const current = () =>
+			this.ownsSession(input) && !runtimeHost.isReplacing && input.state !== "retired" && input.state !== "retiring";
+		const onEnded = ({ state }: OwnerInputEnd) => {
+			// A refusal or cancellation can return to the draft once the prompt has finished unwinding.
+			if (state === "withdrawn" || state === "held") advanceTransfer(input, state);
+		};
 		const restoreUndelivered = () => {
-			if (
-				input.state !== "preparing" ||
-				dispatched ||
-				uncertain ||
-				endedState === "withdrawn" ||
-				endedState === "held"
-			)
-				return;
 			if (!this.ownsSession(input)) {
 				this.pendingRoot.delete(input);
-				return;
+				return false;
 			}
-			input.state = "draft";
+			if (!advanceTransfer(input, "undelivered")) return false;
 			this.pendingRoot.add(input);
 			if (runtimeHost.isReplacing) this.holdPendingRootInput();
 			else this.restorePendingRootDraft();
+			return input.state === "restored";
 		};
 		try {
 			this.updatePendingMessagesDisplay();
 			const { text, pasted } = joinOwnerWords(entries, "\n\n");
 			const images = entries.flatMap((entry) => entry.images ?? []);
 			this.host.activityLane?.announce(words.interrupting(entries.length), "neutral");
-			await session.abort("send now", { ordinaryWork: "transfer" });
 			if (!current()) throw new Error(words.sessionChanging);
+			await session.abort("send now", { ordinaryWork: "transfer" });
+			if (!current() || !advanceTransfer(input, "interrupted")) throw new Error(words.sessionChanging);
 			// Wait for the old foreground tail without ever following the host into a new session.
 			await session.waitForForegroundIdle();
-			if (!current()) throw new Error(words.sessionChanging);
+			if (!current() || !advanceTransfer(input, "idle")) throw new Error(words.sessionChanging);
 			// From here the submission ledger decides delivery, uncertainty and whether a closing session held it.
 			this.pendingRoot.delete(input);
 			await session.prompt(text, {
@@ -203,33 +323,31 @@ export class QueuedMessageController {
 				expandPromptTemplates: false,
 				withdrawUndispatchedEcho: true,
 				preflightResult: (_accepted, ended) => {
-					if (ended) endedState = ended.state;
+					if (ended) onEnded(ended);
 				},
-				onDispatched: () => {
-					dispatched = true;
-				},
-				onUncertain: () => {
-					uncertain = true;
-				},
-				onEnded: (ended) => {
-					endedState = ended.state;
-				},
+				onDispatched: () => advanceTransfer(input, "dispatched"),
+				onUncertain: () => advanceTransfer(input, "uncertain"),
+				onEnded,
 			});
 			restoreUndelivered();
 			if (input.state === "restored") this.host.showStatus(words.restored(entries.length));
 			else if (input.state === "draft") this.host.showStatus(words.waitingForRoot);
-			else if (!dispatched && !uncertain && endedState !== "withdrawn" && !current())
+			else if (
+				!current() &&
+				input.state !== "dispatched" &&
+				input.state !== "uncertain" &&
+				input.state !== "withdrawn"
+			)
 				this.host.showStatus(words.checkOriginalSession);
 		} catch (error) {
-			const alreadyRestored = input.state === "restored";
-			restoreUndelivered();
+			const restored = restoreUndelivered();
 			if (!current()) this.host.showError(words.checkOriginalSession);
 			else if (input.state === "draft") this.host.showError(words.waitingForRoot);
 			else if (!this.host.botTeamChat.isRootDraftActive()) this.host.showError(words.checkOriginalSession);
 			else {
 				const detail = error instanceof Error ? error.message : String(error);
 				this.host.showError(
-					input.state === "restored" && !alreadyRestored
+					restored
 						? words.sendNowFailed(
 								detail,
 								entries.some((entry) => entry.images?.length),
@@ -250,6 +368,7 @@ export class QueuedMessageController {
 		entries: readonly OwnerWords[],
 		currentText?: string,
 		commands: readonly string[] = [],
+		onRestored?: () => void,
 	): void {
 		const editor = this.host.editor;
 		const current = currentText === undefined ? editorWords(editor) : { text: currentText };
@@ -258,7 +377,17 @@ export class QueuedMessageController {
 			"\n\n",
 		);
 		const restored = entries.length ? recalledMessage(back) : back;
-		editor.setText(restored.text, restored.pasted);
+		const before = editorWords(editor);
+		try {
+			editor.setText(restored.text, restored.pasted);
+		} catch (error) {
+			// Editor notification runs after mutation. Changed contents already own the restored input.
+			const after = editorWords(editor);
+			if (after.text !== before.text || JSON.stringify(after.pasted) !== JSON.stringify(before.pasted))
+				onRestored?.();
+			throw error;
+		}
+		onRestored?.();
 	}
 
 	updatePendingMessagesDisplay(): void {
@@ -326,16 +455,19 @@ export class QueuedMessageController {
 		text: string,
 		options: Omit<clipboardInput.UserInputSubmission, "text"> & { streamingBehavior: "steer" | "followUp" },
 		history: OwnerWords = { text, pasted: options.pasted },
+		draft: "clear" | "preserve" = "clear",
 	): Promise<void> {
 		const { streamingBehavior: mode, ...submission } = options;
-		const compacting = this.host.session.isCompacting;
+		const session = this.host.session;
+		const compacting = session.isCompacting;
 		if (compacting) {
 			// Keep it in the session before clearing the draft so it can be taken back or restored after restart.
-			const input = this.host.session.keepQueuedInput(mode, text, submission.images, undefined, submission.pasted);
+			const input = session.keepQueuedInput(mode, text, submission.images, undefined, submission.pasted);
 			this.host.compactionQueuedMessages.push({ text, mode, ...submission, input });
 		}
 		this.host.editor.addToHistory?.(history.text, history.pasted);
-		this.host.editor.setText("");
+		// An addressed message belongs to the sending chat. Root may already be editing a separate draft.
+		if (draft === "clear") this.host.editor.setText("");
 		if (compacting) {
 			this.updatePendingMessagesDisplay();
 			this.host.showStatus(interfaceText().queue.queuedForAfterCompaction);
@@ -347,7 +479,7 @@ export class QueuedMessageController {
 		};
 		queueMicrotask(refresh);
 		try {
-			await this.host.session.prompt(text, options);
+			await session.prompt(text, options);
 		} finally {
 			this.host.refreshAutonomyFooterStatus();
 		}

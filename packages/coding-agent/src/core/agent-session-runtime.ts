@@ -21,6 +21,7 @@ import type {
 	SessionStartEvent,
 } from "./extensions/index.ts";
 import { recoverGoalUsage } from "./goals/session-goal-state.ts";
+import { interfaceText } from "./language/interface-text.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
 import { SessionBundleLeaseReleaseError, withSessionBundleLeases } from "./orchestration/session-bundle-lifecycle.ts";
 import { newSessionStorageRoots, retryOnSessionHomeChange, sessionStorageRootsOfFile } from "./orchestration-homes.ts";
@@ -57,12 +58,12 @@ export interface PreparedAgentSessionRuntime {
 	dispose(): void | Promise<void>;
 }
 
-interface PreparedReplacement {
-	/** Owned even when shutdown interrupts activation before the result can be installed. */
-	result?: CreateAgentSessionRuntimeResult;
-	readonly runtime: PreparedAgentSessionRuntime;
-	readonly sessionManager: SessionManager;
-}
+export type SessionRetirementPhase = "admission" | "shutdown";
+type PrepareSessionRetirement = (phase: SessionRetirementPhase) => void;
+
+type RuntimeLifecycle =
+	| { phase: "open" | "recovery_failed" | "close_failed" | "closed" }
+	| { phase: "closing"; done: Promise<void> };
 
 interface AgentSessionRuntimeState extends Omit<CreateAgentSessionRuntimeResult, "extensionsResult"> {
 	readonly shutdown: RuntimeShutdownProgress<AgentSessionRuntimeResource>;
@@ -145,39 +146,30 @@ export class CreatedSessionFailure extends Error {
 export function prepareAgentSessionRuntime(options: PreparedAgentSessionRuntime): PreparedAgentSessionRuntime {
 	let activation: Promise<CreateAgentSessionRuntimeResult> | undefined;
 	let disposal: Promise<void> | undefined;
-	let transferred = false;
-	let closed = false;
 	return {
 		activate(sessionManager, signal) {
-			if (closed || activation)
+			if (disposal || activation)
 				return Promise.reject(new Error("Prepared session runtime activation is unavailable."));
 			activation = Promise.resolve().then(() => {
 				signal?.throwIfAborted();
 				return options.activate(sessionManager, signal);
 			});
-			void activation.then(
-				() => {
-					transferred = true;
-				},
-				(error: unknown) => {
-					if (error instanceof CreatedSessionFailure) transferred = true;
-				},
-			);
 			return activation;
 		},
 		dispose() {
 			if (disposal) return disposal;
-			closed = true;
 			// Publish the join before any external cleanup callback can re-enter this owner.
 			disposal = Promise.resolve().then(async () => {
 				if (activation) {
 					try {
 						await activation;
-					} catch {
-						/* Activation reports its own failure to its caller. */
+						return;
+					} catch (error) {
+						// A handed-back session owns its resources even though activation rejected.
+						if (error instanceof CreatedSessionFailure) return;
 					}
 				}
-				if (!transferred) await options.dispose();
+				await options.dispose();
 			});
 			return disposal;
 		},
@@ -260,10 +252,107 @@ export class SessionImportFileNotFoundError extends Error {
 	}
 }
 
-/** Why a replacement could not be restored, and the routed warnings no live session received. */
-interface RestoreFailure {
-	readonly error: unknown;
-	readonly undeliveredWarnings: readonly string[];
+/** Cleanup can report errors even when a fully rebound session owns the runtime again. */
+type RestoreOutcome =
+	| { phase: "restored"; error?: AggregateError }
+	| { phase: "recovery_failed"; error: unknown; undeliveredWarnings: readonly string[] };
+
+type ReplacementState =
+	| { phase: "preparing" }
+	| { phase: "setup" | "acquiring" | "retiring" | "restoring" | "activating"; runtime: PreparedAgentSessionRuntime }
+	| {
+			phase: "rebinding" | "starting" | "committed";
+			runtime: PreparedAgentSessionRuntime;
+			result: CreateAgentSessionRuntimeResult;
+	  }
+	| { phase: "rolling_back"; failedAt: "teardown" | "activation"; cause: unknown }
+	| { phase: "restored" | "recovery_failed"; failure: SessionReplacementRuntimeError };
+
+/** One attempt under the runtime's admission lock. A restore already owns the original bundle leases. */
+class SessionReplacement {
+	readonly sessionManager: SessionManager;
+	private state: ReplacementState;
+
+	constructor(sessionManager: SessionManager, restore?: PreparedAgentSessionRuntime) {
+		this.sessionManager = sessionManager;
+		this.state = restore ? { phase: "restoring", runtime: restore } : { phase: "preparing" };
+	}
+
+	get current(): Readonly<ReplacementState> {
+		return this.state;
+	}
+
+	prepared(runtime: PreparedAgentSessionRuntime): void {
+		if (this.state.phase !== "preparing") throw new Error("Replacement is already prepared.");
+		this.state = { phase: "setup", runtime };
+	}
+
+	acquire(): void {
+		if (this.state.phase !== "setup") throw new Error("Replacement setup is incomplete.");
+		this.state = { ...this.state, phase: "acquiring" };
+	}
+
+	retire(): void {
+		if (this.state.phase !== "acquiring") throw new Error("Replacement does not own its leases.");
+		this.state = { ...this.state, phase: "retiring" };
+	}
+
+	activate(): PreparedAgentSessionRuntime {
+		if (this.state.phase !== "retiring" && this.state.phase !== "restoring")
+			throw new Error("Replacement cannot activate before retirement.");
+		this.state = { ...this.state, phase: "activating" };
+		return this.state.runtime;
+	}
+
+	rebind(result: CreateAgentSessionRuntimeResult): void {
+		if (this.state.phase !== "activating") throw new Error("Replacement is not activating.");
+		// Take ownership before checking cancellation, even if the host will never install this result.
+		this.state = { ...this.state, phase: "rebinding", result };
+	}
+
+	startResources(): void {
+		if (this.state.phase !== "rebinding") throw new Error("Replacement has not rebound.");
+		this.state = { ...this.state, phase: "starting" };
+	}
+
+	commit(signal: AbortSignal): void {
+		if (this.state.phase !== "starting") throw new Error("Replacement resources have not started.");
+		signal.throwIfAborted();
+		this.state = { ...this.state, phase: "committed" };
+	}
+
+	beginRollback(cause: unknown) {
+		const failed = this.state;
+		if (
+			failed.phase !== "retiring" &&
+			failed.phase !== "activating" &&
+			failed.phase !== "rebinding" &&
+			failed.phase !== "starting"
+		)
+			throw new Error("Replacement is outside the rollback boundary.", { cause });
+		const failedAt = failed.phase === "retiring" ? "teardown" : "activation";
+		this.state = { phase: "rolling_back", failedAt, cause };
+		return {
+			sessionManager: this.sessionManager,
+			runtime: failed.runtime,
+			result: "result" in failed ? failed.result : undefined,
+			handedSession:
+				failed.phase === "activating" && cause instanceof CreatedSessionFailure ? cause.session : undefined,
+		};
+	}
+
+	finishRollback(recovery: RestoreOutcome): SessionReplacementRuntimeError {
+		if (this.state.phase !== "rolling_back") throw new Error("Replacement is not rolling back.");
+		const failure = new SessionReplacementRuntimeError(
+			this.state.failedAt,
+			this.state.cause,
+			recovery.phase === "restored",
+			recovery.error,
+			recovery.phase === "recovery_failed" ? recovery.undeliveredWarnings : undefined,
+		);
+		this.state = { phase: recovery.phase, failure };
+		return failure;
+	}
 }
 
 /** What a fork did, and the user message text it puts back in the editor for a fork before that message. */
@@ -295,6 +384,7 @@ function extractUserMessageText(content: string | Array<{ type: string; text?: s
 export class AgentSessionRuntime implements ActiveSessionContext {
 	private rebindSession?: (session: AgentSession) => Promise<void>;
 	private beforeSessionInvalidate?: () => void;
+	private prepareSessionRetirement?: PrepareSessionRetirement;
 	private active: AgentSessionRuntimeState;
 	private readonly createRuntime: CreateAgentSessionRuntimeFactory;
 	/** Receives the warnings of a session that ended on quit: no live session is left to show them. */
@@ -306,10 +396,8 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 	/** Discarded candidates whose owners still route warnings here, until the final take. */
 	private readonly discardedManagers: SessionManager[] = [];
 	private _replacementInFlight: Promise<unknown> | undefined;
-	private _disposeInFlight: Promise<void> | undefined;
-	private _disposeStarted = false;
+	private lifecycle: RuntimeLifecycle = { phase: "open" };
 	private readonly replacementActivation = new AbortController();
-	private _disposed = false;
 	private readonly sessionResources: AgentSessionRuntimeResource[] = [];
 
 	constructor(
@@ -367,10 +455,15 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 	 *
 	 * This is for host-owned UI teardown that must not yield to the event loop,
 	 * such as detaching extension-provided TUI components before the old extension
-	 * context becomes stale.
+	 * context becomes stale. Input preservation also runs under the replacement
+	 * leases, while a failed transfer can still veto retirement.
 	 */
-	setBeforeSessionInvalidate(beforeSessionInvalidate?: () => void): void {
+	setBeforeSessionInvalidate(
+		beforeSessionInvalidate?: () => void,
+		prepareSessionRetirement?: PrepareSessionRetirement,
+	): void {
 		this.beforeSessionInvalidate = beforeSessionInvalidate;
+		this.prepareSessionRetirement = prepareSessionRetirement;
 	}
 
 	/** Register a resource whose lifecycle follows the active session (supervisors, watchers). */
@@ -552,9 +645,10 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 
 	/** Preparation and optional setup run before acquiring leases or retiring the active session. */
 	private async replaceSession(sessionManager: SessionManager, options: SessionReplacementOptions): Promise<void> {
-		let runtime: PreparedAgentSessionRuntime | undefined;
+		const replacement = new SessionReplacement(sessionManager);
 		try {
-			runtime = await this.createRuntime({
+			this.assertReplacementOpen();
+			const runtime = await this.createRuntime({
 				cwd: sessionManager.getCwd(),
 				agentDir: this.services.agentDir,
 				sessionManager,
@@ -564,16 +658,12 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 					previousSessionFile: this.session.sessionFile,
 				},
 			});
+			replacement.prepared(runtime);
+			this.assertReplacementOpen();
 			if (options.setup) await options.setup(sessionManager);
-		} catch (error: unknown) {
-			await this.discardCreatedSession(sessionManager, options.createdSession, error, runtime);
-			throw runtime ? error : unwrapCreation(error);
-		}
-		const prepared: PreparedReplacement = { runtime, sessionManager };
-		const previous = { ...this.active, diagnostics: [...this.active.diagnostics] };
-		let entered = false;
-		let completed = false;
-		try {
+			const previous = { ...this.active, diagnostics: [...this.active.diagnostics] };
+			replacement.acquire();
+			this.assertReplacementOpen();
 			const targetSessionFile = sessionManager.getSessionFile();
 			// Only the session being opened is refused while a channel or bot host holds it, and releases a cleanup of it.
 			const held = [previous.sessionManager, sessionManager].flatMap((manager) => {
@@ -582,62 +672,58 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 			});
 			return await withSessionBundleLeases(held, async () => {
 				this.assertReplacementOpen();
-				entered = true;
-				let phase: "teardown" | "activation" = "teardown";
+				this.prepareSessionRetirement?.("admission");
+				this.assertReplacementOpen();
+				replacement.retire();
 				try {
 					await this.teardownCurrent(options.reason, targetSessionFile);
-					phase = "activation";
-					await this.activateReplacement(prepared, previous.sessionManager, options);
+					await this.activateReplacement(replacement, previous.sessionManager, options);
 				} catch (error: unknown) {
-					const restore = await this.restorePreviousAfterRuntimeFailure(
-						previous,
-						prepared,
-						options,
-						phase === "activation" && error instanceof CreatedSessionFailure ? error.session : undefined,
-					);
-					throw new SessionReplacementRuntimeError(
-						phase,
-						error,
-						restore === undefined,
-						restore?.error,
-						restore?.undeliveredWarnings,
-					);
+					const failed = replacement.beginRollback(error);
+					const restore = await this.restorePreviousAfterRuntimeFailure(previous, failed, options);
+					throw replacement.finishRollback(restore);
 				}
-				this.flushDiscardedWarnings();
-				if (!this.replacementActivation.signal.aborted && options.withSession) {
-					try {
+				try {
+					this.flushDiscardedWarnings();
+					if (!this.replacementActivation.signal.aborted && options.withSession) {
 						await options.withSession(this.session.createReplacedSessionContext());
-					} catch (callbackError: unknown) {
-						throw new SessionReplacementCallbackError(callbackError);
 					}
+				} catch (callbackError) {
+					throw new SessionReplacementCallbackError(callbackError);
 				}
-				completed = true;
 			});
 		} catch (error) {
-			if (!entered) {
+			const state = replacement.current;
+			if (state.phase === "preparing" || state.phase === "setup" || state.phase === "acquiring") {
+				const prepared = state.phase === "preparing" ? undefined : state.runtime;
+				const { signal } = this.replacementActivation;
+				const admission = state.phase === "acquiring" || (signal.aborted && signal.reason === error);
 				let failure = error;
 				try {
-					await this.discardCreatedSession(sessionManager, options.createdSession, error, runtime);
+					await this.discardCreatedSession(sessionManager, options.createdSession, error, prepared);
 				} catch (cleanupError) {
+					if (!admission) throw cleanupError;
 					failure = new AggregateError(
 						[error, cleanupError],
 						"Preparing the new session failed, and cleaning up after it failed too.",
 					);
 				}
-				throw new SessionReplacementRuntimeError("admission", failure, true);
+				if (admission) throw new SessionReplacementRuntimeError("admission", failure, true);
+				throw prepared ? error : unwrapCreation(error);
 			}
-			if (error instanceof SessionBundleLeaseReleaseError) {
-				const operationError = error.operationFailure?.error;
-				if (completed || operationError instanceof SessionReplacementCallbackError)
-					throw new SessionReplacementCallbackError(error, "releasing the session's in-use claim");
-				if (operationError instanceof SessionReplacementRuntimeError)
-					throw new SessionReplacementRuntimeError(
-						operationError.phase,
-						error,
-						operationError.recovered,
-						operationError.recoveryError,
-						operationError.undeliveredWarnings,
-					);
+			if (state.phase === "committed" && error instanceof SessionBundleLeaseReleaseError)
+				throw new SessionReplacementCallbackError(error, "releasing the session's in-use claim");
+			if (
+				(state.phase === "restored" || state.phase === "recovery_failed") &&
+				error instanceof SessionBundleLeaseReleaseError
+			) {
+				throw new SessionReplacementRuntimeError(
+					state.failure.phase,
+					error,
+					state.failure.recovered,
+					state.failure.recoveryError,
+					state.failure.undeliveredWarnings,
+				);
 			}
 			throw error;
 		}
@@ -648,53 +734,64 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 	}
 
 	private async activateReplacement(
-		prepared: PreparedReplacement,
+		replacement: SessionReplacement,
 		retired: SessionManager,
 		options?: SessionReplacementOptions,
 	): Promise<void> {
+		const runtime = replacement.activate();
+		const { sessionManager } = replacement;
 		this.assertReplacementOpen();
 		// In either direction the retired owner may have committed after the incoming view was loaded.
-		const file = prepared.sessionManager.getSessionFile();
-		if (file && file === retired.getSessionFile() && existsSync(file)) prepared.sessionManager.setSessionFile(file);
+		const file = sessionManager.getSessionFile();
+		if (file && file === retired.getSessionFile() && existsSync(file)) sessionManager.setSessionFile(file);
 		// Reconcile the retired owner's journal before the new session reads its budgets, even for a completed goal.
-		recoverGoalUsage(retired, prepared.sessionManager);
-		prepared.result = await prepared.runtime.activate(prepared.sessionManager, this.replacementActivation.signal);
+		recoverGoalUsage(retired, sessionManager);
+		const result = await runtime.activate(sessionManager, this.replacementActivation.signal);
+		replacement.rebind(result);
 		this.assertReplacementOpen();
 		// The same resource objects survive a rollback. Their current stop status must survive it too.
 		const { stoppedResources } = this.active.shutdown;
-		this.active = activeState(prepared.result, stoppedResources);
+		this.active = activeState(result, stoppedResources);
 		this.assertReplacementOpen();
 		if (this.rebindSession) await this.rebindSession(this.session);
 		this.assertReplacementOpen();
 		await options?.beforeSessionResourcesStart?.(this.session);
+		replacement.startResources();
 		for (const resource of this.sessionResources) {
 			this.assertReplacementOpen();
 			stoppedResources.delete(resource); // A rejected start can already own a partial installation.
 			await resource.start(this.session, this);
 		}
+		replacement.commit(this.replacementActivation.signal);
 	}
 
 	private async restorePreviousAfterRuntimeFailure(
 		previous: AgentSessionRuntimeState,
-		failed: PreparedReplacement,
+		failed: ReturnType<SessionReplacement["beginRollback"]>,
 		options: SessionReplacementOptions,
-		handedSession?: AgentSession,
-	): Promise<RestoreFailure | undefined> {
+	): Promise<RestoreOutcome> {
 		// The candidate's owner handoff is produced when shutdown disposes it: it is routed before that, and delivered once the
 		// restored session is live (the previous session was disposed at the commit boundary).
 		const discard = this.beginDiscard({
-			session: failed.result?.session ?? handedSession,
+			session: failed.result?.session ?? failed.handedSession,
 			sessionManager: failed.sessionManager,
 			created: options.createdSession,
 		});
 		const cleanupErrors: unknown[] = [];
+		const finishDiscard = (pending: PendingDiscard) => {
+			try {
+				this.finishDiscard(pending);
+			} catch (error) {
+				cleanupErrors.push(error);
+			}
+		};
 		if (failed.result) {
 			cleanupErrors.push(
 				...(await this.shutdownRuntime(failed.result, options.reason, previous.session.sessionFile)),
 			);
-		} else if (handedSession) {
+		} else if (failed.handedSession) {
 			try {
-				await this.discardPrepared(handedSession);
+				await this.discardPrepared(failed.handedSession);
 			} catch (error) {
 				cleanupErrors.push(error);
 			}
@@ -708,13 +805,9 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		// durable reconstruction source. Restore the old snapshot temporarily so rollback-only artifact
 		// cleanup cannot mistake the failed candidate for the active session.
 		this.active = previous;
-		try {
-			this.finishDiscard(discard);
-		} catch (error: unknown) {
-			cleanupErrors.push(error);
-		}
+		finishDiscard(discard);
 
-		let restoration: PreparedReplacement | undefined;
+		let restoration: SessionReplacement | undefined;
 		try {
 			this.assertReplacementOpen();
 			const runtime = await this.createRuntime({
@@ -727,12 +820,11 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 					previousSessionFile: failed.sessionManager.getSessionFile(),
 				},
 			});
-			restoration = { runtime, sessionManager: previous.sessionManager };
+			restoration = new SessionReplacement(previous.sessionManager, runtime);
 			await this.activateReplacement(restoration, failed.sessionManager);
-			// Only a fully restored session takes the warnings; a failure before this keeps them for the error the host shows.
-			this.flushDiscardedWarnings();
 		} catch (recoveryError: unknown) {
-			const restored = restoration?.result;
+			const state = restoration?.current;
+			const restored = state && "result" in state ? state.result : undefined;
 			if (restored) {
 				// The restored session shuts down with the rollback: its held warnings and owner handoff are collected like a discard's.
 				const restoredDiscard = this.beginDiscard({
@@ -742,7 +834,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 				cleanupErrors.push(
 					...(await this.shutdownRuntime(restored, "resume", failed.sessionManager.getSessionFile())),
 				);
-				this.finishDiscard(restoredDiscard);
+				finishDiscard(restoredDiscard);
 			} else if (recoveryError instanceof CreatedSessionFailure) {
 				// The restore factory created the session before it failed: that session is handed back, so it is disposed here.
 				const handedBack = this.beginDiscard({
@@ -754,18 +846,21 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 				} catch (disposeError: unknown) {
 					cleanupErrors.push(disposeError);
 				}
-				this.finishDiscard(handedBack);
+				finishDiscard(handedBack);
 			}
-			if (restoration) {
+			if (state && "runtime" in state) {
 				try {
-					await restoration.runtime.dispose();
+					await state.runtime.dispose();
 				} catch (error) {
 					cleanupErrors.push(error);
 				}
 			}
 			this.active = previous;
+			// The snapshot supports final cleanup only. A concurrent quit already owns admission.
+			if (this.lifecycle.phase === "open") this.lifecycle = { phase: "recovery_failed" };
 			// No restored session survives this failure: the routed warnings travel with the error the host renders.
 			return {
+				phase: "recovery_failed",
 				error:
 					cleanupErrors.length > 0
 						? new AggregateError(
@@ -777,15 +872,29 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 			};
 		}
 
-		return cleanupErrors.length > 0
-			? {
-					error: new AggregateError(
-						cleanupErrors,
-						"The previous session was restored, but failed replacement cleanup was incomplete.",
-					),
-					undeliveredWarnings: [],
-				}
-			: undefined;
+		// A warning sink can fail after the restored runtime has committed.
+		try {
+			this.flushDiscardedWarnings();
+		} catch (error) {
+			cleanupErrors.push(error);
+		}
+		if (!cleanupErrors.length) return { phase: "restored" };
+		return {
+			phase: "restored",
+			error: new AggregateError(
+				cleanupErrors,
+				"The previous session was restored, but failed replacement cleanup was incomplete.",
+			),
+		};
+	}
+
+	/** Quit has no admission step. Also collect any input returned during an asynchronous teardown. */
+	private invalidateHost(): void {
+		try {
+			this.prepareSessionRetirement?.("shutdown");
+		} finally {
+			this.beforeSessionInvalidate?.();
+		}
 	}
 
 	private shutdownRuntime(
@@ -797,13 +906,15 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		const installed = this.session === target.session;
 		return shutdownSessionRuntime(target, reason, targetSessionFile, {
 			resources: installed ? this.sessionResources : [],
-			invalidateHost: installed ? () => this.beforeSessionInvalidate?.() : undefined,
+			invalidateHost: installed ? () => this.invalidateHost() : undefined,
 			progress: installed ? this.active.shutdown : undefined,
 		});
 	}
 
 	private runSessionReplacement<T>(operation: () => Promise<T>): Promise<T> {
-		if (this._disposeStarted) {
+		if (this.lifecycle.phase === "recovery_failed")
+			return Promise.reject(new Error(interfaceText().sessions.replacement.restartRequired));
+		if (this.lifecycle.phase !== "open") {
 			return Promise.reject(new Error("The session runtime has already been disposed."));
 		}
 		if (this._replacementInFlight) {
@@ -986,20 +1097,17 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 
 	/** The process may stop waiting after closing admission; the runtime still owns physical cleanup. */
 	dispose(options?: { remainingMs: number }): Promise<void> {
-		if (!options) return this.disposeRuntime();
-		this._disposeStarted = true;
-		this.replacementActivation.abort(new Error("Process shutdown interrupted session replacement"));
-		return waitForProcessRuntimeShutdown(this.disposeRuntime(), options.remainingMs, () =>
-			this.active.session.dispose(),
-		);
+		const done = this.disposeRuntime();
+		if (!options) return done;
+		return waitForProcessRuntimeShutdown(done, options.remainingMs, () => this.active.session.dispose());
 	}
 
-	private async disposeRuntime(): Promise<void> {
-		if (this._disposeInFlight) return this._disposeInFlight;
-		if (this._disposed) return;
-		this._disposeStarted = true;
+	private disposeRuntime(): Promise<void> {
+		if (this.lifecycle.phase === "closing") return this.lifecycle.done;
+		if (this.lifecycle.phase === "closed") return Promise.resolve();
 		const replacement = this._replacementInFlight;
-		const disposal = (async () => {
+		// Close admission before an abort listener or teardown hook can request another replacement.
+		const done = Promise.resolve().then(async () => {
 			if (replacement) {
 				try {
 					await replacement;
@@ -1007,15 +1115,18 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 					// Replacement already reports its own error; dispose whichever runtime it left active.
 				}
 			}
-			await this.teardownCurrent("quit");
-			this._disposed = true;
-		})();
-		this._disposeInFlight = disposal;
-		try {
-			await disposal;
-		} finally {
-			this._disposeInFlight = undefined;
-		}
+			try {
+				await this.teardownCurrent("quit");
+				this.lifecycle = { phase: "closed" };
+			} catch (error) {
+				this.lifecycle = { phase: "close_failed" };
+				throw error;
+			}
+		});
+		this.lifecycle = { phase: "closing", done };
+		// A deadline bounds the wait. Every close must stop unfinished activation before it can commit.
+		if (replacement) this.replacementActivation.abort(new Error("Process shutdown interrupted session replacement"));
+		return done;
 	}
 }
 

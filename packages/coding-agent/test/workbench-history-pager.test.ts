@@ -137,6 +137,24 @@ it("reports a broken seam once across redraws and allows an explicit scroll to r
 	expect(r.session.readHistoryPage).toHaveBeenCalledTimes(2);
 });
 
+it("retries automatic fill at a different live boundary after an unavailable prefix", async () => {
+	const tail = lines("live", 4);
+	const replacement = lines("available", 2);
+	const r = reader(tail, [[], replacement], 4);
+	r.session.readHistoryPage.mockRejectedValueOnce(new Error("missing prefix"));
+	r.resize(6);
+	await setImmediate();
+	expect(r.errors).toHaveBeenCalledOnce();
+	r.resize(5);
+	expect(r.session.readHistoryPage).toHaveBeenCalledTimes(1);
+	expect(r.history.setLiveBoundary("1", [])).toBe(true);
+	r.resize(6);
+	await setImmediate();
+	expect(r.paint()).toEqual([...replacement, ...tail]);
+	expect(r.session.readHistoryPage).toHaveBeenCalledTimes(2);
+	expect(r.view.following).toBe(true);
+});
+
 it("fills below the same anchor after a height increase exposes unmounted newer rows", async () => {
 	const r = reader(lines("live", 8), [lines("recent", 4), lines("early", 4)], 4);
 	expect(await r.scroll(-10)).toEqual(["early3", "early4", "recent1", "recent2"]);
@@ -144,6 +162,31 @@ it("fills below the same anchor after a height increase exposes unmounted newer 
 	expect(r.resize(9).slice(0, 2)).toEqual(["early3", "early4"]);
 	await setImmediate();
 	expect(r.paint()).toEqual(["early3", "early4", ...lines("recent", 4), ...lines("live", 3)]);
+	expect(r.view.following).toBe(false);
+});
+
+it("restarts a newer fill if eviction moves the live boundary before that fill can mount", async () => {
+	const recent = lines("recent", 4);
+	const evicted = lines("evicted", 4);
+	const r = reader(lines("live", 8), [recent, lines("early", 4), evicted], 4);
+	r.records[1]!.older = null;
+	r.records[2]!.older = "0";
+	expect(await r.scroll(-10)).toEqual(["early3", "early4", "recent1", "recent2"]);
+	r.resize(9);
+	expect(r.history.loading).toBe(true);
+	expect(r.history.setLiveBoundary("2", [])).toBe(true);
+	await vi.waitFor(() => expect(r.history.loading).toBe(false));
+	expect(r.paint()).toEqual(["early3", "early4", ...recent, ...evicted.slice(0, 3)]);
+	expect(r.errors).not.toHaveBeenCalled();
+});
+
+it("starts an immediate scroll after Latest from the live end even before another paint", async () => {
+	const r = reader(lines("live", 8), [lines("recent", 4), lines("early", 4)], 4);
+	await r.scroll(-10);
+	expect(r.history.segments()).not.toContain(r.root);
+	r.view.latest();
+	r.view.scroll(-1);
+	expect(r.paint()).toEqual(["live4", "live5", "live6", "live7"]);
 	expect(r.view.following).toBe(false);
 });
 
@@ -222,6 +265,62 @@ it("bounds concurrent wheel travel while a read is pending and resumes from its 
 	pending.resolve(r.records[0]!);
 	await setImmediate();
 	expect(r.paint()).toEqual(["old6", "old7", "old8", "old9"]);
+});
+
+it("transfers an in-flight prefetch to the scroll and aborts that same read on Latest", async () => {
+	const tail = lines("live", 6);
+	const r = reader(tail, [lines("old", 4)], 4);
+	const pending = Promise.withResolvers<SessionHistoryPage>();
+	r.session.readHistoryPage.mockReturnValueOnce(pending.promise);
+	r.view.scroll(-1);
+	const signal = r.session.readHistoryPage.mock.calls[0]?.[1]?.signal;
+	expect(r.history.loading).toBe(false);
+	r.view.scroll(-2);
+	expect(r.history.loading).toBe(true);
+	expect(r.session.readHistoryPage).toHaveBeenCalledTimes(1);
+	r.view.latest();
+	expect(signal?.aborted).toBe(true);
+	pending.resolve(r.records[0]!);
+	await setImmediate();
+	expect(r.paint()).toEqual(tail.slice(-4));
+	expect(r.history.segments()).toEqual([r.root]);
+	expect(r.repaint).not.toHaveBeenCalled();
+});
+
+it("ignores a stale read after switching away and back to the same Root boundary", async () => {
+	const r = reader(lines("live", 4), [lines("old", 4)], 4);
+	const stale = Promise.withResolvers<SessionHistoryPage>();
+	const current = Promise.withResolvers<SessionHistoryPage>();
+	r.session.readHistoryPage.mockReturnValueOnce(stale.promise).mockReturnValueOnce(current.promise);
+	r.view.scroll(-2);
+	r.switchTo(new Container());
+	expect(r.view.following).toBe(true);
+	expect(r.session.readHistoryPage.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+	r.switchTo(r.root);
+	expect(r.view.following).toBe(false);
+	r.view.scroll(-1);
+	stale.reject(new Error("obsolete read"));
+	await setImmediate();
+	expect(r.errors).not.toHaveBeenCalled();
+	expect(r.history.loading).toBe(true);
+	current.resolve(r.records[0]!);
+	await setImmediate();
+	expect(r.paint()).toEqual(["old4", "live1", "live2", "live3"]);
+});
+
+it("retains a mounted page if projecting the remaining scroll fails", async () => {
+	const r = reader(lines("live", 4), [lines("old", 4)], 4);
+	const failure = new Error("projection failed");
+	r.view.scroll(-1);
+	vi.spyOn(r.view, "scroll").mockImplementationOnce(() => {
+		throw failure;
+	});
+	await setImmediate();
+	expect(r.errors).toHaveBeenCalledExactlyOnceWith(failure);
+	expect(r.history.loading).toBe(false);
+	r.errors.mockClear();
+	expect(await r.scroll(-1)).toEqual(["old4", "live1", "live2", "live3"]);
+	expect(r.session.readHistoryPage).toHaveBeenCalledTimes(1);
 });
 
 it("abandons stale pages on a direction change or branch change, even if storage ignores cancellation", async () => {

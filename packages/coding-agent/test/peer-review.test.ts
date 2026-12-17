@@ -37,6 +37,10 @@ import type { SemanticVerificationSnapshot } from "../src/core/system-one/verifi
 import { createPeerReviewToolDefinition } from "../src/core/tools/peer-review.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import {
+	captureSessionAppendIdentity,
+	SessionAppendCommittedError,
+} from "../src/kernel/session/session-append-receipt.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { sha256Json } from "../src/kernel/utils/sha256.ts";
@@ -348,6 +352,155 @@ describe("independent peer review", () => {
 		await handlePeerCommand(host, "/peer status");
 		expect(showStatus.mock.calls[1]?.[0]).not.toContain(receipt.key);
 		expect(runCompletion).not.toHaveBeenCalled();
+	});
+
+	it("keeps a timed-out attempt unresolved until it is inspected, even on explicit retry", async () => {
+		const { controller, deps, journal, assertCurrent, runCompletion } = reviewHarness();
+		const delivery = { ...request, stage: "delivery" as const };
+		runCompletion.mockImplementationOnce(async () => {
+			assertCurrent.mockRejectedValueOnce(new Error("Owner stopped awaiting the peer."));
+			throw new Error("Timeout without a saved report.");
+		});
+		const { reviewId } = await controller.review(delivery);
+		const original = journal.read()[0]!;
+		expect(reviewId).toBe(original.key);
+		expect(original.outcome).toBe("pending");
+		const reopened = new PeerReviewController(deps);
+		expect(reopened.status()).toMatchObject({
+			reviews: [{ reviewId, attemptState: "unresolved", nextAction: expect.stringContaining("dispose_attempt") }],
+			pendingReviewIds: [],
+			capacity: { active: 0, retained: 0 },
+		});
+		expect(await reopened.review({ ...delivery, recover: true })).toMatchObject({
+			status: "unavailable",
+			reviewId,
+			reason: expect.stringContaining("dispose_attempt"),
+		});
+		expect(await reopened.recoverResult(original.key, "Check storage.")).toMatchObject({
+			status: "unavailable",
+			reason: expect.stringContaining("No saved report"),
+		});
+		expect(journal.read()).toEqual([original]);
+		expect(runCompletion).toHaveBeenCalledOnce();
+		await reopened.disposeAttempt(original.key, "Checked the inactive attempt and found no saved result.");
+		expect(reopened.status().reviews[0]?.attemptState).toBe("disposed");
+		expect((await reopened.review(delivery)).status).toBe("unavailable");
+		expect(runCompletion).toHaveBeenCalledOnce();
+		expect(await reopened.review({ ...delivery, recover: true })).toMatchObject({ status: "reviewed", reviewId });
+		expect(journal.read()[0]?.sessionBinding?.attempt).not.toBe(original.sessionBinding?.attempt);
+		expect(reopened.status().reviews[0]?.attemptState).toBe("report_saved");
+		expect(runCompletion).toHaveBeenCalledTimes(2);
+	});
+
+	it("settles the exact committed report even if its session notification failed", async () => {
+		const { controller, journal, manager, runCompletion, completion } = reviewHarness();
+		const append = manager.appendCustomEntry.bind(manager);
+		runCompletion.mockImplementationOnce(async () => {
+			vi.spyOn(manager, "appendCustomEntry").mockImplementationOnce((type, data) => {
+				const entry = manager.getEntry(append(type, data))!;
+				const identity = captureSessionAppendIdentity(manager.getSessionId(), undefined, [entry]);
+				throw new SessionAppendCommittedError(
+					{ ...identity, durability: "memory" },
+					new Error("projection failed"),
+				);
+			});
+			return completion;
+		});
+		const reviewed = await controller.review(request);
+		expect(reviewed).toMatchObject({ status: "reviewed", review: report });
+		expect(journal.read()).toMatchObject([{ outcome: "reviewed" }]);
+		expect(controller.status()).toMatchObject({
+			reviews: [{ attemptState: "report_saved" }],
+			capacity: { active: 0, retained: 0 },
+		});
+		expect(controller.status().retainedReviews).toBeUndefined();
+		expect(await controller.review(request)).toMatchObject({ status: "reviewed", replayed: true });
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("holds exclusive recovery custody until the branch check finishes", async () => {
+		const { controller, journal, runCompletion, completion, assertCurrent } = reviewHarness();
+		runCompletion.mockImplementationOnce(async () => {
+			vi.spyOn(journal, "record").mockImplementationOnce(() => {
+				throw new Error("journal unavailable");
+			});
+			return completion;
+		});
+		const id = (await controller.review(request)).reviewId!;
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		assertCurrent.mockImplementationOnce(async () => {
+			started.resolve();
+			await finish.promise;
+		});
+		const recovering = controller.recoverResult(id, "Storage restored.");
+		await started.promise;
+		try {
+			expect(controller.status()).toMatchObject({
+				reviews: [{ attemptState: "recovering" }],
+				capacity: { active: 1, retained: 0 },
+			});
+			expect(await controller.recoverResult(id, "Second recovery.")).toMatchObject({
+				status: "unavailable",
+				reason: expect.stringContaining("active"),
+			});
+			await expect(controller.disposeAttempt(id, "Cannot dispose.")).rejects.toThrow(/active/);
+		} finally {
+			finish.resolve();
+		}
+		expect(await recovering).toMatchObject({ status: "reviewed", review: report });
+		expect(controller.status().capacity).toMatchObject({ active: 0, retained: 0 });
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("rechecks the attempt before replaying a cached answer after an asynchronous guard", async () => {
+		const { controller, journal, assertCurrent, runCompletion } = reviewHarness();
+		const { reviewId } = await controller.review(request);
+		const prior = journal.read()[0]!;
+		assertCurrent
+			.mockImplementationOnce(async () => {})
+			.mockImplementationOnce(async () => {
+				journal.record({
+					...prior,
+					sessionBinding: { ...prior.sessionBinding!, attempt: "11111111-1111-4111-8111-111111111111" },
+				});
+			});
+		expect(await controller.review(request)).toMatchObject({
+			status: "unavailable",
+			reviewId,
+			reason: expect.stringContaining("changed"),
+		});
+		expect(runCompletion).toHaveBeenCalledOnce();
+	});
+
+	it("does not publish a late result against a newer attempt with the same review key", async () => {
+		const { controller, journal, completion, runCompletion, manager } = reviewHarness();
+		let originalEntry = "";
+		const newer = "11111111-1111-4111-8111-111111111111";
+		runCompletion.mockImplementationOnce(async () => {
+			originalEntry = manager.getLeafId()!;
+			const receipt = journal.read()[0]!;
+			journal.record({ ...receipt, sessionBinding: { ...receipt.sessionBinding!, attempt: newer } });
+			return completion;
+		});
+		const late = await controller.review(request);
+		expect(late).toMatchObject({
+			status: "unavailable",
+			retainedReview: report,
+			reason: expect.stringContaining("changed"),
+		});
+		expect(journal.read()[0]).toMatchObject({ outcome: "pending", sessionBinding: { attempt: newer } });
+		expect(controller.status().reviews[0]?.attemptState).toBe("unresolved");
+		expect(controller.status().retainedReviews).toBeUndefined();
+		manager.branch(originalEntry);
+		expect(controller.status()).toMatchObject({
+			reviews: [{ attemptState: "retained" }],
+			retainedReviews: [{ reviewId: late.reviewId, review: report }],
+		});
+		await controller.recoverResult(late.reviewId!, "Return to the originating attempt.");
+		expect(journal.read()[0]).toMatchObject({ outcome: "reviewed", staleReason: expect.stringContaining("changed") });
+		expect(controller.status().capacity).toMatchObject({ active: 0, retained: 0 });
+		expect(runCompletion).toHaveBeenCalledOnce();
 	});
 
 	it("keeps the reviewer across lead sessions without transferring the lead's journal or obligations", async () => {
@@ -811,6 +964,7 @@ describe("independent peer review", () => {
 		});
 		expect(reopened.status()).toMatchObject({
 			pendingReviewIds: [reviewId],
+			reviews: [{ reviewId, attemptState: "unreadable" }],
 			recoveryErrors: [{ reviewId, reason: expect.stringContaining("Repair") }],
 		});
 		await expect(reopened.disposeAttempt(reviewId, "Tried to read")).rejects.toThrow(/Repair/);
@@ -876,6 +1030,12 @@ describe("independent peer review", () => {
 	it("coalesces identical live reviews and declines a competing delivery until its checkout is free", async () => {
 		const { controller, deps, completion, runCompletion } = reviewHarness();
 		deps.runtime!.isSystemOneEnabled = () => true;
+		const subscribe = deps.subscribeAdvisorSettings;
+		let reserved: string | undefined;
+		deps.subscribeAdvisorSettings = (listener) => {
+			reserved = controller.status().reviews[0]?.attemptState;
+			return subscribe(listener);
+		};
 		const started = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<typeof completion>();
 		runCompletion.mockImplementationOnce(() => {
@@ -885,6 +1045,14 @@ describe("independent peer review", () => {
 		const delivery = { ...request, stage: "delivery" as const };
 		const first = controller.review(delivery);
 		await started.promise;
+		expect(reserved).toBe("reserved");
+		const active = controller.status();
+		expect(active).toMatchObject({
+			reviews: [{ attemptState: "running" }],
+			capacity: { active: 1, retained: 0 },
+			pendingReviewIds: [],
+		});
+		await expect(controller.disposeAttempt(active.reviews[0]!.reviewId, "Still running")).rejects.toThrow(/active/);
 		const same = controller.review(delivery);
 		try {
 			expect(await controller.review({ ...delivery, objective: "Different question" })).toMatchObject({
@@ -977,7 +1145,7 @@ describe("independent peer review", () => {
 	});
 
 	it("recovers a saved registration failure after reload and resolves it without a second peer call", async () => {
-		const { controller, deps, runCompletion, journal } = reviewHarness();
+		const { controller, deps, runCompletion, journal, settings } = reviewHarness();
 		const { host } = verificationHost();
 		const judge = vi.fn(async () => ({
 			id: "confirmed",
@@ -1005,8 +1173,23 @@ describe("independent peer review", () => {
 		const restored = new PeerReviewController(deps);
 		expect(restored.status()).toMatchObject({
 			pendingReviewIds: [reviewId],
-			reviews: [{ reviewId, nextAction: expect.stringContaining("recover_result") }],
+			reviews: [
+				{ reviewId, attemptState: "registration_pending", nextAction: expect.stringContaining("recover_result") },
+			],
 		});
+		const showStatus = vi.fn();
+		await handlePeerCommand(
+			{
+				settingsManager: settings,
+				session: { model: lead, thinkingLevel: "low", getPeerReviewController: () => restored },
+				showStatus,
+			} as unknown as PeerCommandHost,
+			"/peer status",
+		);
+		expect(showStatus).toHaveBeenCalledWith(
+			expect.stringContaining(`retry verification registration for ${reviewId}`),
+		);
+		expect(showStatus.mock.calls[0]?.[0]).not.toContain("no saved report");
 		expect(await restored.review({ ...delivery, objective: "Try another report" })).toMatchObject({
 			status: "unavailable",
 			reviewId,
@@ -1021,6 +1204,10 @@ describe("independent peer review", () => {
 			reviewId,
 		});
 		expect(journal.read()[0]).toMatchObject({ verificationRecorded: true, recoveryNote: "Storage restored." });
+		expect(restored.status()).toMatchObject({
+			reviews: [{ attemptState: "registered" }],
+			pendingReviewIds: [reviewId],
+		});
 		expect((await tool.execute("again", recovery)).isError).toBe(true);
 		const obligations = verification.status().obligations;
 		expect(obligations).toHaveLength(1);

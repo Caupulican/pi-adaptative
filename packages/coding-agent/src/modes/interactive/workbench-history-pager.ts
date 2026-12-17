@@ -14,11 +14,40 @@ interface Page {
 	container: Container;
 }
 
+interface HistoryBranch {
+	readonly session: HistorySession;
+	assertCurrent(): void;
+}
+
+type PageEdge = { readonly branch: HistoryBranch } & (
+	| { readonly direction: -1; readonly adjacent?: Position; readonly start: string }
+	| { readonly direction: 1; readonly adjacent: Position; readonly liveOlder: string | null }
+);
+
 interface PageRequest {
-	direction: -1 | 1;
-	controller: AbortController;
+	readonly kind: "loading";
+	readonly edge: PageEdge;
+	readonly controller: AbortController;
 	residual: number;
-	seekStart?: boolean;
+	readonly seekStart: boolean;
+}
+
+type PageRead =
+	| { readonly kind: "idle" }
+	| {
+			readonly kind: "prefetch";
+			readonly edge: PageEdge;
+			readonly controller: AbortController;
+			readonly page: Promise<SessionHistoryPage | undefined>;
+	  }
+	| PageRequest
+	| { readonly kind: "failed" | "exhausted"; readonly edge: PageEdge };
+
+function sameEdge(a: PageEdge, b: PageEdge): boolean {
+	if (a.branch !== b.branch || a.adjacent !== b.adjacent) return false;
+	return a.direction === -1
+		? b.direction === -1 && a.start === b.start
+		: b.direction === 1 && a.liveOlder === b.liveOlder;
 }
 
 const MAX_SEAMS = 128;
@@ -49,17 +78,14 @@ export class WorkbenchHistoryPager {
 	private readonly port: WorkbenchHistoryPort;
 	private pages: readonly Page[] = [];
 	private readonly newer = new Map<string, Position>();
-	private bound?: { session: HistorySession; assertCurrent(): void };
+	private bound?: HistoryBranch;
 	private liveOlder: string | null = null;
 	private liveVisible = true;
-	private exhausted?: string;
-	private failedFill?: -1 | 1;
+	private readState: PageRead = { kind: "idle" };
 	private consecutiveReads = 0;
 	private refresh?: () => void;
 	private transcript?: WorkbenchHistoryPager;
 	private onDispose?: () => void;
-	private request?: PageRequest;
-	private prefetched?: { start: string; controller: AbortController; page: Promise<SessionHistoryPage | undefined> };
 	private mounted: readonly Container[];
 
 	constructor(port: WorkbenchHistoryPort) {
@@ -77,9 +103,8 @@ export class WorkbenchHistoryPager {
 	}
 
 	private close(): void {
-		this.cancel();
+		this.resetRead();
 		this.newer.clear();
-		this.exhausted = undefined;
 		this.mount([], true);
 	}
 
@@ -105,7 +130,15 @@ export class WorkbenchHistoryPager {
 		const previous = this.liveOlder;
 		this.liveOlder = older;
 		this.transcript?.setLiveBoundary(older, evicted);
-		if (!this.liveVisible) return true;
+		if (!this.liveVisible) {
+			// A newer read reconstructs the path from the live boundary. Restart it at the new one.
+			const active = this.readState;
+			if (active.kind === "loading" && active.edge.direction === 1) {
+				this.cancel();
+				this.start(1, active.residual);
+			}
+			return true;
+		}
 		this.cancel();
 		const reading = new Set(this.port.conversation()?.retainedComponents(this.port.root));
 		const newest = this.pages.at(-1);
@@ -129,7 +162,7 @@ export class WorkbenchHistoryPager {
 	}
 
 	get loading(): boolean {
-		return this.request !== undefined && this.port.isRootActive();
+		return this.readState.kind === "loading" && this.port.isRootActive() && this.hasCurrentBranch();
 	}
 
 	showHeader(): boolean {
@@ -191,28 +224,33 @@ export class WorkbenchHistoryPager {
 		}
 	}
 
-	private async read(start: string, options: SessionHistoryPageOptions): Promise<SessionHistoryPage> {
+	private async read(
+		branch: HistoryBranch,
+		start: string,
+		options: SessionHistoryPageOptions,
+	): Promise<SessionHistoryPage> {
 		// A branch held in memory can resolve every page in microtasks. Let wheel reversals and Escape run.
 		if (++this.consecutiveReads > PAGES_PER_TICK) {
 			this.consecutiveReads = 1;
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			options.signal?.throwIfAborted();
 		}
-		this.bound!.assertCurrent();
-		return this.bound!.session.readHistoryPage(start, options);
+		branch.assertCurrent();
+		return branch.session.readHistoryPage(start, options);
+	}
+
+	private resetRead(): void {
+		const previous = this.readState;
+		this.readState = { kind: "idle" };
+		if (previous.kind === "loading" || previous.kind === "prefetch") previous.controller.abort();
 	}
 
 	cancel(): void {
-		this.request?.controller.abort();
-		this.request = undefined;
-		this.prefetched?.controller.abort();
-		this.prefetched = undefined;
+		if (this.readState.kind === "loading" || this.readState.kind === "prefetch") this.resetRead();
 	}
 
 	projectionChanged(): void {
-		this.cancel();
-		this.exhausted = undefined;
-		this.failedFill = undefined;
+		this.resetRead();
 		this.transcript?.projectionChanged();
 		// A previously invisible page between two mounted segments can now contain readable rows.
 		// Keep the anchor itself and let normal paging project the intervening records again.
@@ -227,32 +265,44 @@ export class WorkbenchHistoryPager {
 	}
 
 	scrolling(delta: number): void {
-		if (this.request && (this.request.seekStart || Math.sign(delta) !== this.request.direction)) this.cancel();
+		const active = this.readState;
+		if (
+			(active.kind === "loading" && active.seekStart) ||
+			((active.kind === "loading" || active.kind === "prefetch") && Math.sign(delta) !== active.edge.direction)
+		)
+			this.cancel();
 	}
 
 	prepareOlder(): void {
-		if (this.request || this.failedFill === -1 || !this.port.isRootActive() || !this.hasCurrentBranch()) return;
-		const boundary = this.pages[0];
-		const start = boundary ? boundary.older : this.liveOlder;
-		if (start === null || this.exhausted === start || this.prefetched?.start === start) return;
-		this.prefetched?.controller.abort();
+		const state = this.readState;
+		if (state.kind === "loading") return;
+		const edge = this.edge(-1);
+		if (edge?.direction !== -1 || (state.kind !== "idle" && sameEdge(state.edge, edge))) return;
+		this.cancel();
 		const controller = new AbortController();
-		const page = this.read(start, { signal: controller.signal }).catch(() => undefined);
-		this.prefetched = { start, controller, page };
+		const page = this.read(edge.branch, edge.start, { signal: controller.signal }).catch(() => undefined);
+		this.readState = { kind: "prefetch", edge, controller, page };
 	}
 
 	move(direction: -1 | 1, residual: number): boolean {
-		if (direction > 0 && residual === 0) return this.hasNewer();
+		if (direction > 0 && residual === 0) return this.edge(1) !== undefined;
 		return this.start(direction, residual);
 	}
 
-	private hasNewer(): boolean {
-		return this.port.isRootActive() && this.hasCurrentBranch() && !this.liveVisible && this.pages.length > 0;
+	private edge(direction: -1 | 1): PageEdge | undefined {
+		const branch = this.bound;
+		if (!branch || !this.port.isRootActive() || !this.hasCurrentBranch()) return undefined;
+		if (direction === 1) {
+			const adjacent = this.pages.at(-1)?.position;
+			return !this.liveVisible && adjacent ? { branch, direction, adjacent, liveOlder: this.liveOlder } : undefined;
+		}
+		const first = this.pages[0];
+		const start = first ? first.older : this.liveOlder;
+		return start === null ? undefined : { branch, direction, adjacent: first?.position, start };
 	}
 
 	fillNewer(): boolean {
-		if (!this.hasNewer()) return false;
-		return this.request !== undefined || this.start(1, 0);
+		return this.start(1, 0);
 	}
 
 	top(): void {
@@ -261,99 +311,123 @@ export class WorkbenchHistoryPager {
 	}
 
 	private start(direction: -1 | 1, residual: number, seekStart = false): boolean {
-		if (!this.port.isRootActive() || !this.hasCurrentBranch()) return false;
-		const boundary = direction < 0 ? this.pages[0] : this.pages.at(-1);
-		const older = boundary ? boundary.older : this.liveOlder;
-		if (direction < 0 ? older === null || this.exhausted === older : this.liveVisible || !boundary) return false;
-		// Showing the read error schedules another frame. Retry on explicit travel or a new boundary only.
-		if (!residual && !seekStart && this.failedFill === direction) return true;
-		if (this.request) {
-			if (!residual) return true;
-			this.request.residual = direction * Math.min(2048, Math.abs(this.request.residual + residual));
-			return true;
+		const edge = this.edge(direction);
+		if (!edge) return false;
+		const state = this.readState;
+		const same = state.kind !== "idle" && sameEdge(state.edge, edge);
+		if (state.kind === "loading") {
+			if (!residual && !seekStart) return true;
+			if (same && !state.seekStart && !seekStart) {
+				state.residual = direction * Math.min(2048, Math.abs(state.residual + residual));
+				return true;
+			}
 		}
-
-		const request = { direction, residual, controller: new AbortController(), seekStart };
-		this.request = request;
-		void this.load(request, boundary, older);
+		// An automatic fill can retry only after the boundary changes or the reader explicitly travels.
+		if (same && state.kind === "exhausted") return false;
+		if (same && state.kind === "failed" && !residual && !seekStart) return true;
+		const warm = same && !seekStart && state.kind === "prefetch" ? state : undefined;
+		if (!warm) this.cancel();
+		const request: PageRequest = {
+			kind: "loading",
+			edge,
+			residual,
+			controller: warm?.controller ?? new AbortController(),
+			seekStart,
+		};
+		this.readState = request;
+		void this.load(request, warm?.page);
 		return true;
 	}
 
+	private owns(request: PageRequest): boolean {
+		if (this.readState !== request) return false;
+		const edge = this.edge(request.edge.direction);
+		return edge !== undefined && sameEdge(request.edge, edge);
+	}
+
 	/** Retain the old edge until an entire viewport of its rows is covered, plus the incoming page. */
-	private extend(direction: -1 | 1, next: Page | undefined, view: HistoryViewport): void {
+	private extend(request: PageRequest, next: Page | undefined, view: HistoryViewport): boolean {
+		const { direction } = request.edge;
 		let need = Math.max(1, view.pageHeight);
 		let kept = 0;
-		while (need > 0 && kept < this.pages.length) {
-			const page = this.pages.at(direction < 0 ? kept : -1 - kept)!;
+		const pages = this.pages;
+		while (need > 0 && kept < pages.length) {
+			const page = pages.at(direction < 0 ? kept : -1 - kept)!;
 			need -= view.pageRows(page.container, need);
 			kept++;
 		}
-		if (direction < 0 && next) this.mount([next, ...this.pages.slice(0, kept)], this.liveVisible && need > 0);
+		if (!this.owns(request)) return false;
+		if (direction < 0 && next) this.mount([next, ...pages.slice(0, kept)], this.liveVisible && need > 0);
 		else {
-			const previous = this.pages.slice(this.pages.length - kept);
+			const previous = pages.slice(pages.length - kept);
 			this.mount(next ? [...previous, next] : previous, !next);
 		}
+		return true;
 	}
 
-	private async load(request: PageRequest, boundary: Page | undefined, older: string | null): Promise<void> {
+	private async load(request: PageRequest, warm?: Promise<SessionHistoryPage | undefined>): Promise<void> {
+		const { edge } = request;
 		const signal = request.controller.signal;
+		let resume: HistoryViewport | undefined;
 		try {
-			let position = request.seekStart
-				? await this.firstPosition(older!, boundary?.position, signal)
-				: request.direction < 0
-					? { start: older! }
-					: await this.nextNewer(boundary!.position, signal);
-			signal.throwIfAborted();
+			let position =
+				edge.direction === 1
+					? await this.nextNewer(edge.adjacent, request)
+					: request.seekStart
+						? await this.walkPositions(edge.start, request)
+						: { start: edge.start };
 			const view = this.port.conversation();
-			if (!view || !this.port.isRootActive() || !this.hasCurrentBranch()) return;
-			let previous = boundary?.position;
+			if (!view || !this.owns(request)) return;
+			let previous = edge.adjacent;
 			let next: Page | undefined;
 			while (position) {
-				const prefetched = this.prefetched;
-				const match = !position.stopBefore && prefetched?.start === position.start;
-				if (!match) prefetched?.controller.abort();
-				const prepared = match ? await prefetched?.page : undefined;
-				signal.throwIfAborted();
-				this.prefetched = undefined;
-				const result = prepared ?? (await this.read(position.start, { signal, stopBefore: position.stopBefore }));
-				signal.throwIfAborted();
-				if (!this.port.isRootActive() || !this.hasCurrentBranch()) return;
+				const prepared = warm ? await warm : undefined;
+				if (warm && !this.owns(request)) return;
+				warm = undefined;
+				const result =
+					prepared ?? (await this.read(edge.branch, position.start, { signal, stopBefore: position.stopBefore }));
+				if (!this.owns(request)) return;
 				const container = this.port.render(result);
-				if (request.direction < 0 && !request.seekStart && previous) this.remember(position.start, previous);
-				if (view.pageRows(container, 1)) {
+				const visible = view.pageRows(container, 1);
+				if (!this.owns(request)) return;
+				if (edge.direction < 0 && !request.seekStart && previous) this.remember(position.start, previous);
+				if (visible) {
 					next = { position, older: result.older, container };
 					break;
 				}
 				// Only the address of an invisible page survives the next read.
 				previous = position;
 				position =
-					request.direction < 0 && !request.seekStart
+					edge.direction < 0 && !request.seekStart
 						? result.older
 							? { start: result.older }
 							: undefined
-						: await this.nextNewer(position, signal);
-				signal.throwIfAborted();
-				if (!this.port.isRootActive() || !this.hasCurrentBranch()) return;
+						: await this.nextNewer(position, request);
+				if (!this.owns(request)) return;
 			}
-			if (!next && request.direction < 0) {
-				this.exhausted = older!;
-				return;
+			if (!next && edge.direction < 0) {
+				this.readState = { kind: "exhausted", edge };
+			} else {
+				if (request.seekStart && next) this.mount([next], false);
+				else if (!this.extend(request, next, view)) return;
+				this.readState = { kind: "idle" };
+				resume = view;
 			}
-			if (request.seekStart && next) this.mount([next], false);
-			else this.extend(request.direction, next, view);
-			this.request = undefined;
-			if (request.residual) view.scroll(request.residual);
+		} catch (error) {
+			if (!this.owns(request)) return;
+			const failure = { kind: "failed", edge } as const;
+			this.readState = failure;
+			this.port.report(error);
+			if (this.readState !== failure) return;
+		} finally {
+			if (this.readState === request) this.readState = { kind: "idle" };
+		}
+		// A failed projection cannot roll back a mounted page or cancel a new read started by scroll.
+		try {
+			if (request.residual) resume?.scroll(request.residual);
 			this.port.repaint();
 		} catch (error) {
-			if (!signal.aborted && this.port.isRootActive() && this.hasCurrentBranch()) {
-				this.failedFill = request.direction;
-				this.port.report(error);
-			}
-		} finally {
-			if (this.request === request) {
-				this.request = undefined;
-				if (this.port.isRootActive() && this.hasCurrentBranch()) this.port.repaint();
-			}
+			if (this.bound === edge.branch && this.port.isRootActive() && this.hasCurrentBranch()) this.port.report(error);
 		}
 	}
 
@@ -362,37 +436,41 @@ export class WorkbenchHistoryPager {
 		this.newer.set(start, next);
 	}
 
-	/** Home walks addresses only. Never materialize the entire transcript to locate its beginning. */
-	private async firstPosition(start: string, boundary: Position | undefined, signal: AbortSignal): Promise<Position> {
-		let position = { start };
-		if (boundary) this.remember(start, boundary);
+	/** Walk addresses only. Home seeks the oldest page. Forward travel rebuilds the seam at stopBefore. */
+	private async walkPositions(
+		start: string,
+		request: PageRequest,
+		stopBefore?: string,
+	): Promise<Position | undefined> {
+		if (request.edge.direction === -1 && request.edge.adjacent) this.remember(start, request.edge.adjacent);
 		for (;;) {
-			const page = await this.read(position.start, { signal, positionsOnly: true });
-			signal.throwIfAborted();
-			if (page.older === null) return position;
-			this.remember(page.older, position);
-			position = { start: page.older };
+			const page = await this.read(request.edge.branch, start, {
+				signal: request.controller.signal,
+				stopBefore,
+				positionsOnly: true,
+			});
+			if (!this.owns(request)) return undefined;
+			if (page.older === null) {
+				if (stopBefore !== undefined) throw new Error("The saved history no longer meets the live transcript.");
+				return { start };
+			}
+			const newer = stopBefore === undefined ? { start } : { start, stopBefore: page.older };
+			this.remember(page.older, newer);
+			if (page.older === stopBefore) return newer;
+			start = page.older;
 		}
 	}
 
 	/** Reconstruct discarded addresses or a seam moved by live eviction without buffering a second branch. */
-	private async nextNewer(position: Position, signal: AbortSignal): Promise<Position | undefined> {
+	private async nextNewer(position: Position, request: PageRequest): Promise<Position | undefined> {
 		const known = this.newer.get(position.start);
 		if (known) return known;
-		let start = this.liveOlder;
+		const start = this.liveOlder;
 		if (start === position.start || start === null) return undefined;
-		while (start !== position.start && start !== null) {
-			const page = await this.read(start, { signal, stopBefore: position.start, positionsOnly: true });
-			signal.throwIfAborted();
-			if (page.older) this.remember(page.older, { start, stopBefore: page.older });
-			start = page.older;
-		}
-		if (start !== position.start) throw new Error("The saved history no longer meets the live transcript.");
-		return this.newer.get(position.start);
+		return this.walkPositions(start, request, position.start);
 	}
 
 	private mount(pages: readonly Page[], liveVisible: boolean): void {
-		this.failedFill = undefined;
 		this.pages = pages;
 		this.liveVisible = liveVisible;
 		const segments = pages.map((page) => page.container);
