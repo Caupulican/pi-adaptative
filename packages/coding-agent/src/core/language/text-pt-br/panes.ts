@@ -24,6 +24,7 @@ const PULL_REQUEST_STATE: Readonly<Record<string, string>> = {
 export const PANES = {
 	conversation: "Conversa",
 	reading: "Lendo",
+	loadingHistory: "Carregando histórico…",
 	execution: "Execução",
 	graphTitle: "Grafo de decisões",
 	chats: "Conversas",
@@ -104,6 +105,7 @@ export const PANES = {
 			"O painel de trabalho controla o mouse: a roda rola, arrastar copia ao soltar, arrastar as bordas redimensiona, clicar no título oculta ou maximiza, clique com o botão direito cola",
 		mouseTerminal: "O terminal controla o mouse: seleção e colagem nativas; a roda não rola",
 		copyNoConversation: "Ainda não há conversa para copiar",
+		copyChatChanged: "A conversa mudou. Abra de novo e tente copiar.",
 		copySelectFirst: "Selecione o texto da conversa primeiro",
 		copyConversation: "Conversa inteira copiada",
 		copySelection: "Seleção copiada",

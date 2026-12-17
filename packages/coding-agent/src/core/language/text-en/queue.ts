@@ -5,16 +5,19 @@
 
 export const QUEUE = {
 	/** The lane row that counts what waits, then the parts that say where each part goes. */
-	queued: (total: number, details: string) => `Queued ${total} · ${details}`,
+	queued: (total: number) => `Queued ${total}`,
 	steering: (count: number, onePerTurn: boolean) =>
 		onePerTurn && count > 1 ? `${count} steering → one per model turn` : `${count} steering → next model turn`,
 	followUp: (count: number) => `${count} follow-up → after this run`,
 	commands: (count: number) => `${count} command${count > 1 ? "s" : ""} → after this run`,
-	sendNow: "enter send now",
+	sendNow: (keys: string) => `${keys} send now`,
 	editHint: (keys: string) => `${keys} edit`,
 
 	/** Sending the queue before the turn ends on its own. */
 	interrupting: (count: number) => `Interrupting to send ${count} queued message${count > 1 ? "s" : ""} now`,
+	sessionChanging: "Session switch in progress. The input stays queued.",
+	waitingForRoot: "Send now did not complete. Return to Root to recover the queued input.",
+	checkOriginalSession: "Send now was interrupted. Check the original session before sending again.",
 	sendNowFailed: (detail: string, withImages: boolean) =>
 		`Send now failed: ${detail}. The queued input is back in the editor${withImages ? " with its images" : ""}.`,
 	interruptFailed: (detail: string) => `Interrupt failed: ${detail}`,

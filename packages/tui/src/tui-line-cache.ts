@@ -1,11 +1,18 @@
 /** Incremental per-row frame caches for TUI normalization, line resets, widths, and Kitty IDs. */
 
-import { isTrustedImageRow, markTrustedImageRow, normalizeRenderedRows } from "./terminal-image.ts";
+import {
+	deleteKittyImage,
+	isTrustedImageRow,
+	markTrustedImageRow,
+	normalizeRenderedRows,
+	trustedImageRowOffset,
+} from "./terminal-image.ts";
 import { paintChangedTerminalRows } from "./terminal-render-diff.ts";
 import { CURSOR_MARKER } from "./tui.ts";
 import { normalizeTerminalOutput } from "./utils.ts";
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
+export const MAX_SAVED_KITTY_IDS = 4096;
 
 /** Extract the first valid Kitty graphics image ID (`i=<uint32>`) from a rendered row, or `0` if none. */
 export function extractKittyImageId(line: string): number {
@@ -37,8 +44,8 @@ export class TuiFrameLineCache {
 	private prevNormalizedLines: string[] = [];
 	private prevNormalizedForReset: string[] = [];
 	private prevCursorMarkerRow = -1;
-	private rowKittyIds: number[] = [];
-	private kittyRowCount = 0;
+	private readonly kittyPlacements = new Map<number, { id: number; top: number }>();
+	private savedKittyIds: Set<number> | undefined = new Set();
 	public rowWidths: number[] = [];
 
 	/** Normalize rendered rows while reusing normalized strings for reference-identical unchanged rows. */
@@ -129,58 +136,50 @@ export class TuiFrameLineCache {
 		return buffer;
 	}
 
-	/** Expand `lastChanged` to cover any previously rendered Kitty image rows below `firstChanged`. */
-	expandLastChangedForKittyImages(firstChanged: number, lastChanged: number, previousLength: number): number {
-		if (this.kittyRowCount === 0) return lastChanged;
-		let expanded = lastChanged;
-		for (let i = firstChanged; i < previousLength; i++) {
-			if ((this.rowKittyIds[i] ?? 0) > 0) {
-				expanded = Math.max(expanded, i);
-			}
+	/** A Kitty deletion by ID affects every placement, even after its saved rows leave the frame cache. */
+	preserveKittyImages(beforeRow: number): void {
+		for (const [anchor, { id, top }] of this.kittyPlacements) {
+			if (top >= beforeRow) continue;
+			this.kittyPlacements.delete(anchor);
+			if (!this.savedKittyIds) continue;
+			this.savedKittyIds.add(id);
+			// shortcut: stop by-ID reclamation once tracking fills, until a terminal exposes saved-placement lifetimes.
+			if (this.savedKittyIds.size > MAX_SAVED_KITTY_IDS) this.savedKittyIds = undefined;
 		}
-		return expanded;
 	}
 
-	/** Collect unique Kitty image IDs across `[firstChanged .. maxLine]` using cached row IDs. */
-	collectChangedKittyImageIds(firstChanged: number, lastChanged: number, previousLength: number): number[] {
-		if (this.kittyRowCount === 0 || firstChanged < 0 || lastChanged < firstChanged) return [];
-		const ids: number[] = [];
-		const maxLine = Math.min(lastChanged, previousLength - 1);
-		for (let i = firstChanged; i <= maxLine; i++) {
-			const id = this.rowKittyIds[i] ?? 0;
-			if (id > 0 && !ids.includes(id)) {
-				ids.push(id);
+	kittyRepaint(first: number, last: number, viewportTop: number): { through: number; cleanup: string } {
+		if (!this.kittyPlacements.size) return { through: last, cleanup: "" };
+		if (viewportTop > 0) this.preserveKittyImages(viewportTop);
+		const retained = new Set<number>();
+		const replaced = new Set<number>();
+		let through = last;
+		for (const [anchor, { id, top }] of this.kittyPlacements) {
+			if (anchor < first || top > through || top < viewportTop) {
+				retained.add(id);
+			} else {
+				through = Math.max(through, anchor);
+				replaced.add(id);
 			}
 		}
-		return ids;
+		let cleanup = "";
+		for (const id of replaced) {
+			if (this.savedKittyIds && !this.savedKittyIds.has(id) && !retained.has(id)) cleanup += deleteKittyImage(id);
+		}
+		return { through, cleanup };
 	}
 
-	/** Update cached Kitty image IDs from `startRow` onward and return the active ID set. */
-	commitKittyImageIds(lines: readonly string[], startRow: number): Set<number> {
-		const prevLen = this.rowKittyIds.length;
-		if (lines.length < prevLen) {
-			for (let i = lines.length; i < prevLen; i++) {
-				if ((this.rowKittyIds[i] ?? 0) > 0) this.kittyRowCount--;
-			}
+	/** Cache the trusted placement's whole footprint so partial images stay protected at the viewport seam. */
+	commitKittyImageIds(lines: readonly string[], startRow: number): void {
+		const start = Math.min(startRow, lines.length);
+		for (const anchor of this.kittyPlacements.keys()) {
+			if (anchor >= start) this.kittyPlacements.delete(anchor);
 		}
-		this.rowKittyIds.length = lines.length;
-
-		const from = Math.max(0, startRow);
-		for (let i = from; i < lines.length; i++) {
-			const prevId = i < prevLen ? (this.rowKittyIds[i] ?? 0) : 0;
-			const nextId = extractKittyImageId(lines[i]!);
-			if (prevId === 0 && nextId > 0) this.kittyRowCount++;
-			else if (prevId > 0 && nextId === 0) this.kittyRowCount--;
-			this.rowKittyIds[i] = nextId;
+		for (let anchor = start; anchor < lines.length; anchor++) {
+			const id = extractKittyImageId(lines[anchor]!);
+			if (!id) continue;
+			const offset = trustedImageRowOffset(lines, anchor);
+			if (offset !== undefined) this.kittyPlacements.set(anchor, { id, top: anchor - offset });
 		}
-
-		const ids = new Set<number>();
-		if (this.kittyRowCount > 0) {
-			for (let i = 0; i < this.rowKittyIds.length; i++) {
-				const id = this.rowKittyIds[i]!;
-				if (id > 0) ids.add(id);
-			}
-		}
-		return ids;
 	}
 }

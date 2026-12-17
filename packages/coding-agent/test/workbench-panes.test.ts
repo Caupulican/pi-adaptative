@@ -12,6 +12,7 @@ import { resolveWorkbenchSettings } from "../src/core/settings/session-runtime-s
 import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
 import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
 import {
+	type AgentMessage,
 	type AgentTool,
 	captureExecutionContext,
 	convertToLlm,
@@ -47,7 +48,11 @@ import {
 	createExecutionPreview,
 	createWorkbenchToolPreview,
 } from "../src/modes/interactive/components/workbench-tool-preview.ts";
-import { InteractiveLayout, type InteractiveLayoutPort } from "../src/modes/interactive/interactive-layout.ts";
+import {
+	conversationMessagesForCopy,
+	InteractiveLayout,
+	type InteractiveLayoutPort,
+} from "../src/modes/interactive/interactive-layout.ts";
 import { buildWorkbenchSections, WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
 import { WorkspaceObservation } from "../src/modes/interactive/workbench-workspace.ts";
 import { workerTitle } from "../src/presentation/plain-text.ts";
@@ -311,6 +316,32 @@ function mouse(button: number, column: number, row: number, end = "M"): string {
 	return `\x1b[<${button};${column + 1};${row + 1}${end}`;
 }
 
+it("opens the transcript from the painted header with its remapped key, and puts Latest first while reading", () => {
+	const onOpenTranscript = vi.fn();
+	const { view, controller, conversation } = setup(undefined, {
+		onOpenTranscript,
+		keybindings: new KeybindingsManager({ "app.transcript.open": "f4" }),
+	});
+	conversation.addChild(new Text(Array.from({ length: 50 }, (_, n) => `message ${n}`).join("\n"), 0, 0));
+	view.setMouseMode(true);
+	const click = (column: number, row: number) => {
+		controller.handleInput(mouse(0, column, row));
+		controller.handleInput(mouse(0, column, row, "m"));
+	};
+	const link = textCell(view, "Transcript f4", 140);
+	expect(view.headerAction(link.column)).toBe("transcript");
+	click(link.column, link.row);
+	expect(onOpenTranscript).toHaveBeenCalledTimes(1);
+	view.conversation.scroll(-3);
+	const recovery = textCell(view, interfaceText().panes.latest, 24);
+	expect(view.headerAction(recovery.column)).toBe("latest");
+	expect(view.render(24).map(stripVTControlCharacters).join("\n")).not.toContain("Transcript");
+	click(recovery.column, recovery.row);
+	expect(view.conversation.following).toBe(true);
+	view.render(24);
+	expect(view.headerAction(recovery.column)).toBeUndefined();
+});
+
 it("resizes and hides the sidebar with the keyboard when the terminal owns the mouse", () => {
 	const { view, controller, saved } = setup();
 	view.setMouseMode(false);
@@ -427,6 +458,7 @@ it("shows older tool errors separately from current failures", () => {
 
 it("shows the Conversation/Execution column divider at a draggable cell", () => {
 	const { view } = setup();
+	view.setExecution(new Text("Log", 0, 0));
 	view.toggleLayout();
 	const rows = view.render(140).map(stripVTControlCharacters);
 	const column = view.columnSplitStart + 1;
@@ -509,6 +541,7 @@ it("continues the secondary inspector title into its side of the columns seam", 
 
 it("terminates both side-by-side dividers above the dock", () => {
 	const { view } = setup();
+	view.setExecution(new Text("Log", 0, 0));
 	view.toggleLayout();
 	const rows = view.render(224).map(stripVTControlCharacters);
 	const dock = view.conversationTop + view.conversationHeight;
@@ -524,6 +557,7 @@ it("terminates both side-by-side dividers above the dock", () => {
 
 it("samples the graph only when it can fit inside the actual conversation column", () => {
 	const { view } = setup();
+	view.setExecution(new Text("Log", 0, 0));
 	const visibility: boolean[] = [];
 	view.setDecisionGraph((visible) => {
 		visibility.push(visible);
@@ -819,6 +853,67 @@ it.each(["wheel", "page"])("blocks Execution row clicks until a %s scroll is pai
 	expect(toggle).toHaveBeenCalledTimes(1);
 });
 
+it("copies only the selected conversation, including team speakers, through a remapped key", async () => {
+	const copy = vi.fn(async (_text: string) => {});
+	const notice = vi.fn();
+	const root = { role: "user", content: "root branch", timestamp: 0 };
+	const streaming = { role: "assistant", content: [{ type: "text", text: "root streaming" }], timestamp: 1 };
+	const getBranch = vi.fn(() => [
+		{ type: "message", message: root },
+		{ type: "message", message: streaming },
+	]);
+	const getStreamingMessage = vi.fn(() => streaming);
+	let target: AgentMessage[] | undefined = [{ role: "user", content: "bot chat", timestamp: 2 }];
+	const port = {
+		getSession: () => ({ peekPathAliasTable: () => ({ entries: [] }) }),
+		getSessionManager: () => ({ getBranch }),
+		getStreamingMessage,
+		getTargetMessagesForCopy: () => target,
+	} as unknown as InteractiveLayoutPort;
+	const { controller, view } = setup(undefined, {
+		keybindings: new KeybindingsManager({ "app.conversation.copy": "alt+y" }),
+		messages: () => conversationMessagesForCopy(port),
+		copy,
+		notice,
+	});
+	view.render(100);
+	expect(controller.handleInput("\x1by")).toEqual({ consume: true });
+	expect(copy).toHaveBeenCalledExactlyOnceWith(`${interfaceText().dialogs.question.you}\nbot chat`);
+	target = [];
+	await controller.copy(true);
+	expect(copy).toHaveBeenCalledTimes(1);
+	expect(notice).toHaveBeenCalledWith(interfaceText().panes.executionPane.copyNoConversation);
+	const team = {
+		role: "custom",
+		customType: "team-message",
+		content: "team chat",
+		display: true,
+		details: { from: { kind: "bot", agentId: "reviewer" }, to: ["writer"] },
+		timestamp: 3,
+	} as const;
+	target = [
+		team,
+		{ ...team, content: "hidden", display: false },
+		{ ...team, customType: "internal", content: "private" },
+		{
+			role: "toolResult",
+			toolCallId: "tool",
+			toolName: "shell",
+			content: [{ type: "text", text: "shell output" }],
+			isError: false,
+			timestamp: 4,
+		},
+	];
+	await controller.copy(true);
+	expect(copy).toHaveBeenLastCalledWith("reviewer → @writer\nteam chat");
+	expect(getBranch).not.toHaveBeenCalled();
+	expect(getStreamingMessage).not.toHaveBeenCalled();
+	target = undefined;
+	await controller.copy(true);
+	const words = interfaceText().dialogs.question;
+	expect(copy).toHaveBeenLastCalledWith(`${words.you}\nroot branch\n\n${words.assistant}\nroot streaming`);
+});
+
 it.each(["success", "failure"])("ignores a superseded clipboard %s notice", async (outcome) => {
 	const older = Promise.withResolvers<void>();
 	const copy = vi.fn().mockReturnValueOnce(older.promise).mockResolvedValueOnce(undefined);
@@ -996,6 +1091,13 @@ it("tracks live running execute rows in-place and clears stale running rows on c
 			content: [{ type: "text", text: "final output" }],
 			details: {
 				kind: "codemode_execute",
+				piToolInvocation: {
+					version: 1,
+					requestId: "exec-live",
+					execution: "completed",
+					operationStatus: "success",
+					postprocessingFailures: [],
+				},
 				codeMode: {
 					tools: ["read", "edit"],
 					calls: 2,
@@ -1053,6 +1155,145 @@ it("skips workspace observation for read-only execute batches and observes mutat
 	expect(snapshot).toHaveBeenCalledTimes(2);
 	expect(patch).toHaveBeenCalledTimes(1);
 	expect(renderExecutionText(view)).toContain("a.ts");
+});
+
+it("holds the same open output across a new receipt, older eviction and completion until paging back to the tail", () => {
+	const { view, controller } = setup(() => 26, { previewLimit: () => 3 });
+	view.resizeUpper(6);
+	const receipt = (name: string, state: "running" | "done" = "running", count = 10) =>
+		createExecutionPreview({ name, state, body: Array.from({ length: count }, (_, i) => `${name}-line-${i}`) });
+	const firstRow = () => view.render(140).map(stripVTControlCharacters)[view.upperTop + 1];
+	controller.trackRunning("first", receipt("first"));
+	controller.trackRunning("second", receipt("second"));
+	controller.trackRunning("reading", receipt("reading"));
+	expect(renderExecutionText(view)).toContain("reading-line-9");
+	view.pageExecution(-1);
+	const anchored = firstRow();
+	expect(anchored).toContain("reading-line-2");
+
+	// The open entry is no longer newest. Its own start moves up when "first" expires.
+	controller.trackRunning("next", receipt("next"));
+	expect(firstRow()).toBe(anchored);
+	expect(renderExecutionText(view)).toContain(interfaceText().panes.newRows);
+	controller.trackRunning("reading", receipt("reading", "running", 11));
+	expect(firstRow()).toBe(anchored);
+	for (const name of ["reading", "next"]) {
+		controller.record(receipt(name, "done"), { toolCallId: name, isError: false, details: undefined });
+		expect(firstRow()).toBe(anchored);
+	}
+	controller.complete();
+	expect(firstRow()).toBe(anchored);
+	for (let i = 0; i < 8 && view.executionPinned; i++) {
+		view.pageExecution(1);
+		view.render(140);
+	}
+	expect(view.executionPinned).toBe(false);
+	expect(renderExecutionText(view)).toContain("next-line-9");
+	expect(renderExecutionText(view)).toContain("! 2 unclassified");
+	controller.trackRunning("last", receipt("last"));
+	expect(renderExecutionText(view)).toContain("last-line-9");
+});
+
+it("releases an Execution reading position only when a new turn produces evidence or the session resets", () => {
+	const { view, controller } = setup();
+	view.resizeUpper(6);
+	const record = (name: string) =>
+		controller.record(
+			createExecutionPreview({ name, state: "done", body: Array.from({ length: 10 }, (_, i) => `${name}-${i}`) }),
+			{ toolCallId: name, isError: false, details: undefined },
+		);
+	controller.beginCycle(undefined, 1);
+	record("old");
+	view.render(140);
+	view.pageExecution(-1);
+	controller.beginCycle(undefined, 1);
+	expect(renderExecutionText(view)).not.toContain("old-9");
+	expect(view.executionPinned).toBe(true);
+	controller.beginCycle(undefined, 2);
+	record("current");
+	expect(renderExecutionText(view)).toContain("current-9");
+	expect(view.executionPinned).toBe(false);
+	view.pageExecution(-1);
+	controller.reset();
+	record("fresh");
+	expect(renderExecutionText(view)).toContain("fresh-9");
+	expect(view.executionPinned).toBe(false);
+});
+
+it.each([2, 3, 6])("keeps wrapped output reachable and its call bar clickable in a %i-row Execution pane", (height) => {
+	const { view, controller } = setup(() => 26);
+	view.resizeUpper(height);
+	const receipt = createExecutionPreview({
+		name: "long-call",
+		state: "running",
+		body: ["start-of-output", "wrapped words ".repeat(45), "tail-of-output"],
+	});
+	controller.trackRunning("long-call", receipt);
+	const rows = view.render(62).map(stripVTControlCharacters);
+	expect(rows).toHaveLength(26);
+	expect(view.upperHeight).toBe(height);
+	const content = rows.slice(view.upperTop + 1, view.upperTop + height);
+	expect(content.join("\n")).toContain("tail-of-output");
+	if (height > 2) {
+		expect(content[0]).toContain("long-call");
+		expect(view.executionRowAt(3, view.upperTop + 1)).toBe(0);
+	}
+	const tail = view.executionRowAt(
+		3,
+		rows.findIndex((row) => row.includes("tail-of-output")),
+	);
+	expect(tail).toBe(receipt.rowRoles().length - 2);
+	expect(controller.toggleExecutionRow(tail!)).toBe(false);
+	for (let page = 0; page < 24; page++) {
+		view.pageExecution(-1);
+		if (view.render(62).some((row) => row.includes("start-of-output"))) break;
+	}
+	expect(view.frameLines.join("\n")).toContain("start-of-output");
+	for (let page = 0; page < 24 && view.executionPinned; page++) view.pageExecution(1);
+	if (height > 2) {
+		const cell = textCell(view, "long-call", 62);
+		controller.handleInput(mouse(0, cell.column, cell.row));
+		controller.handleInput(mouse(0, cell.column, cell.row, "m"));
+		expect(view.render(62).join("\n")).not.toContain("tail-of-output");
+	}
+});
+
+it("keeps the show-all target and the full output under the pinned call bar", () => {
+	const { view, controller } = setup();
+	view.resizeUpper(5);
+	const receipt = createExecutionPreview({
+		name: "long-log",
+		state: "running",
+		body: Array.from({ length: 18 }, (_, i) => `log-line-${i}`),
+	});
+	controller.trackRunning("long-log", receipt);
+	const preview = renderExecutionText(view);
+	expect(preview).toContain("long-log");
+	expect(preview).not.toContain("log-line-17");
+	const more = view.executionRowAt(3, view.upperTop + view.upperHeight - 2);
+	expect(more).toBe(receipt.rowRoles().indexOf("more"));
+	expect(controller.toggleExecutionRow(more!)).toBe(true);
+	const expanded = renderExecutionText(view);
+	expect(expanded).toContain("long-log");
+	expect(expanded).toContain("log-line-17");
+});
+
+it("retains scroll boundary feedback through per-frame hide and drops it on movement", () => {
+	const pane = new WorkbenchPane();
+	const render = () => {
+		pane.hide();
+		const rows = pane.render("Execution", "accounting too long to fit", ["one", "two", "three"], 0, 0, 26, 3, true);
+		return stripVTControlCharacters(rows[0]!);
+	};
+	render();
+	pane.scrollBy(1);
+	expect(render()).toContain(interfaceText().panes.boundaryEnd);
+	pane.scrollBy(-1);
+	expect(render()).not.toContain(interfaceText().panes.boundaryEnd);
+	pane.scrollBy(-1);
+	expect(render()).toContain(interfaceText().panes.boundaryTop);
+	pane.scrollBy(1);
+	expect(render()).not.toContain(interfaceText().panes.boundaryTop);
 });
 
 it("preserves collapsed/expanded state and pinned scroll position across running progress and completion", () => {

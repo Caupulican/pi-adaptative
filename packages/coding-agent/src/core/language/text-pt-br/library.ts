@@ -10,10 +10,16 @@ export const LIBRARY = {
 	noSettingsAvailable: "Nenhuma configuração disponível",
 	noMatchingSettings: "Nenhuma configuração encontrada",
 	noMatchingCommands: "Nenhum comando encontrado",
-	settingsHint: (searchable: boolean) =>
-		searchable
-			? "Digite para buscar · Enter/Espaço para alterar · Esc para cancelar"
-			: "Enter/Espaço para alterar · Esc para cancelar",
+	settingsHint: (searchable: boolean, confirm = "Enter", cancel = "Esc", allowSpace = true) => {
+		const change = [confirm, allowSpace && "Espaço"].filter(Boolean).join("/");
+		return [
+			searchable && "Digite para buscar",
+			change && `${change} para alterar`,
+			cancel && `${cancel} para cancelar`,
+		]
+			.filter(Boolean)
+			.join(" · ");
+	},
 	loading: "Carregando...",
 	scrollBorder: (direction: "↑" | "↓", hiddenLines: number) => `─── ${direction} mais ${hiddenLines} `,
 	alert: {

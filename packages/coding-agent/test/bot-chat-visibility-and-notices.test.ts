@@ -1615,6 +1615,7 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 		store.upsertBot({ agentId: "bot-b" });
 		const ackSpy = vi.spyOn(store, "acknowledgeBotInbox");
 		const errors: string[] = [];
+		let displayed: AgentMessage[] = [{ role: "user", content: "bot chat", timestamp: 1 }];
 		let resolveRoot!: () => void;
 		let rejectNextRoot = false;
 		const changedTargets: string[] = [];
@@ -1636,7 +1637,7 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 					getPersistentTeam: (id: string) => store.getTeam(id),
 					readBotChatMessages: (agentId: string) => {
 						if (agentId === "bot-b") throw new Error("bot-b read failed");
-						return [];
+						return displayed;
 					},
 					readTeamChatMessages: () => [],
 					subscribeBotTeamUpdates: () => () => {},
@@ -1662,12 +1663,19 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 
 		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
 		expect(ackSpy).toHaveBeenCalledTimes(1);
+		expect(controller.getTargetMessagesForCopy()).toEqual(displayed);
+		displayed = [{ role: "user", content: "edited", timestamp: 1 }];
+		expect(() => controller.getTargetMessagesForCopy()).toThrow();
+		await controller.refreshActiveChatView();
+		expect(controller.getTargetMessagesForCopy()).toEqual(displayed);
 		const pendingRootSwitch = controller.switchTarget({ kind: "root" });
+		expect(() => controller.getTargetMessagesForCopy()).toThrow();
 		controller.dispose();
 		resolveRoot();
 		await pendingRootSwitch;
 		// Only initial bot switch and dispose reset fired; superseded root switch callback was suppressed.
 		expect(changedTargets).toEqual(["bot", "root"]);
+		expect(controller.getTargetMessagesForCopy()).toBeUndefined();
 
 		// Overlapping failure: commit bot-a, start pending root switch, then fail switching to bot-b -> restores bot-a and skips ack!
 		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
@@ -1676,6 +1684,7 @@ describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController",
 		await expect(controller.switchTarget({ kind: "bot", agentId: "bot-b" })).rejects.toThrow("bot-b read failed");
 		expect(ackSpy).not.toHaveBeenCalled();
 		expect(controller.getActiveTarget()).toEqual({ kind: "bot", agentId: "bot-a" });
+		expect(controller.getTargetMessagesForCopy()).toEqual(displayed);
 		resolveRoot();
 		await overlappedRoot;
 

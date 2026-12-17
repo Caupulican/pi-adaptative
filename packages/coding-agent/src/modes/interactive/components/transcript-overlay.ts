@@ -1,11 +1,7 @@
 import type { Component, OverlayHandle, OverlayOptions } from "@caupulican/pi-tui";
-import type { KeybindingsManager } from "../../../core/keybindings.ts";
-import { TranscriptPager } from "./transcript-pager.ts";
+import { TranscriptPager, type TranscriptPagerOptions } from "./transcript-pager.ts";
 
-export interface TranscriptOverlayOptions {
-	source: Component;
-	viewportRows: () => number;
-	keybindings: KeybindingsManager;
+export interface TranscriptOverlayOptions extends Omit<TranscriptPagerOptions, "onClose"> {
 	getToolsExpanded: () => boolean;
 	setToolsExpanded: (expanded: boolean) => void;
 	getActionsExpanded: () => boolean;
@@ -19,18 +15,22 @@ export function openTranscriptOverlay(options: TranscriptOverlayOptions): Overla
 	const previousActionsExpanded = options.getActionsExpanded();
 	let handle: OverlayHandle | undefined;
 	let restored = false;
-	const restoreProjectionState = () => {
-		if (restored) return;
-		restored = true;
-		options.setActionsExpanded(previousActionsExpanded);
-		options.setToolsExpanded(previousToolsExpanded);
-	};
 	const pager = new TranscriptPager({
 		source: options.source,
 		viewportRows: options.viewportRows,
 		keybindings: options.keybindings,
+		copy: options.copy,
+		requestRender: options.requestRender,
+		history: options.history,
 		onClose: () => handle?.hide(),
 	});
+	const restoreProjectionState = () => {
+		if (restored) return;
+		restored = true;
+		pager.dispose();
+		options.setActionsExpanded(previousActionsExpanded);
+		options.setToolsExpanded(previousToolsExpanded);
+	};
 
 	try {
 		options.setToolsExpanded(true);

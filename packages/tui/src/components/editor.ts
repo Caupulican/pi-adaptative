@@ -967,10 +967,7 @@ export class Editor implements Component, Focusable {
 				return;
 			}
 
-			if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
-				this.autocompleteList.handleInput(data);
-				return;
-			}
+			if (this.autocompleteList.handleNavigation(data, kb)) return;
 
 			if (kb.matches(data, "tui.input.tab")) {
 				if (this.applySelectedAutocomplete()) {

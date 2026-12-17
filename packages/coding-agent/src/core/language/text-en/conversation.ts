@@ -71,9 +71,9 @@ export const CONVERSATION = {
 	bashCancelledState: "Cancelled",
 	bashExitState: (code: number | undefined) => (code === undefined ? "exit unknown" : `exit ${code}`),
 
-	/** The line that counts the actions a tool performed, and what failed among them. */
-	actionStatus: (pending: number, total: number) =>
-		`${pending > 0 ? "Performing" : "Performed"} ${total} ${total === 1 ? "action" : "actions"}`,
+	/** Only confirmed operations can be described as performed. */
+	actionStatus: (pending: number, total: number, confirmed: boolean) =>
+		`${confirmed ? "Performed " : ""}${total} ${total === 1 ? "action" : "actions"}${pending ? ` · ${pending} pending` : ""}`,
 	actionFailure: (failed: number) => ` · ${failed} failed`,
 	viewTranscript: "to view transcript",
 
@@ -82,6 +82,15 @@ export const CONVERSATION = {
 	errorCount: (lines: number) => `error · ${lines} ${lines === 1 ? "line" : "lines"}`,
 	outputLabel: (lines: number) => `output · ${lines} ${lines === 1 ? "line" : "lines"}`,
 	errorLabel: "error",
+	partialPreview: "partial",
+	untrustedOutput: "untrusted output",
+	nestedOutcomes: {
+		error: (count: number) => `${count} ${count === 1 ? "error" : "errors"}`,
+		refused: (count: number) => `${count} refused`,
+		limit: (count: number) => `${count} ${count === 1 ? "limit" : "limits"} hit`,
+		cancelled: (count: number) => `${count} cancelled`,
+		unsettledAfterAbort: (count: number) => `${count} unsettled`,
+	},
 	diffLabel: (added: number, removed: number) => `diff${added || removed ? `  +${added} −${removed}` : ""}`,
 	diffSummary: (added: number, removed: number) => `+${added} −${removed}`,
 	moreLines: (hidden: number) => `${hidden} more ${hidden === 1 ? "line" : "lines"} · click to show all`,
@@ -147,20 +156,24 @@ export const CONVERSATION = {
 		"Verification remains unresolved: this run's own check is still failing. Rerun it, or /verify to see and dismiss it.",
 	abortedAfterRetries: (attempts: number) => `Aborted after ${attempts} retry attempt${attempts > 1 ? "s" : ""}`,
 	operationAborted: "Operation aborted",
+	replyInterrupted: "An error interrupted the reply",
 	noResponseReceived: "(No response received from model)",
 
-	/**
-	 * The frame around a tool failure's own fields: the code it carries and the sentence the model also reads follow it
-	 * untouched, so only this frame is a word the owner reads.
-	 */
-	notRun: (code: string, diagnostic: string | undefined, next: string | undefined) =>
-		`Not run: ${code}${diagnostic ? ` (${diagnostic})` : ""}.${next ? ` ${next}` : ""}`,
+	/** The recorded operation outcome beside the tool's own diagnostic and recovery guidance. */
+	toolFailureOutcome: {
+		not_started: "Not run",
+		running: "In progress",
+		error: "Failed",
+		success: "Operation succeeded, error reported",
+		unknown: "Outcome unknown",
+		unclassified: "Execution unconfirmed",
+	},
 
 	/** The transcript overlay's header and footer. */
 	transcriptTitle: "Transcript",
 	liveTail: "live tail",
-	pagerFooter: (scroll: string, page: string, jump: string, close: string) =>
-		` ${scroll} scroll  ·  ${page} page  ·  ${jump} jump  ·  ${close} close`,
+	pagerFooter: { close: "close", latest: "latest", scroll: "scroll", page: "page", top: "top" },
+	pagerCopyFailed: "Could not copy selection",
 
 	/** The context gauge's word for the phase it is in; a phase with no word shows the bar alone. */
 	/** How many times the context has been compacted in this session. */

@@ -1,19 +1,21 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
-import { type Component, visibleWidth, wrapTextWithAnsi } from "@caupulican/pi-tui";
+import type { TextContent } from "@caupulican/pi-ai";
+import { type Component, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@caupulican/pi-tui";
 import { isReadOnlyCodeModeReport } from "../../../core/codemode/receipt.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { shortModelName } from "../../../core/route-text.ts";
+import { toolTextForPreview } from "../../../core/security/untrusted-boundary.ts";
 import type { SemanticEvaluationRecord } from "../../../core/system-one/semantic-evaluation-ledger.ts";
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
-import { isRecordObject } from "../../../core/util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isRecordObject } from "../../../core/util/value-guards.ts";
 import { isRelativeLabel } from "../../../kernel/utils/paths.ts";
 import { sanitizeBinaryOutput } from "../../../kernel/utils/shell-output.ts";
 import { renderDiff } from "../../../presentation/diff.ts";
 import { getLanguageFromPath, highlightCode, theme } from "../../../presentation/theme-model.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { SYSTEM_ONE_TONE } from "./decision-graph-render.ts";
-import { harnessRecordText, toolFailureText } from "./tool-failure-text.ts";
+import { harnessRecordText, toolFailureText, toolReceiptOutcome } from "./tool-failure-text.ts";
 import { metaRow, toneRow } from "./workbench-pane.ts";
 
 /** Who produced a piece of evidence, captured when the preview is created, never re-derived later. */
@@ -36,11 +38,23 @@ export function attributionText(by: PreviewAttribution): string | undefined {
 }
 
 /** The state of an entry's call: its bar's tone and mark. */
-export type EntryState = "done" | "failed" | "running";
+export type EntryState = "done" | "warning" | "failed" | "running" | "unconfirmed";
 
 /** The call's bar tone by state; the output's box has its own distinct surface (`OUTPUT_BACKGROUND`). */
-const BAR_BACKGROUND = { done: "toolSuccessBg", failed: "toolErrorBg", running: "toolPendingBg" } as const;
-const BAR_MARK = { done: ["✓", "success"], failed: ["✗", "error"], running: ["●", "accent"] } as const;
+const BAR_BACKGROUND = {
+	done: "toolSuccessBg",
+	unconfirmed: "toolPendingBg",
+	warning: "toolPendingBg",
+	failed: "toolErrorBg",
+	running: "toolPendingBg",
+} as const;
+const BAR_MARK = {
+	done: ["✓", "success"],
+	unconfirmed: ["·", "muted"],
+	warning: ["!", "warning"],
+	failed: ["✗", "error"],
+	running: ["●", "accent"],
+} as const;
 
 /** What an Execution entry says: the call (a bar) and, apart from it, what came out (a gutter block). */
 export interface ExecutionEntry {
@@ -122,7 +136,7 @@ export function renderExecutionEntry(
 			rows.push(`${number}${part}`);
 		});
 	});
-	const label = entry.outputLabel ? ` ${entry.outputLabel} ` : "";
+	const label = entry.outputLabel ? ` ${truncateToWidth(entry.outputLabel, inner - 3, "…")} ` : "";
 	const top = `${edge("╭─")}${label ? theme.fg("muted", label) : ""}${edge(`${"─".repeat(Math.max(0, inner - 1 - visibleWidth(label)))}╮`)}`;
 	const bottom = edge(`╰${"─".repeat(inner)}╯`);
 	const boxed = (row: string) => ` ${edge("│")}${toneRow(OUTPUT_BACKGROUND, ` ${row}`, inner)}${edge("│")}`;
@@ -299,6 +313,50 @@ function codePreviewLine(parameters: Record<string, unknown>): string {
 	return "";
 }
 
+/** Only the host's receipt can describe nested outcomes. Live calls may still be in flight. */
+export function codeModeOutcomeWarning(details: unknown): string | undefined {
+	if (!isPlainRecord(details) || details.kind !== "codemode_execute" || !isPlainRecord(details.codeMode)) return;
+	const { calls, outcomes, unsettledAfterAbort } = details.codeMode;
+	if (!isNonNegativeSafeInteger(calls) || !isPlainRecord(outcomes) || !isNonNegativeSafeInteger(outcomes.ok)) return;
+	const labels = interfaceText().conversation.nestedOutcomes;
+	const parts: string[] = [];
+	let remaining = calls - outcomes.ok;
+	for (const key of ["error", "refused", "limit", "cancelled", "unsettledAfterAbort"] as const) {
+		const count = key === "unsettledAfterAbort" ? unsettledAfterAbort : outcomes[key];
+		if (count === undefined) continue;
+		if (!isNonNegativeSafeInteger(count) || count > remaining) return;
+		if (count > 0) parts.push(labels[key](count));
+		remaining -= count;
+	}
+	return parts.length ? parts.join(" · ") : undefined;
+}
+
+/** The activity lane and final call bar share the evidence for an operation's outcome. */
+export function workbenchToolResult(
+	name: string,
+	isError: boolean,
+	details: unknown,
+): { state: EntryState; warning?: string } {
+	const outcome = toolReceiptOutcome(details);
+	if (outcome === "running") return { state: "running" };
+	const negative =
+		isRecordObject(details) &&
+		(details.applied === false ||
+			details.kind === "error" ||
+			(details.kind === "review" && details.reviewed === false));
+	const warning = name === "execute" ? codeModeOutcomeWarning(details) : undefined;
+	const status =
+		outcome === "not_started" || outcome === "unknown"
+			? interfaceText().conversation.toolFailureOutcome[outcome]
+			: undefined;
+	const alert = status ? (warning ? `${status} · ${warning}` : status) : warning;
+	if (isError || negative || outcome === "error") return { state: "failed", warning: alert };
+	if (alert) return { state: "warning", warning: alert };
+	return {
+		state: outcome === "success" && !(isRecordObject(details) && details.started === false) ? "done" : "unconfirmed",
+	};
+}
+
 function codeModeSubject(details: Record<string, unknown>, parameters: Record<string, unknown>): string {
 	const codeMode = isRecordObject(details.codeMode) ? details.codeMode : undefined;
 	const byTool = codeMode && isRecordObject(codeMode.byTool) ? codeMode.byTool : undefined;
@@ -362,32 +420,43 @@ function collectTextBody(
 ): string {
 	let body = "";
 	for (const block of content) {
-		if (body.length >= MAX_PREVIEW_BYTES) break;
-		if (block.type === "text" && block.text) {
-			const mapped = mapText?.(block.text);
-			body += `${mapped ?? block.text.slice(0, MAX_PREVIEW_BYTES - body.length)}\n`;
+		if (body.length > MAX_PREVIEW_BYTES) break;
+		if (block.type === "text" && typeof block.text === "string" && block.text) {
+			if (body) body += "\n";
+			const preview = toolTextForPreview(block as TextContent);
+			// Keep the trust boundary visible. Never interpret the contents of a fence as a harness record.
+			const fenced = preview !== block.text;
+			if (fenced) body += `[${interfaceText().conversation.untrustedOutput}] `;
+			const displayed = fenced ? preview : (mapText?.(preview) ?? preview);
+			// Keep one overflow character so a clipped single line still points to the transcript.
+			body += displayed.slice(0, Math.max(0, MAX_PREVIEW_BYTES + 1 - body.length));
 		}
 	}
 	return body;
 }
 
-function boundPreviewBody(body: string): {
+function boundPreviewBody(
+	body: string,
+	additionsOnly: boolean,
+): {
 	readonly bounded: string;
 	readonly sourceLines: readonly string[];
 	readonly lineCount: number;
 	readonly truncated: boolean;
 } {
-	const bounded = sanitizeBinaryOutput(stripAnsi(body.slice(0, MAX_PREVIEW_BYTES)))
-		.replace(/\r/g, "")
-		.split("\n", MAX_PREVIEW_LINES)
-		.join("\n");
-	const trimmedEnd = bounded.trim() ? bounded.trimEnd() : "";
+	const cleaned = sanitizeBinaryOutput(stripAnsi(body.slice(0, MAX_PREVIEW_BYTES))).replace(/\r/g, "");
+	const lines = cleaned.split("\n", MAX_PREVIEW_LINES);
+	const preview = lines.join("\n");
+	const truncated = body.length > MAX_PREVIEW_BYTES || cleaned.length > preview.length + 1;
+	if (additionsOnly && cleaned === preview && lines.at(-1) === "") lines.pop();
+	const bounded = additionsOnly ? lines.map((line, index) => `+${index + 1} ${line}`).join("\n") : preview;
+	const trimmedEnd = bounded.trimEnd();
 	const sourceLines = trimmedEnd ? trimmedEnd.split("\n") : [];
 	return {
 		bounded,
 		sourceLines,
 		lineCount: sourceLines.length,
-		truncated: body.length > bounded.length + 1,
+		truncated,
 	};
 }
 
@@ -402,33 +471,34 @@ export function createWorkbenchToolPreview(
 	const running = phase === "running";
 	const text = interfaceText().conversation;
 	const parameters = isRecordObject(args) ? args : {};
-	const failed = !running && Boolean(result.isError);
-	if (!isPreviewTool(name, parameters) && !failed) return undefined;
 	const rawDetails = result.details;
 	const details = isRecordObject(rawDetails) ? rawDetails : {};
+	const { state, warning } = running
+		? { state: "running" as const, warning: name === "execute" ? codeModeOutcomeWarning(details) : undefined }
+		: workbenchToolResult(name, Boolean(result.isError), details);
+	// The background task owns completion. Its handoff replaces the live row with the background count.
+	if (!running && state === "running") return undefined;
+	const failed = state === "failed";
+	if (!isPreviewTool(name, parameters) && !failed) return undefined;
 	const path = typeof parameters.path === "string" ? parameters.path : "";
 	const command = extractCommandLine(parameters);
 	let body = "";
-	let diff = false;
+	let diff: "reported" | "added" | undefined;
 	if (running) {
 		const content = result.content;
 		if (content?.length) body = collectTextBody(content);
-	} else if (!failed && ["edit", "write"].includes(name) && typeof details.diff === "string") {
+	} else if (state === "done" && ["edit", "write"].includes(name) && typeof details.diff === "string") {
 		body = details.diff;
-		diff = true;
-	} else if (!failed && name === "write" && typeof parameters.content === "string") {
-		body = parameters.content
-			.slice(0, MAX_PREVIEW_BYTES)
-			.split("\n", MAX_PREVIEW_LINES)
-			.map((line, index) => `+${index + 1} ${line}`)
-			.join("\n");
-		diff = true;
+		diff = "reported";
+	} else if (state === "done" && name === "write" && typeof parameters.content === "string") {
+		body = parameters.content;
+		diff = "added";
 	} else {
 		// A bounced call reads as the owner's sentence, never the JSON record written for the model.
 		const bounced = failed ? toolFailureText(rawDetails) : undefined;
-		body = bounced ? `${bounced}\n` : collectTextBody(result.content, failed ? harnessRecordText : undefined);
+		body = bounced ?? collectTextBody(result.content, failed ? harnessRecordText : undefined);
 	}
-	const { bounded, sourceLines, lineCount, truncated } = boundPreviewBody(body);
+	const { bounded, sourceLines, lineCount, truncated } = boundPreviewBody(body, diff === "added");
 	let added = 0;
 	let removed = 0;
 	if (diff) {
@@ -457,26 +527,18 @@ export function createWorkbenchToolPreview(
 			? text.diffSummary(added, removed)
 			: text.lineCount(lineCount);
 	const outputLabel = failed ? text.errorLabel : diff ? text.diffLabel(added, removed) : text.outputLabel(lineCount);
+	const partial = truncated ? `${text.partialPreview} · ` : "";
 	return createExecutionPreview(
 		{
-			state: running ? "running" : failed ? "failed" : "done",
+			state,
 			name,
-			...(subject ? { subject } : {}),
+			subject: warning ? [warning, subject].filter(Boolean).join(" · ") : subject,
 			...(attribution ? { by: attribution } : {}),
-			...(styled.length ? { outputLabel, body: styled, numbered: !diff, summary } : {}),
+			...(styled.length
+				? { outputLabel: partial + outputLabel, body: styled, numbered: !diff, summary: partial + summary }
+				: {}),
 		},
 		entryId,
-	);
-}
-
-/** Whether tool details represent a background-handoff stub still running asynchronously. */
-export function isRunningBackgroundHandoff(details: unknown): boolean {
-	return (
-		isRecordObject(details) &&
-		details.status === "running" &&
-		typeof details.taskId === "string" &&
-		isRecordObject(details.piToolInvocation) &&
-		details.piToolInvocation.execution === "running"
 	);
 }
 

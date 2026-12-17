@@ -1,12 +1,13 @@
 import {
-	Box,
 	Container,
 	collectTerminalRows,
 	componentTerminalRows,
+	isImageLine,
 	joinTerminalRows,
 	Markdown,
 	type MarkdownTheme,
 	type TerminalRows,
+	visibleWidth,
 } from "@caupulican/pi-tui";
 import { getMarkdownTheme, theme } from "../../../presentation/theme-model.ts";
 import { applyMarkdownTransform, type MarkdownTransformFn, type MarkdownTransformSlot } from "./markdown-transform.ts";
@@ -16,7 +17,6 @@ import { markPromptZone } from "./prompt-zone-rows.ts";
  * Component that renders a user message
  */
 export class UserMessageComponent extends Container {
-	private contentBox: Box;
 	private transformMarkdown?: MarkdownTransformFn;
 	private markdownSlot: MarkdownTransformSlot;
 	private revision = 0;
@@ -28,7 +28,6 @@ export class UserMessageComponent extends Container {
 	) {
 		super();
 		this.transformMarkdown = transformMarkdown;
-		this.contentBox = new Box(1, 1, (content: string) => theme.bg("userMessageBg", content));
 		const markdown = new Markdown(
 			text,
 			0,
@@ -40,8 +39,7 @@ export class UserMessageComponent extends Container {
 			{ preserveOrderedListMarkers: true },
 		);
 		this.markdownSlot = { component: markdown, rawText: text, messageType: "user" };
-		this.contentBox.addChild(markdown);
-		this.addChild(this.contentBox);
+		this.addChild(markdown);
 	}
 
 	get renderRevision(): number {
@@ -61,6 +59,18 @@ export class UserMessageComponent extends Container {
 		if (this.transformMarkdown) {
 			applyMarkdownTransform(this.markdownSlot, this.transformMarkdown, false, width);
 		}
-		return markPromptZone(joinTerminalRows(this.children.map((child) => componentTerminalRows(child, width))));
+		// The host separates turns. Use the same inset as a reply, without spending two rows on padding.
+		const inset = width >= 3;
+		const inner = inset ? width - 2 : width;
+		const rows = joinTerminalRows(this.children.map((child) => componentTerminalRows(child, inner)));
+		const mark = inset ? theme.fg("accent", visibleWidth("▎") === 1 ? "▎" : ">") : "";
+		return markPromptZone({
+			length: rows.length,
+			at(index) {
+				const line = rows.at(index);
+				if (line === undefined || isImageLine(line)) return line;
+				return theme.bg("userMessageBg", inset ? `${index === 0 ? mark : " "}${line} ` : line);
+			},
+		});
 	}
 }

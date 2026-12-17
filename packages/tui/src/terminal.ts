@@ -89,6 +89,8 @@ export interface Terminal {
 	// Get terminal dimensions
 	get columns(): number;
 	get rows(): number;
+	/** Owns the entire visible screen. Inline terminals share their screen with the parent shell. */
+	readonly alternateScreen?: boolean;
 
 	// Whether Kitty keyboard protocol is active
 	get kittyProtocolActive(): boolean;
@@ -203,6 +205,10 @@ export class ProcessTerminal implements Terminal {
 	constructor(options: { workbench?: boolean; mouse?: boolean } = {}) {
 		if (options.workbench)
 			this.viewportMode = new TerminalViewportMode((data) => this.write(data), { mouse: options.mouse });
+	}
+
+	get alternateScreen(): boolean {
+		return this.viewportMode !== undefined;
 	}
 
 	setMouseSuspended(suspended: boolean): void {

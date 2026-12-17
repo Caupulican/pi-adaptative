@@ -320,6 +320,36 @@ describe("independent peer review", () => {
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining(`Consult uses ${ref} (persistent)`));
 	});
 
+	it("surfaces an interrupted attempt in peer status without counting it as a delivery report", async () => {
+		const { controller, settings, journal, captureContext, runCompletion } = reviewHarness();
+		const { scope } = await captureContext();
+		const receipt = {
+			key: "interrupted-review",
+			stage: "delivery" as const,
+			outcome: "pending" as const,
+			scope,
+			peer: peerRef,
+			summary: "",
+			findings: [],
+			limitations: [],
+		};
+		journal.record(receipt);
+		const showStatus = vi.fn();
+		const host = {
+			settingsManager: settings,
+			session: { model: lead, thinkingLevel: "low", getPeerReviewController: () => controller },
+			showStatus,
+		} as unknown as PeerCommandHost;
+		expect(controller.status().pendingReviewIds).toEqual([]);
+		await handlePeerCommand(host, "/peer status");
+		expect(showStatus.mock.calls[0]?.[0]).toContain("1 pending peer attempt has no saved report");
+		expect(showStatus.mock.calls[0]?.[0]).toContain(receipt.key);
+		journal.record({ ...receipt, attemptDisposition: "inspected", settled: true });
+		await handlePeerCommand(host, "/peer status");
+		expect(showStatus.mock.calls[1]?.[0]).not.toContain(receipt.key);
+		expect(runCompletion).not.toHaveBeenCalled();
+	});
+
 	it("keeps the reviewer across lead sessions without transferring the lead's journal or obligations", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-shared-reviewer-"));
 		try {

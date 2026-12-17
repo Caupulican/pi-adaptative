@@ -9,7 +9,7 @@
  */
 
 import type { Component, Container, Keybinding, MarkdownTheme, TUI } from "@caupulican/pi-tui";
-import { Markdown, Spacer, Text, visibleWidth } from "@caupulican/pi-tui";
+import { Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { getDebugLogPath } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import {
@@ -28,6 +28,7 @@ import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
+import { stripAnsi } from "../../utils/ansi.ts";
 import { getChangelogPath, parseChangelog } from "../../utils/changelog.ts";
 import { getProcessMemoryMb } from "../../utils/process-memory.ts";
 import { ArminComponent } from "./components/armin.ts";
@@ -35,7 +36,7 @@ import { DaxnutsComponent } from "./components/daxnuts.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
 import { selfCompactionGauge } from "./components/self-compaction-gauge.ts";
-import type { ShortcutSection } from "./components/shortcuts-window.ts";
+import type { ShortcutRow, ShortcutSection } from "./components/shortcuts-window.ts";
 
 export interface ReportRenderHost {
 	readonly chatContainer: Pick<Container, "addChild">;
@@ -346,99 +347,93 @@ export function handleChangelogCommand(host: ChangelogReportHost): void {
 }
 
 export function handleHotkeysCommand(host: HotkeysReportHost): void {
-	const keys = (...actions: Keybinding[]) =>
-		actions.map((action) => keyDisplayText(action, host.keybindings)).join(" / ");
 	const { window, bindings } = interfaceText().keys;
-	const rows = window.rows;
-	const sections: ShortcutSection[] = [
-		{
-			title: window.sections.navigation,
-			rows: [
-				{
-					keys: keys(
-						"tui.editor.cursorUp",
-						"tui.editor.cursorDown",
-						"tui.editor.cursorLeft",
-						"tui.editor.cursorRight",
-					),
-					action: rows.moveCursor,
-				},
-				{ keys: keys("tui.editor.cursorWordLeft", "tui.editor.cursorWordRight"), action: rows.moveByWord },
-				{ keys: keys("tui.editor.cursorLineStart"), action: rows.lineStart },
-				{ keys: keys("tui.editor.cursorLineEnd"), action: rows.lineEnd },
-				{ keys: keys("tui.editor.jumpForward"), action: rows.jumpForward },
-				{ keys: keys("tui.editor.jumpBackward"), action: rows.jumpBackward },
-				{ keys: keys("tui.editor.pageUp", "tui.editor.pageDown"), action: rows.scrollByPage },
-			],
-		},
-		{
-			title: window.sections.editing,
-			rows: [
-				{ keys: keys("tui.input.submit"), action: rows.send },
-				{
-					keys: keys("tui.input.newLine"),
-					action: rows.newLine(process.platform === "win32"),
-				},
-				{ keys: keys("tui.editor.deleteWordBackward"), action: rows.deleteWordBackwards },
-				{ keys: keys("tui.editor.deleteWordForward"), action: rows.deleteWordForwards },
-				{ keys: keys("tui.editor.deleteToLineStart"), action: rows.deleteToLineStart },
-				{ keys: keys("tui.editor.deleteToLineEnd"), action: rows.deleteToLineEnd },
-				{ keys: keys("tui.editor.yank"), action: rows.pasteDeleted },
-				{ keys: keys("tui.editor.yankPop"), action: rows.cyclePasted },
-				{ keys: keys("tui.editor.undo"), action: rows.undo },
-			],
-		},
-		{
-			title: window.sections.workbench,
-			rows: (
-				[
-					"app.mouse.toggle",
-					"app.graph.toggle",
-					"app.graph.narrow",
-					"app.graph.widen",
-					"app.graph.view",
-					"app.graph.follow",
-					"app.workbench.layout",
-					"app.execution.toggle",
-					"app.workbench.grow",
-					"app.workbench.shrink",
-					"app.inspector.toggle",
-					"app.execution.maximize",
-				] as const
-			).map((action) => ({ keys: keys(action), action: bindings[action] })),
-		},
-		{
-			title: window.sections.other,
-			rows: [
-				{ keys: keys("tui.input.tab"), action: rows.pathCompletion },
-				{ keys: keys("app.interrupt"), action: rows.cancelAutocomplete },
-				{ keys: keys("app.clear"), action: rows.clearEditor },
-				{ keys: keys("app.exit"), action: rows.exitWhenEmpty },
-				{ keys: keys("app.suspend"), action: rows.suspend },
-				{ keys: keys("app.thinking.cycle"), action: rows.cycleThinkingLevel },
-				{ keys: keys("app.model.cycleForward", "app.model.cycleBackward"), action: rows.cycleModels },
-				{ keys: keys("app.model.select"), action: rows.openModelSelector },
-				{ keys: keys("app.tools.expand"), action: rows.toggleToolOutput },
-				{ keys: keys("app.thinking.toggle"), action: rows.toggleThinking },
-				{ keys: keys("app.editor.external"), action: rows.externalEditor },
-				{ keys: keys("app.message.followUp"), action: rows.queueFollowUp },
-				{ keys: keys("app.message.dequeue"), action: rows.restoreQueued },
-				{ keys: keys("app.clipboard.pasteImage"), action: rows.pasteImage },
-				{ keys: "/", action: rows.slashCommands },
-				{ keys: "!", action: rows.runBash },
-				{ keys: "!!", action: rows.runBashExcluded },
-			],
-		},
-	];
+	const { sections: names, rows } = window;
+	const config = host.keybindings.getEffectiveConfig();
+	const actions = Object.keys(config) as Keybinding[];
+	const group = (prefix: string) => actions.filter((id) => id.startsWith(prefix));
+	const section = (title: string, ...items: (Keybinding | ShortcutRow)[]): ShortcutSection => ({
+		title,
+		rows: items
+			.map((item) =>
+				typeof item === "string" ? { keys: keyDisplayText(item, host.keybindings), action: bindings[item] } : item,
+			)
+			.filter((row) => row.keys),
+	});
+
+	// Put recovery and everyday commands on the first screen. Give context-specific keys their own section.
+	const sections = [
+		section(
+			names.reading,
+			"app.conversation.latest",
+			"app.conversation.pageUp",
+			"app.conversation.pageDown",
+			"app.transcript.open",
+			"app.history.load",
+			"app.execution.pageUp",
+			"app.execution.pageDown",
+			"app.mouse.toggle",
+		),
+		section(
+			names.messages,
+			"tui.input.submit",
+			"tui.input.newLine",
+			"app.interrupt",
+			"app.message.followUp",
+			{ keys: ">>", action: rows.followUpPrefix },
+			"app.message.dequeue",
+			"app.tools.background",
+			"app.chat.switch",
+			"app.message.copy",
+			"app.conversation.copy",
+			"app.clipboard.pasteImage",
+			"tui.input.tab",
+			{ keys: "/", action: rows.slashCommands },
+			{ keys: "@", action: rows.files },
+			{ keys: "!", action: rows.runBash },
+			{ keys: "!!", action: rows.runBashExcluded },
+		),
+		section(
+			names.workbench,
+			"app.execution.toggle",
+			"app.execution.maximize",
+			"app.inspector.toggle",
+			"app.workbench.layout",
+			"app.workbench.grow",
+			"app.workbench.shrink",
+			...group("app.graph."),
+			"app.tools.expand",
+			"app.thinking.toggle",
+			"app.agents.open",
+		),
+		section(names.transcript, ...group("app.transcript.").filter((id) => id !== "app.transcript.open")),
+		section(names.editing, "app.editor.external", ...group("tui.editor."), "tui.input.copy"),
+		section(
+			names.session,
+			"app.shortcuts.show",
+			"app.clear",
+			"app.exit",
+			"app.suspend",
+			"app.thinking.cycle",
+			...group("app.model."),
+			...group("app.session."),
+		),
+		section(names.selection, ...group("tui.select.")),
+		section(names.agents, "app.agents.switchChat", "app.agents.close"),
+		section(names.questions, ...group("app.question.")),
+		section(names.tree, ...group("app.tree.")),
+		section(names.models, ...group("app.models.")),
+		section(names.profiles, ...group("app.profiles.")),
+	].filter((entry) => entry.rows.length);
 
 	// Add extension-registered shortcuts
-	const shortcuts = host.extensionRunner.getShortcuts(host.keybindings.getEffectiveConfig());
+	const shortcuts = host.extensionRunner.getShortcuts(config);
 	if (shortcuts.size > 0) {
 		sections.push({
 			title: window.sections.extensions,
 			rows: [...shortcuts].map(([key, shortcut]) => ({
 				keys: formatKeyText(key, { capitalize: true }),
-				action: shortcut.description ?? shortcut.extensionPath,
+				action: truncateToWidth(stripAnsi(shortcut.description ?? shortcut.extensionPath), 256, "…"),
 			})),
 		});
 	}

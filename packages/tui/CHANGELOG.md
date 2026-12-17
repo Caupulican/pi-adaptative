@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Changed
+
+- Components can supply `renderInViewport(width, height)` to keep the focused control and selected choice visible in a short terminal. List navigation pages by the number of choices on screen.
+
+### Fixed
+
+- Redraws, resizes and restarts preserve saved terminal lines. Full-screen repaints stay inside the alternate screen, and inline repaints protect earlier text and saved image placements.
+
 ## [0.105.38] - 2026-12-16
 
 ## [0.105.37] - 2026-12-16

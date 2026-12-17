@@ -27,6 +27,20 @@ export function keyText(keybinding: Keybinding): string {
 	return formatKeyText(bindingKeys(keybinding));
 }
 
+/** A single actionable key for compact surfaces. The shortcut list shows every alias. */
+export function primaryKeyText(
+	keybinding: Keybinding,
+	bindings = getKeybindings(),
+	options?: KeyTextFormatOptions,
+): string {
+	return formatKeyText(bindings.getKeys(keybinding)[0] ?? "", options);
+}
+
+/** The command remains available when the operator unbinds the empty-editor shortcut. */
+export function shortcutListHint(): string {
+	return interfaceText().frame.placeholder.shortcuts(primaryKeyText("app.shortcuts.show") || "/hotkeys");
+}
+
 export function keyDisplayText(keybinding: Keybinding, bindings?: KeybindingsManager): string {
 	return formatKeyText(bindingKeys(keybinding, bindings), { capitalize: true });
 }

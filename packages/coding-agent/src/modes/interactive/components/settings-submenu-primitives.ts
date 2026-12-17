@@ -5,14 +5,16 @@
 
 import {
 	Container,
+	type Focusable,
 	getKeybindings,
 	Input,
 	type SelectItem,
-	type SelectList,
+	SelectList,
 	type SettingItem,
 	SettingsList,
 	Spacer,
 	Text,
+	truncateToWidth,
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS } from "../../../core/learning/auto-learn-settings.ts";
@@ -55,7 +57,49 @@ export function mountSettingsControl(parent: Container, control: Input | SelectL
 	parent.addChild(new Text(theme.fg("dim", `  ${hint}`), 0, 0));
 }
 
-export class TextInputSubmenu extends Container {
+/** A settings screen can replace its control while the host retains focus on the outer list. */
+abstract class SettingsSubmenu extends Container implements Focusable {
+	private target?: Focusable;
+
+	get focused(): boolean {
+		return this.target?.focused ?? false;
+	}
+
+	set focused(value: boolean) {
+		if (this.target) this.target.focused = value;
+	}
+
+	protected focusControl(target: Focusable): void {
+		if (this.target) {
+			target.focused = this.target.focused;
+			this.target.focused = false;
+		}
+		this.target = target;
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const list = this.children.find((child) => child instanceof SettingsList || child instanceof SelectList);
+		const input = this.children.find((child) => child instanceof Input);
+		const rows = Math.max(1, height);
+		const search =
+			input && (!list || rows > 1)
+				? input.render(width).map((line) => truncateToWidth(line, width, "", false, true))
+				: [];
+		const room = rows - search.length - (list instanceof SettingsList ? Math.min(3, rows) : Number(Boolean(list)));
+		const help = room > 0 ? this.children.find((child) => child instanceof Text)?.render(width) : undefined;
+		const footer = help?.length ? [truncateToWidth(help.join(" "), width, "…")] : [];
+		const heading = this.children.find((child) => child instanceof SelectorHeading);
+		const title =
+			heading
+				?.render(width)
+				.filter((line) => line.trim())
+				.slice(0, room - footer.length) ?? [];
+		const controls = list?.renderInViewport(width, rows - title.length - search.length - footer.length) ?? [];
+		return [...title, ...search, ...controls, ...footer];
+	}
+}
+
+export class TextInputSubmenu extends SettingsSubmenu {
 	private input: Input;
 
 	constructor(
@@ -73,6 +117,7 @@ export class TextInputSubmenu extends Container {
 		this.input = new Input();
 		this.input.setValue(currentValue);
 		this.input.focused = true;
+		this.focusControl(this.input);
 		this.input.onSubmit = onSubmit;
 		this.input.onEscape = onCancel;
 		mountSettingsControl(this, this.input, screenText().hints.textInput(emptyHint));
@@ -83,7 +128,7 @@ export class TextInputSubmenu extends Container {
 	}
 }
 
-export class ModelSelectionSubmenu extends Container {
+export class ModelSelectionSubmenu extends SettingsSubmenu {
 	private searchInput: Input;
 	private selectList: SelectList;
 	private customInput: TextInputSubmenu | null = null;
@@ -128,16 +173,19 @@ export class ModelSelectionSubmenu extends Container {
 							onSelect(normalizeOptionalString(value) ?? labels.customEmptyValue ?? "");
 						},
 						() => {
+							this.focusControl(this.searchInput);
 							this.customInput = null;
 						},
 						labels.customEmptyHint,
 					);
+					this.focusControl(this.customInput);
 					return;
 				}
 				onSelect(value);
 			},
 		});
 		this.searchInput = mountModelSearch(this, labels.title, labels.description, this.selectList);
+		this.focusControl(this.searchInput);
 	}
 
 	handleInput(data: string): void {
@@ -153,13 +201,17 @@ export class ModelSelectionSubmenu extends Container {
 		return this.customInput ? this.customInput.render(width) : super.render(width);
 	}
 
+	override renderInViewport(width: number, height: number): string[] {
+		return this.customInput?.renderInViewport(width, height) ?? super.renderInViewport(width, height);
+	}
+
 	invalidate(): void {
 		super.invalidate();
 		this.customInput?.invalidate?.();
 	}
 }
 
-export class SettingsListSubmenu extends Container {
+export class SettingsListSubmenu extends SettingsSubmenu {
 	private settingsList!: SettingsList;
 
 	protected mountSettingsList(
@@ -174,6 +226,7 @@ export class SettingsListSubmenu extends Container {
 			onChange,
 			onCancel,
 		);
+		this.focusControl(this.settingsList);
 		this.addChild(this.settingsList);
 	}
 
@@ -182,7 +235,7 @@ export class SettingsListSubmenu extends Container {
 	}
 }
 
-export class SelectSubmenu extends Container {
+export class SelectSubmenu extends SettingsSubmenu {
 	private selectList: SelectList;
 
 	getSelectList(): SelectList {

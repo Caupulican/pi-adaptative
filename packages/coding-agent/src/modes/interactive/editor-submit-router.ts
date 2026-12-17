@@ -24,7 +24,11 @@ import { handleEstopCommand, handleLoadCommand } from "./load-commands.ts";
 import { handleMemoryCommand } from "./memory-commands.ts";
 import { handlePlanCommand } from "./plan-commands.ts";
 import * as proactivityCommands from "./proactivity-commands.ts";
-import type { QueuedMessageController, QueuedMessageHost } from "./queued-message-controller.ts";
+import {
+	isQueueTurnActive,
+	type QueuedMessageController,
+	type QueuedMessageHost,
+} from "./queued-message-controller.ts";
 import { handleQuizCommand } from "./quiz-commands.ts";
 import * as reportCommands from "./report-commands.ts";
 import * as sessionFlows from "./session-flow-commands.ts";
@@ -76,10 +80,7 @@ export class EditorSubmitRouter {
 			// Enter on an empty editor while a message waits behind the running turn: the second
 			// Enter means "stop and take it now", the one gesture Escape-then-retype used to be.
 			const workState = this.host.session.getSessionWorkState();
-			if (
-				(workState.foregroundBusy || this.host.session.isStreaming || this.host.session.isRetrying) &&
-				this.queue.hasQueuedMessages()
-			)
+			if (isQueueTurnActive(this.host.session, workState.foregroundBusy) && this.queue.hasQueuedMessages())
 				await this.queue.sendQueuedMessagesNow();
 			return;
 		}

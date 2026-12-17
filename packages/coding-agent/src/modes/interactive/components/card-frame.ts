@@ -16,6 +16,8 @@ interface CardContent {
 	updated?: string;
 	pinned?: string[];
 	rows: string[];
+	/** Consecutive wrapped lines of the same item share an identity across reflows. */
+	rowKeys?: readonly object[];
 	bodyRows: number;
 	hints: string;
 }
@@ -25,6 +27,7 @@ export class CardFrame {
 	private offset = 0;
 	private bodyRows = 1;
 	private maxOffset = 0;
+	private rowKeys?: readonly object[];
 
 	scroll(data: string, vim: boolean): boolean {
 		const delta = scrollDelta(data, this.bodyRows, vim);
@@ -34,14 +37,26 @@ export class CardFrame {
 	}
 
 	render(width: number, content: CardContent): string[] {
-		const { title, updated, pinned, rows, hints } = content;
+		const { title, updated, pinned, rows, rowKeys, hints } = content;
+		if (this.offset && this.rowKeys && rowKeys && this.rowKeys !== rowKeys) {
+			const anchor = this.rowKeys[this.offset];
+			if (anchor) {
+				const next = rowKeys.indexOf(anchor);
+				const within = this.offset - this.rowKeys.indexOf(anchor);
+				if (next >= 0) this.offset = Math.min(next + within, rowKeys.lastIndexOf(anchor));
+			}
+		}
+		this.rowKeys = rowKeys;
 		this.bodyRows = content.bodyRows;
 		this.maxOffset = Math.max(0, rows.length - this.bodyRows);
 		this.offset = Math.min(this.offset, this.maxOffset);
+		const end = Math.min(rows.length, this.offset + this.bodyRows);
+		const position = this.maxOffset ? `${this.offset + 1}–${end}/${rows.length}` : "";
 		const surface = (text: string) => theme.bg("customMessageBg", text);
 		const border = (text: string) => surface(theme.fg("borderMuted", text));
 		const space = width - 3 - visibleWidth(title);
-		const stamp = updated && visibleWidth(updated) + 1 <= space ? updated : undefined;
+		const detail = updated || position;
+		const stamp = detail && visibleWidth(detail) + 1 <= space ? detail : undefined;
 		const right = stamp
 			? `${border("─".repeat(space - visibleWidth(stamp) - 1))}${surface(theme.fg("dim", stamp))}${border("─╮")}`
 			: border(`${"─".repeat(Math.max(0, space))}╮`);
@@ -56,13 +71,11 @@ export class CardFrame {
 			pinned.forEach(append);
 			lines.push(border(`├${"─".repeat(Math.max(0, width - 2))}┤`));
 		}
-		const end = Math.min(rows.length, this.offset + this.bodyRows);
 		for (let i = this.offset; i < end; i++) append(rows[i]!);
-		const position = this.maxOffset ? `${this.offset + 1}-${end}/${rows.length} · ` : "";
-		const label = ` ${position}${hints} `;
-		const footer = visibleWidth(label) + 3 <= width ? label : truncateToWidth(label, Math.max(0, width - 4), "…");
+		const label = updated && position ? ` ${position} · ${hints} ` : ` ${hints} `;
+		const footer = visibleWidth(label) + 3 <= width ? label : truncateToWidth(` ${hints} `, width - 3, "…");
 		const dashes = "─".repeat(Math.max(0, width - 3 - visibleWidth(footer)));
 		lines.push(`${border(`╰${dashes}`)}${surface(theme.fg("dim", footer))}${border("─╯")}`);
-		return lines;
+		return width < 5 ? lines.map((line) => truncateToWidth(line, width, "")) : lines;
 	}
 }

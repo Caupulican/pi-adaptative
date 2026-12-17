@@ -298,7 +298,7 @@ export class ExtensionUiHost {
 		const { widgetContainerAbove: above, widgetContainerBelow: below, tui } = this.ui;
 		if (!above || !below) return;
 		above.clear();
-		above.addChild(new Spacer(1));
+		if (this.extensionWidgetsAbove.size) above.addChild(new Spacer(1));
 		for (const widget of this.extensionWidgetsAbove.values()) above.addChild(widget);
 		below.clear();
 		for (const widget of this.extensionWidgetsBelow.values()) below.addChild(widget);

@@ -505,11 +505,11 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		else this.expandGroup(row.group);
 	}
 
-	private updateList(): void {
+	protected updateList(): void {
 		const { listContainer } = this;
 		listContainer.clear();
 
-		const range = this.listState.visitVisible(10, (row, _index, isSelected) => {
+		this.renderChoices(this.listState, 10, (row, _index, isSelected) => {
 			const prefix = isSelected ? theme.fg("accent", "→ ") : " ".repeat(visibleWidth("→ "));
 			let line: string;
 			if (row.kind === "group") {
@@ -532,7 +532,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 
 			listContainer.addChild(new Text(rowText, 0, 0));
 		});
-		this.listState.appendScrollInfo(listContainer, range);
 
 		// Show loading skeleton, error message, or "no results" if empty
 		if (this.loading && this.listState.items.length === 0) {

@@ -3,6 +3,7 @@ import { hyperlink, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import type { SelfCompactionView } from "../../../core/compaction/self-compaction-controller.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PullRequestView } from "../../../core/pull-request-view.ts";
+import { primaryKeyText } from "../../../presentation/keybinding-hints.ts";
 import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { footerCacheStatus, formatTokens, styleFastBadge } from "./footer.ts";
@@ -80,7 +81,7 @@ export function thinkingMeter(level: string): { text: string; width: number } {
 	const paint = theme.getThinkingBorderColor(level as Parameters<typeof theme.getThinkingBorderColor>[0]);
 	if (level === "persistent") return { text: paint(level), width: visibleWidth(level) };
 	const bar = `${paint("█".repeat(active))}${theme.fg("dim", "░".repeat(total - active))}`;
-	return { text: `${bar} ${paint(level)}`, width: total + 1 + visibleWidth(level) };
+	return { text: `${bar} ${paint(level)}`, width: visibleWidth(bar) + 1 + visibleWidth(level) };
 }
 
 function formatContextSegment(view: SelfCompactionView | undefined, mode: ContextDetailMode): string {
@@ -133,7 +134,10 @@ function formatRightSide(input: Omit<WorkbenchStatusLineInput, "columns">): {
 } {
 	const parts: Array<{ text: string; width: number }> = [];
 	if (input.offline ?? isOfflineModeEnabled()) parts.push(statusLabel("warning", interfaceText().common.offline));
-	if (!input.mouseMode) parts.push(statusLabel("muted", interfaceText().panes.terminalMouse));
+	if (!input.mouseMode) {
+		const toggle = primaryKeyText("app.mouse.toggle");
+		parts.push(statusLabel("muted", [toggle, interfaceText().panes.terminalMouse].filter(Boolean).join(" ")));
+	}
 	if (input.model) {
 		const badge = input.model.fast ? interfaceText().frame.footer.fastBadge : "";
 		const modelStyled = theme.fg("text", input.model.name);
@@ -281,6 +285,7 @@ function buildStatusCacheKey(
 		pr?.state,
 		pr?.url,
 		input.mouseMode,
+		!input.mouseMode && primaryKeyText("app.mouse.toggle"),
 		input.offline ?? isOfflineModeEnabled(),
 		Boolean(model),
 		model?.name,

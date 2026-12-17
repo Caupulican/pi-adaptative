@@ -10,6 +10,8 @@ import {
 	type Focusable,
 	getKeybindings,
 	Input,
+	listNavigationIndex,
+	listPositionText,
 	matchesKey,
 	Spacer,
 	truncateToWidth,
@@ -20,8 +22,8 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { ResolvedPaths, ResolvedResource } from "../../../core/package-manager.ts";
 import type { PackageSource, Settings } from "../../../core/settings/settings-schema.ts";
 import type { PathMetadata } from "../../../core/source-info.ts";
-import { rawKeyHint } from "../../../presentation/keybinding-hints.ts";
-import { theme } from "../../../presentation/theme-model.ts";
+import { primaryKeyText, rawKeyHint } from "../../../presentation/keybinding-hints.ts";
+import { getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { getCenteredVisibleRange } from "./selector-list.ts";
 
@@ -210,16 +212,19 @@ class ConfigSelectorHeader implements Component {
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		const title = theme.bold(interfaceText().configScreen.title);
+		const text = interfaceText().configScreen;
+		const title = theme.bold(text.title);
 		const sep = theme.fg("muted", " · ");
-		const hint = rawKeyHint("space", "toggle") + sep + rawKeyHint("esc/ctrl+c", "close");
+		const toggle = primaryKeyText("tui.select.confirm") || text.space;
+		const close = primaryKeyText("tui.select.cancel") || "ctrl+c";
+		const hint = rawKeyHint(toggle, text.toggle) + sep + rawKeyHint(close, text.close);
 		const hintWidth = visibleWidth(hint);
 		const titleWidth = visibleWidth(title);
 		const spacing = Math.max(1, width - titleWidth - hintWidth);
 
 		return [
 			truncateToWidth(`${title}${" ".repeat(spacing)}${hint}`, width, ""),
-			theme.fg("muted", interfaceText().configScreen.filter),
+			truncateToWidth(theme.fg("muted", text.filter), width),
 		];
 	}
 }
@@ -228,9 +233,11 @@ class ResourceList implements Component, Focusable {
 	private groups: ResourceGroup[];
 	private flatItems: FlatEntry[] = [];
 	private filteredItems: FlatEntry[] = [];
-	private selectedIndex = 0;
+	private choiceRows: number[] = [];
+	private selectedChoice = 0;
 	private searchInput: Input;
-	private maxVisible: number;
+	private readonly maxVisible: number;
+	private pageRows: number;
 	private settingsManager: ConfigSelectorSettingsSource;
 	private cwd: string;
 	private agentDir: string;
@@ -263,8 +270,9 @@ class ResourceList implements Component, Focusable {
 		// 8 lines of chrome: top spacer + top border + spacer + header (2 lines) + spacer + bottom spacer + bottom border
 		const chrome = 8;
 		this.maxVisible = Math.max(5, (terminalHeight ?? 24) - chrome);
+		this.pageRows = this.maxVisible;
 		this.buildFlatList();
-		this.filteredItems = [...this.flatItems];
+		this.filterItems("");
 	}
 
 	private buildFlatList(): void {
@@ -278,26 +286,12 @@ class ResourceList implements Component, Focusable {
 				}
 			}
 		}
-		// Start selection on first item (not header)
-		this.selectedIndex = this.flatItems.findIndex((e) => e.type === "item");
-		if (this.selectedIndex < 0) this.selectedIndex = 0;
-	}
-
-	private findNextItem(fromIndex: number, direction: 1 | -1): number {
-		let idx = fromIndex + direction;
-		while (idx >= 0 && idx < this.filteredItems.length) {
-			if (this.filteredItems[idx].type === "item") {
-				return idx;
-			}
-			idx += direction;
-		}
-		return fromIndex; // Stay at current if no item found
 	}
 
 	private filterItems(query: string): void {
 		if (!query.trim()) {
-			this.filteredItems = [...this.flatItems];
-			this.selectFirstItem();
+			this.filteredItems = this.flatItems;
+			this.indexChoices();
 			return;
 		}
 
@@ -342,12 +336,18 @@ class ResourceList implements Component, Focusable {
 			}
 		}
 
-		this.selectFirstItem();
+		this.indexChoices();
 	}
 
-	private selectFirstItem(): void {
-		const firstItemIndex = this.filteredItems.findIndex((e) => e.type === "item");
-		this.selectedIndex = firstItemIndex >= 0 ? firstItemIndex : 0;
+	/** Group headings consume space but never receive focus or count as a page of choices. */
+	private indexChoices(): void {
+		this.choiceRows = [];
+		for (const [index, entry] of this.filteredItems.entries()) if (entry.type === "item") this.choiceRows.push(index);
+		this.selectedChoice = 0;
+	}
+
+	private get selectedIndex(): number {
+		return this.choiceRows[this.selectedChoice] ?? 0;
 	}
 
 	updateItem(item: ResourceItem, enabled: boolean): void {
@@ -366,25 +366,28 @@ class ResourceList implements Component, Focusable {
 
 	invalidate(): void {}
 
-	render(width: number): string[] {
+	render(width: number, height?: number): string[] {
 		const lines: string[] = [];
 
-		// Search input
-		lines.push(...this.searchInput.render(width));
-		lines.push("");
+		if (height !== 1 || !this.choiceRows.length)
+			lines.push(...this.searchInput.render(width).map((line) => truncateToWidth(line, width, "", false, true)));
+		if (height === undefined) lines.push("");
 
 		if (this.filteredItems.length === 0) {
-			lines.push(theme.fg("muted", `  ${interfaceText().configScreen.empty}`));
-			return lines;
+			lines.push(truncateToWidth(theme.fg("muted", `  ${interfaceText().configScreen.empty}`), width));
+			return lines.slice(0, height);
 		}
 
-		// Calculate visible range
+		const showPosition = height === undefined || height >= 4;
 		const { startIndex, endIndex } = getCenteredVisibleRange(
 			this.selectedIndex,
 			this.filteredItems.length,
-			this.maxVisible,
+			height === undefined ? this.maxVisible : Math.max(1, height - lines.length - Number(showPosition)),
 		);
-
+		let firstChoice = this.selectedChoice;
+		const cursor = getSettingsListTheme().cursor;
+		const gutter = " ".repeat(visibleWidth(cursor));
+		this.pageRows = 0;
 		for (let i = startIndex; i < endIndex; i++) {
 			const entry = this.filteredItems[i];
 			const isSelected = i === this.selectedIndex;
@@ -398,21 +401,26 @@ class ResourceList implements Component, Focusable {
 				const subgroupLine = theme.fg("muted", entry.subgroup.label);
 				lines.push(truncateToWidth(`    ${subgroupLine}`, width, ""));
 			} else {
+				this.pageRows++;
+				if (i < this.selectedIndex) firstChoice--;
 				// Resource item (cursor only on items)
 				const item = entry.item;
-				const cursor = isSelected ? "> " : "  ";
 				const checkbox = item.enabled ? theme.fg("success", "[x]") : theme.fg("dim", "[ ]");
 				const name = isSelected ? theme.bold(item.displayName) : item.displayName;
-				lines.push(truncateToWidth(`${cursor}    ${checkbox} ${name}`, width, "..."));
+				const indent = width >= 32 ? "    " : "";
+				lines.push(truncateToWidth(`${isSelected ? cursor : gutter}${indent}${checkbox} ${name}`, width));
 			}
 		}
 
 		// Scroll indicator
-		if (startIndex > 0 || endIndex < this.filteredItems.length) {
-			const itemCount = this.filteredItems.filter((e) => e.type === "item").length;
-			const currentItemIndex =
-				this.filteredItems.slice(0, this.selectedIndex).filter((e) => e.type === "item").length + 1;
-			lines.push(theme.fg("dim", `  (${currentItemIndex}/${itemCount})`));
+		if (showPosition) {
+			const position = listPositionText(
+				{ startIndex: firstChoice, endIndex: firstChoice + this.pageRows },
+				this.selectedChoice,
+				this.choiceRows.length,
+				width,
+			);
+			if (position) lines.push(theme.fg("dim", position));
 		}
 
 		return lines;
@@ -421,34 +429,9 @@ class ResourceList implements Component, Focusable {
 	handleInput(data: string): void {
 		const kb = getKeybindings();
 
-		if (kb.matches(data, "tui.select.up")) {
-			this.selectedIndex = this.findNextItem(this.selectedIndex, -1);
-			return;
-		}
-		if (kb.matches(data, "tui.select.down")) {
-			this.selectedIndex = this.findNextItem(this.selectedIndex, 1);
-			return;
-		}
-		if (kb.matches(data, "tui.select.pageUp")) {
-			// Jump up by maxVisible, then find nearest item
-			let target = Math.max(0, this.selectedIndex - this.maxVisible);
-			while (target < this.filteredItems.length && this.filteredItems[target].type !== "item") {
-				target++;
-			}
-			if (target < this.filteredItems.length) {
-				this.selectedIndex = target;
-			}
-			return;
-		}
-		if (kb.matches(data, "tui.select.pageDown")) {
-			// Jump down by maxVisible, then find nearest item
-			let target = Math.min(this.filteredItems.length - 1, this.selectedIndex + this.maxVisible);
-			while (target >= 0 && this.filteredItems[target].type !== "item") {
-				target--;
-			}
-			if (target >= 0) {
-				this.selectedIndex = target;
-			}
+		const next = listNavigationIndex(data, this.selectedChoice, this.choiceRows.length, this.pageRows, kb, "clamp");
+		if (next !== undefined) {
+			this.selectedChoice = next;
 			return;
 		}
 		if (kb.matches(data, "tui.select.cancel") || kb.matches(data, "app.interrupt") || kb.matches(data, "app.clear")) {
@@ -582,6 +565,7 @@ class ResourceList implements Component, Focusable {
 
 export class ConfigSelectorComponent extends Container implements Focusable {
 	private resourceList: ResourceList;
+	private readonly header = new ConfigSelectorHeader();
 
 	private _focused = false;
 	get focused(): boolean {
@@ -610,7 +594,7 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-		this.addChild(new ConfigSelectorHeader());
+		this.addChild(this.header);
 		this.addChild(new Spacer(1));
 
 		// Resource list
@@ -623,6 +607,12 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		// Bottom border
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const rows = Math.max(1, Math.floor(height));
+		const header = rows >= 5 ? this.header.render(width).slice(0, rows >= 8 ? 2 : 1) : [];
+		return [...header, ...this.resourceList.render(width, rows - header.length)];
 	}
 
 	getResourceList(): ResourceList {

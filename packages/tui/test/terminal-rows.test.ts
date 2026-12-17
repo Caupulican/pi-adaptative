@@ -3,6 +3,7 @@ import { Box } from "../src/components/box.ts";
 import { Image } from "../src/components/image.ts";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { SelectList } from "../src/components/select-list.ts";
+import { SettingsList } from "../src/components/settings-list.ts";
 import { Text } from "../src/components/text.ts";
 import type { Terminal } from "../src/terminal.ts";
 import {
@@ -624,6 +625,84 @@ it("pads selected commands once with or without a description column", () => {
 	expect(wide.trimEnd()).toMatch(/^→ 界 +details$/);
 	expect([visibleWidth(narrow), visibleWidth(wide)]).toEqual([16, 64]);
 	expect(selectedText.mock.calls).toEqual([[narrow], [wide]]);
+});
+
+it("keeps labels and descriptions aligned, pages without wrapping and lets arrows wrap", () => {
+	const items = Array.from({ length: 8 }, (_, index) => ({
+		value: String(index),
+		label: index === 0 ? "界" : `item ${index}`,
+		description: "available",
+	}));
+	const list = new SelectList(
+		items,
+		3,
+		{
+			selectedPrefix: () => ">> ",
+			selectedText: String,
+			description: String,
+			scrollInfo: String,
+			noMatch: String,
+		},
+		{ minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 32 },
+	);
+	const [first, second] = list.render(28);
+	expect(first).toContain(">> 界");
+	for (const line of [first!, second!]) {
+		expect(line).toContain("available");
+		expect(visibleWidth(line.split("available")[0]!)).toBe(15);
+	}
+	list.handleInput("\x1b[6~");
+	expect(list.getSelectedItem()).toBe(items[3]);
+	expect(list.render(4).at(-1)).toBe("4/8");
+	for (const key of ["\x1b[6~", "\x1b[6~", "\x1b[6~"]) list.handleInput(key);
+	expect(list.getSelectedItem()).toBe(items[7]);
+	list.handleInput("\x1b[B");
+	expect(list.getSelectedItem()).toBe(items[0]);
+	list.handleInput("\x1b[5~");
+	expect(list.getSelectedItem()).toBe(items[0]);
+	list.setFilter("missing");
+	list.handleInput("\x1b[A");
+	expect(list.getSelectedItem()).toBeNull();
+	for (const width of [1, 2, 4, 12]) expect(list.render(width).every((row) => visibleWidth(row) <= width)).toBe(true);
+});
+
+it("reserves a settings value column and pages by the choices left after wrapped instructions", () => {
+	const change = vi.fn();
+	const items = Array.from({ length: 9 }, (_, index) => ({
+		id: String(index),
+		label: index === 0 ? "A very long setting label beyond the column" : "界",
+		currentValue: "off",
+		values: ["off", "on"],
+		valueLabels: { off: "Não", on: "Sim" },
+		description: "First\nSecond\nThird\nFourth",
+	}));
+	const list = new SettingsList(
+		items,
+		5,
+		{
+			label: String,
+			value: String,
+			selectedRow: String,
+			cursor: ">>> ",
+			hint: String,
+			description: String,
+		},
+		change,
+		vi.fn(),
+	);
+	const rows = list.render(23);
+	expect(rows[0]).toContain("…");
+	expect(rows[0]).toContain("Não");
+	expect(rows[1]).toContain("Não");
+	expect(visibleWidth(rows[0]!.split("Não")[0]!)).toBe(visibleWidth(rows[1]!.split("Não")[0]!));
+	expect(rows.join("\n")).toContain("Fourth");
+	expect(rows[3]).toContain("(1/9)");
+	list.handleInput("\x1b[6~");
+	list.handleInput("\r");
+	expect(change).toHaveBeenCalledExactlyOnceWith("3", "on");
+	expect(list.render(23).join("\n")).toContain("Sim");
+	for (const width of [1, 3, 6, 12, 23])
+		expect(list.render(width).every((row) => visibleWidth(row) <= width)).toBe(true);
 });
 
 it("positions overlays in the remaining space and centers invalid percentages regardless of anchor", async () => {

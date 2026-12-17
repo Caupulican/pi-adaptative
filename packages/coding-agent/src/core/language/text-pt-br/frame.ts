@@ -108,16 +108,12 @@ export const FRAME = {
 		cacheCold: "frio",
 	},
 	placeholder: {
-		askAnything: "Pergunte qualquer coisa",
+		askAnything: "Pergunte",
 		shortcuts: (keys: string) => `${keys} atalhos`,
 		commands: "/ comandos",
 		files: "@ arquivos",
 		bash: "! bash",
-		interrupt: (keys: string) => `${keys} interromper`,
-		followUp: (keys: string) => `${keys} follow-up`,
-		followUpWindows: ">> follow-up",
-		workArea: (keys: string) => `${keys} painel de trabalho`,
 		botTeam: (badge: string, switchKey: string) =>
-			`Fale direto com ${badge} · @bot · /chat root ou ${switchKey} para alternar`,
+			`Fale com ${badge} · /chat root${switchKey ? ` ou ${switchKey} para alternar` : ""} · @bot`,
 	},
 } satisfies InterfaceText["frame"];

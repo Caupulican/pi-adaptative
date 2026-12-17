@@ -10,17 +10,14 @@ import { type Terminal, verticalCursorMove } from "./terminal.ts";
 import {
 	compositeOverlayLayers,
 	copyTrustedImageRows,
-	deleteKittyImage,
 	getCapabilities,
-	isTrustedImageRow,
 	setCellDimensions,
 	sliceOverlayRowsPreservingImageMeta,
 } from "./terminal-image.ts";
-import { changedTerminalRows } from "./terminal-render-diff.ts";
+import { changedTerminalRows, paintChangedTerminalRows } from "./terminal-render-diff.ts";
 import { TuiFrameLineCache } from "./tui-line-cache.ts";
 import {
 	extractSegments,
-	fitToWidthWithWidth,
 	getAmbiguousWidthMode,
 	normalizeTerminalOutput,
 	setAmbiguousWidthMode,
@@ -42,6 +39,8 @@ export interface Component {
 	 * @returns Array of strings, each representing a line
 	 */
 	render(width: number): string[];
+	/** Compact composition for constrained hosts. Keep the focused input and active choice within height rows. */
+	renderInViewport?(width: number, height: number): string[];
 	renderRows?(width: number): import("./terminal-rows.ts").TerminalRows;
 
 	/**
@@ -77,7 +76,6 @@ type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
 type TerminalQuery = "cellSizeQueryTimer" | "ambiguousWidthProbeTimer";
 type TerminalProtocolMatch = { data: string; match: RegExpExecArray | undefined };
-type FullRedrawClearMode = "saved-lines" | "viewport";
 
 function findBracketedPasteEnd(data: string, start: number): number {
 	const endMarker = data.indexOf(BRACKETED_PASTE_END, start + BRACKETED_PASTE_START.length);
@@ -171,8 +169,11 @@ function parseSizeValue(value: SizeValue | undefined, referenceSize: number): nu
 	return percent === undefined ? undefined : Math.floor((referenceSize * percent) / 100);
 }
 
-function isTermuxSession(): boolean {
-	return Boolean(process.env.TERMUX_VERSION);
+/** Erase only rows vacated by this frame. Cursor-down never scrolls the terminal like LF can. */
+function eraseVacatedRows(previous: number, current: number): string {
+	if (previous <= current) return "";
+	const below = previous - Math.max(1, current);
+	return (current === 0 ? "\r\x1b[2K" : "") + "\x1b[1B\r\x1b[2K".repeat(below) + verticalCursorMove(-below);
 }
 
 /**
@@ -310,13 +311,17 @@ export class Container implements Component {
 /** Cursor marker location within rendered lines, plus its raw string index for stripping. */
 type CursorMarkerPosition = { row: number; col: number; markerIndex: number };
 
+/** Give a mounted picker the available rows before generic viewport clipping can hide its active item. */
+function fitDialog(component: Component | undefined, natural: string[], width: number, height: number): string[] {
+	return natural.length > height && component?.renderInViewport ? component.renderInViewport(width, height) : natural;
+}
+
 /**
  * TUI - Main class for managing terminal UI with differential rendering
  */
 export class TUI extends Container {
 	public terminal: Terminal;
 	private previousLines: string[] = [];
-	private previousKittyImageIds = new Set<number>();
 	private readonly lineCache = new TuiFrameLineCache();
 	private previousWidth = 0;
 	private previousHeight = 0;
@@ -333,7 +338,7 @@ export class TUI extends Container {
 	private static readonly TERMINAL_QUERY_RESPONSE_TIMEOUT_MS = 2000;
 	private cellSizeQueryTimer: NodeJS.Timeout | undefined;
 	private ambiguousWidthProbeTimer: NodeJS.Timeout | undefined;
-	private pendingFullRedrawClearMode: FullRedrawClearMode | undefined;
+	private pendingFullRedraw = false;
 	private hasStarted = false;
 	private cursorRow = 0; // Logical cursor row (end of rendered content)
 	private hardwareCursorRow = 0; // Actual terminal cursor row (may differ due to IME positioning)
@@ -382,8 +387,7 @@ export class TUI extends Container {
 
 	/**
 	 * Set whether to trigger full re-render when content shrinks.
-	 * When true (default), empty rows are cleared when content shrinks.
-	 * When false, empty rows remain (reduces redraws on slower terminals).
+	 * By default only the changed and vacated rows are repainted.
 	 */
 	setClearOnShrink(enabled: boolean): void {
 		this.clearOnShrink = enabled;
@@ -679,14 +683,16 @@ export class TUI extends Container {
 			() => this.requestRender(),
 		);
 		this.terminal.hideCursor();
-		if (restarting) this.invalidate();
+		if (restarting) {
+			// The shell or an external editor owned the old cursor while we were stopped.
+			this.invalidate();
+			this.previousLines = [];
+			this.previousViewportTop = 0;
+			this.hardwareCursorRow = 0;
+		}
 		this.queryCellSize();
 		this.queryAmbiguousWidth();
-		if (restarting) {
-			this.requestFullRender("viewport");
-		} else {
-			this.requestRender();
-		}
+		this.requestRender(restarting);
 	}
 
 	addInputListener(listener: InputListener): () => void {
@@ -751,13 +757,9 @@ export class TUI extends Container {
 	private applyAmbiguousWidthMode(wide: boolean): void {
 		if (wide === getAmbiguousWidthMode()) return;
 		setAmbiguousWidthMode(wide);
-		// Every cached width is now stale: rebuild components and repaint from a clean viewport.
+		// Every cached width is now stale, including the widths of unchanged rows.
 		this.invalidate();
-		if (this.previousWidth === 0 && this.previousHeight === 0) {
-			this.requestRender();
-		} else {
-			this.requestFullRender("viewport");
-		}
+		this.requestRender(this.previousWidth !== 0);
 	}
 
 	private consumeTerminalResponse(data: string, query: TerminalQuery): string {
@@ -791,13 +793,14 @@ export class TUI extends Container {
 		this.clearTerminalQuery("cellSizeQueryTimer");
 		this.clearTerminalQuery("ambiguousWidthProbeTimer");
 		this.renderRequested = false;
-		this.pendingFullRedrawClearMode = undefined;
+		this.pendingFullRedraw = false;
 		if (this.renderTimer) {
 			clearTimeout(this.renderTimer);
 			this.renderTimer = undefined;
 		}
 		// Move cursor to the end of the content to prevent overwriting/artifacts on exit
 		if (this.previousLines.length > 0) {
+			if (!this.terminal.alternateScreen) this.lineCache.preserveKittyImages(this.previousLines.length);
 			// Replace the software-inverted cursor cell before restoring the hardware cursor.
 			this.terminal.write(" ");
 			const targetRow = this.previousLines.length; // Line after the last content
@@ -825,7 +828,7 @@ export class TUI extends Container {
 
 	requestRender(force = false): void {
 		if (force) {
-			this.requestFullRender("saved-lines");
+			this.requestFullRender();
 			return;
 		}
 		this._renderRequestRevision++;
@@ -844,20 +847,11 @@ export class TUI extends Container {
 		process.nextTick(() => this.scheduleRender());
 	}
 
-	private requestFullRender(clearMode: FullRedrawClearMode): void {
+	private requestFullRender(): void {
 		if (this.terminal.inputOnly) return;
 		this._renderRequestRevision++;
-		// A public force redraw remains the strongest request if width detection races it.
-		if (this.pendingFullRedrawClearMode !== "saved-lines") {
-			this.pendingFullRedrawClearMode = clearMode;
-		}
-		this.previousLines = [];
-		this.previousWidth = -1; // -1 triggers widthChanged, forcing a full clear
-		this.previousHeight = -1; // -1 triggers heightChanged, forcing a full clear
-		this.cursorRow = 0;
-		this.hardwareCursorRow = 0;
-		this.maxLinesRendered = 0;
-		this.previousViewportTop = 0;
+		// Keep the last painted positions until the repaint can replace our rows in place.
+		this.pendingFullRedraw = true;
 		if (this.renderTimer) {
 			clearTimeout(this.renderTimer);
 			this.renderTimer = undefined;
@@ -974,7 +968,7 @@ export class TUI extends Container {
 		overlayHeight: number,
 		termWidth: number,
 		termHeight: number,
-	): { width: number; row: number; col: number; maxHeight: number | undefined; marginBottom: number } {
+	): { width: number; row: number; col: number; maxHeight: number; marginBottom: number } {
 		const opt = options ?? {};
 
 		// Parse margin (clamp to non-negative)
@@ -1000,15 +994,9 @@ export class TUI extends Container {
 		// Clamp to available space
 		width = Math.max(1, Math.min(width, availWidth));
 
-		// === Resolve maxHeight ===
-		let maxHeight = parseSizeValue(opt.maxHeight, termHeight);
-		// Clamp to available space
-		if (maxHeight !== undefined) {
-			maxHeight = Math.max(1, Math.min(maxHeight, availHeight));
-		}
-
-		// Effective overlay height (may be clamped by maxHeight)
-		const effectiveHeight = maxHeight !== undefined ? Math.min(overlayHeight, maxHeight) : overlayHeight;
+		// Margins constrain the picker's choice count even without an explicit height limit.
+		const maxHeight = Math.max(1, Math.min(parseSizeValue(opt.maxHeight, termHeight) ?? availHeight, availHeight));
+		const effectiveHeight = Math.min(overlayHeight, maxHeight);
 
 		let row = this.resolveOverlayPosition(opt, "row", effectiveHeight, availHeight, marginTop);
 		let col = this.resolveOverlayPosition(opt, "col", width, availWidth, marginLeft);
@@ -1094,7 +1082,8 @@ export class TUI extends Container {
 			const { component, options } = entry;
 
 			const { width, maxHeight } = this.resolveOverlayLayout(options, 0, termWidth, termHeight);
-			let overlayLines = sliceOverlayRowsPreservingImageMeta(component.render(width), maxHeight);
+			const content = fitDialog(component, component.render(width), width, maxHeight);
+			let overlayLines = sliceOverlayRowsPreservingImageMeta(content, maxHeight);
 			let { row, col, marginBottom } = this.resolveOverlayLayout(
 				options,
 				overlayLines.length,
@@ -1127,20 +1116,6 @@ export class TUI extends Container {
 	}
 
 	private static readonly SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
-
-	/**
-	 * Applies the terminal reset sequence to every non-image line and strips the cursor marker
-	 * (if any) from its row. Always builds a new array rather than mutating `lines` in place:
-	 * `lines` may be a Container render cache reused across ticks (see Container.render), and
-	 * writing into it here would permanently bake the reset suffix into that cache.
-	 */
-	private deleteKittyImages(ids: Iterable<number>): string {
-		let buffer = "";
-		for (const id of ids) {
-			buffer += deleteKittyImage(id);
-		}
-		return buffer;
-	}
 
 	/** Splice overlay content into a base line at a specific column. Single-pass optimized. */
 	private compositeLineAt(
@@ -1210,14 +1185,13 @@ export class TUI extends Container {
 	private doRender(): void {
 		if (this.stopped || this.terminal.inputOnly) return;
 		this.syncMouseSuspension();
-		const fullRedrawClearMode = this.pendingFullRedrawClearMode;
-		this.pendingFullRedrawClearMode = undefined;
+		const force = this.pendingFullRedraw;
+		this.pendingFullRedraw = false;
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
 		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
-		const previousBufferLength = this.previousHeight > 0 ? this.previousViewportTop + this.previousHeight : height;
-		let prevViewportTop = heightChanged ? Math.max(0, previousBufferLength - height) : this.previousViewportTop;
+		let prevViewportTop = this.previousViewportTop;
 		let viewportTop = prevViewportTop;
 		let hardwareCursorRow = this.hardwareCursorRow;
 		const computeLineDiff = (targetRow: number): number => {
@@ -1227,11 +1201,17 @@ export class TUI extends Container {
 		};
 
 		const hasOverlay = this.overlayStack.length > 0;
-		let newLines = this.lineCache.normalizeRows(this.render(width), hasOverlay);
+		const single = this.children.length === 1 ? this.children[0] : undefined;
+		const content = fitDialog(single, this.render(width), width, height);
+		let newLines = this.lineCache.normalizeRows(content, hasOverlay);
 
 		// Composite overlays into the rendered lines (before differential compare)
 		if (hasOverlay) {
 			newLines = this.compositeOverlays(newLines, width, height);
+		}
+		// The alternate screen has no scrollback. Never scroll a tall dialog through it to reach its tail.
+		if (this.terminal.alternateScreen && newLines.length > height) {
+			newLines = sliceOverlayRowsPreservingImageMeta(newLines, height, newLines.length - height);
 		}
 
 		// Find the cursor marker before applying line resets (marker must be found first).
@@ -1253,45 +1233,67 @@ export class TUI extends Container {
 			this.positionHardwareCursor(cursorPos, newLines.length);
 			this.previousLines = newLines;
 			if (this.lineCache.rowWidths.length > newLines.length) this.lineCache.rowWidths.length = newLines.length;
-			this.previousKittyImageIds = this.lineCache.commitKittyImageIds(newLines, startRow);
+			this.lineCache.commitKittyImageIds(newLines, startRow);
 			this.previousWidth = width;
 			this.previousHeight = height;
 		};
 
-		const writeFrame = (buffer: string, startRow: number, finalRow: number, top: number, clear = false): void => {
+		const writeFrame = (buffer: string, startRow: number, finalRow: number, top: number, full = false): void => {
 			this.terminal.write(buffer);
 			// Track the end of the content separately from the actual terminal cursor.
 			this.cursorRow = lastRow;
 			this.hardwareCursorRow = finalRow;
-			this.maxLinesRendered = clear ? newLines.length : Math.max(this.maxLinesRendered, newLines.length);
+			this.maxLinesRendered = full ? newLines.length : Math.max(this.maxLinesRendered, newLines.length);
 			this.previousViewportTop = top;
 			commitRows(startRow);
 		};
 
-		// Helper to clear the viewport (and optionally saved lines) and render all new lines
-		const fullRender = (clear: boolean): void => {
+		// First inline paint can create scrollback. Reflow and forced paints replace only the visible frame.
+		const fullRender = (): void => {
 			this.fullRedrawCount += 1;
-			let buffer = "\x1b[?2026h"; // Begin synchronized output
-			if (clear) {
-				buffer += this.deleteKittyImages(this.previousKittyImageIds);
-				buffer += "\x1b[2J\x1b[H"; // Clear screen and home.
-				if (fullRedrawClearMode !== "viewport") buffer += "\x1b[3J"; // Clear saved lines unless preserving them.
-			}
+			const repaint = this.previousWidth !== 0;
+			const top = Math.max(0, newLines.length - height);
+			const start = repaint ? top : 0;
+			const visible = sliceOverlayRowsPreservingImageMeta(newLines, undefined, start);
 			const rowWidths = this.lineCache.rowWidths;
-			rowWidths.length = newLines.length;
-			for (let i = 0; i < newLines.length; i++) {
-				if (i > 0) buffer += "\r\n";
-				if (isTrustedImageRow(newLines, i, newLines[i])) {
-					buffer += newLines[i];
-					rowWidths[i] = -1;
-				} else {
-					const fitted = fitToWidthWithWidth(newLines[i]!, width);
-					buffer += fitted.text;
-					rowWidths[i] = fitted.width;
-				}
+			const reflow =
+				!this.terminal.alternateScreen &&
+				width < this.previousWidth &&
+				this.previousLines.length > 0 &&
+				rowWidths.slice(prevViewportTop).some((cells) => cells < 0 || cells > width);
+			const previousCount = reflow ? 0 : Math.min(height, this.previousLines.length);
+			let buffer = "\x1b[?2026h"; // Begin synchronized output
+			if (reflow) {
+				// A rewrapped inline frame has no reliable origin. Preserve it above the new bounded tail.
+				this.lineCache.preserveKittyImages(this.previousLines.length);
+				buffer += `${verticalCursorMove(height)}\r\n`;
+			} else if (repaint) {
+				const oldTop = this.previousLines.length - previousCount;
+				const first = Math.max(prevViewportTop, oldTop);
+				if (previousCount)
+					buffer += this.lineCache.kittyRepaint(first, this.previousLines.length - 1, first).cleanup;
+				const up = Math.max(0, hardwareCursorRow - oldTop);
+				buffer += this.terminal.alternateScreen ? "\x1b[H" : `\r${verticalCursorMove(-up)}`;
 			}
+			// Reflow invalidates old cell widths. Clear the tail only after writing each replacement row.
+			rowWidths.length = newLines.length;
+			const visibleWidths = start ? [] : rowWidths;
+			buffer += paintChangedTerminalRows(
+				[],
+				visible,
+				0,
+				visible.length - 1,
+				width,
+				false,
+				repaint ? Array<number>(visible.length).fill(width) : undefined,
+				visibleWidths,
+			);
+			if (start) {
+				for (let i = 0; i < visibleWidths.length; i++) rowWidths[start + i] = visibleWidths[i]!;
+			}
+			buffer += eraseVacatedRows(previousCount, visible.length);
 			buffer += "\x1b[?2026l"; // End synchronized output
-			writeFrame(buffer, 0, lastRow, Math.max(0, newLines.length - height), clear);
+			writeFrame(buffer, 0, lastRow, top, true);
 		};
 
 		const logRedraw = (reason: string): void => {
@@ -1302,44 +1304,40 @@ export class TUI extends Container {
 			}
 		};
 
-		// First render - just output everything without clearing (assumes clean screen)
-		if (this.previousLines.length === 0 && !widthChanged && !heightChanged) {
-			logRedraw("first render");
-			fullRender(false);
+		if (force || this.previousLines.length === 0) {
+			logRedraw(force ? "forced repaint" : "first render");
+			fullRender();
 			return;
 		}
 
 		// Width changes always need a full re-render because wrapping changes.
 		if (widthChanged) {
 			logRedraw(`terminal width changed (${this.previousWidth} -> ${width})`);
-			fullRender(true);
+			fullRender();
 			return;
 		}
 
-		// Height changes normally need a full re-render to keep the visible viewport aligned,
-		// but Termux changes height when the software keyboard shows or hides.
-		// In that environment, a full redraw causes the entire history to replay on every toggle.
-		if (heightChanged && !isTermuxSession()) {
+		// Even a software keyboard resize only repaints the new viewport, never the saved history.
+		if (heightChanged) {
 			logRedraw(`terminal height changed (${this.previousHeight} -> ${height})`);
-			fullRender(true);
+			fullRender();
 			return;
 		}
 
-		// Content shrunk below the working area and no overlays - re-render to clear empty rows
-		// (overlays need the padding, so only do this when no overlays are active)
-		// Configurable via setClearOnShrink() or PI_CLEAR_ON_SHRINK=0 env var
+		// A shrinking buffer may expose rows that were above the last visible frame.
+		if (newLines.length < this.previousLines.length && prevViewportTop > 0) {
+			logRedraw("viewport moved up");
+			fullRender();
+			return;
+		}
 		if (this.clearOnShrink && newLines.length < this.maxLinesRendered && this.overlayStack.length === 0) {
 			logRedraw(`clearOnShrink (maxLinesRendered=${this.maxLinesRendered})`);
-			fullRender(true);
+			fullRender();
 			return;
 		}
 
 		const [firstChanged, changedThrough] = changedTerminalRows(this.previousLines, newLines);
 		const appendedLines = newLines.length > this.previousLines.length;
-		const lastChanged =
-			firstChanged === -1
-				? changedThrough
-				: this.lineCache.expandLastChangedForKittyImages(firstChanged, changedThrough, this.previousLines.length);
 		const appendStart = appendedLines && firstChanged === this.previousLines.length && firstChanged > 0;
 
 		// No changes - but still need to update hardware cursor position if it moved
@@ -1350,65 +1348,20 @@ export class TUI extends Container {
 			return;
 		}
 
-		// All changes are in deleted lines (nothing to render, just clear)
-		if (firstChanged >= newLines.length) {
-			if (this.previousLines.length > newLines.length) {
-				let buffer = "\x1b[?2026h";
-				buffer += this.deleteKittyImages(
-					this.lineCache.collectChangedKittyImageIds(firstChanged, lastChanged, this.previousLines.length),
-				);
-				// Move to end of new content (clamp to 0 for empty content)
-				const targetRow = lastRow;
-				if (targetRow < prevViewportTop) {
-					logRedraw(`deleted lines moved viewport up (${targetRow} < ${prevViewportTop})`);
-					fullRender(true);
-					return;
-				}
-				buffer += verticalCursorMove(computeLineDiff(targetRow));
-				buffer += "\r";
-				// Clear extra lines without scrolling
-				const extraLines = this.previousLines.length - newLines.length;
-				if (extraLines > height) {
-					logRedraw(`extraLines > height (${extraLines} > ${height})`);
-					fullRender(true);
-					return;
-				}
-				if (extraLines > 0) {
-					buffer += "\x1b[1B";
-				}
-				for (let i = 0; i < extraLines; i++) {
-					buffer += "\r\x1b[2K";
-					if (i < extraLines - 1) buffer += "\x1b[1B";
-				}
-				if (extraLines > 0) {
-					buffer += `\x1b[${extraLines}A`;
-				}
-				buffer += "\x1b[?2026l";
-				this.terminal.write(buffer);
-				this.cursorRow = targetRow;
-				this.hardwareCursorRow = targetRow;
-			}
-			commitRows(newLines.length);
-			this.previousViewportTop = prevViewportTop;
-			return;
-		}
-
 		// Differential rendering can only touch what was actually visible.
 		// If the first changed line is above the previous viewport, we need a full redraw.
 		if (firstChanged < prevViewportTop) {
 			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
-			fullRender(true);
+			fullRender();
 			return;
 		}
 
-		// Render from first changed line to end
-		// Build buffer with all updates wrapped in synchronized output
-		let buffer = "\x1b[?2026h"; // Begin synchronized output
-		buffer += this.deleteKittyImages(
-			this.lineCache.collectChangedKittyImageIds(firstChanged, lastChanged, this.previousLines.length),
-		);
+		// Build the update as one synchronized write, including removed rows.
+		const images = this.lineCache.kittyRepaint(firstChanged, changedThrough, prevViewportTop);
+		let buffer = `\x1b[?2026h${images.cleanup}`;
 		const prevViewportBottom = prevViewportTop + height - 1;
-		const moveTargetRow = appendStart ? firstChanged - 1 : firstChanged;
+		const deletedOnly = firstChanged >= newLines.length;
+		const moveTargetRow = deletedOnly ? lastRow : appendStart ? firstChanged - 1 : firstChanged;
 		if (moveTargetRow > prevViewportBottom) {
 			const currentScreenRow = Math.max(0, Math.min(height - 1, hardwareCursorRow - prevViewportTop));
 			const moveToBottom = height - 1 - currentScreenRow;
@@ -1428,33 +1381,23 @@ export class TUI extends Container {
 
 		buffer += appendStart ? "\r\n" : "\r"; // Move to column 0
 
-		const renderEnd = Math.min(lastChanged, newLines.length - 1);
-		buffer += this.lineCache.paintChangedRows(
-			this.previousLines,
-			newLines,
-			firstChanged,
-			renderEnd,
-			width,
-			renderEnd <= prevViewportBottom,
-		);
+		const renderEnd = Math.min(images.through, lastRow);
+		if (!deletedOnly) {
+			buffer += this.lineCache.paintChangedRows(
+				this.previousLines,
+				newLines,
+				firstChanged,
+				renderEnd,
+				width,
+				renderEnd <= prevViewportBottom,
+			);
+		}
 
-		// Track where cursor ended up after rendering
 		let finalCursorRow = renderEnd;
-
-		// If we had more lines before, clear them and move cursor back
 		if (this.previousLines.length > newLines.length) {
-			// Move to end of new content first if we stopped before it
-			if (renderEnd < newLines.length - 1) {
-				const moveDown = newLines.length - 1 - renderEnd;
-				buffer += `\x1b[${moveDown}B`;
-				finalCursorRow = newLines.length - 1;
-			}
-			const extraLines = this.previousLines.length - newLines.length;
-			for (let i = newLines.length; i < this.previousLines.length; i++) {
-				buffer += "\r\n\x1b[2K";
-			}
-			// Move cursor back to end of new content
-			buffer += `\x1b[${extraLines}A`;
+			buffer += verticalCursorMove(lastRow - renderEnd);
+			buffer += eraseVacatedRows(this.previousLines.length, newLines.length);
+			finalCursorRow = lastRow;
 		}
 
 		buffer += "\x1b[?2026l"; // End synchronized output

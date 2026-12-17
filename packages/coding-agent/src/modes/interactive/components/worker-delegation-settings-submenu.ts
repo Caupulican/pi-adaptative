@@ -3,7 +3,7 @@
  * preview while persisting only scope-local patches (preserving sibling pins and untouched keys across scopes).
  */
 
-import { type Component, Container, type SelectItem, type SettingItem } from "@caupulican/pi-tui";
+import { Container, type Focusable, type SelectItem, type SettingItem } from "@caupulican/pi-tui";
 import {
 	ORCHESTRATION_THINKING_LEVELS,
 	type OrchestrationModelBinding,
@@ -105,9 +105,10 @@ function defaultThinkingForPin(
 	return "off";
 }
 
-class WorkerRouteProvidersSubmenu extends Container {
+class WorkerRouteProvidersSubmenu extends Container implements Focusable {
 	private listMenu!: SelectSubmenu;
-	private child: Component | null = null;
+	private child: SelectSubmenu | ModelSelectionSubmenu | null = null;
+	private hasFocus = false;
 	private readonly scope: SettingsScope;
 	private readonly options: WorkerDelegationSubmenuOptions;
 	private readonly onDone: () => void;
@@ -270,12 +271,27 @@ class WorkerRouteProvidersSubmenu extends Container {
 		}
 	}
 
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		(this.child ?? this.listMenu).focused = value;
+	}
+
 	handleInput(data: string): void {
-		if (this.child) {
-			this.child.handleInput?.(data);
-			return;
+		const active = this.child ?? this.listMenu;
+		active.handleInput(data);
+		const next = this.child ?? this.listMenu;
+		if (active !== next) {
+			active.focused = false;
+			next.focused = this.focused;
 		}
-		this.listMenu.handleInput(data);
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		return (this.child ?? this.listMenu).renderInViewport(width, height);
 	}
 
 	render(width: number): string[] {

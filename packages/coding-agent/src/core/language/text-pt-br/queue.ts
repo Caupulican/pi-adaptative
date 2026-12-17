@@ -7,18 +7,21 @@
 import type { InterfaceText } from "../interface-text.ts";
 
 export const QUEUE = {
-	queued: (total: number, details: string) => `Na fila ${total} · ${details}`,
+	queued: (total: number) => `Na fila ${total}`,
 	steering: (count: number, onePerTurn: boolean) =>
 		`${count} ${count === 1 ? "mensagem de direcionamento" : "mensagens de direcionamento"} → ${
 			onePerTurn && count > 1 ? "uma por resposta do modelo" : "na próxima resposta do modelo"
 		}`,
 	followUp: (count: number) => `${count} de follow-up → depois desta execução`,
 	commands: (count: number) => `${count} ${count === 1 ? "comando" : "comandos"} → depois desta execução`,
-	sendNow: "enter envia agora",
+	sendNow: (keys: string) => `${keys} envia agora`,
 	editHint: (keys: string) => `${keys} editar`,
 
 	interrupting: (count: number) =>
 		`Interrompendo para enviar ${count} ${count === 1 ? "mensagem na fila" : "mensagens na fila"} agora`,
+	sessionChanging: "Troca de sessão em andamento. A mensagem continua na fila.",
+	waitingForRoot: "O envio imediato não foi concluído. Volte ao Root para recuperar a mensagem na fila.",
+	checkOriginalSession: "O envio imediato foi interrompido. Confira a sessão original antes de enviar de novo.",
 	sendNowFailed: (detail: string, withImages: boolean) =>
 		`Falha no envio imediato: ${detail}. A entrada da fila voltou para o editor${withImages ? " com as imagens" : ""}.`,
 	interruptFailed: (detail: string) => `Falha ao interromper: ${detail}`,

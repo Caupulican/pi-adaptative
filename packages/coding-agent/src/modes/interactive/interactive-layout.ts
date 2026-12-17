@@ -2,7 +2,7 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage } from "@caupulican/pi-ai";
-import type { Container, EditorComponent, TUI } from "@caupulican/pi-tui";
+import { type Container, type EditorComponent, isMouseSequence, type TUI } from "@caupulican/pi-tui";
 import { APP_NAME } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../../core/autonomy/lane-tracker.ts";
@@ -54,6 +54,7 @@ import {
 	type OperatorPovSource,
 } from "./components/operator-pov-bar.ts";
 import { isConversationMessage } from "./components/question-conversation.ts";
+import { TranscriptPager } from "./components/transcript-pager.ts";
 import {
 	type ActiveQuotaWindows,
 	mergeUsageSnapshots,
@@ -115,18 +116,48 @@ export interface InteractiveLayoutPort {
 	findModelName(modelRef: string): string | undefined;
 	/** The active chat container (Bot, Team, or Root) */
 	getActiveChatContainer?: () => Container;
+	getTargetMessagesForCopy(): readonly AgentMessage[] | undefined;
 	history?: WorkbenchHistoryPager;
 	/** Invalidate cached non-root chat containers */
 	onInvalidateCachedConversations?: () => void;
 	getConversationHeader?: WorkbenchOptions["conversationHeader"];
 	/** Opens the Bot & Team chat switcher from the header chip. */
 	onSwitchChat?: () => void;
+	onOpenTranscript?: () => void;
 	/** The Chats & Teams roster for the left pane; absent, the pane offers only the Graph. */
 	getChatRoster?: () => WorkbenchChatRosterSnapshot | undefined;
 	/** The persistent bots the roster lists, for the Team section; the roster and the Team read this one list. */
 	getPersistentBots?: () => readonly PersistentBotView[];
 	/** Resumes the chat the operator clicked on the Chats & Teams roster. */
 	onSelectChatTarget?: (target: ActiveChatTarget) => void;
+}
+
+/** The active target owns the entire copy, including when that chat has no messages yet. */
+export function* conversationMessagesForCopy(
+	port: Pick<
+		InteractiveLayoutPort,
+		"getTargetMessagesForCopy" | "getSession" | "getSessionManager" | "getStreamingMessage"
+	>,
+): IterableIterator<AgentMessage> {
+	const target = port.getTargetMessagesForCopy();
+	const aliases = port.getSession().peekPathAliasTable();
+	if (target !== undefined) {
+		for (const message of target) {
+			if (isConversationMessage(message) || message.role === "custom")
+				yield expandMessageTextForDisplay(aliases, message);
+		}
+		return;
+	}
+	const streaming = port.getStreamingMessage();
+	let sawStreaming = false;
+	for (const entry of port.getSessionManager().getBranch()) {
+		if (entry.type !== "message" || !isConversationMessage(entry.message)) continue;
+		const message = entry.message;
+		if (message === streaming || (message.role === "assistant" && message.timestamp === streaming?.timestamp))
+			sawStreaming = true;
+		yield expandMessageTextForDisplay(aliases, message);
+	}
+	if (streaming && !sawStreaming) yield expandMessageTextForDisplay(aliases, streaming);
 }
 
 function overridesStoredOAuth(registry: UsageOverviewRegistry, provider: string): boolean {
@@ -161,6 +192,36 @@ export interface HumanInputTally {
 	answered: number;
 }
 
+/** Mouse capture and dispatch must agree on which surface owns the next report. */
+export function bindWorkbenchInput(
+	ui: TUI,
+	controller: Pick<WorkbenchController, "cancelPointerGesture" | "handleInput">,
+	isInteractive: () => boolean,
+	mouseEnabled: () => boolean,
+): () => void {
+	const transcriptOwnsMouse = () => {
+		const focused = ui.getFocusedComponent?.();
+		if (!(focused instanceof TranscriptPager)) return false;
+		if (mouseEnabled()) return true;
+		focused.clearSelection();
+		return false;
+	};
+	ui.setMouseSuspendedPredicate?.(() => {
+		if (isInteractive()) return false;
+		controller.cancelPointerGesture();
+		return !transcriptOwnsMouse();
+	});
+	const stop = ui.addInputListener((data) => {
+		// Let the TUI deliver captured reports to the focused pager without waking background panes.
+		if (isMouseSequence(data) && transcriptOwnsMouse()) return undefined;
+		return controller.handleInput(data);
+	});
+	return () => {
+		stop();
+		ui.setMouseSuspendedPredicate?.(undefined);
+	};
+}
+
 /**
  * Owns the mounted Workbench and everything that follows it: its input listener, the session listeners
  * that feed the Decision graph, the flow trace and the question tally. Only this class writes them; the
@@ -169,7 +230,7 @@ export interface HumanInputTally {
 export class InteractiveLayout {
 	private readonly port: InteractiveLayoutPort;
 	private readonly graphProjection: WorkbenchViewProjection<DecisionGraphModel>;
-	private statusProjection?: WorkbenchViewProjection<OperatorPovSegment[]>;
+	private statusProjection?: WorkbenchViewProjection<{ segments: OperatorPovSegment[]; foregroundBusy: boolean }>;
 	private rosterProjection?: WorkbenchViewProjection<WorkbenchChatRosterSnapshot | undefined>;
 	/** What actually happened in the session, recorded where it happens; the graph views draw from it. */
 	private readonly flowTrace = new FlowTrace();
@@ -462,6 +523,8 @@ export class InteractiveLayout {
 				flow.observe(event);
 				rate.observe(event);
 				this.cacheClock.observe(event);
+				if (event.type === "compaction_start" || event.type === "compaction_end")
+					this.statusProjection?.markStale();
 				if (
 					event.type === "usage_updated" ||
 					event.type === "agent_end" ||
@@ -755,8 +818,6 @@ export class InteractiveLayout {
 		this.workbenchInputCleanup?.();
 		this.workbenchInputCleanup = undefined;
 		this.workbenchController?.dispose();
-		this.port.ui.setMouseSuspendedPredicate?.(undefined);
-		this.port.ui.terminal.setMouseSuspended?.(false);
 	}
 
 	mount(): void {
@@ -779,7 +840,6 @@ export class InteractiveLayout {
 				const session = port.getSession();
 				return session.model ? session.modelRegistry.isUsingSubscription(session.model) : false;
 			},
-			getSessionWorkState: () => port.getSession().getSessionWorkState(),
 			getSelfCompactionView: () => port.getSession().getSelfCompactionView(),
 			getWorkerCounts: () => {
 				const records = port.getSession().getLaneRecords();
@@ -803,18 +863,27 @@ export class InteractiveLayout {
 			getAdvisorBadge: () => advisorBadge(port.getSettings().getAdvisorSettings?.()),
 			getVerificationFindings: () => port.getSession().getSemanticVerificationObligations(),
 		};
-		const statusProjection = this.projectView(() =>
-			buildOperatorPovSegments(operatorStatusSource, { omitContext: true }),
-		);
+		const statusProjection = this.projectView(() => {
+			const state = port.getSession().getSessionWorkState();
+			return {
+				segments: buildOperatorPovSegments(
+					{ ...operatorStatusSource, getSessionWorkState: () => state },
+					{ omitContext: true },
+				),
+				// Compaction can settle before the next sample. Its busy flag never enables empty submit.
+				foregroundBusy: state.phase !== "compacting" && state.foregroundBusy,
+			};
+		});
 		this.statusProjection = statusProjection;
 		this.rosterProjection = this.projectView(() => port.getChatRoster?.());
 		const operatorStatus = new OperatorPovBarComponent(
-			() => statusProjection.read(),
+			() => statusProjection.read()?.segments,
 			() => statusProjection.markStale(),
 			() => {
 				// Compatibility loaders (e.g. extension indicators) are another source for the same row.
 				return port.activityLane?.readStatusRow(
 					port.statusContainer.children.length ? (width) => port.statusContainer.render(width) : undefined,
+					statusProjection.read()?.foregroundBusy,
 				);
 			},
 		);
@@ -852,37 +921,18 @@ export class InteractiveLayout {
 			viewportRows: () => port.ui.terminal.rows,
 		});
 		const isInteractive = () => !port.ui.hasOverlay() && port.editorContainer.children[0] === port.getEditor();
-		port.ui.setMouseSuspendedPredicate?.(() => {
-			const suspended = !isInteractive();
-			if (suspended) this.workbenchController?.cancelPointerGesture();
-			return suspended;
-		});
+		const mouseEnabled = () => port.getSettings().getWorkbenchSettings().mouse === "on";
 		this.workbenchController = new WorkbenchController(view, {
 			keybindings: port.keybindings,
 			isInteractive,
 			requestRender: () => port.ui.requestRender(),
 			requestPresentationRender: () => port.ui.requestPresentationRender(),
-			messages: function* (): IterableIterator<AgentMessage> {
-				let sawStreaming = false;
-				const session = port.getSession();
-				const aliases = session.peekPathAliasTable();
-				for (const entry of port.getSessionManager().getBranch()) {
-					if (entry.type !== "message" || !isConversationMessage(entry.message)) continue;
-					const message = entry.message;
-					if (
-						message === port.getStreamingMessage() ||
-						(message.role === "assistant" && message.timestamp === port.getStreamingMessage()?.timestamp)
-					)
-						sawStreaming = true;
-					yield expandMessageTextForDisplay(aliases, message);
-				}
-				const streamingMessage = port.getStreamingMessage();
-				if (streamingMessage && !sawStreaming) yield expandMessageTextForDisplay(aliases, streamingMessage);
-			},
+			messages: () => conversationMessagesForCopy(port),
 			copy: copyToClipboard,
 			notice: (text, error) => port.activityLane?.announce(text, error ? "failure" : "neutral"),
 			previewLimit: () => port.getSettings().getWorkbenchSettings().previews,
 			onSwitchChat: () => port.onSwitchChat?.(),
+			onOpenTranscript: port.onOpenTranscript,
 			onSelectChatTarget: (target) => port.onSelectChatTarget?.(target),
 			persistentTeams: () => port.getSession().listPersistentTeams(),
 			persistentBots: () => port.getPersistentBots?.() ?? [],
@@ -906,7 +956,7 @@ export class InteractiveLayout {
 			activeBackgroundCount: () => port.activityLane?.getItems().filter(isBackgroundToolActivityItem).length ?? 0,
 			// The terminal owns the mouse unless the operator hands it over; the choice persists.
 			mouse: {
-				enabled: () => port.getSettings().getWorkbenchSettings().mouse === "on",
+				enabled: mouseEnabled,
 				set: (enabled) => {
 					port.getSettings().setWorkbenchSetting("mouse", enabled ? "on" : "off");
 					port.ui.terminal.setMouseTracking?.(enabled);
@@ -964,7 +1014,7 @@ export class InteractiveLayout {
 		const stored = port.getSettings().getWorkbenchSettings();
 		view.setMouseMode(stored.mouse === "on");
 		view.applyGeometry(stored);
-		this.workbenchInputCleanup = port.ui.addInputListener((data) => this.workbenchController?.handleInput(data));
+		this.workbenchInputCleanup = bindWorkbenchInput(port.ui, this.workbenchController, isInteractive, mouseEnabled);
 		port.ui.addChild(view);
 	}
 }

@@ -22,6 +22,9 @@ export const CONFIG_SCREEN = {
 		projectSettings: "Project settings",
 	},
 	title: "Resource Configuration",
+	space: "Space",
+	toggle: "toggle",
+	close: "close",
 	filter: "Type to filter resources",
 	empty: "No resources found",
 	backup: {

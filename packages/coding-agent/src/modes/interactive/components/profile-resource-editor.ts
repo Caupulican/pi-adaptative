@@ -342,7 +342,7 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 		this.footerText.setText(this.getFooterText());
 	}
 
-	private updateList(): void {
+	protected updateList(): void {
 		const { listContainer } = this;
 		listContainer.clear();
 
@@ -358,7 +358,7 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			return;
 		}
 
-		const range = this.listState.visitVisible(this.maxVisible, (item, _index, isSelected) => {
+		this.renderChoices(this.listState, this.maxVisible, (item, _index, isSelected) => {
 			let resourceText = isSelected ? theme.fg("accent", item.label) : item.label;
 
 			if (item.isMissing) {
@@ -378,8 +378,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 
 			this.appendToggleRow(isSelected, resourceText, item.enabled);
 		});
-
-		this.listState.appendScrollInfo(listContainer, range);
 
 		// Update description area for current selection
 		const selectedItem = this.listState.selected;

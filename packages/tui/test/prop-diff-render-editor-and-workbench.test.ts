@@ -2,10 +2,10 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { fuzzyFilter, fuzzyMatch } from "../src/fuzzy.ts";
 import { KillRing } from "../src/kill-ring.ts";
-import { extractAnsiCode } from "../src/terminal-line-sanitize.ts";
 import { changedTerminalRows, paintChangedTerminalRows } from "../src/terminal-render-diff.ts";
 import { UndoStack } from "../src/undo-stack.ts";
-import { fitToWidth, getGraphemeSegmenter, visibleWidth } from "../src/utils.ts";
+import { fitToWidth } from "../src/utils.ts";
+import { extractVisibleCells, simulateTerminalPaint } from "./terminal-buffer.ts";
 
 const NUM_RUNS = 120;
 const MODEL_NUM_RUNS = 60;
@@ -23,124 +23,12 @@ const rowArb = fc
 	)
 	.map((parts) => parts.join(""));
 
-function extractVisibleCells(row: string): string[] {
-	const cells: string[] = [];
-	const segmenter = getGraphemeSegmenter();
-	let i = 0;
-	while (i < row.length) {
-		const ansi = extractAnsiCode(row, i);
-		if (ansi) {
-			i += ansi.length;
-			continue;
-		}
-		let nextEsc = row.indexOf("\x1b", i);
-		if (nextEsc === -1) nextEsc = row.length;
-		for (const { segment } of segmenter.segment(row.slice(i, nextEsc))) {
-			const w = visibleWidth(segment);
-			if (w <= 0) continue;
-			cells.push(segment);
-			for (let k = 1; k < w; k++) cells.push("");
-		}
-		i = nextEsc;
-	}
-	return cells;
-}
-
 function trimTrailingSpaces(cells: readonly string[]): string[] {
 	const out = [...cells];
 	while (out.length > 0 && (out[out.length - 1] === " " || out[out.length - 1] === undefined)) {
 		out.pop();
 	}
 	return out;
-}
-
-function simulateTerminalPaint(
-	previous: readonly string[],
-	output: string,
-	startRow: number,
-	width: number,
-): string[][] {
-	const screen: string[][] = previous.map((line) => extractVisibleCells(fitToWidth(line, width)));
-	const segmenter = getGraphemeSegmenter();
-	let row = startRow;
-	let col = 0;
-	const ensureRow = (r: number) => {
-		while (screen.length <= r) screen.push([]);
-	};
-	ensureRow(row);
-
-	const writeChar = (segment: string, w: number) => {
-		ensureRow(row);
-		const cells = screen[row]!;
-		while (cells.length < col) cells.push(" ");
-		// If overwriting the trailing half of a wide char, blank its leading cell.
-		if (cells[col] === "" && col > 0) cells[col - 1] = " ";
-		// If overwriting the leading cell of a wide char, blank its trailing cell.
-		if (cells[col] !== undefined && cells[col] !== "" && cells[col + 1] === "") {
-			cells[col + 1] = " ";
-		}
-		cells[col] = segment;
-		if (w === 2) {
-			if (cells[col + 1] !== undefined && cells[col + 1] !== "" && cells[col + 2] === "") {
-				cells[col + 2] = " ";
-			}
-			cells[col + 1] = "";
-		}
-		col += w;
-	};
-
-	let i = 0;
-	while (i < output.length) {
-		const ch = output[i]!;
-		if (ch === "\r") {
-			col = 0;
-			i++;
-			continue;
-		}
-		if (ch === "\n") {
-			row += 1;
-			ensureRow(row);
-			i++;
-			continue;
-		}
-		if (ch === "\x1b") {
-			const ansi = extractAnsiCode(output, i);
-			if (ansi) {
-				const code = ansi.code;
-				if (code === "\x1b[K") {
-					ensureRow(row);
-					screen[row]!.length = Math.min(screen[row]!.length, col);
-				} else if (code === "\x1b[2K") {
-					ensureRow(row);
-					screen[row]!.length = 0;
-				} else {
-					const downMatch = /^\x1b\[(\d+)B$/.exec(code);
-					if (downMatch) {
-						row += Number(downMatch[1]);
-						ensureRow(row);
-					}
-				}
-				i += ansi.length;
-				continue;
-			}
-		}
-		let nextCtrl = i;
-		while (
-			nextCtrl < output.length &&
-			output[nextCtrl] !== "\r" &&
-			output[nextCtrl] !== "\n" &&
-			output[nextCtrl] !== "\x1b"
-		) {
-			nextCtrl++;
-		}
-		for (const { segment } of segmenter.segment(output.slice(i, nextCtrl))) {
-			const w = visibleWidth(segment);
-			if (w > 0) writeChar(segment, w);
-		}
-		i = nextCtrl;
-	}
-
-	return screen;
 }
 
 describe("differential terminal rendering, editor stacks, and fuzzy search properties", () => {

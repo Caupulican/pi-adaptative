@@ -15,7 +15,7 @@ export interface LibraryText {
 	/** A select list whose search matches nothing. */
 	noMatchingCommands: string;
 	/** The hint under a settings list: the keys that change a setting, and whether typing searches first. */
-	settingsHint: (searchable: boolean) => string;
+	settingsHint: (searchable: boolean, confirm?: string, cancel?: string, allowSpace?: boolean) => string;
 	/** The loader's message when its owner gives none. */
 	loading: string;
 	/** The border a scrolled edit frame draws above (`↑`) or below (`↓`) the lines it hides. */
@@ -31,8 +31,12 @@ export const ENGLISH_LIBRARY_TEXT: LibraryText = {
 	noSettingsAvailable: "No settings available",
 	noMatchingSettings: "No matching settings",
 	noMatchingCommands: "No matching commands",
-	settingsHint: (searchable) =>
-		searchable ? "Type to search · Enter/Space to change · Esc to cancel" : "Enter/Space to change · Esc to cancel",
+	settingsHint: (searchable, confirm = "Enter", cancel = "Esc", allowSpace = true) => {
+		const change = [confirm, allowSpace && "Space"].filter(Boolean).join("/");
+		return [searchable && "Type to search", change && `${change} to change`, cancel && `${cancel} to cancel`]
+			.filter(Boolean)
+			.join(" · ");
+	},
 	loading: "Loading...",
 	scrollBorder: (direction, hiddenLines) => `─── ${direction} ${hiddenLines} more `,
 	alert: {

@@ -1022,9 +1022,6 @@ class WarningSettingsSubmenu extends SettingsListSubmenu {
 	}
 }
 
-/**
- * Main settings selector component.
- */
 export class SettingsSelectorComponent extends Container {
 	private settingsList: SettingsList;
 
@@ -1705,9 +1702,7 @@ export class SettingsSelectorComponent extends Container {
 			},
 		});
 
-		// Add borders
 		this.addChild(new DynamicBorder());
-
 		this.settingsList = new SettingsList(
 			items,
 			10,
@@ -1725,5 +1720,9 @@ export class SettingsSelectorComponent extends Container {
 
 	getSettingsList(): SettingsList {
 		return this.settingsList;
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		return this.settingsList.renderInViewport(width, height);
 	}
 }

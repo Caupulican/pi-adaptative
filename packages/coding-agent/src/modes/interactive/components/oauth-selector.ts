@@ -75,18 +75,16 @@ export class OAuthSelectorComponent extends SearchableListSurface {
 		);
 	}
 
-	private updateList(): void {
+	protected updateList(): void {
 		const { listContainer } = this;
 		listContainer.clear();
-		const range = this.listState.visitVisible(8, (provider, _index, isSelected) => {
+		this.renderChoices(this.listState, 8, (provider, _index, isSelected) => {
 			const statusIndicator = this.formatStatusIndicator(provider);
 			const loginLabelSuffix = provider.loginLabel ? theme.fg("muted", ` — ${provider.loginLabel}`) : "";
 			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const name = theme.fg(isSelected ? "accent" : "text", provider.name);
 			listContainer.addChild(new TruncatedText(prefix + name + statusIndicator + loginLabelSuffix, 1, 0));
 		});
-		const scrollText = this.listState.getScrollText(range);
-		if (scrollText) listContainer.addChild(new TruncatedText(scrollText, 1, 0));
 
 		// Show "no providers" if empty
 		if (this.listState.items.length === 0) {

@@ -583,11 +583,11 @@ if (matchesKey(data, Key.enter)) {
 
 ## Differential Rendering
 
-The TUI uses three rendering strategies:
+The renderer owns the visible application rows. It never erases saved terminal lines during a redraw.
 
-1. **First Render**: Output all lines without clearing scrollback
-2. **Width Changed or Change Above Viewport**: Clear screen and full re-render
-3. **Normal Update**: Move cursor to first changed line, clear to end, render changed lines
+1. The first inline frame starts at the current cursor. On the alternate screen, the renderer fits the frame to the viewport.
+2. Ordinary updates repaint changed rows and clear stale row contents. A forced redraw or resize repaints the visible region. When narrowing could have rewrapped inline history, the renderer can start a fresh visible frame below the old one to preserve earlier output. Saved Kitty image placements are protected from later cleanup.
+3. Standalone selectors and overlays can implement `renderInViewport(width, height)`. When the natural height overflows, use the supplied rows to show the active choice and its input before optional detail. Existing components can keep using `render(width)`.
 
 All updates are wrapped in **synchronized output** (`\x1b[?2026h` ... `\x1b[?2026l`) for atomic, flicker-free rendering.
 

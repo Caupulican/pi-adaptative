@@ -4,6 +4,7 @@ import {
 	type Focusable,
 	getKeybindings,
 	Input,
+	listNavigationIndex,
 	Spacer,
 	Text,
 	truncateToWidth,
@@ -27,7 +28,7 @@ import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.
 import { theme } from "../../../presentation/theme-model.ts";
 import { renderTitleBadge } from "../../../presentation/tool-title.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { finishHistorySelector, getCenteredVisibleRange } from "./selector-list.ts";
+import { finishHistorySelector, getCenteredVisibleRange, historyChoicePrefix } from "./selector-list.ts";
 
 type FlatNode = FlatSessionTreeNode<SessionTreeNode>;
 
@@ -60,7 +61,8 @@ class TreeList implements Component {
 	private filteredNodes: FlatNode[] = [];
 	private selectedIndex = 0;
 	private currentLeafId: string | null;
-	private maxVisibleLines: number;
+	private readonly maxVisibleLines: number;
+	private pageRows: number;
 	private filterMode: FilterMode = "default";
 	private searchQuery = "";
 	private toolCallMap: Map<string, ToolCallInfo> = new Map();
@@ -84,6 +86,7 @@ class TreeList implements Component {
 	) {
 		this.currentLeafId = currentLeafId;
 		this.maxVisibleLines = maxVisibleLines;
+		this.pageRows = maxVisibleLines;
 		this.filterMode = initialFilterMode ?? "default";
 		this.flatNodes = flattenSessionTree(tree, currentLeafId ? new Set([currentLeafId]) : new Set());
 		this.indexToolCalls();
@@ -381,8 +384,10 @@ class TreeList implements Component {
 		return labels;
 	}
 
-	render(width: number): string[] {
+	render(width: number, height?: number): string[] {
 		const lines: string[] = [];
+		const showStatus = height === undefined || height >= 3;
+		this.pageRows = height === undefined ? this.maxVisibleLines : Math.max(1, height - Number(showStatus));
 
 		if (this.filteredNodes.length === 0) {
 			const words = interfaceText().selectors.tree;
@@ -392,13 +397,13 @@ class TreeList implements Component {
 			lines.push(
 				truncateToWidth(theme.fg("dim", words.emptyHints(clearSearchKey, resetKey, this.getStatusLabels())), width),
 			);
-			return lines;
+			return lines.slice(0, height);
 		}
 
 		const { startIndex, endIndex } = getCenteredVisibleRange(
 			this.selectedIndex,
 			this.filteredNodes.length,
-			this.maxVisibleLines,
+			this.pageRows,
 		);
 
 		for (let i = startIndex; i < endIndex; i++) {
@@ -407,11 +412,9 @@ class TreeList implements Component {
 			const isSelected = i === this.selectedIndex;
 
 			// Build line: cursor + prefix + path marker + label + content
-			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
-
 			const isFolded = this.foldedNodes.has(entry.id);
 			const branchMiddle = isFolded ? "⊞" : this.isFoldable(entry.id) ? "⊟" : "─";
-			const prefix = buildTreePrefix(flatNode, branchMiddle);
+			const prefix = historyChoicePrefix(isSelected, width, buildTreePrefix(flatNode, branchMiddle));
 
 			// Fold marker for nodes without connectors (roots)
 			const showsFoldInConnector = flatNode.showConnector && !flatNode.isVirtualRootChild;
@@ -428,19 +431,20 @@ class TreeList implements Component {
 					: "";
 			const content = this.getEntryDisplayText(flatNode.node, isSelected);
 
-			let line = cursor + theme.fg("dim", prefix) + foldMarker + pathMarker + label + labelTimestamp + content;
+			let line = prefix + foldMarker + pathMarker + label + labelTimestamp + content;
 			if (isSelected) {
 				line = theme.bg("selectedBg", line);
 			}
 			lines.push(truncateToWidth(line, width));
 		}
 
-		lines.push(
-			truncateToWidth(
-				theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filteredNodes.length})${this.getStatusLabels()}`),
-				width,
-			),
-		);
+		if (showStatus)
+			lines.push(
+				truncateToWidth(
+					theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filteredNodes.length})${this.getStatusLabels()}`),
+					width,
+				),
+			);
 
 		return lines;
 	}
@@ -601,10 +605,9 @@ class TreeList implements Component {
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredNodes.length - 1 : this.selectedIndex - 1;
-		} else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = this.selectedIndex === this.filteredNodes.length - 1 ? 0 : this.selectedIndex + 1;
+		const next = listNavigationIndex(keyData, this.selectedIndex, this.filteredNodes.length, this.pageRows, kb);
+		if (next !== undefined) {
+			this.selectedIndex = next;
 		} else if (kb.matches(keyData, "app.tree.foldOrUp")) {
 			const currentId = this.filteredNodes[this.selectedIndex]?.node.entry.id;
 			if (currentId && this.isFoldable(currentId) && !this.foldedNodes.has(currentId)) {
@@ -621,12 +624,10 @@ class TreeList implements Component {
 			} else {
 				this.selectedIndex = this.findBranchSegmentStart("down");
 			}
-		} else if (kb.matches(keyData, "tui.editor.cursorLeft") || kb.matches(keyData, "tui.select.pageUp")) {
-			// Page up
-			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisibleLines);
-		} else if (kb.matches(keyData, "tui.editor.cursorRight") || kb.matches(keyData, "tui.select.pageDown")) {
-			// Page down
-			this.selectedIndex = Math.min(this.filteredNodes.length - 1, this.selectedIndex + this.maxVisibleLines);
+		} else if (kb.matches(keyData, "tui.editor.cursorLeft")) {
+			this.selectedIndex = Math.max(0, this.selectedIndex - this.pageRows);
+		} else if (kb.matches(keyData, "tui.editor.cursorRight")) {
+			this.selectedIndex = Math.max(0, Math.min(this.filteredNodes.length - 1, this.selectedIndex + this.pageRows));
 		} else if (kb.matches(keyData, "tui.select.confirm")) {
 			const selected = this.filteredNodes[this.selectedIndex];
 			if (selected && this.onSelect) {
@@ -764,19 +765,24 @@ class LabelInput implements Component, Focusable {
 
 	invalidate(): void {}
 
-	render(width: number): string[] {
+	render(width: number, height = 3): string[] {
 		const lines: string[] = [];
-		const indent = "  ";
+		const indent = width >= 5 ? "  " : "";
 		const words = interfaceText().selectors.tree;
 		const availableWidth = width - visibleWidth(indent);
-		lines.push(truncateToWidth(`${indent}${theme.fg("muted", words.labelPrompt)}`, width));
-		lines.push(...this.input.render(availableWidth).map((line) => truncateToWidth(`${indent}${line}`, width)));
+		if (height >= 2) lines.push(truncateToWidth(`${indent}${theme.fg("muted", words.labelPrompt)}`, width));
 		lines.push(
-			truncateToWidth(
-				`${indent}${keyHint("tui.select.confirm", interfaceText().selectors.shared.save)}  ${keyHint("tui.select.cancel", interfaceText().selectors.shared.cancel)}`,
-				width,
-			),
+			...this.input
+				.render(availableWidth)
+				.map((line) => truncateToWidth(`${indent}${line}`, width, "", false, true)),
 		);
+		if (height >= 3)
+			lines.push(
+				truncateToWidth(
+					`${indent}${keyHint("tui.select.confirm", interfaceText().selectors.shared.save)}  ${keyHint("tui.select.cancel", interfaceText().selectors.shared.cancel)}`,
+					width,
+				),
+			);
 		return lines;
 	}
 
@@ -798,6 +804,7 @@ class LabelInput implements Component, Focusable {
  */
 export class TreeSelectorComponent extends Container implements Focusable {
 	private treeList: TreeList;
+	private readonly searchLine: SearchLine;
 	private labelInput: LabelInput | null = null;
 	private labelInputContainer: Container;
 	private treeContainer: Container;
@@ -864,12 +871,24 @@ export class TreeSelectorComponent extends Container implements Focusable {
 				0,
 			),
 		);
-		this.addChild(new SearchLine(this.treeList));
+		this.searchLine = new SearchLine(this.treeList);
+		this.addChild(this.searchLine);
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
 		this.addChild(this.treeContainer);
 		this.addChild(this.labelInputContainer);
 		finishHistorySelector(this, tree.length, onCancel);
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const rows = Math.max(1, Math.floor(height));
+		if (this.labelInput) {
+			const target = rows >= 2 ? this.treeList.render(width, 1) : [];
+			return [...target, ...this.labelInput.render(width, rows - target.length)];
+		}
+		const heading = rows >= 6 ? [truncateToWidth(theme.bold(interfaceText().selectors.tree.title), width)] : [];
+		if (rows >= 2) heading.push(...this.searchLine.render(width));
+		return [...heading, ...this.treeList.render(width, rows - heading.length)];
 	}
 
 	private showLabelInput(entryId: string, currentLabel: string | undefined): void {

@@ -21,7 +21,7 @@ import { keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { canonicalizePath as _canonicalizePath } from "../../../utils/paths.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { clampSelectorIndex, SelectorListState } from "./selector-list.ts";
+import { historyChoicePrefix, SelectorListState } from "./selector-list.ts";
 import {
 	type AllScopeMode,
 	beginSessionListLoad,
@@ -119,6 +119,10 @@ class SessionSelectorHeader implements Component {
 
 	setShowRenameHint(show: boolean): void {
 		this.showRenameHint = show;
+	}
+
+	get hasPriorityHint(): boolean {
+		return this.confirmingDeletePath !== null || this.statusMessage !== null;
 	}
 
 	setConfirmingDeletePath(path: string | null): void {
@@ -318,7 +322,9 @@ class SessionList implements Component, Focusable {
 	public onDeleteSession?: (sessionPath: string) => Promise<void>;
 	public onRenameSession?: (sessionPath: string) => void;
 	public onError?: (message: string) => void;
-	private maxVisible: number = 10; // Max sessions visible (one line each)
+	private readonly maxVisible = 10;
+	private viewportHeight: number | undefined;
+	private confirmationVisible = true;
 
 	// Focusable implementation - propagate to searchInput for IME cursor positioning
 	get focused(): boolean {
@@ -382,6 +388,8 @@ class SessionList implements Component, Focusable {
 				? flattenSessionTree(buildSessionTree(filtered))
 				: filtered.map((session) => ({ session, depth: 0, isLast: true, ancestorContinues: [] }));
 		this.list.refresh(rows, previousPath ? (node) => node.session.path === previousPath : undefined);
+		if (this.confirmingDeletePath && this.getSelectedSessionPath() !== this.confirmingDeletePath)
+			this.setConfirmingDeletePath(null);
 	}
 
 	private setConfirmingDeletePath(path: string | null): void {
@@ -409,12 +417,14 @@ class SessionList implements Component, Focusable {
 
 	invalidate(): void {}
 
-	render(width: number): string[] {
+	render(width: number, height?: number, confirmationVisible = true): string[] {
+		this.confirmationVisible = confirmationVisible;
+		this.viewportHeight = height;
 		const lines: string[] = [];
 
 		// Render search input
-		lines.push(...this.searchInput.render(width));
-		lines.push(""); // Blank line after search
+		if (height !== 1 || this.list.items.length === 0) lines.push(...this.searchInput.render(width));
+		if (height === undefined || height >= 5) lines.push("");
 
 		if (this.list.items.length === 0) {
 			if (this.loading) {
@@ -443,13 +453,16 @@ class SessionList implements Component, Focusable {
 			return lines;
 		}
 
-		const range = this.list.visitVisible(this.maxVisible, (node, _index, isSelected) => {
+		const showScroll = height === undefined || height >= 4;
+		const choiceRows =
+			height === undefined ? this.maxVisible : Math.max(1, height - lines.length - Number(showScroll));
+		const range = this.list.visitVisible(Math.min(this.maxVisible, choiceRows), (node, _index, isSelected) => {
 			const session = node.session;
 			const isConfirmingDelete = session.path === this.confirmingDeletePath;
 			const isCurrent = this.isCurrentSessionPath(session.path);
 
 			// Build tree prefix
-			const prefix = this.buildTreePrefix(node);
+			const prefix = historyChoicePrefix(isSelected, width, this.buildTreePrefix(node));
 
 			// Session display text (name or first message)
 			const hasName = !!session.name;
@@ -467,13 +480,10 @@ class SessionList implements Component, Focusable {
 				rightPart = `${shortenPath(session.path)} ${rightPart}`;
 			}
 
-			// Cursor
-			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
-
 			// Calculate available width for message
 			const prefixWidth = visibleWidth(prefix);
 			const rightWidth = visibleWidth(rightPart) + 2; // +2 for spacing
-			const availableForMsg = width - 2 - prefixWidth - rightWidth; // -2 for cursor
+			const availableForMsg = width - prefixWidth - rightWidth;
 
 			const truncatedMsg = truncateToWidth(normalizedMessage, Math.max(10, availableForMsg), "…");
 
@@ -492,7 +502,7 @@ class SessionList implements Component, Focusable {
 			}
 
 			// Build line
-			const leftPart = cursor + theme.fg("dim", prefix) + styledMsg;
+			const leftPart = prefix + styledMsg;
 			const leftWidth = visibleWidth(leftPart);
 			const spacing = Math.max(1, width - leftWidth - visibleWidth(rightPart));
 			const styledRight = theme.fg(isConfirmingDelete ? "error" : "dim", rightPart);
@@ -504,7 +514,7 @@ class SessionList implements Component, Focusable {
 			lines.push(truncateToWidth(line, width));
 		});
 		const scroll = this.list.getScrollText(range, width);
-		if (scroll) lines.push(scroll);
+		if (scroll && showScroll) lines.push(scroll);
 
 		return lines;
 	}
@@ -521,6 +531,15 @@ class SessionList implements Component, Focusable {
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
+		if (
+			this.viewportHeight === 1 &&
+			(kb.matches(keyData, "app.session.delete") ||
+				kb.matches(keyData, "app.session.deleteNoninvasive") ||
+				(!this.confirmationVisible &&
+					this.confirmingDeletePath !== null &&
+					kb.matches(keyData, "tui.select.confirm")))
+		)
+			return;
 
 		// Handle delete confirmation state first - intercept all keys
 		if (this.confirmingDeletePath !== null) {
@@ -579,10 +598,6 @@ class SessionList implements Component, Focusable {
 			}
 		} else if (this.list.handleNavigation(keyData, "clamp", kb)) {
 			return;
-		} else if (kb.matches(keyData, "tui.select.pageUp") || kb.matches(keyData, "tui.select.pageDown")) {
-			const delta = kb.matches(keyData, "tui.select.pageUp") ? -this.maxVisible : this.maxVisible;
-			this.list.selectedIndex = clampSelectorIndex(this.list.selectedIndex + delta, this.list.items.length);
-			return;
 		} else if (kb.matches(keyData, "tui.select.confirm")) {
 			this.confirmSelected();
 			return;
@@ -613,6 +628,30 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		}
 
 		this.sessionList.handleInput(data);
+	}
+
+	/** Render the picker within the workbench's available rows, keeping its active choice visible. */
+	renderInViewport(width: number, height: number): string[] {
+		const rows = Math.max(1, Math.floor(height));
+		if (this.mode === "rename") {
+			const text = interfaceText().selectors.session;
+			const input = this.renameInput.render(width);
+			const hint = truncateToWidth(
+				text.renameHint(keyText("tui.select.confirm"), keyText("tui.select.cancel")),
+				width,
+			);
+			const status = this.renameStatusText.render(width).filter((line) => visibleWidth(line.trim()) > 0);
+			return [
+				...(rows >= 3 ? [truncateToWidth(theme.bold(text.renameTitle), width)] : []),
+				...input,
+				...status,
+				hint,
+			].slice(0, rows);
+		}
+		const header = this.header.render(width);
+		// The confirmation or status row takes precedence over optional title and keyboard help.
+		const heading = rows >= 5 ? header : rows >= 3 || (rows >= 2 && this.header.hasPriorityHint) ? [header[1]!] : [];
+		return [...heading, ...this.sessionList.render(width, rows - heading.length, heading.length > 0)].slice(0, rows);
 	}
 
 	private canRename = true;
@@ -676,8 +715,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	}
 	set focused(value: boolean) {
 		this._focused = value;
-		this.sessionList.focused = value;
-		this.renameInput.focused = value;
+		this.sessionList.focused = value && this.mode === "list";
+		this.renameInput.focused = value && this.mode === "rename";
 	}
 
 	private buildBaseLayout(content: Component, options?: { showHeader?: boolean }): void {
@@ -896,7 +935,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.mode = "rename";
 		this.renameTargetPath = sessionPath;
 		this.renameInput.setValue(currentName ?? "");
-		this.renameInput.focused = true;
+		this.focused = this._focused;
 
 		this.renameStatusText.setText("");
 		const panel = new Container();
@@ -920,6 +959,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 	private exitRenameMode(): void {
 		this.mode = "list";
+		this.focused = this._focused;
 		this.renameTargetPath = null;
 		this.renameStatusText.setText("");
 

@@ -53,9 +53,12 @@ function createHost() {
 	return { host, slot, editor, above, below, tui };
 }
 
-it("keeps one spacer above the editor and disposes widgets on relocation, removal and reset", () => {
+it("spaces only mounted above-editor widgets and disposes widgets on relocation, removal and reset", () => {
 	const { host, above, below, tui } = createHost();
 	const ui = host.createExtensionUIContext();
+	host.renderWidgets();
+	expect(above.render(40)).toEqual([]);
+	expect(below.render(40)).toEqual([]);
 	const widget = (label: string) => ({ render: () => [label], invalidate() {}, dispose: vi.fn() });
 	const first = widget("first");
 	const moved = widget("moved");
@@ -69,13 +72,14 @@ it("keeps one spacer above the editor and disposes widgets on relocation, remova
 	expect(below.render(40)).toEqual(["moved"]);
 	ui.setWidget("two", undefined);
 	expect(last.dispose).toHaveBeenCalledOnce();
-	expect(above.render(40)).toEqual([""]);
+	expect(above.render(40)).toEqual([]);
+	expect(below.render(40)).toEqual(["moved"]);
 	expect(tui.setFocus).not.toHaveBeenCalled();
 	expect(tui.restoreFocus).not.toHaveBeenCalled();
 	host.resetExtensionUI();
 	expect(moved.dispose).toHaveBeenCalledOnce();
 	expect(below.render(40)).toEqual([]);
-	expect(above.render(40)).toEqual([""]);
+	expect(above.render(40)).toEqual([]);
 });
 
 it("honors an abort between requesting questions and mounting the dialog", async () => {

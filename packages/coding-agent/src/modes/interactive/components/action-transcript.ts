@@ -12,6 +12,11 @@ export const ACTION_TRANSCRIPT_SEGMENT_LIMIT = 256;
 
 export { bumpActionTranscriptEpoch, getActionTranscriptEpoch };
 
+/** A running action paints a live clock in the expanded transcript. */
+export function expandedActionRevision(action: ToolExecutionComponent): number | undefined {
+	return action.isToolPartial() ? undefined : action.actionRevision;
+}
+
 /**
  * The single history projection for model-invoked actions.
  *
@@ -34,9 +39,12 @@ export class ActionTranscriptComponent implements Component {
 	 * carry a running clock, so no cached row may be reused for them.
 	 */
 	get renderRevision(): number | undefined {
-		if (this.transcriptExpanded && this.actions.some((action) => action.isToolPartial())) return undefined;
 		let revision = this.revision;
-		for (const action of this.actions) revision = (revision * 31 + action.actionRevision) | 0;
+		for (const action of this.actions) {
+			const current = this.transcriptExpanded ? expandedActionRevision(action) : action.actionRevision;
+			if (current === undefined) return undefined;
+			revision = (revision * 31 + current) | 0;
+		}
 		return revision;
 	}
 
@@ -51,6 +59,10 @@ export class ActionTranscriptComponent implements Component {
 
 	actionComponents(): readonly ToolExecutionComponent[] {
 		return this.actions;
+	}
+
+	get expanded(): boolean {
+		return this.transcriptExpanded;
 	}
 
 	conversationComponents(): readonly Component[] {
@@ -96,14 +108,17 @@ export class ActionTranscriptComponent implements Component {
 		const total = this.actions.length;
 		let pending = 0;
 		let failed = 0;
+		let confirmed = true;
 		for (const action of this.actions) {
-			if (action.isToolPartial()) pending++;
+			const outcome = action.executionState.receiptOutcome;
+			if (outcome !== "success" && outcome !== "error") confirmed = false;
+			if (action.isToolPartial() || outcome === "running") pending++;
 			if (action.isToolError()) failed++;
 		}
 		const text = interfaceText().conversation;
 		const failureSuffix = failed > 0 ? text.actionFailure(failed) : "";
-		const color = failed > 0 ? "error" : pending > 0 ? "accent" : "success";
-		const summary = `${theme.fg(color, "•")} ${theme.bold(text.actionStatus(pending, total))}${theme.fg(
+		const color = failed > 0 ? "error" : pending > 0 ? "accent" : confirmed ? "success" : "muted";
+		const summary = `${theme.fg(color, "•")} ${theme.bold(text.actionStatus(pending, total, confirmed))}${theme.fg(
 			"dim",
 			`${failureSuffix} · ${keyText("app.transcript.open")} ${text.viewTranscript}`,
 		)}`;

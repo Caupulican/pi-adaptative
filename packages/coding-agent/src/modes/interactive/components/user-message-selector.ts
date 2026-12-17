@@ -10,7 +10,7 @@ import {
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { finishHistorySelector, SelectorListState } from "./selector-list.ts";
+import { finishHistorySelector, historyChoicePrefix, SelectorListState } from "./selector-list.ts";
 
 interface UserMessageItem {
 	id: string; // Entry ID in the session
@@ -25,7 +25,7 @@ class UserMessageList implements Component {
 	private readonly list = new SelectorListState<UserMessageItem>();
 	public onSelect?: (entryId: string) => void;
 	public onCancel?: () => void;
-	private maxVisible: number = 10; // Max messages visible
+	private readonly maxVisible = 10;
 
 	constructor(messages: UserMessageItem[], initialSelectedId?: string) {
 		// Store messages in chronological order (oldest to newest)
@@ -39,35 +39,27 @@ class UserMessageList implements Component {
 		// No cached state to invalidate currently
 	}
 
-	render(width: number): string[] {
+	render(width: number, height?: number): string[] {
 		const lines: string[] = [];
+		const text = interfaceText().selectors.userMessage;
+		const count = this.list.items.length;
 
-		if (this.list.items.length === 0) {
-			lines.push(theme.fg("muted", interfaceText().selectors.userMessage.empty));
-			return lines;
-		}
+		if (!count) return [theme.fg("muted", truncateToWidth(text.empty, width))];
 
-		const range = this.list.visitVisible(this.maxVisible, (message, i, isSelected) => {
-			// Normalize message to single line
-			const normalizedMessage = message.text.replace(/\n/g, " ").trim();
-
-			// First line: cursor + message
-			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
-			const maxMsgWidth = Math.max(0, width - visibleWidth("› "));
-			const truncatedMsg = truncateToWidth(normalizedMessage, maxMsgWidth);
-			const messageLine = cursor + (isSelected ? theme.bold(truncatedMsg) : truncatedMsg);
-
-			lines.push(messageLine);
-
-			// Second line: metadata (position in history)
-			const position = i + 1;
-			const metadata = interfaceText().selectors.userMessage.position(position, this.list.items.length);
-			const metadataLine = theme.fg("muted", metadata);
-			lines.push(metadataLine);
-			lines.push(""); // Blank line between messages
+		// Compact rows trade per-message metadata for a single position indicator.
+		const showPosition = height === undefined || (height > 1 && count > height);
+		const choices =
+			height === undefined ? this.maxVisible : Math.min(this.maxVisible, Math.max(1, height - Number(showPosition)));
+		const range = this.list.visitVisible(choices, (message, i, isSelected) => {
+			const prefix = historyChoicePrefix(isSelected, width);
+			const normalized = message.text.replace(/[\r\n]+/g, " ").trim();
+			const label = truncateToWidth(normalized || text.position(i + 1, count).trim(), width - visibleWidth(prefix));
+			lines.push(prefix + (isSelected ? theme.bold(label) : label));
+			if (height === undefined)
+				lines.push(theme.fg("muted", truncateToWidth(text.position(i + 1, count), width)), "");
 		});
-		const scroll = this.list.getScrollText(range);
-		if (scroll) lines.push(scroll);
+		const scroll = this.list.getScrollText(range, width);
+		if (scroll && (height === undefined || lines.length < height)) lines.push(scroll);
 
 		return lines;
 	}
@@ -86,7 +78,7 @@ class UserMessageList implements Component {
  * Component that renders a user message selector for branching
  */
 export class UserMessageSelectorComponent extends Container {
-	private messageList: UserMessageList;
+	private readonly messageList: UserMessageList;
 
 	constructor(
 		messages: UserMessageItem[],
@@ -117,5 +109,10 @@ export class UserMessageSelectorComponent extends Container {
 
 	getMessageList(): UserMessageList {
 		return this.messageList;
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const title = height > 1 ? [theme.bold(truncateToWidth(interfaceText().selectors.userMessage.title, width))] : [];
+		return [...title, ...this.messageList.render(width, height - title.length)];
 	}
 }

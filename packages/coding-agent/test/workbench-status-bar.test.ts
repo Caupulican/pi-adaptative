@@ -1,8 +1,9 @@
 /** Verifies quota window selection, snapshot merging, and responsive Workbench status bar rendering. */
 import { stripVTControlCharacters } from "node:util";
-import { Container, visibleWidth } from "@caupulican/pi-tui";
+import { Container, getKeybindings, setKeybindings, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { SelfCompactionView } from "../src/core/compaction/self-compaction-controller.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import type { AccountUsageSnapshot } from "../src/core/provider-admission/usage-overview.ts";
 import {
@@ -244,6 +245,21 @@ describe("mergeUsageSnapshots", () => {
 
 describe("renderWorkbenchStatusLine", () => {
 	const now = 1_000_000;
+
+	it("shows the current mouse toggle while the terminal owns scrolling, even after remapping", () => {
+		const saved = getKeybindings();
+		const cache = new WorkbenchStatusLineCache();
+		const read = (mouseMode: boolean) => stripVTControlCharacters(cache.render({ mouseMode, now }, 42));
+		try {
+			setKeybindings(new KeybindingsManager({ "app.mouse.toggle": "f6" }));
+			expect(read(false)).toContain("f6 mouse: terminal");
+			setKeybindings(new KeybindingsManager({ "app.mouse.toggle": "f7" }));
+			expect(read(false)).toContain("f7 mouse: terminal");
+			expect(read(true)).not.toContain("mouse: terminal");
+		} finally {
+			setKeybindings(saved);
+		}
+	});
 
 	it("keeps the context bar visible at 140/110/85/60 cols even without a git branch", () => {
 		const contextView = makeContextView();

@@ -618,6 +618,10 @@ export function layoutOperatorPovSegments(
 		if (line) return plain ? stripVTControlCharacters(line) : line;
 		return truncateToWidth(phase ? renderPhase(phase, plain) : "", room, "…");
 	};
+	// A queued owner action outranks cost and route figures. A blocker still keeps its state word.
+	if (activity?.minimumWidth && leftRoom() < activity.minimumWidth) {
+		kept = alert ? kept.filter((segment) => segment.id === "working") : [];
+	}
 	const room = leftRoom();
 	if (room < Math.min(MIN_LIVE_WIDTH, width)) {
 		// At very narrow widths, keep the alert or live subject rather than cut its timer for telemetry.

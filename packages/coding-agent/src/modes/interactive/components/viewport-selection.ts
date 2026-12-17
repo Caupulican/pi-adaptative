@@ -1,6 +1,11 @@
 /** Cell-based selection and copy from a frozen terminal frame, optionally confined to one pane. */
-import { sliceByColumn, styleColumnRange, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { type MouseButton, sliceByColumn, styleColumnRange, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { stripAnsi } from "../../../utils/ansi.ts";
+
+/** Each wheel detent moves the same number of rows in the workbench and transcript. */
+export function wheelScrollDelta(button: MouseButton): number {
+	return button === "wheelUp" ? -3 : button === "wheelDown" ? 3 : 0;
+}
 
 export interface ViewportSelectionPoint {
 	row: number;

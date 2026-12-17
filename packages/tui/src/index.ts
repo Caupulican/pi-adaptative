@@ -85,7 +85,12 @@ export {
 	libraryText,
 	setLibraryText,
 } from "./library-text.ts";
-export { type CenteredVisibleRange, getCenteredVisibleRange } from "./list-window.ts";
+export {
+	type CenteredVisibleRange,
+	getCenteredVisibleRange,
+	listNavigationIndex,
+	listPositionText,
+} from "./list-window.ts";
 // Mouse input handling
 export {
 	isMouseSequence,

@@ -136,6 +136,15 @@ export class TargetChatViewRegistry {
 		return key ? this.getOrCreate(key).container : undefined;
 	}
 
+	/** Copy can reread a changing source. Match its content against the existing presentation keys. */
+	matchesRenderedMessages(target: ActiveChatTarget, messages: readonly AgentMessage[]): boolean {
+		const key = targetKey(target);
+		const rendered = key && this.views.get(key)?.renderedMessageKeys;
+		return (
+			!!rendered && rendered.length === messages.length && rendered.every((id, i) => id === messageKey(messages[i]!))
+		);
+	}
+
 	invalidate(): void {
 		for (const view of this.views.values()) {
 			view.container.invalidate();

@@ -1,16 +1,25 @@
-import { Container, type TUI, visibleWidth } from "@caupulican/pi-tui";
-import { beforeAll, expect, it, vi } from "vitest";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { stripVTControlCharacters } from "node:util";
+import { Container, getKeybindings, setKeybindings, type TUI, visibleWidth } from "@caupulican/pi-tui";
+import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { KEYBINDINGS, type Keybinding, KeybindingsManager } from "../src/core/keybindings.ts";
+import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { MissingSessionCwdError } from "../src/core/session-cwd.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import { CardFrame } from "../src/modes/interactive/components/card-frame.ts";
-import type { ShortcutSection } from "../src/modes/interactive/components/shortcuts-window.ts";
+import { type ShortcutSection, ShortcutsWindow } from "../src/modes/interactive/components/shortcuts-window.ts";
+import {
+	compactStartupHints,
+	expandedStartupHints,
+	startupHelpLine,
+} from "../src/modes/interactive/components/startup-header.ts";
+import { composeEditorPlaceholder } from "../src/modes/interactive/editor-placeholder.ts";
 import { handleHotkeysCommand } from "../src/modes/interactive/report-commands.ts";
 import { type BashCommandHost, handleBashCommand } from "../src/modes/interactive/resource-shell-commands.ts";
 import { replaceSession } from "../src/modes/interactive/session-replacement-errors.ts";
 import { SlashCommandController, type SlashCommandHost } from "../src/modes/interactive/slash-command-controller.ts";
 import { handleVerificationCommand } from "../src/modes/interactive/verification-commands.ts";
 import { handleVerifyCommand } from "../src/modes/interactive/verify-commands.ts";
+import { keyDisplayText } from "../src/presentation/keybinding-hints.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
 beforeAll(() => {
@@ -27,13 +36,96 @@ it("renders both editor and app shortcuts from the same live bindings", () => {
 	};
 	handleHotkeysCommand(host);
 	const [first] = showShortcuts.mock.calls[0]!;
-	expect(first[0]!.rows[0]!.keys).toMatch(/^Ctrl\+U\/X \/ /);
-	expect(first[3]!.rows[1]!.keys).toBe("Ctrl+H");
+	const { bindings } = interfaceText().keys;
+	const listed = first.flatMap((section) => section.rows);
+	expect(listed).toContainEqual({ keys: "Ctrl+U/X", action: bindings["tui.editor.cursorUp"] });
+	expect(listed).toContainEqual({ keys: "Ctrl+H", action: bindings["app.interrupt"] });
+	expect(first[0]!.rows.map((row) => row.action)).toEqual(
+		expect.arrayContaining([
+			bindings["app.conversation.latest"],
+			bindings["app.transcript.open"],
+			bindings["app.execution.pageUp"],
+		]),
+	);
+	for (const id of Object.keys(KEYBINDINGS) as Keybinding[]) {
+		const keys = keyDisplayText(id, keybindings);
+		if (keys) expect(listed, id).toContainEqual({ keys, action: bindings[id] });
+	}
 	keybindings.setUserBindings({ "tui.editor.cursorUp": "y", "app.interrupt": [] });
 	handleHotkeysCommand(host);
 	const [next] = showShortcuts.mock.calls[1]!;
-	expect(next[0]!.rows[0]!.keys).toMatch(/^Y \/ /);
-	expect(next[3]!.rows[1]!.keys).toBe("");
+	const revised = next.flatMap((section) => section.rows);
+	expect(revised).toContainEqual({ keys: "Y", action: bindings["tui.editor.cursorUp"] });
+	expect(revised.some((row) => !row.keys || row.action === bindings["app.interrupt"])).toBe(false);
+});
+
+it("offers one effective help key in the prompt and a reachable command when unbound", async () => {
+	const original = getKeybindings();
+	const language = interfaceLanguage();
+	onTestFinished(() => {
+		setKeybindings(original);
+		return setInterfaceLanguage(language);
+	});
+	const bindings = new KeybindingsManager({ "app.shortcuts.show": ["ctrl+h", "?"] });
+	setKeybindings(bindings);
+	await setInterfaceLanguage("en");
+	expect(composeEditorPlaceholder(undefined)).toBe("Ask anything · ctrl+h shortcuts · / commands · @ files · ! bash");
+	bindings.setUserBindings({
+		"app.shortcuts.show": [],
+		"app.chat.switch": [],
+		"app.tools.expand": [],
+		"app.message.followUp": [],
+		"app.clear": [],
+		"tui.editor.cursorUp": "ctrl+k",
+		"app.conversation.latest": "f7",
+	});
+	await setInterfaceLanguage("pt-BR");
+	expect(composeEditorPlaceholder(undefined)).toContain("Pergunte · /hotkeys atalhos");
+	expect(composeEditorPlaceholder("Atlas")).toBe("Fale com Atlas · /chat root · @bot");
+	expect(stripVTControlCharacters(startupHelpLine())).toBe("/hotkeys atalhos");
+	const compact = stripVTControlCharacters(compactStartupHints());
+	expect(compact).toContain("f7 ir ao fim");
+	expect(compact).toContain(">> follow-up");
+	const expanded = stripVTControlCharacters(expandedStartupHints());
+	expect(expanded).toContain(`ctrl+k ${interfaceText().keys.bindings["tui.editor.cursorUp"]}`);
+	expect(expanded).not.toContain(interfaceText().keys.bindings["app.clear"]);
+	expect(expanded).not.toContain("twice");
+});
+
+it("keeps the top shortcut and a working exit hint across a narrow reflow", () => {
+	const original = getKeybindings();
+	onTestFinished(() => setKeybindings(original));
+	setKeybindings(new KeybindingsManager({ "tui.select.down": "j", "tui.select.cancel": "q" }));
+	const onClose = vi.fn();
+	const window = new ShortcutsWindow({
+		sections: [
+			{
+				title: "History",
+				rows: [
+					{ keys: "Ctrl+PageDown", action: "Read the next page of output" },
+					...Array.from({ length: 10 }, (_, index) => ({ keys: `F${index + 1}`, action: `Action ${index + 1}` })),
+				],
+			},
+		],
+		viewportRows: () => 10,
+		closeLabel: "",
+		isCloseKey: () => false,
+		requestRender: vi.fn(),
+		onClose,
+	});
+	const read = (width: number) => window.render(width).map(stripVTControlCharacters);
+	const narrow = read(28);
+	expect(narrow.some((line) => line.includes("Ctrl+PageDown"))).toBe(true);
+	expect(narrow.some((line) => line.includes("output"))).toBe(true);
+	expect(narrow.every((line) => visibleWidth(line) <= 28)).toBe(true);
+	expect(narrow.at(-1)).toContain(`q ${interfaceText().keys.window.close}`);
+	read(72);
+	window.handleInput("j");
+	window.handleInput("j");
+	expect(read(72)[1]).toContain("F1");
+	expect(read(28)[1]).toContain("F1");
+	window.handleInput("q");
+	expect(onClose).toHaveBeenCalledOnce();
 });
 
 it("names only the new session after a clone commits", async () => {

@@ -1,6 +1,14 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
-import { CURSOR_MARKER, getKeybindings, SettingsList, setKeybindings, type TUI } from "@caupulican/pi-tui";
+import {
+	CURSOR_MARKER,
+	getKeybindings,
+	libraryText,
+	SettingsList,
+	setKeybindings,
+	setLibraryText,
+	type TUI,
+} from "@caupulican/pi-tui";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
@@ -18,8 +26,10 @@ import {
 import { ProfileResourceEditorComponent } from "../src/modes/interactive/components/profile-resource-editor.ts";
 import { ScopedModelsSelectorComponent } from "../src/modes/interactive/components/scoped-models-selector.ts";
 import { ModelSelectionSubmenu } from "../src/modes/interactive/components/settings-submenu-primitives.ts";
+import { ThinkingSelectorComponent } from "../src/modes/interactive/components/thinking-selector.ts";
 import { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.ts";
 import { TrustSelectorComponent } from "../src/modes/interactive/components/trust-selector.ts";
+import { UsageActionSelectorComponent } from "../src/modes/interactive/components/usage-action-selector.ts";
 import { UserMessageSelectorComponent } from "../src/modes/interactive/components/user-message-selector.ts";
 import {
 	WorkerDelegationSettingsSubmenu,
@@ -40,7 +50,7 @@ import {
 } from "../src/modes/interactive/session-flow-commands.ts";
 import { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
-import { theme } from "../src/presentation/theme-model.ts";
+import { getSettingsListTheme, theme } from "../src/presentation/theme-model.ts";
 
 beforeAll(() => {
 	initTheme("dark");
@@ -988,6 +998,175 @@ it("keeps a saved rejection selected and suppresses blank extension choices", ()
 	const extension = new ExtensionSelectorComponent("Select", ["", "second"], select, vi.fn());
 	for (const key of ["\n", "j", "j", "\n"]) extension.handleInput(key);
 	expect(select.mock.calls).toEqual([[false], ["second"]]);
+});
+
+it.each(["en", "pt-BR"] as const)("shows active settings bindings and search behavior in %s", async (language) => {
+	useModelKeys(new KeybindingsManager({ "tui.select.confirm": "y", "tui.select.cancel": "x" }));
+	const previous = interfaceLanguage();
+	const words = libraryText();
+	onTestFinished(async () => {
+		await setInterfaceLanguage(previous);
+		setLibraryText(words);
+	});
+	await setInterfaceLanguage(language);
+	setLibraryText(interfaceText().library);
+	const list = new SettingsList(
+		[{ id: "plan", label: "Plan", currentValue: "on", values: ["on", "off"] }],
+		4,
+		getSettingsListTheme(),
+		vi.fn(),
+		vi.fn(),
+		{ enableSearch: true },
+	);
+	const hint = (width: number) => stripVTControlCharacters(list.render(width).at(-1)!).trim();
+	expect(hint(90)).toContain(language === "pt-BR" ? "y/Espaço para alterar" : "y/Space to change");
+	list.handleInput("p");
+	expect(hint(90)).toContain(language === "pt-BR" ? "y para alterar" : "y to change");
+	expect(hint(12)).toBe("y  x");
+});
+
+it("centers a long extension picker on its selection and shows the remapped actions", () => {
+	useModelKeys(
+		new KeybindingsManager({
+			"tui.select.up": "u",
+			"tui.select.down": "d",
+			"tui.select.pageDown": "f",
+			"tui.select.confirm": "y",
+			"tui.select.cancel": "x",
+		}),
+	);
+	const select = vi.fn();
+	const choices = Array.from({ length: 32 }, (_, i) => `choice-${i + 1}`);
+	const extension = new ExtensionSelectorComponent("Choose", choices, select, vi.fn());
+	const read = (width: number) => extension.render(width).map(stripVTControlCharacters).join("\n");
+	expect(read(90)).toContain("u/d");
+	expect(read(90)).not.toContain("choice-11");
+	extension.handleInput("f");
+	const page = read(90);
+	expect(page).toContain("→ choice-11");
+	expect(page).toContain("(11/32)");
+	expect(page.match(/choice-\d+/g)).toHaveLength(10);
+	expect(read(12)).toContain("y  x");
+	extension.handleInput("y");
+	expect(select).toHaveBeenCalledExactlyOnceWith("choice-11");
+});
+
+it("pages by the painted choices of a compact extension selector and restores the full list after resize", () => {
+	useModelKeys();
+	const select = vi.fn();
+	const choices = Array.from({ length: 33 }, (_, i) => `item-${i} ${"wide ".repeat(12)}`);
+	const picker = new ExtensionSelectorComponent("Choose", choices, select, vi.fn());
+	const draw = (height: number) => picker.renderInViewport(28, height).map(stripVTControlCharacters);
+	expect(draw(5)).toHaveLength(5);
+	picker.handleInput("\x1b[6~");
+	expect(draw(5).join("\n")).toContain("→ item-3 ");
+	for (let i = 0; i < 32; i++) picker.handleInput("\x1b[B");
+	expect(draw(2).join("\n")).toContain("→ item-32 ");
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(choices[32]);
+	picker.render(120);
+	picker.handleInput("\x1b[5~");
+	expect(picker.render(120).map(stripVTControlCharacters).join("\n")).toContain("→ item-22 ");
+});
+
+it("keeps the search cursor and the model that will change visible on a short screen", () => {
+	useModelKeys();
+	const callbacks = { onChange: vi.fn(), onPersist: vi.fn(), onCancel: vi.fn() };
+	const allModels = Array.from({ length: 25 }, (_, i) => pickerModel(`sample-${i}`));
+	const picker = new ScopedModelsSelectorComponent({ allModels, enabledModelIds: null }, callbacks);
+	picker.focused = true;
+	for (const key of "sample") picker.handleInput(key);
+	for (let i = 0; i < 16; i++) picker.handleInput("\x1b[B");
+	let selected: string | undefined;
+	for (const height of [8, 3, 2, 6]) {
+		picker.render(50);
+		const rows = picker.renderInViewport(50, height);
+		expect(rows.length).toBeLessThanOrEqual(height);
+		expect(rows.find((row) => row.includes(CURSOR_MARKER))).toContain("sample");
+		const value = /→ (sample-\d+)/.exec(rows.map(stripVTControlCharacters).join("\n"))?.[1];
+		expect(value).toBeDefined();
+		selected ??= value;
+		expect(value).toBe(selected);
+	}
+	picker.handleInput("\r");
+	expect(callbacks.onChange).toHaveBeenCalledExactlyOnceWith([`ollama/${selected}`]);
+});
+
+it("requires room for the complete trust target and its action before accepting confirmation", () => {
+	useModelKeys();
+	const select = vi.fn();
+	const path = "/shared/work/one/project";
+	const picker = new TrustSelectorComponent({
+		cwd: path,
+		savedDecision: false,
+		projectTrusted: false,
+		onSelect: select,
+		onCancel: vi.fn(),
+	});
+	for (const [width, height] of [
+		[60, 1],
+		[18, 2],
+	] as const) {
+		const frame = picker.renderInViewport(width, height);
+		expect(frame.length).toBeLessThanOrEqual(height);
+		picker.handleInput("\r");
+		picker.handleInput("\n");
+	}
+	expect(select).not.toHaveBeenCalled();
+	const frame = picker.renderInViewport(60, 2).map(stripVTControlCharacters);
+	expect(frame[0]).toContain(path);
+	expect(frame[1]).toContain("Do not trust");
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(false);
+});
+
+it("keeps the active choice above long usage explanations and thinking shortcut hints", () => {
+	useModelKeys();
+	const select = vi.fn();
+	const usage = new UsageActionSelectorComponent({
+		title: "Choose",
+		subtitle: "long explanation ".repeat(24),
+		items: [
+			{ label: "Continue", value: "continue" },
+			{ label: "Stop", value: "stop" },
+		],
+		initialSelectedIndex: 1,
+		onSelect: select,
+		onCancel: vi.fn(),
+	});
+	expect(stripVTControlCharacters(usage.renderInViewport(40, 2).join("\n"))).toContain("→ Stop");
+	usage.handleInput("\x1b[A");
+	expect(stripVTControlCharacters(usage.renderInViewport(40, 4).join("\n"))).toContain("→ Continue");
+	usage.handleInput("\r");
+	const thinking = new ThinkingSelectorComponent("high", ["low", "medium", "high"], select, vi.fn());
+	expect(stripVTControlCharacters(thinking.renderInViewport(48, 1)[0]!)).toMatch(/→ high/i);
+	thinking.handleInput("\r");
+	expect(select.mock.calls).toEqual([["continue"], ["high"]]);
+});
+
+it("keeps the fork target visible and pages by the painted choices after resizing", () => {
+	useModelKeys();
+	const select = vi.fn();
+	const messages = Array.from({ length: 24 }, (_, i) => ({ id: String(i), text: `draft-${i} \n${"界".repeat(32)}` }));
+	const picker = new UserMessageSelectorComponent(messages, select, vi.fn());
+	const list = picker.getMessageList();
+	const draw = (height: number) => {
+		picker.render(28);
+		const rows = picker.renderInViewport(30, height).map(stripVTControlCharacters);
+		expect(rows.length).toBeLessThanOrEqual(height);
+		return rows.join("\n");
+	};
+	expect(draw(5)).toContain("› draft-23 ");
+	list.handleInput("\x1b[5~");
+	expect(draw(5)).toContain("› draft-20 ");
+	expect(draw(3)).toContain("› draft-20 ");
+	list.handleInput("\x1b[5~");
+	expect(draw(1)).toContain("› draft-19 ");
+	list.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith("19");
+	picker.render(80);
+	list.handleInput("\x1b[5~");
+	expect(draw(12)).toContain("› draft-9 ");
 });
 
 it("starts at the newest message and wraps with arrow keys only", () => {

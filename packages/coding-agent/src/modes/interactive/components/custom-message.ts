@@ -31,6 +31,7 @@ import { ROUTINE_SESSION_PROMPT_TYPE } from "../../../kernel/session/parent-inpu
 import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.ts";
 import { getMarkdownTheme, theme } from "../../../presentation/theme-model.ts";
 import { beginNotice, noticeMarkdown } from "./expandable-markdown-message.ts";
+import { readTeamMessageView, type TeamMessageView } from "./team-message-view.ts";
 import { transcriptRowRevision } from "./transcript-pager.ts";
 
 /**
@@ -186,27 +187,6 @@ export class CustomMessageComponent extends Container {
 	}
 }
 
-interface TeamMessageView {
-	readonly from: { readonly kind: "operator" | "brain" | "bot"; readonly agentId?: string };
-	readonly to: readonly string[];
-	readonly text: string;
-	readonly timestamp?: number;
-}
-
-/** A group chat entry, read from the fields the transcript wrote (never from its text). */
-function readTeamMessageView(message: CustomMessage<unknown>): TeamMessageView | undefined {
-	if (message.customType !== "team-message" || !isPlainRecord(message.details)) return undefined;
-	const { from, to } = message.details;
-	if (!isPlainRecord(from) || (from.kind !== "operator" && from.kind !== "brain" && from.kind !== "bot"))
-		return undefined;
-	return {
-		from: { kind: from.kind, ...(typeof from.agentId === "string" ? { agentId: from.agentId } : {}) },
-		to: Array.isArray(to) ? to.filter((id): id is string => typeof id === "string") : [],
-		text: typeof message.content === "string" ? message.content : "",
-		...(typeof message.timestamp === "number" ? { timestamp: message.timestamp } : {}),
-	};
-}
-
 /** Longest bot entry the group view shows whole; a longer one (a transport error, a pasted log) is cut with its size. Your own words are never cut. */
 const MAX_TEAM_MESSAGE_CHARS = 700;
 
@@ -223,19 +203,8 @@ class TeamMessageComponent extends Container {
 	constructor(view: TeamMessageView, markdownTheme: MarkdownTheme) {
 		super();
 		const words = interfaceText().conversation;
-		const who =
-			view.from.kind === "operator"
-				? words.you
-				: view.from.kind === "brain"
-					? words.brain
-					: (view.from.agentId ?? "bot");
-		const tone = view.from.kind === "operator" ? "text" : view.from.kind === "brain" ? "muted" : teamSpeakerTone(who);
-		const recipients =
-			view.to.length > 0
-				? view.to.map((id) => `@${id}`).join(", ")
-				: view.from.kind === "operator"
-					? words.everyone
-					: "";
+		const { who, recipients, kind } = view;
+		const tone = kind === "operator" ? "text" : kind === "brain" ? "muted" : teamSpeakerTone(who);
 		const time = view.timestamp
 			? new Date(view.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 			: "";
@@ -245,7 +214,7 @@ class TeamMessageComponent extends Container {
 			(time ? theme.fg("dim", `  ${time}`) : "");
 		this.addChild(new Text(header, 1, 0));
 		const text =
-			view.from.kind !== "operator" && view.text.length > MAX_TEAM_MESSAGE_CHARS
+			kind !== "operator" && view.text.length > MAX_TEAM_MESSAGE_CHARS
 				? `${view.text.slice(0, MAX_TEAM_MESSAGE_CHARS).trimEnd()}…\n\n${words.teamMessageTruncated(view.text.length - MAX_TEAM_MESSAGE_CHARS, who)}`
 				: view.text;
 		this.addChild(new Markdown(text, 3, 0, markdownTheme, { color: (text: string) => theme.fg("text", text) }));

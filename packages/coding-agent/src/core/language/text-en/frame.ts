@@ -129,12 +129,7 @@ export const FRAME = {
 		commands: "/ commands",
 		files: "@ files",
 		bash: "! bash",
-		interrupt: (keys: string) => `${keys} interrupt`,
-		followUp: (keys: string) => `${keys} follow-up`,
-		/** Windows Terminal swallows alt+enter, so the follow-up gesture there is typed. */
-		followUpWindows: ">> follow-up",
-		workArea: (keys: string) => `${keys} work area`,
 		botTeam: (badge: string, switchKey: string) =>
-			`Message ${badge} directly · @bot · /chat root or ${switchKey} to switch`,
+			`Message ${badge} · /chat root${switchKey ? ` or ${switchKey} to switch` : ""} · @bot`,
 	},
 };

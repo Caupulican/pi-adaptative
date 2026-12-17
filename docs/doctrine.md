@@ -1006,6 +1006,34 @@ failed checks. Completing a goal does not clear a failed check. A reviewed worke
 verified work. It stops asking for that same review, not for a decision on a retry or another task.
 Enforced by: packages/coding-agent/test/return-brief.test.ts; packages/coding-agent/test/workbench-panes.test.ts; packages/coding-agent/test/interactive-command-composition.test.ts; packages/coding-agent/test/peer-review.test.ts
 
+**A repaint owns only the visible application rows.** Forced redraws, resizes, scrolling and
+restarts must preserve terminal scrollback. On the alternate screen, clip oversized content to
+the viewport. Inline, leave the shell and saved image placements intact even when width changes
+make the old wrap positions uncertain.
+Enforced by: packages/tui/test/terminal-render-diff.test.ts; packages/tui/test/prop-diff-render-editor-and-workbench.test.ts; packages/tui/test/terminal-rows.test.ts
+
+**Reading and following are distinct states.** Keep the visible entry across new output,
+resizing, live eviction and same-branch compaction. The action transcript has its own position.
+Count displayed rows across saved pages, including ranges where tool records project to no
+prose. Cancel superseded reads. Retry a failed automatic read only after an explicit gesture
+or a change to the underlying view. Follow again on reaching the tail or choosing Latest.
+Enforced by: packages/coding-agent/test/workbench-history-pager.test.ts; packages/coding-agent/test/session-history-page.test.ts; packages/coding-agent/test/transcript-pager.test.ts; packages/coding-agent/test/tui-transcript-retention.test.ts; packages/coding-agent/test/workbench-panes.test.ts
+
+**The active control must stay visible and act on the displayed target.** Size pickers from
+the available rows and keep the active choice with its search cursor when both fit. Suppress
+hidden destructive confirmations. Page through selectable entries even when a resource group
+or a message takes several rows. Preserve the editor and active work before optional widgets.
+Use the active key bindings and copy from the selected chat. Discard a stale copy if its target changes.
+Enforced by: packages/coding-agent/test/workbench-dock.test.ts; packages/coding-agent/test/workbench-status-bar.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/session-selector-cache.test.ts; packages/coding-agent/test/tree-config-viewport.test.ts; packages/coding-agent/test/settings-router-selector.test.ts; packages/coding-agent/test/bot-chat-visibility-and-notices.test.ts; packages/coding-agent/test/interactive-command-composition.test.ts
+
+**Status and actions must agree with the evidence.** A successful wrapper can contain failures
+or refusals. Identify them even when output is clipped. Distinguish unknown execution from work
+that never ran, and a pending review attempt from a saved report. A background handoff is
+still in progress. A success mark or inferred write diff requires a successful operation receipt.
+Show a question only if it reached the user and offer Send now only when the current queue
+can be delivered that way. Undelivered input belongs to its original session and chat.
+Enforced by: packages/coding-agent/test/workbench-tool-preview.test.ts; packages/coding-agent/test/tool-failure-text.test.ts; packages/coding-agent/test/question-conversation.test.ts; packages/coding-agent/test/workbench-conversation.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/workbench-status.test.ts; packages/coding-agent/test/queued-message-send-now.test.ts
+
 **A call owns its identity until it settles.** Direct and nested worker calls reserve the same IDs
 before admission. Neither a duplicate nor a cancelled waiter can release a live reservation. Check
 that the original request still owns the call before consuming approval or starting the body.

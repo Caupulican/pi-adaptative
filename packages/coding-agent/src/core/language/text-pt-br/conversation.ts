@@ -60,8 +60,8 @@ export const CONVERSATION = {
 	bashExitState: (code: number | undefined) =>
 		code === undefined ? "saiu com código desconhecido" : `saiu com ${code}`,
 
-	actionStatus: (pending: number, total: number) =>
-		`${pending > 0 ? "Executando" : "Executadas"} ${total} ${total === 1 ? "ação" : "ações"}`,
+	actionStatus: (pending: number, total: number, confirmed: boolean) =>
+		`${total} ${total === 1 ? "ação" : "ações"}${confirmed ? (total === 1 ? " executada" : " executadas") : ""}${pending ? ` · ${pending} ${pending === 1 ? "pendente" : "pendentes"}` : ""}`,
 	actionFailure: (failed: number) => ` · ${failed} ${failed === 1 ? "falhou" : "falharam"}`,
 	viewTranscript: "para ver a transcrição",
 
@@ -69,6 +69,15 @@ export const CONVERSATION = {
 	errorCount: (lines: number) => `erro · ${lines} ${lines === 1 ? "linha" : "linhas"}`,
 	outputLabel: (lines: number) => `saída · ${lines} ${lines === 1 ? "linha" : "linhas"}`,
 	errorLabel: "erro",
+	partialPreview: "parcial",
+	untrustedOutput: "saída não confiável",
+	nestedOutcomes: {
+		error: (count: number) => `${count} ${count === 1 ? "erro" : "erros"}`,
+		refused: (count: number) => `${count} ${count === 1 ? "recusa" : "recusas"}`,
+		limit: (count: number) => `${count} ${count === 1 ? "limite atingido" : "limites atingidos"}`,
+		cancelled: (count: number) => `${count} ${count === 1 ? "cancelamento" : "cancelamentos"}`,
+		unsettledAfterAbort: (count: number) => `${count} sem desfecho`,
+	},
 	diffLabel: (added: number, removed: number) => `diff${added || removed ? `  +${added} −${removed}` : ""}`,
 	diffSummary: (added: number, removed: number) => `+${added} −${removed}`,
 	moreLines: (hidden: number) =>
@@ -129,15 +138,22 @@ export const CONVERSATION = {
 	abortedAfterRetries: (attempts: number) =>
 		`Interrompido depois de ${attempts} ${attempts === 1 ? "nova tentativa" : "novas tentativas"}`,
 	operationAborted: "Operação cancelada",
+	replyInterrupted: "Um erro interrompeu a resposta",
 	noResponseReceived: "(Nenhuma resposta recebida do modelo)",
 
-	notRun: (code: string, diagnostic: string | undefined, next: string | undefined) =>
-		`Não executado: ${code}${diagnostic ? ` (${diagnostic})` : ""}.${next ? ` ${next}` : ""}`,
+	toolFailureOutcome: {
+		not_started: "Não executado",
+		running: "Em andamento",
+		error: "Falhou",
+		success: "Operação bem-sucedida, erro registrado",
+		unknown: "Resultado desconhecido",
+		unclassified: "Execução não confirmada",
+	},
 
 	transcriptTitle: "Transcrição",
 	liveTail: "ao vivo",
-	pagerFooter: (scroll: string, page: string, jump: string, close: string) =>
-		` ${scroll} rolar  ·  ${page} página  ·  ${jump} pular  ·  ${close} fechar`,
+	pagerFooter: { close: "fechar", latest: "fim", scroll: "rolar", page: "página", top: "início" },
+	pagerCopyFailed: "Não foi possível copiar a seleção",
 
 	cycle: (count: number) => `ciclo ${count}`,
 	phaseTag: (phase: string) =>

@@ -1,5 +1,13 @@
 import { stripVTControlCharacters } from "node:util";
-import { getCapabilities, setCapabilities } from "@caupulican/pi-tui";
+import {
+	Container,
+	CURSOR_MARKER,
+	getCapabilities,
+	Input,
+	isFocusable,
+	SettingsList,
+	setCapabilities,
+} from "@caupulican/pi-tui";
 import { beforeAll, expect, it, vi } from "vitest";
 import type { ModelRouterSettings } from "../src/core/settings/settings-schema.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -9,6 +17,7 @@ import {
 	SettingsSelectorComponent,
 } from "../src/modes/interactive/components/settings-selector.ts";
 import { screenText } from "../src/modes/interactive/components/settings-submenu-primitives.ts";
+import { compactEditorRows } from "../src/modes/interactive/components/workbench-pane.ts";
 import { modelPickerOptions } from "../src/modes/interactive/model-picker-options.ts";
 import { routerCalibration } from "../src/modes/interactive/model-router-setup-commands.ts";
 import {
@@ -18,6 +27,7 @@ import {
 } from "../src/modes/interactive/settings-selector-flow.ts";
 import { unverifiedModelWarning } from "../src/modes/interactive/unverified-model-warning.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
+import { getSettingsListTheme } from "../src/presentation/theme-model.ts";
 
 beforeAll(() => initTheme("dark"));
 
@@ -25,6 +35,117 @@ const enter = "\r";
 const cancel = "\x1b";
 const down = "\x1b[B";
 const up = "\x1b[A";
+
+it("keeps the settings search cursor and selected row visible across nested edits and short frames", () => {
+	const host: Partial<SettingsSelectorHost> = {
+		...selectorHost(SettingsManager.inMemory()),
+		showSelector(create) {
+			const { component, focus } = create(vi.fn());
+			if (!isFocusable(focus) || !(focus instanceof SettingsList)) throw new Error("Missing settings focus");
+			const editor = new Container();
+			editor.addChild(component);
+			const view = (height: number) => {
+				editor.render(46);
+				const lines = compactEditorRows(editor, 48, height);
+				expect(lines.length).toBeLessThanOrEqual(height);
+				return lines.join("\n");
+			};
+			focus.focused = true;
+			for (const height of [10, 5, 9]) {
+				const frame = view(height);
+				expect(frame).toContain(CURSOR_MARKER);
+				expect(stripVTControlCharacters(frame)).toContain("→ ");
+			}
+			expect(focus.openItem("self-modification")).toBe(true);
+			expect(view(8)).not.toContain(CURSOR_MARKER);
+			for (const key of [down, down, enter]) focus.handleInput(key);
+			expect(view(6)).toContain(CURSOR_MARKER);
+			focus.focused = false;
+			expect(view(6)).not.toContain(CURSOR_MARKER);
+			focus.focused = true;
+			focus.handleInput(cancel);
+			expect(view(7)).not.toContain(CURSOR_MARKER);
+			focus.handleInput(cancel);
+			expect(view(7)).toContain(CURSOR_MARKER);
+		},
+	};
+	showSettingsSelector(host as SettingsSelectorHost);
+});
+
+it("pages a long warning without changing the active setting, even when the host measures before every draw", () => {
+	const warning = Array.from({ length: 11 }, (_, i) => `warning-${i + 1}`);
+	const change = vi.fn();
+	const settings = new SettingsList(
+		Array.from({ length: 10 }, (_, i) => ({
+			id: String(i),
+			label: `Choice ${i}`,
+			description: warning.join("\n"),
+			currentValue: "off",
+			values: ["off", "on"],
+		})),
+		10,
+		getSettingsListTheme(),
+		change,
+		vi.fn(),
+		{ enableSearch: true },
+	);
+	settings.focused = true;
+	const read = () => {
+		settings.render(38);
+		return settings.renderInViewport(40, 7).map(stripVTControlCharacters);
+	};
+	const seen: string[] = [];
+	for (let page = 1; page <= 6; page++) {
+		const lines = read();
+		expect(lines).toHaveLength(7);
+		expect(lines.at(-1)).toContain(`Tab ${page}/6`);
+		seen.push(...lines.map((row) => row.trim()).filter((row) => row.startsWith("warning-")));
+		settings.handleInput("\t");
+	}
+	expect(seen).toEqual(warning);
+	expect(change).not.toHaveBeenCalled();
+	settings.handleInput("\x1b[6~");
+	expect(read().join("\n")).toContain("→ Choice 3");
+	settings.handleInput(enter);
+	expect(change).toHaveBeenCalledExactlyOnceWith("3", "on");
+});
+
+it("hands focus back only once when an old settings submenu completes late", () => {
+	const children: Input[] = [];
+	const finish: ((value?: string) => void)[] = [];
+	const change = vi.fn();
+	const list = new SettingsList(
+		[
+			{
+				id: "edit",
+				label: "Edit",
+				currentValue: "",
+				submenu: (_value, done) => {
+					const input = new Input();
+					children.push(input);
+					finish.push(done);
+					return input;
+				},
+			},
+		],
+		5,
+		getSettingsListTheme(),
+		change,
+		vi.fn(),
+		{ enableSearch: true },
+	);
+	list.focused = true;
+	list.openItem("edit");
+	expect(children[0]!.focused).toBe(true);
+	list.openItem("edit");
+	finish[0]!("stale");
+	expect(children.map((input) => input.focused)).toEqual([false, true]);
+	finish[1]!("current");
+	finish[1]!("duplicate");
+	expect(change).toHaveBeenCalledExactlyOnceWith("edit", "current");
+	expect(children[1]!.focused).toBe(false);
+	expect(list.renderInViewport(40, 6).join("\n")).toContain(CURSOR_MARKER);
+});
 
 it.each([null, "kitty"] as const)("keeps the plain settings order and typed callbacks with %s images", (images) => {
 	const previous = getCapabilities();
@@ -361,6 +482,10 @@ function selectorHost(settingsManager: SettingsManager, ...keys: string[]): Part
 	return {
 		settingsManager,
 		session: {
+			autoCompactionEnabled: true,
+			steeringMode: "one-at-a-time",
+			followUpMode: "one-at-a-time",
+			thinkingLevel: "off",
 			getRouterCandidatePool: () => ({ customized: false, source: "favorites", models: [] }),
 			getStoredFitnessReports: () => [],
 			getAvailableThinkingLevels: () => ["off"],

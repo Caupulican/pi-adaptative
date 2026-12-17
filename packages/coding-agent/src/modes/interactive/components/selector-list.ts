@@ -7,6 +7,8 @@ import {
 	getKeybindings,
 	Input,
 	Key,
+	listNavigationIndex,
+	listPositionText,
 	matchesKey,
 	type SelectItem,
 	SelectList,
@@ -15,10 +17,11 @@ import {
 	Text,
 	type TUI,
 	truncateToWidth,
+	visibleWidth,
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { keyHint, rawKeyHint } from "../../../presentation/keybinding-hints.ts";
-import { getSelectListTheme, theme } from "../../../presentation/theme-model.ts";
+import { formatKeyText, rawKeyHint } from "../../../presentation/keybinding-hints.ts";
+import { getSelectListTheme, getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 
@@ -26,16 +29,88 @@ const COMPACT_SELECTOR_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 12,
 	maxPrimaryColumnWidth: 32,
 };
+const DEFAULT_VISIBLE_CHOICES = 10;
+
+/** The mounted choices own their paging range in both full and compact dialogs. */
+export abstract class ChoiceSelectorSurface extends Container {
+	private readonly choiceRows = new Container();
+	private footer!: SelectorNavigationFooter;
+	private setBudget!: (count: number) => void;
+
+	protected mountChoices<T>(options: {
+		items: T[];
+		current?: T;
+		label: (value: T) => string;
+		confirmLabel: string;
+		onSelect: (value: T) => void;
+		onCancel: () => void;
+	}): (data: string) => void {
+		const rows = this.choiceRows;
+		const state = new SelectorListState<T>(draw);
+		this.addChild(rows);
+		this.footer = new SelectorNavigationFooter(options.confirmLabel);
+		this.addChild(this.footer);
+		let visibleRows = DEFAULT_VISIBLE_CHOICES;
+		function draw(available = visibleRows): void {
+			visibleRows = available;
+			rows.clear();
+			const range = state.visitVisible(Math.min(DEFAULT_VISIBLE_CHOICES, available), (value, _index, selected) => {
+				const label = theme.fg(selected ? "accent" : "text", options.label(value));
+				rows.addChild(choiceRow(selected, label, value === options.current || undefined));
+			});
+			state.appendScrollInfo(rows, range);
+		}
+		this.setBudget = (count) => {
+			if (visibleRows !== count) draw(count);
+		};
+		state.refresh(options.items, options.current === undefined ? undefined : (value) => value === options.current);
+		return (data) => state.handleChoiceInput(data, options.onSelect, options.onCancel);
+	}
+
+	override render(width: number): string[] {
+		this.setBudget(DEFAULT_VISIBLE_CHOICES);
+		return super.render(width);
+	}
+
+	protected compactHeading(width: number): string[] {
+		return (
+			this.children
+				.find((child) => child instanceof Text)
+				?.render(width)
+				.slice(0, 1) ?? []
+		);
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const heading = height > 1 ? this.compactHeading(width) : [];
+		const footer = height > heading.length + 1 ? this.footer.renderHint(width) : [];
+		const available = Math.max(1, height - heading.length - footer.length);
+		this.setBudget(Math.min(available, DEFAULT_VISIBLE_CHOICES));
+		return [...heading, ...compactChoiceRows(this.choiceRows, width, available), ...footer].slice(0, height);
+	}
+}
+
+function compactChoiceRows(rows: Container, width: number, available: number): string[] {
+	return rows.children.slice(0, available).flatMap((child) => child.render(width).slice(0, 1));
+}
 
 export type SelectorVisibleRange = CenteredVisibleRange;
 export { getCenteredVisibleRange };
 
 type SelectorKeybindings = ReturnType<typeof getKeybindings>;
 
-function choiceRow(selected: boolean, label: string, enabled?: boolean): string {
-	const prefix = selected ? theme.fg("accent", "→ ") : "  ";
+/** History menus keep the same cursor gutter and leave room for content in deep branches. */
+export function historyChoicePrefix(selected: boolean, width: number, branch = ""): string {
+	const cursor = truncateToWidth("› ", width, "");
+	const lead = selected ? theme.fg("accent", cursor) : " ".repeat(visibleWidth(cursor));
+	return branch ? lead + theme.fg("dim", truncateToWidth(branch, Math.floor(width / 3), "…")) : lead;
+}
+
+function choiceRow(selected: boolean, label: string, enabled?: boolean): Text {
+	const style = getSettingsListTheme();
+	const prefix = selected ? style.cursor : " ".repeat(visibleWidth(style.cursor));
 	const mark = enabled === undefined ? "" : enabled ? theme.fg("success", " ✓") : theme.fg("dim", " ✗");
-	return prefix + label + mark;
+	return new Text(prefix + label + mark, 0, 0, selected ? style.selectedRow : undefined);
 }
 
 export function clampSelectorIndex(selectedIndex: number, itemCount: number): number {
@@ -45,6 +120,7 @@ export function clampSelectorIndex(selectedIndex: number, itemCount: number): nu
 export class SelectorListState<T> {
 	items: T[] = [];
 	selectedIndex = 0;
+	private pageRows = DEFAULT_VISIBLE_CHOICES;
 	private readonly onChange: (() => void) | undefined;
 
 	constructor(onChange?: () => void) {
@@ -68,47 +144,13 @@ export class SelectorListState<T> {
 		kb: SelectorKeybindings = getKeybindings(),
 		viKeys = false,
 	): boolean {
-		const direction =
-			kb.matches(data, "tui.select.up") || (viKeys && data === "k")
-				? -1
-				: kb.matches(data, "tui.select.down") || (viKeys && data === "j")
-					? 1
-					: 0;
-		if (!direction) return false;
-		const count = this.items.length;
-		if (count) {
-			const index = clampSelectorIndex(this.selectedIndex, count) + direction;
-			this.selectedIndex = mode === "wrap" ? (index + count) % count : clampSelectorIndex(index, count);
+		const index = listNavigationIndex(data, this.selectedIndex, this.items.length, this.pageRows, kb, mode, viKeys);
+		if (index === undefined) return false;
+		if (index !== this.selectedIndex) {
+			this.selectedIndex = index;
 			this.onChange?.();
 		}
 		return true;
-	}
-
-	static mountChoices<T>(
-		parent: Container,
-		options: {
-			items: T[];
-			current?: T;
-			label: (value: T) => string;
-			confirmLabel: string;
-			onSelect: (value: T) => void;
-			onCancel: () => void;
-		},
-	): (data: string) => void {
-		const rows = new Container();
-		const state = new SelectorListState<T>(draw);
-		parent.addChild(rows);
-		parent.addChild(new SelectorNavigationFooter(options.confirmLabel));
-		function draw(): void {
-			rows.clear();
-			for (const [index, value] of state.items.entries()) {
-				const selected = index === state.selectedIndex;
-				const label = theme.fg(selected ? "accent" : "text", options.label(value));
-				rows.addChild(new Text(choiceRow(selected, label, value === options.current || undefined), 1, 0));
-			}
-		}
-		state.refresh(options.items, options.current === undefined ? undefined : (value) => value === options.current);
-		return (data) => state.handleChoiceInput(data, options.onSelect, options.onCancel);
 	}
 
 	handleChoiceInput(data: string, onSelect: (value: T) => void, onCancel: () => void): void {
@@ -120,6 +162,7 @@ export class SelectorListState<T> {
 	}
 
 	visitVisible(maxVisible: number, visit: (item: T, index: number, selected: boolean) => void): SelectorVisibleRange {
+		this.pageRows = maxVisible;
 		const range = getCenteredVisibleRange(this.selectedIndex, this.items.length, maxVisible);
 		for (let index = range.startIndex; index < range.endIndex; index++) {
 			visit(this.items[index]!, index, index === this.selectedIndex);
@@ -128,14 +171,19 @@ export class SelectorListState<T> {
 	}
 
 	getScrollText(range: SelectorVisibleRange, width?: number): string | undefined {
-		if (range.startIndex === 0 && range.endIndex >= this.items.length) return undefined;
-		const text = `  (${this.selectedIndex + 1}/${this.items.length})`;
-		return theme.fg("muted", width === undefined ? text : truncateToWidth(text, width, ""));
+		const position = listPositionText(range, this.selectedIndex, this.items.length, width);
+		return position ? theme.fg("muted", position) : undefined;
 	}
 
 	appendScrollInfo(container: Container, range: SelectorVisibleRange): void {
-		const scrollText = this.getScrollText(range);
-		if (scrollText) container.addChild(new Text(scrollText, 0, 0));
+		if (!listPositionText(range, this.selectedIndex, this.items.length)) return;
+		container.addChild({
+			invalidate() {},
+			render: (width) => {
+				const position = this.getScrollText(range, width);
+				return position ? [position] : [];
+			},
+		});
 	}
 }
 
@@ -149,6 +197,54 @@ export function formatDirtySelectorFooter(parts: string[], dirty: boolean): stri
 export abstract class SearchableListSurface extends Container implements Focusable {
 	protected readonly searchInput = new Input();
 	protected readonly listContainer = new Container();
+	private choiceBudget = Number.POSITIVE_INFINITY;
+	private searchSurface: Container | undefined;
+
+	protected abstract updateList(): void;
+
+	private setChoiceBudget(count: number): void {
+		if (this.choiceBudget === count) return;
+		this.choiceBudget = count;
+		this.updateList();
+	}
+
+	protected renderChoices<T>(
+		state: SelectorListState<T>,
+		maximum: number,
+		visit: (item: T, index: number, selected: boolean) => void,
+	): void {
+		const range = state.visitVisible(Math.max(1, Math.min(maximum, this.choiceBudget)), visit);
+		state.appendScrollInfo(this.listContainer, range);
+	}
+
+	override render(width: number): string[] {
+		this.setChoiceBudget(Number.POSITIVE_INFINITY);
+		return super.render(width);
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const search = height >= 2 ? this.searchInput.render(width).slice(0, 1) : [];
+		const before = this.children.slice(0, this.children.indexOf(this.searchSurface!));
+		const heading =
+			height >= 4
+				? before
+						.filter((child) => !(child instanceof Spacer) && !(child instanceof DynamicBorder))
+						.flatMap((child) => child.render(width).slice(0, 1))
+						.slice(0, 1)
+				: [];
+		const after = this.children.slice(this.children.indexOf(this.searchSurface!) + 1);
+		const footer =
+			height >= 4
+				? after
+						.filter((child) => !(child instanceof Spacer) && !(child instanceof DynamicBorder))
+						.flatMap((child) => child.render(width).slice(0, 1))
+						.slice(-1)
+				: [];
+		const available = Math.max(1, height - search.length - heading.length - footer.length);
+		this.setChoiceBudget(available);
+		const choices = compactChoiceRows(this.listContainer, width, available);
+		return [...heading, ...search, ...choices, ...footer].slice(0, height);
+	}
 
 	get focused(): boolean {
 		return this.searchInput.focused;
@@ -171,6 +267,7 @@ export abstract class SearchableListSurface extends Container implements Focusab
 		this.addChild(new Spacer(1));
 		if (initialValue) this.searchInput.setValue(initialValue);
 		const surface = new Container();
+		this.searchSurface = surface;
 		surface.addChild(this.searchInput);
 		surface.addChild(new Spacer(1));
 		surface.addChild(this.listContainer);
@@ -183,7 +280,7 @@ export abstract class SearchableListSurface extends Container implements Focusab
 	}
 
 	protected appendToggleRow(selected: boolean, label: string, enabled: boolean | undefined): void {
-		this.listContainer.addChild(new Text(choiceRow(selected, label, enabled), 0, 0));
+		this.listContainer.addChild(choiceRow(selected, label, enabled));
 	}
 
 	protected handleClear(data: string, onClear: () => void, onCancel: () => void): boolean {
@@ -211,7 +308,7 @@ export function createSelectorList(options: SelectorOptions): SelectList {
 	const { items, currentValue, initialSelectedIndex, onSelectionChange } = options;
 	const list = new SelectList(
 		items,
-		options.maxVisible ?? Math.min(items.length, 10),
+		options.maxVisible ?? Math.min(items.length, DEFAULT_VISIBLE_CHOICES),
 		getSelectListTheme(),
 		options.layout ?? COMPACT_SELECTOR_LIST_LAYOUT,
 	);
@@ -226,12 +323,8 @@ export function createSelectorList(options: SelectorOptions): SelectList {
 }
 
 export function handleSelectorFilterInput(data: string, search: Input, list: SelectList, kb = getKeybindings()): void {
-	if (
-		kb.matches(data, "tui.select.up") ||
-		kb.matches(data, "tui.select.down") ||
-		kb.matches(data, "tui.select.confirm") ||
-		kb.matches(data, "tui.select.cancel")
-	) {
+	if (list.handleNavigation(data, kb)) return;
+	if (kb.matches(data, "tui.select.confirm") || kb.matches(data, "tui.select.cancel")) {
 		list.handleInput(data);
 		return;
 	}
@@ -243,16 +336,23 @@ export interface BorderedSelectListOptions extends SelectorOptions {
 	heading?: readonly string[];
 }
 
-export class BorderedSelectListComponent extends Container {
-	private readonly selectList: SelectList;
+/** Selectors with a header and optional action footer share the same compact row budget. */
+export abstract class SelectListSurface extends Container {
+	protected readonly selectList: SelectList;
 
-	constructor(options: BorderedSelectListOptions) {
+	protected constructor(options: SelectorOptions) {
 		super();
-		this.addChild(new DynamicBorder());
-		for (const line of options.heading ?? []) this.addChild(new Text(line, 1, 0));
 		this.selectList = createSelectorList(options);
-		this.addChild(this.selectList);
-		this.addChild(new DynamicBorder());
+	}
+
+	renderInViewport(width: number, height: number): string[] {
+		const heading: string[] = [];
+		const budget = height < 3 ? 0 : Math.max(1, height - 3);
+		for (const child of this.children) {
+			if (heading.length >= budget || child === this.selectList) break;
+			if (child instanceof Text) heading.push(...child.render(width).slice(0, budget - heading.length));
+		}
+		return [...heading, ...this.selectList.renderInViewport(width, height - heading.length)];
 	}
 
 	handleInput(data: string): void {
@@ -261,6 +361,16 @@ export class BorderedSelectListComponent extends Container {
 
 	getSelectList(): SelectList {
 		return this.selectList;
+	}
+}
+
+export class BorderedSelectListComponent extends SelectListSurface {
+	constructor(options: BorderedSelectListOptions) {
+		super(options);
+		this.addChild(new DynamicBorder());
+		for (const line of options.heading ?? []) this.addChild(new Text(line, 1, 0));
+		this.addChild(this.selectList);
+		this.addChild(new DynamicBorder());
 	}
 }
 
@@ -308,22 +418,35 @@ export function finishHistorySelector(parent: Container, count: number, onCancel
 }
 
 export class SelectorNavigationFooter extends Container {
+	private readonly hint: { render(width: number): string[] };
+
+	renderHint(width: number): string[] {
+		return this.hint.render(width);
+	}
 	constructor(confirmLabel: string) {
 		super();
-		const text = interfaceText().selectors.shared;
 		this.addChild(new Spacer(1));
-		this.addChild(
-			new Text(
-				rawKeyHint("↑↓", text.navigate) +
-					"  " +
-					keyHint("tui.select.confirm", confirmLabel) +
-					"  " +
-					keyHint("tui.select.cancel", text.cancel),
-				1,
-				0,
-			),
-		);
-		this.addChild(new Spacer(1));
+		const hint = {
+			invalidate() {},
+			render(width: number) {
+				const text = interfaceText().selectors.shared;
+				const bindings = getKeybindings();
+				const key = (action: Parameters<SelectorKeybindings["getKeys"]>[0]) =>
+					formatKeyText(bindings.getKeys(action)[0] ?? "");
+				const move = [key("tui.select.up"), key("tui.select.down")].filter(Boolean).join("/");
+				const confirm = key("tui.select.confirm");
+				const cancel = key("tui.select.cancel");
+				const actions = [confirm && rawKeyHint(confirm, confirmLabel), cancel && rawKeyHint(cancel, text.cancel)]
+					.filter(Boolean)
+					.join("  ");
+				const full = [move && rawKeyHint(move, text.navigate), actions].filter(Boolean).join("  ");
+				const compact = [confirm, cancel].filter(Boolean).join("  ");
+				const hint = [full, actions, theme.fg("muted", compact)].find((line) => visibleWidth(line) <= width - 2);
+				return [hint ? ` ${hint}` : truncateToWidth(cancel || confirm, width, "")];
+			},
+		};
+		this.hint = hint;
+		this.addChild(hint);
 		this.addChild(new DynamicBorder());
 	}
 }

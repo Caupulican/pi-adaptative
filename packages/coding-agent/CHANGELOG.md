@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Changed
+
+- The workbench gives more room to conversation, keeps live work and the editor ahead of optional widgets, and exposes Transcript and Latest in the conversation header when space permits.
+- Pickers, nested settings and keyboard help adapt to short terminals and configured shortcuts. Tab pages through long setting descriptions.
+- Execution shows failures and refusals inside successful tool responses. Queue actions reflect what Pi can send now, and `/peer status` distinguishes an unfinished attempt from a report awaiting review.
+
+### Fixed
+
+- Reading earlier messages and tool output keeps your place across new results, resizing and same-branch compaction. The action transcript has its own scroll position and can read saved pages beyond the live window.
+- Copying a conversation respects the active chat. Requests that never reached the user no longer appear as unanswered questions.
+- Background handoffs no longer show a completed call. An unconfirmed write no longer appears as an applied diff.
+- If Send now fails while you switch to another chat, the undelivered text and images stay with the original draft.
+
 ## [0.105.38] - 2026-12-16
 
 ### Changed

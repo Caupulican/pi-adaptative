@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { CURSOR_MARKER, getKeybindings, setKeybindings } from "@caupulican/pi-tui";
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { SessionInfo } from "../src/kernel/node.ts";
 import { SessionSelectorComponent } from "../src/modes/interactive/components/session-selector.ts";
@@ -66,6 +67,81 @@ function flushMicrotasks(): Promise<void> {
 }
 
 describe("SessionSelectorComponent cache isolation, revalidation, and load races (M8)", () => {
+	it("keeps the actionable session in view through paging, rename, resize and delete confirmation", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-compact-session-"));
+		tempDirs.push(agentDir);
+		const sessions = Array.from({ length: 22 }, (_, n) => {
+			const name = `pick-${String(n).padStart(2, "0")}`;
+			return makeSession(join(agentDir, `${name}.jsonl`), name, agentDir, 1000 * n);
+		});
+		const previous = getKeybindings();
+		const keybindings = new KeybindingsManager();
+		setKeybindings(keybindings);
+		onTestFinished(() => setKeybindings(previous));
+		const select = vi.fn();
+		const picker = new SessionSelectorComponent(
+			async () => sessions,
+			async () => sessions,
+			select,
+			vi.fn(),
+			vi.fn(),
+			vi.fn(),
+			{
+				agentDir,
+				cwd: agentDir,
+				sessionDir: agentDir,
+				keybindings,
+				renameSession: vi.fn(),
+			},
+		);
+		onTestFinished(() => picker.dispose());
+		await flushMicrotasks();
+		const list = picker.getSessionList();
+		picker.focused = true;
+		const draw = (height: number) => {
+			const frame = picker.renderInViewport(48, height);
+			expect(frame.length).toBeLessThanOrEqual(height);
+			return frame;
+		};
+		const selected = () => sessions.find((row) => row.path === list.getSelectedSessionPath())!;
+		const first = selected();
+		draw(5);
+		picker.handleInput("\x1b[6~");
+		const second = selected();
+		expect(Math.abs(sessions.indexOf(second) - sessions.indexOf(first))).toBe(1);
+		for (let i = 0; i < 12; i++) picker.handleInput("\x1b[B");
+		const target = selected();
+		for (const height of [10, 5, 3, 8]) {
+			const frame = draw(height);
+			expect(frame.filter((row) => row.includes(CURSOR_MARKER))).toHaveLength(1);
+			expect(stripVTControlCharacters(frame.join("\n"))).toContain(`› ${target.name}`);
+		}
+		picker.handleInput("\x12");
+		expect(list.focused).toBe(false);
+		expect(draw(3).find((row) => row.includes(CURSOR_MARKER))).toContain(target.name);
+		picker.handleInput("\x1b");
+		expect(list.focused).toBe(true);
+		const remove = vi.fn(async () => {});
+		list.onDeleteSession = remove;
+		draw(5);
+		picker.handleInput("\x04");
+		expect(draw(1).join("")).toContain(target.name);
+		picker.handleInput("\r");
+		expect(remove).not.toHaveBeenCalled();
+		const confirmed = draw(2);
+		expect(stripVTControlCharacters(confirmed[0]!)).toMatch(/delete/i);
+		expect(confirmed[1]).toContain(target.name);
+		picker.handleInput("\r");
+		expect(remove).toHaveBeenCalledExactlyOnceWith(target.path);
+		draw(5);
+		picker.handleInput("\x04");
+		list.setSessions([first], false);
+		expect(draw(5).join("")).toContain(first.name);
+		picker.handleInput("\r");
+		expect(remove).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledExactlyOnceWith(first.path);
+	});
+
 	it("invalidates the pending current list when an empty all-scope result cancels the picker", async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "pi-picker-cancel-"));
 		tempDirs.push(agentDir);

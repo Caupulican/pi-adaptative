@@ -303,6 +303,8 @@ describe("harness long-run stall and failure regressions", () => {
 		let editorText = "";
 		let shownStatus = "";
 		const host = {
+			runtimeHost: { isReplacing: false },
+			botTeamChat: { isRootDraftActive: () => true },
 			session: {
 				isCompacting: false,
 				takeQueuedMessages: () => ({

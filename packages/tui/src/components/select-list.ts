@@ -1,7 +1,7 @@
 import { fuzzyMatch } from "../fuzzy.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { libraryText } from "../library-text.ts";
-import { getCenteredVisibleRange } from "../list-window.ts";
+import { getCenteredVisibleRange, listNavigationIndex, listPositionText } from "../list-window.ts";
 import type { Component } from "../tui.ts";
 import { padLine, truncateToWidth, visibleWidth } from "../utils.ts";
 
@@ -126,10 +126,20 @@ export class SelectList implements Component {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.cachedPrimaryColumnWidth = undefined;
 	}
 
-	render(width: number): string[] {
+	private visiblePageRows: number | undefined;
+
+	renderInViewport(width: number, height: number): string[] {
+		return this.render(width, Math.max(1, height));
+	}
+
+	render(width: number, height?: number): string[] {
+		this.visiblePageRows =
+			height === undefined
+				? this.maxVisible
+				: Math.min(this.maxVisible, Math.max(1, height - Number(height > 1 && this.filteredItems.length > height)));
 		const lines: string[] = [];
 
 		// If no items match filter, show message
@@ -139,48 +149,52 @@ export class SelectList implements Component {
 		}
 
 		const primaryColumnWidth = this.getPrimaryColumnWidth();
+		const cursor = truncateToWidth(this.theme.selectedPrefix("→ "), width, "");
+		const gutter = " ".repeat(visibleWidth(cursor));
+		const available = Math.max(0, width - gutter.length);
 
-		const { startIndex, endIndex } = getCenteredVisibleRange(
-			this.selectedIndex,
-			this.filteredItems.length,
-			this.maxVisible,
-		);
+		const range = getCenteredVisibleRange(this.selectedIndex, this.filteredItems.length, this.visiblePageRows);
 
 		// Render visible items
-		for (let i = startIndex; i < endIndex; i++) {
+		for (let i = range.startIndex; i < range.endIndex; i++) {
 			const item = this.filteredItems[i];
 			if (!item) continue;
 
 			const isSelected = i === this.selectedIndex;
 			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
-			const row = this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth);
+			const row =
+				(isSelected ? cursor : gutter) +
+				this.renderItem(item, isSelected, available, descriptionSingleLine, primaryColumnWidth);
 			lines.push(isSelected ? this.theme.selectedText(padLine(row, width)) : row);
 		}
 
 		// Add scroll indicators if needed
-		if (startIndex > 0 || endIndex < this.filteredItems.length) {
-			const scrollText = `  (${this.selectedIndex + 1}/${this.filteredItems.length})`;
-			// Truncate if too long for terminal
-			lines.push(this.theme.scrollInfo(truncateToWidth(scrollText, width - 2, "")));
-		}
+		const position = listPositionText(range, this.selectedIndex, this.filteredItems.length, width);
+		if (position && (height === undefined || lines.length < height)) lines.push(this.theme.scrollInfo(position));
 
 		return lines;
 	}
 
+	handleNavigation(keyData: string, kb = getKeybindings()): boolean {
+		const index = listNavigationIndex(
+			keyData,
+			this.selectedIndex,
+			this.filteredItems.length,
+			this.visiblePageRows ?? this.maxVisible,
+			kb,
+		);
+		if (index === undefined) return false;
+		if (this.selectedIndex !== index) {
+			this.selectedIndex = index;
+			this.notifySelectionChange();
+		}
+		return true;
+	}
+
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		// Up arrow - wrap to bottom when at top
-		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredItems.length - 1 : this.selectedIndex - 1;
-			this.notifySelectionChange();
-		}
-		// Down arrow - wrap to top when at bottom
-		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = this.selectedIndex === this.filteredItems.length - 1 ? 0 : this.selectedIndex + 1;
-			this.notifySelectionChange();
-		}
-		// Enter
-		else if (kb.matches(keyData, "tui.select.confirm")) {
+		if (this.handleNavigation(keyData, kb)) return;
+		if (kb.matches(keyData, "tui.select.confirm")) {
 			const selectedItem = this.filteredItems[this.selectedIndex];
 			if (selectedItem && this.onSelect) {
 				this.onSelect(selectedItem);
@@ -197,30 +211,20 @@ export class SelectList implements Component {
 	private renderItem(
 		item: SelectItem,
 		isSelected: boolean,
-		width: number,
+		available: number,
 		descriptionSingleLine: string | undefined,
 		primaryColumnWidth: number,
 	): string {
-		const prefix = isSelected ? "→ " : "  ";
-		const prefixWidth = visibleWidth(prefix);
-
-		if (descriptionSingleLine && width > 40) {
-			const effectivePrimaryColumnWidth = Math.max(1, Math.min(primaryColumnWidth, width - prefixWidth - 4));
-			const maxPrimaryWidth = Math.max(1, effectivePrimaryColumnWidth - PRIMARY_COLUMN_GAP);
-			const truncatedValue = this.truncatePrimary(item, isSelected, maxPrimaryWidth, effectivePrimaryColumnWidth);
-			const truncatedValueWidth = visibleWidth(truncatedValue);
-			const spacing = " ".repeat(Math.max(1, effectivePrimaryColumnWidth - truncatedValueWidth));
-			const descriptionStart = prefixWidth + truncatedValueWidth + spacing.length;
-			const remainingWidth = width - descriptionStart - 2; // -2 for safety
-
-			if (remainingWidth > MIN_DESCRIPTION_WIDTH) {
-				const description = spacing + truncateToWidth(descriptionSingleLine, remainingWidth, "");
-				return prefix + truncatedValue + (isSelected ? description : this.theme.description(description));
-			}
+		if (!available) return "";
+		const remaining = available - primaryColumnWidth;
+		if (descriptionSingleLine && remaining >= MIN_DESCRIPTION_WIDTH) {
+			const maxPrimaryWidth = Math.max(1, primaryColumnWidth - PRIMARY_COLUMN_GAP);
+			const label = this.truncatePrimary(item, isSelected, maxPrimaryWidth, primaryColumnWidth);
+			const description = truncateToWidth(descriptionSingleLine, remaining, "…");
+			return padLine(label, primaryColumnWidth) + (isSelected ? description : this.theme.description(description));
 		}
 
-		const maxWidth = width - prefixWidth - 2;
-		return prefix + this.truncatePrimary(item, isSelected, maxWidth, maxWidth);
+		return this.truncatePrimary(item, isSelected, available, available);
 	}
 
 	private getPrimaryColumnWidth(): number {
@@ -258,7 +262,7 @@ export class SelectList implements Component {
 					item,
 					isSelected,
 				})
-			: truncateToWidth(displayValue, maxWidth, "");
+			: truncateToWidth(displayValue, maxWidth, "…");
 
 		return truncateToWidth(truncatedValue, maxWidth, "");
 	}

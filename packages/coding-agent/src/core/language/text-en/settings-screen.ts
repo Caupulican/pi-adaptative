@@ -214,6 +214,8 @@ export const SETTINGS_SCREEN = {
 			`System One provider set to ${provider}; the next evaluation uses it.`,
 		peerError: (error: string) => `Peer configuration error: ${error}`,
 		peerSelectionDisabled: "disabled",
+		peerPendingAttempt: (count: number, id: string) =>
+			`${count} pending peer ${count === 1 ? "attempt has" : "attempts have"} no saved report. Check whether the latest attempt is still running before retrying. Review ID ${id}`,
 		peerSelection: (model: string, effort: string) => `${model} (${effort})`,
 		peerOtherScope: (scope: string, activeScope: string, selection: string) =>
 			`Peer saved to ${scope}; active ${activeScope} configuration remains ${selection}.`,

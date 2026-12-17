@@ -17,6 +17,7 @@ import {
 	type OperatorPovSource,
 } from "../src/modes/interactive/components/operator-pov-bar.ts";
 import { WorkbenchComponent } from "../src/modes/interactive/components/workbench.ts";
+import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
 import { WorkbenchViewProjection } from "../src/modes/interactive/workbench-view-projection.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
@@ -112,6 +113,7 @@ it.each(["stacked", "columns"] as const)("uses one status row in the %s layout",
 		brand: "Pi",
 		viewportRows: () => 20,
 	});
+	view.setExecution(new Text("Log", 0, 0));
 	if (layout === "columns") view.toggleLayout();
 	startTurn();
 
@@ -225,6 +227,139 @@ it("shows the input wait only once and retains the queued-message hint", () => {
 	expect(row).toContain("Awaiting you (3s)");
 	expect(row).toContain("1 queued · send now");
 	expect(row).not.toContain("NEEDS INPUT");
+});
+
+function pendingQueue() {
+	const keys = { submit: "Ctrl+G", edit: "Alt+X", draft: "" };
+	const session = {
+		isCompacting: false,
+		isStreaming: true,
+		isRetrying: false,
+		getSteeringMessages: () => ["first"],
+		getFollowUpMessages: () => ["later"],
+		getQueuedExtensionCommands: () => ["/example"],
+	};
+	const controller = new QueuedMessageController({
+		session,
+		runtimeHost: { isReplacing: false },
+		editor: { getText: () => keys.draft },
+		pendingMessagesContainer: new Container(),
+		pendingBashComponents: [],
+		activityLane: lane,
+		getAppKeyDisplay: (key: string) =>
+			key === "tui.input.submit" ? keys.submit : key === "app.message.dequeue" ? keys.edit : "",
+	} as unknown as QueuedMessageHost);
+	controller.updatePendingMessagesDisplay();
+	return { session, keys, controller };
+}
+
+it("keeps complete queue actions beside a long review, even when the cost breakdown must yield", () => {
+	startTurn();
+	pendingQueue();
+	const review = () => ["Reviewing changes across several long, deeply nested directories"];
+	const bar = statusBar({ phase: "verify" }, review);
+	for (const width of [40, 60, 80, 120]) {
+		const row = stripVTControlCharacters(bar.render(width)[0]!);
+		expect(row).toContain("Review");
+		expect(row).toContain("Queued 3 · Ctrl+G send now");
+		expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+	}
+	const wide = stripVTControlCharacters(bar.render(260)[0]!);
+	expect(wide).toContain("1 steering → next model turn");
+	expect(wide).toContain("1 follow-up → after this run");
+	expect(wide).toContain("1 command → after this run");
+	expect(wide).toContain("Ctrl+G send now · Alt+X edit");
+	expect(wide).toContain("$1.230");
+	const blocked = statusBar({ phase: "blocked", why: "Approval needed" }, review);
+	expect(stripVTControlCharacters(blocked.render(52)[0]!)).toContain("Queued 3 · Ctrl+G send now");
+	expect(stripVTControlCharacters(blocked.render(52)[0]!)).toContain("BLOCKED");
+	expect(stripVTControlCharacters(blocked.render(20)[0]!)).toContain("BLOCKED");
+});
+
+it("rechecks the root draft, bindings and compaction on each paint without rereading queued text", () => {
+	startTurn();
+	const { session, keys } = pendingQueue();
+	const getSteering = vi.spyOn(session, "getSteeringMessages");
+	const bar = statusBar();
+	const row = () => stripVTControlCharacters(bar.render(80)[0]!);
+	expect(row()).toContain("Ctrl+G send now");
+	keys.draft = "another request";
+	expect(row()).not.toContain("send now");
+	keys.draft = "  ";
+	keys.submit = "Enter";
+	expect(row()).toContain("Enter send now");
+	for (const compacting of [true, false, true]) {
+		session.isCompacting = compacting;
+		expect(row().includes("Enter send now")).toBe(!compacting);
+		expect(row()).toContain("Queued 3");
+	}
+	session.isCompacting = false;
+	session.isStreaming = false;
+	expect(row()).not.toContain("send now");
+	expect(stripVTControlCharacters(lane.readStatusRow(undefined, true)!.render(80))).toContain("Enter send now");
+	session.isRetrying = true;
+	expect(row()).toContain("Enter send now");
+	keys.submit = "";
+	expect(row()).not.toContain("send now");
+	expect(row()).toContain("Alt+X edit");
+	keys.edit = "";
+	expect(row()).not.toContain("edit");
+	lane.setRootChatActive(false);
+	expect(row()).not.toContain("Queued");
+	expect(getSteering).not.toHaveBeenCalled();
+});
+
+it("keeps cancel and failure labels while only offering actions that apply to the queue", () => {
+	startTurn();
+	const { session, controller } = pendingQueue();
+	const bar = statusBar();
+	const row = () => stripVTControlCharacters(bar.render(64)[0]!);
+	const retry = interfaceText().notices.retryCountdown(1, 3, 5, "esc");
+	lane.start({ id: "worker:one", kind: "worker", label: "Review" });
+	lane.wait({ id: "runtime:retry", kind: "runtime", label: retry });
+	expect(row()).toContain(retry);
+	expect(row()).toContain("Ctrl+G send now");
+	lane.remove("runtime:retry");
+	session.isCompacting = true;
+	const label = interfaceText().notices.compactingContext(interfaceText().notices.toCancel("esc"));
+	lane.start({ id: "runtime:compaction", kind: "runtime", label });
+	expect(row()).toContain(label);
+	expect(row()).toContain("Queued 3");
+	expect(row()).not.toContain("send now");
+	session.isCompacting = false;
+	expect(row()).not.toContain("send now");
+	lane.remove("runtime:compaction");
+	lane.remove("worker:one");
+	session.getSteeringMessages = () => [];
+	controller.updatePendingMessagesDisplay();
+	expect(row()).toContain("Queued 2 · Ctrl+G send now");
+	session.getFollowUpMessages = () => [];
+	controller.updatePendingMessagesDisplay();
+	expect(row()).toContain("Queued 1");
+	expect(row()).toContain("Alt+X edit");
+	expect(row()).not.toContain("send now");
+	lane.finish(RUNTIME_TURN_ACTIVITY_ID, "failure", {
+		id: RUNTIME_TURN_ACTIVITY_ID,
+		kind: "runtime",
+		label: "Turn failed",
+	});
+	expect(row()).toContain("Turn failed");
+	session.getQueuedExtensionCommands = () => [];
+	controller.updatePendingMessagesDisplay();
+	expect(row()).not.toContain("Queued");
+});
+
+it("fits the translated queue count and remapped action before long delivery descriptions", async () => {
+	await setInterfaceLanguage("pt-BR");
+	try {
+		startTurn();
+		pendingQueue();
+		const row = stripVTControlCharacters(statusBar().render(48)[0]!);
+		expect(row).toContain("Na fila 3 · Ctrl+G envia agora");
+		expect(visibleWidth(row)).toBeLessThanOrEqual(48);
+	} finally {
+		await setInterfaceLanguage("en");
+	}
 });
 
 it("renders session tokens, combined cache hit/countdown, autonomy, and extension chips without overflowing narrow widths", () => {

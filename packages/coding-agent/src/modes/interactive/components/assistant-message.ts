@@ -49,8 +49,6 @@ interface AssistantFinalNotice {
 interface AssistantVisualProjection {
 	readonly blocks: readonly AssistantVisualBlock[];
 	readonly hasToolCalls: boolean;
-	readonly hasVisibleContent: boolean;
-	readonly hasVisibleText: boolean;
 	readonly visibleNonThinkingOutput: boolean;
 	readonly notice?: AssistantFinalNotice;
 	/** Content topology only. Raw Markdown stays out so growing text can reconcile in place. */
@@ -83,7 +81,6 @@ export class AssistantMessageComponent extends Container {
 	private markdownTheme: MarkdownTheme;
 	private lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
-	private hasVisibleText = false;
 	private visibleNonThinkingOutput = false;
 	private isStreaming: boolean;
 	private transformMarkdown?: MarkdownTransformFn;
@@ -146,7 +143,7 @@ export class AssistantMessageComponent extends Container {
 	 * when one was built) live inside a VisibilityContainer built once in updateContent(), so a
 	 * toggle is just a visibility flip plus a cache invalidation on that one subtree.
 	 *
-	 * The leading spacer follows visible text, thinking, and the byline independently of the
+	 * The leading spacer follows visible text, notices, thinking, and the byline independently of the
 	 * content tree, so thinking-only replies do not leave an empty row behind when hidden.
 	 */
 	setHideThinkingBlock(hide: boolean): void {
@@ -154,13 +151,15 @@ export class AssistantMessageComponent extends Container {
 		this.contentRevision++;
 		this.hideThinkingBlock = hide;
 		for (const container of this.thinkingContainers) container.setVisible(!hide);
-		this.leadingSpacer?.setVisible(
-			this.hasVisibleText || Boolean(this.byline) || (!hide && this.thinkingContainers.length > 0),
-		);
+		this.syncLeadingSpacer();
 	}
 
 	hasVisibleOutput(): boolean {
 		return this.visibleNonThinkingOutput || this.thinkingContainers.some((container) => container.isVisible());
+	}
+
+	private syncLeadingSpacer(): void {
+		this.leadingSpacer?.setVisible(this.hasVisibleOutput() || Boolean(this.byline));
 	}
 
 	override render(width: number): string[] {
@@ -218,7 +217,6 @@ export class AssistantMessageComponent extends Container {
 
 		const blocks: AssistantVisualBlock[] = [];
 		let hasVisibleText = false;
-		let hasThinking = false;
 		for (let index = 0; index < message.content.length; index++) {
 			const content = message.content[index];
 			if (content.type === "text" && readable[index] === true) {
@@ -240,7 +238,6 @@ export class AssistantMessageComponent extends Container {
 			}
 			index = end - 1;
 			if (thinkingBlocks.length === 0) continue;
-			hasThinking = true;
 			blocks.push({
 				kind: "thinking",
 				rawText: thinkingBlocks.join("\n\n"),
@@ -249,41 +246,11 @@ export class AssistantMessageComponent extends Container {
 		}
 
 		const hasToolCalls = message.content.some((content) => content.type === "toolCall");
-		const hasReadableContent = blocks.length > 0;
-		let notice: AssistantFinalNotice | undefined;
-		if (!hasToolCalls) {
-			if (message.stopReason === "aborted") {
-				const text =
-					abortedTurnScreenText(message.errorMessage) ??
-					(message.errorMessage
-						? ownerErrorText(message.errorMessage)
-						: interfaceText().conversation.operationAborted);
-				notice = { kind: "aborted", text, tone: "error" };
-			} else if (message.stopReason === "error" && message.errorMessage === VERIFICATION_HANDOFF_REQUIRED_ERROR) {
-				notice = {
-					kind: "verification",
-					text: interfaceText().conversation.verificationUnresolved,
-					tone: "warning",
-				};
-			} else if (message.stopReason === "error") {
-				const error = ownerErrorText(message.errorMessage || interfaceText().notices.unknownError);
-				notice = { kind: "error", text: interfaceText().notices.error(error), tone: "error" };
-			} else if (!this.isStreaming && !hasReadableContent) {
-				notice = {
-					kind: "empty",
-					text: interfaceText().conversation.noResponseReceived,
-					tone: "muted",
-				};
-			}
-		}
-
-		const hasVisibleContent = hasVisibleText || (!this.hideThinkingBlock && hasThinking);
+		const notice = this.finalNotice(message, hasToolCalls, blocks.length > 0);
 		return {
 			blocks,
 			hasToolCalls,
-			hasVisibleContent,
-			hasVisibleText,
-			visibleNonThinkingOutput: hasVisibleText || (!hasToolCalls && notice !== undefined),
+			visibleNonThinkingOutput: hasVisibleText || notice !== undefined,
 			...(notice ? { notice } : {}),
 			shape: JSON.stringify([
 				hasToolCalls,
@@ -293,11 +260,41 @@ export class AssistantMessageComponent extends Container {
 		};
 	}
 
+	/** An interrupted reply stays visible even when its tool diagnostics live only in the action transcript. */
+	private finalNotice(
+		message: AssistantMessage,
+		hasToolCalls: boolean,
+		hasReadableContent: boolean,
+	): AssistantFinalNotice | undefined {
+		if (message.stopReason === "aborted") {
+			const text =
+				abortedTurnScreenText(message.errorMessage) ??
+				(!hasToolCalls && message.errorMessage
+					? ownerErrorText(message.errorMessage)
+					: interfaceText().conversation.operationAborted);
+			return { kind: "aborted", text, tone: "warning" };
+		}
+		if (message.stopReason === "error") {
+			const { conversation, notices } = interfaceText();
+			if (message.errorMessage === VERIFICATION_HANDOFF_REQUIRED_ERROR) {
+				return { kind: "verification", text: conversation.verificationUnresolved, tone: "warning" };
+			}
+			const text = hasToolCalls
+				? conversation.replyInterrupted
+				: notices.error(ownerErrorText(message.errorMessage || notices.unknownError));
+			return { kind: "error", text, tone: "error" };
+		}
+		if (!this.isStreaming && !hasToolCalls && !hasReadableContent) {
+			return { kind: "empty", text: interfaceText().conversation.noResponseReceived, tone: "muted" };
+		}
+		return undefined;
+	}
+
 	private mountProjection(projection: AssistantVisualProjection): void {
 		this.contentContainer.clear();
 		this.markdownSlots = [];
 		this.thinkingContainers = [];
-		this.leadingSpacer = new VisibilityContainer(projection.hasVisibleContent || Boolean(this.byline));
+		this.leadingSpacer = new VisibilityContainer();
 		this.leadingSpacer.addChild(new Spacer(1));
 		this.contentContainer.addChild(this.leadingSpacer);
 		if (this.byline) {
@@ -328,7 +325,6 @@ export class AssistantMessageComponent extends Container {
 		}
 
 		if (projection.notice) {
-			this.contentContainer.addChild(new Spacer(1));
 			this.contentContainer.addChild(new Text(theme.fg(projection.notice.tone, projection.notice.text), 1, 0));
 		}
 	}
@@ -349,7 +345,6 @@ export class AssistantMessageComponent extends Container {
 			if (!this.transformMarkdown) slot.component.setText(block.rawText);
 			changed = true;
 		}
-		this.leadingSpacer?.setVisible(projection.hasVisibleContent || Boolean(this.byline));
 		return changed;
 	}
 
@@ -362,8 +357,8 @@ export class AssistantMessageComponent extends Container {
 
 		this.visualShape = projection.shape;
 		this.hasToolCalls = projection.hasToolCalls;
-		this.hasVisibleText = projection.hasVisibleText;
 		this.visibleNonThinkingOutput = projection.visibleNonThinkingOutput;
+		if (topologyChanged) this.syncLeadingSpacer();
 		if (topologyChanged || textChanged) this.contentRevision++;
 	}
 }

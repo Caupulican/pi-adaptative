@@ -30,7 +30,7 @@ import { renderTitleBadge, titleBadge } from "../../../presentation/tool-title.t
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import { questionConversationText } from "./question-conversation.ts";
-import { toolFailureText } from "./tool-failure-text.ts";
+import { toolFailureText, toolReceiptOutcome } from "./tool-failure-text.ts";
 import { createWorkbenchToolPreview, type PreviewAttribution } from "./workbench-tool-preview.ts";
 
 export interface ToolExecutionOptions {
@@ -44,10 +44,14 @@ export interface ToolExecutionOptions {
 	transformResult?: (result: ToolExecutionResult) => ToolExecutionResult;
 }
 
+/** Private presentation evidence. An extension or retained tool payload cannot supply this marker. */
+const DISPLAY_NOTICE = Symbol("displayNotice");
+
 export interface ToolExecutionResult {
 	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 	isError: boolean;
 	details?: unknown;
+	[DISPLAY_NOTICE]?: true;
 }
 
 type MonotonicClock = () => number;
@@ -250,6 +254,7 @@ export class ToolExecutionState {
 	executionStarted = false;
 	argsComplete = false;
 	result?: ToolExecutionResult;
+	receiptOutcome: ReturnType<typeof toolReceiptOutcome> = "unclassified";
 	args: unknown;
 	private readonly name: string;
 	private readonly history: boolean;
@@ -295,6 +300,12 @@ export class ToolExecutionState {
 		this.refresh({ repaint: true, immediate: true });
 	}
 
+	/** Close a placeholder without turning a turn failure or an archive boundary into a tool receipt. */
+	setDisplayNotice(text: string, isError: boolean, call?: { args: unknown; repair?: ToolCallRepairInfo }): void {
+		if (!this.isPartial) return;
+		this.updateResult({ content: [{ type: "text", text }], isError, [DISPLAY_NOTICE]: true }, false, call);
+	}
+
 	updateResult(
 		result: ToolExecutionResult,
 		isPartial = false,
@@ -309,6 +320,10 @@ export class ToolExecutionState {
 			if (!this.mustDeferResultPayload(result)) compactRetainedDetails(result, MAX_TUI_RETAINED_DETAILS_BYTES);
 		}
 		this.result = result;
+		// A collapsed archive must never hydrate a result just to color the action count.
+		this.receiptOutcome = isPartial
+			? "unclassified"
+			: toolReceiptOutcome(Object.getOwnPropertyDescriptor(result, "details")?.value);
 		this.isPartial = isPartial;
 		this.refresh({ result: true });
 	}
@@ -322,7 +337,7 @@ export class ToolExecutionState {
 	}
 
 	getWorkbenchPreview(by?: PreviewAttribution, cwd?: string): Component | undefined {
-		if (!this.result || this.isPartial || this.history) return undefined;
+		if (!this.result || this.result[DISPLAY_NOTICE] || this.isPartial || this.history) return undefined;
 		return createWorkbenchToolPreview("finished", this.name, this.args, this.result, { by, cwd });
 	}
 }
@@ -473,10 +488,11 @@ export class ToolExecutionComponent extends Container {
 		return label;
 	}
 
-	private titleBadgeStatus(): "pending" | "running" | "success" | "error" {
-		if (this.executionState.result?.isError) return "error";
+	private titleBadgeStatus(): "pending" | "running" | "success" | "error" | "muted" {
+		if (this.isToolError()) return "error";
 		if (this.executionState.isPartial) return this.executionState.executionStarted ? "running" : "pending";
-		return "success";
+		const outcome = this.executionState.receiptOutcome;
+		return outcome === "running" || outcome === "success" ? outcome : "muted";
 	}
 
 	private createCallFallback(): Component {
@@ -517,7 +533,7 @@ export class ToolExecutionComponent extends Container {
 
 	private createRenderedResult(result: ToolExecutionResult, expanded: boolean): Component | undefined {
 		const resultRenderer = this.getResultRenderer();
-		if (!resultRenderer) return this.createResultFallback(result);
+		if (!resultRenderer || this.executionState.result?.[DISPLAY_NOTICE]) return this.createResultFallback(result);
 
 		try {
 			const component = resultRenderer(
@@ -662,9 +678,10 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	getBackgroundColor(): ThemeBg {
-		if (this.executionState.isPartial) return "toolPendingBg";
-		if (this.executionState.result?.isError) return "toolErrorBg";
-		return "toolSuccessBg";
+		const status = this.titleBadgeStatus();
+		if (status === "error") return "toolErrorBg";
+		if (status === "success") return "toolSuccessBg";
+		return status === "muted" ? "workbenchSurface" : "toolPendingBg";
 	}
 
 	isToolPartial(): boolean {
@@ -672,7 +689,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	isToolError(): boolean {
-		return this.executionState.result?.isError === true;
+		return this.executionState.result?.isError === true || this.executionState.receiptOutcome === "error";
 	}
 
 	/** Requested once at the live terminal event, never while replaying retained tool history. */
@@ -680,8 +697,8 @@ export class ToolExecutionComponent extends Container {
 		return this.executionState.getWorkbenchPreview(by, cwd);
 	}
 
-	/** Root-chat view of an orchestration call; the text is derived each time the view is first drawn. */
-	private orchestrationView(): Component {
+	getConversationComponent(): Component | undefined {
+		if (this.toolName !== "ask_question" && !ORCHESTRATION_TOOLS.has(this.toolName)) return undefined;
 		const action = this;
 		this.questionView ??= {
 			get renderRevision() {
@@ -689,43 +706,15 @@ export class ToolExecutionComponent extends Container {
 			},
 			render(width) {
 				if (!action.questionText) {
-					const text = orchestrationConversationText(
-						action.toolName,
-						action.executionState.args,
-						action.executionState.result,
-						action.executionState.isPartial,
-					);
+					const { args, result, isPartial } = action.executionState;
+					if (result?.[DISPLAY_NOTICE]) return [];
+					const text =
+						action.toolName === "ask_question"
+							? questionConversationText(args, result, isPartial)?.slice(0, 16_384)
+							: orchestrationConversationText(action.toolName, args, result, isPartial);
 					if (!text) return [];
 					action.questionText = new Text(text, 1, 0);
 				}
-				return action.questionText.render(width);
-			},
-			invalidate() {
-				action.questionText = undefined;
-				action.questionRevision++;
-			},
-		};
-		return this.questionView;
-	}
-
-	getConversationComponent(): Component | undefined {
-		if (ORCHESTRATION_TOOLS.has(this.toolName)) return this.orchestrationView();
-		if (this.toolName !== "ask_question") return undefined;
-		const action = this;
-		this.questionView ??= {
-			get renderRevision() {
-				return action.questionRevision;
-			},
-			render(width) {
-				action.questionText ??= new Text(
-					questionConversationText(
-						action.executionState.args,
-						action.executionState.result?.content,
-						action.executionState.result?.isError,
-					).slice(0, 16_384),
-					1,
-					0,
-				);
 				return action.questionText.render(width);
 			},
 			invalidate() {

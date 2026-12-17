@@ -9,7 +9,7 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import { getActionTranscriptEpoch } from "../action-transcript-epoch.ts";
 import { ActionTranscriptComponent } from "./action-transcript.ts";
 import { BashExecutionComponent } from "./bash-execution.ts";
-import { transcriptRowRevision } from "./transcript-pager.ts";
+import { reflowAnchorRow, transcriptRowRevision } from "./transcript-pager.ts";
 import { ViewportSelection, type ViewportSelectionFrame, type ViewportSelectionPoint } from "./viewport-selection.ts";
 
 /** OSC 133 prompt-zone marks emitted by the inline transcript components. */
@@ -24,6 +24,8 @@ function conversationRow(line: string): string {
 interface Anchor {
 	component: Component;
 	row: number;
+	width?: number;
+	line?: string;
 }
 export type ConversationPoint = ViewportSelectionPoint;
 interface CachedRows {
@@ -48,6 +50,11 @@ export interface ConversationSnapshotBuilderOptions {
 	getActive: () => Container;
 	getHeader?: () => Component | undefined;
 	getRootSegments?: () => readonly Container[];
+}
+
+function conversationEntries(child: Component): Iterable<Component> {
+	if (child instanceof ActionTranscriptComponent) return child.conversationComponents();
+	return child instanceof BashExecutionComponent ? [] : [child];
 }
 
 export class ConversationSnapshotBuilder {
@@ -91,13 +98,9 @@ export class ConversationSnapshotBuilder {
 		if (header) entries.push(header);
 		for (const segment of segments ?? [active]) {
 			for (const child of segment.children) {
-				if (child instanceof ActionTranscriptComponent) {
-					for (const conversation of child.conversationComponents()) {
-						entries.push(conversation);
-						rootOwners.set(conversation, child);
-					}
-				} else if (!(child instanceof BashExecutionComponent)) {
-					entries.push(child);
+				for (const entry of conversationEntries(child)) {
+					entries.push(entry);
+					if (entry !== child) rootOwners.set(entry, child);
 				}
 			}
 		}
@@ -116,7 +119,9 @@ export class ConversationSnapshotBuilder {
 }
 
 export interface ConversationHistoryNavigation {
+	readonly loading?: boolean;
 	move(direction: -1 | 1, residual: number): boolean;
+	fillNewer(): boolean;
 	follow(): void;
 	scrolling(delta: number): void;
 	cancel(): void;
@@ -158,9 +163,9 @@ export class ConversationWindow {
 	private readonly selectionStyle: () => string;
 	private readonly history?: ConversationHistoryNavigation;
 	private readonly cache = new Map<Component, CachedRows>();
-	private readonly scrollStates = new WeakMap<object, { tail: boolean; anchor?: Anchor }>();
+	private readonly scrollStates = new WeakMap<object, { tail: boolean; anchor?: Anchor; retained: Component[] }>();
 	private readonly containerEntries = new WeakMap<object, { revision: number; entries: readonly Component[] }>();
-	private currentContainer?: object;
+	private currentContainer?: Container;
 	private lastEntriesRevision?: number;
 	private anchor?: Anchor;
 	private width = 1;
@@ -199,13 +204,38 @@ export class ConversationWindow {
 	get following(): boolean {
 		return this.tail;
 	}
+
+	get pageHeight(): number {
+		return this.height;
+	}
+
+	/** Disk records may project to zero conversation lines. Stop as soon as the requested area is covered. */
+	pageRows(segment: Container, limit: number): number {
+		let count = 0;
+		for (const child of segment.children) {
+			for (const entry of conversationEntries(child)) {
+				count += this.rows(entry).length;
+				if (count >= limit) return limit;
+			}
+		}
+		return count;
+	}
+
+	isReading(container: Container): boolean {
+		return this.currentContainer === container ? !this.tail : this.scrollStates.get(container)?.tail === false;
+	}
+
 	get cachedBytes(): number {
 		return this.bytes;
 	}
 
 	/** The root transcript components backing the current reading window and its next anchor. */
 	*retainedComponents(container: Container): IterableIterator<Component> {
-		if (this.tail || this.currentContainer !== container) return;
+		if (this.currentContainer !== container) {
+			yield* this.scrollStates.get(container)?.retained ?? [];
+			return;
+		}
+		if (this.tail) return;
 		yield* this.visibleRoots;
 		if (this.anchorRoot && !this.visibleRoots.has(this.anchorRoot)) yield this.anchorRoot;
 	}
@@ -251,9 +281,9 @@ export class ConversationWindow {
 
 	latest(): void {
 		this.frame = undefined;
-		this.history?.follow();
 		this.tail = true;
 		this.clearSelection();
+		this.history?.follow();
 	}
 
 	readEarlier(): void {
@@ -315,7 +345,11 @@ export class ConversationWindow {
 		}
 		if (snapshot.container && snapshot.container !== this.currentContainer) {
 			if (this.currentContainer) {
-				this.scrollStates.set(this.currentContainer, { tail: this.tail, anchor: this.anchor });
+				this.scrollStates.set(this.currentContainer, {
+					tail: this.tail,
+					anchor: this.anchor,
+					retained: [...this.retainedComponents(this.currentContainer)],
+				});
 			}
 			this.currentContainer = snapshot.container;
 			this.visibleRoots.clear();
@@ -398,6 +432,7 @@ export class ConversationWindow {
 		this.frameRevisions = new Map();
 		this.visibleRoots.clear();
 		if (this.tail) {
+			this.anchor = undefined;
 			for (let index = entries.length - 1; index >= 0 && lines.length < this.height; index--) {
 				const component = entries[index]!;
 				const rows = this.rows(component);
@@ -410,12 +445,15 @@ export class ConversationWindow {
 			lines.reverse();
 		} else {
 			let index = this.anchor ? (indexMap.get(this.anchor.component) ?? 0) : 0;
-			let offset = index >= 0 ? (this.anchor?.row ?? 0) : 0;
-			index = Math.max(0, index);
+			let offset = this.anchor?.row ?? 0;
 			for (; index < entries.length && lines.length < this.height; index++) {
 				const component = entries[index]!;
 				const rows = this.rows(component);
-				offset = Math.min(offset, Math.max(0, rows.length - 1));
+				const anchor = this.anchor;
+				offset =
+					component === anchor?.component && anchor.line && anchor.width !== this.width
+						? reflowAnchorRow(rows, offset, anchor.line)
+						: Math.min(offset, Math.max(0, rows.length - 1));
 				if (lines.length === 0 && rows.length) this.anchor = { component, row: offset };
 				if (offset < rows.length) this.visibleRoots.add(snapshot.rootOwners?.get(component) ?? component);
 				for (let row = offset; row < rows.length && lines.length < this.height; row++)
@@ -423,9 +461,18 @@ export class ConversationWindow {
 				offset = 0;
 			}
 		}
+		if (this.anchor && lines.length) {
+			this.anchor.line = lines[0];
+			this.anchor.width = this.width;
+		}
+		const fillingNewer = lines.length < this.height && !this.tail && this.history?.fillNewer();
+		if (lines.length < this.height && this.tail) this.history?.move(-1, 0);
 		// A short transcript anchors to the bottom: the latest exchange sits next to the input, and
 		// the empty rows stay above it, so a new message never appears at the top of an empty area.
-		while (lines.length < this.height) lines.unshift("");
+		while (lines.length < this.height) {
+			if (fillingNewer) lines.push("");
+			else lines.unshift("");
+		}
 		this.visible = lines;
 		this.frame = { snapshot, width: this.width, height: this.height, revisions: this.frameRevisions };
 		this.frameRevisions = undefined;
@@ -434,16 +481,28 @@ export class ConversationWindow {
 	}
 
 	scroll(delta: number): void {
+		if (delta === 0) return;
 		this.frame = undefined;
 		this.history?.scrolling(delta);
 		const snapshot = this.getSnapshot();
-		const entries = snapshot.entries;
-		const indexMap = snapshot.indexMap;
-		this.tail = false;
+		const { entries, indexMap } = snapshot;
 		this.clearSelection();
-		let index = this.anchor ? (indexMap.get(this.anchor.component) ?? 0) : 0;
-		index = Math.max(0, index);
-		let row = (this.anchor?.row ?? 0) + delta;
+		if (delta > 0 && this.tail) return;
+		this.tail = false;
+		// An entirely hidden live page has no anchor. Enter the first visible archive page from its end.
+		let index = this.anchor ? (indexMap.get(this.anchor.component) ?? 0) : entries.length;
+		let row = this.anchor?.row ?? 0;
+		let newerResidual: number | undefined;
+		if (delta > 0) {
+			let available = -row;
+			for (let cursor = index; cursor < entries.length && available <= this.height + delta; cursor++) {
+				available += this.rows(entries[cursor]!).length;
+			}
+			if (available <= this.height + delta) newerResidual = delta - Math.max(0, available - this.height);
+			row += delta - (newerResidual ?? 0);
+		} else {
+			row += this.anchor || !entries.length ? delta : -this.height;
+		}
 		while (row < 0 && index > 0) row += this.rows(entries[--index]!).length;
 		while (index < entries.length - 1) {
 			const length = this.rows(entries[index]!).length;
@@ -451,24 +510,12 @@ export class ConversationWindow {
 			row -= length;
 			index++;
 		}
-		let newerResidual = 0;
-		if (delta > 0 && entries[index]) {
-			let remaining = -row;
-			for (let cursor = index; cursor < entries.length && remaining <= this.height; cursor++) {
-				remaining += this.rows(entries[cursor]!).length;
-			}
-			if (remaining <= this.height) {
-				newerResidual = Math.max(1, this.height - remaining);
-				row -= newerResidual;
-				while (row < 0 && index > 0) row += this.rows(entries[--index]!).length;
-			}
-		}
 		const component = entries[index];
 		if (component) this.anchor = { component, row: Math.max(0, Math.min(row, this.rows(component).length - 1)) };
 		this.anchorRoot = component && (snapshot.rootOwners?.get(component) ?? component);
 		if (delta < 0 && row < 0) this.history?.move(-1, row);
 		else if (delta < 0 && index <= 3 && row < this.height) this.history?.prepareOlder();
-		if (newerResidual && !this.history?.move(1, newerResidual)) this.tail = true;
+		if (newerResidual !== undefined && !this.history?.move(1, newerResidual)) this.latest();
 	}
 
 	selectionFrame(): ViewportSelectionFrame {

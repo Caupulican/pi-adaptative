@@ -52,7 +52,6 @@ import type { SelfModificationSettings } from "../../core/settings/settings-sche
 import { collectSelfModificationSourceCandidates } from "../../core/system-prompt-builder.ts";
 import { observeTaskStepsContract } from "../../core/tasks/task-contract-monitor.ts";
 import { describeCause, type TerminalWarnings } from "../../core/terminal-warnings.ts";
-import { isRecordObject } from "../../core/util/value-guards.ts";
 import { getUserMessageText } from "../../kernel/messages.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { ownerInputIdOf } from "../../kernel/owner-input-stamp.ts";
@@ -70,6 +69,7 @@ import {
 	stopThemeWatcher,
 } from "../../presentation/theme/theme.ts";
 import { getEditorTheme, getMarkdownTheme, theme } from "../../presentation/theme-model.ts";
+import { copyToClipboard } from "../../utils/clipboard.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import { AutoLearnController } from "./auto-learn-controller.ts";
@@ -202,6 +202,8 @@ export interface InteractiveModeOptions {
 	/** The process effects of the signal lifecycle. Defaults to the process itself. */
 	signalIo?: Partial<signalLifecycle.SignalLifecycleIo>;
 }
+
+type HistoryReload = "initial" | "refresh" | "compaction";
 
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
@@ -363,7 +365,11 @@ export class InteractiveMode {
 		options.terminalWarnings?.hold();
 		this.hasHumanAudience = (options.hasHumanAudience ?? true) && getSessionRole() === "main";
 		this.runtimeHost.setBeforeSessionInvalidate(() => {
-			this.extensionUiHost.resetExtensionUI();
+			try {
+				this.queuedMessages.holdPendingRootInput();
+			} finally {
+				this.extensionUiHost.resetExtensionUI();
+			}
 		});
 		this.runtimeHost.setRebindSession(async () => {
 			await this.rebindCurrentSession();
@@ -564,8 +570,9 @@ export class InteractiveMode {
 			promptForEdit: (title, prefill) =>
 				this.extensionUiHost.showExtensionEditor(title, prefill, { exactText: true }),
 			openSelectorModal: () => this.showBotTeamSelector(),
-			getEditorDraft: () => captureEditorDraft(this.editor),
-			setEditorDraft: (draft) => restoreEditorDraft(this.editor, draft),
+			getEditorDraft: () => captureEditorDraft(this.editor, this.clipboardQueue),
+			setEditorDraft: (draft) => restoreEditorDraft(this.editor, draft, this.clipboardQueue),
+			onRootDraftRestored: () => this.queuedMessages.restorePendingRootDraft(),
 			onActiveTargetChanged: () => {
 				this.lastEscapeTime = 0;
 				this.activityLane?.setRootChatActive(this.botTeamChat.isRootChatActive());
@@ -613,7 +620,6 @@ export class InteractiveMode {
 			attachToolExecutionComponent: (...args) => this.attachToolExecutionComponent(...args).executionState,
 			toolActivityKind: (toolName) => this.toolActivityKind(toolName),
 			toolActivityLabel: (toolName) => this.toolActivityLabel(toolName),
-			toolActivityTerminalStatus: (isError, details) => this.toolActivityTerminalStatus(isError, details),
 			offerMisalignmentContinuation: (block) => this.offerMisalignmentContinuation(block),
 			checkShutdownRequested: () => this.checkShutdownRequested(),
 			rebuildChatFromMessages: (options) => this.rebuildChatFromMessages(options),
@@ -644,6 +650,7 @@ export class InteractiveMode {
 			ciStatus: options.ciStatus,
 			ui: this.ui,
 			getActiveChatContainer: () => this.getActiveChatContainer(),
+			getTargetMessagesForCopy: () => this.botTeamChat.getTargetMessagesForCopy(),
 			history: this.historyPager,
 			onInvalidateCachedConversations: () => this.botTeamChat.invalidate(),
 			headerContainer: this.headerContainer,
@@ -675,6 +682,7 @@ export class InteractiveMode {
 			getPersistentBots: () => this.botTeamChat.getChatBots(),
 			onSelectChatTarget: (target) => this.botTeamChat.selectTargetFromUi(target),
 			onSwitchChat: () => this.showBotTeamSelector(),
+			onOpenTranscript: () => this.showTranscriptPager(),
 		});
 
 		// Register themes from resource loader and initialize
@@ -764,7 +772,7 @@ export class InteractiveMode {
 			return;
 		}
 
-		this.changelogMarkdown = this.getChangelogForDisplay();
+		this.changelogMarkdown = startupChecks.getChangelogForDisplay(this.startupChecksHost());
 		this.startupTools = startupChecks.startInteractiveTools(
 			() => this.isInitialized && !this.signals.isShuttingDown && !this.shutdownRequested,
 			() => {
@@ -827,6 +835,7 @@ export class InteractiveMode {
 		// The interface language changes while the interface runs: redraw every row in the new words.
 		this.unsubscribeLanguage = onInterfaceLanguageChange(() => {
 			this.defaultEditor.setPlaceholder(this.editorPlaceholder());
+			this.extensionUiHost.syncHeaderExpansion();
 			this.setupAutocompleteProvider();
 			this.ui.invalidate();
 			this.refreshActivityLane();
@@ -931,14 +940,15 @@ export class InteractiveMode {
 			(release) => this.showNewVersionNotification(release),
 			(version) => this.showStatus(interfaceText().commandController.startup.selfUpdated(version)),
 		);
-		this.checkForPackageUpdates()
+		startupChecks
+			.checkForPackageUpdates(this.startupChecksHost())
 			.then((updates) => {
 				if (updates.length > 0) this.showPackageUpdateNotification(updates);
 			})
 			.finally(() => {
 				if (process.platform === "win32" && this.isInitialized) this.updateTerminalTitle();
 			});
-		this.checkTmuxKeyboardSetup().then((warning) => {
+		startupChecks.checkTmuxKeyboardSetup().then((warning) => {
 			if (warning) this.showWarning(warning);
 		});
 		this.session
@@ -1021,31 +1031,6 @@ export class InteractiveMode {
 		return label.replace(/[_-]+/g, " ").replace(/(^|\s)\S/g, (character) => character.toUpperCase());
 	}
 
-	public toolActivityTerminalStatus(isError: boolean, details: unknown): "success" | "failure" | "neutral" {
-		if (isError) return "failure";
-		if (!isRecordObject(details)) return "success";
-		if (details.applied === false || details.kind === "error") return "failure";
-		if (details.kind === "review" && details.reviewed === false) return "failure";
-		if (details.started === false) return "neutral";
-		return "success";
-	}
-
-	private checkForPackageUpdates(): Promise<string[]> {
-		return startupChecks.checkForPackageUpdates(this.startupChecksHost());
-	}
-
-	private checkTmuxKeyboardSetup(): Promise<string | undefined> {
-		return startupChecks.checkTmuxKeyboardSetup();
-	}
-
-	/**
-	 * Get changelog entries to display on startup.
-	 * Only shows new entries since last seen version, skips for resumed sessions.
-	 */
-	private getChangelogForDisplay(): string | undefined {
-		return startupChecks.getChangelogForDisplay(this.startupChecksHost());
-	}
-
 	private getMarkdownThemeWithSettings(): MarkdownTheme {
 		return {
 			...getMarkdownTheme(),
@@ -1062,9 +1047,7 @@ export class InteractiveMode {
 	private readonly transformMarkdownForDisplay: MarkdownTransformFn = (markdown, context) =>
 		this.extensionRunner.transformMarkdown(markdown, context);
 
-	// =========================================================================
 	// Extension System
-	// =========================================================================
 
 	private getStartupExpansionState(): boolean {
 		return this.options.verbose || this.toolOutputExpanded;
@@ -1189,6 +1172,7 @@ export class InteractiveMode {
 	private refreshExtensionPresentation(source: "reload" | "live"): Promise<boolean> {
 		if (source === "reload") this.applyRuntimeSettings();
 		this.keybindings.reload();
+		this.defaultEditor.setPlaceholder(this.editorPlaceholder());
 		if (source === "live") this.setupAutocompleteProvider();
 		this.extensionUiHost.syncHeaderExpansion();
 		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
@@ -1386,9 +1370,7 @@ export class InteractiveMode {
 		return confirmed ? error.issue.fallbackCwd : undefined;
 	}
 
-	// =========================================================================
 	// Key Handlers
-	// =========================================================================
 
 	private keyHandlersHost(): keyHandlers.KeyHandlersHost {
 		const self = this;
@@ -1773,7 +1755,10 @@ export class InteractiveMode {
 
 	private showTranscriptPager(): void {
 		openTranscriptOverlay({
-			source: this.historyPager.overlaySource(this.getActiveChatContainer()),
+			source: this.getActiveChatContainer(),
+			history: (viewport) => this.historyPager.openTranscript(viewport),
+			copy: copyToClipboard,
+			requestRender: () => this.ui.requestPresentationRender(),
 			viewportRows: () => this.ui.terminal.rows,
 			keybindings: this.keybindings,
 			getToolsExpanded: () => this.toolOutputExpanded,
@@ -1928,7 +1913,7 @@ export class InteractiveMode {
 	}
 
 	private historyRead?: AbortController;
-	private pendingHistoryReload?: boolean;
+	private pendingHistoryReload?: HistoryReload;
 
 	private reportHistoryRead(error: unknown): void {
 		this.showError(interfaceText().notices.historyLoadFailed(error instanceof Error ? error.message : String(error)));
@@ -1948,7 +1933,7 @@ export class InteractiveMode {
 		return container;
 	}
 
-	private async renderSessionContext(updateFooter = false): Promise<boolean> {
+	private async renderSessionContext(reason: HistoryReload): Promise<boolean> {
 		this.historyRead?.abort();
 		this.pendingHistoryReload = undefined;
 		const request = new AbortController();
@@ -1965,9 +1950,16 @@ export class InteractiveMode {
 				const stable = await readStableLiveHistory(manager, revision, request.signal);
 				if (request.signal.aborted || manager !== this.sessionManager) return false;
 				if (!stable || stable.leaf !== manager.getLeafId() || stable.revision !== revision()) {
-					this.pendingHistoryReload = updateFooter;
+					this.pendingHistoryReload = reason;
 					return false;
 				}
+				if (
+					reason === "compaction" &&
+					this.historyPager.deferRefresh(() => {
+						if (!request.signal.aborted && !this.signals.isShuttingDown) void this.renderSessionContext(reason);
+					})
+				)
+					return false;
 				page = stable.page;
 			}
 		} catch (error) {
@@ -1975,7 +1967,7 @@ export class InteractiveMode {
 			return false;
 		}
 
-		if (updateFooter) {
+		if (reason === "initial") {
 			this.footer.invalidate();
 			this.updateEditorBorderColor();
 			void readEditorHistory(manager, request.signal)
@@ -2014,7 +2006,7 @@ export class InteractiveMode {
 	}
 
 	async renderInitialMessages(_options: { forceHistoryLoad?: boolean } = {}): Promise<void> {
-		if (!(await this.renderSessionContext(true))) return;
+		if (!(await this.renderSessionContext("initial"))) return;
 
 		let compactionCount = 0;
 		for (const entry of this.sessionManager.getEntries()) if (entry.type === "compaction") compactionCount++;
@@ -2070,7 +2062,7 @@ export class InteractiveMode {
 					const failureText = isRoot
 						? rootToolFailureText(message, this.session.retryAttempt)
 						: targetToolFailureText(message);
-					component.updateResult({ content: [{ type: "text", text: failureText }], isError: true });
+					component.executionState.setDisplayNotice(failureText, true);
 				} else {
 					pendingTools.set(content.id, component);
 				}
@@ -2101,15 +2093,13 @@ export class InteractiveMode {
 
 	private async rebuildChatFromMessages(options?: { checkpointWhenDeferred?: boolean }): Promise<boolean> {
 		// Rebuild Root even with a bot or team chat visible, so switching back shows the current branch.
-		if (!(await this.renderSessionContext())) return false;
+		if (!(await this.renderSessionContext(options?.checkpointWhenDeferred ? "compaction" : "refresh"))) return false;
 		if (!options?.checkpointWhenDeferred) this.botTeamChat.resetViews();
 		if (!this.botTeamChat.isRootChatActive()) await this.botTeamChat.refreshActiveChatView();
 		return true;
 	}
 
-	// =========================================================================
 	// Key handlers
-	// =========================================================================
 
 	private handleCtrlC(): void {
 		const now = Date.now();
@@ -2248,6 +2238,7 @@ export class InteractiveMode {
 	}
 
 	private syncTranscriptDisplay(state: Partial<HistoryDisplayState>, includeLive = true): void {
+		this.historyPager.projectionChanged();
 		this.botTeamChat?.syncTranscriptDisplay(state);
 		if (includeLive) applyHistoryDisplayState(this.chatContainer.children, state);
 		for (const page of this.historyPager.visibleArchive()) applyHistoryDisplayState(page.children, state);
@@ -2308,9 +2299,7 @@ export class InteractiveMode {
 		);
 	}
 
-	// =========================================================================
 	// UI helpers
-	// =========================================================================
 
 	clearEditor(): void {
 		this.editor.setText("");
@@ -2340,9 +2329,7 @@ export class InteractiveMode {
 		startupChecks.showUpdateNotification(this.startupChecksHost(), packages);
 	}
 
-	// =========================================================================
 	// Selectors
-	// =========================================================================
 
 	private showBotTeamSelector(): void {
 		this.showSelector((done) => {
@@ -2632,9 +2619,7 @@ export class InteractiveMode {
 		sessionFlows.showSessionSelector(this.sessionFlowHost());
 	}
 
-	// =========================================================================
 	// Command handlers
-	// =========================================================================
 
 	/** The input's own hints: what to type and the few keys that matter every turn; `?` lists the rest. */
 	private editorPlaceholder(): string {
@@ -2671,7 +2656,7 @@ export class InteractiveMode {
 		attempt(() => this.unsubscribePersistenceFence?.());
 		this.unsubscribePersistenceFence = undefined;
 		this.historyRead?.abort();
-		this.historyPager.cancel();
+		this.historyPager.dispose();
 		attempt(() => this.layout.dispose());
 		attempt(() => this.botTeamChat.dispose());
 		attempt(() => {

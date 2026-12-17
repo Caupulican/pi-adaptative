@@ -1,4 +1,12 @@
-import { fitToWidth, sanitizeTerminalLine, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import {
+	type Component,
+	type Container,
+	CURSOR_MARKER,
+	fitToWidth,
+	sanitizeTerminalLine,
+	truncateToWidth,
+	visibleWidth,
+} from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 
@@ -108,6 +116,17 @@ export function renderDockSurfaceRows(
 	];
 }
 
+/** Only the mounted picker knows which choice will receive Enter or Delete. Other dialogs follow the cursor. */
+export function compactEditorRows(editor: Container, width: number, height: number): string[] {
+	const mounted = editor.children.length === 1 ? editor.children[0] : undefined;
+	const lines = mounted?.renderInViewport?.(width, height) ?? editor.render(width);
+	if (lines.length <= height) return lines;
+	const cursor = lines.findLastIndex((line) => line.includes(CURSOR_MARKER));
+	const bottom = lines.length - height;
+	const start = cursor < 0 ? bottom : Math.min(bottom, Math.max(0, cursor - Math.floor(height / 2)));
+	return lines.slice(start, start + height);
+}
+
 /** Paint the pane surface under one row. */
 export function surfaceRow(content: string, width: number): string {
 	return toneRow("workbenchSurface", content, width);
@@ -150,8 +169,8 @@ export type WorkbenchPaneTitleAction =
 	| "toggleLeftPaneMode"
 	| "switchChat";
 
-export interface WorkbenchPaneTitleButton {
-	action: WorkbenchPaneTitleAction;
+export interface WorkbenchPaneTitleButton<Action extends string = WorkbenchPaneTitleAction> {
+	action: Action;
 	label: string;
 	/** A two-state choice (List | Diagram) marks the active one; plain chips leave it unset. */
 	selected?: boolean;
@@ -166,12 +185,71 @@ export interface WorkbenchPaneTitleButton {
  */
 export type WorkbenchPaneFollow = boolean | { row: number; key?: string; newerProgress?: boolean };
 
+/** An entry's half-open range in the most recent layout, with its stable identity across updates. */
+export interface WorkbenchPaneEntry {
+	readonly key: object;
+	readonly start: number;
+	readonly end: number;
+	/** The first row is the call bar and the last row is a decorative box edge. */
+	readonly boxed: boolean;
+}
+
+export interface WorkbenchPaneSource extends Component {
+	readonly cycle?: object;
+	readonly meta?: string;
+	readonly entries?: () => readonly WorkbenchPaneEntry[] | undefined;
+}
+
 /** Cells between a pane's meta text and its first title chip. */
 const CHIP_GAP = 2;
 
-export function titleChip(label: string, selected = false, interactive = true): string {
+function titleChip(label: string, selected = false, interactive = true): string {
 	if (selected) return theme.bold(theme.fg("accent", ` ${label} `));
 	return theme.fg(interactive ? "accent" : "muted", ` ${label} `);
+}
+
+/** Admit whole actions in priority order. Paint and pointer targets share the same measured cells. */
+export function composePaneTitle<Action extends string>(
+	width: number,
+	x: number,
+	title: string,
+	meta: string,
+	fallbackMeta: string,
+	actions: readonly WorkbenchPaneTitleButton<Action>[],
+	interactive: boolean,
+	targets: { action: Action; start: number; end: number }[],
+): string {
+	const name = sanitizeTerminalLine(title);
+	const titleWidth = visibleWidth(name);
+	const leading = actions.find((action) => action.leading);
+	let lead = "";
+	if (leading && visibleWidth(leading.label) + 1 <= width) {
+		lead = `${theme.fg(interactive ? "accent" : "muted", leading.label)} `;
+		targets.push({ action: leading.action, start: x + 1, end: x + 1 + visibleWidth(lead) });
+	}
+	let room = width - visibleWidth(lead);
+	const chips: { action: Action; text: string; cells: number }[] = [];
+	for (const button of actions) {
+		if (button.leading) continue;
+		const text = titleChip(sanitizeTerminalLine(button.label), button.selected, interactive);
+		const cells = visibleWidth(text);
+		const recovery = button.action === "latest" || button.action === "followCurrent";
+		const minimum = recovery ? 0 : Math.min(titleWidth, 16);
+		if (room < minimum + cells + CHIP_GAP) continue;
+		room -= cells + CHIP_GAP;
+		chips.push({ action: button.action, text, cells });
+	}
+	const fits = titleWidth + 2 + visibleWidth(meta) <= room;
+	const label = labelRow(name, fits ? meta : fallbackMeta, room);
+	let column = x + 1 + visibleWidth(lead) + room;
+	let heading = ` ${lead}${label}`;
+	for (const chip of chips) {
+		column += CHIP_GAP;
+		targets.push({ action: chip.action, start: column, end: column + chip.cells });
+		heading += " ".repeat(CHIP_GAP) + chip.text;
+		column += chip.cells;
+	}
+	return `${heading} `;
 }
 
 /** Two cells at a pane boundary. Each cell continues the background of its adjoining pane. */
@@ -216,6 +294,7 @@ interface PaneFrameCache {
 	height: number;
 	offset: number;
 	pinnedCount: number;
+	stickyBar?: number;
 	newerProgress: boolean;
 	interactive: boolean;
 	surfaceBg: string;
@@ -247,21 +326,6 @@ function samePaneActions(a: readonly WorkbenchPaneTitleButton[], b: readonly Wor
 	return true;
 }
 
-function sameVisibleLines(
-	cached: readonly string[],
-	lines: readonly string[],
-	height: number,
-	pinnedCount: number,
-	offset: number,
-): boolean {
-	if (cached.length !== height) return false;
-	for (let row = 0; row < height; row++) {
-		const index = row < pinnedCount ? row : offset + row;
-		if (cached[row] !== (lines[index] ?? "")) return false;
-	}
-	return true;
-}
-
 /** Small current-evidence viewport on a surface tone. It owns scroll position, not task/history state. */
 export class WorkbenchPane {
 	private offset = 0;
@@ -286,8 +350,15 @@ export class WorkbenchPane {
 	/** Last render used `{ row, key }` follow; wheel/page then pin even at the last page. */
 	private followByKey = false;
 	private boundary?: "top" | "end";
+	private previousEntries?: readonly WorkbenchPaneEntry[];
+	private readonly entries?: WorkbenchPaneSource["entries"];
+	private stickyBar?: number;
 	private titleActions: { action: WorkbenchPaneTitleAction; start: number; end: number }[] = [];
 	private frameCache?: PaneFrameCache;
+
+	constructor(entries?: WorkbenchPaneSource["entries"]) {
+		this.entries = entries;
+	}
 
 	/**
 	 * Resume following. The followed row and key are forgotten so the next `{ row, key }` render sees
@@ -311,12 +382,10 @@ export class WorkbenchPane {
 
 	reset(): void {
 		this.offset = 0;
-		this.pinned = false;
-		this.boundary = undefined;
-		this.followedRow = undefined;
-		this.followedKey = undefined;
-		this.newerProgress = false;
+		this.unpin();
 		this.followByKey = false;
+		this.previousEntries = undefined;
+		this.stickyBar = undefined;
 		this.invalidate();
 		this.hide();
 	}
@@ -331,7 +400,6 @@ export class WorkbenchPane {
 		this.height = 0;
 		this.pinnedCount = 0;
 		this.viewport = 0;
-		this.boundary = undefined;
 		this.titleActions = [];
 	}
 
@@ -362,8 +430,32 @@ export class WorkbenchPane {
 		if (column < this.x || column >= this.x + this.width || row < this.y || row >= this.y + this.height) {
 			return undefined;
 		}
-		const relative = row - this.y;
+		return this.sourceRow(row - this.y);
+	}
+
+	private sourceRow(relative: number): number {
+		if (relative === 0 && this.stickyBar !== undefined) return this.stickyBar;
 		return relative < this.pinnedCount ? relative : this.offset + relative;
+	}
+
+	private sameVisibleLines(cached: readonly string[], lines: readonly string[]): boolean {
+		if (cached.length !== this.height) return false;
+		for (let row = 0; row < this.height; row++) {
+			if (cached[row] !== (lines[this.sourceRow(row)] ?? "")) return false;
+		}
+		return true;
+	}
+
+	/** Anchor the top row inside its receipt even when older previews grow, fold or expire. */
+	private readingOffset(entries: readonly WorkbenchPaneEntry[]): number {
+		const previous = this.previousEntries;
+		if (!previous || entries === previous) return this.offset;
+		const anchor = previous.findLast((entry) => entry.start <= this.offset);
+		if (!anchor) return this.offset;
+		const current = entries.find((entry) => entry.key === anchor.key);
+		if (!current) return 0;
+		if (this.offset >= anchor.end) return current.end + (this.offset - anchor.end);
+		return Math.min(current.start + this.offset - anchor.start, current.end - 1);
 	}
 
 	scrollAt(column: number, row: number, delta: number): boolean {
@@ -373,7 +465,9 @@ export class WorkbenchPane {
 	/** Scroll without a pointer: the keyboard path for a terminal that keeps its mouse. */
 	scrollBy(delta: number): boolean {
 		if (this.viewport <= 0 || delta === 0) return false;
-		const step = Math.sign(delta) * Math.min(Math.abs(delta), this.viewport);
+		// When following a long entry its bar takes one row. Keep that displaced row reachable.
+		const limit = this.previousEntries?.at(-1)?.boxed ? Math.max(1, this.viewport - 1) : this.viewport;
+		const step = Math.sign(delta) * Math.min(Math.abs(delta), limit);
 		const end = Math.max(0, this.count - this.viewport);
 		const nextOffset = Math.max(0, Math.min(end, this.offset + step));
 		this.boundary =
@@ -384,6 +478,7 @@ export class WorkbenchPane {
 						? "end"
 						: undefined
 				: undefined;
+		if (this.offset !== nextOffset) this.stickyBar = undefined;
 		this.offset = nextOffset;
 		// Tail-follow (`true`) unpins at the newest page so new rows keep landing in view.
 		// `{ row, key }` follow pins on any operator scroll, including landing on the last page:
@@ -428,10 +523,14 @@ export class WorkbenchPane {
 		this.pinnedCount = Math.min(Math.max(0, Math.floor(pinnedRows)), lines.length, this.height);
 		this.viewport = this.height - this.pinnedCount;
 		this.count = lines.length - this.pinnedCount;
+		const entries = this.entries?.();
+		const latest = entries?.at(-1);
+		// In a one- or two-row viewport, spend the last row on output instead of the box edge.
+		if (follow === true && latest?.boxed && latest.end === lines.length && this.viewport <= 2) this.count--;
 		this.titleActions = [];
 		this.followByKey = typeof follow === "object";
 		const end = this.viewport > 0 ? Math.max(0, this.count - this.viewport) : 0;
-		let target = Math.min(this.offset, end);
+		let target = entries && this.pinned ? this.readingOffset(entries) : this.offset;
 		if (typeof follow === "object") {
 			const keyChanged = follow.key !== undefined && follow.key !== this.followedKey;
 			const rowChanged = follow.row !== this.followedRow;
@@ -439,16 +538,31 @@ export class WorkbenchPane {
 			if (rowChanged) this.followedRow = follow.row;
 			if (!this.pinned && (keyChanged || rowChanged)) {
 				target = follow.row - this.pinnedCount - Math.floor(this.viewport * 0.55);
-				this.newerProgress = false;
 			} else if (this.pinned && (keyChanged || rowChanged || follow.newerProgress === true)) {
 				this.newerProgress = true;
 			}
 		} else if (follow && !this.pinned) {
 			target = end;
-			this.newerProgress = false;
 		}
 		this.offset = Math.max(0, Math.min(end, target));
-		if (!this.pinned) this.newerProgress = false;
+		// Keep the call bar with its output when the entry is taller than the viewport.
+		// Leave room for output, and never cover a trailing problem summary.
+		this.stickyBar =
+			follow === true && !this.pinned && latest?.boxed && latest.start < this.offset && latest.end > this.offset + 2
+				? latest.start
+				: undefined;
+		if (
+			this.pinned &&
+			latest &&
+			entries !== this.previousEntries &&
+			latest.start >= this.offset + this.height &&
+			!this.previousEntries?.some((entry) => entry.key === latest.key)
+		)
+			this.newerProgress = true;
+		this.previousEntries = entries;
+		if (!end || (this.boundary === "top" && this.offset > 0) || (this.boundary === "end" && this.offset < end))
+			this.boundary = undefined;
+		if (!this.pinned || (entries && this.offset === end)) this.newerProgress = false;
 
 		const surfaceBg = theme.getBgAnsi("workbenchSurface");
 		const headerBg = theme.hasBg("codeBlockBg") ? theme.getBgAnsi("codeBlockBg") : surfaceBg;
@@ -462,13 +576,14 @@ export class WorkbenchPane {
 			cached &&
 			cached.title === title &&
 			cached.meta === meta &&
-			cached.lineCount === lines.length &&
+			cached.lineCount === this.count &&
 			cached.x === x &&
 			cached.y === y &&
 			cached.width === width &&
 			cached.height === height &&
 			cached.offset === this.offset &&
 			cached.pinnedCount === this.pinnedCount &&
+			cached.stickyBar === this.stickyBar &&
 			cached.newerProgress === this.newerProgress &&
 			cached.interactive === interactive &&
 			cached.surfaceBg === surfaceBg &&
@@ -478,67 +593,47 @@ export class WorkbenchPane {
 			cached.boundary === this.boundary &&
 			cached.boundaryText === boundaryText &&
 			samePaneActions(cached.actions, actions) &&
-			sameVisibleLines(cached.visibleLines, lines, this.height, this.pinnedCount, this.offset)
+			this.sameVisibleLines(cached.visibleLines, lines)
 		) {
 			this.titleActions = cached.titleActions.map((button) => ({ ...button }));
 			return cached.rows;
 		}
 
+		const firstRow = this.pinnedCount + this.offset + (this.stickyBar === undefined ? 1 : 2);
+		const lastRow = this.pinnedCount + Math.min(this.count, this.offset + this.viewport);
 		const range =
 			this.count > this.viewport && this.viewport > 0
-				? `${this.pinnedCount + this.offset + 1}-${this.pinnedCount + Math.min(this.count, this.offset + this.viewport)}/${lines.length} ↕`
+				? `${firstRow}-${lastRow}/${this.count + this.pinnedCount} ↕`
 				: "";
 		const combinedMeta = [meta, range, boundaryText, newRowsText].filter(Boolean).join(" · ");
-		const leading = actions.find((action) => action.leading);
-		// The chevron and the space after it; the title follows.
-		const leadingWidth = leading ? visibleWidth(leading.label) + 1 : 0;
-		const trailing = actions.filter((action) => !action.leading);
-		const actionRowWidth = (row: readonly WorkbenchPaneTitleButton[]): number => {
-			const widths = row.map((action) => visibleWidth(action.label) + 2);
-			return widths.reduce((sum, actionWidth) => sum + actionWidth, 0) + Math.max(0, row.length - 1) * 2;
-		};
-		let fittedActions = trailing;
-		if (
-			fittedActions.some((action) => action.action === "followCurrent") &&
-			leadingWidth + visibleWidth(title) + 1 + actionRowWidth(fittedActions) > this.width
-		) {
-			fittedActions = fittedActions.filter((action) => action.action !== "followCurrent");
-		}
-		const actionWidths = fittedActions.map((action) => visibleWidth(action.label) + 2);
-		const actionTotal = actionRowWidth(fittedActions);
-		const lead = leading ? `${theme.fg(interactive ? "accent" : "muted", leading.label)} ` : "";
-		if (leading) this.titleActions.push({ action: leading.action, start: x + 1, end: x + 1 + leadingWidth });
-		let heading: string;
-		if (fittedActions.length && leadingWidth + visibleWidth(title) + 1 + actionTotal <= this.width) {
-			const titleWidth = this.width - actionTotal - leadingWidth;
-			const parts: string[] = [];
-			let column = x + 1 + leadingWidth + titleWidth;
-			fittedActions.forEach((action, index) => {
-				this.titleActions.push({ action: action.action, start: column, end: column + actionWidths[index]! });
-				parts.push(titleChip(action.label, action.selected ?? false, interactive));
-				column += actionWidths[index]! + 2;
-			});
-			heading = ` ${lead}${labelRow(title, combinedMeta, titleWidth - CHIP_GAP)}${" ".repeat(CHIP_GAP)}${parts.join("  ")} `;
-		} else {
-			heading = ` ${lead}${labelRow(title, combinedMeta, this.width - leadingWidth)} `;
-		}
+		const heading = composePaneTitle(
+			this.width,
+			x,
+			title,
+			combinedMeta,
+			boundaryText || newRowsText || range,
+			actions,
+			interactive,
+			this.titleActions,
+		);
 		const rows: string[] = [paneHeaderRow(heading, width)];
 		const visibleLines: string[] = new Array(this.height);
 		for (let row = 0; row < this.height; row++) {
-			const line = lines[row < this.pinnedCount ? row : this.offset + row] ?? "";
+			const line = lines[this.sourceRow(row)] ?? "";
 			visibleLines[row] = line;
 			rows.push(surfaceRow(` ${fitRow(line, this.width)} `, width));
 		}
 		this.frameCache = {
 			title,
 			meta,
-			lineCount: lines.length,
+			lineCount: this.count,
 			x,
 			y,
 			width,
 			height,
 			offset: this.offset,
 			pinnedCount: this.pinnedCount,
+			stickyBar: this.stickyBar,
 			newerProgress: this.newerProgress,
 			interactive,
 			surfaceBg,

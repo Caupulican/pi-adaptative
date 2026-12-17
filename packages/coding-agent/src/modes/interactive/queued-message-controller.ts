@@ -2,16 +2,16 @@
  * Queued owner input for the interactive mode: steering and follow-up messages waiting on a running turn, messages held
  * for after compaction, the pending-queue display, send-now, and restore-to-editor. The mode builds the QueuedMessageHost port.
  */
-import type { Container, EditorComponent, TUI } from "@caupulican/pi-tui";
+import type { Container, EditorComponent, Keybinding, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
-import type { AppKeybinding } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { joinOwnerWords, type OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { SessionImageStore } from "../../core/session-image-store.ts";
 import { parseSlashCommand } from "../../core/slash-commands.ts";
 import * as clipboardInput from "../../presentation/clipboard-input.ts";
+import type { BotTeamChatController } from "./bot-team-chat-controller.ts";
 import * as compactionQueue from "./compaction-queue.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import type { BashExecutionComponent } from "./components/bash-execution.ts";
@@ -19,6 +19,8 @@ import { editorWords, recalledMessage } from "./components/custom-editor.ts";
 
 export interface QueuedMessageHost {
 	readonly session: AgentSession;
+	readonly runtimeHost: AgentSessionRuntime;
+	readonly botTeamChat: Pick<BotTeamChatController, "isRootDraftActive">;
 	readonly ui: TUI;
 	readonly editor: EditorComponent;
 	readonly chatContainer: Container;
@@ -32,11 +34,29 @@ export interface QueuedMessageHost {
 	showStatus(message: string): void;
 	showError(message: string): void;
 	refreshAutonomyFooterStatus(): void;
-	getAppKeyDisplay(action: AppKeybinding): string;
+	getAppKeyDisplay(action: Keybinding): string;
+}
+
+/** Empty submit can address the queue during these phases. Compaction still owns its refusal message. */
+export function isQueueTurnActive(
+	session: Pick<AgentSession, "isStreaming" | "isRetrying">,
+	foregroundBusy: boolean,
+): boolean {
+	return foregroundBusy || session.isStreaming || session.isRetrying;
+}
+
+interface RootTransfer {
+	readonly session: AgentSession;
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+	readonly messages: ReturnType<AgentSession["takeQueuedMessages"]>;
+	state: "preparing" | "draft" | "held" | "restored";
 }
 
 export class QueuedMessageController {
 	private readonly host: QueuedMessageHost;
+	/** Only input between the queue and prompt, or waiting for its original Root editor. */
+	private readonly pendingRoot = new Set<RootTransfer>();
 
 	constructor(host: QueuedMessageHost) {
 		this.host = host;
@@ -81,40 +101,100 @@ export class QueuedMessageController {
 		return this.host.session.getSteeringMessages().length + this.host.session.getFollowUpMessages().length > 0;
 	}
 
+	private ownsSession(input: RootTransfer): boolean {
+		const session = this.host.session;
+		return (
+			session === input.session && session.sessionId === input.sessionId && session.sessionFile === input.sessionFile
+		);
+	}
+
+	/** The runtime calls this while the retiring session can still record held input for resume. */
+	holdPendingRootInput(): void {
+		for (const input of this.pendingRoot) {
+			this.pendingRoot.delete(input);
+			if (!this.ownsSession(input)) continue;
+			input.state = "held";
+			for (const entry of input.messages.steering)
+				input.session.keepQueuedInput("steer", entry.text, entry.images, undefined, entry.pasted);
+			for (const entry of input.messages.followUp)
+				input.session.keepQueuedInput("followUp", entry.text, entry.images, undefined, entry.pasted);
+		}
+	}
+
+	/** Restore images only once the editor belongs to Root. The displayed bot/team clipboard never owns them. */
+	restorePendingRootDraft(): void {
+		if (!this.host.botTeamChat.isRootDraftActive()) return;
+		if (this.host.runtimeHost.isReplacing) {
+			this.holdPendingRootInput();
+			return;
+		}
+		const ready = [...this.pendingRoot].filter((input) => input.state === "draft" && this.ownsSession(input));
+		if (!ready.length) return;
+		const entries = ready.flatMap(({ messages }) => [...messages.steering, ...messages.followUp]);
+		this.restoreEntriesToEditor(this.restoreInputImages(entries));
+		for (const input of ready) {
+			input.state = "restored";
+			this.pendingRoot.delete(input);
+		}
+	}
+
 	/**
 	 * Interrupt the running turn and submit everything queued as one root prompt, images included,
 	 * steering first, then follow-ups, each in queue order. Extension commands stay queued.
 	 */
 	async sendQueuedMessagesNow(): Promise<void> {
-		if (this.host.session.isCompacting) {
-			this.host.showStatus(interfaceText().queue.compactionInProgress);
+		const { session, runtimeHost } = this.host;
+		const words = interfaceText().queue;
+		if (session.isCompacting || runtimeHost.isReplacing) {
+			this.host.showStatus(session.isCompacting ? words.compactionInProgress : words.sessionChanging);
 			return;
 		}
-		// The session's queue holds what was queued for after compaction too: taking it leaves that queue nothing to send.
-		const { steering, followUp } = this.host.session.takeQueuedMessages();
+		const input: RootTransfer = {
+			session,
+			sessionId: session.sessionId,
+			sessionFile: session.sessionFile,
+			messages: session.takeQueuedMessages(),
+			state: "preparing",
+		};
 		this.host.compactionQueuedMessages = [];
-		const entries = [...steering, ...followUp];
+		const entries = [...input.messages.steering, ...input.messages.followUp];
 		if (entries.length === 0) return;
-		this.updatePendingMessagesDisplay();
-		const { text, pasted } = joinOwnerWords(entries, "\n\n");
-		const images = entries.flatMap((entry) => entry.images ?? []);
-		this.host.activityLane?.announce(interfaceText().queue.interrupting(entries.length), "neutral");
+		this.pendingRoot.add(input);
+		const current = () => this.ownsSession(input) && !runtimeHost.isReplacing && input.state !== "held";
 		let dispatched = false;
 		let uncertain = false;
 		let endedState: OwnerInputEnd["state"] | undefined;
-		let restored = false;
 		const restoreUndelivered = () => {
-			if (restored || dispatched || uncertain || endedState === "withdrawn" || endedState === "held") return false;
-			this.restoreEntriesToEditor(this.restoreInputImages(entries));
-			restored = true;
-			return true;
+			if (
+				input.state !== "preparing" ||
+				dispatched ||
+				uncertain ||
+				endedState === "withdrawn" ||
+				endedState === "held"
+			)
+				return;
+			if (!this.ownsSession(input)) {
+				this.pendingRoot.delete(input);
+				return;
+			}
+			input.state = "draft";
+			this.pendingRoot.add(input);
+			if (runtimeHost.isReplacing) this.holdPendingRootInput();
+			else this.restorePendingRootDraft();
 		};
 		try {
-			await this.host.session.abort("send now", { ordinaryWork: "transfer" });
-			// Wait for the aborted turn's foreground tail before prompting so we do not steer a dying run,
-			// and still specify streamingBehavior: "steer" in case another claimant takes the foreground first.
-			await this.host.session.waitForForegroundIdle();
-			await this.host.session.prompt(text, {
+			this.updatePendingMessagesDisplay();
+			const { text, pasted } = joinOwnerWords(entries, "\n\n");
+			const images = entries.flatMap((entry) => entry.images ?? []);
+			this.host.activityLane?.announce(words.interrupting(entries.length), "neutral");
+			await session.abort("send now", { ordinaryWork: "transfer" });
+			if (!current()) throw new Error(words.sessionChanging);
+			// Wait for the old foreground tail without ever following the host into a new session.
+			await session.waitForForegroundIdle();
+			if (!current()) throw new Error(words.sessionChanging);
+			// From here the submission ledger decides delivery, uncertainty and whether a closing session held it.
+			this.pendingRoot.delete(input);
+			await session.prompt(text, {
 				streamingBehavior: "steer",
 				images: images.length ? images : undefined,
 				pasted,
@@ -123,7 +203,7 @@ export class QueuedMessageController {
 				expandPromptTemplates: false,
 				withdrawUndispatchedEcho: true,
 				preflightResult: (_accepted, ended) => {
-					endedState = ended?.state;
+					if (ended) endedState = ended.state;
 				},
 				onDispatched: () => {
 					dispatched = true;
@@ -135,17 +215,35 @@ export class QueuedMessageController {
 					endedState = ended.state;
 				},
 			});
-			if (restoreUndelivered()) this.host.showStatus(interfaceText().queue.restored(entries.length));
+			restoreUndelivered();
+			if (input.state === "restored") this.host.showStatus(words.restored(entries.length));
+			else if (input.state === "draft") this.host.showStatus(words.waitingForRoot);
+			else if (!dispatched && !uncertain && endedState !== "withdrawn" && !current())
+				this.host.showStatus(words.checkOriginalSession);
 		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error);
-			this.host.showError(
-				restoreUndelivered() ? interfaceText().queue.sendNowFailed(detail, images.length > 0) : detail,
-			);
+			const alreadyRestored = input.state === "restored";
+			restoreUndelivered();
+			if (!current()) this.host.showError(words.checkOriginalSession);
+			else if (input.state === "draft") this.host.showError(words.waitingForRoot);
+			else if (!this.host.botTeamChat.isRootDraftActive()) this.host.showError(words.checkOriginalSession);
+			else {
+				const detail = error instanceof Error ? error.message : String(error);
+				this.host.showError(
+					input.state === "restored" && !alreadyRestored
+						? words.sendNowFailed(
+								detail,
+								entries.some((entry) => entry.images?.length),
+							)
+						: detail,
+				);
+			}
 		} finally {
-			this.host.refreshAutonomyFooterStatus();
+			if (this.ownsSession(input)) {
+				this.host.refreshAutonomyFooterStatus();
+				this.updatePendingMessagesDisplay();
+				this.host.ui.requestRender();
+			}
 		}
-		this.updatePendingMessagesDisplay();
-		this.host.ui.requestRender();
 	}
 
 	private restoreEntriesToEditor(
@@ -172,23 +270,36 @@ export class QueuedMessageController {
 		const commandCount = commands.length;
 		const total = steeringCount + followUpCount + commandCount;
 		if (total > 0) {
-			const dequeueHint = this.host.getAppKeyDisplay("app.message.dequeue");
-			// The label states the delivery boundary; a queued message is never a mystery in flight.
-			// Extension commands execute against the session after the run; send-now never sends them,
-			// so the offer appears only when a message would actually go.
 			const words = interfaceText().queue;
+			const count = words.queued(total);
 			const details = [
+				count,
 				steeringCount > 0
 					? words.steering(steeringCount, this.host.session.steeringMode === "one-at-a-time")
 					: undefined,
 				followUpCount > 0 ? words.followUp(followUpCount) : undefined,
 				commandCount > 0 ? words.commands(commandCount) : undefined,
-				steeringCount + followUpCount > 0 ? words.sendNow : undefined,
-				words.editHint(dequeueHint),
-			]
-				.filter((value): value is string => value !== undefined)
-				.join(" · ");
-			this.host.activityLane?.wait({ id: "queue:messages", kind: "queue", label: words.queued(total, details) });
+			];
+			this.host.activityLane?.wait({
+				id: "queue:messages",
+				kind: "queue",
+				chatScope: "root",
+				label: details.filter(Boolean).join(" · "),
+				// A draft, a remap or a compaction transition can change the keys without changing the queue.
+				queueControls: (foregroundBusy) => {
+					const { session, editor } = this.host;
+					const submit =
+						steeringCount + followUpCount > 0 &&
+						!session.isCompacting &&
+						!this.host.runtimeHost.isReplacing &&
+						isQueueTurnActive(session, foregroundBusy) &&
+						!editor.getText().trim()
+							? this.host.getAppKeyDisplay("tui.input.submit")
+							: "";
+					const edit = this.host.getAppKeyDisplay("app.message.dequeue");
+					return { count, send: submit && words.sendNow(submit), edit: edit && words.editHint(edit) };
+				},
+			});
 		} else {
 			this.host.activityLane?.remove("queue:messages");
 		}

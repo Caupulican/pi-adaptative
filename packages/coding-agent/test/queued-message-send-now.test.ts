@@ -25,7 +25,15 @@ import {
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
+import {
+	BotTeamChatController,
+	type BotTeamChatHost,
+	captureEditorDraft,
+	restoreEditorDraft,
+} from "../src/modes/interactive/bot-team-chat-controller.ts";
+import { type EditorSubmitHost, EditorSubmitRouter } from "../src/modes/interactive/editor-submit-router.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
+import type { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
 
 // The consumer is explicit. Normal prompts never select a script from owner text.
 async function runToolkitHit(
@@ -48,6 +56,7 @@ function createQueuedHost(
 	) => Promise<void>,
 ) {
 	let editorText = "";
+	let editorPasted: readonly { start: number; end: number }[] = [];
 	let pendingMessageCount = 0;
 	const callOrder: string[] = [];
 	const statuses: string[] = [];
@@ -55,7 +64,12 @@ function createQueuedHost(
 	const promptCalls: Array<{ text: string; options: PromptOptions | undefined }> = [];
 
 	const host = {
+		runtimeHost: { isReplacing: false },
+		botTeamChat: { isRootChatActive: () => true, isRootDraftActive: () => true },
 		session: {
+			sessionId: "original",
+			sessionFile: "original.jsonl",
+			keepQueuedInput: vi.fn(),
 			isCompacting: false,
 			get pendingMessageCount() {
 				return pendingMessageCount;
@@ -87,9 +101,10 @@ function createQueuedHost(
 		editor: {
 			getText: () => editorText,
 			getExpandedText: () => editorText,
-			getPastedRanges: () => [],
-			setText: (next: string) => {
+			getPastedRanges: () => editorPasted,
+			setText: (next: string, pasted: typeof editorPasted = []) => {
 				editorText = next;
+				editorPasted = pasted;
 			},
 		},
 		chatContainer: { clear: vi.fn(), addChild: vi.fn() },
@@ -124,8 +139,195 @@ function createQueuedHost(
 	};
 }
 
+function attachChats({ host, controller }: ReturnType<typeof createQueuedHost>) {
+	const chats = new BotTeamChatController({
+		getSessionPort: () => ({ listPersistentBots: () => [], subscribeBotTeamUpdates: () => () => {} }),
+		getEditorDraft: () => captureEditorDraft(host.editor, host.clipboardQueue),
+		setEditorDraft: (draft: ReturnType<typeof captureEditorDraft>) =>
+			restoreEditorDraft(host.editor, draft, host.clipboardQueue),
+		onRootDraftRestored: () => controller.restorePendingRootDraft(),
+	} as unknown as BotTeamChatHost);
+	vi.spyOn(chats, "refreshActiveChatView").mockResolvedValue(undefined);
+	Object.assign(host, { botTeamChat: chats });
+	return chats;
+}
+
 describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer dispatch", () => {
 	afterEach(() => vi.unstubAllGlobals());
+
+	it("keeps the empty-submit refusal during compaction and sends only while foreground work is active", async () => {
+		const { host, controller, statuses } = createQueuedHost(async () => {});
+		let busy = true;
+		Object.assign(host.session, {
+			isCompacting: true,
+			getSteeringMessages: () => ["pending"],
+			getSessionWorkState: () => ({ foregroundBusy: busy }),
+		});
+		const router = new EditorSubmitRouter(host as EditorSubmitHost, {} as SlashCommandController, controller);
+		await router.route("  ");
+		expect(statuses).toEqual([interfaceText().queue.compactionInProgress]);
+		expect(host.session.abort).not.toHaveBeenCalled();
+		Object.assign(host.session, { isCompacting: false });
+		busy = false;
+		await router.route("");
+		expect(host.session.abort).not.toHaveBeenCalled();
+		busy = true;
+		await router.route("");
+		expect(host.session.abort).toHaveBeenCalledOnce();
+	});
+
+	it("returns a rejected prompt to the original Root draft with pasted ranges and isolated image labels", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const fixture = createQueuedHost(async () => {
+			started.resolve();
+			await finish.promise;
+		});
+		const { host, controller, errors, getEditorText } = fixture;
+		const chats = attachChats(fixture);
+		const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
+		const label = "[Attachment #1]";
+		const draft = (text: string, data: string) => {
+			host.editor.setText(`${text} ${label}`, [{ start: 0, end: text.length }]);
+			host.clipboardQueue.pendingClipboardImages.push({ label, content: image(data) });
+			host.clipboardQueue.clipboardImageCounter = 1;
+		};
+		host.session.takeQueuedMessages = () => ({
+			steering: [{ text: `root ${label}`, pasted: [{ start: 0, end: 4 }], images: [image("AQ==")] }],
+			followUp: [{ text: "later" }],
+		});
+		const sending = controller.sendQueuedMessagesNow();
+		await started.promise;
+		draft("new root", "Ag==");
+		const bot = { kind: "bot" as const, agentId: "example" };
+		await chats.switchTarget(bot);
+		draft("bot", "Aw==");
+		finish.reject(new Error("private prompt detail"));
+		await sending;
+		expect(errors).toEqual([interfaceText().queue.waitingForRoot]);
+		expect(getEditorText()).toBe(`bot ${label}`);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([{ label, content: image("Aw==") }]);
+		await chats.switchTarget({ kind: "root" });
+		const prefix = "root [Attachment #2]\n\nlater\n\n";
+		expect(getEditorText()).toBe(`${prefix}new root ${label}`);
+		expect(host.editor.getPastedRanges?.()).toEqual([
+			{ start: 0, end: 4 },
+			{ start: prefix.length, end: prefix.length + 8 },
+		]);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([
+			{ label: "[Attachment #2]", content: image("AQ==") },
+			{ label, content: image("Ag==") },
+		]);
+		await chats.switchTarget(bot);
+		expect(getEditorText()).toBe(`bot ${label}`);
+		expect(host.clipboardQueue.pendingClipboardImages).toEqual([{ label, content: image("Aw==") }]);
+		await chats.switchTarget({ kind: "root" });
+		expect(getEditorText()).toBe(`${prefix}new root ${label}`);
+	});
+
+	it.each(["abort", "waitForForegroundIdle"] as const)(
+		"keeps a failed %s in the original session when Root never regains its draft",
+		async (step) => {
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const fixture = createQueuedHost(async () => {});
+			const { controller, host, errors, getEditorText } = fixture;
+			const chats = attachChats(fixture);
+			const original = host.session;
+			const images = [{ type: "image" as const, mimeType: "image/png", data: "AQ==" }];
+			const pasted = [{ start: 0, end: 4 }];
+			Object.assign(original, {
+				takeQueuedMessages: () => ({ steering: [], followUp: [{ text: "root [Attachment #1]", images, pasted }] }),
+				[step]: async () => {
+					started.resolve();
+					await finish.promise;
+				},
+			});
+			const sending = controller.sendQueuedMessagesNow();
+			await started.promise;
+			await chats.switchTarget({ kind: "bot", agentId: "example" });
+			host.editor.setText("bot draft");
+			finish.reject(new Error("private root detail"));
+			await sending;
+			expect(errors).toEqual([interfaceText().queue.waitingForRoot]);
+			expect(getEditorText()).toBe("bot draft");
+			expect(host.clipboardQueue.pendingClipboardImages).toEqual([]);
+			controller.holdPendingRootInput();
+			expect(original.keepQueuedInput).toHaveBeenCalledExactlyOnceWith(
+				"followUp",
+				"root [Attachment #1]",
+				images,
+				undefined,
+				pasted,
+			);
+			Object.assign(host, { session: { ...original, sessionId: "replacement" } });
+			chats.bindSession();
+			host.editor.setText("replacement draft");
+			controller.restorePendingRootDraft();
+			expect(getEditorText()).toBe("replacement draft");
+			expect(host.clipboardQueue.pendingClipboardImages).toEqual([]);
+		},
+	);
+
+	it.each(["abort", "waitForForegroundIdle"] as const)(
+		"hands off once if replacement retires the original session during %s",
+		async (step) => {
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const { controller, host, errors, getEditorText } = createQueuedHost(async () => {});
+			const original = host.session;
+			Object.assign(original, {
+				[step]: async () => {
+					started.resolve();
+					await finish.promise;
+				},
+			});
+			const sending = controller.sendQueuedMessagesNow();
+			await started.promise;
+			controller.holdPendingRootInput();
+			controller.holdPendingRootInput();
+			// A failed replacement may rebind a fresh object with the same file and ID.
+			const rebound = { ...original, prompt: vi.fn(), keepQueuedInput: vi.fn() };
+			Object.assign(host, { session: rebound });
+			host.editor.setText("rebound draft");
+			finish.resolve();
+			await sending;
+			expect(original.keepQueuedInput).toHaveBeenCalledExactlyOnceWith(
+				"steer",
+				"steer me",
+				undefined,
+				undefined,
+				[],
+			);
+			expect(original.prompt).not.toHaveBeenCalled();
+			expect(rebound.prompt).not.toHaveBeenCalled();
+			expect(rebound.keepQueuedInput).not.toHaveBeenCalled();
+			expect(getEditorText()).toBe("rebound draft");
+			expect(errors).toEqual([interfaceText().queue.checkOriginalSession]);
+		},
+	);
+
+	it("respects a retired prompt's held verdict after another session binds", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { controller, host, errors, getEditorText } = createQueuedHost(async (_text, options) => {
+			started.resolve();
+			await finish.promise;
+			options?.onEnded?.({ state: "held", reason: "closed" });
+			throw new Error("private prompt detail");
+		});
+		const original = host.session;
+		const sending = controller.sendQueuedMessagesNow();
+		await started.promise;
+		controller.holdPendingRootInput();
+		Object.assign(host, { session: { ...original, sessionId: "replacement" } });
+		host.editor.setText("new draft");
+		finish.resolve();
+		await sending;
+		expect(original.keepQueuedInput).not.toHaveBeenCalled();
+		expect(getEditorText()).toBe("new draft");
+		expect(errors).toEqual([interfaceText().queue.checkOriginalSession]);
+	});
 
 	it.each([
 		{ willRetry: false, streamingBehavior: "followUp" },

@@ -30,6 +30,8 @@ export interface ActivityLaneItem {
 	kind: ActivityLaneKind;
 	label: string;
 	status: ActivityLaneStatus;
+	/** Delivery details stay in the label. The available editor actions can change independently. */
+	queueControls?: (foregroundBusy: boolean) => { count: string; send: string; edit: string };
 	/** Short aggregation key (e.g. "bash", "python", "agent") for the concurrency slot. */
 	tag?: string;
 	toolCallId?: string;
@@ -269,8 +271,8 @@ export function projectActivityLane(snapshot: ActivityLaneCanonicalSnapshot): Ac
  *   ● working  Step 2/5 · Confirming duplicate-charge risk      2 bash  Queued 1  ● Read finished
  *   turn       plan (only elastic slot)                         concurrency/queue  last event
  *
- * Only the plan slot truncates. When width runs out, whole slots drop right-to-left
- * (event, then concurrency) so surviving slots never shift position mid-turn.
+ * Queue actions are whole phrases. The live subject and plan can shrink around them
+ * as optional events and concurrency counts drop away.
  * Color carries status only; labels stay in the text/muted hierarchy.
  */
 const TURN_TEXT_MAX = 32;
@@ -279,8 +281,7 @@ const INDICATOR_TEXT_MAX = 48;
 /** The subject keeps at least this much of the slot when the timing suffix is long. */
 const TURN_TEXT_MIN_LABEL = 8;
 const EVENT_TEXT_MAX = 36;
-/** The queue label carries its delivery boundary and the send-now key; it is the operator's own state and must read whole. */
-const QUEUE_TEXT_MAX = 80;
+const SECONDARY_TEXT_MAX = 80;
 const AGGREGATE_GROUP_MAX = 3;
 const PLAN_TEXT_MIN = 24;
 const SLOT_GAP_WIDTH = 2;
@@ -463,6 +464,8 @@ function sameActivityItem(a: ActivityLaneItem | undefined, b: ActivityLaneItem):
 		a.toolCallId === b.toolCallId &&
 		a.phase === b.phase &&
 		a.scope === b.scope &&
+		a.chatScope === b.chatScope &&
+		a.queueControls === b.queueControls &&
 		a.startedAt === b.startedAt &&
 		a.firstTokenAt === b.firstTokenAt &&
 		a.firstVisibleTokenAt === b.firstVisibleTokenAt &&
@@ -488,11 +491,32 @@ function renderConcurrency(theme: Theme, groups: readonly AggregateGroup[]): str
 
 export interface ActivityStatusRow {
 	readonly preferredWidth: number;
+	/** Room for both the live subject and a usable queue action before telemetry. */
+	readonly minimumWidth?: number;
 	readonly awaitingInput?: boolean;
 	render(width: number): string;
 }
 
 type ActivityIndicator = (width: number) => readonly string[];
+
+function queueChoices({ queue: item, overlay }: LaneSlots, foregroundBusy: boolean) {
+	if (!item?.queueControls) return undefined;
+	const { count, send: submit, edit } = item.queueControls(foregroundBusy);
+	// A compaction overlay can still be visible while its completion event settles.
+	const compacting = overlay?.id === "runtime:compaction";
+	const send = compacting ? "" : submit;
+	const join = (...parts: string[]) => parts.filter(Boolean).join(" · ");
+	const full = join(item.label, send, edit);
+	const primary = join(count, send || edit);
+	const choices = [full, join(item.label, send || edit), join(count, send, edit), primary, count];
+	return {
+		cancellable: compacting || overlay?.id === "runtime:retry",
+		preferred: visibleWidth(full),
+		primary: visibleWidth(primary),
+		count: visibleWidth(count),
+		fit: (width: number) => choices.find((text) => visibleWidth(text) <= width) ?? "",
+	};
+}
 
 function activityStatusRow(
 	theme: Theme,
@@ -500,6 +524,7 @@ function activityStatusRow(
 	now: number,
 	animate: boolean,
 	compatibilityIndicator?: ActivityIndicator,
+	foregroundBusy = false,
 ): ActivityStatusRow | undefined {
 	const slots = classifySlots(items);
 	if (!slots.turn && !slots.overlay) slots.overlay = slots.externalWait;
@@ -520,15 +545,38 @@ function activityStatusRow(
 	)
 		return undefined;
 
-	// Give the live subject and any message-queue controls room before adding optional telemetry.
+	const queue = queueChoices(slots, foregroundBusy);
+	// A finished turn can leave a held queue. Its failure or cancellation is still the leading fact.
+	if (
+		queue &&
+		!indicator &&
+		!slots.turn &&
+		!slots.overlay &&
+		!slots.running.length &&
+		(slots.event?.status === "failure" || (slots.event?.kind === "runtime" && slots.event.status === "neutral"))
+	) {
+		slots.overlay = slots.event;
+		slots.event = undefined;
+	}
+	// The cancel binding is part of the retry/compaction title. Give it priority over queue details.
+	const subjectMinimum =
+		queue?.cancellable && slots.overlay
+			? visibleWidth(slots.overlay.label) + 2
+			: indicator || slots.turn || slots.overlay || slots.running.length
+				? TURN_TEXT_MIN_LABEL + 2
+				: 0;
+	const minimumWidth = queue ? queue.primary + (subjectMinimum ? subjectMinimum + SLOT_GAP_WIDTH : 0) : undefined;
 	const preferredWidth =
-		(indicator ? Math.min(INDICATOR_TEXT_MAX, visibleWidth(indicator)) : TURN_TEXT_MAX) +
+		(indicator ? Math.min(INDICATOR_TEXT_MAX, visibleWidth(indicator)) : Math.max(subjectMinimum, TURN_TEXT_MAX)) +
 		(slots.plan ? PLAN_TEXT_MIN + SLOT_GAP_WIDTH : 0) +
-		(slots.queue ? Math.min(QUEUE_TEXT_MAX, visibleWidth(slots.queue.label)) + SLOT_GAP_WIDTH : 0);
+		(slots.queue
+			? (queue?.preferred ?? Math.min(SECONDARY_TEXT_MAX, visibleWidth(slots.queue.label))) + SLOT_GAP_WIDTH
+			: 0);
 	return {
 		preferredWidth,
+		minimumWidth,
 		awaitingInput: slots.overlay?.phase === "input" && !slots.running.some((item) => isActivityRunning(item.status)),
-		render: (width) => renderActivityLaneLine(theme, slots, width, now, animate, indicator),
+		render: (width) => renderActivityLaneLine(theme, slots, width, now, animate, indicator, queue, subjectMinimum),
 	};
 }
 
@@ -539,8 +587,16 @@ function renderActivityLaneLine(
 	now: number,
 	animate: boolean,
 	indicator: string,
+	queue: ReturnType<typeof queueChoices>,
+	subjectMinimum: number,
 ): string {
 	if (safeWidth < 3) return "";
+	let subjectWidth = safeWidth;
+	if (queue && subjectMinimum) {
+		const space = safeWidth - subjectMinimum - SLOT_GAP_WIDTH;
+		const reserved = space >= queue.primary ? queue.primary : space >= queue.count ? queue.count : 0;
+		if (reserved) subjectWidth -= reserved + SLOT_GAP_WIDTH;
+	}
 	const gap = " ".repeat(SLOT_GAP_WIDTH);
 	// Keep timing at the end of the subject, in units that do not depend on the label.
 	const elapsed = (item: ActivityLaneItem | undefined): string => {
@@ -558,12 +614,12 @@ function renderActivityLaneLine(
 	const backgroundSubject = !slots.turn && slots.running.length > 0 ? oldestTimedItem(slots.running) : undefined;
 	const externalRunning = slots.running.some((item) => isActivityRunning(item.status));
 	const wait = slots.overlay?.status === "waiting" ? slots.overlay : undefined;
-	const subject = slots.turn ?? backgroundSubject ?? slots.overlay;
+	const subject = slots.turn ?? (queue?.cancellable ? slots.overlay : backgroundSubject) ?? slots.overlay;
 	if (indicator) {
-		turnPart = truncateToWidth(indicator, Math.min(INDICATOR_TEXT_MAX, safeWidth), "…");
+		turnPart = truncateToWidth(indicator, Math.min(INDICATOR_TEXT_MAX, subjectWidth), "…");
 	} else if (subject) {
 		const status = externalRunning ? "active" : (wait?.status ?? subject.status);
-		const dotColor: ThemeColor = status === "waiting" ? "warning" : "accent";
+		const dotColor: ThemeColor = status === "active" ? "accent" : STATUS_COLORS[status];
 		const elapsedMs = subject.startedAt === undefined ? 0 : Math.max(0, now - subject.startedAt);
 		const solo = slots.soloTool;
 		const soloTool = solo?.kind === "tool" && !isBackgroundToolActivityItem(solo) ? solo : undefined;
@@ -586,15 +642,18 @@ function renderActivityLaneLine(
 		let animatedLabel = "";
 		const withTiming = (label: string, item: ActivityLaneItem): string => {
 			let suffix = elapsed(item);
-			const available = Math.max(0, Math.min(turnTextMax, safeWidth - 2));
+			const maximum = Math.max(turnTextMax, subjectMinimum - 2 + visibleWidth(suffix));
+			const available = Math.max(0, Math.min(maximum, subjectWidth - 2));
 			if (visibleWidth(suffix) + TURN_TEXT_MIN_LABEL > available && item.startedAt !== undefined) {
 				const kind = item.clockKind === "observed" ? interfaceText().frame.activity.observed : "";
 				suffix = ` (${kind}${formatElapsed((item.completedAt ?? now) - item.startedAt)})`;
 			}
+			if (queue && visibleWidth(suffix) + subjectMinimum - 2 > available) suffix = "";
 			if (!label) return suffix.trim();
-			const labelWidth = Math.max(0, Math.min(turnTextMax, available) - visibleWidth(suffix));
+			const labelWidth = Math.max(0, available - visibleWidth(suffix));
 			if (mode) label = activityStatusPhrase(mode);
-			if (mode && safeWidth < 24 && visibleWidth(label) > labelWidth) label = interfaceText().frame.activity.working;
+			if (mode && subjectWidth < 24 && visibleWidth(label) > labelWidth)
+				label = interfaceText().frame.activity.working;
 			const renderedLabel = truncateToWidth(label, labelWidth, "…");
 			if (mode) animatedLabel = renderedLabel;
 			return `${renderedLabel}${suffix}`;
@@ -604,13 +663,13 @@ function renderActivityLaneLine(
 			namesSoloTool = toolSubject !== undefined;
 			text = withTiming(
 				wait
-					? externalRunning
+					? externalRunning && !queue?.cancellable
 						? interfaceText().frame.activity.working
 						: wait.label
 					: (slots.overlay?.label ?? toolSubject?.label ?? slots.turn.label),
 				slots.turn,
 			);
-		} else if (slots.overlay && !externalRunning) {
+		} else if (slots.overlay && (!externalRunning || queue?.cancellable)) {
 			text = withTiming(slots.overlay.label, slots.overlay);
 		} else if (backgroundSubject) {
 			namesSoloTool = soloTool !== undefined && isActivityRunning(soloTool.status);
@@ -660,10 +719,11 @@ function renderActivityLaneLine(
 				? slots.externalWait?.label
 				: undefined);
 	const leftBase = visibleWidth(turnPart);
-	const secondaryBudget = Math.max(0, safeWidth - leftBase - SLOT_GAP_WIDTH);
-	const queuePart = secondary
-		? theme.fg("warning", truncateToWidth(secondary, Math.min(secondaryBudget, QUEUE_TEXT_MAX), "…"))
-		: "";
+	const secondaryBudget = Math.max(0, safeWidth - leftBase - (leftBase ? SLOT_GAP_WIDTH : 0));
+	const secondaryText = queue
+		? queue.fit(secondaryBudget)
+		: truncateToWidth(secondary ?? "", Math.min(secondaryBudget, SECONDARY_TEXT_MAX), "…");
+	const queuePart = secondaryText ? theme.fg("warning", secondaryText) : "";
 	let eventPart =
 		slots.event &&
 		!(
@@ -700,7 +760,7 @@ function renderActivityLaneLine(
 
 	let line = turnPart + (turnPart && planPart ? gap : "") + planPart;
 	if (renderedRightPart) {
-		const pad = Math.max(SLOT_GAP_WIDTH, safeWidth - visibleWidth(line) - visibleWidth(renderedRightPart));
+		const pad = Math.max(line ? SLOT_GAP_WIDTH : 0, safeWidth - visibleWidth(line) - visibleWidth(renderedRightPart));
 		line += " ".repeat(pad) + renderedRightPart;
 	}
 	return truncateToWidth(line, safeWidth, "");
@@ -1070,7 +1130,7 @@ export class ActivityLaneComponent {
 		this.requestRender();
 	}
 
-	readStatusRow(indicator?: ActivityIndicator): ActivityStatusRow | undefined {
+	readStatusRow(indicator?: ActivityIndicator, foregroundBusy = false): ActivityStatusRow | undefined {
 		return activityStatusRow(
 			this.theme,
 			this.getItems().filter(
@@ -1080,6 +1140,7 @@ export class ActivityLaneComponent {
 			this.now(),
 			!reducedMotionFromEnv(),
 			indicator,
+			foregroundBusy,
 		);
 	}
 

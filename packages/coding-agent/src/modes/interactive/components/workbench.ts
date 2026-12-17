@@ -12,7 +12,7 @@ import {
 	MIN_GRAPH_FRACTION,
 } from "../../../core/settings/settings-rules.ts";
 import { WORKBENCH_GRAPH_VIEWS, type WorkbenchGraphView } from "../../../core/settings/settings-schema.ts";
-import { keyText } from "../../../presentation/keybinding-hints.ts";
+import { keyText, primaryKeyText } from "../../../presentation/keybinding-hints.ts";
 import { getSelectionStyle, theme } from "../../../presentation/theme-model.ts";
 import type { BashExecutionComponent } from "./bash-execution.ts";
 import { drawChatRosterPane, type WorkbenchChatRosterSnapshot } from "./chat-roster-pane.ts";
@@ -27,6 +27,8 @@ import { FlowAnimator } from "./flow-animator.ts";
 import type { ActiveQuotaWindows } from "./usage-window-status.ts";
 import { ViewportSelection, type ViewportSelectionBounds } from "./viewport-selection.ts";
 import {
+	compactEditorRows,
+	composePaneTitle,
 	dividerJunctions,
 	dockSeparator,
 	fitRow,
@@ -36,10 +38,10 @@ import {
 	paneHeaderRow,
 	renderDockSurfaceRows,
 	surfaceRow,
-	titleChip,
 	type WorkbenchDividerJunction,
 	type WorkbenchHit,
 	WorkbenchPane,
+	type WorkbenchPaneSource,
 	type WorkbenchPaneTitleButton,
 } from "./workbench-pane.ts";
 import { lastUserShell } from "./workbench-shell-lookup.ts";
@@ -67,7 +69,7 @@ export interface WorkbenchSection {
 	standing?: boolean;
 }
 
-export type WorkbenchHeaderButtonAction = "latest" | "layout" | "showLeftPane" | "switchChat";
+export type WorkbenchHeaderButtonAction = "latest" | "transcript" | "layout" | "showLeftPane" | "switchChat";
 
 /** What the left pane shows: the Decision graph, or the Chats & Teams roster. */
 export type WorkbenchLeftPaneMode = "chats" | "graph";
@@ -195,9 +197,7 @@ export class WorkbenchComponent extends Container {
 	private operatorStatus?: Component;
 	private sections: WorkbenchSection[] = [];
 	private headlineState: WorkbenchHeadline = {};
-	private execution?: Component;
-	private executionMeta = "";
-	private executionEvidence?: Component;
+	private execution?: WorkbenchPaneSource;
 	private displayedShell?: BashExecutionComponent;
 	private upperLimit: WorkAreaRows = DEFAULT_UPPER_ROWS;
 	/** Row budget of the last frame; the automatic split resolves against it when the operator resizes. */
@@ -205,12 +205,13 @@ export class WorkbenchComponent extends Container {
 	private collapsed = false;
 	private inspectorHidden = false;
 	private executionMaximized = false;
-	private executionCompact = false;
 	/** Who owns the mouse; the status line reports the terminal owning it so a silent wheel is never a mystery. */
 	private mouseMode = false;
 	private readonly statusLineCache = new WorkbenchStatusLineCache();
 	private readonly inspectorPane = new WorkbenchPane();
-	private readonly executionPane = new WorkbenchPane();
+	private readonly executionPane = new WorkbenchPane(() =>
+		this.displayedShell ? undefined : this.execution?.entries?.(),
+	);
 	private readonly graphPane = new DecisionGraphPane();
 	/** The left pane's Chats & Teams roster; drawn in the same place as the Decision graph, one of the two at a time. */
 	private readonly chatRosterPane = new WorkbenchPane();
@@ -249,6 +250,7 @@ export class WorkbenchComponent extends Container {
 	private dismissedShell?: BashExecutionComponent;
 	private readonly frameExecutionLines = new Map<string, string[]>();
 	private headerButtons: { action: WorkbenchHeaderButtonAction; start: number; end: number }[] = [];
+	private transcriptKey?: () => string;
 	conversationTop = 0;
 	conversationLeft = 1;
 	conversationWidth = 0;
@@ -273,6 +275,10 @@ export class WorkbenchComponent extends Container {
 	/** Key labels resolve once; the keybinding manager is static after startup. */
 	setMouseMode(enabled: boolean): void {
 		this.mouseMode = enabled;
+	}
+
+	setTranscriptKey(readKey: () => string): void {
+		this.transcriptKey = readKey;
 	}
 
 	constructor(options: WorkbenchOptions) {
@@ -326,13 +332,13 @@ export class WorkbenchComponent extends Container {
 	getOperatorStatus(): Component | undefined {
 		return this.operatorStatus;
 	}
-	setExecution(component: Component | undefined, compact = false, evidence = component, meta = ""): void {
+	get executionPinned(): boolean {
+		return !this.displayedShell && this.executionPane.isPinned();
+	}
+	setExecution(component: WorkbenchPaneSource | undefined): void {
 		this.frameExecutionLines.clear();
-		if (evidence !== this.executionEvidence || compact !== this.executionCompact) this.executionPane.reset();
+		if ((component?.cycle ?? component) !== (this.execution?.cycle ?? this.execution)) this.executionPane.reset();
 		this.execution = component;
-		this.executionEvidence = evidence;
-		this.executionCompact = compact;
-		this.executionMeta = meta;
 	}
 	/** The Execution content row under a pointer, or undefined outside the pane's content. */
 	executionRowAt(column: number, row: number): number | undefined {
@@ -671,53 +677,44 @@ export class WorkbenchComponent extends Container {
 	}
 
 	/** The work's name; the application and location are on the terminal title and the status line. */
-	private headline(columns: number): string {
-		const inner = Math.max(0, columns - 2);
+	private headline(columns: number): string[] {
 		const fallback = this.options.title?.() ?? "";
-		const title = this.headlineState.title || (fallback === this.options.brand ? "" : fallback);
-		// The application's own name is already on the terminal's title; the row names the work, or stays empty.
-		return surfaceRow(title ? ` ${truncateToWidth(theme.bold(theme.fg("text", title)), inner, "…")} ` : "", columns);
+		const title = this.headlineState.title?.trim() || (fallback === this.options.brand ? "" : fallback.trim());
+		if (!title) return [];
+		return [surfaceRow(` ${labelRow(title, "", Math.max(0, columns - 2))} `, columns)];
 	}
 
 	private conversationHeader(columns: number, originX = 0): string {
 		const text = interfaceText().panes;
-		const inner = Math.max(0, columns - 2);
-		const following = this.conversation.following;
-		// Following the latest is the default and needs no word; only a reader scrolled away is told.
-		const stateText = following ? "" : ` · ${text.reading}`;
 		const header = this.options.conversationHeader?.();
-		const convTitle = header?.title || text.conversation;
-		const heading = theme.bold(theme.fg("text", convTitle)) + theme.fg("muted", stateText);
-		const headingWidth = visibleWidth(convTitle) + visibleWidth(stateText);
-		// The way back to a pane the operator hid, offered while the left pane draws nothing; it names what a click opens at this width.
-		const mayOpen = (this.leftPaneHidden || this.graphHidden) && !this.leftPaneKind;
-		const opens = mayOpen ? this.leftPaneToOpen(this.zoneWidth) : undefined;
-		// The roster's own rows select every chat while it is drawn, so its chip is offered only without it.
-		const switchChatLabel = this.leftPaneKind === "chats" ? undefined : header?.switchLabel;
-		// Chips drop from the end on a narrow header; the only way back to a hidden left pane comes first.
-		const buttons: { action: WorkbenchHeaderButtonAction; label: string }[] = [
-			...(opens
-				? [{ action: "showLeftPane" as const, label: opens === "chats" ? text.showChats : text.showGraph }]
-				: []),
-			...(switchChatLabel ? [{ action: "switchChat" as const, label: switchChatLabel }] : []),
-			...(this.columns ? [{ action: "layout" as const, label: text.stacked }] : []),
-			...(following ? [] : [{ action: "latest" as const, label: text.latest }]),
-		];
-		for (let count = buttons.length; count >= 0; count--) {
-			const shown = buttons.slice(0, count);
-			const widths = shown.map((button) => visibleWidth(button.label) + 2);
-			const total = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, shown.length - 1) * 2;
-			if (headingWidth + (shown.length ? 2 : 0) + total > inner) continue;
-			let column = originX + 1 + inner - total;
-			const parts: string[] = [];
-			shown.forEach((button, index) => {
-				this.headerButtons.push({ action: button.action, start: column, end: column + widths[index]! });
-				parts.push(titleChip(button.label, false, this.mouseMode));
-				column += widths[index]! + 2;
-			});
-			return ` ${heading}${" ".repeat(inner - headingWidth - total)}${parts.join("  ")} `;
+		const buttons: WorkbenchPaneTitleButton<WorkbenchHeaderButtonAction>[] = [];
+		const reading = !this.conversation.following;
+		if (reading) buttons.push({ action: "latest", label: text.latest, selected: true });
+		if ((this.leftPaneHidden || this.graphHidden) && !this.leftPaneKind) {
+			const opens = this.leftPaneToOpen(this.zoneWidth);
+			if (opens)
+				buttons.push({ action: "showLeftPane", label: opens === "chats" ? text.showChats : text.showGraph });
 		}
-		return truncateToWidth(` ${heading}`, columns, "");
+		if (this.leftPaneKind !== "chats" && header?.switchLabel)
+			buttons.push({ action: "switchChat", label: header.switchLabel });
+		const open = this.transcriptKey?.();
+		if (open || (open === "" && this.mouseMode)) {
+			const name = interfaceText().conversation.transcriptTitle;
+			buttons.push({ action: "transcript", label: open ? `${name} ${open}` : name });
+		}
+		if (this.columns) buttons.push({ action: "layout", label: text.stacked });
+		const state = this.options.history?.loading ? text.loadingHistory : reading ? text.reading : "";
+		const key = reading ? primaryKeyText("app.conversation.latest") : "";
+		return composePaneTitle(
+			Math.max(0, columns - 2),
+			originX,
+			header?.title || text.conversation,
+			key ? `${state} · ${key}` : state,
+			state,
+			buttons,
+			this.mouseMode,
+			this.headerButtons,
+		);
 	}
 
 	/** What a collapsed work area holds: its section titles, and Execution only when it has evidence. Empty when it holds nothing. */
@@ -860,7 +857,7 @@ export class WorkbenchComponent extends Container {
 		const executionSource = visibleShell ? visibleShell.getWorkbenchPreview() : this.execution;
 		const sourceKind = visibleShell ? "shell" : "exec";
 		const executionLines = (width: number): string[] => this.renderSourceLines(executionSource, sourceKind, width);
-		const executionMeta = visibleShell ? "" : this.executionMeta;
+		const executionMeta = visibleShell ? "" : (this.execution?.meta ?? "");
 		const follow = Boolean(executionSource);
 		const fullWidthLines = executionLines(Math.max(1, columns - 2));
 		const hasExecution = fullWidthLines.length > 0;
@@ -1193,12 +1190,9 @@ export class WorkbenchComponent extends Container {
 		this.executionPane.hide();
 		this.graphPane.hide();
 		this.chatRosterPane.hide();
-		this.splitStart = -1;
-		this.splitEnd = -1;
-		this.columnSplitStart = -1;
-		this.columnSplitEnd = -1;
-		this.paneRuleColumn = -1;
-		this.graphRuleColumn = -1;
+		this.dividerRow = this.splitStart = this.splitEnd = -1;
+		this.columnSplitStart = this.columnSplitEnd = -1;
+		this.paneRuleColumn = this.graphRuleColumn = -1;
 		this.leftPaneKind = undefined;
 		this.frameGraphModel = undefined;
 		this.frameChatRoster = undefined;
@@ -1208,62 +1202,64 @@ export class WorkbenchComponent extends Container {
 		this.lastColumns = columns;
 		const inner = Math.max(1, columns - 2);
 		const total = Math.max(1, this.options.viewportRows());
-		const editor = this.options.editor.render(inner);
-		// Tiny terminals cannot afford gutters. Keep native input/status bottom-anchored;
-		// oversized dialogs retain their complete cursor-bearing output, never a sliced editor.
-		if (columns < 4 || editor.length >= total - 5) {
+		let editor = this.options.editor.render(inner);
+		const compact = columns < 4 || editor.length >= total - 5;
+		if (compact) editor = compactEditorRows(this.options.editor, columns, total);
+		const width = compact ? columns : inner;
+		const head = compact ? [] : this.headline(columns);
+		const split = this.columns && columns >= SIDE_BY_SIDE_MIN_COLUMNS && !this.collapsed;
+		const leftWidth = split
+			? Math.max(30, Math.min(Math.floor(columns * this.conversationFraction), columns - MIN_INSPECTOR_WIDTH - 4))
+			: columns;
+		const empty = compact || this.workAreaIsEmpty(split ? columns - leftWidth - 2 : columns);
+		const sideBySide = split && !empty;
+		const stacked = !empty && !sideBySide;
+		const zoneHeaders = 1 + Number(stacked);
+		const fixedRows = compact ? 0 : head.length + 1 + zoneHeaders;
+		const remaining = Math.max(0, total - editor.length - fixedRows);
+		const status = this.operatorStatus ?? (compact ? this.options.nativeStatus : undefined);
+		const above = remaining ? (status?.render(width).slice(0, remaining) ?? []) : [];
+		// Optional widgets yield to the conversation and an expanded work pane's title and first row.
+		const minBodyRows = MIN_CONVERSATION_ROWS + (stacked && !this.collapsed ? 2 : 0);
+		const dockBudget = remaining - (compact ? 0 : minBodyRows);
+		// Pending shell output precedes optional widgets. Keep the newest rows of each component.
+		for (const component of this.options.dock) {
+			const room = dockBudget - above.length;
+			if (room <= 0) break;
+			above.push(...component.render(width).slice(-room));
+		}
+		if (compact) {
 			this.graphSource?.(false);
 			this.graphClock?.(false);
 			this.graphAnimator?.settled();
 			this.conversationTop = this.conversationHeight = this.conversationWidth = this.upperTop = this.upperHeight = 0;
-			this.dividerRow = this.splitStart = this.splitEnd = this.columnSplitStart = this.columnSplitEnd = -1;
-			const nativeEditor = this.options.editor.render(columns);
-			const remaining = Math.max(0, total - nativeEditor.length);
-			const dock = remaining
-				? [
-						...(this.options.nativeStatus?.render(columns) ?? []),
-						...this.options.dock.flatMap((component) => component.render(columns)),
-					].slice(-remaining)
-				: [];
-			return [...Array.from({ length: remaining - dock.length }, () => ""), ...dock, ...nativeEditor].map(
-				(line, i) => fitRow(line, columns, i >= remaining),
+			return [...Array<string>(remaining - above.length).fill(""), ...above, ...editor].map((line, i) =>
+				fitRow(line, columns, i >= remaining),
 			);
 		}
-		const dockBudget = Math.max(0, total - editor.length - 8);
-		const above =
-			dockBudget > 0 ? this.options.dock.flatMap((component) => component.render(inner)).slice(-dockBudget) : [];
 		const below = (dockBudget > above.length ? (this.options.dockBelow ?? []) : [])
 			.flatMap((component) => component.render(inner))
 			.slice(0, Math.max(0, dockBudget - above.length));
-		// The status band, the input and the status line are one panel on the surface tone, edge to edge and
-		// without gaps, so where the conversation ends is a change of tone and not a hole. The editor draws its
-		// own two rules (they carry its scroll indicators and mode colour).
-		const povRows = this.operatorStatus?.render(inner) ?? [];
 		const dockRows = [
-			...renderDockSurfaceRows([...povRows, ...above], editor, below, inner, columns),
+			...renderDockSurfaceRows(above, editor, below, inner, columns),
 			surfaceRow(this.statusLine(columns), columns),
 		];
-		const head = [this.headline(columns)];
 		const available = total - head.length - dockRows.length;
-		const hasDockSeparator = available >= MIN_CONVERSATION_ROWS + 3;
+		const hasDockSeparator = available > zoneHeaders + minBodyRows;
 		const zoneAvailable = available - Number(hasDockSeparator);
 		this.lastAvailable = zoneAvailable;
 		this.workLeft = 0;
 		this.workWidth = columns;
-		const sideBySide = this.columns && columns >= SIDE_BY_SIDE_MIN_COLUMNS && !this.collapsed && available >= 2;
-		const zoneWidth = sideBySide
-			? Math.max(30, Math.min(Math.floor(columns * this.conversationFraction), columns - MIN_INSPECTOR_WIDTH - 4))
-			: columns;
+		const zoneWidth = sideBySide ? leftWidth : columns;
 		const graphFits = zoneWidth >= leftPaneZoneMinimum("graph");
 		const model = this.graphSource?.(graphFits && !this.leftPaneHidden && !this.graphHidden);
 		if (model && graphHasContent(model)) this.frameGraphModel = model;
 		let main: string[];
 		if (sideBySide) {
 			main = this.renderColumns(columns, zoneWidth, zoneAvailable, head.length);
-		} else if (this.workAreaIsEmpty(columns)) {
+		} else if (empty) {
 			this.upperTop = head.length;
 			this.upperHeight = 0;
-			this.dividerRow = -1;
 			main = this.renderZone(0, columns, head.length, Math.max(0, zoneAvailable - 1));
 		} else {
 			const upperRows = workAreaRows(zoneAvailable, this.geometry());

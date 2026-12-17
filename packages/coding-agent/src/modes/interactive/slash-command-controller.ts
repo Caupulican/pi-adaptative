@@ -25,7 +25,7 @@ import { recordLessonCandidate } from "../../core/proof/lesson-candidates.ts";
 import { getSharedAccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { MemorySystem } from "../../core/settings/settings-schema.ts";
 import type { SessionManager } from "../../kernel/node.ts";
-import { keyText } from "../../presentation/keybinding-hints.ts";
+import { primaryKeyText } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import type { BashExecutionComponent } from "./components/bash-execution.ts";
@@ -554,7 +554,7 @@ export class SlashCommandController {
 		const window = new ShortcutsWindow({
 			sections,
 			viewportRows: () => this.host.ui.terminal.rows,
-			closeLabel: keyText("app.shortcuts.show"),
+			closeLabel: primaryKeyText("app.shortcuts.show", this.host.keybindings),
 			isCloseKey: (data) => this.host.keybindings.matches(data, "app.shortcuts.show"),
 			requestRender: () => this.host.ui.requestRender(),
 			onClose: () => this.shortcutsHandle?.hide(),

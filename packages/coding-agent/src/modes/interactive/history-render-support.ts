@@ -82,7 +82,7 @@ export function renderSavedHistoryRows(
 export function settleArchiveTools(tools: Iterable<ToolExecutionComponent>): void {
 	const text = interfaceText().interactive.historyToolResultUnavailable;
 	for (const tool of tools) {
-		if (!tool.followsLiveExecution) tool.updateResult({ content: [{ type: "text", text }], isError: false });
+		if (!tool.followsLiveExecution) tool.executionState.setDisplayNotice(text, false);
 	}
 }
 

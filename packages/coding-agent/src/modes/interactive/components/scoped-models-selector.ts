@@ -147,7 +147,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		this.change(next);
 	}
 
-	private updateList(): void {
+	protected updateList(): void {
 		const { listContainer } = this;
 		listContainer.clear();
 		const text = interfaceText().selectors.scopedModels;
@@ -157,7 +157,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			return;
 		}
 
-		const range = this.listState.visitVisible(this.maxVisible, (item, _index, isSelected) => {
+		this.renderChoices(this.listState, this.maxVisible, (item, _index, isSelected) => {
 			const id = item.model?.id ?? item.fullId;
 			const modelText = isSelected ? theme.fg("accent", id) : id;
 			const providerBadge = theme.fg("muted", item.model ? ` [${item.model.provider}]` : text.unavailableBadge);
@@ -169,8 +169,6 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 				!item.model ? false : this.enabledOrder?.has(item.fullId),
 			);
 		});
-
-		this.listState.appendScrollInfo(listContainer, range);
 
 		const selected = this.listState.selected;
 		if (selected) {

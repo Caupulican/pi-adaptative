@@ -3,10 +3,10 @@
  * Displays a list of string options with keyboard navigation.
  */
 
-import { Container, getKeybindings, type TUI } from "@caupulican/pi-tui";
+import { getKeybindings, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { CountdownTimer } from "./countdown-timer.ts";
-import { mountSelectorHeading, SelectorListState } from "./selector-list.ts";
+import { ChoiceSelectorSurface, mountSelectorHeading } from "./selector-list.ts";
 
 export interface ExtensionSelectorOptions {
 	tui?: TUI;
@@ -14,7 +14,7 @@ export interface ExtensionSelectorOptions {
 	onToggleToolsExpanded?: () => void;
 }
 
-export class ExtensionSelectorComponent extends Container {
+export class ExtensionSelectorComponent extends ChoiceSelectorSurface {
 	private readonly handleChoice: (data: string) => void;
 	private readonly countdown: CountdownTimer | undefined;
 	private onToggleToolsExpanded: (() => void) | undefined;
@@ -32,7 +32,7 @@ export class ExtensionSelectorComponent extends Container {
 
 		this.countdown = mountSelectorHeading(this, "select", title, () => onCancel(), opts);
 
-		this.handleChoice = SelectorListState.mountChoices(this, {
+		this.handleChoice = this.mountChoices({
 			items: options,
 			label: (value) => value,
 			confirmLabel: interfaceText().selectors.shared.select,

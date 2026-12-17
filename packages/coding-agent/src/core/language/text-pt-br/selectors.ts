@@ -243,6 +243,7 @@ export const SELECTORS = {
 	},
 	trust: {
 		title: "Confiança no projeto",
+		resize: "Amplie o terminal para conferir o caminho",
 		trust: "Confiar",
 		distrust: "Não confiar",
 		savedDecision: (decision: string) => `Decisão salva: ${decision}`,

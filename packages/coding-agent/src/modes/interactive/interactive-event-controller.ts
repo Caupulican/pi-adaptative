@@ -12,7 +12,7 @@ import { isRecordObject } from "../../core/util/value-guards.ts";
 import type { WaitEndReport } from "../../core/util/wait.ts";
 import { getToolCallRepairInfo } from "../../kernel/agent-loop.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { type AgentMessage, retainedToolInvocation, type ToolCallRepairInfo } from "../../kernel/index.ts";
+import type { AgentMessage, ToolCallRepairInfo } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";
@@ -29,7 +29,11 @@ import type { AssistantMessageComponent } from "./components/assistant-message.t
 import { CountdownTimer } from "./components/countdown-timer.ts";
 import type { FooterComponent } from "./components/footer.ts";
 import type { ToolExecutionState } from "./components/tool-execution.ts";
-import { createWorkbenchToolPreview, type PreviewResult } from "./components/workbench-tool-preview.ts";
+import {
+	createWorkbenchToolPreview,
+	type PreviewResult,
+	workbenchToolResult,
+} from "./components/workbench-tool-preview.ts";
 import { type MisalignmentBlock, misalignmentBlock } from "./misalignment-continuation.ts";
 import type { RuntimeStatusController } from "./runtime-status-controller.ts";
 import type { WorkbenchController } from "./workbench-controller.ts";
@@ -119,7 +123,6 @@ export interface InteractiveEventPort {
 	): ToolExecutionState;
 	toolActivityKind(toolName: string): ActivityLaneKind;
 	toolActivityLabel(toolName: string): string;
-	toolActivityTerminalStatus(isError: boolean, details: unknown): "success" | "failure" | "neutral";
 	/** A Codex misalignment block with an explanation and a steer: the owner may continue past it. */
 	offerMisalignmentContinuation(block: MisalignmentBlock): void;
 	checkShutdownRequested(): Promise<void>;
@@ -518,11 +521,7 @@ export class InteractiveEventController {
 					if (event.message.stopReason === "aborted" || event.message.stopReason === "error") {
 						errorMessage ??= event.message.errorMessage || interfaceText().notices.errorWord;
 						for (const [id, component] of this.port.activeToolCalls.activeEntries()) {
-							component.updateResult(
-								{ content: [{ type: "text", text: errorMessage }], isError: true },
-								false,
-								this.takeToolProgress(id, component),
-							);
+							component.setDisplayNotice(errorMessage, true, this.takeToolProgress(id, component));
 						}
 						this.port.clearActiveToolCalls({ keepPendingResults: true });
 					} else {
@@ -581,11 +580,11 @@ export class InteractiveEventController {
 
 			case "tool_execution_end": {
 				const toolActivityId = `tool:${event.toolCallId}`;
-				const handedOff = retainedToolInvocation(event.result.details)?.execution === "running";
 				if (this.port.activityLane) {
 					const toolKind = this.port.toolActivityKind(event.toolName);
-					const terminalStatus = this.port.toolActivityTerminalStatus(event.isError, event.result.details);
-					if (!handedOff && (toolKind === "tool" || terminalStatus !== "success")) {
+					const { state } = workbenchToolResult(event.toolName, event.isError, event.result.details);
+					const terminalStatus = state === "done" ? "success" : state === "failed" ? "failure" : "neutral";
+					if (state !== "running" && (toolKind === "tool" || terminalStatus !== "success")) {
 						this.port.activityLane.finish(toolActivityId, terminalStatus, {
 							id: toolActivityId,
 							kind: toolKind,

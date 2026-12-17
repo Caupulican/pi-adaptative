@@ -37,6 +37,7 @@ import type { AwayService } from "../../core/routines/away-service.ts";
 import type { RoutineDefinitionView } from "../../core/routines/routine-contract.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import type { ClipboardQueueState } from "../../presentation/clipboard-input.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { describeBotDaemonStatusLines } from "./bot-daemon-status.ts";
 import { currentActivity, TargetChatViewRegistry } from "./bot-team-chat-target-view.ts";
@@ -96,6 +97,7 @@ export interface ChatEditorDraft {
 	text: string;
 	pasted?: readonly EditorTextRange[];
 	undoState?: unknown;
+	clipboard?: ClipboardQueueState;
 }
 
 function cloneUndoStack(raw: unknown): unknown {
@@ -115,15 +117,26 @@ function cloneUndoStack(raw: unknown): unknown {
 }
 
 /** Snapshot expanded text, pasted provenance ranges, and a detached clone of the editor's undo stack. */
-export function captureEditorDraft(editor: EditorComponent): ChatEditorDraft {
+export function captureEditorDraft(editor: EditorComponent, clipboard?: ClipboardQueueState): ChatEditorDraft {
 	return {
 		...editorWords(editor),
+		clipboard: clipboard?.pendingClipboardImages.length
+			? { ...clipboard, pendingClipboardImages: [...clipboard.pendingClipboardImages] }
+			: undefined,
 		undoState: cloneUndoStack(Reflect.get(editor, "undoStack")),
 	};
 }
 
 /** Restore an editor draft while swapping `undoStack` before and after `setText` so undo never crosses targets. */
-export function restoreEditorDraft(editor: EditorComponent, draft: ChatEditorDraft): void {
+export function restoreEditorDraft(
+	editor: EditorComponent,
+	draft: ChatEditorDraft,
+	clipboard?: ClipboardQueueState,
+): void {
+	if (clipboard) {
+		clipboard.pendingClipboardImages = draft.clipboard?.pendingClipboardImages.slice() ?? [];
+		clipboard.clipboardImageCounter = draft.clipboard?.clipboardImageCounter ?? 0;
+	}
 	const undo = Reflect.get(editor, "undoStack") as { constructor: new () => unknown } | undefined;
 	if (undo) Reflect.set(editor, "undoStack", new undo.constructor());
 	editor.setText(draft.text, draft.pasted);
@@ -148,6 +161,7 @@ export interface BotTeamChatHost {
 	openSelectorModal(): void;
 	getEditorDraft?: () => ChatEditorDraft;
 	setEditorDraft?: (draft: ChatEditorDraft) => void;
+	onRootDraftRestored?(): void;
 	onActiveTargetChanged?(target: ActiveChatTarget): void;
 }
 
@@ -182,6 +196,20 @@ export class BotTeamChatController {
 		return this.targetViews.getActiveContainer(this.activeTarget);
 	}
 
+	/** Only a committed Root chat may fall through to the session branch. */
+	getTargetMessagesForCopy(): readonly AgentMessage[] | undefined {
+		const target = this.activeTarget;
+		const changed = interfaceText().panes.executionPane.copyChatChanged;
+		if (target !== this.committedTarget) throw new Error(changed);
+		if (target.kind === "root") return undefined;
+		if (this.targetCustodyKey(target) !== this.committedTargetCustodyKey) throw new Error(changed);
+		const port = this.host.getSessionPort();
+		const messages =
+			target.kind === "bot" ? this.botChatMessages(port, target.agentId) : port.readTeamChatMessages(target.teamId);
+		if (!this.targetViews.matchesRenderedMessages(target, messages)) throw new Error(changed);
+		return messages;
+	}
+
 	invalidate(): void {
 		this.targetViews.invalidate();
 	}
@@ -212,7 +240,7 @@ export class BotTeamChatController {
 		if (needsNotify) this.host.onActiveTargetChanged?.(this.activeTarget);
 	}
 
-	private draftCustodyKey(target: ActiveChatTarget): string {
+	private targetCustodyKey(target: ActiveChatTarget): string {
 		if (target.kind === "root") return "__root__";
 		const port = this.host.getSessionPort();
 		if (target.kind === "team") {
@@ -271,6 +299,11 @@ export class BotTeamChatController {
 		return this.activeTarget.kind === "root";
 	}
 
+	/** An addressed return to Root can leave its existing draft parked until the next normal switch. */
+	isRootDraftActive(): boolean {
+		return this.isRootChatActive() && this.skippedRestoreKey !== this.activeTargetCustodyKey;
+	}
+
 	/** Routes interactive target picks from pane/selector UI through the surfaced error boundary. */
 	selectTargetFromUi(target: ActiveChatTarget): void {
 		void this.switchTarget(target).catch((error: unknown) => {
@@ -316,7 +349,7 @@ export class BotTeamChatController {
 
 	async switchTarget(target: ActiveChatTarget, options?: { preserveDraft?: boolean }): Promise<void> {
 		const prevKey = this.activeTargetCustodyKey;
-		const nextKey = this.draftCustodyKey(target);
+		const nextKey = this.targetCustodyKey(target);
 		if (targetKey(this.activeTarget) === targetKey(target) && prevKey === nextKey) return;
 		const preserveDraft = options?.preserveDraft !== false && Boolean(this.host.setEditorDraft);
 		const prevSkippedRestoreKey = this.skippedRestoreKey;
@@ -343,6 +376,7 @@ export class BotTeamChatController {
 		this.activeTarget = target;
 		this.activeTargetCustodyKey = nextKey;
 		try {
+			if (preserveDraft && this.isRootDraftActive()) this.host.onRootDraftRestored?.();
 			await this.refreshActiveChatView();
 		} catch (error) {
 			if (this.switchGeneration === generation) {
@@ -357,6 +391,7 @@ export class BotTeamChatController {
 					if (hadCommittedMatch && prevSkippedRestoreKey === prevKey)
 						this.skippedRestoreKey = prevSkippedRestoreKey;
 					this.host.setEditorDraft(this.drafts.get(rollbackKey) ?? { text: "" });
+					if (this.isRootDraftActive()) this.host.onRootDraftRestored?.();
 				}
 			}
 			throw error;
@@ -584,11 +619,15 @@ export class BotTeamChatController {
 		});
 	}
 
+	private botChatMessages(port: BotTeamChatSessionPort, agentId: string): readonly AgentMessage[] {
+		return port.backgroundLanes?.botChat?.viewBotChatMessages(agentId) ?? port.readBotChatMessages(agentId);
+	}
+
 	private renderBotChat(agentId: string): void {
 		const text = interfaceText();
 		const port = this.host.getSessionPort();
 		const bot = port.listPersistentBots().find((b) => b.agentId === agentId);
-		const messages = port.backgroundLanes?.botChat?.viewBotChatMessages(agentId) ?? port.readBotChatMessages(agentId);
+		const messages = this.botChatMessages(port, agentId);
 		const routines = (port.getBotTeamStore?.().listRoutines() ?? []).filter(
 			(r) => r.target.kind === "bot" && r.target.agentId === agentId,
 		);

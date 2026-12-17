@@ -1,64 +1,68 @@
-/**
- * The text of the start-up header: the key hints above the product name, folded onto one line or listed in full, and the
- * one line that says what the agent can explain about itself. Each piece is built when the header draws, so the hints
- * follow the interface language and the keybindings of the moment.
- */
-
-import type { AppKeybinding } from "../../../core/keybindings.ts";
+/** Welcome hints use the same bindings and action names as the full shortcut window. */
+import type { Keybinding } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { keyHint, keyText, rawKeyHint } from "../../../presentation/keybinding-hints.ts";
+import { keyText, primaryKeyText, rawKeyHint, shortcutListHint } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 
-const hint = (keybinding: AppKeybinding, description: string) => keyHint(keybinding, description);
+function hint(action: Keybinding, compactLabel?: string): string {
+	const keys = compactLabel ? primaryKeyText(action) : keyText(action);
+	return keys ? rawKeyHint(keys, compactLabel ?? interfaceText().keys.bindings[action]) : "";
+}
 
-/** Every gesture the start lists, one per line. */
 export function expandedStartupHints(): string {
-	const words = interfaceText().interactive.startup;
+	const { interactive, keys } = interfaceText();
+	const words = interactive.startup;
+	const { rows } = keys.window;
 	return [
-		hint("app.interrupt", words.toInterrupt),
-		hint("app.clear", words.toClear),
-		rawKeyHint(`${keyText("app.clear")} twice`, words.toExit),
-		hint("app.exit", words.toExitEmpty),
-		hint("app.suspend", words.toSuspend),
-		keyHint("tui.editor.deleteToLineEnd", words.toDeleteToEnd),
-		hint("app.thinking.cycle", words.toCycleThinking),
-		rawKeyHint(`${keyText("app.model.cycleForward")}/${keyText("app.model.cycleBackward")}`, words.toCycleModels),
-		hint("app.model.select", words.toSelectModel),
-		hint("app.tools.expand", words.toExpandTools),
-		hint("app.agents.open", words.toInspectAgents),
-		hint("app.transcript.open", words.toViewTranscript),
-		hint("app.thinking.toggle", words.toExpandThinking),
-		hint("app.editor.external", words.forExternalEditor),
-		rawKeyHint("/", words.forCommands),
-		rawKeyHint("!", words.toRunBash),
-		rawKeyHint("!!", words.toRunBashNoContext),
-		hint("app.message.followUp", words.toQueueFollowUp),
-		rawKeyHint(">>", words.prefixFollowUp),
-		hint("app.message.dequeue", words.toEditQueued),
-		rawKeyHint("↑", words.toRecallQueued),
-		hint("app.clipboard.pasteImage", words.toPasteImage),
+		hint("app.interrupt"),
+		hint("app.clear"),
+		hint("app.exit"),
+		hint("app.suspend"),
+		hint("tui.editor.deleteToLineEnd"),
+		hint("app.thinking.cycle"),
+		hint("app.model.cycleForward"),
+		hint("app.model.cycleBackward"),
+		hint("app.model.select"),
+		hint("app.tools.expand"),
+		hint("app.agents.open"),
+		hint("app.transcript.open"),
+		hint("app.conversation.latest"),
+		hint("app.thinking.toggle"),
+		hint("app.editor.external"),
+		rawKeyHint("/", rows.slashCommands),
+		rawKeyHint("!", rows.runBash),
+		rawKeyHint("!!", rows.runBashExcluded),
+		hint("app.message.followUp"),
+		rawKeyHint(">>", rows.followUpPrefix),
+		hint("app.message.dequeue"),
+		hint("tui.editor.cursorUp"),
+		hint("app.clipboard.pasteImage"),
 		rawKeyHint(words.dropFiles, words.toAttach),
-	].join("\n");
+	]
+		.filter(Boolean)
+		.join("\n");
 }
 
-/** The five gestures the folded start keeps, on one line. */
+/** Leave typing gestures to the prompt. Keep interruption and reading controls near the first exchange. */
 export function compactStartupHints(): string {
-	const words = interfaceText().interactive.startup;
+	const words = interfaceText().interactive.startup.compact;
+	const followUp = primaryKeyText("app.message.followUp");
 	return [
-		hint("app.interrupt", words.compact.interrupt),
-		rawKeyHint(`${keyText("app.clear")}/${keyText("app.exit")}`, words.compact.clearExit),
-		rawKeyHint("/", words.compact.commands),
-		rawKeyHint("!", words.compact.bash),
-		hint("app.tools.expand", words.compact.expandTools),
-	].join(theme.fg("muted", " · "));
+		hint("app.interrupt", words.interrupt),
+		// Windows Terminal normally consumes Alt+Enter before it reaches Pi.
+		rawKeyHint(!followUp || (process.env.WT_SESSION && followUp === "alt+enter") ? ">>" : followUp, words.followUp),
+		hint("app.transcript.open", words.transcript),
+		hint("app.conversation.latest", words.latest),
+	]
+		.filter(Boolean)
+		.join(theme.fg("muted", " · "));
 }
 
-/** The line that points at the full startup help list. */
 export function startupHelpLine(): string {
-	return theme.fg("dim", interfaceText().interactive.startup.fullHelp(keyText("app.tools.expand")));
+	const expand = primaryKeyText("app.tools.expand");
+	return theme.fg("dim", expand ? interfaceText().interactive.startup.fullHelp(expand) : shortcutListHint());
 }
 
-/** The line that says the agent explains its own features and looks its docs up. */
 export function startupOnboarding(): string {
 	return theme.fg("dim", interfaceText().interactive.startup.onboarding);
 }

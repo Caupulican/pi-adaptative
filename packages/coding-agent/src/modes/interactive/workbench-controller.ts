@@ -37,6 +37,7 @@ import { formatCompactDuration } from "../../core/util/format-duration.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import { type AgentMessage, type ToolInvocationObservation, ToolInvocationReport } from "../../kernel/index.ts";
 import { sanitizeBinaryOutput } from "../../kernel/utils/shell-output.ts";
+import { primaryKeyText } from "../../presentation/keybinding-hints.ts";
 import { workerTitle } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
@@ -50,12 +51,15 @@ import {
 import { type DecisionGraphModel, workerRouteText } from "./components/decision-graph-model.ts";
 import { SYSTEM_ONE_TONE } from "./components/decision-graph-render.ts";
 import { fullConversationText } from "./components/question-conversation.ts";
-import type {
-	ViewportSelectionBounds,
-	ViewportSelectionFrame,
-	ViewportSelectionPoint,
+import { toolReceiptOutcome } from "./components/tool-failure-text.ts";
+import {
+	type ViewportSelectionBounds,
+	type ViewportSelectionFrame,
+	type ViewportSelectionPoint,
+	wheelScrollDelta,
 } from "./components/viewport-selection.ts";
 import type { WorkbenchComponent, WorkbenchGeometry, WorkbenchHit, WorkbenchSection } from "./components/workbench.ts";
+import type { WorkbenchPaneEntry } from "./components/workbench-pane.ts";
 import {
 	createExecutionPreview,
 	createSystemOneEvaluationPreview,
@@ -64,7 +68,6 @@ import {
 	type ExecutionPreview,
 	isExecutionPreview,
 	isReadOnlyExecuteBatch,
-	isRunningBackgroundHandoff,
 	type PreviewAttribution,
 	type RowRole,
 } from "./components/workbench-tool-preview.ts";
@@ -85,7 +88,21 @@ const resizeHandles: Partial<Record<WorkbenchHit, ResizeAxis>> = {
 	graphSplit: "graph",
 };
 
-type ExecutionRowTarget = { readonly id: string; readonly role: RowRole } | undefined;
+/** One receipt keeps its place and disclosure state when progress replaces its component. */
+interface PreviewSlot {
+	preview: Component;
+	choice?: EntryView;
+	drawn?: EntryView;
+}
+
+type ExecutionRowTarget =
+	| { readonly slot: PreviewSlot; readonly id: string; readonly role: Exclude<RowRole, "body"> }
+	| undefined;
+interface ExecutionLayout {
+	rows: string[];
+	targets: ExecutionRowTarget[];
+	entries: WorkbenchPaneEntry[];
+}
 
 interface WorkbenchPorts {
 	keybindings: KeybindingsManager;
@@ -121,6 +138,7 @@ interface WorkbenchPorts {
 	workingDirectory?: () => string;
 	/** Opens the Bot & Team chat switcher from the header chip. */
 	onSwitchChat?: () => void;
+	onOpenTranscript?: () => void;
 	/** Resumes the chat the operator clicked on the Chats & Teams roster (the left pane). */
 	onSelectChatTarget?: (target: ActiveChatTarget) => void;
 	/** Persistent teams listed under the inspector's Teams group. */
@@ -175,19 +193,15 @@ export interface WorkbenchEvidenceCounts {
 export class WorkbenchController {
 	readonly view: WorkbenchComponent;
 	private readonly ports: WorkbenchPorts;
-	private previews: Component[] = [];
+	private previews: PreviewSlot[] = [];
 	private readonly invocations = new ToolInvocationReport();
 	private fileEffects = 0;
-	/** The operator's choice per entry (a click); entries without one follow the pane's own policy. */
-	private readonly entryViews = new Map<string, EntryView>();
-	/** What the Execution pane drew last: the entry and role of each content row, and each entry's view. */
-	private executionRows: ExecutionRowTarget[] = [];
-	private readonly executionLayouts = new Map<number, { rows: string[]; targets: ExecutionRowTarget[] }>();
-	private readonly drawnViews = new Map<string, EntryView>();
+	private executionLayout?: Omit<ExecutionLayout, "rows">;
+	private readonly executionLayouts = new Map<number, ExecutionLayout>();
+	private readingExecution = false;
 	/** A failed evaluation keeps its own row: it needs attention, unlike a routine judgment. */
 	private readonly systemOneFailures = new Map<string, Component>();
 	private readonly runningPreviews = new Map<string, Component>();
-	private runningEvidence?: { id: string; token: Component; target: Component };
 	/** Evidence of the previous cycle stays on screen until the new cycle produces its own. */
 	private staleEvidence = false;
 	private selecting = false;
@@ -219,6 +233,7 @@ export class WorkbenchController {
 		this.view = view;
 		this.ports = ports;
 		this.workspace = workspace;
+		if (ports.onOpenTranscript) view.setTranscriptKey(() => primaryKeyText("app.transcript.open", ports.keybindings));
 		if (ports.graph) view.setDecisionGraph(ports.graph, ports.clock, ports.requestPresentationRender);
 	}
 
@@ -239,8 +254,8 @@ export class WorkbenchController {
 		this.submissionEpoch = undefined;
 		this.previews = [];
 		this.executionLayouts.clear();
+		this.executionLayout = undefined;
 		this.runningPreviews.clear();
-		this.runningEvidence = undefined;
 		this.resetSystemOneEvidence();
 		this.invocations.reset();
 		this.fileEffects = 0;
@@ -295,8 +310,8 @@ export class WorkbenchController {
 		if (!this.staleEvidence) return;
 		this.staleEvidence = false;
 		this.previews = [];
+		this.executionLayout = undefined;
 		this.runningPreviews.clear();
-		this.runningEvidence = undefined;
 		this.resetSystemOneEvidence();
 		this.fileEffects = 0;
 	}
@@ -318,30 +333,20 @@ export class WorkbenchController {
 
 	/** Replace `previous` with `next` where it stands, or append `next` when it is not shown, and enforce `previewLimit()`. */
 	private placePreview(previous: Component | undefined, next: Component): void {
-		const index = previous ? this.previews.indexOf(previous) : -1;
-		if (index >= 0) {
-			this.previews[index] = next;
-			if (previous && isExecutionPreview(previous) && isExecutionPreview(next)) {
-				for (const views of [this.entryViews, this.drawnViews]) {
-					const saved = views.get(previous.entryId);
-					if (saved !== undefined) {
-						views.delete(previous.entryId);
-						views.set(next.entryId, saved);
-					}
-				}
-			}
-		} else this.previews.push(next);
+		const slot = previous && this.previews.find(({ preview }) => preview === previous);
+		if (slot) slot.preview = next;
+		else this.previews.push({ preview: next });
 		this.trimPreviews();
 	}
 
 	private removePreview(target: Component): void {
-		const index = this.previews.indexOf(target);
+		const index = this.previews.findIndex(({ preview }) => preview === target);
 		if (index >= 0) this.previews.splice(index, 1);
 	}
 
 	private trimPreviews(): void {
 		for (const limit = this.previewLimit(); this.previews.length > limit; ) {
-			const dropped = this.previews.shift();
+			const dropped = this.previews.shift()?.preview;
 			for (const tracked of [this.systemOneFailures, this.runningPreviews])
 				for (const [id, candidate] of tracked) if (candidate === dropped) tracked.delete(id);
 		}
@@ -354,28 +359,11 @@ export class WorkbenchController {
 		const previous = this.runningPreviews.get(toolCallId);
 		this.runningPreviews.set(toolCallId, preview);
 		this.placePreview(previous, preview);
-		this.syncRunningEvidence(toolCallId, preview, true);
 		this.refreshExecution();
-	}
-
-	private syncRunningEvidence(id: string, preview: Component | undefined, create: boolean): void {
-		const tail = this.previews.at(-1);
-		if (preview && tail === preview && (create || this.runningEvidence?.id === id)) {
-			const token = this.runningEvidence?.id === id ? this.runningEvidence.token : preview;
-			this.runningEvidence = { id, token, target: preview };
-		} else if (this.runningEvidence?.id === id || tail !== this.runningEvidence?.target) {
-			this.runningEvidence = undefined;
-		}
 	}
 
 	clearRunning(id?: string): void {
 		const targets = id !== undefined ? [this.runningPreviews.get(id)] : [...this.runningPreviews.values()];
-		if (
-			(id !== undefined && this.runningEvidence?.id === id) ||
-			targets.some((target) => target !== undefined && target === this.runningEvidence?.target)
-		) {
-			this.runningEvidence = undefined;
-		}
 		if (id !== undefined) this.runningPreviews.delete(id);
 		else this.runningPreviews.clear();
 		for (const target of targets) if (target) this.removePreview(target);
@@ -405,7 +393,7 @@ export class WorkbenchController {
 
 	async afterTool(name: string, details?: unknown, toolCallId?: string, cwd?: string): Promise<void> {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
-		if ((cwd === undefined && !this.observationReady) || isRunningBackgroundHandoff(details)) return;
+		if ((cwd === undefined && !this.observationReady) || toolReceiptOutcome(details) === "running") return;
 		if (name === "execute" && isReadOnlyExecuteBatch(details)) {
 			this.workspace.retireExecution(toolCallId, cwd);
 			return;
@@ -466,7 +454,6 @@ export class WorkbenchController {
 		this.runningPreviews.delete(observation.toolCallId);
 		if (preview) this.placePreview(existing, preview);
 		else if (existing) this.removePreview(existing);
-		this.syncRunningEvidence(observation.toolCallId, preview, false);
 		this.refreshExecution();
 	}
 
@@ -491,6 +478,7 @@ export class WorkbenchController {
 		const inFlight = this.ports.activeForegroundCount?.() ?? 0;
 		const background = this.ports.activeBackgroundCount?.() ?? 0;
 		if (!this.previews.length && !retained.calls && !partial && !inFlight && !background) {
+			this.executionLayout = undefined;
 			this.view.setExecution(undefined);
 			this.ports.requestRender();
 			return;
@@ -521,89 +509,93 @@ export class WorkbenchController {
 			...(background ? [`${background} in background`] : []),
 			...(this.fileEffects ? [`${this.fileEffects} file ${this.fileEffects === 1 ? "change" : "changes"}`] : []),
 		].join(" · ");
-		const tail = this.previews.at(-1);
-		const running = this.runningEvidence;
-		if (running && tail !== running.target) this.runningEvidence = undefined;
-		const evidence = tail && running && tail === running.target ? running.token : tail;
-		const execution = {
+		this.view.setExecution({
+			cycle: this.previews,
+			meta: theme.fg("muted", accounting),
+			entries: () => this.executionLayout?.entries,
 			render: (width: number) => this.renderExecution(width, summary),
 			invalidate: () => {
 				this.executionLayouts.clear();
-				for (const preview of this.previews) preview.invalidate();
+				for (const { preview } of this.previews) preview.invalidate();
 			},
-		};
-		this.view.setExecution(execution, false, evidence, theme.fg("muted", accounting));
+		});
 		this.ports.requestRender();
 	}
 
 	/**
 	 * The pane manages its entries so a long run stays readable: the newest entry and any failed one are open,
 	 * older ones fold to their call bar (with their output's summary), and an operator's click overrides the policy
-	 * for that entry. Every row records which entry and what part of it it is, so a click can be answered.
+	 * for that entry. Only the bar and show-all row need a click target.
 	 */
 	private renderExecution(width: number, summary: string): string[] {
+		if (this.readingExecution !== this.view.executionPinned) {
+			this.readingExecution = this.view.executionPinned;
+			this.executionLayouts.clear();
+		}
 		const cached = this.executionLayouts.get(width);
 		if (cached) {
-			this.executionRows = cached.targets;
+			this.executionLayout = cached;
 			return cached.rows;
 		}
 		const rows: string[] = [];
 		const targets: ExecutionRowTarget[] = [];
+		const entries: WorkbenchPaneEntry[] = [];
 		const push = (row: string, target?: ExecutionRowTarget) => {
 			rows.push(row);
 			targets.push(target);
 		};
 		if (this.staleEvidence && this.previews.length)
 			push(theme.fg("dim", interfaceText().panes.executionPane.previousTurn));
-		const live = new Set<string>();
-		this.previews.forEach((preview, index) => {
+		this.previews.forEach((slot, index) => {
 			if (index) push("");
-			if (!isExecutionPreview(preview)) {
-				for (const row of preview.render(width)) push(row);
-				return;
+			const { preview } = slot;
+			const start = rows.length;
+			const managed = isExecutionPreview(preview);
+			if (managed) {
+				slot.drawn = slot.choice ?? this.autoView(preview, index === this.previews.length - 1, slot.drawn);
+				preview.setView(slot.drawn);
 			}
-			live.add(preview.entryId);
-			const view =
-				this.entryViews.get(preview.entryId) ?? this.autoView(preview, index === this.previews.length - 1);
-			preview.setView(view);
-			this.drawnViews.set(preview.entryId, view);
 			const entryRows = preview.render(width);
-			const roles = preview.rowRoles();
+			const roles = managed ? preview.rowRoles() : undefined;
 			for (let at = 0; at < entryRows.length; at++) {
-				push(entryRows[at] ?? "", { id: preview.entryId, role: roles[at] ?? "body" });
+				const role = roles?.[at];
+				push(
+					entryRows[at] ?? "",
+					managed && role && role !== "body" ? { slot, id: preview.entryId, role } : undefined,
+				);
 			}
+			if (rows.length > start)
+				entries.push({ key: slot, start, end: rows.length, boxed: roles?.[0] === "bar" && roles.length > 1 });
 		});
-		for (const id of [...this.entryViews.keys()]) if (!live.has(id)) this.entryViews.delete(id);
-		for (const id of [...this.drawnViews.keys()]) if (!live.has(id)) this.drawnViews.delete(id);
 		if (summary) {
 			if (this.previews.length) push("");
 			for (const row of wrapTextWithAnsi(summary, width)) push(row);
 		}
-		this.executionRows = targets;
+		this.executionLayout = { targets, entries };
 		if (rows.length <= 1024 && rows.reduce((size, row) => size + row.length, 0) <= 128 * 1024) {
 			if (this.executionLayouts.size >= 2) {
 				const oldest = this.executionLayouts.keys().next().value;
 				if (oldest !== undefined) this.executionLayouts.delete(oldest);
 			}
-			this.executionLayouts.set(width, { rows, targets });
+			this.executionLayouts.set(width, { rows, targets, entries });
 		}
 		return rows;
 	}
 
-	/** The pane's own policy: the newest entry and anything that failed are open, the rest are folded. */
-	private autoView(preview: ExecutionPreview, newest: boolean): EntryView {
-		return preview.failed || newest || !preview.collapsible ? "expanded" : "collapsed";
+	/** A new receipt must not fold an open entry out from under a reader. */
+	private autoView(preview: ExecutionPreview, newest: boolean, drawn?: EntryView): EntryView {
+		return preview.failed || newest || !preview.collapsible || (this.readingExecution && drawn === "expanded")
+			? "expanded"
+			: "collapsed";
 	}
 
 	/** A click on an Execution row: a bar folds or unfolds its entry, the show-all row opens the whole output. */
 	toggleExecutionRow(row: number): boolean {
-		const target = this.executionRows[row];
-		if (!target || target.role === "body") return false;
-		const current = this.drawnViews.get(target.id) ?? "expanded";
-		this.entryViews.set(
-			target.id,
-			target.role === "more" ? "full" : current === "collapsed" ? "expanded" : "collapsed",
-		);
+		const target = this.executionLayout?.targets[row];
+		if (!target || !isExecutionPreview(target.slot.preview) || target.slot.preview.entryId !== target.id)
+			return false;
+		target.slot.choice =
+			target.role === "more" ? "full" : target.slot.drawn === "collapsed" ? "expanded" : "collapsed";
 		this.executionLayouts.clear();
 		this.ports.requestPresentationRender();
 		return true;
@@ -650,13 +642,14 @@ export class WorkbenchController {
 	private paneClick(column: number, row: number, graph: boolean): (() => void) | undefined {
 		if (!graph) {
 			const index = this.view.executionRowAt(column, row);
-			const pressed = index === undefined ? undefined : this.executionRows[index];
-			if (!pressed || pressed.role === "body") return undefined;
+			const pressed = index === undefined ? undefined : this.executionLayout?.targets[index];
+			if (!pressed) return undefined;
 			return () => {
 				const indexNow = this.view.executionRowAt(column, row);
 				if (indexNow === undefined) return;
-				const target = this.executionRows[indexNow];
-				if (target?.id === pressed.id && target.role === pressed.role) this.toggleExecutionRow(indexNow);
+				const target = this.executionLayout?.targets[indexNow];
+				if (target?.slot === pressed.slot && target.id === pressed.id && target.role === pressed.role)
+					this.toggleExecutionRow(indexNow);
 			};
 		}
 		const target = this.view.chatTargetAt(column, row);
@@ -680,6 +673,7 @@ export class WorkbenchController {
 		const action =
 			hit === "conversationHeader" ? this.view.headerAction(column) : this.view.paneTitleAction(column, row);
 		if (action === "latest") return () => this.view.conversation.latest();
+		if (action === "transcript") return this.ports.onOpenTranscript;
 		if (action === "switchChat") return this.ports.onSwitchChat;
 		const geom: Partial<Record<string, () => void>> = {
 			layout: () => this.view.toggleLayout(),
@@ -813,7 +807,7 @@ export class WorkbenchController {
 			} else if (action === "scroll") {
 				this.cancelPointerGesture();
 				this.view.viewportSelection.clear();
-				const delta = button === "wheelUp" ? -3 : 3;
+				const delta = wheelScrollDelta(button);
 				if (hit === "conversation") conversation.scroll(delta);
 				else {
 					const scrolled =

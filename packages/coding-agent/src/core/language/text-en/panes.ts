@@ -23,6 +23,7 @@ export const PANES = {
 	conversation: "Conversation",
 	/** Shown beside the conversation's name once the reader has scrolled away from the latest turn. */
 	reading: "Reading",
+	loadingHistory: "Loading history…",
 	execution: "Execution",
 	graphTitle: "Decision graph",
 	chats: "Chats",
@@ -109,6 +110,7 @@ export const PANES = {
 			"Workbench owns the mouse: wheel scrolls, drag copies on release, drag edges to resize, click titles to hide or maximize, right click pastes",
 		mouseTerminal: "Terminal owns the mouse: native selection and paste; no wheel scrolling",
 		copyNoConversation: "No conversation to copy yet",
+		copyChatChanged: "Chat changed. Reopen it and copy again.",
 		copySelectFirst: "Select conversation text first",
 		copyConversation: "Copied full conversation",
 		copySelection: "Copied selection",
