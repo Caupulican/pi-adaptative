@@ -546,6 +546,7 @@ function activityStatusRow(
 		return undefined;
 
 	const queue = queueChoices(slots, foregroundBusy);
+	let subjectMinimum = indicator || slots.turn || slots.overlay || slots.running.length ? TURN_TEXT_MIN_LABEL + 2 : 0;
 	// A finished turn can leave a held queue. Its failure or cancellation is still the leading fact.
 	if (
 		queue &&
@@ -557,14 +558,11 @@ function activityStatusRow(
 	) {
 		slots.overlay = slots.event;
 		slots.event = undefined;
+		subjectMinimum = Math.min(TURN_TEXT_MAX, visibleWidth(slots.overlay.label)) + 2;
+	} else if (queue?.cancellable && slots.overlay) {
+		// The cancel binding is part of the retry/compaction title.
+		subjectMinimum = visibleWidth(slots.overlay.label) + 2;
 	}
-	// The cancel binding is part of the retry/compaction title. Give it priority over queue details.
-	const subjectMinimum =
-		queue?.cancellable && slots.overlay
-			? visibleWidth(slots.overlay.label) + 2
-			: indicator || slots.turn || slots.overlay || slots.running.length
-				? TURN_TEXT_MIN_LABEL + 2
-				: 0;
 	const minimumWidth = queue ? queue.primary + (subjectMinimum ? subjectMinimum + SLOT_GAP_WIDTH : 0) : undefined;
 	const preferredWidth =
 		(indicator ? Math.min(INDICATOR_TEXT_MAX, visibleWidth(indicator)) : Math.max(subjectMinimum, TURN_TEXT_MAX)) +

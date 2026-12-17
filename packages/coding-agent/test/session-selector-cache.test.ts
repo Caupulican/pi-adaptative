@@ -5,6 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import { CURSOR_MARKER, getKeybindings, setKeybindings } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { canonicalPath } from "../src/core/orchestration-homes.ts";
 import type { SessionInfo } from "../src/kernel/node.ts";
 import { SessionSelectorComponent } from "../src/modes/interactive/components/session-selector.ts";
 import {
@@ -118,7 +119,9 @@ describe("SessionSelectorComponent cache isolation, revalidation, and load races
 		}
 		picker.handleInput("\x12");
 		expect(list.focused).toBe(false);
-		expect(draw(3).find((row) => row.includes(CURSOR_MARKER))).toContain(target.name);
+		const renameRows = draw(3).filter((row) => row.includes(CURSOR_MARKER));
+		expect(renameRows).toHaveLength(1);
+		expect(stripVTControlCharacters(renameRows[0]!)).toContain(target.name);
 		picker.handleInput("\x1b");
 		expect(list.focused).toBe(true);
 		const remove = vi.fn(async () => {});
@@ -171,12 +174,13 @@ describe("SessionSelectorComponent cache isolation, revalidation, and load races
 		expect(cancel).toHaveBeenCalledTimes(1);
 		complete([makeSession(join(agentDir, "late.jsonl"), "late", agentDir)]);
 		await flushMicrotasks();
+		const root = canonicalPath(agentDir);
 		const key = sessionCacheKey({
 			agentDir,
 			scope: "current",
-			cwdRoot: agentDir,
-			sessionDirRoot: agentDir,
-			allSessionDirRoot: agentDir,
+			cwdRoot: root,
+			sessionDirRoot: root,
+			allSessionDirRoot: root,
 			allScopeMode: "flat",
 		});
 		expect(getCachedSessionList(key)).toBeUndefined();
@@ -655,22 +659,16 @@ describe("SessionSelectorComponent cache isolation, revalidation, and load races
 		});
 		await deleting;
 
-		const currentKey = sessionCacheKey({
+		const sessionRoot = canonicalPath(sessionDir);
+		const roots = {
 			agentDir,
-			scope: "current",
-			cwdRoot: cwd,
-			sessionDirRoot: sessionDir,
-			allSessionDirRoot: sessionDir,
+			cwdRoot: canonicalPath(cwd),
+			sessionDirRoot: sessionRoot,
+			allSessionDirRoot: sessionRoot,
 			allScopeMode: "flat",
-		});
-		const allKey = sessionCacheKey({
-			agentDir,
-			scope: "all",
-			cwdRoot: cwd,
-			sessionDirRoot: sessionDir,
-			allSessionDirRoot: sessionDir,
-			allScopeMode: "flat",
-		});
+		} as const;
+		const currentKey = sessionCacheKey({ ...roots, scope: "current" });
+		const allKey = sessionCacheKey({ ...roots, scope: "all" });
 		expect(getCachedSessionList(currentKey)?.map((s) => s.path)).toEqual([s2.path, sNew.path]);
 		expect(getCachedSessionList(allKey)?.map((s) => s.path)).toEqual([s2.path, sNew.path]);
 

@@ -343,7 +343,11 @@ it("keeps cancel and failure labels while only offering actions that apply to th
 		kind: "runtime",
 		label: "Turn failed",
 	});
-	expect(row()).toContain("Turn failed");
+	const failed = row();
+	expect(failed).toContain("Turn failed");
+	expect(failed).toContain("Queued 1 · Alt+X edit");
+	expect(failed).not.toContain("send now");
+	expect(visibleWidth(failed)).toBeLessThanOrEqual(64);
 	session.getQueuedExtensionCommands = () => [];
 	controller.updatePendingMessagesDisplay();
 	expect(row()).not.toContain("Queued");

@@ -1020,7 +1020,8 @@ or a change to the underlying view. Follow again on reaching the tail or choosin
 Enforced by: packages/coding-agent/test/workbench-history-pager.test.ts; packages/coding-agent/test/session-history-page.test.ts; packages/coding-agent/test/transcript-pager.test.ts; packages/coding-agent/test/tui-transcript-retention.test.ts; packages/coding-agent/test/workbench-panes.test.ts
 
 **The active control must stay visible and act on the displayed target.** Size pickers from
-the available rows and keep the active choice with its search cursor when both fit. Suppress
+the available rows and keep the active choice with its search cursor when both fit. During
+rename, the cursor must be on the row showing the name being edited. Suppress
 hidden destructive confirmations. Page through selectable entries even when a resource group
 or a message takes several rows. Preserve the editor and active work before optional widgets.
 Use the active key bindings and copy from the selected chat. Discard a stale copy if its target changes.
@@ -1032,6 +1033,8 @@ that never ran, and a pending review attempt from a saved report. A background h
 still in progress. A success mark or inferred write diff requires a successful operation receipt.
 Show a question only if it reached the user and offer Send now only when the current queue
 can be delivered that way. Undelivered input belongs to its original session and chat.
+When a turn ends with input still queued, preserve the failure or cancellation label and
+the applicable queue action before showing cost details.
 Enforced by: packages/coding-agent/test/workbench-tool-preview.test.ts; packages/coding-agent/test/tool-failure-text.test.ts; packages/coding-agent/test/question-conversation.test.ts; packages/coding-agent/test/workbench-conversation.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/workbench-status.test.ts; packages/coding-agent/test/queued-message-send-now.test.ts
 
 **A call owns its identity until it settles.** Direct and nested worker calls reserve the same IDs
