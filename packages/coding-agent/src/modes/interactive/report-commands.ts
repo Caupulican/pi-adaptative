@@ -11,7 +11,7 @@
 import type { Component, Container, Keybinding, MarkdownTheme, TUI } from "@caupulican/pi-tui";
 import { Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { getDebugLogPath } from "../../config.ts";
-import type { AgentSession } from "../../core/agent-session.ts";
+import type { AgentSession, SessionStats } from "../../core/agent-session.ts";
 import {
 	backgroundCostBreakdown,
 	formatCompactTaskDuration,
@@ -80,6 +80,11 @@ function localeNumber(value: number): string {
 /** An amount of money, with the decimal separator of the interface language and the digits the line asks for. */
 function usd(value: number, fractionDigits: number): string {
 	return interfaceText().reports.formats.amount(value, fractionDigits);
+}
+
+export function formatCacheBreaks(counts: SessionStats["cacheBreaks"]): string | undefined {
+	if (!counts || counts.expected + counts.unexpected === 0) return undefined;
+	return interfaceText().sessions.info.cacheBreaks(localeNumber(counts.expected), localeNumber(counts.unexpected));
 }
 
 export function formatCostReport(costs: SessionCostSummary, usingSubscription = false): string {
@@ -185,9 +190,11 @@ export function handleUsageCommand(host: UsageReportHost): void {
 	info += `${theme.fg("dim", text.output)} ${localeNumber(stats.tokens.output)}\n`;
 	info += `${theme.fg("dim", text.cacheRead)} ${localeNumber(stats.tokens.cacheRead)}\n`;
 	info += `${theme.fg("dim", text.cacheWrite)} ${localeNumber(stats.tokens.cacheWrite)}\n`;
-	info += `${theme.fg("dim", text.total)} ${localeNumber(stats.tokens.total)}\n\n`;
+	info += `${theme.fg("dim", text.total)} ${localeNumber(stats.tokens.total)}\n`;
+	const cacheBreaks = formatCacheBreaks(stats.cacheBreaks);
+	if (cacheBreaks) info += `${cacheBreaks}\n`;
 
-	info += `${theme.bold(text.costTitle)}\n`;
+	info += `\n${theme.bold(text.costTitle)}\n`;
 	info += `${formatCostReport(costs, usingSubscription)}\n\n`;
 
 	const ledger = host.session.backgroundLanes.getTaskRuntimeSnapshot();

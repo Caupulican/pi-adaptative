@@ -94,16 +94,18 @@ export function latestAssistantMessage(messages: readonly AgentMessage[]): Assis
 }
 
 /** Project the latest non-empty assistant response without copying or reversing session history. */
-export function latestAssistantText(messages: readonly AgentMessage[]): string | undefined {
-	let message: AssistantMessage | undefined;
+export function latestAssistantText(
+	messages: readonly AgentMessage[],
+	visible?: (message: AssistantMessage) => boolean,
+): string | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const candidate = messages[index];
 		if (candidate?.role !== "assistant") continue;
 		if (candidate.stopReason === "aborted" && candidate.content.length === 0) continue;
-		message = candidate;
-		break;
+		if (visible && !visible(candidate)) continue;
+		const text = assistantResultText(candidate).trim();
+		// A conversation copy can pass over intermediate tool rounds. SDK callers still get the last response.
+		if (text || !visible) return text || undefined;
 	}
-	if (!message) return undefined;
-
-	return assistantResultText(message).trim() || undefined;
+	return undefined;
 }

@@ -341,6 +341,7 @@ export class SlashCommandController {
 	handleCopyCommand(): Promise<void> {
 		return sessionIoCommands.handleCopyCommand({
 			session: this.host.session,
+			sessionManager: this.host.sessionManager,
 			showError: (message) => this.host.showError(message),
 			showStatus: (message) => this.host.showStatus(message),
 			getSelectionText: () => {

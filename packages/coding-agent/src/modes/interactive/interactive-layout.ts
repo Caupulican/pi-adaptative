@@ -17,6 +17,7 @@ import type { GoalState } from "../../core/goals/goal-state.ts";
 import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { isProactiveDeclineText, isSavedProactiveDecline } from "../../core/message-phase.ts";
 import { FlowTrace } from "../../core/operator-projection/flow-trace.ts";
 import { effectiveAccountKey, splitProviderAccountKey } from "../../core/provider-admission/account-key.ts";
 import {
@@ -33,6 +34,7 @@ import {
 } from "../../core/provider-admission/usage-overview.ts";
 import { onPullRequestChange, peekPullRequestView, refreshPullRequestView } from "../../core/pull-request-view.ts";
 import { SessionWatchCount } from "../../core/routines/routine-watch-arming.ts";
+import type { SessionWorkState } from "../../core/session-work-state.ts";
 import type { AdvisorSettings, WorkbenchSettings } from "../../core/settings/settings-schema.ts";
 import type { TaskStepStatus } from "../../core/tasks/task-state.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
@@ -149,15 +151,21 @@ export function* conversationMessagesForCopy(
 		return;
 	}
 	const streaming = port.getStreamingMessage();
+	const manager = port.getSessionManager();
 	let sawStreaming = false;
-	for (const entry of port.getSessionManager().getBranch()) {
+	for (const entry of manager.getBranch()) {
 		if (entry.type !== "message" || !isConversationMessage(entry.message)) continue;
 		const message = entry.message;
 		if (message === streaming || (message.role === "assistant" && message.timestamp === streaming?.timestamp))
 			sawStreaming = true;
+		if (message.role === "assistant" && isSavedProactiveDecline(manager, message, entry.id)) continue;
 		yield expandMessageTextForDisplay(aliases, message);
 	}
-	if (streaming && !sawStreaming) yield expandMessageTextForDisplay(aliases, streaming);
+	if (streaming && !sawStreaming) {
+		if (isProactiveDeclineText(streaming, true) && port.getSession().getSessionWorkState().isProactiveAngleActive)
+			return;
+		yield expandMessageTextForDisplay(aliases, streaming);
+	}
 }
 
 function overridesStoredOAuth(registry: UsageOverviewRegistry, provider: string): boolean {
@@ -257,7 +265,7 @@ export function bindWorkbenchInput(
 export class InteractiveLayout {
 	private readonly port: InteractiveLayoutPort;
 	private readonly graphProjection: WorkbenchViewProjection<DecisionGraphModel>;
-	private statusProjection?: WorkbenchViewProjection<{ segments: OperatorPovSegment[]; foregroundBusy: boolean }>;
+	private statusProjection?: WorkbenchViewProjection<{ segments: OperatorPovSegment[]; state: SessionWorkState }>;
 	private rosterProjection?: WorkbenchViewProjection<WorkbenchChatRosterSnapshot | undefined>;
 	/** What actually happened in the session, recorded where it happens; the graph views draw from it. */
 	private readonly flowTrace = new FlowTrace();
@@ -547,7 +555,12 @@ export class InteractiveLayout {
 		const rate = this.generationRate;
 		const unsubscribeFlow = session.subscribe(
 			(event) => {
-				flow.observe(event);
+				const internalReply =
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					isProactiveDeclineText(event.message) &&
+					session.getSessionWorkState().isProactiveAngleActive;
+				if (!internalReply) flow.observe(event);
 				rate.observe(event);
 				this.cacheClock.observe(event);
 				if (event.type === "compaction_start" || event.type === "compaction_end")
@@ -897,8 +910,7 @@ export class InteractiveLayout {
 					{ ...operatorStatusSource, getSessionWorkState: () => state },
 					{ omitContext: true },
 				),
-				// Compaction can settle before the next sample. Its busy flag never enables empty submit.
-				foregroundBusy: state.phase !== "compacting" && state.foregroundBusy,
+				state,
 			};
 		});
 		this.statusProjection = statusProjection;
@@ -910,7 +922,7 @@ export class InteractiveLayout {
 				// Compatibility loaders (e.g. extension indicators) are another source for the same row.
 				return port.activityLane?.readStatusRow(
 					port.statusContainer.children.length ? (width) => port.statusContainer.render(width) : undefined,
-					statusProjection.read()?.foregroundBusy,
+					statusProjection.read()?.state,
 				);
 			},
 		);

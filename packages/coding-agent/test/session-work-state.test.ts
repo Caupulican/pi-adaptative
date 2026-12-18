@@ -10,11 +10,57 @@ import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import {
+	createProactiveAngleExecutionPolicyState,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
+} from "../src/core/proactivity/active-work-proactivity.ts";
 import { RuntimeGenerationAdmission, type RuntimeMutationHandoff } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { Agent, AgentBusyError } from "../src/kernel/agent.ts";
 import { SessionAppendCommittedError } from "../src/kernel/session/session-append-receipt.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+it("distinguishes an executing nudge from the worker wait before and after a failed wake", async () => {
+	const policy = createProactiveAngleExecutionPolicyState();
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	let retrying = false;
+	let compacting = false;
+	const work = new AgentSessionWorkState({
+		getForegroundActivity: () => ({ sessionId: session.getSessionId(), busy: policy.isActive() }),
+		backgroundLanes: () => ({ getLaneRecords: () => [{ laneId: "one", type: "worker", status: "running" }] }),
+		backgroundToolTasks: () => ({ getRunningTaskCount: () => 0 }),
+		hasPendingIdleContinuation: () => false,
+		getGoalStateSnapshot: () => undefined,
+		isProactiveAngleActive: policy.isActive,
+		isStreaming: policy.isActive,
+		isCompacting: () => compacting,
+		isRetrying: () => retrying,
+		foregroundRecovery: () => ({ isRunActive: policy.isActive() }),
+		semanticPlane: () => ({ health: { getHealth: () => ({ state: "idle" }) } }),
+		sessionManager: () => session,
+	} as never);
+	const waiting = { phase: "waiting_worker", busy: true, foregroundBusy: false, hasRunningWorker: true };
+	expect(work.getSessionWorkState()).toMatchObject(waiting);
+	const failure = new Error("interrupted");
+	await expect(
+		policy.wrap([{ customType: PROACTIVE_ANGLE_CUSTOM_TYPE }], async () => {
+			expect(work.getSessionWorkState()).toMatchObject({
+				phase: "proactive_nudge",
+				busy: true,
+				foregroundBusy: true,
+				hasRunningWorker: true,
+			});
+			retrying = true;
+			expect(work.getSessionWorkState()).toMatchObject({ phase: "retrying", isProactiveAngleActive: true });
+			compacting = true;
+			expect(work.getSessionWorkState()).toMatchObject({ phase: "compacting", isProactiveAngleActive: true });
+			retrying = false;
+			compacting = false;
+			throw failure;
+		}),
+	).rejects.toBe(failure);
+	expect(work.getSessionWorkState()).toMatchObject(waiting);
+});
 
 it("keeps one foreground lease across recovery and cleanup, then fences stale callbacks", async () => {
 	using home = mkdtempDisposableSync(join(tmpdir(), "pi-foreground-lease-"));
@@ -230,6 +276,7 @@ it("keeps a detached tool busy and queues notices until its result, even under a
 		backgroundToolTasks: () => ({ getRunningTaskCount }),
 		hasPendingIdleContinuation: () => false,
 		getGoalStateSnapshot: () => ({ status: goalStatus }),
+		isProactiveAngleActive: () => false,
 		isStreaming: () => false,
 		isCompacting: () => false,
 		isRetrying: () => false,

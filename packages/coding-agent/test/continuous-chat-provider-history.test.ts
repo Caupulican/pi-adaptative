@@ -24,6 +24,7 @@ import {
 	recordLiveWorkerHandoff,
 	recordLiveWorkerReport,
 } from "../src/core/delegation/worker-handoff-provenance.ts";
+import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import {
 	type ContinuousChatAppendInput,
 	normalizeContinuousChatAppend,
@@ -32,6 +33,7 @@ import {
 	CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE,
 	ContinuousChatIngestor,
 } from "../src/core/memory/continuous-chat-ingest.ts";
+import { readLiveProactiveWake } from "../src/core/memory/continuous-chat-live-entry.ts";
 import {
 	ContinuousChatMessageDependencies,
 	MAX_RETAINED_MESSAGES,
@@ -42,7 +44,10 @@ import {
 } from "../src/core/memory/continuous-chat-projection.ts";
 import type { ProviderHistoryContinuation } from "../src/core/memory/continuous-chat-provider-history.ts";
 import { IcmTurnCoordinator } from "../src/core/memory/continuous-chat-turn-coordinator.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { projectParentInputs } from "../src/core/parent-input-projection.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
+import { buildRequestSnapshotInput } from "../src/core/request-snapshot-fingerprints.ts";
 import type { SkillPromptSection } from "../src/core/skill-header-discovery.ts";
 import { DISCOVERED_SKILL_RECORD_KIND_PREFIX, discoveredSkillDigest } from "../src/core/skill-header-record.ts";
 import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
@@ -50,7 +55,9 @@ import { advanceMessageContentRevision, immutableHistoryMessage } from "../src/k
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
 import { estimateProviderRequestTokens } from "../src/kernel/provider-request-estimator.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
+import { PROACTIVE_ANGLE_CUSTOM_TYPE, parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
@@ -99,6 +106,7 @@ function fixture(certified = false) {
 		handoffValid: true,
 		handoffRead: undefined as ((message: AgentMessage) => boolean) | undefined,
 		terminalReceipt: undefined as ((message: AgentMessage) => readonly string[] | undefined) | undefined,
+		wake: undefined as ((opening: AgentMessage, manifest: AgentMessage) => string | undefined) | undefined,
 		beforeObserve: () => {},
 		budget: 48_000,
 		knowledge: "current fact",
@@ -136,6 +144,7 @@ function fixture(certified = false) {
 				? ["attempt"]
 				: undefined,
 		readLiveTerminalReceipt: (message) => controls.terminalReceipt?.(message),
+		readLiveProactiveWakeId: (opening, manifest) => controls.wake?.(opening, manifest),
 		allowsHistoryTokens: (_model, tokens) => tokens <= controls.budget,
 		onTurnFrameRebuilt: (reason, target) => controls.onTurnFrameRebuilt?.(reason, target),
 	});
@@ -237,6 +246,116 @@ function fixture(certified = false) {
 }
 
 describe("continuous chat at the native provider boundary", () => {
+	it.each(["read", "revoked", "settlement lost", "narrowed", "wrong manifest", "other input"] as const)(
+		"reuses the accepted prefix only for the live, append-only proactive turn (%s)",
+		async (variant) => {
+			const f = fixture(true);
+			const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+			f.config.planContext = projectParentInputs(f.config.planContext!, manager, () => 1);
+			await f.begin("Inspect the caller.");
+			await f.send();
+			const prefix = f.wires[0]!.messages;
+			manager.appendParentInput(
+				parentInputMessage(
+					{ deliveryId: "nudge", payloadDigest: "a".repeat(64), origin: captureWorkerReceiptOrigin(manager) },
+					{
+						customType: variant === "other input" ? "background-note" : PROACTIVE_ANGLE_CUSTOM_TYPE,
+						content: "Inspect the adjacent interface.",
+						display: false,
+					},
+				),
+			);
+			if (variant === "narrowed")
+				manager.appendMessage({ role: "user", content: "Not part of the batch.", timestamp: 4 });
+			const wake = manager.beginParentInputWake()!;
+			const deactivate = manager.activateParentInputWake(wake.wakeId);
+			const [opening, ...tail] = manager.buildSessionContext().messages;
+			const liveEntry = (message: AgentMessage) => {
+				const id = manager.getMessageEntryId(message);
+				return id && manager.isEntryOnDurableBranch(id) ? manager.getEntry(id) : undefined;
+			};
+			f.controls.wake = (first, manifest) =>
+				readLiveProactiveWake(first, manifest, manager.getSessionId(), liveEntry)?.wakeId;
+			if (variant === "wrong manifest") f.controls.wake = () => "b".repeat(64);
+			let requestId = "";
+			f.config.onProviderRequestSnapshot = (context) => {
+				requestId = context.requestId;
+				manager.appendRequestSnapshot(buildRequestSnapshotInput(context, manager));
+				manager.recordParentInputWakeRequest(requestId, context.context.messages);
+			};
+			const finish = () => {
+				const answer = f.source.messages.at(-1);
+				if (answer?.role !== "assistant") throw new Error("Missing nudge response");
+				const id = manager.appendMessage(answer);
+				manager.appendProviderRequestTerminal(requestId, "completed", id);
+				return id;
+			};
+			await f.begin(opening!);
+			f.source.messages.push(...tail);
+			if (variant === "read") {
+				await f.send([{ type: "toolCall", id: "inspect", name: "read", arguments: {} }]);
+				const answer = finish();
+				manager.appendForegroundToolStart(requestId, answer, "inspect", "read");
+				const result: AgentMessage = {
+					role: "toolResult",
+					toolName: "read",
+					toolCallId: "inspect",
+					isError: false,
+					content: [{ type: "text", text: "A sibling calls this interface." }],
+					timestamp: 5,
+				};
+				f.source.messages.push(result);
+				manager.appendForegroundToolTerminal(requestId, answer, "inspect", "read", "success", {
+					resultMessageEntryId: manager.appendMessage(result),
+				});
+			}
+			await f.send();
+			const terminalId = finish();
+			deactivate();
+			manager.settleParentInputWake(wake.wakeId);
+			const retained = variant === "read" || variant === "revoked" || variant === "settlement lost";
+			for (const { messages } of f.wires.slice(1)) {
+				const text = JSON.stringify(messages);
+				expect(text.split("Inspect the adjacent interface.")).toHaveLength(2);
+				expect(text.split(wake.wakeId)).toHaveLength(2);
+				expect(text).not.toContain("Not part of the batch.");
+				if (retained) expect(messages.slice(0, prefix.length)).toEqual(prefix);
+				else expect(text).not.toContain("Inspect the caller.");
+			}
+			if (!retained) return;
+			const delivered = f.wires.at(-1)!.messages;
+			f.config.onProviderRequestSnapshot = undefined;
+			if (variant === "revoked") manager.branch(wake.inputs[0]!.entryId);
+			if (variant === "settlement lost") {
+				const settledId = manager.getLeafId()!;
+				f.controls.continuation = {
+					settledWake: { wakeId: wake.wakeId, isCurrent: () => manager.isEntryOnDurableBranch(settledId) },
+				};
+			}
+			const result = createCustomMessage(
+				"background-worker-completion",
+				"Worker returned.",
+				true,
+				{},
+				new Date(6).toISOString(),
+			);
+			f.controls.handoff = result;
+			await f.begin(result);
+			await f.send();
+			const next = f.wires.at(-1)!.messages;
+			if (variant === "revoked") expect(JSON.stringify(next)).not.toContain("Inspect the caller.");
+			else expect(next.slice(0, delivered.length)).toEqual(delivered);
+			if (variant === "settlement lost") {
+				// The opening, manifest and answer survive, but their settlement no longer does.
+				manager.branch(terminalId);
+				f.controls.continuation = {};
+				await f.begin("Continue the review.");
+				await f.send();
+				expect(JSON.stringify(f.wires.at(-1)!.messages)).not.toContain("Inspect the caller.");
+			}
+		},
+	);
+
 	it("keeps an owner prefix beyond the former token and row ceilings when it fits the active budget", async () => {
 		const f = fixture(true);
 		f.controls.budget = 90_000;

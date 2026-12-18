@@ -7,6 +7,7 @@ import {
 	type PersistedParentInput,
 	parentInputMessage,
 } from "../kernel/session/parent-input-ledger.ts";
+import { obsoleteTurnReason } from "../kernel/session/parent-input-skip.ts";
 import { expectedSessionAppendDurability } from "../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
@@ -423,16 +424,12 @@ export class ParentInputDeliveryController {
 		return this.closed || (lease !== undefined && (lease.signal.aborted || !this.foreground.ownsSubmission(lease)));
 	}
 
-	/** Only an unbound scheduled singleton can be retired after its wake manifest has opened. */
-	private skipObsolete(manager: SessionManager, input: PersistedParentInput, opened: boolean): boolean {
+	/** The ledger refuses active or previously bound wakes, including a tool follow-up after recovery. */
+	private skipObsolete(manager: SessionManager, input: PersistedParentInput, refused = false): boolean {
 		const entry = manager.getEntry(input.entryId);
-		const scheduled = entry?.type === "custom_message" && entry.customType === ROUTINE_SESSION_PROMPT_TYPE;
-		if ((opened && !scheduled) || !this.deps.shouldSkipPendingTurnInput?.(input)) return false;
-		return manager.skipPendingParentInput(
-			input.metadata.deliveryId,
-			scheduled ? "obsolete_session_prompt" : "obsolete_angle",
-			{ allowUnopenedTurn: true },
-		);
+		const reason = entry?.type === "custom_message" && obsoleteTurnReason(entry.customType);
+		if (!reason || (!refused && !this.deps.shouldSkipPendingTurnInput?.(input))) return false;
+		return manager.skipPendingParentInput(input.metadata.deliveryId, reason, { allowUnopenedTurn: true });
 	}
 
 	private async drain(): Promise<void> {
@@ -450,7 +447,7 @@ export class ParentInputDeliveryController {
 			let skippedAny = false;
 			if (!manager.getParentInputWake() && this.deps.shouldSkipPendingTurnInput) {
 				for (const pendingTurn of manager.getPendingParentInputs("turn")) {
-					if (this.skipObsolete(manager, pendingTurn, false)) skippedAny = true;
+					if (this.skipObsolete(manager, pendingTurn)) skippedAny = true;
 				}
 			}
 			if (skippedAny) {
@@ -487,27 +484,27 @@ export class ParentInputDeliveryController {
 			const runBatch = async (): Promise<void> => {
 				if (!manager.getParentInputWake()?.completed) {
 					// Preparing history or waiting on policy can cross a window boundary or an owner edit.
-					if (inputs.length === 1 && this.skipObsolete(manager, inputs[0]!, true)) {
+					if (inputs.length === 1 && this.skipObsolete(manager, inputs[0]!)) {
 						retired = true;
 						syncSessionMessagesPreservingPrefix(agent, manager);
 						return;
 					}
 					// Only the run answering this batch binds its provider requests to the wake.
 					// Post-turn corrections hold the submission but answer a new prompt of their own.
-					const scheduled = inputs.length === 1 && opening.customType === ROUTINE_SESSION_PROMPT_TYPE;
-					const stale = new Error("Scheduled session prompt became obsolete before its first request binding.");
+					const guarded = inputs.length === 1 && obsoleteTurnReason(opening.customType) !== undefined;
+					const stale = new Error("Parent turn became obsolete before its first request binding.");
 					let refused = false;
 					const deactivate = manager.activateParentInputWake(
 						wake.wakeId,
-						scheduled
+						guarded
 							? () => {
-									if (this.deps.shouldSkipPendingTurnInput?.(inputs[0]!)) {
+									if (refused || this.deps.shouldSkipPendingTurnInput?.(inputs[0]!)) {
 										refused = true;
 										throw stale;
 									}
 								}
 							: undefined,
-						scheduled
+						guarded && opening.customType === ROUTINE_SESSION_PROMPT_TYPE
 							? (bind) => {
 									if (!this.deps.withScheduledPromptBinding)
 										throw new Error("Scheduled prompt binding guard is unavailable.");
@@ -537,12 +534,7 @@ export class ParentInputDeliveryController {
 					if (contention && !refused) throw contention;
 					if (refused) {
 						this.assertCurrent(manager, inputs[0]!, lease);
-						if (
-							!manager.skipPendingParentInput(inputs[0]!.metadata.deliveryId, "obsolete_session_prompt", {
-								allowUnopenedTurn: true,
-							})
-						)
-							throw stale;
+						if (!this.skipObsolete(manager, inputs[0]!, true)) throw stale;
 						retired = true;
 						syncSessionMessagesPreservingPrefix(agent, manager);
 						return;

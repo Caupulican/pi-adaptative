@@ -6,7 +6,9 @@ import type { EditorComponent, TUI } from "@caupulican/pi-tui";
 import { getAgentDir, getShareViewerUrl } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
+import { latestAssistantText } from "../../core/context/message-text.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { isSavedProactiveDecline } from "../../core/message-phase.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
@@ -41,7 +43,8 @@ export interface ShareCommandHost {
 }
 
 export interface CopyCommandHost {
-	readonly session: Pick<AgentSession, "getLastAssistantText">;
+	readonly session: Pick<AgentSession, "messages">;
+	readonly sessionManager: Pick<SessionManager, "getMessageEntryId" | "getProactiveAngleWakeEntryIds">;
 	showError(message: string): void;
 	showStatus(message: string): void;
 	/**
@@ -253,7 +256,9 @@ export async function handleShareCommand(host: ShareCommandHost): Promise<void> 
 export async function handleCopyCommand(host: CopyCommandHost): Promise<void> {
 	const words = interfaceText().sessions.io;
 	const selectionText = host.getSelectionText?.();
-	const text = selectionText ?? host.session.getLastAssistantText();
+	const text =
+		selectionText ??
+		latestAssistantText(host.session.messages, (message) => !isSavedProactiveDecline(host.sessionManager, message));
 	if (!text) {
 		host.showError(words.nothingToCopy);
 		return;

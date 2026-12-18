@@ -63,6 +63,7 @@ import { ProjectTrustStore } from "../../core/trust-manager.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
 import { SessionManager } from "../../kernel/node.ts";
+import { proactiveAngleWakeEntryIds } from "../../kernel/session/parent-input-ledger.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
@@ -362,8 +363,9 @@ export async function finishTreeNavigation(
 
 export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: string): void {
 	const words = interfaceText().sessions.tree;
-	const tree = host.sessionManager.getTree();
-	const realLeafId = host.sessionManager.getLeafId();
+	const manager = host.sessionManager;
+	const tree = manager.getTree();
+	const realLeafId = manager.getLeafId();
 	const initialFilterMode = host.settingsManager.getTreeFilterMode();
 
 	if (tree.length === 0) {
@@ -480,6 +482,15 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 			},
 			initialSelectedId,
 			initialFilterMode,
+			(id) => {
+				if (manager.isEntryOnDurableBranch(id)) return manager.getProactiveAngleWakeEntryIds().has(id);
+				// Only exact control replies on a sibling branch need its own ledger, once when the tree opens.
+				try {
+					return proactiveAngleWakeEntryIds(manager.getBranch(id), manager.getSessionId()).has(id);
+				} catch {
+					return false;
+				}
+			},
 		);
 		return { component: selector, focus: selector };
 	});

@@ -1,6 +1,5 @@
 /** Owns the immutable replay and cache observation projection of a worker's canonical transcript. */
 
-import type { Message } from "@caupulican/pi-ai";
 import { countHistoryWork, historyWorkFallback, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
 import {
 	createVersionedMessageHistory,
@@ -10,7 +9,6 @@ import {
 	messageContentRevision,
 	messageHistoryVersion,
 } from "../../kernel/message-revision.ts";
-import { convertMessage, convertToLlm } from "../../kernel/messages.ts";
 import type { SessionContext, SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { addIdleHolderRole, type CacheIdleHolder, compactionLineage } from "../context/cache-observation-recorder.ts";
@@ -58,7 +56,7 @@ export class WorkerTranscriptProviderHistory {
 	private providerHistory?: {
 		source: readonly AgentMessage[];
 		through: number;
-		messages: Message[];
+		messages: AgentMessage[];
 		version: MessageHistoryVersion | undefined;
 	};
 	private replaySourceExposed?: SessionManager;
@@ -81,7 +79,7 @@ export class WorkerTranscriptProviderHistory {
 		holder: CacheIdleHolder;
 	};
 
-	ownsReplay(history: readonly Message[] | undefined): boolean {
+	ownsReplay(history: readonly AgentMessage[] | undefined): boolean {
 		return history !== undefined && history === this.providerHistory?.messages;
 	}
 
@@ -89,17 +87,18 @@ export class WorkerTranscriptProviderHistory {
 		owner: object,
 		sessionManager: SessionManager,
 		source: readonly AgentMessage[],
+		reusable: boolean,
 	): AgentMessage[] {
 		// Canonical persisted rows stay private to the transcript owner. Observers may retain or edit
 		// their view without changing the next worker request or what its replay proof describes.
-		this.providerMessageViews ??= new WeakMap();
-		const views = this.providerMessageViews;
+		if (reusable) this.providerMessageViews ??= new WeakMap();
+		const views = reusable ? this.providerMessageViews : undefined;
 		countHistoryWork(owner, "copiedRows", source.length);
 		countHistoryWork(owner, "oldRowsRead", source.length);
 		return source.map((message) => {
-			const detached = views.get(message) ?? immutableHistoryMessage(message);
+			const detached = views?.get(message) ?? immutableHistoryMessage(message);
 			if (detached) {
-				views.set(message, detached);
+				views?.set(message, detached);
 				return detached;
 			}
 			this.replaySourceExposed = sessionManager;
@@ -203,7 +202,7 @@ export class WorkerTranscriptProviderHistory {
 		if (!persisted || this.replaySourceExposed === sessionManager) return context;
 		return {
 			...context,
-			messages: this.detachMessages(owner, sessionManager, context.messages),
+			messages: this.detachMessages(owner, sessionManager, context.messages, true),
 		};
 	}
 
@@ -230,22 +229,19 @@ export class WorkerTranscriptProviderHistory {
 		});
 	}
 
-	/** Replay the detached immutable provider projection, converting only new committed rows. */
-	replay(owner: object, sessionManager: SessionManager, persisted: boolean, overlap: boolean): Message[] {
+	/** Keep host records typed until request planning has reconciled them. Only the provider boundary renders wire rows. */
+	replay(owner: object, sessionManager: SessionManager, persisted: boolean, overlap: boolean): AgentMessage[] {
 		inheritHistoryWork(owner, sessionManager);
-		const cold = (reason: string): Message[] => {
+		const cold = (reason: string): AgentMessage[] => {
 			if (persisted) {
 				this.replaySourceExposed = sessionManager;
 				this.providerHistory = undefined;
 				this.providerMessageViews = undefined;
 			}
 			historyWorkFallback(owner, reason);
-			const context = sessionManager.buildSessionContext();
-			countHistoryWork(owner, "copiedRows", context.messages.length);
-			countHistoryWork(owner, "oldRowsRead", context.messages.length);
-			countHistoryWork(owner, "providerRowsConverted", context.messages.length);
-			const messages = convertToLlm(context.messages);
-			countHistoryWork(owner, "copiedRows", messages.length);
+			const messages = sessionManager.readSessionContext((context) =>
+				this.detachMessages(owner, sessionManager, context.messages, false),
+			);
 			inheritHistoryWork(owner, messages);
 			return messages;
 		};
@@ -257,7 +253,7 @@ export class WorkerTranscriptProviderHistory {
 				replay = {
 					source,
 					through: 0,
-					messages: createVersionedMessageHistory() as Message[],
+					messages: createVersionedMessageHistory(),
 					version: undefined,
 				};
 				this.providerHistory = replay;
@@ -265,15 +261,12 @@ export class WorkerTranscriptProviderHistory {
 			inheritHistoryWork(owner, replay.messages);
 			for (; replay.through < source.length; replay.through++) {
 				countHistoryWork(replay.messages, "oldRowsRead");
-				const converted = convertMessage(source[replay.through]!);
-				if (!converted) continue;
-				countHistoryWork(replay.messages, "providerRowsConverted");
-				const immutable = immutableHistoryMessage(converted);
+				const immutable = immutableHistoryMessage(source[replay.through]!);
 				if (immutable === undefined) {
 					// A cold payload reader or unusual value must remain on the authoritative replay path.
 					return cold("unsafe-worker-replay-message");
 				}
-				replay.messages.push(immutable as Message);
+				replay.messages.push(immutable);
 				countHistoryWork(replay.messages, "copiedRows");
 			}
 			replay.version = messageHistoryVersion(replay.messages);

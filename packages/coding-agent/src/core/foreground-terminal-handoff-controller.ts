@@ -19,6 +19,7 @@ import {
 	handoffReasonCode,
 	workerClaimSettlementLines,
 } from "./delegation/worker-claim.ts";
+import { MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES } from "./delegation/worker-conversation-store.ts";
 import {
 	deriveWorkerNextStepFromProjections,
 	type WorkerNextStep,
@@ -43,7 +44,7 @@ import { taskOutcomeId } from "./delegation/worker-outcome-codec.ts";
 import { workerTerminalOutputArtifact } from "./delegation/worker-terminal-output-artifact.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
-import { conversationTurnOrigin } from "./orchestration/attempt-agent-identity.ts";
+import { conversationTurnOrigin, nativeAgentIdForAttempt } from "./orchestration/attempt-agent-identity.ts";
 import { selectedTaskAttempt } from "./orchestration/attempt-ordering.ts";
 import type { ArtifactContract, WorkerResultContract } from "./orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
@@ -203,13 +204,30 @@ const MAX_DELIVERED_TERMINAL_IDENTITIES = 512;
 const ATTENTION_CLAIM_STATUSES: ReadonlySet<LaneTerminalStatus> = new Set(["blocked", "partial"]);
 const MAX_ATTENTION_CLAIM_SUMMARY_BYTES = 16 * 1024;
 
+interface TranscriptReviewTarget {
+	/** Native transcript owner of this exact attempt. A follow-up lane can have a different id. */
+	transcriptAgentId?: string;
+	/** Host state codes for this lane. The glossary lives in the root prompt. */
+	h?: readonly CommsStateCode[];
+}
+
+function transcriptReviewAgent(record: TranscriptReviewTarget): string | undefined {
+	return record.h?.includes("READ_ALL") ? record.transcriptAgentId : undefined;
+}
+
 /** The reading guidance for a woken parent: each lane's own Next line carries its step. */
-function workerHandoffGuidanceLine(records: readonly { nextStep?: WorkerNextStep }[], omitted: number): string {
+function workerHandoffGuidanceLine(
+	records: readonly (TranscriptReviewTarget & { nextStep?: WorkerNextStep })[],
+	omitted: number,
+): string {
 	const advice = records.some((record) => record.nextStep !== undefined)
 		? " Each Next line is advice; you decide."
 		: "";
 	const missing = omitted > 0 ? " Inspect the omitted terminal results before relying on them." : "";
-	return `Review the supplied outcomes and verify any claims before acting. Use delegate { action: "status", laneId } if more detail is needed.${missing}${advice} Continue or replan the parent task.`;
+	const review = records.some(transcriptReviewAgent)
+		? ` READ_ALL uses delegate transcript. In Code Mode use JSON.parse(String(await tools.delegate({action:"transcript",agentId,cursor,maxMessages:${MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES}}))). Follow nextCursor until absent. Save resumeCursor and resumeTag after full review. Resume only if the saved resumeTag matches the new cursorTag. Start at 0 if new, changed or uncertain. Any omittedMessages leave review incomplete.`
+		: "";
+	return `Review the supplied outcomes and verify any claims before acting. Use delegate { action: "status", laneId } if more detail is needed.${missing}${advice}${review} Continue or replan the parent task.`;
 }
 
 /** `Next: <plain step>; <how to act on the worker>. <reason>` -- one line per lane, chosen from the typed next action. */
@@ -219,7 +237,7 @@ function describeHandoffNextStep(nextStep: WorkerNextStep, hostVerdict: WorkerHo
 }
 
 export function buildForegroundWorkerTerminalHandoffContent(
-	records: readonly {
+	records: readonly (TranscriptReviewTarget & {
 		laneId: string;
 		status: LaneTerminalStatus;
 		reasonCode?: string;
@@ -235,8 +253,6 @@ export function buildForegroundWorkerTerminalHandoffContent(
 		outcome?: Outcome;
 		/** The typed next step for the worker; the root decides. */
 		nextStep?: WorkerNextStep;
-		/** Host state codes for this lane (see `workerHandoffStateCodes`); the glossary lives in the root prompt. */
-		h?: readonly CommsStateCode[];
 		/** The host's proof sheet for this worker, carried to whoever started it. */
 		proofSheet?: { text: string };
 		claim?: {
@@ -250,7 +266,7 @@ export function buildForegroundWorkerTerminalHandoffContent(
 			parentReviewRequired?: boolean;
 			verification?: { subjectTaskId: string; verdict: "accepted" | "rejected"; reasonCodes: readonly string[] };
 		};
-	}[],
+	})[],
 	options?: { wakeParent?: boolean; totalCount?: number },
 ): string {
 	const included = records.slice(0, 8);
@@ -271,6 +287,8 @@ export function buildForegroundWorkerTerminalHandoffContent(
 			} else {
 				lines.push(`  Worker: ${record.laneId}`);
 			}
+			const agentId = wakeParent && transcriptReviewAgent(record);
+			if (agentId) lines.push(`  Transcript agentId=${JSON.stringify(agentId)}`);
 			if (record.reasonDetail)
 				lines.push(
 					`  Diagnostic (untrusted):\n${wrapUntrustedText(record.reasonDetail, `worker-diagnostic:${record.laneId}`)}`,
@@ -656,7 +674,10 @@ export class ForegroundTerminalHandoffController {
 		// handoff content itself rather than in an owner-only details field.
 		const delivered = included.map((record) => {
 			const text = handoffProofTextByLane.get(record.laneId);
-			return text ? { ...record, proofSheet: { text } } : record;
+			const attempt = record.attemptId ? snapshot?.attempts[record.attemptId] : undefined;
+			const agentId = attempt?.taskId === record.laneId ? nativeAgentIdForAttempt(attempt) : undefined;
+			const transcriptAgentId = agentId && snapshot?.agents[agentId]?.agentId === agentId ? agentId : undefined;
+			return { ...record, transcriptAgentId, ...(text ? { proofSheet: { text } } : {}) };
 		});
 		const content = buildForegroundWorkerTerminalHandoffContent(delivered, {
 			wakeParent: wake.wakeParent,

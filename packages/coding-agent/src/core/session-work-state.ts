@@ -10,6 +10,7 @@
 export type CanonicalWorkPhase =
 	| "idle"
 	| "foreground_preparing"
+	| "proactive_nudge"
 	| "llm_streaming"
 	| "retrying"
 	| "system_one_evaluating"
@@ -27,6 +28,8 @@ export interface SessionWorkStateInput {
 	readonly isRetrying: boolean;
 	readonly hasSubmissionLease: boolean;
 	readonly isRunActive: boolean;
+	/** True while a proactive wake owns execution, never while its idle timer is armed. */
+	readonly isProactiveAngleActive?: boolean;
 	readonly isSystemOneEvaluating?: boolean;
 	readonly isSemanticEvaluating?: boolean;
 	readonly hasRunningWorker?: boolean;
@@ -43,6 +46,8 @@ export interface SessionWorkStateInput {
 
 export interface SessionWorkState {
 	readonly phase: CanonicalWorkPhase;
+	/** The wake still owns its reply under a higher-priority retry or compaction indicator. */
+	readonly isProactiveAngleActive?: boolean;
 	readonly busy: boolean;
 	readonly foregroundBusy: boolean;
 	readonly label: string;
@@ -63,6 +68,7 @@ export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWor
 	const foregroundActive = Boolean(
 		input.isCompacting ||
 			input.isRetrying ||
+			input.isProactiveAngleActive ||
 			input.isStreaming ||
 			input.isSystemOneEvaluating ||
 			input.isSemanticEvaluating ||
@@ -94,6 +100,9 @@ export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWor
 	} else if (input.isRetrying) {
 		phase = "retrying";
 		label = "Retrying";
+	} else if (input.isProactiveAngleActive) {
+		phase = "proactive_nudge";
+		label = "Nudging the agent";
 	} else if (input.isStreaming) {
 		phase = "llm_streaming";
 		label = "Streaming response";
@@ -108,7 +117,7 @@ export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWor
 		label = "Continuation armed";
 	} else if (input.hasRunningWorker) {
 		phase = "waiting_worker";
-		label = "Worker in flight";
+		label = "Waiting for subagents";
 	} else if (input.hasRunningTool) {
 		phase = "waiting_tool";
 		label = "Tool executing";
@@ -124,10 +133,15 @@ export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWor
 	const busy = phase !== "idle" && phase !== "waiting_user" && phase !== "blocked" && phase !== "done";
 
 	const foregroundBusy =
-		!input.isAwaitingUser && !input.isBlocked && !livenessFault && !input.isDone && foregroundActive;
+		!input.isAwaitingUser &&
+		!input.isBlocked &&
+		!livenessFault &&
+		(!input.isDone || input.isProactiveAngleActive === true) &&
+		foregroundActive;
 
 	return {
 		phase,
+		...(input.isProactiveAngleActive && { isProactiveAngleActive: true }),
 		busy,
 		foregroundBusy,
 		label,

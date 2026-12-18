@@ -132,6 +132,7 @@ export interface SessionAnalyticsDeps {
 	getToolDefinition(name: string): ToolDefinition | undefined;
 	/** Sidecar recovery telemetry log; read on demand so turn handling never writes session custom entries. */
 	getToolArgumentValidationStats(): ToolArgumentValidationStats;
+	getCacheBreaks?(sessionId: string): SessionStats["cacheBreaks"];
 	/** This session's real agent dir (may differ from the process-global default — see
 	 * `AgentSessionConfig.agentDir`); HTML export's path-alias table lives under it. */
 	getAgentDir(): string;
@@ -248,10 +249,18 @@ export class SessionAnalytics {
 
 		const toolArgumentValidation = this.deps.getToolArgumentValidationStats();
 		const compactionGates = this.getCompactionGateStats();
+		const sessionId = this.deps.getSessionManager().getSessionId();
+		let cacheBreaks: SessionStats["cacheBreaks"];
+		try {
+			cacheBreaks = this.deps.getCacheBreaks?.(sessionId);
+		} catch {
+			// A missing or busy diagnostics ledger cannot invalidate recorded usage.
+		}
 
 		return {
 			sessionFile: this.deps.getSessionManager().getSessionFile(),
-			sessionId: this.deps.getSessionManager().getSessionId(),
+			sessionId,
+			...(cacheBreaks && { cacheBreaks }),
 			userMessages,
 			assistantMessages,
 			toolCalls,

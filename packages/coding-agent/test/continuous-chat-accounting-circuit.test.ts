@@ -15,6 +15,7 @@ import { ContinuousChatRuntime } from "../src/core/memory/continuous-chat-runtim
 import { validateContinuousChatSummaryModel } from "../src/core/memory/continuous-chat-settings.ts";
 import { ContinuousChatSpendMeter } from "../src/core/memory/continuous-chat-spend.ts";
 import { ContinuousChatStore } from "../src/core/memory/continuous-chat-store.ts";
+import { ContinuousChatSummaryDemand } from "../src/core/memory/continuous-chat-summary-demand.ts";
 import type { TimerPort } from "../src/core/util/timer-port.ts";
 import { harnessLog } from "../src/kernel/harness-log.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
@@ -182,7 +183,7 @@ function setup(fs?: FaultableFs) {
 		},
 	});
 	const start = () => adapter.open(prefix, { level: 0, ordinal: 0 }).send({ task: "summarize" });
-	const settlePhysical = (index: number, usage: Usage, responseModel = model.id) => {
+	const settlePhysical = (index: number, usage: Usage, responseModel = model.id, errorMessage?: string) => {
 		const message: AssistantMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: "summary" }],
@@ -190,7 +191,8 @@ function setup(fs?: FaultableFs) {
 			provider: model.provider,
 			model: responseModel,
 			usage,
-			stopReason: "stop",
+			stopReason: errorMessage === undefined ? "stop" : "error",
+			...(errorMessage !== undefined ? { errorMessage } : {}),
 			timestamp: 1,
 		};
 		tickets[index]!.complete(message);
@@ -463,6 +465,126 @@ describe("continuous chat response accounting circuit", () => {
 		},
 	);
 
+	it("spends at most one old request in a wave and keeps new evidence ahead of the deferred backlog", async () => {
+		const h = setup();
+		const runtime = await openRuntime(h);
+		const events = vi.fn();
+		const built = new Set<number>();
+		runtime.subscribe((event) => {
+			if (event.type === "node" && event.level === 0) built.add(event.ordinal);
+			events(event);
+		});
+		const history = Array.from({ length: 12 }, (_, index) => ({
+			kind: "user" as const,
+			text: String(index).repeat(700),
+			sourceKey: `prior-${index}`,
+			date: "2026-11-19T15:37:50.000Z",
+		}));
+		const recent = history.map((entry) => ({ ...entry, sourceKey: `live-${entry.sourceKey}` }));
+		const wait = { timeout: 5_000 };
+		const idle = () => vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), wait);
+		let settled = 0;
+		const answer = async () => {
+			await vi.waitFor(() => expect(h.ticketCount()).toBe(settled + 1), wait);
+			events.mockClear();
+			h.settle(settled++, measured);
+		};
+		try {
+			await runtime.appendMany(history, "history");
+			(await runtime.reserveTurnBoundary()).release();
+			await runtime.appendMany(recent);
+			runtime.start();
+			for (let i = 0; i < 8; i++) await answer();
+			await idle();
+			expect(h.retained).toHaveLength(8);
+			// Claims use endpoint order. Concurrent reads need not reach physical admission in that order.
+			expect(history.filter((_, id) => built.has(id))).toHaveLength(1);
+			expect(recent.filter((_, id) => built.has(history.length + id))).toHaveLength(7);
+			const pending = recent.findIndex((_, id) => !built.has(history.length + id));
+			const id = history.length + pending;
+			expect(await runtime.store.readNode({ level: 0, ordinal: id })).toBeUndefined();
+			expect(await runtime.navigationSource().readMessageById(id)).toMatchObject({ text: recent[pending]!.text });
+
+			events.mockClear();
+			await runtime.appendMany(recent);
+			await runtime.appendMany([{ ...history[0]!, sourceKey: "new-import" }], "history");
+			await runtime.append({ ...recent[0]!, sourceKey: "chunk", text: "short" });
+			await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "node", level: 0, ordinal: 25 }), wait);
+			await idle();
+			expect(h.ticketCount()).toBe(8);
+			(await runtime.reserveTurnBoundary()).release();
+			await answer();
+			await idle();
+			expect(h.ticketCount()).toBe(9);
+			expect(history.filter((_, id) => built.has(id))).toHaveLength(2);
+		} finally {
+			const stopped = runtime.stop();
+			while (settled < h.ticketCount()) h.settle(settled++, measured);
+			await stopped;
+		}
+	});
+
+	it("never banks replay demand or lets stale or pre-wire reservations consume a later turn", async () => {
+		const h = setup();
+		const demand = new ContinuousChatSummaryDemand();
+		const target = { level: 0, ordinal: 0 };
+		const admission = () => demand.admission(target, () => false);
+		expect(demand.scope()).toBe("local");
+		demand.observe();
+		const prior = admission();
+		h.pauseNext();
+		const pending = h.adapter.open(prefix, target, undefined, prior).send({ task: "old" });
+		demand.beginTurn(1);
+		h.releasePaused();
+		await expect(pending).rejects.toBeInstanceOf(ContinuousChatAccountingHold);
+		expect(h.ticketCount()).toBe(0);
+		expect(prior.reserve()).toBeUndefined();
+		const obsolete = admission();
+		demand.invalidateProjection();
+		expect(obsolete.reserve()).toBeUndefined();
+		const release = admission().reserve()!;
+		expect(demand.scope()).toBe("local");
+		release();
+		release();
+		expect(admission().reserve()).toBeDefined();
+		demand.observe();
+		demand.invalidateProjection();
+		demand.beginTurn(1);
+		expect(admission().reserve()).toBeUndefined();
+		demand.retry();
+		expect(admission().reserve()).toBeDefined();
+	});
+
+	it("publishes the shortest clipped answer when the last request cannot fund another correction", async () => {
+		const demand = new ContinuousChatSummaryDemand();
+		demand.observe();
+		const admission = demand.admission({ level: 0, ordinal: 0 }, () => false);
+		const send = vi.fn(async () => "explanation ".repeat(100));
+		const coordinator = new ContinuousChatCompactionCoordinator(
+			{ open: () => ({ send }) },
+			{ readNode: async () => undefined, appendNode: async () => true },
+		);
+		const text = "A".repeat(700);
+		const result = await coordinator.run({
+			prefix,
+			admission,
+			target: {
+				kind: "leaf",
+				record: {
+					id: 0,
+					kind: "user",
+					schemaVersion: 1,
+					text,
+					textBytes: text.length,
+					sourceKey: "original",
+					date: "2026-11-19T15:37:50.000Z",
+				},
+			},
+		});
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ status: "published", replies: 1, node: { text: expect.stringMatching(/…$/u) } });
+	});
+
 	it("rechecks queued work on completion without warning or advancing the live request's alarm", async () => {
 		const h = setup();
 		const warn = vi.fn();
@@ -541,6 +663,28 @@ describe("continuous chat response accounting circuit", () => {
 		expect(h.ticketCount()).toBe(0);
 		expect(h.unresolved).toEqual([]);
 		expect(h.retained).toEqual([]);
+	});
+
+	it("logs only the provider failure category when an errored summary lacks measured usage", async () => {
+		const h = setup();
+		const log = vi.spyOn(harnessLog, "warn").mockImplementation(() => {});
+		onTestFinished(() => log.mockRestore());
+		const run = h.start();
+		h.settlePhysical(0, missing, model.id, "HTTP 429: private provider detail");
+		h.endLogical(0);
+		await expect(run).rejects.toThrow("without reporting measured usage");
+		expect(h.unresolved).toHaveLength(1);
+		expect(h.retained).toEqual([]);
+		expect(h.cancelled).toEqual([]);
+		expect(h.ticketCount()).toBe(1);
+		expect(log).toHaveBeenCalledExactlyOnceWith("cost", "history summary usage is unknown", {
+			requestId: h.unresolved[0],
+			node: "node-0-0",
+			terminal: "error",
+			failure: "rate_limit",
+			closing: false,
+			cancelled: false,
+		});
 	});
 
 	it("holds a backlog, admits one half-open request, and only releases it after measured retention", async () => {

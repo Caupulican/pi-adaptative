@@ -10,6 +10,7 @@
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { getUserMessageText } from "../../kernel/messages.ts";
+import { isInternalParentPrompt } from "../../kernel/session/parent-input-custom-types.ts";
 
 export const TUI_HISTORY_RELOAD_MAX_LINES = 1000;
 export const TUI_HISTORY_RELOAD_WRAP_WIDTH = 100;
@@ -43,7 +44,7 @@ export function getTuiHistoryMessageText(message: AgentMessage): string {
 		case "toolResult":
 			return getContentText(message.content);
 		case "custom":
-			return getContentText(message.content);
+			return isInternalParentPrompt(message) ? "" : getContentText(message.content);
 		case "compactionSummary":
 		case "branchSummary":
 			return message.summary;

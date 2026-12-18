@@ -407,14 +407,17 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 
 			// I3 (<chat> view projection + root zoom & date navigation):
 			// - Root calls zoom(0, 2) (tree children 0 and 1, <=512 B echo), zoom(2, 1, 0) (raw source of clipped record 2;
-			//   30,000 B fits on 1 root page of 32,768 B; its echo is message 9, a code-built leaf near the node target, so worker-c
-			//   merges 8+1 and 9+1 and meets one transient 503 on the way), and date(3) (timestamp of Pi's reply).
-			let merge89RetriedOnWorkerC = false;
-			const merge89RequestMark = world.provider.reached.length;
+			//   30,000 B fits on 1 root page of 32,768 B), and date(3). The zoom and date calls and results merge
+			//   locally. The mixed 0+8 parent still needs a provider and meets one transient 503.
+			const mergeRequestMark = world.provider.reached.length;
+			const checkMixedMerge = (request: ScriptedRequest) => {
+				expect(JSON.stringify(request.context.messages)).toContain("Compaction: merge lines 0+4 and 4+4");
+			};
 			world.provider.enqueue(
 				"worker-c",
 				{
-					name: "icm-merge-8-9-transient-503",
+					name: "icm-merge-0-8-transient-503",
+					check: checkMixedMerge,
 					reply: {
 						stopReason: "error",
 						errorMessage: "HTTP 503 Service Unavailable: upstream overloaded",
@@ -422,26 +425,8 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 					},
 				},
 				{
-					name: "icm-merge-8-9-accepted",
-					check: (request) => {
-						if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 8+1 and 9+1")) {
-							throw new Error("worker-c did not receive the merge task for the raw zoom call and its echo");
-						}
-						merge89RetriedOnWorkerC = true;
-					},
-					onTerminal: (_request, reply) => {
-						icmSummaryReplies.push(reply);
-					},
-					reply: {
-						content: [{ type: "text", text: "tool: zoom(2, 1) page 0; echo: zoom(2, 1) raw clipped source." }],
-					},
-				},
-				{
 					name: "icm-merge-0-8",
-					check: (request) => {
-						if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 0+4 and 4+4"))
-							throw new Error("worker-c did not receive the expanded root zoom frontier for messages 0 to 7");
-					},
+					check: checkMixedMerge,
 					onTerminal: (_request, reply) => {
 						icmSummaryReplies.push(reply);
 					},
@@ -570,14 +555,25 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 			await icmEndForegroundQuiet(world);
 			await advanceIcmTransportBackoff(
 				world,
-				"ICM merge 8+9",
+				"ICM mixed merge 0+8",
 				2000,
-				merge89RequestMark,
-				["worker-c:icm-merge-8-9-transient-503"],
-				"worker-c:icm-merge-8-9-accepted",
+				mergeRequestMark,
+				["worker-c:icm-merge-0-8-transient-503"],
+				"worker-c:icm-merge-0-8",
 			);
 			await icmWaitForChatIdle(world, icmAgentDir, 13);
-			expect(world.provider.reached.slice(merge89RequestMark)).toContain("worker-c:icm-merge-0-8");
+			expect(world.provider.reached.slice(mergeRequestMark).filter((step) => step.startsWith("worker-c:"))).toEqual([
+				"worker-c:icm-merge-0-8-transient-503",
+				"worker-c:icm-merge-0-8",
+			]);
+			const navigationNodes = icmReadContinuousNodes(world, icmStore);
+			for (const level of [1, 2]) {
+				expect(
+					navigationNodes.find((node) => node.level === level && node.ordinal === 8 / 2 ** level),
+				).toMatchObject({
+					toolOnly: true,
+				});
+			}
 
 			const icmRecords = icmReadContinuousRecords(world, icmStore);
 			const snapshots = icmRoot.sessionManager.getEntries().filter((entry) => entry.type === "request_snapshot");
@@ -614,7 +610,6 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 					zoomRawHasMarkers:
 						icmNavOutputs.raw2?.includes("HEAD-MARKER-") && icmNavOutputs.raw2?.includes("-TAIL-MARKER"),
 					date3MatchesRecord: icmNavOutputs.date3 === icmRecords[3]!.date,
-					merge89RetriedOnWorkerC,
 				},
 				`Pi-adaptative-memory persists daily JSONL + index, clips tool output at 30k chars, splits assistant output at 30k chars, retries transient compaction errors without blacklisting the model, and serves zoom/date; raw zoom evidence: ${JSON.stringify({ length: icmNavOutputs.raw2?.length, head: icmNavOutputs.raw2?.slice(0, 1_024), recordHead: icmRecords[9]?.text.slice(0, 1_024) })}`,
 			).toEqual({
@@ -631,7 +626,6 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 				zoomRawHasClipBanner: true,
 				zoomRawHasMarkers: true,
 				date3MatchesRecord: true,
-				merge89RetriedOnWorkerC: true,
 			});
 			// Hold only after the real owner has recorded the accepted snapshot, before its physical provider handoff.
 			const dispatchFact = seed("K-DISPATCH", { text: "K-DISPATCH-PRIVATE" });
@@ -781,7 +775,7 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 
 /** The scripted outage every failed attempt of the R10s leaf meets. */
 const R10S_UNAVAILABLE = "HTTP 503 Service Unavailable: upstream overloaded";
-/** How the adapter fails the leaf once all three of an attempt's requests met the outage. */
+/** The terminal error when the available transport attempts all met the outage. */
 const R10S_STOPPED = `Continuous-chat compaction stopped (error): ${R10S_UNAVAILABLE}`;
 
 /** Observe the real request boundary, prove no early retry, then release exactly one transport alarm. */
@@ -792,7 +786,6 @@ async function advanceIcmTransportBackoff(
 	requestMark: number,
 	expectedSteps: readonly string[],
 	nextStep: string,
-	priorHandles: readonly number[] = [],
 ): Promise<void> {
 	const steps = () => world.provider.reached.slice(requestMark).filter((step) => step.startsWith("worker-c:"));
 	// Retry sleeps keep the process alive; the same-key accounting poll does not. Wait for a newly armed
@@ -806,7 +799,7 @@ async function advanceIcmTransportBackoff(
 				while (
 					!world.timers
 						.armedSnapshot("continuous-chat")
-						.some((entry) => entry.keepAlive && entry.delayMs === delayMs && !priorHandles.includes(entry.handle))
+						.some((entry) => entry.keepAlive && entry.delayMs === delayMs)
 				)
 					await world.timers.nextArmed("continuous-chat", stopWaiting.signal);
 			})(),
@@ -817,7 +810,7 @@ async function advanceIcmTransportBackoff(
 	expect(steps(), `${label}: only the requests before this backoff have run`).toEqual(expectedSteps);
 	const transport = world.timers
 		.armedSnapshot("continuous-chat")
-		.find((entry) => entry.keepAlive && entry.delayMs === delayMs && !priorHandles.includes(entry.handle));
+		.find((entry) => entry.keepAlive && entry.delayMs === delayMs);
 	expect(transport?.remainingMs, `${label}: the new transport delay has its full interval remaining`).toBe(delayMs);
 	// Same-key accounting polls may share this timer owner with transport retry backoffs. They are allowed to fire,
 	// but must not dispatch a provider request before the transport's own boundary.
@@ -1127,8 +1120,8 @@ async function verifyRetainedProviderPrefix(world: HarnessWorld, agentDir: strin
 
 /**
  * R10s: after transport recovery is exhausted, a failed leaf is retried by later arrivals, never by an alarm and never by making
- * a root turn wait, on a fresh chat whose only model-generated leaf is message 1. Each scheduler attempt permits three worker-c
- * requests with 2s/4s transport backoffs. The control: after exhaustion, no later arrival means the leaf stays blocked and arms nothing.
+ * a root turn wait, on a fresh chat whose only model-generated leaf is message 1. Its initial turn permits three worker-c
+ * requests with 2s/4s transport backoffs. Later turns permit only one old request, including any transport retries.
  * A failed leaf is eligible again only after several arrivals (messages and turn starts), and twice as many after each further
  * failure, so one follow-up turn does not retry it. Once enough turns have passed, the retry runs in the background after the
  * foreground quiet window while the root turns proceed on the pending reference; it fails again and stays blocked for longer.
@@ -1276,12 +1269,7 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 	};
 	const retryHeld = createBarrier();
 	const turnMark = world.provider.reached.length;
-	world.provider.enqueue(
-		"worker-c",
-		{ ...unavailable("arrival-a"), gate: retryHeld.promise },
-		unavailable("arrival-b"),
-		unavailable("arrival-c"),
-	);
+	world.provider.enqueue("worker-c", { ...unavailable("arrival-a"), gate: retryHeld.promise });
 	let turnsToFirstRetry = 0;
 	const waits: string[] = [];
 	const unsubscribe = root.session.subscribe((event) => {
@@ -1337,25 +1325,7 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 			warnings: [failedLine],
 		});
 		const generationBeforeFailure = generation();
-		const priorHandles = world.timers.armedSnapshot("continuous-chat").map((entry) => entry.handle);
 		retryHeld.release();
-		await advanceIcmTransportBackoff(
-			world,
-			"R10s arrival first retry",
-			2000,
-			turnMark,
-			["worker-c:r10s-arrival-a"],
-			"worker-c:r10s-arrival-b",
-			priorHandles,
-		);
-		await advanceIcmTransportBackoff(
-			world,
-			"R10s arrival second retry",
-			4000,
-			turnMark,
-			["worker-c:r10s-arrival-a", "worker-c:r10s-arrival-b"],
-			"worker-c:r10s-arrival-c",
-		);
 		await withDeadline(
 			trace,
 			"R10s retry failed",
@@ -1375,10 +1345,10 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 				dueForRetry: dueForRetry(),
 				generationUnchanged: generation() === generationBeforeFailure,
 			},
-			"the retried leaf fails again, stays blocked until enough later arrivals, and arms no alarm",
+			"an older leaf spends one request, stays blocked until enough later arrivals, and arms no retry alarm",
 		).toEqual({
 			armed: [],
-			steps: [`worker-c:${label}-arrival-a`, `worker-c:${label}-arrival-b`, `worker-c:${label}-arrival-c`],
+			steps: [`worker-c:${label}-arrival-a`],
 			warnings: [failedLine, failedLine],
 			row: expect.objectContaining({ status: "blocked", attempts: 2, reason: R10S_STOPPED, last_action: "fail" }),
 			dueForRetry: false,

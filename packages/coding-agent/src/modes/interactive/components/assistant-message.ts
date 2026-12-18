@@ -14,7 +14,7 @@ import {
 	VisibilityContainer,
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { isAssistantDisplayText } from "../../../core/message-phase.ts";
+import { isAssistantDisplayText, isProactiveDeclineText } from "../../../core/message-phase.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../../kernel/index.ts";
 import { isModelFacingText } from "../../../presentation/plain-text.ts";
@@ -26,6 +26,7 @@ import type { ReplyByline } from "./reply-byline.ts";
 
 export interface AssistantMessageComponentOptions {
 	isStreaming?: boolean;
+	proactiveNudge?: boolean;
 	showCommentary?: boolean;
 	transformMarkdown?: MarkdownTransformFn;
 	/** Who wrote this reply, shown as one row above it (see reply-byline.ts). */
@@ -73,6 +74,7 @@ function ownerErrorText(raw: string): string {
 export class AssistantMessageComponent extends Container {
 	private contentRevision = 0;
 	private readonly showCommentary: boolean;
+	readonly proactiveNudge: boolean;
 	override get renderRevision(): number {
 		return this.contentRevision;
 	}
@@ -103,6 +105,7 @@ export class AssistantMessageComponent extends Container {
 		this.hideThinkingBlock = hideThinkingBlock;
 		this.markdownTheme = markdownTheme;
 		this.isStreaming = options?.isStreaming ?? false;
+		this.proactiveNudge = options?.proactiveNudge ?? false;
 		this.showCommentary = options?.showCommentary ?? false;
 		this.transformMarkdown = options?.transformMarkdown;
 		this.byline = options?.byline;
@@ -208,7 +211,8 @@ export class AssistantMessageComponent extends Container {
 		return content.type === "thinking" && Boolean(content.thinking.trim());
 	}
 
-	private projectContent(message: AssistantMessage): AssistantVisualProjection {
+	private projectContent(message: AssistantMessage): AssistantVisualProjection | undefined {
+		if (this.proactiveNudge && isProactiveDeclineText(message, this.isStreaming)) return undefined;
 		const readable = message.content.map((content) => this.isReadable(content));
 		const readableAfter = new Array<boolean>(readable.length + 1).fill(false);
 		for (let index = readable.length - 1; index >= 0; index--) {
@@ -290,10 +294,14 @@ export class AssistantMessageComponent extends Container {
 		return undefined;
 	}
 
-	private mountProjection(projection: AssistantVisualProjection): void {
+	private mountProjection(projection: AssistantVisualProjection | undefined): void {
 		this.contentContainer.clear();
 		this.markdownSlots = [];
 		this.thinkingContainers = [];
+		if (!projection) {
+			this.leadingSpacer = undefined;
+			return;
+		}
 		this.leadingSpacer = new VisibilityContainer();
 		this.leadingSpacer.addChild(new Spacer(1));
 		this.contentContainer.addChild(this.leadingSpacer);
@@ -351,13 +359,13 @@ export class AssistantMessageComponent extends Container {
 	updateContent(message: AssistantMessage): void {
 		this.lastMessage = message;
 		const projection = this.projectContent(message);
-		const topologyChanged = projection.shape !== this.visualShape;
-		const textChanged = topologyChanged ? true : this.reconcileProjection(projection);
+		const topologyChanged = projection?.shape !== this.visualShape;
+		const textChanged = !topologyChanged && projection && this.reconcileProjection(projection);
 		if (topologyChanged) this.mountProjection(projection);
 
-		this.visualShape = projection.shape;
-		this.hasToolCalls = projection.hasToolCalls;
-		this.visibleNonThinkingOutput = projection.visibleNonThinkingOutput;
+		this.visualShape = projection?.shape;
+		this.hasToolCalls = projection?.hasToolCalls ?? false;
+		this.visibleNonThinkingOutput = projection?.visibleNonThinkingOutput ?? false;
 		if (topologyChanged) this.syncLeadingSpacer();
 		if (topologyChanged || textChanged) this.contentRevision++;
 	}

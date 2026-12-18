@@ -396,6 +396,8 @@ export interface PrepareNextTurnContext extends ShouldStopAfterTurnContext {}
 export interface AgentContextPlanRequest {
 	/** Opening of this request, including an internal follow-up whose instructions apply to this request only. */
 	requestOpening?: AgentMessage;
+	/** A detached tail eligible for history proof. The host must still verify its exact source and wire rows. */
+	readonly activeParentWakeId?: string;
 	/** Effective model captured with this request's authentication before planning. */
 	model?: Model<Api>;
 	providerAccountKey?: string;

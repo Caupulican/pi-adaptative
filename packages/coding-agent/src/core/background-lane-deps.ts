@@ -47,7 +47,7 @@ export interface BackgroundLaneControllerDeps
 			| "subscribeForegroundActivity"
 			| "aggregateUsageWindow"
 			| "hasPendingOwnerInput"
-			| "isToolReadOnly"
+			| "getForegroundToolSurface"
 			| "isToolBuiltin"
 		> {
 	/**

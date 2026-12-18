@@ -10,13 +10,15 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, it } from "vitest";
+import { basename, dirname, join, relative } from "node:path";
+import { expect, it, vi } from "vitest";
+import { ENV_AGENT_DIR } from "../src/config.ts";
 import {
 	pruneExpiredAgentWork,
 	pruneInactiveRuntimeGenerations,
 	scheduleTransformCacheRetention,
 } from "../src/core/agent-disk-retention.ts";
+import { createWorkerRunEnvironment } from "../src/core/autonomy/worker-run-environment.ts";
 import { constructSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import { CONTINUOUS_CHAT_SCHEMA_VERSION } from "../src/core/memory/continuous-chat-contracts.ts";
 import { pruneOrphanedChatImagesLocked } from "../src/core/memory/continuous-chat-image-retention.ts";
@@ -44,6 +46,44 @@ import {
 	hasActiveWorkRunLease,
 	isPortablePathSegment,
 } from "../src/utils/work-directory.ts";
+
+it("fits Chromium's Linux socket path under isolated worker scratch and sweeps old process runs", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-worker-scratch-"));
+	try {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		const old = acquireWorkRun({ agentDir: root, category: "scratch", tenant: "process", runId: "run-legacy" });
+		old.release();
+		const expired = new Date(Date.now() - 60_000);
+		utimesSync(old.path, expired, expired);
+
+		const first = createWorkerRunEnvironment("first");
+		const second = createWorkerRunEnvironment("second");
+		const run = dirname(first.scratchDirectory);
+		expect(existsSync(old.path)).toBe(false);
+		expect(hasActiveWorkRunLease(run)).toBe(true);
+		expect(basename(run)).toHaveLength(13);
+		expect(isPortablePathSegment(basename(run))).toBe(true);
+		expect(dirname(second.scratchDirectory)).toBe(run);
+		expect(second.scratchDirectory).not.toBe(first.scratchDirectory);
+		expect(first.commandEnvironment({}).TMPDIR).toBe(first.scratchDirectory);
+		// Model a 22-byte agent root and a 24-byte browser directory independently of the CI temp root.
+		const socket = join(
+			"/home/worker/.pi/agent",
+			relative(root, first.scratchDirectory),
+			"chromium-profile-0123456",
+			"SingletonSocket",
+		);
+		expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(107);
+		first.dispose();
+		expect(existsSync(first.scratchDirectory)).toBe(false);
+		expect(existsSync(second.scratchDirectory)).toBe(true);
+		second.dispose();
+		expect(existsSync(second.scratchDirectory)).toBe(false);
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 it("reacquires a released process lease even if the work directory still exists", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-reacquire-"));

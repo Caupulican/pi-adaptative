@@ -62,7 +62,7 @@ export const COMMS_STATE_GLOSSARY = {
 	BUDGET: ["ended", "a limit ended it, replan"],
 	FAILED: ["ended", "the run failed, read reasonDetail, not a harness defect"],
 	READ_REPORT: ["review", "receipts cover every required id, read a transcript range only for a doubted claim"],
-	READ_ALL: ["review", "not accepted or review pending, read every page (nextCursor)"],
+	READ_ALL: ["review", "read every page (nextCursor), reuse only a verified unchanged prefix"],
 	PLAN_STARTED: ["plan", "plan recorded. Report the running, waiting, held and done counts in its receipt"],
 	PLAN_UPDATE: ["plan", "a plan wake, read the lines that follow"],
 	JOIN_DONE: ["plan", "a join combined its steps, read its one result"],

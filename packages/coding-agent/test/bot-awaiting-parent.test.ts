@@ -491,6 +491,7 @@ describe("bot awaiting_parent resolution and create contract", () => {
 			coordinator.dispose();
 
 			const wakes: boolean[] = [];
+			const handoffs: string[] = [];
 			let leaseSeq = 0;
 			const handoffCheck = new ForegroundTerminalHandoffController({
 				foreground: {
@@ -499,10 +500,12 @@ describe("bot awaiting_parent resolution and create contract", () => {
 				} as never,
 				isDisposed: () => false,
 				getGoalStateSnapshot: () => undefined,
-				startCustomMessageTurn: vi.fn(async () => {
+				getTaskRuntimeSnapshot: () => reopened.getTaskRuntimeSnapshot(),
+				startCustomMessageTurn: async (message) => {
 					wakes.push(true);
+					handoffs.push(String(message.content));
 					return { completion: Promise.resolve() };
-				}),
+				},
 				enqueueCustomMessageTurn: vi.fn(async () => {}),
 				sendCustomMessage: vi.fn(async () => {
 					wakes.push(false);
@@ -514,6 +517,8 @@ describe("bot awaiting_parent resolution and create contract", () => {
 			await handoffCheck.notifyWorkers([failedOutstanding!]);
 			await handoffCheck.notifyWorkers([routineOutstanding!]);
 			expect(wakes).toEqual([false, true, true]);
+			expect(handoffs[0]).toContain('Transcript agentId="bot-direct"');
+			expect(handoffs[1]).toContain('Transcript agentId="bot-routine"');
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

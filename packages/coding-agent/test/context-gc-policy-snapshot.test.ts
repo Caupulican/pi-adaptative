@@ -4,9 +4,10 @@ import { join } from "node:path";
 import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { priceSentPrefixRewrite } from "../src/core/compaction/early-compaction-economics.ts";
 import { AcceptedPromptPreviews } from "../src/core/context/accepted-prompt-previews.ts";
+import { readContextOriginal } from "../src/core/context/artifact-retrieval.ts";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
 import {
@@ -28,6 +29,7 @@ import { createCustomMessage } from "../src/kernel/messages.ts";
 import { parentInputMessage, parentInputMetadataOfMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { SettledSessionPayloadReleaser } from "../src/kernel/session/session-payload-retention.ts";
+import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
 import { isTransientRecordPacked } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
@@ -420,6 +422,193 @@ it("requires a positive priced re-prefill and both saving margins before rewriti
 	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 1, coldUsdPerMillion: 3.9 }).admit).toBe(false);
 	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 0.1, coldUsdPerMillion: 0.2 }).admit).toBe(false);
 	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 1, coldUsdPerMillion: 3 }).admit).toBe(true);
+});
+
+function codeModeHistory(toolName: "execute" | "search", body: string, id = "wrapper") {
+	const details = stampToolInvocation(
+		toolName === "search"
+			? { kind: "codemode_search" }
+			: {
+					kind: "codemode_execute",
+					settledMutations: 0,
+					codeMode: {
+						tools: ["bash"],
+						calls: 1,
+						byTool: { bash: 1 },
+						outcomes: { ok: 1, error: 0, limit: 0, refused: 0, cancelled: 0 },
+						trace: [{ n: 1, tool: "bash", outcome: "ok" }],
+					},
+				},
+		{ version: 1, requestId: "req", execution: "completed", operationStatus: "success", postprocessingFailures: [] },
+	);
+	const result: ToolResultMessage = {
+		role: "toolResult",
+		toolName,
+		toolCallId: id,
+		isError: false,
+		timestamp: 2,
+		content: [{ type: "text", text: body }],
+		details,
+	};
+	const messages: AgentMessage[] = [
+		{
+			role: "assistant",
+			api: "openai-responses",
+			provider: "fixture",
+			model: "fixture",
+			stopReason: "toolUse",
+			timestamp: 1,
+			usage: createEmptyUsage(),
+			content: [{ type: "toolCall", name: toolName, id: result.toolCallId, arguments: {} }],
+		},
+		result,
+		...Array.from({ length: 4 }, (_, i) => ({ role: "user" as const, content: "more", timestamp: i + 3 })),
+	];
+	return { result, details, messages };
+}
+
+it.each(["execute", "search"] as const)("prices only recoverable, accepted Code Mode %s output", (tool) => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-gc-codemode-"));
+	const lease = acquireContextStoreRetention(directory, "worker-gc");
+	try {
+		const body = "output\n".repeat(500);
+		const { messages, result } = codeModeHistory(tool, body);
+		const price = vi.fn(() => ({ admit: false, reason: "defer" }));
+		const options = {
+			storageDir: lease.gcDir,
+			retrievalToolAvailable: true,
+			preserveRecentMessages: 2,
+			packStrideMessages: 2,
+			frozenBelow: 2,
+			writePayloads: false,
+			admitSentPrefixRewrite: price,
+		};
+		const stage = applyContextGc(messages.slice(0, 4), options);
+		expect(stage.messages[1]).toBe(result);
+		const crossing = { ...options, frozenBelow: 4 };
+		expect(applyContextGc(messages, crossing).messages[1]).toBe(result);
+		expect(price).not.toHaveBeenCalled();
+		stage.commit();
+		expect(applyContextGc(messages, crossing).messages[1]).toBe(result);
+		expect(price).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ earliestIndex: 1, packCount: 1 }));
+		price.mockReturnValue({ admit: true, reason: "saves" });
+		const replay: AgentMessage[] = JSON.parse(JSON.stringify(messages));
+		const packed = applyContextGc(replay, crossing);
+		expect(packed.messages[1]).not.toBe(replay[1]);
+		expect(packed.messages[1]).toMatchObject({ role: "toolResult", toolCallId: "wrapper", details: result.details });
+		const record = packed.report.records[0]!;
+		expect(record.retrievalAvailable).toBe(true);
+		expect(readContextOriginal(lease.gcDir, record.key!)).toMatchObject({ found: true, text: body });
+		packed.commit();
+		const frozen = { ...crossing, frozenBelow: replay.length };
+		expect(applyContextGc(replay, frozen).messages[1]).toBe(packed.messages[1]);
+		const revoked = applyContextGc(replay, { ...frozen, retrievalToolAvailable: false });
+		expect(revoked.messages[1]).toBe(replay[1]);
+		revoked.commit();
+		expect(applyContextGc(replay, frozen).messages[1]).toBe(replay[1]);
+		expect(price).toHaveBeenCalledTimes(2);
+		const restored = applyContextGc(replay, crossing);
+		restored.commit();
+		expect(price).toHaveBeenCalledTimes(3);
+		const beforeRelease = applyContextGc(replay, frozen);
+		expect(beforeRelease.messages[1]).toBe(restored.messages[1]);
+		lease.release();
+		pruneContextStores(directory, { maxAgeMs: 0, now: Date.now() + 60_000 });
+		expect(beforeRelease.isCurrent()).toBe(false);
+		expect(applyContextGc(replay, frozen).messages[1]).toBe(replay[1]);
+	} finally {
+		lease.release();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+it("requires matching successful child evidence and a working store before replacing Code Mode results", () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-gc-missing-"));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const acquireStorageDir = vi.fn(() => {
+		throw new Error("store unavailable");
+	});
+	const price = vi.fn(() => ({ admit: true, reason: "saves" }));
+	const options = {
+		storageDir: directory,
+		acquireStorageDir,
+		retrievalToolAvailable: true,
+		preserveRecentMessages: 2,
+		packStrideMessages: 2,
+		frozenBelow: 2,
+		admitSentPrefixRewrite: price,
+	};
+	const { messages, details, result } = codeModeHistory("execute", `<memory_context>${"x".repeat(3000)}`);
+	const original = messages.slice(0, 4);
+	const report = details.codeMode as Record<string, unknown>;
+	for (const invalid of [
+		{ ...details, piToolInvocation: undefined },
+		{ ...details, settledMutations: 1 },
+		{ ...details, artifactId: "tool-output:other" },
+		{ ...details, codeMode: { ...report, trace: [] } },
+		{ ...details, codeMode: { ...report, verifiedChecks: false } },
+		{ ...details, codeMode: { ...report, trace: [{ n: 2, tool: "bash", outcome: "ok" }] } },
+		{ ...details, codeMode: { ...report, trace: [{ n: 1, tool: "bash", outcome: "ok", producer: {} }] } },
+		{ ...details, codeMode: { ...report, tools: ["read", "bash"] } },
+		{ ...details, codeMode: { ...report, outcomes: { ok: 1, error: 1 } } },
+	]) {
+		const row = { ...result, details: invalid };
+		expect(applyContextGc([original[0]!, row, ...original.slice(2)], options).messages[1]).toBe(row);
+	}
+	expect(applyContextGc(original, { ...options, retrievalToolAvailable: false }).messages[1]).toBe(result);
+	expect(applyContextGc(original, { ...options, tools: ["execute"] }).messages[1]).toBe(result);
+	expect(acquireStorageDir).not.toHaveBeenCalled();
+	expect(applyContextGc(original, options).messages[1]).toBe(result);
+	expect(acquireStorageDir).toHaveBeenCalledOnce();
+	expect(applyContextGc(messages, { ...options, frozenBelow: 4 }).messages[1]).toBe(result);
+	expect(acquireStorageDir).toHaveBeenCalledTimes(2);
+	expect(applyContextGc(messages, { ...options, frozenBelow: 4 }).messages[1]).toBe(result);
+	expect(acquireStorageDir).toHaveBeenCalledTimes(2);
+	expect(price).not.toHaveBeenCalled();
+});
+
+it("backfills resumed Code Mode history one stride at a time after a transient store failure", () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-gc-resume-"));
+	const lease = acquireContextStoreRetention(directory, "resume-gc");
+	try {
+		const history = ["a", "b", "c"].flatMap((id) =>
+			codeModeHistory("execute", id.repeat(1600), id).messages.slice(0, 2),
+		);
+		const acquireStorageDir = vi
+			.fn(() => lease.gcDir)
+			.mockImplementationOnce(() => {
+				throw new Error("transient write failure");
+			});
+		const price = vi.fn(() => ({ admit: false, reason: "not worth replacing" }));
+		const crossing = () => {
+			const frozenBelow = history.length;
+			history.push(
+				{ role: "user", content: "next", timestamp: frozenBelow + 1 },
+				{ role: "user", content: "turn", timestamp: frozenBelow + 2 },
+			);
+			const gc = applyContextGc(history, {
+				storageDir: lease.gcDir,
+				acquireStorageDir,
+				retrievalToolAvailable: true,
+				preserveRecentMessages: 2,
+				packStrideMessages: 2,
+				frozenBelow,
+				admitSentPrefixRewrite: price,
+			});
+			expect(gc.messages).toBe(history);
+			return gc.report.sentPrefixRewrite?.packCount;
+		};
+		expect(crossing()).toBeUndefined();
+		expect(acquireStorageDir).toHaveBeenCalledOnce();
+		expect(crossing()).toBeUndefined();
+		expect(acquireStorageDir).toHaveBeenCalledTimes(3);
+		expect(crossing()).toBe(2);
+		expect(crossing()).toBe(3);
+		expect(price).toHaveBeenCalledTimes(2);
+	} finally {
+		lease.release();
+		rmSync(directory, { recursive: true, force: true });
+	}
 });
 
 it("omits tiny superseded host records from a frozen rewrite batch", () => {

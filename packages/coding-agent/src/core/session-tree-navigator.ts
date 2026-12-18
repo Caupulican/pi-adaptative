@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
 import { collectEntriesForBranchSummary, generateBranchSummary } from "../kernel/compaction/index.ts";
+import { isInternalParentPrompt } from "../kernel/session/parent-input-custom-types.ts";
 import { SessionAppendCommittedError, SessionAppendUncertainError } from "../kernel/session/session-append-receipt.ts";
 import type { BranchSummaryEntry } from "../kernel/session/session-entries.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -286,15 +287,9 @@ export class SessionTreeNavigator {
 				editorText = this._extractUserMessageText(targetEntry.message.content);
 				pasted = ownerPasteRestorer(sessionManager.getEntries())(targetId, editorText);
 			} else if (targetEntry.type === "custom_message") {
-				// Custom message: leaf = parent (null if root), text goes to editor
+				// An extension can navigate to a hidden nudge directly. Never re-submit its instructions as owner text.
 				newLeafId = targetEntry.parentId;
-				editorText =
-					typeof targetEntry.content === "string"
-						? targetEntry.content
-						: targetEntry.content
-								.filter((c): c is { type: "text"; text: string } => c.type === "text")
-								.map((c) => c.text)
-								.join("");
+				if (!isInternalParentPrompt(targetEntry)) editorText = this._extractUserMessageText(targetEntry.content);
 			} else {
 				// Non-user message: leaf = selected node
 				newLeafId = targetId;

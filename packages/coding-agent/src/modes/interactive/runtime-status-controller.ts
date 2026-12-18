@@ -1,6 +1,8 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { type Container, Loader, type LoaderIndicatorOptions, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { latestAssistantCommentaryLabel } from "../../core/message-phase.ts";
+import type { SessionWorkState } from "../../core/session-work-state.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import { applyRuntimeStatusLabel, resolveHiddenThinkingStatus } from "./runtime-status.ts";
@@ -23,6 +25,7 @@ export class RuntimeStatusController {
 	private workingIndicatorOptions: LoaderIndicatorOptions | undefined;
 	private hiddenThinkingLabelOverride: string | undefined;
 	private runtimeStatusLabel: string | undefined;
+	private nudging = false;
 
 	/** What the turn indicator says while the harness works and says nothing more precise. */
 	private get defaultWorkingMessage(): string {
@@ -69,7 +72,30 @@ export class RuntimeStatusController {
 	}
 
 	getWorkingLoaderMessage(): string {
+		if (this.nudging) return interfaceText().frame.activity.nudging;
 		return this.workingMessage ?? this.defaultWorkingMessage;
+	}
+
+	/** Sample the execution phase at foreground boundaries, never on a provider delta. */
+	syncForegroundActivity(activity: SessionWorkState, atAgentStart = false): void {
+		const wasNudging = this.nudging;
+		this.nudging = activity.phase === "proactive_nudge";
+		const lane = this.host.activityLane;
+		lane?.setParentVisible(this.workingVisible && !this.workingIndicatorOptions);
+		lane?.syncForegroundActivity(
+			{ ...activity, sessionId: activity.sessionId ?? "unknown" },
+			this.nudging ? this.getWorkingLoaderMessage() : undefined,
+		);
+		if (!activity.foregroundBusy) {
+			this.runtimeStatusLabel = undefined;
+			if (this.activeLoader) this.stopWorkingLoader();
+			return;
+		}
+		if (atAgentStart || wasNudging !== this.nudging) {
+			this.runtimeStatusLabel = undefined;
+			if (activity.phase !== "retrying" && activity.phase !== "compacting") this.updateRuntimeStatus();
+		}
+		this.mountWorkingLoader();
 	}
 
 	restoreWorkingLoaderMessage(): void {
@@ -155,14 +181,15 @@ export class RuntimeStatusController {
 
 	updateRuntimeStatus(message?: AssistantMessage): void {
 		if (!this.host.hasHumanAudience) return;
-		const label = message
-			? resolveHiddenThinkingStatus(
-					message,
-					this.host.isThinkingHidden(),
-					this.hiddenThinkingLabel,
-					this.getWorkingLoaderMessage(),
-				)
-			: this.getWorkingLoaderMessage();
+		const label =
+			message && !this.nudging
+				? resolveHiddenThinkingStatus(
+						message,
+						this.host.isThinkingHidden(),
+						this.hiddenThinkingLabel,
+						(!this.activeLoader && latestAssistantCommentaryLabel(message)) || this.getWorkingLoaderMessage(),
+					)
+				: this.getWorkingLoaderMessage();
 		this.runtimeStatusLabel = applyRuntimeStatusLabel(
 			{
 				hasHumanAudience: this.host.hasHumanAudience,

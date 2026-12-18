@@ -6,6 +6,7 @@ import { sameFileVersion } from "../storage/bounded-file.ts";
 import { readFileRangeInto } from "../storage/positioned-file.ts";
 import type { AgentMessage } from "../types.ts";
 import { estimateJsonLikeBytes } from "./message-retention.ts";
+import { isInternalParentPrompt } from "./parent-input-custom-types.ts";
 import { sessionHistoryMessage } from "./session-context-builder.ts";
 import type { SessionEntry } from "./session-entries.ts";
 import { parseSessionEntryLine, type SessionEntryFileLocation } from "./session-file-reading.ts";
@@ -72,7 +73,10 @@ export async function readSessionHistoryPage(
 			const entry = source.entry(cursor);
 			if (!entry) throw new Error(`Missing transcript entry ${cursor}`);
 			const id = cursor;
-			if (usersOnly && (entry.type !== "message" || entry.message.role !== "user")) {
+			if (
+				isInternalParentPrompt(entry) ||
+				(usersOnly && (entry.type !== "message" || entry.message.role !== "user"))
+			) {
 				cursor = entry.parentId;
 				continue;
 			}

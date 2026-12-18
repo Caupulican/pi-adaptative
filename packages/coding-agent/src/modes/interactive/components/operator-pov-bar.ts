@@ -169,12 +169,7 @@ export function buildOperatorPovSegments(
 	const workState = source.getSessionWorkState?.();
 	const livenessFault = Boolean(workState?.livenessFault);
 	const needsInput = control.owner === "user" || workState?.phase === "waiting_user";
-	const idle =
-		!needsInput &&
-		!livenessFault &&
-		(workState
-			? workState.phase === "idle" || workState.phase === "waiting_worker" || workState.phase === "waiting_tool"
-			: isIdleProjection(projection));
+	const idle = workState ? workState.phase === "idle" : isIdleProjection(projection);
 
 	let duringActivity: OperatorPovSegment["duringActivity"];
 	let phaseLabel = operator.working;
@@ -197,6 +192,19 @@ export function buildOperatorPovSegments(
 		phaseLabel = operator.blocked;
 		phaseTone = "error";
 		phaseValue = projection.why || operator.blockedValue;
+	} else if (
+		workState?.phase === "proactive_nudge" ||
+		workState?.phase === "waiting_worker" ||
+		workState?.phase === "waiting_tool"
+	) {
+		const activity = interfaceText().frame.activity;
+		phaseBare = true;
+		phaseValue =
+			workState.phase === "proactive_nudge"
+				? activity.nudging
+				: workState.phase === "waiting_worker"
+					? activity.awaitingSubagents
+					: activity.backgroundWork;
 	} else if (projection.phase === "done" || workState?.phase === "done") {
 		phaseLabel = operator.done;
 		phaseTone = "success";
@@ -205,10 +213,7 @@ export function buildOperatorPovSegments(
 		phaseLabel = operator.ready;
 		phaseTone = undefined;
 		phaseBare = true;
-		phaseValue =
-			workState?.phase === "waiting_worker" || workState?.phase === "waiting_tool"
-				? operator.readyValue
-				: projection.current_action || operator.readyValue;
+		phaseValue = projection.current_action || operator.readyValue;
 	} else if (workState?.phase === "system_one_evaluating") {
 		phaseLabel = operator.systemOneEvaluating;
 		phaseTone = "accent";

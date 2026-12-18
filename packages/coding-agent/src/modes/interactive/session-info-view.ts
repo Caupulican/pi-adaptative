@@ -7,7 +7,7 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import { hasCostSummarySignal } from "../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
-import { appendReport, formatCostReport, type ReportRenderHost } from "./report-commands.ts";
+import { appendReport, formatCacheBreaks, formatCostReport, type ReportRenderHost } from "./report-commands.ts";
 
 export interface SessionInfoCommandHost extends ReportRenderHost {
 	readonly session: {
@@ -48,6 +48,8 @@ export function handleSessionCommand(host: SessionInfoCommandHost): void {
 		if (tokens > 0) lines.push(`${label(words[field])} ${tokens.toLocaleString()}`);
 	}
 	lines.push(`${label(words.total)} ${stats.tokens.total.toLocaleString()}`);
+	const cacheBreaks = formatCacheBreaks(stats.cacheBreaks);
+	if (cacheBreaks) lines.push(cacheBreaks);
 
 	const costs = host.session.getCostSummary();
 	const costLines = hasCostSummarySignal(costs)

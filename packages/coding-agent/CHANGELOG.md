@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- The terminal shows “Nudging the agent…” only while a reminder runs. Waiting for subagents has its own status. Internal instructions and the reply that signals a check found nothing stay out of the conversation, including when reopening older sessions.
+- Pi skips reminders when the agent has no permitted inspection tool and remembers a declined check across follow-ups to the same worker. A verified reminder can reuse the previous prompt prefix through the check and the return to work.
+- Worker retries reuse unchanged instructions and path aliases. Follow-ups can refer to identical task guidance still visible to the worker. Saved transcripts keep the original text.
+- Large, older Code Mode results can be shortened when Pi has saved the original, the agent can retrieve it, and the estimated savings justify the cache rebuild.
+- Foreground reviewers can resume a fully read worker transcript from its last verified position. Code Mode reports confirmed file changes even if a later step fails.
+- Pi combines tool-only history locally. Each turn allows up to eight background summary requests, including retries, with at most one for older history.
+- `/cost` and `/session` show expected and unexpected prompt cache rebuilds across the session and its workers.
+- Shorter worker temporary directories leave more room for browser socket paths.
+
 ## [0.105.39] - 2026-12-17
 
 ### Changed

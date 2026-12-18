@@ -15,10 +15,13 @@ it("prices both lanes at the highest strictly crossed tier and includes at least
 	const tiers = [
 		{ inputTokensAbove: 100, input: 2 },
 		{ inputTokensAbove: 300, input: 4 },
-		{ inputTokensAbove: 200, input: 3 },
+		{ inputTokensAbove: 200, input: 3, output: 6 },
 		{ inputTokensAbove: 200, input: 9 },
 	];
-	const model = { cost: { input: 1, output: 1, tiers } };
+	const model = {
+		cost: { input: 1, output: 1, cacheRead: 0.1, cacheWrite: 0, tiers },
+		longContextPricing: { thresholdTokens: 50, inputMultiplier: 10, outputMultiplier: 10 },
+	};
 	expect(resolveEffectiveModelPricing(model, 100)?.input).toBe(1);
 	expect(resolveEffectiveModelPricing(model, 300)?.input).toBe(3);
 	expect(resolveEffectiveModelPricing(model, 301)?.input).toBe(4);
@@ -30,7 +33,13 @@ it("prices both lanes at the highest strictly crossed tier and includes at least
 			prefixTokens: 300,
 			facts: { outcome: { afterRatio: 0.5, outputRatio: 0.1 }, remainingRequests: 0 },
 		}),
-	).toMatchObject({ remainingRequests: 1, compactedTokens: 150, coldUsdPerMillion: 3, compactedColdUsdPerMillion: 2 });
+	).toMatchObject({
+		remainingRequests: 1,
+		compactedTokens: 150,
+		coldUsdPerMillion: 3,
+		compactedColdUsdPerMillion: 2,
+		outputUsdPerMillion: 6,
+	});
 	expect(tiers.map((tier) => tier.input)).toEqual([2, 4, 3, 9]);
 });
 

@@ -8,7 +8,13 @@
 import type { ImageContent, TextContent } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { resolveParentInputConsumption } from "../../kernel/session/parent-input-consumption.ts";
-import { type ParentInputConsumptionSource, parentInputOf } from "../../kernel/session/parent-input-ledger.ts";
+import {
+	type ParentInputConsumptionSource,
+	type ParentWakeSettlement,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
+	parentInputOf,
+	parentWakeSettlementOf,
+} from "../../kernel/session/parent-input-ledger.ts";
 import type { CustomEntry, SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionEntriesPersistedEvent } from "../../kernel/session/session-manager.ts";
 import { isExternalEvidenceMessage, parseWorkerControlRecord } from "../../kernel/worker-control-stamp.ts";
@@ -22,7 +28,9 @@ import type {
 	ContinuousChatMessageKind,
 	ContinuousChatToolOutput,
 } from "./continuous-chat-contracts.ts";
+import { replayableBodyAliases } from "./continuous-chat-history-aliases.ts";
 import type { ContinuousChatLegacyEntrySource } from "./continuous-chat-legacy-import.ts";
+import { readLiveProactiveWake } from "./continuous-chat-live-entry.ts";
 import { parseContinuousChatNavigationCommand } from "./continuous-chat-navigation.ts";
 import type { ContinuousChatRuntime } from "./continuous-chat-runtime.ts";
 import { CONTINUOUS_CHAT_MAX_BULK_INPUTS } from "./continuous-chat-store.ts";
@@ -212,6 +220,7 @@ export interface ContinuousChatIngestorDeps {
 	appender: Pick<ContinuousChatRuntime, "append" | "appendMany">;
 	/** The entry of an announced persistence; the ingestor never reads the session file itself. */
 	readEntry(entryId: string): SessionEntry | undefined;
+	isLiveBranchEntry?(entryId: string): boolean;
 	getParentInputConsumptionSource(): ParentInputConsumptionSource;
 	warn(message: string): void;
 }
@@ -227,12 +236,18 @@ export interface LiveWorkerReportArrival {
 
 interface LiveArrivalProof {
 	readonly reports: readonly LiveWorkerReportArrival[];
+	readonly settledWakeId?: string;
 	isCurrent(): boolean;
 }
 
-type LiveArrival = { id: number; sessionId: string; entryId: string };
+type LiveArrival = {
+	id: number;
+	sessionId: string;
+	entryId: string;
+	settlement?: ParentWakeSettlement & { id: string };
+};
 
-type IngestTask = { kind: "entry"; sessionId: string; entryId: string };
+type IngestTask = { sessionId: string; entryId: string; leafAppend: boolean };
 
 export class ContinuousChatIngestor {
 	private readonly deps: ContinuousChatIngestorDeps;
@@ -251,13 +266,17 @@ export class ContinuousChatIngestor {
 
 	/** Announcements of durable session writes. Each entry is logged once, in announcement order. */
 	notifyEntriesPersisted(event: SessionEntriesPersistedEvent): void {
-		this.ingestEntries(event.sessionId, event.entryIds);
+		this.enqueue(event.sessionId, event.entryIds, !event.rewritten && event.leafAppend !== undefined);
 	}
 
-	/** Entries of one session, each logged once. Live announcements and the restart catch-up share this path. */
+	/** A restart can recover the log, never live delivery evidence for a prior wake. */
 	ingestEntries(sessionId: string, entryIds: readonly string[]): void {
+		this.enqueue(sessionId, entryIds, false);
+	}
+
+	private enqueue(sessionId: string, entryIds: readonly string[], leafAppend: boolean): void {
 		if (this.closed) return;
-		for (const entryId of entryIds) this.queue.push({ kind: "entry", sessionId, entryId });
+		for (const entryId of entryIds) this.queue.push({ sessionId, entryId, leafAppend });
 		void this.schedule();
 	}
 
@@ -360,12 +379,7 @@ export class ContinuousChatIngestor {
 
 	private async ingestNextBatch(): Promise<number> {
 		const source = this.deps.getParentInputConsumptionSource();
-		const pending: Array<{
-			input: ContinuousChatAppendInput;
-			sessionId: string;
-			entryId: string;
-			trackArrival: boolean;
-		}> = [];
+		const pending: Array<{ input: ContinuousChatAppendInput; arrival?: Omit<LiveArrival, "id"> }> = [];
 		let tasksProcessed = 0;
 		for (const task of this.queue) {
 			let entry: SessionEntry | undefined;
@@ -381,14 +395,28 @@ export class ContinuousChatIngestor {
 			}
 			if (tasksProcessed > 0 && pending.length + parts.length > CONTINUOUS_CHAT_MAX_BULK_INPUTS) break;
 			const workerReport = this.liveWorkerReport(entry) !== undefined;
+			// The settlement logs the proven input first. Its following consumption receipt shares that source key.
+			const settled =
+				task.leafAppend && task.sessionId === source.sessionId && parts.length === 1
+					? parentWakeSettlementOf(entry)
+					: undefined;
 			for (const piece of parts) {
+				let arrival: Omit<LiveArrival, "id"> | undefined;
+				if (piece.sourceEntryId === undefined) {
+					if ((entry.type === "message" && piece.kind !== "work") || workerReport)
+						arrival = { sessionId: task.sessionId, entryId: task.entryId };
+				} else if (settled) {
+					const input = this.deps.readEntry(piece.sourceEntryId);
+					if (input?.type === "custom_message" && input.customType === PROACTIVE_ANGLE_CUSTOM_TYPE)
+						arrival = {
+							sessionId: task.sessionId,
+							entryId: piece.sourceEntryId,
+							settlement: { ...settled, id: entry.id },
+						};
+				}
 				pending.push({
 					input: appendInput(task.sessionId, entry, piece),
-					sessionId: task.sessionId,
-					entryId: task.entryId,
-					trackArrival:
-						piece.sourceEntryId === undefined &&
-						((entry.type === "message" && piece.kind !== "work") || workerReport),
+					arrival,
 				});
 			}
 			tasksProcessed++;
@@ -411,22 +439,19 @@ export class ContinuousChatIngestor {
 	}
 
 	private recordLiveArrivals(
-		item: { sessionId: string; entryId: string; trackArrival: boolean },
+		item: { arrival?: Omit<LiveArrival, "id"> },
 		result: {
 			deduplicated: boolean;
 			records: Array<{ id: number; source?: { sessionId: string; entryId: string } }>;
 		},
 	): void {
 		// Replayed appends cannot establish provenance for an arrival already present in the chat.
-		if (result.deduplicated || !item.trackArrival) return;
+		const { arrival } = item;
+		if (result.deduplicated || !arrival || (arrival.settlement && result.records.length !== 1)) return;
 		for (const record of result.records) {
-			if (record.source?.sessionId !== item.sessionId || record.source.entryId !== item.entryId) continue;
+			if (record.source?.sessionId !== arrival.sessionId || record.source.entryId !== arrival.entryId) continue;
 			const { id } = record;
-			this.liveArrivals[id % MAX_TRACKED_ARRIVALS] = {
-				id,
-				sessionId: item.sessionId,
-				entryId: item.entryId,
-			};
+			this.liveArrivals[id % MAX_TRACKED_ARRIVALS] = { id, ...arrival };
 		}
 	}
 
@@ -446,15 +471,22 @@ export class ContinuousChatIngestor {
 			attemptIds: readonly string[];
 			isReportOnBranch(entryId: string): boolean;
 		},
+		readLiveBranchMessageEntry?: (message: AgentMessage) => SessionEntry | undefined,
 	): LiveArrivalProof | undefined {
 		if (end < first || end - first > MAX_TRACKED_ARRIVALS) return undefined;
 		const messages = new Set(history);
 		const attempts = new Set(handoff?.attemptIds);
 		const reports: LiveWorkerReportArrival[] = [];
 		const reportEntries = new Map<string, { id: string; entry: CustomEntry; data: unknown }>();
+		let angle: LiveArrival | undefined;
 		for (let id = first; id < end; id++) {
 			const arrival = this.liveArrivals[id % MAX_TRACKED_ARRIVALS];
 			if (arrival?.id !== id || arrival.sessionId !== sessionId) return undefined;
+			if (arrival.settlement) {
+				if (angle) return undefined;
+				angle = arrival;
+				continue;
+			}
 			const entry = this.deps.readEntry(arrival.entryId);
 			if (!entry) return undefined;
 			if (entry.type === "message" && messages.has(entry.message)) continue;
@@ -467,9 +499,37 @@ export class ContinuousChatIngestor {
 			reports.push({ id, attemptId: report.claimId, name: report.name });
 		}
 		if (reports.length > 0 && reportEntries.size !== attempts.size) return undefined;
+		const opening = history[0];
+		let angleCurrent: (() => boolean) | undefined;
+		if (angle || (opening?.role === "custom" && opening.customType === PROACTIVE_ANGLE_CUSTOM_TYPE)) {
+			if (!angle?.settlement || !readLiveBranchMessageEntry) return undefined;
+			// A delivered nudge can carry its own tool loop and replayable controls, never a second instruction.
+			const body = history.slice(2);
+			if (body.some((row) => row.role === "user") || !replayableBodyAliases(body, false)) return undefined;
+			const { settlement, entryId, id } = angle;
+			const manifest = history[1];
+			const terminal = history.at(-1);
+			if (terminal?.role !== "assistant") return undefined;
+			angleCurrent = () => {
+				if (
+					this.liveArrivals[id % MAX_TRACKED_ARRIVALS]?.id !== id ||
+					!this.deps.isLiveBranchEntry?.(settlement.id)
+				)
+					return false;
+				const wake = readLiveProactiveWake(opening, manifest, sessionId, readLiveBranchMessageEntry);
+				return (
+					wake?.wakeId === settlement.wakeId &&
+					wake.inputs[0]?.entryId === entryId &&
+					readLiveBranchMessageEntry(terminal)?.id === settlement.assistantMessageEntryId
+				);
+			};
+			if (!angleCurrent()) return undefined;
+		}
 		return {
 			reports,
+			settledWakeId: angle?.settlement?.wakeId,
 			isCurrent: () => {
+				if (angleCurrent && !angleCurrent()) return false;
 				for (const { id, entry, data } of reportEntries.values()) {
 					if (
 						this.deps.readEntry(id) !== entry ||

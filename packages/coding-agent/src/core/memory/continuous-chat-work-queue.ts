@@ -1,11 +1,28 @@
 /** Shared ICM work contracts. Indexed scheduling is owned by continuous-chat-scheduler.ts. */
-import { type ContinuousChatNodeCoordinate, continuousChatNodeKey } from "./continuous-chat-tree.ts";
+import {
+	type ContinuousChatNodeCoordinate,
+	continuousChatNodeEnd,
+	continuousChatNodeKey,
+} from "./continuous-chat-tree.ts";
 
 export const CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS = 8;
 export const CONTINUOUS_CHAT_MAX_FAILURE_REASON_CHARACTERS = 512;
 export const CONTINUOUS_CHAT_TOP_LEVEL = 52;
 
 export type ContinuousChatWorkItem = ContinuousChatNodeCoordinate;
+
+/** Consecutive fresh conversation records, excluding earlier replays and later historical imports. */
+export interface ContinuousChatCurrentRange {
+	readonly firstMessage: number;
+	readonly end: number;
+}
+
+export type ContinuousChatClaimScope = "all" | "local" | ContinuousChatCurrentRange;
+
+export function endsInCurrentRange(item: ContinuousChatWorkItem, range: ContinuousChatCurrentRange): boolean {
+	const end = continuousChatNodeEnd(item);
+	return end > range.firstMessage && end <= range.end;
+}
 
 /** Requested disposition of a claimed compaction without an acknowledged publication. */
 export type ContinuousChatWorkAbandonment =

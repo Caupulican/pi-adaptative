@@ -186,6 +186,23 @@ function formatPropertyKey(key: string): string {
 	return JS_IDENTIFIER_RE.test(key) ? key : JSON.stringify(key);
 }
 
+/** Discriminated branches can require fields declared only on the enclosing object. */
+function withRequiredProperties(schema: Record<string, unknown>, variant: unknown): unknown {
+	if (!isPlainRecord(schema.properties) || !isPlainRecord(variant)) return variant;
+	if (!isPlainRecord(variant.properties) && !Array.isArray(variant.required)) return variant;
+	const required = [
+		...(Array.isArray(schema.required) ? schema.required : []),
+		...(Array.isArray(variant.required) ? variant.required : []),
+	];
+	if (!required.length) return variant;
+	const properties = isPlainRecord(variant.properties) ? variant.properties : {};
+	const shared = schema.properties;
+	const inherited = required
+		.filter((key) => typeof key === "string" && !Object.hasOwn(properties, key) && Object.hasOwn(shared, key))
+		.map((key) => [key, shared[key]]);
+	return { ...variant, required, properties: { ...properties, ...Object.fromEntries(inherited) } };
+}
+
 /** Render a compact TypeScript type expression from a TypeBox/JSON schema up to depth 3. */
 export function renderTsType(schema: unknown, depth = 0): string {
 	if (!isPlainRecord(schema)) return "unknown";
@@ -200,7 +217,7 @@ export function renderTsType(schema: unknown, depth = 0): string {
 		if (depth >= MAX_SCHEMA_DEPTH) return "unknown";
 		const rendered: string[] = [];
 		for (const variant of variants.slice(0, MAX_UNION_MEMBERS)) {
-			const typeStr = renderTsType(variant, depth + 1);
+			const typeStr = renderTsType(withRequiredProperties(schema, variant), depth + 1);
 			if (!rendered.includes(typeStr)) rendered.push(typeStr);
 		}
 		if (variants.length > MAX_UNION_MEMBERS) rendered.push("...");

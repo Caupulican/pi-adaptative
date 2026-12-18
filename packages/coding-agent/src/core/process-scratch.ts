@@ -9,6 +9,7 @@
  * start together, a root and its workers, routinely do).
  */
 
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "../config.ts";
@@ -30,6 +31,9 @@ function processScratchRun(): WorkRunLease {
 		agentDir: getAgentDir(),
 		category: SCRATCH_CATEGORY,
 		tenant: SCRATCH_TENANT,
+		// Leave room for Unix sockets below TMPDIR. Fixed width also rules out reserved device names.
+		// shortcut: longer agent roots can still overflow, revisit if they require a separate leased root.
+		runId: randomBytes(8).readBigUInt64BE().toString(36).padStart(13, "0"),
 		// A run without a live lease belongs to a dead owner: sweep it.
 		retention: { maxAgeMs: FRESH_RUN_GRACE_MS },
 	});

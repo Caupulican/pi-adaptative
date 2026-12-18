@@ -1,11 +1,24 @@
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { createEmptyUsage } from "@caupulican/pi-ai";
 import { CURSOR_MARKER, getKeybindings, setKeybindings, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { shouldDisplayCustomMessageInChat } from "../src/core/bots/bot-notice-routing.ts";
+import type { ExtensionRunner } from "../src/core/extensions/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { SessionTreeNavigator } from "../src/core/session-tree-navigator.ts";
+import { Agent } from "../src/kernel/agent.ts";
 import type { SessionTreeNode } from "../src/kernel/node.ts";
+import {
+	NO_ADDITIONAL_ANGLE_MARKER,
+	PARENT_INPUT_WAKE_CUSTOM_TYPE,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
+} from "../src/kernel/session/parent-input-custom-types.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { ConfigSelectorComponent } from "../src/modes/interactive/components/config-selector.ts";
 import { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.ts";
+import { getTuiHistoryMessageText } from "../src/modes/interactive/history-reload-math.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
 beforeAll(() => {
@@ -66,6 +79,94 @@ it("pages the displayed tree and keeps the same target while filtering, editing 
 	expect(selected(8)).toContain("turn-6");
 	tree.handleInput("\r");
 	expect(select).toHaveBeenCalledExactlyOnceWith("6");
+});
+
+it("keeps typed nudges out of live chat, history, tree search and copy while preserving owner text", async () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+	const owner = "[proactive-angle] my own text";
+	const userId = manager.appendMessage({ role: "user", content: owner, timestamp: 1 });
+	const legacy = manager.appendCustomMessageEntry(PROACTIVE_ANGLE_CUSTOM_TYPE, "privateprompt", true);
+	const message = {
+		role: "custom" as const,
+		customType: PROACTIVE_ANGLE_CUSTOM_TYPE,
+		content: "privateprompt",
+		display: true,
+		timestamp: 2,
+	};
+	manager.appendMessage(message);
+	manager.appendCustomMessageEntry(PROACTIVE_ANGLE_CUSTOM_TYPE, "privateprompt", false);
+	const noteId = manager.appendCustomMessageEntry("notice", "Visible note", true);
+
+	expect(shouldDisplayCustomMessageInChat(message, true)).toBe(false);
+	expect(shouldDisplayCustomMessageInChat(message, false)).toBe(false);
+	expect(getTuiHistoryMessageText(message)).toBe("");
+	expect(getTuiHistoryMessageText({ ...message, customType: PARENT_INPUT_WAKE_CUSTOM_TYPE })).toBe("");
+	expect((await manager.readHistoryPage()).records.map(({ id }) => id)).toEqual([userId, noteId]);
+	const tree = new TreeSelectorComponent(manager.getTree(), noteId, 24, vi.fn(), vi.fn(), undefined, legacy, "all");
+	const screen = stripVTControlCharacters(tree.render(100).join("\n"));
+	expect(screen).not.toContain("privateprompt");
+	expect(screen).toContain("Visible note");
+	expect(tree.getSelectedCopyText()).toBe(owner);
+	tree.handleInput("privateprompt");
+	expect(tree.getSelectedCopyText()).toBeUndefined();
+	expect(manager.getEntry(legacy)).toMatchObject({ content: "privateprompt", display: true });
+});
+
+it("hides only proven internal declines when the tree shows all entries", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+	const owner = manager.appendMessage({ role: "user", content: "Review this", timestamp: 1 });
+	const addReply = (timestamp: number) =>
+		manager.appendMessage({
+			role: "assistant",
+			api: "openai-responses",
+			provider: "fixture",
+			model: "fixture",
+			usage: createEmptyUsage(),
+			stopReason: "stop",
+			timestamp,
+			content: [{ type: "text", text: NO_ADDITIONAL_ANGLE_MARKER }],
+		});
+	const decline = addReply(2);
+	const ordinary = addReply(3);
+	const tree = new TreeSelectorComponent(
+		manager.getTree(),
+		ordinary,
+		30,
+		vi.fn(),
+		vi.fn(),
+		undefined,
+		decline,
+		"all",
+		(id) => id === decline,
+	);
+	expect(tree.getSelectedCopyText()).toBe("Review this");
+	tree.handleInput(NO_ADDITIONAL_ANGLE_MARKER);
+	expect(tree.getSelectedCopyText()).toBe(NO_ADDITIONAL_ANGLE_MARKER);
+	expect(stripVTControlCharacters(tree.render(100).join("\n"))).toContain("1/1");
+	expect(manager.getEntry(decline)?.parentId).toBe(owner);
+});
+
+it("never restores a nudge into the editor when navigation targets its ID directly", async () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+	const owner = manager.appendMessage({ role: "user", content: "owner", timestamp: 1 });
+	const nudge = manager.appendCustomMessageEntry(PROACTIVE_ANGLE_CUSTOM_TYPE, "model instructions", true);
+	const notice = manager.appendCustomMessageEntry("notice", [{ type: "text", text: "Visible note" }], true);
+	const agent = new Agent();
+	const navigator = new SessionTreeNavigator({
+		getSessionManager: () => manager,
+		getExtensionRunner: () => ({ hasHandlers: () => false, emit: vi.fn() }) as unknown as ExtensionRunner,
+		getAgent: () => agent,
+		beginHistoryRewrite: () => vi.fn(),
+		onBranchChanged: vi.fn(),
+		getModel: vi.fn(),
+		getSettingsManager: vi.fn(),
+		getRequiredRequestAuth: vi.fn(),
+		addSpawnedUsage: vi.fn(),
+	});
+
+	expect((await navigator.navigateTree(nudge)).editorText).toBeUndefined();
+	expect(manager.getLeafId()).toBe(owner);
+	expect((await navigator.navigateTree(notice)).editorText).toBe("Visible note");
 });
 
 it("counts only visible resources for config paging and toggles the displayed target across group headings", () => {

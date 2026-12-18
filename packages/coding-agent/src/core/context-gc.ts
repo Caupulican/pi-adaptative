@@ -17,9 +17,16 @@ import {
 } from "../kernel/message-revision.ts";
 import { TASK_STEPS_CONTEXT_CUSTOM_TYPE } from "../kernel/session/parent-input-custom-types.ts";
 import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
+import { invocationSucceeded, retainedToolInvocation } from "../kernel/tool-invocation-receipt.ts";
 import { classifyTransientRecord, transientRecordPackedDetails } from "../kernel/transient-records.ts";
 import { domainSha256 } from "../kernel/utils/sha256.ts";
 import { normalizePath } from "../utils/paths.ts";
+import {
+	CODEMODE_PROMPT_TOOL_NAMES,
+	CODEMODE_SEARCH_TOOL_NAME,
+	hasSuccessfulCodeModeChildren,
+	isCodeModeTool,
+} from "./codemode/receipt.ts";
 import type { SentPrefixRewriteVerdict } from "./compaction/early-compaction-economics.ts";
 import { CONTEXT_ORIGINAL_KEY, type ContextOriginalMetadata } from "./context/artifact-retrieval.ts";
 import {
@@ -28,10 +35,12 @@ import {
 	emptyContextGcReport,
 	recordPack,
 } from "./context/context-gc-report.ts";
+import { getToolResultArtifactIds } from "./context/context-tool-result.ts";
 import { quantizeRecentBoundary, resolveRecentBoundaryStride } from "./context/prefix-stability.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "./context/tool-output-packer.ts";
 import { boundedTextPreview } from "./text-preview.ts";
 import { writeFileAtomicSync } from "./util/atomic-file.ts";
+import { isPlainRecord } from "./util/value-guards.ts";
 
 export type { ContextGcPackedRecord, ContextGcReport } from "./context/context-gc-report.ts";
 
@@ -207,6 +216,7 @@ export const DEFAULT_CONTEXT_GC_SETTINGS: NormalizedContextGcSettings = {
 	packStrideMessages: resolveRecentBoundaryStride(24),
 	minToolResultChars: 1200,
 	tools: [
+		...CODEMODE_PROMPT_TOOL_NAMES,
 		"read",
 		"bash",
 		"python",
@@ -315,6 +325,17 @@ function toolResultText(message: ToolResultMessage): string {
 	return joinTextParts(toolResultParts(message));
 }
 
+/** A script may mix effects, pinned reads, nested artifacts and failures. Keep those results intact. */
+function packableCodeModeResult(message: ToolResultMessage, tools: ReadonlySet<string>): boolean {
+	if (message.isError || message.content.length !== 1 || message.content[0]?.type !== "text") return false;
+	const receipt = retainedToolInvocation(message.details);
+	if (!receipt || !invocationSucceeded(receipt) || receipt.postprocessingFailures.length) return false;
+	if (getToolResultArtifactIds(message.details).length) return false;
+	if (message.toolName === CODEMODE_SEARCH_TOOL_NAME)
+		return isPlainRecord(message.details) && message.details.kind === "codemode_search";
+	return tools.has("bash") && hasSuccessfulCodeModeChildren(message.details, "bash");
+}
+
 function smallStringSlice(value: string, start?: number, end?: number): string {
 	const sliced = value.slice(start, end);
 	return sliced ? ` ${sliced}`.slice(1) : "";
@@ -383,6 +404,8 @@ const semanticMarkerScans = new WeakMap<AgentMessage, { readonly markersKey: str
 
 function semanticMessageHasMarker(message: AgentMessage, settings: Required<SemanticMemoryGcSettings>): boolean {
 	if (message.role !== "toolResult" && !isSemanticMemoryCustomMessage(message)) return false;
+	// Text printed by a script cannot bypass its receipt and retrieval checks.
+	if (message.role === "toolResult" && isCodeModeTool(message.toolName)) return false;
 	if (message.role === "custom" && parentInputMetadataOfMessage(message)) return false;
 	// Older sessions injected a full checklist on each turn. Current records are packed by supersession alone.
 	if (message.role === "custom" && message.customType === TASK_STEPS_CONTEXT_CUSTOM_TYPE)
@@ -497,7 +520,17 @@ function storagePathFor(storageDir: string | undefined, key: string): string | u
  * Originals this process has already stored, grouped by resolved storage dir so lease disposal or
  * retention pruning can invalidate positive availability without statting active-lease hits.
  */
-const storedOriginalsByDir = new Map<string, { paths: Set<string>; epoch: number }>();
+type StoredOriginals = { paths: Set<string>; epoch: number; staging?: "retry" | "held" };
+const storedOriginalsByDir = new Map<string, StoredOriginals>();
+
+function storedOriginals(dir: string): StoredOriginals {
+	let entry = storedOriginalsByDir.get(dir);
+	if (!entry) {
+		entry = { paths: new Set(), epoch: 0 };
+		storedOriginalsByDir.set(dir, entry);
+	}
+	return entry;
+}
 
 /** Clear cached positive original-availability entries when a context lease is released or pruned. */
 export function invalidateStoredContextOriginals(targetDir: string): void {
@@ -506,6 +539,7 @@ export function invalidateStoredContextOriginals(targetDir: string): void {
 	for (const [dir, entry] of storedOriginalsByDir) {
 		if (dir !== normalized && !dir.startsWith(prefix)) continue;
 		entry.paths.clear();
+		entry.staging = undefined;
 		entry.epoch++;
 	}
 }
@@ -522,10 +556,8 @@ function storeOriginal(options: ContextGcOptions, record: ContextGcPackedRecord,
 		const key = record.key ?? "";
 		const storageDir = options.acquireStorageDir?.() ?? options.storageDir;
 		const path = storagePathFor(storageDir, key);
-		if (!path || !storageDir) return false;
-		const dir = dirname(path);
-		const entry = storedOriginalsByDir.get(dir) ?? { paths: new Set<string>(), epoch: 0 };
-		storedOriginalsByDir.set(dir, entry);
+		if (!path || !storageDir || (record.storagePath && path !== record.storagePath)) return false;
+		const entry = storedOriginals(dirname(path));
 		if (entry.paths.has(path)) return true;
 		// Content-addressed and immutable: a concurrent writer produces the same bytes and the atomic
 		// rename leaves whichever lands last, identical, so the write needs no lock around it.
@@ -543,8 +575,9 @@ function storeOriginal(options: ContextGcOptions, record: ContextGcPackedRecord,
 			};
 			writeFileAtomicSync(sidecar, JSON.stringify(metadata));
 		}
+		if (!existsSync(path)) return false;
 		entry.paths.add(path);
-		return existsSync(path);
+		return true;
 	} catch {
 		// Best-effort: the packed message still names the planned path; a missing original reads as
 		// unavailable rather than failing the request.
@@ -695,7 +728,9 @@ function buildSummary(record: ContextGcPackedRecord): string {
 			: record.storagePath && record.key
 				? record.path
 					? "Need current file: read path. Need old output: artifact_retrieve the key above."
-					: "Need old output: artifact_retrieve the key above, or rerun the tool."
+					: isCodeModeTool(record.toolName)
+						? "Need old output: artifact_retrieve the key above."
+						: "Need old output: artifact_retrieve the key above, or rerun the tool."
 				: record.path
 					? "Need current file: read path. Need old output: rerun the tool."
 					: "Need old output: rerun the tool.",
@@ -808,6 +843,8 @@ export function applyContextGc(
 		acquireStorageDir?: () => string;
 		writePayloads?: boolean;
 		deferProviderAcceptance?: boolean;
+		/** Current request surface. A retained wrapper cannot confer a retrieval grant. */
+		retrievalToolAvailable?: boolean;
 		curation?: ContextGcCurationHooks;
 		frozenBelow?: number;
 		admitSentPrefixRewrite?: (batch: SentPrefixRewriteBatch) => SentPrefixRewriteVerdict;
@@ -828,12 +865,22 @@ export function applyContextGc(
 		// Clamped defensively: a caller-supplied mark must never be trusted past the array it indexes.
 		frozenBelow: Math.min(Math.max(0, Math.floor(rawSettings.frozenBelow ?? 0)), messages.length),
 	};
-	const compressionPolicy = getCompressionPolicy(
+	const memoPolicy = getCompressionPolicy(
 		settings,
 		options.cwd,
 		options.storageDir,
 		!!options.curation?.resolveDigest,
 	);
+	const recoveryDir =
+		rawSettings.retrievalToolAvailable && options.storageDir && isAbsolute(options.storageDir)
+			? resolve(options.storageDir)
+			: undefined;
+	const store = recoveryDir ? storedOriginalsByDir.get(recoveryDir) : undefined;
+	const epoch = store?.epoch ?? 0;
+	// A changed retrieval grant or lease invalidates the projection, leaving unrelated tool memos intact.
+	const compressionPolicy = recoveryDir ? `${memoPolicy}\0code-mode:${epoch}` : memoPolicy;
+	const stage: { record: ContextGcPackedRecord; originalText: string }[] = [];
+	const expired = new Map<AgentMessage, PackedMemo>();
 	const eligibleTools = new Set(options.tools);
 	const plan = collectContextGcPlan(messages, options.cwd, options.semanticMemory);
 	// Quantized so the boundary advances in strides, not one position per appended message:
@@ -865,7 +912,7 @@ export function applyContextGc(
 		options,
 		report: baseReport,
 		messages,
-		policy: compressionPolicy,
+		policy: memoPolicy,
 		retained: [],
 		published: new Map(),
 		resolvedDigests: new Map(),
@@ -896,6 +943,7 @@ export function applyContextGc(
 	) => {
 		const message = messages[index]!;
 		const storagePath = storagePathFor(options.storageDir, key);
+		const wrapper = message.role === "toolResult" && isCodeModeTool(message.toolName);
 		const record: ContextGcPackedRecord = {
 			...fields,
 			messageIndex: index,
@@ -904,7 +952,9 @@ export function applyContextGc(
 			originalTokens: memo?.originalTokens ?? estimateTokens(message),
 			packedTokens: 0,
 			storagePath,
-			retrievalAvailable: contextOriginalAvailable(storagePath),
+			retrievalAvailable: wrapper
+				? !!(storagePath && store?.paths.has(storagePath))
+				: contextOriginalAvailable(storagePath),
 		};
 		if (
 			record.reason === "superseded-transient-record" &&
@@ -914,12 +964,28 @@ export function applyContextGc(
 			return;
 		// Disk-backed accessors must keep their original session-owned payload.
 		const source = memo?.source ?? immutableHistoryMessage(message);
-		if (source) decisions.push({ index, message, memo, originalText, key, record, source });
+		if (!source) return;
+		if (wrapper && !record.retrievalAvailable) {
+			// Backfill at most one stride of originals per accepted crossing, including resumed histories.
+			// This request still carries the exact text. Only a later priced crossing may replace it.
+			if (options.admitSentPrefixRewrite && store?.staging !== "held" && stage.length < options.packStrideMessages)
+				stage.push({ record, originalText });
+			return;
+		}
+		decisions.push({ index, message, memo, originalText, key, record, source });
 	};
 
 	for (let index = unchangedFrozen; index < messages.length; index++) {
 		const message = messages[index];
-		const memo = acceptedPack(message, compressionPolicy, messages);
+		let memo = acceptedPack(message, memoPolicy, messages);
+		if (message.role === "toolResult" && isCodeModeTool(message.toolName)) {
+			const prior = packedMemos.get(message);
+			if (prior && (!memo || !recoveryDir || prior.availabilityEpoch !== epoch)) {
+				expired.set(message, prior);
+				memo = undefined;
+			}
+			if (!recoveryDir) continue;
+		}
 		// Below the sent mark nothing changes spelling on its own: a message packed on an earlier request
 		// is re-emitted in its memoized packed form (never reverted, whatever this pass decides), anything
 		// else stays as sent. Checked first, uniformly, so neither packing category below can rewrite it
@@ -978,6 +1044,13 @@ export function applyContextGc(
 		if (originalText.length < options.minToolResultChars) continue;
 
 		const call = plan.calls.get(message.toolCallId);
+		if (
+			isCodeModeTool(message.toolName) &&
+			((!memo && index >= options.frozenBelow) ||
+				call?.name !== message.toolName ||
+				!packableCodeModeResult(message, eligibleTools))
+		)
+			continue;
 		const path = call?.path;
 		const command = typeof call?.args.command === "string" ? call.args.command : undefined;
 		let reason: ContextGcPackedRecord["reason"] = "stale-tool-result";
@@ -1054,6 +1127,7 @@ export function applyContextGc(
 		if (!committed || accepted) return;
 		accepted = true;
 		if (version && (!firstMessage || acceptedGcProjections.get(firstMessage) !== previous)) return;
+		for (const [message, memo] of expired) if (packedMemos.get(message) === memo) packedMemos.delete(message);
 		for (const [message, memo] of pass.published) packedMemos.set(message, memo);
 		if (version && firstMessage) {
 			if (crossing) pass.retained.sort(([left], [right]) => left - right);
@@ -1069,6 +1143,18 @@ export function applyContextGc(
 	const commit = () => {
 		if (committed) return;
 		committed = true;
+		if (recoveryDir && stage.length) {
+			const entry = storedOriginals(recoveryDir);
+			for (const { record, originalText } of stage) {
+				if (entry.staging === "held") break;
+				if (!storeOriginal(options, record, originalText)) {
+					// Retry on one later crossing, then wait for the lease to change.
+					entry.staging = entry.staging === "retry" ? "held" : "retry";
+					break;
+				}
+				entry.staging = undefined;
+			}
+		}
 		for (const { record, originalText, availabilityOwner } of pass.pending) {
 			const retrievalAvailable = record.retrieved
 				? contextOriginalAvailable(record.storagePath)
@@ -1079,6 +1165,7 @@ export function applyContextGc(
 		if (!rawSettings.deferProviderAcceptance) acceptProviderHistory();
 	};
 	const isCurrent = () => {
+		if (recoveryDir && (storedOriginalsByDir.get(recoveryDir)?.epoch ?? 0) !== epoch) return false;
 		const resolveDigest = options.curation?.resolveDigest;
 		if (!resolveDigest) return true;
 		for (const [key, digest] of pass.resolvedDigests) {

@@ -15,6 +15,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentContext } from "../../kernel/loop-config.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../../kernel/reliability/classifier.ts";
+import type { FailureReason } from "../../kernel/reliability/failure-reason.ts";
 import { computeRetryDelayMs, DEFAULT_RETRY_POLICY, sleepAbortable } from "../../kernel/reliability/retry.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
@@ -57,6 +58,7 @@ import {
 	type ContinuousChatAccountingWait,
 	type ContinuousChatSpendMeter,
 } from "./continuous-chat-spend.ts";
+import type { ContinuousChatSummaryAdmission } from "./continuous-chat-summary-demand.ts";
 import type { ContinuousChatNodeCoordinate } from "./continuous-chat-tree.ts";
 
 /** The exact system prompt, tools and model of a provider request. A compaction on the same model repeats all three. */
@@ -472,6 +474,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		prefix: ContinuousChatCompactionPrefix,
 		target: ContinuousChatNodeCoordinate,
 		closing?: AbortSignal,
+		admission?: ContinuousChatSummaryAdmission,
 	): ContinuousChatCompactionConversation {
 		const jobId = randomUUID();
 		const usageOwner = this.deps.usage();
@@ -498,6 +501,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			timestamp: Date.now(),
 		};
 		return {
+			physicalAdmission: admission,
 			send: async ({ task, correction }, signal) => {
 				signal?.throwIfAborted();
 				closing?.throwIfAborted();
@@ -545,6 +549,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 								} else {
 									closing?.throwIfAborted();
 									if (
+										(admission && !admission.available()) ||
 										this.providerHoldUntil > this.timers.now() ||
 										(reservedToken === undefined && this.accountingHold(accountingKey) !== 0)
 									)
@@ -588,14 +593,17 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 												this.accountingAdmission(accountingKey, accountingIdentity, metered);
 											reservedToken = undefined;
 											const admittedToken = token;
+											let returnReservation: (() => void) | undefined;
 											let observedAtMs: number | undefined;
 											let terminal = "transport_failure";
+											let failure: FailureReason | undefined;
 											const ticket = usage.begin(
 												requestModel,
 												requestSignal,
 												(settlement) => {
 													admittedInFlight = false;
 													if (settlement.undispatched === true) {
+														returnReservation?.();
 														return this.settleAccounting(
 															accountingKey,
 															admittedToken,
@@ -612,6 +620,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 															requestId: admittedToken,
 															node,
 															terminal,
+															...(failure !== undefined ? { failure } : {}),
 															closing: closing?.aborted === true,
 															cancelled: requestSignal?.aborted === true,
 														});
@@ -632,7 +641,14 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 													admitPhysical: () => {
 														// Session closure can overtake asynchronous provider admission.
 														closing?.throwIfAborted();
-														this.deps.spend.attempt(accountingKey, admittedToken, metered);
+														returnReservation = admission?.reserve();
+														if (admission && !returnReservation) throw new ContinuousChatAccountingHold();
+														try {
+															this.deps.spend.attempt(accountingKey, admittedToken, metered);
+														} catch (error) {
+															returnReservation?.();
+															throw error;
+														}
 													},
 													markUndispatched: () =>
 														markUndispatchedSummarySpend(accountingIdentity, admittedToken),
@@ -645,6 +661,17 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 													// Freeze host observation time before the usage journal performs synchronous I/O.
 													observedAtMs = this.timers.now();
 													terminal = message.stopReason;
+													if (terminal === "error") {
+														// A diagnostic must never interrupt settlement or log the provider's text.
+														try {
+															failure = classifyFailure({
+																message: message.errorMessage ?? "",
+																provider: requestModel.provider,
+															}).reason;
+														} catch {
+															failure = "unknown";
+														}
+													}
 													ticket.complete(message);
 												},
 												failed: (error) => {
@@ -698,7 +725,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 							await this.deps.onModelFailure(pinned.model, result.errorMessage, account);
 							signal?.throwIfAborted();
 						}
-						if (attempt >= DEFAULT_RETRY_POLICY.maxAttempts) break;
+						if (attempt >= DEFAULT_RETRY_POLICY.maxAttempts || (admission && !admission.available())) break;
 						if (failed) {
 							const nextSummary = this.deps.summary();
 							if (!nextSummary.ok) break;

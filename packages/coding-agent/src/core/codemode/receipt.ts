@@ -4,12 +4,16 @@
 
 import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import type { ToolOutputFidelity } from "../tools/tool-output-fidelity.ts";
-import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
-import { MAX_CODEMODE_CALLS, type ToolErrorKind } from "./limits.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
+import { MAX_CODEMODE_CALLS, MAX_CODEMODE_TRACE_LINES, type ToolErrorKind } from "./limits.ts";
 
 export const CODEMODE_SEARCH_TOOL_NAME = "search";
 export const CODEMODE_EXECUTE_TOOL_NAME = "execute";
 export const CODEMODE_PROMPT_TOOL_NAMES = [CODEMODE_SEARCH_TOOL_NAME, CODEMODE_EXECUTE_TOOL_NAME] as const;
+
+export function isCodeModeTool(name: string) {
+	return CODEMODE_PROMPT_TOOL_NAMES.some((candidate) => candidate === name);
+}
 
 export const FOREGROUND_FILE_AND_REPO_TOOL_NAMES = [
 	"read",
@@ -177,6 +181,50 @@ export function codeModeMayHaveChanged(details: unknown): boolean {
 		(row.omittedChangedPaths !== undefined && row.omittedChangedPaths !== 0) ||
 		(row.changedPaths !== undefined && (!Array.isArray(row.changedPaths) || row.changedPaths.length > 0));
 	return marked(details) || (isPlainRecord(details.codeMode) && marked(details.codeMode));
+}
+
+/** Only complete host receipts identify a successful run of one child tool, including after replay. */
+export function hasSuccessfulCodeModeChildren(details: unknown, child: string): boolean {
+	if (!isPlainRecord(details) || details.kind !== "codemode_execute" || details.tools !== undefined) return false;
+	const report = details.codeMode;
+	if (!isPlainRecord(report) || report.verifiedChecks !== undefined) return false;
+	const { tools, calls, byTool, outcomes, trace } = report;
+	if (!Array.isArray(tools) || tools.length !== 1 || tools[0] !== child || codeModeMayHaveChanged(details))
+		return false;
+	if (
+		!isPositiveSafeInteger(calls) ||
+		calls > MAX_CODEMODE_TRACE_LINES ||
+		!isPlainRecord(byTool) ||
+		byTool[child] !== calls
+	)
+		return false;
+	if (
+		!isPlainRecord(outcomes) ||
+		outcomes.ok !== calls ||
+		outcomes.error !== 0 ||
+		outcomes.refused !== 0 ||
+		outcomes.limit !== 0 ||
+		outcomes.cancelled !== 0 ||
+		!Array.isArray(trace) ||
+		trace.length !== calls
+	)
+		return false;
+	// Parallel child calls may settle out of order. Every ordinal must still occur exactly once.
+	const seen = new Set<number>();
+	for (const entry of trace) {
+		if (
+			!isPlainRecord(entry) ||
+			!isPositiveSafeInteger(entry.n) ||
+			entry.n > calls ||
+			seen.has(entry.n) ||
+			entry.tool !== child ||
+			entry.outcome !== "ok" ||
+			entry.producer !== undefined
+		)
+			return false;
+		seen.add(entry.n);
+	}
+	return true;
 }
 
 /**

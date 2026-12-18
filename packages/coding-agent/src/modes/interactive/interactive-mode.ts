@@ -41,6 +41,7 @@ import {
 	sliceOwnerRanges,
 	trimOwnerWords,
 } from "../../core/learning/owner-evidence-ledger.ts";
+import { isSavedProactiveDecline } from "../../core/message-phase.ts";
 import type { ForegroundRouteSnapshot } from "../../core/model-router-controller.ts";
 import type { FitnessRole } from "../../core/models/fitness-role.ts";
 import { planStepByAttempt } from "../../core/plan/plan-panel.ts";
@@ -1662,10 +1663,7 @@ export class InteractiveMode {
 		const activity = this.session.getSessionWorkState();
 		if (activity.foregroundBusy && activity.epoch !== undefined)
 			this.layout.workbench?.beginCycle(this.sessionManager.getCwd(), activity.epoch);
-		this.activityLane?.setParentVisible(this.workingVisible && !this.workingIndicatorOptions);
-		this.activityLane?.syncForegroundActivity({ ...activity, sessionId: activity.sessionId ?? "unknown" });
-		if (activity.foregroundBusy) this.runtimeStatus.mountWorkingLoader();
-		else if (this.loadingAnimation) this.runtimeStatus.stopWorkingLoader();
+		this.runtimeStatus.syncForegroundActivity(activity);
 	}
 
 	private async handleUnattendedEvent(event: AgentSessionEvent): Promise<void> {
@@ -1805,6 +1803,7 @@ export class InteractiveMode {
 			this.getMarkdownThemeWithSettings(),
 			{
 				isStreaming,
+				proactiveNudge: isStreaming && this.session.getSessionWorkState().isProactiveAngleActive,
 				showCommentary: this.hasHumanAudience,
 				transformMarkdown: this.transformMarkdownForDisplay,
 				...(byline ? { byline } : {}),
@@ -2042,6 +2041,7 @@ export class InteractiveMode {
 	): void {
 		const isRoot = entryId !== undefined || container === this.chatContainer;
 		if (message.role === "assistant") {
+			if (isRoot && isSavedProactiveDecline(this.sessionManager, message, entryId)) return;
 			this.addMessageToChat(message, { isRoot }, container, bylines);
 			for (const content of message.content) {
 				if (content.type !== "toolCall") continue;

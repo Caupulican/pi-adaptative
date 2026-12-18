@@ -1,16 +1,38 @@
 import { stripVTControlCharacters } from "node:util";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import type { DelegateToolDetails } from "../src/core/tools/delegate.ts";
 import { delegatePanelModel } from "../src/core/tools/delegate-panel.ts";
 import { executeDelegateStatusAction } from "../src/core/tools/delegate-status.ts";
 import { renderOrchestrationPanelLines } from "../src/core/tools/orchestration-panel.ts";
-import { ROUTINE_SESSION_PROMPT_TYPE } from "../src/kernel/session/parent-input-custom-types.ts";
+import {
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
+	ROUTINE_SESSION_PROMPT_TYPE,
+} from "../src/kernel/session/parent-input-custom-types.ts";
 import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
 
 beforeAll(() => initTheme("dark"));
+
+it("omits the model's nudge from direct custom previews even after expansion and redraw", () => {
+	const renderer = vi.fn();
+	const preview = new CustomMessageComponent(
+		{
+			role: "custom",
+			customType: PROACTIVE_ANGLE_CUSTOM_TYPE,
+			content: "private nudge",
+			display: true,
+			timestamp: 1,
+		},
+		renderer,
+	);
+	expect(preview.render(100)).toEqual([]);
+	preview.setExpanded(true);
+	preview.invalidate();
+	expect(preview.render(100)).toEqual([]);
+	expect(renderer).not.toHaveBeenCalled();
+});
 
 it("shows a localized scheduled check without exposing its prompt or parent metadata", async () => {
 	const previous = interfaceLanguage();

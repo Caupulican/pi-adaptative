@@ -21,8 +21,10 @@ import {
 	recalculateVisibleTreeLayout,
 } from "../../../core/export-html/session-tree-foundations.mjs";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { isProactiveDeclineText } from "../../../core/message-phase.ts";
 import { type TreeFilterMode as FilterMode, TREE_FILTER_MODES } from "../../../core/settings/settings-schema.ts";
 import { isSessionLifecycleEntry, type SessionTreeNode } from "../../../kernel/node.ts";
+import { isInternalParentPrompt } from "../../../kernel/session/parent-input-custom-types.ts";
 import { keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
@@ -66,6 +68,7 @@ class TreeList implements Component {
 	private filterMode: FilterMode = "default";
 	private searchQuery = "";
 	private toolCallMap: Map<string, ToolCallInfo> = new Map();
+	private readonly internalReplies = new Set<string>();
 	private showLabelTimestamps = false;
 	private activePathIds: Set<string> = new Set();
 	private visibleParentMap: Map<string, string | null> = new Map();
@@ -83,13 +86,14 @@ class TreeList implements Component {
 		maxVisibleLines: number,
 		initialSelectedId?: string,
 		initialFilterMode?: FilterMode,
+		isProactiveEntry?: (entryId: string) => boolean,
 	) {
 		this.currentLeafId = currentLeafId;
 		this.maxVisibleLines = maxVisibleLines;
 		this.pageRows = maxVisibleLines;
 		this.filterMode = initialFilterMode ?? "default";
 		this.flatNodes = flattenSessionTree(tree, currentLeafId ? new Set([currentLeafId]) : new Set());
-		this.indexToolCalls();
+		this.indexMessages(isProactiveEntry);
 		this.buildActivePath();
 		this.applyFilter();
 
@@ -138,11 +142,13 @@ class TreeList implements Component {
 		this.activePathIds = this.currentLeafId ? buildActivePathIds(entryById, this.currentLeafId) : new Set();
 	}
 
-	private indexToolCalls(): void {
+	private indexMessages(isProactiveEntry?: (entryId: string) => boolean): void {
 		this.toolCallMap.clear();
 		for (const flatNode of this.flatNodes) {
 			const entry = flatNode.node.entry;
 			if (entry.type === "message" && entry.message.role === "assistant") {
+				if (isProactiveDeclineText(entry.message) && isProactiveEntry?.(entry.id))
+					this.internalReplies.add(entry.id);
 				const content = (entry.message as { content?: unknown }).content;
 				if (Array.isArray(content)) {
 					for (const block of content) {
@@ -167,6 +173,7 @@ class TreeList implements Component {
 
 		this.filteredNodes = this.flatNodes.filter((flatNode) => {
 			const entry = flatNode.node.entry;
+			if (isInternalParentPrompt(entry) || this.internalReplies.has(entry.id)) return false;
 			const isCurrentLeaf = entry.id === this.currentLeafId;
 
 			// Skip assistant messages with only tool calls (no text) unless error/aborted
@@ -832,13 +839,21 @@ export class TreeSelectorComponent extends Container implements Focusable {
 		onLabelChange?: (entryId: string, label: string | undefined) => void,
 		initialSelectedId?: string,
 		initialFilterMode?: FilterMode,
+		isProactiveEntry?: (entryId: string) => boolean,
 	) {
 		super();
 
 		this.onLabelChangeCallback = onLabelChange;
 		const maxVisibleLines = Math.max(5, Math.floor(terminalHeight / 2));
 
-		this.treeList = new TreeList(tree, currentLeafId, maxVisibleLines, initialSelectedId, initialFilterMode);
+		this.treeList = new TreeList(
+			tree,
+			currentLeafId,
+			maxVisibleLines,
+			initialSelectedId,
+			initialFilterMode,
+			isProactiveEntry,
+		);
 		this.treeList.onSelect = onSelect;
 		this.treeList.onCancel = onCancel;
 		this.treeList.onLabelEdit = (entryId, currentLabel) => this.showLabelInput(entryId, currentLabel);

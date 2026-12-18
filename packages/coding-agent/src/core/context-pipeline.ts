@@ -109,6 +109,7 @@ import {
 	type SentPrefixRewriteBatch,
 } from "./context-gc.ts";
 import type { ParentExecutionPolicy } from "./delegation/parent-execution-context.ts";
+import { projectWorkerTaskMessages } from "./delegation/worker-task-provider-projection.ts";
 import { runIsolatedTextCompletion } from "./isolated-text-completion.ts";
 import type { MemoryManager } from "./memory/memory-manager.ts";
 import type { ModelRegistry } from "./model-registry.ts";
@@ -156,6 +157,8 @@ export interface ContextPolicyLane {
 /** A non-foreground lane a history is packed for (see `ContextPipeline.applyContextGc`). */
 export interface ContextGcLane {
 	readonly model: Model<Api>;
+	/** Whether the worker's current grant can read this session's stored originals. */
+	readonly canRetrieve: boolean;
 	/** Where the lane's own retention compaction starts, in context tokens. */
 	readonly compactionTriggerTokens: number | undefined;
 	/** The cache custody conversation and lane its requests are guarded on. */
@@ -336,6 +339,9 @@ export class ContextPipeline {
 		return this._contextStoreDir("gc");
 	}
 
+	private readonly canRetrieveOriginal = (tools: readonly string[] = this.deps.getActiveToolNames()) =>
+		tools.includes("artifact_retrieve");
+
 	applyPathAliases(messages: AgentMessage[], conversationKey = "foreground"): PathAliasSyncResult {
 		// A disposed owner or an unaliased tier never acquires alias storage.
 		const isActive = () => !this.deps.isDisposed() && this.deps.isPathAliasingEnabled?.() !== false;
@@ -458,8 +464,10 @@ export class ContextPipeline {
 		const { agentId, model, compactionTriggerTokens, messages, sentPrefixCount, toolNames, signal, wire } = input;
 		const sessionId = this.deps.getSessionManager().getSessionId();
 		const conversation = `worker:${agentId}`;
+		const canRetrieve = this.canRetrieveOriginal(toolNames);
 		const lane = {
 			model,
+			canRetrieve,
 			compactionTriggerTokens,
 			custody: {
 				conversation: `${sessionId}/${conversation}`,
@@ -472,7 +480,6 @@ export class ContextPipeline {
 			contextPolicy = { sessionId, auditHistory: new ContextAuditHistory(), previews: new AcceptedPromptPreviews() };
 			if (!this.deps.isDisposed()) this._workerContextPolicyLanes.set(conversation, contextPolicy);
 		}
-		const canRetrieve = toolNames.includes("artifact_retrieve");
 		return new ProviderRequestContextController({
 			runContextAudit: (history, transients) => this.runContextAudit(history, transients, contextPolicy),
 			runPromptPolicyPlanning: (report) => this.runPromptPolicyPlanning(report, contextPolicy),
@@ -480,7 +487,8 @@ export class ContextPipeline {
 				this.runPromptEnforcement(history, report, contextPolicy, { ...context, canRetrieve: () => canRetrieve }),
 			applyContextGc: (history, writePayloads, frozenBelow, frame) =>
 				this.applyContextGc(history, writePayloads, frozenBelow, lane, frame),
-			applyPathAliases: (history) => this.applyPathAliases(history, lane.conversation),
+			// Only retained rows can supply a task context. Compare their stamped bytes before aliasing paths.
+			applyPathAliases: (history) => this.applyPathAliases(projectWorkerTaskMessages(history), lane.conversation),
 			skillDiscovery: input.skillDiscovery,
 			openReplyCount: input.openReplyCount,
 			getEdgeGrants,
@@ -653,14 +661,10 @@ export class ContextPipeline {
 			// Relevance curation is the head's: a lane's enforcement reads only its own facts.
 			const curationEnabled =
 				persistedSettings.enabled && !lane && this.deps.getSettingsManager().getContextCurationSettings().enabled;
-			const canRetrieve =
-				context?.canRetrieve ?? (() => this.deps.getActiveToolNames().includes("artifact_retrieve"));
+			const canRetrieve = context?.canRetrieve ?? this.canRetrieveOriginal;
 			const settings = {
 				...persistedSettings,
-				// Runtime fact, never assumed: artifact_retrieve is a companion affordance
-				// (auto-activated alongside grep/find), not a default/global tool, so active
-				// tools can differ turn to turn -- see context-prompt-enforcement.ts's doc
-				// comment on why this is checked separately from hasAvailableRetrievalPath.
+				// The retrieval tool can disappear between turns even if the original still exists.
 				retrievalToolAvailable: persistedSettings.enabled && canRetrieve(),
 				brainRelevance: curationEnabled
 					? (scope: ContextRelevanceScope) => this._brainCurator.getRelevance(scope)
@@ -934,12 +938,7 @@ export class ContextPipeline {
 	): ContextGcResult {
 		try {
 			const settings = this.deps.getSettingsManager().getContextGcSettings();
-			// Merge the ACTIVE memory providers' own page markers (those an extension provider declares
-			// for the `memory_context` pages its lifecycle `prefetch` returns) into the semantic-memory
-			// marker list. The settings default is provider-agnostic and non-empty, so without this merge
-			// a custom marker is never recognized as a semantic-memory page and its pages accumulate raw
-			// for the life of the session — the exact growth Bug #7 GC exists to stop. The bundled
-			// transcript recall emits no page: its evidence rides the `memory_evidence` record.
+			// Include active extension markers so their memory pages age out with the built-in pages.
 			const providerMarkers = this.deps.getMemoryManager().getContextMarkers();
 			const curationSettings = this.deps.getSettingsManager().getContextCurationSettings();
 			// Curator work is collected during the pass and enqueued only from `commit()`, so the
@@ -947,6 +946,7 @@ export class ContextPipeline {
 			const pendingCuration: Array<{ key: string; content: string }> = [];
 			const result = applyContextGc(messages, {
 				...settings,
+				retrievalToolAvailable: lane?.canRetrieve ?? this.canRetrieveOriginal(),
 				semanticMemory: {
 					...settings.semanticMemory,
 					markers: [...new Set([...settings.semanticMemory.markers, ...providerMarkers])],

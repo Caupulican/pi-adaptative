@@ -1,5 +1,6 @@
 /** Notice routing for subordinate bots and active-view notice scoping across Root, bot, and team chats. */
 
+import { isInternalParentPrompt } from "../../kernel/session/parent-input-custom-types.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import {
 	HARNESS_NOTICE_CUSTOM_TYPE,
@@ -194,6 +195,7 @@ export function shouldDisplayCustomMessageInChat(
 	message: { readonly customType: string; readonly details?: unknown },
 	isRootChat: boolean,
 ): boolean {
+	if (isInternalParentPrompt(message)) return false;
 	if (!isRootChat) {
 		return message.customType !== HARNESS_NOTICE_CUSTOM_TYPE && message.customType !== PROACTIVE_NOTE_CUSTOM_TYPE;
 	}

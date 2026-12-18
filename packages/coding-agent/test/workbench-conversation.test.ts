@@ -2,10 +2,18 @@ import { stripVTControlCharacters } from "node:util";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { getAmbiguousWidthMode, setAmbiguousWidthMode, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, expect, it } from "vitest";
+import { latestAssistantText } from "../src/core/context/message-text.ts";
 import { englishText, interfaceText } from "../src/core/language/interface-text.ts";
+import { isSavedProactiveDecline } from "../src/core/message-phase.ts";
+import { withMessageSource } from "../src/kernel/message-revision.ts";
+import { NO_ADDITIONAL_ANGLE_MARKER } from "../src/kernel/session/parent-input-custom-types.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { ConversationWindow } from "../src/modes/interactive/components/conversation-window.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
+import {
+	conversationMessagesForCopy,
+	type InteractiveLayoutPort,
+} from "../src/modes/interactive/interactive-layout.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
 beforeAll(() => initTheme("dark"));
@@ -97,4 +105,85 @@ it("reports one turn error for multiple tool calls without repeating their diagn
 	expect(rows).toEqual(["", interfaceText().conversation.replyInterrupted]);
 	response.updateContent(reply([tool], "toolUse"));
 	expect(response.render(80)).toEqual([]);
+});
+
+it("withholds only the nudge control reply during streaming, including split text and route chrome", () => {
+	const response = new AssistantMessageComponent(undefined, false, undefined, {
+		proactiveNudge: true,
+		isStreaming: true,
+		byline: { text: "Route", routed: true },
+	});
+	const marker = NO_ADDITIONAL_ANGLE_MARKER;
+	const fragment = { type: "text", text: marker.slice(0, 4) } as const;
+	const declined = reply([thinking, fragment, { type: "text", text: marker.slice(4) }], "stop");
+	response.updateContent(reply([fragment], "stop"));
+	expect(response.render(80)).toEqual([]);
+	response.updateContent(declined);
+	response.setStreaming(false);
+	response.updateContent(declined);
+	response.invalidate();
+	expect(response.render(80)).toEqual([]);
+	expect(response.hasVisibleOutput()).toBe(false);
+	const ordinary = new AssistantMessageComponent(reply([{ type: "text", text: marker }], "stop"));
+	expect(ordinary.render(80).join("")).toContain(marker);
+});
+
+it("keeps nudge findings, interrupted text and genuine partial words readable", () => {
+	const response = new AssistantMessageComponent(undefined, true, undefined, {
+		proactiveNudge: true,
+		isStreaming: true,
+	});
+	const prefix = reply([{ type: "text", text: "no" }], "stop");
+	response.updateContent(prefix);
+	expect(response.render(80)).toEqual([]);
+	response.updateContent(reply([{ type: "text", text: "no remaining retries" }], "stop"));
+	expect(response.render(80).join("")).toContain("no remaining retries");
+	response.setStreaming(false);
+	response.updateContent(prefix);
+	expect(response.render(80).join("")).toContain("no");
+	response.updateContent({ ...prefix, stopReason: "error", errorMessage: "Connection failed" });
+	expect(response.render(80).join("")).toContain("Connection failed");
+	response.updateContent(reply([{ type: "text", text: `Found ${NO_ADDITIONAL_ANGLE_MARKER} in a file` }], "stop"));
+	expect(response.render(80).join("")).toContain("Found");
+});
+
+it("hides a saved decline only with wake evidence and keeps conversation and last-reply copy aligned", () => {
+	const marker = NO_ADDITIONAL_ANGLE_MARKER;
+	const saved = reply([{ type: "text", text: marker }], "stop");
+	const finding = reply([partial], "stop");
+	const ordinary = { ...saved, timestamp: 3 };
+	const streaming = { ...reply([{ type: "text", text: marker.slice(0, 4) }], "stop"), timestamp: 4 };
+	const manager = {
+		getMessageEntryId: (message: object) => (message === saved ? "declined" : undefined),
+		getProactiveAngleWakeEntryIds: () => new Set(["declined", "finding"]),
+		getBranch: () => [
+			{ type: "message", id: "typed", message: { role: "user", content: marker, timestamp: 0 } },
+			{ type: "message", id: "ordinary", message: ordinary },
+			{ type: "message", id: "finding", message: finding },
+			{ type: "message", id: "declined", message: saved },
+		],
+	};
+	expect(isSavedProactiveDecline(manager, { ...saved }, "declined")).toBe(true);
+	expect(isSavedProactiveDecline(manager, withMessageSource(saved, { ...saved }))).toBe(true);
+	expect(isSavedProactiveDecline(manager, { ...saved })).toBe(false);
+	expect(isSavedProactiveDecline(manager, { ...saved, stopReason: "aborted" }, "declined")).toBe(false);
+	const inspection = reply([tool], "toolUse");
+	expect(latestAssistantText([finding, inspection])).toBeUndefined();
+	expect(
+		latestAssistantText([finding, inspection, saved], (message) => !isSavedProactiveDecline(manager, message)),
+	).toBe(partial.text);
+	const port = {
+		getSession: () => ({
+			peekPathAliasTable: () => ({ entries: [] }),
+			getSessionWorkState: () => ({ phase: "retrying", isProactiveAngleActive: true }),
+		}),
+		getSessionManager: () => manager,
+		getStreamingMessage: () => streaming,
+		getTargetMessagesForCopy: () => undefined,
+	} as unknown as InteractiveLayoutPort;
+	expect(Array.from(conversationMessagesForCopy(port))).toEqual([
+		{ role: "user", content: marker, timestamp: 0 },
+		ordinary,
+		finding,
+	]);
 });

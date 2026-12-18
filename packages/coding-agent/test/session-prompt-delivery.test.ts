@@ -17,6 +17,7 @@ import {
 import { entryTurnOrigin, isHostReservedCustomType } from "../src/core/turn-origin.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
+import { PROACTIVE_ANGLE_CUSTOM_TYPE } from "../src/kernel/session/parent-input-custom-types.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
@@ -75,6 +76,9 @@ function fixture(schedule: RoutineScheduleInput = window) {
 	const input = routineParentInput(delivery);
 	const runCommittedHistory = vi.fn();
 	const prepareHistory = vi.fn<ParentInputDeliveryDeps["prepareHistory"]>();
+	const shouldSkipPendingTurnInput = vi.fn<NonNullable<ParentInputDeliveryDeps["shouldSkipPendingTurnInput"]>>(
+		(pending) => obsoleteSessionPrompt(store, manager.getEntry(pending.entryId), clock),
+	);
 	const warn = vi.fn();
 	const alarms = new Map<() => void, number>();
 	const timers = {
@@ -105,8 +109,7 @@ function fixture(schedule: RoutineScheduleInput = window) {
 			prepareHistory,
 			warn,
 			holdLateWork: () => {},
-			shouldSkipPendingTurnInput: (pending) =>
-				obsoleteSessionPrompt(store, manager.getEntry(pending.entryId), clock),
+			shouldSkipPendingTurnInput,
 			withScheduledPromptBinding: (bind) => store.withRoutineReadLock(bind),
 			scheduledPromptTimers: () => timers,
 		},
@@ -131,6 +134,7 @@ function fixture(schedule: RoutineScheduleInput = window) {
 		send,
 		controller,
 		warn,
+		shouldSkipPendingTurnInput,
 		prepareHistory,
 		runCommittedHistory,
 		alarms,
@@ -207,6 +211,45 @@ it("retires the singleton when preparation crosses closing time before any provi
 	expect(f.manager.getParentInputWake()).toBeUndefined();
 	expect(f.manager.getSkippedParentInputIds().has(f.input.deliveryId)).toBe(true);
 });
+
+it.each(["recovery", "preparation", "first binding"] as const)(
+	"retires a proactive reminder that loses its work during %s without a paid retry",
+	async (stage) => {
+		const f = fixture();
+		await f.controller.deliver({
+			deliveryId: "nudge",
+			payloadDigest: "1".repeat(64),
+			origin: captureWorkerReceiptOrigin(f.manager),
+			message: { customType: PROACTIVE_ANGLE_CUSTOM_TYPE, content: "Inspect the caller.", display: false },
+		});
+		f.shouldSkipPendingTurnInput.mockReturnValue(false);
+		const expire = () => {
+			f.shouldSkipPendingTurnInput.mockReturnValue(true);
+		};
+		if (stage === "recovery") {
+			f.manager.beginParentInputWake();
+			expire();
+		} else if (stage === "preparation") {
+			f.prepareHistory.mockImplementationOnce(expire);
+		} else {
+			f.runCommittedHistory.mockImplementationOnce(async () => {
+				expire();
+				expect(() => f.manager.getActiveParentInputWake()).toThrow(/obsolete/);
+				// Even if work reappears, a nested retry cannot revive this refused opening.
+				f.shouldSkipPendingTurnInput.mockReturnValue(false);
+				expect(() => f.manager.getActiveParentInputWake()).toThrow(/obsolete/);
+			});
+		}
+		f.controller.start();
+		await f.controller.settled();
+		expect(f.runCommittedHistory).toHaveBeenCalledTimes(stage === "first binding" ? 1 : 0);
+		expect(f.manager.getParentInputWake()).toBeUndefined();
+		expect(f.manager.getSkippedParentInputIds().has("nudge")).toBe(true);
+		expect(f.manager.getEntries().some((entry) => entry.type === "request_snapshot")).toBe(false);
+		expect(f.warn).not.toHaveBeenCalled();
+		expect(f.alarms.size).toBe(0);
+	},
+);
 
 it.each(["propagated", "absorbed"] as const)(
 	"retires a wake when its first-binding freshness refusal is %s by the nested run",

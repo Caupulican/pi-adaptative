@@ -5,6 +5,7 @@ import { type AssistantMessage, createEmptyUsage, type UserMessage } from "@caup
 import { expect, it, vi } from "vitest";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
 import { recordLiveWorkerHandoff, recordLiveWorkerReport } from "../src/core/delegation/worker-handoff-provenance.ts";
+import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import { ContinuousChatHost, type ContinuousChatHostOptions } from "../src/core/memory/continuous-chat-host.ts";
 import { CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE } from "../src/core/memory/continuous-chat-ingest.ts";
 import {
@@ -18,8 +19,16 @@ import {
 } from "../src/core/memory/continuous-chat-tree.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
-import { createCustomMessage } from "../src/kernel/messages.ts";
+import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
+import { NO_ADDITIONAL_ANGLE_MARKER } from "../src/kernel/session/parent-input-custom-types.ts";
+import { PROACTIVE_ANGLE_CUSTOM_TYPE, parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import type { AgentMessage } from "../src/kernel/types.ts";
+
+function readLiveEntry(manager: SessionManager, message: AgentMessage) {
+	const id = manager.getMessageEntryId(message);
+	return id && manager.isEntryOnDurableBranch(id) ? manager.getEntry(id) : undefined;
+}
 
 function openChat(
 	directory: string,
@@ -47,14 +56,130 @@ function openChat(
 		isEntryPersisted: (id) => manager.isEntryPersisted(id),
 		subscribeEntriesPersisted: (listener) => manager.onEntriesPersisted(listener),
 		getParentInputConsumptionSource: () => manager.getParentInputConsumptionSource(),
-		readLiveBranchMessageEntry: (message) => {
-			const id = manager.getMessageEntryId(message);
-			return id && manager.isEntryOnDurableBranch(id) ? manager.getEntry(id) : undefined;
-		},
+		readLiveBranchMessageEntry: (message) => readLiveEntry(manager, message),
 		isLiveBranchEntry: (id) => manager.isEntryOnDurableBranch(id),
 		warn: () => {},
 	});
 }
+
+it.each(["live", "replayed", "other delivery"] as const)(
+	"counts a settled nudge once and requires its exact live turn to retain the prefix (%s)",
+	async (scenario) => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-nudge-history-"));
+		const manager = SessionManager.create(
+			directory,
+			ownerSessionStorageRoots(directory),
+			join(directory, "sessions"),
+		);
+		const closing = new AbortController();
+		let host: ContinuousChatHost | undefined;
+		try {
+			host = await openChat(directory, manager, closing.signal, async () => ({
+				sessions: [],
+				invalid: [],
+				blocked: [],
+			}));
+			if (scenario !== "replayed") await host.start();
+			const origin = captureWorkerReceiptOrigin(manager);
+			manager.appendParentInput(
+				parentInputMessage(
+					{ deliveryId: "angle", payloadDigest: "a".repeat(64), origin },
+					{
+						customType: scenario === "other delivery" ? "worker-result" : PROACTIVE_ANGLE_CUSTOM_TYPE,
+						content: "Consider another angle.",
+						display: false,
+					},
+				),
+			);
+			const wake = manager.beginParentInputWake()!;
+			const deactivate = manager.activateParentInputWake(wake.wakeId);
+			manager.appendRequestSnapshot({
+				requestId: "nudge",
+				reason: "initial",
+				api: "openai-responses",
+				provider: "fixture",
+				modelId: "fixture",
+				effectiveConfigFingerprint: "config",
+				systemFingerprint: "system",
+				toolsFingerprint: "tools",
+				historyFingerprint: "history",
+				messageEntryIds: [],
+			});
+			manager.recordParentInputWakeRequest("nudge", convertToLlm(manager.buildSessionContext().messages));
+			const answer = manager.appendMessage({
+				role: "assistant",
+				api: "openai-responses",
+				provider: "fixture",
+				model: "fixture",
+				content: [{ type: "text", text: NO_ADDITIONAL_ANGLE_MARKER }],
+				usage: createEmptyUsage(),
+				stopReason: "stop",
+				timestamp: Date.now(),
+			});
+			manager.appendProviderRequestTerminal("nudge", "completed", answer);
+			deactivate();
+			manager.settleParentInputWake(wake.wakeId);
+			if (scenario === "replayed") await host.start();
+			const { ingestor, runtime } = host;
+			await ingestor.flush();
+			const history = manager.buildSessionContext().messages;
+			const read = (message: AgentMessage) => readLiveEntry(manager, message);
+			const prove = (messages = history, end = 2) =>
+				ingestor.proveLiveArrivals(manager.getSessionId(), 0, end, messages, undefined, read);
+			expect(await runtime.store.totalMessages()).toBe(2);
+			const rows = await Promise.all([0, 1].map((id) => runtime.store.readMessageById(id)));
+			expect(rows.filter((row) => row?.kind === "work")).toMatchObject([
+				{ source: { sessionId: manager.getSessionId(), entryId: wake.inputs[0]!.entryId } },
+			]);
+			const proof = prove();
+			if (scenario !== "live") {
+				expect(proof).toBeUndefined();
+				return;
+			}
+			expect(proof?.isCurrent()).toBe(true);
+			expect(proof?.reports).toHaveLength(0);
+			expect(prove(history, 1)).toBeUndefined();
+			expect(prove(history.slice(1))).toBeUndefined();
+			expect(prove([history[0]!, history[2]!])).toBeUndefined();
+			expect(prove([{ ...history[0]! }, ...history.slice(1)])).toBeUndefined();
+			expect(prove([...history.slice(0, 2), ...history])).toBeUndefined();
+			const unrelated = createCustomMessage(
+				"worker-result",
+				"Different delivery.",
+				false,
+				{},
+				new Date(1).toISOString(),
+			);
+			expect(prove([...history.slice(0, 2), unrelated, history[2]!])).toBeUndefined();
+			expect(
+				prove([...history.slice(0, 2), { role: "user", content: "Changed task.", timestamp: 1 }, history[2]!]),
+			).toBeUndefined();
+			const report = { version: 1, name: "Builder", claimId: "attempt", text: "Finished.", timestamp: Date.now() };
+			recordLiveWorkerReport(report);
+			manager.appendCustomEntry(CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE, report);
+			await ingestor.flush();
+			expect(prove(history, 3)).toBeUndefined();
+			const authority = {
+				attemptIds: [report.claimId],
+				isReportOnBranch: (id: string) => manager.isEntryOnDurableBranch(id),
+			};
+			const handoff = ingestor.proveLiveArrivals(manager.getSessionId(), 0, 3, history, authority, read);
+			expect(handoff?.reports).toEqual([{ id: 2, attemptId: report.claimId, name: report.name }]);
+			// The prompt, manifest and answer remain on this branch. The settlement does not.
+			manager.branch(answer);
+			expect(proof?.isCurrent()).toBe(false);
+			expect(handoff?.isCurrent()).toBe(false);
+			expect(prove()).toBeUndefined();
+		} finally {
+			closing.abort();
+			try {
+				await host?.dispose();
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		}
+	},
+);
 
 it.each(["none", "before notes", "before marker", "after marker"] as const)(
 	"recovers sessions created during and after migration exactly once across restart (interruption %s)",

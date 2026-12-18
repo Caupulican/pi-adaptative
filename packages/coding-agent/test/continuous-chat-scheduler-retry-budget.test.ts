@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import { type ContinuousChatClaim, ContinuousChatScheduler } from "../src/core/memory/continuous-chat-scheduler.ts";
 
 const directories: string[] = [];
@@ -29,6 +30,49 @@ function wakeAfterFailure(queue: ContinuousChatScheduler, failures: number): voi
 }
 
 describe("continuous chat failure budget", () => {
+	it("selects only endpoints in the fresh range without advancing over unadmitted history", () => {
+		const queue = scheduler();
+		queue.arrival(6);
+		const range = { firstMessage: 2, end: 4 };
+		expect(queue.claim(range)).toBeUndefined();
+		expect(queue.snapshot().nextLeaf).toBe(0);
+		for (let i = 0; i < 6; i++) queue.deferModelWork();
+		expect(queue.claim(range)).toMatchObject({ level: 0, ordinal: 2 });
+		expect(queue.claim(range)).toMatchObject({ level: 0, ordinal: 3 });
+		expect(queue.claim(range)).toBeUndefined();
+		queue.complete({ level: 0, ordinal: 2 });
+		queue.complete({ level: 0, ordinal: 3 }, { level: 1, ordinal: 1 });
+		expect(queue.claim(range)).toMatchObject({ level: 1, ordinal: 1 });
+		expect(queue.snapshot().builtLeafPrefix).toBe(0);
+		expect(claim(queue)).toMatchObject({ level: 0, ordinal: 0 });
+	});
+
+	it("rechecks legacy deferred pairs for local merging once and leaves deferred leaves alone", () => {
+		const queue = scheduler();
+		queue.arrival(3);
+		queue.complete(claim(queue));
+		queue.complete(claim(queue), { level: 1, ordinal: 0 });
+		queue.deferModelWork();
+		queue.deferModelWork();
+		expect(queue.peekLocal()).toBeUndefined();
+		schedulers.pop()!.close();
+		const databasePath = join(directories.at(-1)!, "queue.sqlite");
+		{
+			using db = openSqliteDatabase({ databasePath });
+			db.exec("UPDATE scheduler_rules SET length_rule=2");
+		}
+		const upgraded = ContinuousChatScheduler.open(databasePath, false);
+		schedulers.push(upgraded);
+		expect(upgraded.peekLocal()).toEqual({ level: 1, ordinal: 0 });
+		upgraded.deferModelWork();
+		expect(upgraded.peekLocal()).toBeUndefined();
+		schedulers.pop()!.close();
+		const reopened = ContinuousChatScheduler.open(databasePath, false);
+		schedulers.push(reopened);
+		expect(reopened.peekLocal()).toBeUndefined();
+		expect(claim(reopened)).toMatchObject({ level: 1, ordinal: 0 });
+	});
+
 	it("does not count released claims or duplicate release acknowledgements as failures", () => {
 		const queue = scheduler();
 		for (let i = 0; i < 8; i++) {

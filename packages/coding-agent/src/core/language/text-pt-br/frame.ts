@@ -48,6 +48,7 @@ export const FRAME = {
 		waiting: "Aguardando",
 		working: "Trabalhando",
 		thinking: "Pensando",
+		nudging: "Lembrando o agente…",
 		subagentsWorking: "Subagentes trabalhando",
 		awaitingSubagents: "Aguardando subagentes",
 		agentsQueued: "Agentes na fila",

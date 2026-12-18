@@ -1,9 +1,10 @@
 /** Verifies the Workbench's single status row, its live clock, and the priority of actionable states. */
 import { stripVTControlCharacters } from "node:util";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
-import { Container, Text, visibleWidth } from "@caupulican/pi-tui";
+import { Container, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { deriveSessionWorkState } from "../src/core/session-work-state.ts";
 import { createVersionedMessageHistory } from "../src/kernel/message-revision.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -18,6 +19,7 @@ import {
 } from "../src/modes/interactive/components/operator-pov-bar.ts";
 import { WorkbenchComponent } from "../src/modes/interactive/components/workbench.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
+import { RuntimeStatusController } from "../src/modes/interactive/runtime-status-controller.ts";
 import { WorkbenchViewProjection } from "../src/modes/interactive/workbench-view-projection.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
@@ -98,9 +100,73 @@ function statusBar(
 	return new OperatorPovBarComponent(
 		() => segments,
 		() => {},
-		() => lane.readStatusRow(indicator),
+		() => lane.readStatusRow(indicator, sourceOverrides.getSessionWorkState?.()),
 	);
 }
+
+it.each([false, true])(
+	"keeps the nudge distinct from passive workers and the next owner turn (loader %s)",
+	(loader) => {
+		const container = new Container();
+		const runtime = new RuntimeStatusController({
+			ui: { requestRender: vi.fn() } as unknown as TUI,
+			statusContainer: container,
+			activityLane: lane,
+			hasHumanAudience: true,
+			isStreaming: () => true,
+			isThinkingHidden: () => true,
+		});
+		if (loader) runtime.setWorkingIndicator({ frames: ["*"] });
+		const state = (epoch?: number, nudge = false) =>
+			deriveSessionWorkState({
+				sessionId: "root",
+				epoch,
+				isStreaming: !!epoch,
+				hasSubmissionLease: !!epoch,
+				isRunActive: !!epoch,
+				isProactiveAngleActive: nudge,
+				isRetrying: false,
+				isCompacting: false,
+				hasRunningWorker: true,
+			});
+		let work = state();
+		const row = (width = 100) =>
+			stripVTControlCharacters(
+				statusBar({}, (limit) => container.render(limit), { getSessionWorkState: () => work }).render(width)[0]!,
+			);
+		runtime.syncForegroundActivity(work);
+		expect(row()).toContain("Waiting for subagents");
+		lane.updateCanonical("root", { laneRecords: [{ laneId: "one", type: "worker", status: "running" }] });
+		expect(row()).toContain("Waiting for subagents");
+		expect(row(20)).toContain("Waiting");
+		work = state(1, true);
+		runtime.syncForegroundActivity(work, true);
+		const message = assistant(0, 0);
+		message.content.push({ type: "thinking", thinking: "hidden" });
+		runtime.updateRuntimeStatus(message);
+		expect(row()).toContain("Nudging the agent…");
+		message.content.push({ type: "text", text: "no_additional_angle", textSignature: '{"phase":"commentary"}' });
+		runtime.updateRuntimeStatus(message);
+		expect(row()).toContain("Nudging the agent…");
+		expect(row()).not.toMatch(/no_additional_angle|Waiting for subagents|Thinking/);
+		expect(row(20)).toContain("Nudging");
+		now += 60_000;
+		if (!loader) expect(row(10)).toContain("Nudg");
+		runtime.syncForegroundActivity({ ...work, sessionId: "other" });
+		expect(row()).toContain("Nudging the agent…");
+		runtime.syncForegroundActivity(work);
+		lane.updateCanonical("root", { laneRecords: [{ laneId: "one", type: "worker", status: "running" }] });
+		work = state();
+		runtime.syncForegroundActivity(work);
+		expect(row()).toContain("Waiting for subagents");
+		expect(row()).not.toContain("Nudging");
+		work = state(2);
+		runtime.syncForegroundActivity(work, true);
+		expect(row()).toContain("Working");
+		expect(row()).not.toMatch(/Nudging|Waiting for subagents/);
+		runtime.syncForegroundActivity(state());
+	},
+);
 
 it.each(["stacked", "columns"] as const)("uses one status row in the %s layout", (layout) => {
 	const editor = new Container();
@@ -296,7 +362,8 @@ it("rechecks the root draft, bindings and compaction on each paint without rerea
 	session.isCompacting = false;
 	session.isStreaming = false;
 	expect(row()).not.toContain("send now");
-	expect(stripVTControlCharacters(lane.readStatusRow(undefined, true)!.render(80))).toContain("Enter send now");
+	const busy = { phase: "foreground_preparing" as const, foregroundBusy: true };
+	expect(stripVTControlCharacters(lane.readStatusRow(undefined, busy)!.render(80))).toContain("Enter send now");
 	session.isRetrying = true;
 	expect(row()).toContain("Enter send now");
 	keys.submit = "";

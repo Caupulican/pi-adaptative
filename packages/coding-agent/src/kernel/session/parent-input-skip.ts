@@ -1,6 +1,6 @@
 /** Parse durable parent input skips and protect selected or already-bound inputs from retirement. */
 import { isPlainRecord, isSha256Hex } from "../utils/value-guards.ts";
-import { ROUTINE_SESSION_PROMPT_TYPE } from "./parent-input-custom-types.ts";
+import { PROACTIVE_ANGLE_CUSTOM_TYPE, ROUTINE_SESSION_PROMPT_TYPE } from "./parent-input-custom-types.ts";
 import type { ParentInputWake, ParentNoteSelection, PersistedParentInput } from "./parent-input-ledger.ts";
 import type { SessionEntry } from "./session-entries.ts";
 
@@ -38,28 +38,37 @@ export function parentInputSkipOf(entry: SessionEntry): ParentInputSkip | undefi
 	};
 }
 
-export function canSkipScheduledWake(
+/** Only these two producers can withdraw a selected turn before its first request. */
+export function obsoleteTurnReason(customType: string): string | undefined {
+	if (customType === ROUTINE_SESSION_PROMPT_TYPE) return "obsolete_session_prompt";
+	if (customType === PROACTIVE_ANGLE_CUSTOM_TYPE) return "obsolete_angle";
+}
+
+export function canRetireUnboundWake(
 	wake: ParentInputWake | undefined,
 	input: PersistedParentInput,
 	entry: SessionEntry | undefined,
 	reason: string,
 	bound: boolean,
 ): boolean {
+	if (entry?.type !== "custom_message" || entry.id !== input.entryId) return false;
+	const expected = obsoleteTurnReason(entry.customType);
 	const item = wake?.inputs[0];
 	return (
-		reason === "obsolete_session_prompt" &&
+		expected !== undefined &&
+		expected === reason &&
 		!bound &&
 		!wake?.completed &&
 		wake?.inputs.length === 1 &&
+		input.metadata.mode === "turn" &&
 		item?.entryId === input.entryId &&
 		item.deliveryId === input.metadata.deliveryId &&
 		item.payloadDigest === input.metadata.payloadDigest &&
-		entry?.type === "custom_message" &&
-		entry.customType === ROUTINE_SESSION_PROMPT_TYPE
+		(!wake.scope || entry.customType === wake.scope)
 	);
 }
 
-/** A selected or bound input cannot be skipped, except an unbound scheduled manifest retired before activation. */
+/** Never retire a selected manifest while active or after its first binding. */
 export function parentInputSelected(
 	input: PersistedParentInput,
 	planned: ParentNoteSelection | undefined,
@@ -77,6 +86,6 @@ export function parentInputSelected(
 		Array.from(owners).some((owner) => selected(owner.selection)) ||
 		bound ||
 		((wake?.inputs.some((item) => item.deliveryId === input.metadata.deliveryId) ?? false) &&
-			!(mayRetireWake && canSkipScheduledWake(wake, input, entry, reason, bound)))
+			!(mayRetireWake && canRetireUnboundWake(wake, input, entry, reason, bound)))
 	);
 }

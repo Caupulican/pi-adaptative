@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { validateToolArguments } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
+import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import type { WorkerAgentControlPort } from "../src/core/delegation/worker-agent-control.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
 import { formatFanoutHeader, parseFanoutHeader } from "../src/core/delegation/worker-fanout-header.ts";
@@ -669,6 +670,9 @@ it("accepts delegate transcript envelopes up to 48 KiB messages / 64 KiB control
 	const readWorkerAgentTranscript = vi.fn(() => ({
 		agentId: "worker-1",
 		cursor: 0,
+		cursorTag: "start",
+		resumeCursor: 70,
+		resumeTag: "end",
 		messages: Array.from({ length: 64 }, (_, index) => ({
 			role: "user" as const,
 			content: `msg-${index}:${"x".repeat(600)}`,
@@ -684,10 +688,19 @@ it("accepts delegate transcript envelopes up to 48 KiB messages / 64 KiB control
 			workerAgentControl: { readWorkerAgentTranscript } as unknown as WorkerAgentControlPort,
 		}),
 	);
-	const result = await tool.execute("tr", { action: "transcript", agentId: "worker-1", maxMessages: 64 });
+	const match = searchCodeModeCatalog([tool], { query: "delegate" }).matches[0]!;
+	expect(match.signature).toContain('{ action: "transcript"; agentId: string }');
+	expect(match.signature).not.toContain('{ action: "transcript" }');
+	const result = await tool.execute("tr", { action: "transcript", agentId: "worker-1", cursor: 0, maxMessages: 64 });
 	expect(result.isError).toBeUndefined();
+	const text = result.content[0];
+	expect(text?.type === "text" && JSON.parse(text.text)).toMatchObject({
+		cursor: 0,
+		resumeCursor: 70,
+		resumeTag: "end",
+	});
 	expect(readWorkerAgentTranscript).toHaveBeenCalledWith(
 		"worker-1",
-		expect.objectContaining({ maxMessages: 64, maxBytes: 48 * 1024 }),
+		expect.objectContaining({ cursor: 0, maxMessages: 64, maxBytes: 48 * 1024 }),
 	);
 });

@@ -6,7 +6,7 @@ import { VersionedMessageFilter } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
 import {
 	hiddenParentInputIds,
-	isSkippedScheduledWake,
+	isSkippedParentWake,
 	PARENT_INPUT_WAKE_CUSTOM_TYPE,
 	type ParentNoteSelection,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
@@ -32,6 +32,7 @@ function hiddenParentInput(
 	message: AgentMessage,
 	hiddenIds: ReadonlySet<string>,
 	skipped: ReadonlySet<string>,
+	isAngleInput: (entryId: string) => boolean,
 ): boolean {
 	const id = savedInputId(message);
 	if (id !== false && hiddenIds.has(id)) return true;
@@ -39,7 +40,7 @@ function hiddenParentInput(
 		skipped.size > 0 &&
 		message.role === "custom" &&
 		message.customType === PARENT_INPUT_WAKE_CUSTOM_TYPE &&
-		isSkippedScheduledWake(
+		isSkippedParentWake(
 			{
 				type: "custom_message",
 				id: "",
@@ -51,6 +52,7 @@ function hiddenParentInput(
 				details: message.details,
 			},
 			skipped,
+			isAngleInput,
 		)
 	);
 }
@@ -115,8 +117,12 @@ export function projectParentInputs(
 ): AgentContextPlanFn {
 	let hidden: ReadonlySet<string> = new Set();
 	let skippedIds: ReadonlySet<string> = new Set();
+	const isAngleInput = (entryId: string): boolean => {
+		const entry = manager.getEntry?.(entryId);
+		return entry?.type === "custom_message" && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE;
+	};
 	const createFilter = (hiddenIds: ReadonlySet<string>, skipped: ReadonlySet<string>) =>
-		new VersionedMessageFilter((message) => hiddenParentInput(message, hiddenIds, skipped));
+		new VersionedMessageFilter((message) => hiddenParentInput(message, hiddenIds, skipped, isAngleInput));
 	let inputFilter = createFilter(hidden, skippedIds);
 	let outputFilter = createFilter(hidden, skippedIds);
 	// A compacted history can move or remove an owner. Always recheck the stamp at the cached position.
@@ -173,7 +179,7 @@ export function projectParentInputs(
 				(!selection || selection.isCurrent())
 			);
 		};
-		const keep = (message: AgentMessage) => !hiddenParentInput(message, hiddenIds, skipped);
+		const keep = (message: AgentMessage) => !hiddenParentInput(message, hiddenIds, skipped, isAngleInput);
 		const keepInput = window ? (message: AgentMessage): boolean => admitted(message) && keep(message) : keep;
 		const filter = (messages: AgentMessage[], projection: VersionedMessageFilter): AgentMessage[] =>
 			hiddenIds.size === 0 && messageHistoryVersion(messages) ? messages : projection.filter(messages);
@@ -182,6 +188,16 @@ export function projectParentInputs(
 		const windowNarrowsHistory = window?.hasExcludedHistory === true || messages.length !== ordinarilyVisible.length;
 		// An owner can steer into this wake after it starts. Only the admitted window may select their held notes.
 		const selection = manager.captureParentNotes(messages, epoch);
+		const activeAngleWake = Boolean(wake?.inputs.some((item) => isAngleInput(item.entryId)));
+		const tailWake =
+			activeAngleWake &&
+			wake?.inputs.length === 1 &&
+			window &&
+			!windowNarrowsHistory &&
+			!selection &&
+			!retained.length
+				? wake.wakeId
+				: undefined;
 		const sourceLength = request.messages.length;
 		const sourcePrefix = Math.min(sourceLength, request.sentPrefixCount);
 		let sentPrefixCount = sourcePrefix;
@@ -200,6 +216,7 @@ export function projectParentInputs(
 		const plan = await base(
 			{
 				...request,
+				activeParentWakeId: tailWake,
 				messages,
 				sentPrefixCount,
 				...(request.wire
@@ -237,12 +254,6 @@ export function projectParentInputs(
 		const excludedEntryIds =
 			manager.getProactiveAngleWakeEntryIds?.() ??
 			(manager.getBranch ? proactiveAngleWakeEntryIds(manager.getBranch(), manager.getSessionId?.()) : undefined);
-		const activeAngleWake = Boolean(
-			wake?.inputs.some((item) => {
-				const entry = manager.getEntry?.(item.entryId);
-				return entry?.type === "custom_message" && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE;
-			}),
-		);
 		inheritHistoryWork(projected, requestMessages);
 		return {
 			...plan,
@@ -258,7 +269,7 @@ export function projectParentInputs(
 					}
 				: {}),
 			// A mid-history selection or a restricted window requires its own history. A tail wake can extend it.
-			...((batches.length || windowNarrowsHistory || (wake && !resumeWake)) && history
+			...((batches.length || windowNarrowsHistory || (wake && !resumeWake && !tailWake)) && history
 				? {
 						providerHistory: {
 							...history,

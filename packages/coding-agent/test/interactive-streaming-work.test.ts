@@ -18,9 +18,9 @@ function reply(text: string, hidden = false): AssistantMessage {
 	};
 }
 
-function stream() {
+function stream(proactiveNudge = false) {
 	vi.useFakeTimers();
-	const component = { updateContent: vi.fn(), setStreaming: vi.fn(), setHideThinkingBlock: vi.fn() };
+	const component = { proactiveNudge, updateContent: vi.fn(), setStreaming: vi.fn(), setHideThinkingBlock: vi.fn() };
 	const tool = { updateResult: vi.fn(), updateArgs: vi.fn(), setArgsComplete: vi.fn() };
 	const footer = { invalidate: vi.fn() };
 	const runtimeStatus = { updateRuntimeStatus: vi.fn() };
@@ -91,6 +91,16 @@ it("coalesces a burst into one paint, flushing a pending paint at tool and final
 	expect(component.updateContent).toHaveBeenLastCalledWith(end);
 	expect(events.getStreamingMessage()).toBeUndefined();
 	expect(footer.invalidate).toHaveBeenCalledTimes(2);
+});
+
+it("only records visible progress once a nudge produces a finding", async () => {
+	const { events, delta, activityLane } = stream(true);
+	await events.handle({ type: "message_start", message: reply("") });
+	await delta(reply("no_add"));
+	expect(activityLane.markFirstToken).toHaveBeenLastCalledWith("runtime:turn", "hidden");
+	await delta(reply("no_add is a missing symbol"));
+	expect(activityLane.markFirstToken).toHaveBeenLastCalledWith("runtime:turn", "visible");
+	events.dispose();
 });
 
 it("records hidden activity without repeated rendering and reveals the latest partial on demand", async () => {

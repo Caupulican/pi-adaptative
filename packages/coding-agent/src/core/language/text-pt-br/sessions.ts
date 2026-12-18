@@ -272,6 +272,8 @@ export const SESSIONS = {
 		output: "Saída:",
 		cacheRead: "Leitura de cache:",
 		cacheWrite: "Escrita de cache:",
+		cacheBreaks: (expected: string, unexpected: string) =>
+			`Quebras de cache registradas (com subagentes) · ${expected} previstas · ${unexpected} imprevistas`,
 		cost: "Custo",
 		modelRouter: "Roteador de modelos",
 	},

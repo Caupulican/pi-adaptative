@@ -27,6 +27,8 @@ export interface ContinuousChatTreeNode extends ContinuousChatNodeCoordinate {
 	children?: [ContinuousChatNodeCoordinate, ContinuousChatNodeCoordinate];
 	/** Record projection used by this build; absent is the original generation zero. */
 	projectionRevision?: number;
+	/** Derived from the source kinds and propagated only through two known tool subtrees. Older nodes omit it. */
+	toolOnly?: boolean;
 }
 
 export function continuousChatNodeMessageCount(level: number): number {
@@ -89,6 +91,7 @@ export function createContinuousChatLeaf(record: ContinuousChatRecord, summary?:
 		ordinal: record.id,
 		text,
 		date: record.date,
+		toolOnly: record.kind === "tool" || record.kind === "echo",
 	});
 }
 
@@ -104,6 +107,7 @@ export function createContinuousChatParent(
 		...coordinate,
 		text,
 		date: left.date,
+		toolOnly: left.toolOnly === true && right.toolOnly === true,
 		children: [
 			{ level: left.level, ordinal: left.ordinal },
 			{ level: right.level, ordinal: right.ordinal },
@@ -126,6 +130,7 @@ function createContinuousChatTreeNode(input: {
 	ordinal: number;
 	text: string;
 	date: string;
+	toolOnly: boolean;
 	children?: [ContinuousChatNodeCoordinate, ContinuousChatNodeCoordinate];
 }): ContinuousChatTreeNode {
 	continuousChatNodeFirstMessage(input);
@@ -141,6 +146,7 @@ function createContinuousChatTreeNode(input: {
 		text: input.text,
 		size,
 		date: input.date,
+		toolOnly: input.toolOnly,
 	};
 	if (input.children !== undefined) node.children = input.children;
 	return node;
@@ -171,12 +177,14 @@ export function parseContinuousChatTreeNode(value: unknown): ContinuousChatTreeN
 	if (!isNonNegativeSafeInteger(value.size) || Buffer.byteLength(value.text, "utf8") !== value.size) return undefined;
 	if (value.size > CONTINUOUS_CHAT_NODE_MAX_BYTES) return undefined;
 	if (value.projectionRevision !== undefined && !isNonNegativeSafeInteger(value.projectionRevision)) return undefined;
+	if (value.toolOnly !== undefined && typeof value.toolOnly !== "boolean") return undefined;
 	const node: ContinuousChatTreeNode = {
 		schemaVersion: CONTINUOUS_CHAT_TREE_SCHEMA_VERSION,
 		...coordinate,
 		text: value.text,
 		size: value.size,
 		date: value.date,
+		...(value.toolOnly === undefined ? {} : { toolOnly: value.toolOnly }),
 		...(value.projectionRevision === undefined ? {} : { projectionRevision: value.projectionRevision as number }),
 	};
 	if (value.children !== undefined) {

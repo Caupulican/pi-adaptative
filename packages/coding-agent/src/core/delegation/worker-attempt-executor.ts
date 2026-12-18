@@ -36,7 +36,12 @@ import type {
 	WorkerAgentControlCoordinator,
 	WorkerMailboxConversationMessage,
 } from "./worker-agent-control-coordinator.ts";
-import { bindWorkerAttemptTools, workerExecutionEvidence } from "./worker-attempt-tools.ts";
+import {
+	bindWorkerAttemptTools,
+	type WorkerWriteEvidence,
+	workerExecutionEvidence,
+	workerWriteCitation,
+} from "./worker-attempt-tools.ts";
 import type { WorkerPeerDispatch } from "./worker-control-transcript.ts";
 import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
 import type {
@@ -49,7 +54,7 @@ import { parentContinuationWords, readWorkerFollowUp } from "./worker-follow-up-
 import { createWorkerHostTools, WORKER_HOST_TOOL_NAMES } from "./worker-host-tools.ts";
 import { appendWorkerKnowledgeContext } from "./worker-knowledge-context.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
-import { type NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
+import { WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
 import { peerTaskPrompt } from "./worker-peer-prompt.ts";
 import { estimateWorkerPrefixTokens, markWorkerBirthBoundary, reserveWorkerPrefix } from "./worker-prefix-warmer.ts";
 import { runProviderCompletionWithBackoff } from "./worker-provider-backoff.ts";
@@ -76,7 +81,9 @@ import {
 	workerCompletionCallbackFailure,
 } from "./worker-runner.ts";
 import { prepareWorkerAttemptPrompt, workerAttemptProviderTools } from "./worker-system-prompt.ts";
+import { projectWorkerTaskMessages } from "./worker-task-provider-projection.ts";
 import { captureWorkerTerminalOutputArtifact } from "./worker-terminal-output-artifact.ts";
+import { nativeTaskControl } from "./worker-transcript-projection.ts";
 import { flushFinalWorkerUsage, WorkerUsageAccounting } from "./worker-usage-accounting.ts";
 
 export interface RecoveredWorkerTerminalCompletion {
@@ -826,14 +833,13 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									peerPrompt?.text ?? userPrompt,
 									peerPrompt ? peerPrompt.body : input.userPromptBody,
 									peerPrompt ? peerPrompt.context(taskContext) : taskContext,
-									peerPrompt?.control,
+									peerPrompt?.control ?? nativeTaskControl(options, input),
 								),
 						);
-						let history: Message[] = [];
 						let completion: IsolatedCompletionResult;
 						const attemptProviderCompletion = async (): Promise<IsolatedCompletionResult> => {
 							const transcriptCommit = options.conversation.beginTranscriptCommit();
-							history = transcriptCommit.history;
+							const { history } = transcriptCommit;
 							const birth = options.conversation.readBirthView();
 							workerCache = cacheOptions(history, earlierSession !== undefined, birth);
 							const historyLength = history.length;
@@ -936,7 +942,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							};
 							const preparedTools = new Map<string, { requestId: string; name: string; args: unknown }>();
 							const admittedCalls = new Set<string>();
-							const successfulMutations = new Map<string, NativeWriteCompletion>();
+							const successfulMutations = new Map<string, WorkerWriteEvidence>();
 							let stopAdmission: (() => void) | undefined;
 							let stopExecution: (() => void) | undefined;
 							let committed = false;
@@ -1092,19 +1098,19 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 												}
 												options.toolSurface.assertHealthy();
 												if (!admittedCalls.delete(toolCall.id)) return undefined;
-												let duplicateNote: string | undefined;
-
 												signal.throwIfAborted();
 												options.toolSelection?.complete(toolCall.id, !isError, result.content);
 												admittedToolSelectionIds.delete(toolCall.id);
 												const mutation = successfulMutations.get(toolCall.id);
 												successfulMutations.delete(toolCall.id);
-												if (mutation && !isError)
-													duplicateNote = await options.reviewNewCode?.({
-														toolName: toolCall.name,
-														args,
-														cwd: options.cwd,
-													});
+												const duplicateNote =
+													mutation?.kind === "direct" && !isError
+														? await options.reviewNewCode?.({
+																toolName: toolCall.name,
+																args,
+																cwd: options.cwd,
+															})
+														: undefined;
 												signal.throwIfAborted();
 												const request = requireRequest(requestId);
 												const receiptNote = recordCommandReceipt(
@@ -1120,19 +1126,14 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 													reportHandshake,
 												);
 												await observeToolCall(toolCall.name, args, isError);
-												const recordedPath =
-													reportHandshake && !isError ? mutation?.recordedPath : undefined;
+												const writeNote = reportHandshake && workerWriteCitation(mutation, isError);
 												const fenced = fenceToolOutput(toolCall.name, result.content);
-												if (!duplicateNote && !receiptNote && !recordedPath)
+												if (!duplicateNote && !receiptNote && !writeNote)
 													return fenced === result.content ? undefined : { content: fenced };
 												const content = fenced.slice();
 												if (duplicateNote) content.push({ type: "text", text: duplicateNote });
 												if (receiptNote) content.push({ type: "text", text: receiptNote });
-												if (recordedPath)
-													content.push({
-														type: "text",
-														text: `Host recorded this file change. Use ${JSON.stringify(recordedPath)} as submit_report.changes[].file. If you only used file tools, use checks: [].`,
-													});
+												if (writeNote) content.push({ type: "text", text: writeNote });
 												return { content };
 											} catch (error) {
 												retainCallbackFailure(error);
@@ -1276,140 +1277,124 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											}),
 										// The same per-request projection root gets: the conversation's own retention
 										// compaction, then context GC packing what went stale, priced on this lane.
-										...(retentionPolicy || options.planRequest || options.knowledgeBroker?.projectKnowledge
-											? {
-													planContext: async ({
-														model: requestModel,
-														messages,
-														sentPrefixCount,
-														wire,
-														measureRequest,
-													}: AgentContextPlanRequest) => {
-														planningMessages = messages;
-														const retain = async (
-															policy: WorkerConversationRetentionPolicy,
-															fallback: AgentMessage[],
-														): Promise<AgentMessage[]> => {
-															try {
-																signal.throwIfAborted();
-																const retained = await options.conversation.compactProviderContext(
-																	policy,
-																	signal,
-																);
-																signal.throwIfAborted();
-																if (
-																	retained.contextUsage.tokens > policy.maxContextTokens &&
-																	!retentionWarningEmitted
-																) {
-																	retentionWarningEmitted = true;
-																	options.warn(
-																		`Worker ${options.laneId} has one retained turn larger than its context policy; the complete request still needs a capacity check.`,
-																	);
-																}
-																if (
-																	retained.status !== "compacted_verified" &&
-																	retained.status !== "compacted_deterministic"
-																) {
-																	return fallback;
-																}
-																if (retained.compacted) {
-																	options.recordCompactionOutcome?.({
-																		tokensBefore: retained.compacted.tokensBefore,
-																		tokensAfter: retained.compacted.tokensAfter,
-																		outputTokens: retained.compacted.usage?.output ?? 0,
-																	});
-																}
-																const compacted = retained.context.messages;
-																return sanitizeToolFailureContext(
-																	compacted,
-																	"",
-																	frozenPrefixLength(messages, sentPrefixCount, compacted),
-																).messages;
-															} catch (error) {
-																if (signal.aborted) {
-																	retainCallbackFailure(error);
-																	signal.throwIfAborted();
-																}
-																if (error instanceof WorkerConversationOwnershipError) {
-																	retainCallbackFailure(error);
-																	throw error;
-																}
-																if (!retentionWarningEmitted) {
-																	retentionWarningEmitted = true;
-																	options.warn(
-																		`Worker context retention failed: ${error instanceof Error ? error.message : String(error)}`,
-																	);
-																}
-																return fallback;
-															}
-														};
-														let retained = retentionPolicy
-															? await retain(retentionPolicy, messages)
-															: messages;
-														let capacityPolicy = retentionPolicy;
-														let previousTokens = Number.POSITIVE_INFINITY;
-														for (let recovery = 0; ; recovery++) {
-															signal.throwIfAborted();
-															const frozenBelow = frozenPrefixLength(
-																messages,
-																sentPrefixCount,
-																retained,
-															);
-															const plan: AgentContextPlan = planRequest
-																? await planRequest(retained, frozenBelow, signal, wire)
-																: { messages: retained };
-															const projectKnowledge = options.knowledgeBroker?.projectKnowledge;
-															if (!projectKnowledge) return plan;
-															if (!measureRequest) {
-																plan.discard?.();
-																throw new Error(
-																	"Worker knowledge requires current request measurement.",
-																);
-															}
-															const fitted = await appendWorkerKnowledgeContext({
-																plan,
-																model: requestModel ?? options.model,
-																measureRequest,
-																projectKnowledge,
-																compactionReserveTokens: options.knowledgeCompactionReserveTokens ?? 0,
-																maxOutputTokens: workerOutputTokenCeiling,
-																remainingTokenAllowance: () =>
-																	options.toolSurface.gateway?.remainingContextTokenBudget(),
-																signal,
-															});
-															if (fitted.kind === "ready") return fitted.plan;
-															plan.discard?.();
-															if (
-																!capacityPolicy ||
-																recovery >= 3 ||
-																fitted.promptTokens >= previousTokens
-															)
-																throw new Error(
-																	`Worker context capacity exhausted: current status requires ${fitted.promptTokens} estimated tokens, limit ${fitted.limitTokens}, after ${recovery} retention retries.`,
-																);
-															previousTokens = fitted.promptTokens;
-															const deficit = fitted.promptTokens - fitted.limitTokens;
-															const target = Math.max(
-																2,
-																Math.min(
-																	capacityPolicy.maxContextTokens - 1,
-																	estimateContextTokens(retained).tokens - deficit,
-																),
-															);
-															capacityPolicy = {
-																...capacityPolicy,
-																maxContextTokens: target,
-																keepRecentTokens: Math.min(
-																	capacityPolicy.keepRecentTokens,
-																	Math.floor(target / 2),
-																),
-															};
-															planningMessages = retained;
-															retained = await retain(capacityPolicy, retained);
-														}
-													},
+										planContext: async ({
+											model: requestModel,
+											messages,
+											sentPrefixCount,
+											wire,
+											measureRequest,
+										}: AgentContextPlanRequest) => {
+											planningMessages = messages;
+											const retain = async (
+												policy: WorkerConversationRetentionPolicy,
+												fallback: AgentMessage[],
+											): Promise<AgentMessage[]> => {
+												try {
+													signal.throwIfAborted();
+													const retained = await options.conversation.compactProviderContext(
+														policy,
+														signal,
+													);
+													signal.throwIfAborted();
+													if (
+														retained.contextUsage.tokens > policy.maxContextTokens &&
+														!retentionWarningEmitted
+													) {
+														retentionWarningEmitted = true;
+														options.warn(
+															`Worker ${options.laneId} has one retained turn larger than its context policy; the complete request still needs a capacity check.`,
+														);
+													}
+													if (
+														retained.status !== "compacted_verified" &&
+														retained.status !== "compacted_deterministic"
+													) {
+														return fallback;
+													}
+													if (retained.compacted) {
+														options.recordCompactionOutcome?.({
+															tokensBefore: retained.compacted.tokensBefore,
+															tokensAfter: retained.compacted.tokensAfter,
+															outputTokens: retained.compacted.usage?.output ?? 0,
+														});
+													}
+													const compacted = retained.context.messages;
+													return sanitizeToolFailureContext(
+														compacted,
+														"",
+														frozenPrefixLength(messages, sentPrefixCount, compacted),
+													).messages;
+												} catch (error) {
+													if (signal.aborted) {
+														retainCallbackFailure(error);
+														signal.throwIfAborted();
+													}
+													if (error instanceof WorkerConversationOwnershipError) {
+														retainCallbackFailure(error);
+														throw error;
+													}
+													if (!retentionWarningEmitted) {
+														retentionWarningEmitted = true;
+														options.warn(
+															`Worker context retention failed: ${error instanceof Error ? error.message : String(error)}`,
+														);
+													}
+													return fallback;
 												}
-											: {}),
+											};
+											let retained = retentionPolicy ? await retain(retentionPolicy, messages) : messages;
+											let capacityPolicy = retentionPolicy;
+											let previousTokens = Number.POSITIVE_INFINITY;
+											for (let recovery = 0; ; recovery++) {
+												signal.throwIfAborted();
+												const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, retained);
+												const plan: AgentContextPlan = planRequest
+													? await planRequest(retained, frozenBelow, signal, wire)
+													: { messages: projectWorkerTaskMessages(retained) };
+												const projectKnowledge = options.knowledgeBroker?.projectKnowledge;
+												if (!projectKnowledge) return plan;
+												if (!measureRequest) {
+													plan.discard?.();
+													throw new Error("Worker knowledge requires current request measurement.");
+												}
+												const fitted = await appendWorkerKnowledgeContext({
+													plan,
+													model: requestModel ?? options.model,
+													measureRequest,
+													projectKnowledge,
+													compactionReserveTokens: options.knowledgeCompactionReserveTokens ?? 0,
+													maxOutputTokens: workerOutputTokenCeiling,
+													remainingTokenAllowance: () =>
+														options.toolSurface.gateway?.remainingContextTokenBudget(),
+													signal,
+												});
+												if (fitted.kind === "ready") return fitted.plan;
+												plan.discard?.();
+												if (!capacityPolicy || recovery >= 3 || fitted.promptTokens >= previousTokens)
+													throw new Error(
+														`Worker context capacity exhausted: current status requires ${fitted.promptTokens} estimated tokens, limit ${fitted.limitTokens}, after ${recovery} retention retries.`,
+													);
+												previousTokens = fitted.promptTokens;
+												const deficit = fitted.promptTokens - fitted.limitTokens;
+												const target = Math.max(
+													2,
+													Math.min(
+														capacityPolicy.maxContextTokens - 1,
+														estimateContextTokens(retained).tokens - deficit,
+													),
+												);
+												capacityPolicy = {
+													...capacityPolicy,
+													maxContextTokens: target,
+													keepRecentTokens: Math.min(
+														capacityPolicy.keepRecentTokens,
+														Math.floor(target / 2),
+													),
+												};
+												planningMessages = retained;
+												retained = await retain(capacityPolicy, retained);
+											}
+										},
 										signal,
 										...workerCache,
 										laneKind: "worker",

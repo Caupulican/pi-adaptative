@@ -18,7 +18,7 @@ import type {
 	ContinuousChatViewProjection,
 	RenderedContinuousChatView,
 } from "./continuous-chat-cache.ts";
-import { continuousChatNoCallNode } from "./continuous-chat-compaction.ts";
+import { continuousChatNoCallNode, readContinuousChatTarget } from "./continuous-chat-compaction.ts";
 import {
 	CONTINUOUS_CHAT_SCHEMA_VERSION,
 	type ContinuousChatAppendInput,
@@ -120,6 +120,7 @@ import {
 } from "./continuous-chat-view-storage.ts";
 import {
 	CONTINUOUS_CHAT_TOP_LEVEL,
+	type ContinuousChatClaimScope,
 	type ContinuousChatWorkAbandonment,
 	type ContinuousChatWorkItem,
 } from "./continuous-chat-work-queue.ts";
@@ -576,48 +577,40 @@ export class ContinuousChatStore {
 		await this.viewFit;
 	}
 
-	/** The next background work item, or undefined when nothing is ready or the running limit is reached. */
-	async claimWork(): Promise<ContinuousChatClaim | undefined> {
+	/** Prefer eligible work, then advance at most one local candidate without claiming deferred model work. */
+	async claimWork(scope: ContinuousChatClaimScope): Promise<ContinuousChatClaim | "advanced" | undefined> {
 		return this.withWriterLock(async () => {
 			if (this.pendingAbandonments.size > 0) return undefined;
 			await this.reconcileLocked();
-			return this.claimWorkLocked(false);
-		});
-	}
-
-	/** Inspect at most one candidate per lock acquisition, without spending a claim on deferred model work. */
-	async claimLocalWork(): Promise<ContinuousChatClaim | "advanced" | undefined> {
-		return this.withWriterLock(async () => {
-			if (this.pendingAbandonments.size > 0) return undefined;
-			await this.reconcileLocked();
+			if (scope !== "local") {
+				const claim = await this.claimWorkLocked(scope);
+				if (claim || scope === "all") return claim;
+			}
 			const scheduler = this.requireScheduler();
 			const item = scheduler.peekLocal();
 			if (!item) return undefined;
-			if (item.level === 0) {
-				const record = await this.recordAt(item.ordinal);
-				if (record && continuousChatNoCallNode({ kind: "leaf", record })) return this.claimWorkLocked(true);
-			} else {
-				const left = await this.nodeAt({ level: item.level - 1, ordinal: item.ordinal * 2 });
-				const right = await this.nodeAt({ level: item.level - 1, ordinal: item.ordinal * 2 + 1 });
-				if (left && right && continuousChatNoCallNode({ kind: "merge", left, right }))
-					return this.claimWorkLocked(true);
-			}
+			const target = await readContinuousChatTarget(
+				item,
+				(key) => this.nodeAt(key),
+				(id) => this.recordAt(id),
+			);
+			if (continuousChatNoCallNode(target)) return this.claimWorkLocked("local");
 			scheduler.deferModelWork();
 			return "advanced";
 		});
 	}
 
-	private claimWorkLocked(localOnly: false): Promise<ContinuousChatClaim | undefined>;
-	private claimWorkLocked(localOnly: true): Promise<ContinuousChatClaim | "advanced" | undefined>;
-	private async claimWorkLocked(localOnly: boolean): Promise<ContinuousChatClaim | "advanced" | undefined> {
+	private async claimWorkLocked(
+		scope: ContinuousChatClaimScope,
+	): Promise<ContinuousChatClaim | "advanced" | undefined> {
 		const scheduler = this.requireScheduler();
 		for (;;) {
-			const claim = scheduler.claim(localOnly);
+			const claim = scheduler.claim(scope);
 			if (!claim) return undefined;
 			if ((await this.nodeAt(claim)) === undefined)
 				return { ...claim, projectionRevision: this.projection!.meta().revision };
 			await this.completePublishedWorkLocked(claim);
-			if (localOnly) return "advanced";
+			if (scope === "local") return "advanced";
 		}
 	}
 

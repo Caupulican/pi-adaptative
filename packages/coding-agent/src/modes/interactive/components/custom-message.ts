@@ -27,7 +27,10 @@ import { describeWatchFired, parseWatchFiredLine } from "../../../core/routines/
 import { isPlainRecord } from "../../../core/util/value-guards.ts";
 import { describeGithubWatchResult, parseGithubWatchWake } from "../../../core/watches/github-watch-source.ts";
 import type { CustomMessage } from "../../../kernel/index.ts";
-import { ROUTINE_SESSION_PROMPT_TYPE } from "../../../kernel/session/parent-input-custom-types.ts";
+import {
+	isInternalParentPrompt,
+	ROUTINE_SESSION_PROMPT_TYPE,
+} from "../../../kernel/session/parent-input-custom-types.ts";
 import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.ts";
 import { getMarkdownTheme, theme } from "../../../presentation/theme-model.ts";
 import { beginNotice, noticeMarkdown } from "./expandable-markdown-message.ts";
@@ -61,8 +64,6 @@ export class CustomMessageComponent extends Container {
 		this.customRenderer = customRenderer;
 		this.markdownTheme = markdownTheme;
 		this.outputPad = outputPad;
-
-		this.addChild(new Spacer(1));
 
 		// Create box with purple background (used for default rendering)
 		this.box = new Box(1, 1, (t) => theme.bg("customMessageBg", t));
@@ -103,6 +104,10 @@ export class CustomMessageComponent extends Container {
 			this.customComponent = undefined;
 		}
 		this.removeChild(this.box);
+
+		// Extensions can construct this preview directly, bypassing chat routing.
+		if (isInternalParentPrompt(this.message)) return;
+		if (!this.children.length) this.addChild(new Spacer(1));
 
 		const teamView = readTeamMessageView(this.message);
 		if (teamView) {

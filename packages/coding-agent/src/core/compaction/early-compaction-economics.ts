@@ -4,6 +4,7 @@
  * history, and the cold write a model switch pays. Safety and recovery compaction is not priced here.
  */
 
+import { resolveModelCost } from "@caupulican/pi-ai/usage";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { CompactionCacheFacts } from "../context/cache-knowledge.ts";
 
@@ -355,67 +356,18 @@ export interface EffectiveModelPricing {
 	readonly output: number | undefined;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
-	readonly tierActive: boolean;
 }
 
 export function coldInputPrice(pricing: EffectiveModelPricing): number {
 	return pricing.cacheWrite > 0 ? pricing.cacheWrite : pricing.input;
 }
 
+/** Use the same whole-request rates as measured usage, including the summarizer's output tier. */
 export function resolveEffectiveModelPricing(
-	model: {
-		cost?: {
-			input?: number;
-			output?: number;
-			cacheRead?: number;
-			cacheWrite?: number;
-			tiers?: readonly { inputTokensAbove: number; input?: number; cacheRead?: number; cacheWrite?: number }[];
-		};
-		longContextPricing?: { thresholdTokens: number; inputMultiplier: number; outputMultiplier: number };
-	},
+	model: Parameters<typeof resolveModelCost>[0],
 	tokens: number,
 ): EffectiveModelPricing | undefined {
-	const baseInput = model.cost?.input;
-	if (baseInput === undefined) return undefined;
-	const baseOutput = model.cost?.output;
-	const baseRead = model.cost?.cacheRead ?? 0;
-	const baseWrite = model.cost?.cacheWrite ?? 0;
-
-	if (model.cost?.tiers && model.cost.tiers.length > 0) {
-		let matchingTier: (typeof model.cost.tiers)[number] | undefined;
-		for (const tier of model.cost.tiers) {
-			if (tokens > tier.inputTokensAbove && (!matchingTier || tier.inputTokensAbove > matchingTier.inputTokensAbove))
-				matchingTier = tier;
-		}
-		if (matchingTier) {
-			return {
-				input: matchingTier.input ?? baseInput,
-				output: baseOutput,
-				cacheRead: matchingTier.cacheRead ?? baseRead,
-				cacheWrite: matchingTier.cacheWrite ?? baseWrite,
-				tierActive: true,
-			};
-		}
-	}
-
-	if (model.longContextPricing && tokens > model.longContextPricing.thresholdTokens) {
-		const mult = model.longContextPricing.inputMultiplier;
-		return {
-			input: baseInput * mult,
-			output: baseOutput === undefined ? undefined : baseOutput * model.longContextPricing.outputMultiplier,
-			cacheRead: baseRead * mult,
-			cacheWrite: baseWrite * mult,
-			tierActive: true,
-		};
-	}
-
-	return {
-		input: baseInput,
-		output: baseOutput,
-		cacheRead: baseRead,
-		cacheWrite: baseWrite,
-		tierActive: false,
-	};
+	return model.cost?.input === undefined ? undefined : resolveModelCost(model, tokens);
 }
 
 export function usd(tokens: number, perMillion: number): number {

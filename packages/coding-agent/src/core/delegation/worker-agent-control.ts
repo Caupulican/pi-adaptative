@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Message } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { parseWorkerHostEventRecord } from "../../kernel/host-event-stamp.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
@@ -81,7 +80,11 @@ import {
 	validateControlBotPeer,
 	type WorkerControlReplayReceipt,
 } from "./worker-control-replay.ts";
-import { type WorkerConversationRoots, WorkerConversationStore } from "./worker-conversation-store.ts";
+import {
+	type WorkerConversationRoots,
+	WorkerConversationStore,
+	type WorkerConversationTranscriptPage,
+} from "./worker-conversation-store.ts";
 import type { WorkerDispositionAdvice, WorkerHostVerdictView } from "./worker-disposition.ts";
 import type { FanoutGroupReport } from "./worker-fanout.ts";
 import type {
@@ -299,13 +302,8 @@ export interface WorkerAgentMailboxResourceSnapshot {
 	readonly replyAcknowledgementIds: readonly string[];
 }
 
-export interface WorkerAgentTranscriptPage {
+export interface WorkerAgentTranscriptPage extends WorkerConversationTranscriptPage {
 	agentId: string;
-	cursor: number;
-	messages: Message[];
-	nextCursor?: number;
-	omittedMessages: number;
-	serializedBytes: number;
 }
 
 export type WorkerAgentReplyResult =

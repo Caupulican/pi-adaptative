@@ -23,6 +23,13 @@ export interface WorkerControlBody {
 	readonly to: number;
 }
 
+/** A native task's prompt boundary and dispatch identity. This is not a mailbox delivery receipt. */
+export interface WorkerNativeTask {
+	readonly parentSessionId: string;
+	readonly contextFrom: number;
+	readonly dispatchId?: string;
+}
+
 export interface WorkerControlRecord {
 	readonly v: 1;
 	readonly k: WorkerControlKind;
@@ -40,6 +47,7 @@ export interface WorkerControlRecord {
 	readonly body?: WorkerControlBody;
 	/** The attempt task message carries its admitted context after the task body. */
 	readonly taskContext?: true;
+	readonly nativeTask?: WorkerNativeTask;
 	/** A host event is operational evidence bound to one exact execution, never a parent instruction. */
 	readonly hostEvent?: WorkerHostEventRecord;
 }
@@ -89,6 +97,32 @@ export function parseWorkerControlRecord(record: unknown): WorkerControlRecord |
 		}
 		body = { from: candidate.from as number, to: candidate.to as number };
 	}
+	let nativeTask: WorkerNativeTask | undefined;
+	if (record.nativeTask !== undefined) {
+		const task = record.nativeTask;
+		if (
+			record.taskContext !== true ||
+			!body ||
+			record.mailboxId !== undefined ||
+			record.externalEvidence !== undefined ||
+			record.from !== undefined ||
+			record.th !== undefined ||
+			record.to !== undefined ||
+			record.reply !== undefined ||
+			!isRecordObject(task) ||
+			!boundedField(task.parentSessionId) ||
+			typeof task.contextFrom !== "number" ||
+			!Number.isSafeInteger(task.contextFrom) ||
+			task.contextFrom < body.to ||
+			(task.dispatchId !== undefined && !boundedField(task.dispatchId))
+		)
+			return undefined;
+		nativeTask = {
+			parentSessionId: task.parentSessionId,
+			contextFrom: task.contextFrom,
+			...(task.dispatchId !== undefined ? { dispatchId: task.dispatchId } : {}),
+		};
+	}
 	return {
 		v: 1,
 		k: record.k as WorkerControlKind,
@@ -101,6 +135,7 @@ export function parseWorkerControlRecord(record: unknown): WorkerControlRecord |
 		...(record.externalEvidence === true ? { externalEvidence: true as const } : {}),
 		...(body ? { body } : {}),
 		...(record.taskContext === true ? { taskContext: true as const } : {}),
+		...(nativeTask ? { nativeTask } : {}),
 		...(hostEvent ? { hostEvent } : {}),
 	};
 }
@@ -115,6 +150,9 @@ export function stampWorkerControl(message: AgentMessage, record: WorkerControlR
 			current.mailboxId === record.mailboxId &&
 			current.externalEvidence === record.externalEvidence &&
 			current.taskContext === record.taskContext &&
+			current.nativeTask?.parentSessionId === record.nativeTask?.parentSessionId &&
+			current.nativeTask?.contextFrom === record.nativeTask?.contextFrom &&
+			current.nativeTask?.dispatchId === record.nativeTask?.dispatchId &&
 			current.hostEvent?.bindingDigest === record.hostEvent?.bindingDigest
 		)
 			return;

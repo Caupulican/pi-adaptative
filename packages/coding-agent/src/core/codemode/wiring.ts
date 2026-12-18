@@ -41,10 +41,6 @@ export function codeModeDefinition(name: "search" | "execute", options?: CodeMod
 		: createCodeModeExecuteToolDefinition(input);
 }
 
-export function isCodeModeTool(name: string) {
-	return CODEMODE_PROMPT_TOOL_NAMES.some((candidate) => candidate === name);
-}
-
 /** Worker scripts may compose granted leaf tools and attempt controls. Python is a direct-only worker tool. */
 export function isWorkerCodeModeChild(name: string): boolean {
 	return name !== "python" && !CODEMODE_EXCLUDED_META_TOOLS.has(name);

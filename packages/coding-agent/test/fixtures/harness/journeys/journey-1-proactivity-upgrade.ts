@@ -30,6 +30,7 @@ import {
 	icmContinuousStore,
 	icmLatestResult,
 	icmReadContinuousRecords,
+	icmReadScheduler,
 	icmWaitForChatIdle,
 	utf8Text,
 } from "./shared.ts";
@@ -197,6 +198,7 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 							const node: unknown = JSON.parse(line);
 							if (!isPlainRecord(node)) throw new Error("Seeded ICM node is malformed.");
 							delete node.projectionRevision;
+							delete node.toolOnly;
 							return JSON.stringify(node);
 						});
 					world.io.writeFileSync(path, `${nodes.join("\n")}\n`);
@@ -209,14 +211,20 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				const path = join(layout.root, `projection.sqlite${suffix}`);
 				if (world.io.existsSync(path)) world.io.unlinkSync(path);
 			}
+			const paidLeaf = `upgrade-${tag}-4+1`;
 			for (const { name, task } of icmCompactionTasks(`upgrade-${tag}`, 64)) {
 				tracks.push(name);
+				// Keep 4+4 under the exact-join limit and 0+8 safely over it in both projection variants.
+				const summary =
+					name === paidLeaf
+						? "The owner's ordinary history is retained through the repair. Later records remain navigable under their original permanent identifiers."
+						: "Ordinary history and verified background consumption.";
 				world.provider.enqueueTrack(
 					name,
 					"worker-c",
 					{ lastMessageIncludes: task },
 					{
-						...text(name, "Ordinary history and verified background consumption."),
+						...text(name, summary),
 						optional: true,
 						onTerminal: (_request, message) => compactionReplies.push(message),
 						check: (request) => {
@@ -242,26 +250,48 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				});
 				active = root.session;
 				const beforeNavigation = original.length + expectedConsumed + 6 * pass;
-				await icmWaitForChatIdle(
-					world,
-					agentDir,
-					beforeNavigation,
-					(records) => records.length === beforeNavigation,
-				);
+				if (pass === 0) {
+					// Recovery pays for one older leaf. The next genuine turn may fund the remaining mixed parent.
+					await withDeadline(
+						world.trace,
+						"one old upgrade summary and a deferred root",
+						world.io.waitForMutation(() => {
+							const queue = icmReadScheduler(world, layout);
+							if (
+								!queue ||
+								queue.totalMessages !== beforeNavigation ||
+								queue.running ||
+								queue.blocked ||
+								queue.readyLeaves ||
+								queue.readyParents !== 1
+							)
+								return false;
+							const deferred = world.guard.peekSqlite(
+								layout.queueDatabase,
+								"SELECT level, ordinal FROM work WHERE lane=1 AND attempts=0",
+							);
+							return deferred?.[0]?.level === 3 && deferred[0].ordinal === 0;
+						}),
+					);
+				} else {
+					await icmWaitForChatIdle(
+						world,
+						agentDir,
+						beforeNavigation,
+						(records) => records.length === beforeNavigation,
+					);
+				}
 				const startupReplies = compactionReplies.slice(startupReplyMark);
 				const startupUsage = root.sessionManager.getEntries().flatMap((entry) => {
 					const report = resolveSemanticUsageEntry(entry)?.report;
 					return report?.route === "history_summary" ? [{ entry, report }] : [];
 				});
 				if (pass === 0) {
-					const paidLeaf = `upgrade-${tag}-4+1`;
 					expect(
 						world.provider.reached.slice(startupReachedMark),
 						"the oversized ordinary leaf is rebuilt with a provider",
 					).toContain(`${paidLeaf}:${paidLeaf}`);
-					expect(startupReplies.length, "startup rebuild reaches the physical summary provider").toBeGreaterThan(
-						0,
-					);
+					expect(startupReplies, "startup rebuild pays for one old node").toHaveLength(1);
 					expect(
 						root.sessionManager.hasDurableSessionFile(),
 						"paid startup has a durable session before an owner prompt",
@@ -412,6 +442,10 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				}
 				expect(JSON.stringify(await store.readDate(date.slice(0, 10)))).not.toContain(leak);
 				const laterNode = await store.readNode({ level: 1, ordinal: 2 });
+				expect(
+					await store.readNode({ level: 3, ordinal: 0 }),
+					"the navigation turn funds the deferred root",
+				).toBeDefined();
 				expect(laterNode, "the invalidated later summary is rebuilt").toBeDefined();
 				expect(laterNode!.text, "a disjoint later summary cannot retain its obsolete causal prefix").not.toContain(
 					leak,

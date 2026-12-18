@@ -459,6 +459,8 @@ export interface SessionStats {
 	toolResults: number;
 	totalMessages: number;
 	tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+	/** Retained prefix-change decisions for this session and its workers. A change need not cause a cache miss. */
+	cacheBreaks?: { expected: number; unexpected: number };
 	cost: number;
 	contextUsage?: ContextUsage;
 	toolArgumentValidation: ToolArgumentValidationStats;
@@ -490,8 +492,8 @@ export interface IsolatedCompletionOptions {
 	systemPrompt: string;
 	/** New child-owned prompt messages for this call; foreground session history is never inherited. */
 	messages: Message[];
-	/** Previously persisted child history. Omission preserves fresh one-shot behavior. */
-	history?: Message[];
+	/** Previously persisted child history, including typed host records for request reconciliation. */
+	history?: AgentMessage[];
 	model?: Model<Api>;
 	thinkingLevel?: ThinkingLevel;
 	maxTokens?: number;

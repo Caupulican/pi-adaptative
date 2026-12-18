@@ -13,6 +13,7 @@ import { observeHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/his
 import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ContextPipeline } from "../src/core/context-pipeline.ts";
+import { nativeTaskControl, projectWorkerAttemptTask } from "../src/core/delegation/worker-transcript-projection.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
@@ -219,6 +220,49 @@ it("passes the worker frame and model to GC and keeps failures out of foreground
 		expect(gc).toHaveBeenCalledWith([], false, 0, expect.objectContaining({ model: worker }), wire);
 		expect(foregroundModel).not.toHaveBeenCalled();
 		expect(pipeline.getContextGcReport()).toBe(foreground);
+	} finally {
+		pipeline.releaseContextStorageOnDispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+it("projects worker guidance before path aliasing and restores it when retention drops the full task", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-worker-guidance-"));
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(directory), directory);
+	const pipeline = fixturePipeline(directory, session, SettingsManager.inMemory(), () => 1);
+	try {
+		const guidance = "Use the supplied references and cite the matching lines.";
+		const task = (id: string) => {
+			const body = { from: 0, to: id.length };
+			const control = nativeTaskControl(
+				{ parentSessionId: session.getSessionId(), dispatch: { instructions: id } },
+				{ userPrompt: id, userPromptBody: body },
+			);
+			return projectWorkerAttemptTask(id, id, body, guidance, control);
+		};
+		const tasks = [task("open"), task("resume")];
+		const aliases = vi.spyOn(pipeline, "applyPathAliases");
+		const plan = (messages: typeof tasks) =>
+			pipeline.planWorkerRequest(
+				{
+					agentId: "worker",
+					model,
+					compactionTriggerTokens: undefined,
+					messages,
+					sentPrefixCount: 0,
+					toolNames: [],
+				},
+				() => [],
+			);
+		const initial = await plan(tasks);
+		expect(aliases.mock.calls[0]![0][1]).not.toMatchObject({ content: expect.stringContaining(guidance) });
+		expect(initial.messages[0]).toMatchObject({ content: expect.stringContaining(guidance) });
+		expect(initial.messages[1]).toMatchObject({ content: expect.stringContaining("resume") });
+		expect(initial.messages[1]).not.toMatchObject({ content: expect.stringContaining(guidance) });
+		initial.discard?.();
+		const retained = await plan(tasks.slice(1));
+		expect(retained.messages[0]).toMatchObject({ content: expect.stringContaining(guidance) });
+		retained.discard?.();
 	} finally {
 		pipeline.releaseContextStorageOnDispose();
 		rmSync(directory, { recursive: true, force: true });

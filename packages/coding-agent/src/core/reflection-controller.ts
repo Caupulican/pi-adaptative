@@ -9,6 +9,7 @@ import type { Agent } from "../kernel/agent.ts";
 import { createAgentLoopContinuationState, runAgentLoop, startAgentProviderRequest } from "../kernel/agent-loop.ts";
 import { assistantResultText, isAssistantCommentary } from "../kernel/assistant-answer.ts";
 import type { AgentContext, AgentLoopConfig, AgentStreamOptions } from "../kernel/index.ts";
+import { convertToLlm } from "../kernel/messages.ts";
 import { resolveProviderRequestOptions, resolveRequestPreflightMaxTokens } from "../kernel/provider-request-planner.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -1650,18 +1651,8 @@ export class ReflectionController {
 					context,
 					loopConfig,
 					async (event) => {
-						// KNOWN TYPE GAP, not an oversight: `event.message` is `AgentMessage` (the kernel),
-						// which - since the turn-economics step-3 host-gap hook - can genuinely be a durable
-						// custom transient record (a committed tool-failure ledger or verification obligation),
-						// not only `Message`'s narrower {user, assistant, toolResult}. `onMessage`'s parameter
-						// is declared `Message` in `IsolatedCompletionOptions` (agent-session-contracts.ts);
-						// widening that declaration ripples beyond this fix's scope (every `runIsolatedCompletion`
-						// caller: research/fitness/judge lanes, not only worker delegation) and was not made
-						// here. This cast forces a wider runtime value into that narrower declared type - see
-						// `messages: [...history, ...(messages as Message[])]` below for the matching cast on
-						// the return side, and `WorkerTranscriptMessage` in worker-conversation-store.ts, which
-						// exists specifically so the two files that DO need the honest wider type (this call's
-						// actual worker-delegation consumer) do not also have to cast.
+						// The worker transcript sink and its exact returned suffix must share each typed
+						// host record, even though the public callback still declares only wire messages.
 						if (event.type === "message_end") await opts.onMessage?.(event.message as Message, event.origin);
 					},
 					opts.signal,
@@ -1718,7 +1709,7 @@ export class ReflectionController {
 					...(finalAssistant.errorMessage ? { errorMessage: finalAssistant.errorMessage } : {}),
 					...(opts.returnMessageSuffix
 						? { messageSuffix: messages as Message[] }
-						: { messages: [...history, ...(messages as Message[])] }),
+						: { messages: [...convertToLlm(history), ...(messages as Message[])] }),
 				};
 			}
 
@@ -1758,7 +1749,7 @@ export class ReflectionController {
 					usage: response.usage,
 					stopReason: response.stopReason,
 					...(response.errorMessage ? { errorMessage: response.errorMessage } : {}),
-					messages: [...history, response],
+					messages: [...convertToLlm(history), response],
 				};
 			}
 			for (const message of opts.messages) await opts.onMessage?.(message);
@@ -1770,7 +1761,7 @@ export class ReflectionController {
 				usage: result.usage ?? createEmptyUsage(),
 				stopReason: result.stopReason,
 				...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-				messages: [...history, ...opts.messages, result],
+				messages: [...convertToLlm(history), ...opts.messages, result],
 			};
 		} finally {
 			deregisterInFlight();

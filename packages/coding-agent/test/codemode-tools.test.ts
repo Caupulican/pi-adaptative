@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import {
 	buildCodeModePromptIndex,
+	renderTsType,
 	resolveCodeModeToolByName,
 	searchCodeModeCatalog,
 } from "../src/core/codemode/catalog.ts";
@@ -55,6 +56,20 @@ import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.
 import { assessToolFailure } from "../src/kernel/tool-failure-memory.ts";
 
 const argumentsSchema = Type.Object({ path: Type.String() });
+
+it("combines inherited requirements with branch types without widening the compact signature", () => {
+	const schema = {
+		type: "object",
+		properties: { action: { type: "string" }, agentId: { type: "string" }, extra: { type: "number" } },
+		required: ["action"],
+		oneOf: [
+			{ properties: { action: { const: "read" } }, required: ["agentId"] },
+			{ properties: { action: { const: "list" } } },
+		],
+	};
+	expect(renderTsType(schema)).toBe('{ action: "read"; agentId: string } | { action: "list" }');
+	expect(schema.oneOf[0]?.properties).toEqual({ action: { const: "read" } });
+});
 
 it("advertises a callable peer consultation only on an enabled peer surface", () => {
 	const direct = codeModePrompt(["peer"], []);

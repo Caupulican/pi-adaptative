@@ -22,6 +22,11 @@ import {
 } from "../src/core/delegation/session-worker-claim.ts";
 import { readWorkerActionMutationProgress, WorkerActionJournal } from "../src/core/delegation/worker-action-journal.ts";
 import {
+	type WorkerWriteEvidence,
+	workerExecutionEvidence,
+	workerWriteCitation,
+} from "../src/core/delegation/worker-attempt-tools.ts";
+import {
 	WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE,
 	WorkerConversation,
 	WorkerConversationStore,
@@ -46,7 +51,9 @@ import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/ag
 import type { AgentContext } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision } from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
+import { renderPathAliasLegend } from "../src/kernel/path-alias-legend.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { reconcileTransientRecords, recordedTransientKinds } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 const updatedAt = "2026-11-17T20:53:54.000Z";
@@ -226,6 +233,68 @@ describe("worker mutation review", () => {
 			expect(work.oldBytesRecompressed).toBe(0);
 			expect(work.fallbacks.size).toBe(0);
 			conversation.abortTranscriptCommit(resumed.cursor);
+		} finally {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("replays typed worker records across retries without duplicating authority or the alias legend", () => {
+		const agentDir = mkdtempSync(path.join(tmpdir(), "pi-worker-records-"));
+		try {
+			const conversation = new WorkerConversationStore().create({
+				agentDir,
+				orchestrationHome: ownerOrchestrationHome(agentDir),
+				parentSessionId: "owner-session",
+				logicalAgentId: "retry-worker",
+				cwd: agentDir,
+				resourceProfileNames: [],
+				contextPointers: [],
+			});
+			const legend = {
+				v: 1,
+				k: "path_alias_legend",
+				excludesLocalShell: true,
+				entries: [{ id: "p1", path: "/project/src" }],
+			} as const;
+			const slots = [
+				{ kind: "authority_context", content: "Scoped write access." },
+				{ kind: legend.k, content: renderPathAliasLegend(legend), cumulative: true, record: legend },
+			];
+			conversation.appendMessage({ role: "user", content: slots[0]!.content, timestamp: 1 });
+			const first = conversation.beginTranscriptCommit();
+			const prefix = conversation.requestPrefix(first.history, first.cursor);
+			const working = prefix.historyState.workingHistory.refresh(first.history);
+			prefix.state.reconcileRequestScope?.(workerModel, "account", prefixContext(working));
+			const { records } = reconcileTransientRecords(working, slots, working);
+			expect(records).toHaveLength(2);
+			for (const record of records) {
+				if (record.role !== "custom") throw new Error("Expected a typed host record");
+				conversation.appendMessage(record);
+				working.push(record);
+			}
+			const wire = convertToLlm(working);
+			prefix.state.sentPrefixCount = prefix.state.sanitizerSentPrefixCount = working.length;
+			prefix.state.acceptSource?.(working);
+			conversation.abortTranscriptCommit(first.cursor);
+
+			const retry = conversation.beginTranscriptCommit();
+			conversation.requestPrefix(retry.history, retry.cursor);
+			const resumed = prefix.historyState.workingHistory.refresh(retry.history);
+			prefix.state.reconcileRequestScope?.(workerModel, "account", prefixContext(resumed));
+			expect(prefix.state.sentPrefixCount).toBe(3);
+			expect(prefix.state.sanitizerSentPrefixCount).toBe(3);
+			const concurrent = conversation.beginTranscriptCommit();
+			for (const history of [resumed, concurrent.history]) {
+				expect(Object.isFrozen(history[1])).toBe(true);
+				expect(recordedTransientKinds(history).get(legend.k)?.record).toEqual(legend);
+				expect(reconcileTransientRecords(history, slots, history).records).toEqual([]);
+				expect(convertToLlm(history)).toEqual(wire);
+				const changed = [{ kind: "authority_context", content: "Read-only access." }];
+				expect(reconcileTransientRecords(history, changed, history).records).toHaveLength(1);
+			}
+			expect(conversation.getProviderMessages()).toEqual(wire);
+			conversation.abortTranscriptCommit(concurrent.cursor);
+			conversation.abortTranscriptCommit(retry.cursor);
 		} finally {
 			rmSync(agentDir, { recursive: true, force: true });
 		}
@@ -427,6 +496,13 @@ describe("worker mutation review", () => {
 
 		const priorAttemptOnly = judge([], changed);
 		expect(priorAttemptOnly.verdict).toBe("rejected");
+		const empty = buildReportRequest({
+			context: { writeCapable: true, verifier: false, requirementIds: [] },
+			receipts: [],
+			changedFiles: [],
+		});
+		expect(empty).toContain("Leave changes empty");
+		expect(empty).toContain("unrecorded shell changes or uncertain effects in the summary");
 		expect(buildNeedsMoreRequest(priorAttemptOnly, [], [])).toContain("Leave changes empty");
 		expect(judge([], []).verdict).toBe("accepted");
 	});
@@ -656,7 +732,8 @@ describe("worker mutation review", () => {
 		expect(recover()).toBe(true);
 		expect(latest()?.parentReviewedAt).toBe(updatedAt);
 	});
-	it("exposes the exact recorded path only when that call's completion was persisted", () => {
+
+	function nativeWriteAttempt() {
 		const cwd = process.cwd();
 		const conversation = workerConversation(sessionManager());
 		const warnings: string[] = [];
@@ -675,6 +752,11 @@ describe("worker mutation review", () => {
 			},
 			onPersistenceFailure: (message) => warnings.push(message),
 		});
+		return { cwd, conversation, warnings, tracker };
+	}
+
+	it("exposes the exact recorded path only when that call's completion was persisted", () => {
+		const { cwd, conversation, warnings, tracker } = nativeWriteAttempt();
 		tracker.start("success", "edit", { path: path.join(cwd, "util.ts") });
 		expect(tracker.end("success", { content: [] })).toEqual({ recordedPath: "util.ts" });
 		expect(tracker.end("success", { content: [] })).toBeUndefined();
@@ -688,6 +770,110 @@ describe("worker mutation review", () => {
 			"nested/file with spaces.ts",
 		]);
 		expect(warnings).toHaveLength(1);
+	});
+
+	function observedWrites(reportHandshake = true) {
+		const attempt = nativeWriteAttempt();
+		const successfulMutations = new Map<string, WorkerWriteEvidence>();
+		const observer = workerExecutionEvidence({
+			admittedCalls: new Set(["a", "b", "direct"]),
+			mutations: attempt.tracker,
+			successfulMutations,
+			commandReceipts: [],
+			reportHandshake,
+			reportCapture: {},
+			requestId: () => "request",
+		});
+		return { ...attempt, observer, successfulMutations };
+	}
+
+	it("cites completed writes once on their own execute result even if the script discards output or fails", () => {
+		const { observer, successfulMutations } = observedWrites();
+		const result = { content: [], details: {} };
+		const nestedNotes: string[] = [];
+		observer.start("a", "execute", {});
+		observer.start("b", "execute", {});
+		observer.start("a1", "write", { path: "nested/file with spaces.ts" }, "a");
+		observer.start("b1", "edit", { path: "other.ts" }, "b");
+		observer.end("b1", result);
+		observer.end("a1", result, (note) => nestedNotes.push(note));
+		observer.start("a2", "edit", { path: "nested/file with spaces.ts" }, "a");
+		observer.end("a2", result);
+		observer.start("a3", "write", { path: "second.ts" }, "a");
+		observer.end("a3", result);
+		observer.end("b", result);
+		observer.end("a", { ...result, isError: true });
+		expect(nestedNotes).toEqual([]);
+		expect(successfulMutations.size).toBe(2);
+		expect(successfulMutations.get("a")).toEqual({
+			kind: "carrier",
+			paths: ["nested/file with spaces.ts", "second.ts"],
+		});
+		expect(workerWriteCitation(successfulMutations.get("a"), true)).toContain(
+			'"nested/file with spaces.ts", "second.ts"',
+		);
+		expect(workerWriteCitation(successfulMutations.get("b"), false)).toContain(
+			'Use "other.ts" as submit_report.changes[].file.',
+		);
+	});
+
+	it("keeps late, failed and unpersisted writes out of a reused carrier's citations without dropping evidence", () => {
+		const { observer, successfulMutations, tracker, warnings } = observedWrites();
+		const result = { content: [], details: {} };
+		observer.start("a", "execute", {});
+		observer.start("late", "edit", { path: "earlier.ts" }, "a");
+		observer.end("a", undefined);
+		observer.start("a", "execute", {});
+		observer.end("late", result);
+		observer.start("failed", "write", { path: "failed.ts" }, "a");
+		observer.end("failed", { ...result, isError: true });
+		observer.start("unpersisted", "edit", { path: "in-doubt.ts" }, "a");
+		observer.end("unpersisted", result);
+		observer.end("a", {
+			content: [],
+			details: { tools: ["edit"], outcomes: { ok: 1 }, changedPaths: ["in-doubt.ts"] },
+		});
+		expect(successfulMutations.size).toBe(0);
+		expect([...tracker.changedFiles]).toEqual(["earlier.ts", "in-doubt.ts"]);
+		expect(tracker.finding()?.code).toBe("mutation_uncertain");
+		expect(warnings).toHaveLength(1);
+	});
+
+	it("keeps direct review separate and skips carrier citations when reporting is disabled", () => {
+		const { observer, successfulMutations, tracker } = observedWrites(false);
+		const result = { content: [], details: {} };
+		observer.start("a", "execute", {});
+		observer.start("nested", "edit", { path: "nested.ts" }, "a");
+		observer.end("nested", result);
+		observer.end("a", result);
+		observer.start("direct", "write", { path: "direct.ts" });
+		observer.end("direct", result);
+		expect([...tracker.changedFiles]).toEqual(["nested.ts", "direct.ts"]);
+		expect(successfulMutations.has("a")).toBe(false);
+		const direct = successfulMutations.get("direct");
+		expect(direct).toEqual({ kind: "direct", recordedPath: "direct.ts" });
+		expect(workerWriteCitation(direct, true)).toBeUndefined();
+		expect(workerWriteCitation(direct, false)).toContain('Use "direct.ts" as submit_report.changes[].file.');
+	});
+
+	it("keeps command receipts and uncertainty for opaque help commands without claiming a file change", () => {
+		const { observer, successfulMutations, tracker } = observedWrites();
+		const notes: string[] = [];
+		observer.start("a", "execute", {});
+		observer.start("command", "run_process", { executable: "external-cli", args: ["--help"] }, "a");
+		observer.end("command", { content: [], details: { exitCode: 0 } }, (note) => notes.push(note));
+		observer.end("a", { content: [], details: {} });
+		expect(notes).toEqual([expect.stringContaining("Host command receipt")]);
+		expect(successfulMutations.size).toBe(0);
+		expect(tracker.finding()?.code).toBe("mutation_uncertain");
+	});
+
+	it("bounds carrier citations without inventing shortened paths", () => {
+		const longPath = `${"a".repeat(1_990)}.ts`;
+		const note = workerWriteCitation({ kind: "carrier", paths: [longPath, "extra-file.ts", "another.ts"] }, false);
+		expect(note).toContain(JSON.stringify(longPath));
+		expect(note).not.toContain("extra");
+		expect(note).toContain("Additional recorded paths omitted (2)");
 	});
 
 	it.each(["edit", "bash", "python", "run_process"])(

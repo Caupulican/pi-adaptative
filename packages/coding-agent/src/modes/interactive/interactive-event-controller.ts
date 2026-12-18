@@ -6,7 +6,7 @@ import type { AgentSessionEvent } from "../../core/agent-session-contracts.ts";
 import { expandArgumentsForDisplay, StreamingPathAliasDisplay } from "../../core/context/path-alias-display.ts";
 import type { FooterDataProvider } from "../../core/footer-data-provider.ts";
 import { englishText, interfaceText } from "../../core/language/interface-text.ts";
-import { latestAssistantCommentaryLabel } from "../../core/message-phase.ts";
+import { isProactiveDeclineText } from "../../core/message-phase.ts";
 import type { ProviderAdmissionWaitEvent } from "../../core/provider-admission/gate.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import type { WaitEndReport } from "../../core/util/wait.ts";
@@ -259,11 +259,6 @@ export class InteractiveEventController {
 		this.retryCountdown = undefined;
 	}
 
-	private updateCommentaryActivity(message: AssistantMessage): void {
-		const label = latestAssistantCommentaryLabel(message);
-		if (label) this.port.activityLane?.update("runtime:turn", label);
-	}
-
 	/**
 	 * @param argumentsComplete whether the tool call's arguments have finished streaming. Alias
 	 * expansion walks the whole argument payload. Partial values can end mid-token, so expand
@@ -290,7 +285,6 @@ export class InteractiveEventController {
 	private paintStreamingReply(reply: StreamingReply, phase: StreamingUpdatePhase): void {
 		if (this.streaming !== reply) return;
 		if (reply.paint.phase === "scheduled") clearTimeout(reply.paint.timer);
-		this.updateCommentaryActivity(reply.message);
 		this.port.runtimeStatus.updateRuntimeStatus(reply.message);
 		const displayMessage = this.streamingAliases.expand(this.port.getSession().peekPathAliasTable(), reply.message);
 		reply.component.updateContent(displayMessage);
@@ -366,14 +360,12 @@ export class InteractiveEventController {
 				if (activity.foregroundBusy && activity.epoch !== undefined) {
 					this.port.getWorkbench()?.beginCycle(this.port.getSessionManager().getCwd(), activity.epoch);
 				}
-				this.port.activityLane?.syncForegroundActivity({ ...activity, sessionId: activity.sessionId ?? "unknown" });
-				this.port.activityLane?.update(RUNTIME_TURN_ACTIVITY_ID, this.port.runtimeStatus.getWorkingLoaderMessage());
 				this.port.clearActiveToolCalls();
 				this.port.getWorkbench()?.clearRunning();
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(true);
 				this.clearRetryCountdown();
 				this.port.activityLane?.remove("runtime:retry");
-				this.port.runtimeStatus.mountWorkingLoader();
+				this.port.runtimeStatus.syncForegroundActivity(activity, true);
 				this.port.ui.requestRender();
 				break;
 			}
@@ -479,7 +471,11 @@ export class InteractiveEventController {
 				// Provider activity and visible output are separate clocks: hidden thinking proves the
 				// provider answered, but must not claim that the operator has received readable output.
 				if (isFirstTokenEvent(update)) {
-					this.port.activityLane?.markFirstToken(RUNTIME_TURN_ACTIVITY_ID, hidden ? "hidden" : "visible");
+					const internal = this.streaming?.component.proactiveNudge && isProactiveDeclineText(event.message, true);
+					this.port.activityLane?.markFirstToken(
+						RUNTIME_TURN_ACTIVITY_ID,
+						hidden || internal ? "hidden" : "visible",
+					);
 				}
 				if (hidden && this.streaming) {
 					// A pending visible paint still runs. Otherwise keep only the latest hidden content until reveal.

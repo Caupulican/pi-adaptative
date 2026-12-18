@@ -18,7 +18,7 @@ import {
 	parentWakeOf,
 	parentWakeSettlementOf,
 } from "./parent-input-ledger.ts";
-import { canSkipScheduledWake } from "./parent-input-skip.ts";
+import { canRetireUnboundWake } from "./parent-input-skip.ts";
 import type { SessionEntry } from "./session-entries.ts";
 
 const HARNESS_NOTICE_CUSTOM_TYPE = "harness-notice";
@@ -52,7 +52,7 @@ async function onlyAncestor(
 }
 
 /** Prove the predecessor was retired before any request bound it, using its exact immutable input. */
-async function wasSkippedScheduledWake(
+async function wasRetiredUnboundWake(
 	source: ParentInputConsumptionSource,
 	descendant: string,
 	wake: NonNullable<ReturnType<typeof parentWakeOf>>,
@@ -70,7 +70,12 @@ async function wasSkippedScheduledWake(
 		},
 		signal,
 	);
-	if (!skips[0] || !(await source.isAncestor(wake.entryId, skips[0], signal))) return false;
+	if (
+		!skips[0] ||
+		!(await source.isAncestor(wake.entryId, skips[0], signal)) ||
+		!(await source.isAncestor(item.entryId, wake.entryId, signal))
+	)
+		return false;
 	const records = await read(source, [skips[0], item.entryId], signal);
 	const skipEntry = records.get(skips[0])!;
 	const skip = parentInputSkipOf(skipEntry);
@@ -82,12 +87,12 @@ async function wasSkippedScheduledWake(
 		skip.deliveryId !== item.deliveryId ||
 		skip.entryId !== item.entryId ||
 		skip.payloadDigest !== item.payloadDigest ||
-		!canSkipScheduledWake(wake, input, inputEntry, skip.reason, false) ||
-		!skipEntry.parentId
+		!canRetireUnboundWake(wake, input, inputEntry, skip.reason, false) ||
+		!(await source.isAncestor(input.metadata.origin.leafId, item.entryId, signal))
 	)
 		return false;
 	const bound = await source.findAncestors(
-		skipEntry.parentId,
+		descendant,
 		{
 			type: "custom",
 			customType: PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE,
@@ -435,7 +440,7 @@ async function resolveProjection(
 					));
 				if (
 					!settled?.length &&
-					(!previousWake || !(await wasSkippedScheduledWake(source, authorization.parentId, previousWake, signal)))
+					(!previousWake || !(await wasRetiredUnboundWake(source, authorization.parentId, previousWake, signal)))
 				)
 					throw new Error("Parent wake overlaps an unsettled predecessor.");
 			}

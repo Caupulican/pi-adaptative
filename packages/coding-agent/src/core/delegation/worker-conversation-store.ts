@@ -161,11 +161,15 @@ interface WorkerConversationTranscriptPageOptions {
 	projection?: "inspection";
 }
 
-interface WorkerConversationTranscriptPage {
+export interface WorkerConversationTranscriptPage {
 	/** Opaque raw-entry offset used for this page; it is not a message count. */
 	cursor: number;
+	cursorTag?: string;
 	messages: Message[];
 	nextCursor?: number;
+	/** First unconsumed entry, including at EOF. Compare resumeTag to the next page's cursorTag. */
+	resumeCursor: number;
+	resumeTag?: string;
 	/** Messages consumed but not cloned because one message exceeded the complete page byte ceiling. */
 	omittedMessages: number;
 	/** Exact UTF-8 JSON byte length of `messages`, including array framing. */
@@ -881,7 +885,7 @@ export class WorkerConversation {
 	}
 
 	/** Prepare to carry the previous request's marks only if the next request authenticates the same scope. */
-	requestPrefix(history?: readonly Message[], cursor?: WorkerTranscriptCommitCursor): WorkerRequestPrefix {
+	requestPrefix(history?: readonly AgentMessage[], cursor?: WorkerTranscriptCommitCursor): WorkerRequestPrefix {
 		const { core } = this;
 		const { generation, sessionManager } = core;
 		const assertBranch = sessionManager.captureBranchContext();
@@ -1005,42 +1009,44 @@ export class WorkerConversation {
 		}
 	}
 
-	/**
-	 * Read one bounded raw-transcript page without materializing the complete session entry list.
-	 * A message larger than the complete page ceiling is consumed as an omission so every valid
-	 * non-terminal cursor advances. The opaque cursor is a raw-entry offset, so each entry is visited
-	 * at most once across a complete pagination pass and a page may contain no transcript messages.
-	 * `serializedBytes` measures the returned `messages` JSON array.
-	 */
+	/** Metadata and oversized omissions advance the raw cursor even on an empty page. */
 	getRawTranscriptPage(options: WorkerConversationTranscriptPageOptions = {}): WorkerConversationTranscriptPage {
 		const cursor = options.cursor ?? 0;
 		const maxMessages = options.maxMessages ?? MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES;
 		const maxBytes = options.maxBytes ?? MAX_WORKER_TRANSCRIPT_PAGE_BYTES;
 		this.assertTranscriptCursor(cursor);
 		if (!Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES)
-			throw new TypeError(
-				`Worker transcript page message count must be from 1 through ${MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES}.`,
-			);
+			throw new TypeError(`Worker transcript maxMessages must be 1–${MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES}.`);
 		if (!Number.isSafeInteger(maxBytes) || maxBytes < 2 || maxBytes > MAX_WORKER_TRANSCRIPT_PAGE_BYTES)
-			throw new TypeError(
-				`Worker transcript page byte ceiling must be from 2 through ${MAX_WORKER_TRANSCRIPT_PAGE_BYTES}.`,
-			);
+			throw new TypeError(`Worker transcript maxBytes must be 2–${MAX_WORKER_TRANSCRIPT_PAGE_BYTES}.`);
 
 		const messages: Message[] = [];
-		let consumedMessages = 0;
 		let omittedMessages = 0;
 		let serializedBytes = 2;
 		let pageClosed = false;
 		const singleMessageByteLimit = maxBytes - 2;
-		const entryCount = this.sessionManager.getEntryCount();
+		const session = this.sessionManager;
+		const entryCount = session.getEntryCount();
+		// Logical session ids are reusable. Bind each boundary to this append-only session and its preceding entry.
+		const header = session.getHeader();
+		const revision = this.core.head?.revision;
+		const file = revision && `${revision.dev}:${revision.ino}`;
+		const boundaryTag = (offset: number): string | undefined => {
+			let id = "";
+			if (offset > 0)
+				session.visitEntries(offset - 1, 1, (entry) => {
+					id = entry.id;
+				});
+			if (!header || (offset > 0 && !id)) return undefined;
+			return sha256Hex(JSON.stringify([header.id, header.timestamp, file, offset, id])).slice(0, 32);
+		};
 		let nextEntryCursor = cursor;
 		const omit = (entryIndex: number): void => {
-			consumedMessages += 1;
 			omittedMessages += 1;
 			nextEntryCursor = entryIndex + 1;
 		};
 		if (cursor < entryCount) {
-			const visitedThrough = this.sessionManager.visitEntries(
+			const visitedThrough = session.visitEntries(
 				cursor,
 				Math.min(MAX_SESSION_ENTRY_VISIT_COUNT, entryCount - cursor),
 				(entry, entryIndex, persistedBytes) => {
@@ -1050,20 +1056,12 @@ export class WorkerConversation {
 						nextEntryCursor = entryIndex + 1;
 						return;
 					}
-					if (consumedMessages >= maxMessages) {
+					if (messages.length + omittedMessages >= maxMessages) {
 						pageClosed = true;
 						return;
 					}
-
-					if (options.projection !== "inspection") {
-						if (
-							(persistedBytes !== undefined && persistedBytes > singleMessageByteLimit) ||
-							(persistedBytes === undefined &&
-								boundedTranscriptJsonBytes(message, singleMessageByteLimit) > singleMessageByteLimit)
-						)
-							return omit(entryIndex);
-					}
-
+					if (options.projection !== "inspection" && (persistedBytes ?? 0) > singleMessageByteLimit)
+						return omit(entryIndex);
 					let clonedMessage: Message;
 					let messageBytes: number;
 					try {
@@ -1072,8 +1070,7 @@ export class WorkerConversation {
 						if (boundedTranscriptJsonBytes(projected, singleMessageByteLimit) > singleMessageByteLimit)
 							return omit(entryIndex);
 						const serializedMessage = stringifySessionJson(projected);
-						if (serializedMessage === undefined)
-							throw new TypeError("Worker transcript message is not JSON-persistable.");
+						if (serializedMessage === undefined) return omit(entryIndex);
 						messageBytes = Buffer.byteLength(serializedMessage, "utf8");
 						clonedMessage = JSON.parse(serializedMessage) as Message;
 					} catch {
@@ -1087,7 +1084,6 @@ export class WorkerConversation {
 					}
 					messages.push(clonedMessage);
 					serializedBytes += separatorBytes + messageBytes;
-					consumedMessages += 1;
 					nextEntryCursor = entryIndex + 1;
 				},
 			);
@@ -1095,8 +1091,11 @@ export class WorkerConversation {
 		}
 		return {
 			cursor,
+			cursorTag: boundaryTag(cursor),
 			messages,
 			nextCursor: nextEntryCursor < entryCount ? nextEntryCursor : undefined,
+			resumeCursor: nextEntryCursor,
+			resumeTag: omittedMessages === 0 ? boundaryTag(nextEntryCursor) : undefined,
 			omittedMessages,
 			serializedBytes,
 		};
@@ -1802,7 +1801,7 @@ export class WorkerConversation {
 	}
 
 	/** Atomically capture the provider projection and the raw-entry cursor that immediately follows it. */
-	beginTranscriptCommit(): { history: Message[]; cursor: WorkerTranscriptCommitCursor } {
+	beginTranscriptCommit(): { history: AgentMessage[]; cursor: WorkerTranscriptCommitCursor } {
 		return this.withCanonicalSessionLock((sessionManager) => ({
 			history: this.providerHistory.replay(this, sessionManager, !!this.core.head, this.hasActiveTranscriptCommit()),
 			cursor: this.captureTranscriptCommitCursorLocked(sessionManager),

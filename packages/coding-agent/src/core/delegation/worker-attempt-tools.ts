@@ -5,6 +5,7 @@ import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import type { LaneToolExecutionObserver, LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
+import { MAX_WORKER_REPORT_ENTRIES, MAX_WORKER_REPORT_TEXT_CHARS } from "./worker-claim.ts";
 import type { NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
 import { recordCommandReceipt } from "./worker-receipts.ts";
 import {
@@ -48,10 +49,39 @@ export function bindWorkerAttemptTools(
 	);
 }
 
+export type WorkerWriteEvidence =
+	| ({ kind: "direct" } & NativeWriteCompletion)
+	| { kind: "carrier"; paths: readonly string[] };
+
+/** A failed carrier can still contain completed writes. Never infer one from its script or output. */
+export function workerWriteCitation(evidence: WorkerWriteEvidence | undefined, isError: boolean): string | undefined {
+	if (!evidence || (evidence.kind === "direct" && isError)) return;
+	const first = evidence.kind === "direct" ? evidence.recordedPath : evidence.paths[0];
+	if (!first) return;
+	if (evidence.kind === "direct" || evidence.paths.length === 1)
+		return `Host recorded this file change. Use ${JSON.stringify(first)} as submit_report.changes[].file. If you only used file tools, use checks: [].`;
+
+	// Keep each citation whole, including a single long path. Do not turn a clipped path into a different filename.
+	const files: string[] = [];
+	let length = 0;
+	for (const path of evidence.paths) {
+		const quoted = JSON.stringify(path);
+		if (
+			files.length === MAX_WORKER_REPORT_ENTRIES ||
+			(files.length > 0 && length + quoted.length > MAX_WORKER_REPORT_TEXT_CHARS)
+		)
+			break;
+		files.push(quoted);
+		length += quoted.length + 2;
+	}
+	const omitted = evidence.paths.length - files.length;
+	return `Host recorded changes to ${files.join(", ")}. Copy each path into submit_report.changes[].file.${omitted ? ` Additional recorded paths omitted (${omitted}).` : ""}`;
+}
+
 export function workerExecutionEvidence(options: {
 	admittedCalls: ReadonlySet<string>;
 	mutations: WorkerMutationEvidence;
-	successfulMutations: Map<string, NativeWriteCompletion>;
+	successfulMutations: Map<string, WorkerWriteEvidence>;
 	commandReceipts: WorkerCommandReceipt[];
 	reportHandshake: boolean;
 	reportCapture: WorkerReportCapture;
@@ -59,7 +89,11 @@ export function workerExecutionEvidence(options: {
 	/** Initiative restriction applied to nested carrier calls, which bypass the direct-call gate. */
 	restrictNestedTool?: (toolName: string, args: unknown) => BeforeToolCallResult | undefined;
 }): LaneToolExecutionObserver {
-	const children = new Map<string, { parent: string; toolName: string; args: unknown; requestId: string }>();
+	const carriers = new Map<string, Set<string>>();
+	const children = new Map<
+		string,
+		{ parent: string; toolName: string; args: unknown; requestId: string; paths?: Set<string> }
+	>();
 	return {
 		start(id, name, args, parent) {
 			if (parent && options.admittedCalls.has(parent)) {
@@ -72,19 +106,31 @@ export function workerExecutionEvidence(options: {
 						restricted.terminate,
 						restricted.correction,
 					);
-				children.set(id, { parent, toolName: name, args, requestId: options.requestId() });
+				// Capture this invocation's collection so a delayed completion cannot cite a write on a reused ID.
+				children.set(id, {
+					parent,
+					toolName: name,
+					args,
+					requestId: options.requestId(),
+					paths: carriers.get(parent),
+				});
 			} else if (!options.admittedCalls.has(id)) return;
+			else if (options.reportHandshake && name === CODEMODE_EXECUTE_TOOL_NAME) carriers.set(id, new Set());
 			options.mutations.start(id, name, args);
 		},
 		end(id, result, addNote) {
 			const write = options.mutations.end(id, result);
 			const child = children.get(id);
 			if (!child) {
-				if (write) options.successfulMutations.set(id, write);
+				const paths = carriers.get(id);
+				carriers.delete(id);
+				if (write) options.successfulMutations.set(id, { kind: "direct", ...write });
+				else if (paths?.size) options.successfulMutations.set(id, { kind: "carrier", paths: [...paths] });
 				return;
 			}
 			children.delete(id);
 			if (!result) return;
+			if (write?.recordedPath) child.paths?.add(write.recordedPath);
 			if (
 				child.toolName === SUBMIT_REPORT_TOOL_NAME &&
 				options.reportCapture.submittedCallId === id &&

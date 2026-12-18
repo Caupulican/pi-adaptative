@@ -12,8 +12,10 @@ import {
 import {
 	CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS,
 	CONTINUOUS_CHAT_MAX_FAILURE_REASON_CHARACTERS,
+	type ContinuousChatClaimScope,
 	type ContinuousChatWorkAbandonment,
 	type ContinuousChatWorkItem,
+	endsInCurrentRange,
 } from "./continuous-chat-work-queue.ts";
 
 export interface ContinuousChatClaim extends ContinuousChatWorkItem {
@@ -76,11 +78,10 @@ const RECOVERY_SCHEMA_SQL = `
 /**
  * Version of the length rule that decides whether a node fails. Rule 1 (no marker stored) failed a node whose shortest
  * reply stayed over the node maximum and parked it; rule 2 cuts that reply to fit, so nothing fails for length.
- * A scheduler file stamped below the current rule releases the nodes the old rule parked, once. The marker has its
- * own table, so the schema version need not change for this rule and an older build ignores it.
+ * Rule 3 lets adjacent tool leaves merge locally. Keep the original marker column so older builds can read the queue.
  */
-const LENGTH_RULE_VERSION = 2;
-const LENGTH_RULE_SCHEMA_SQL =
+const COMPACTION_RULE_VERSION = 3;
+const COMPACTION_RULE_SCHEMA_SQL =
 	"CREATE TABLE IF NOT EXISTS scheduler_rules (id INTEGER PRIMARY KEY CHECK(id=1), length_rule INTEGER NOT NULL) STRICT;";
 /** Start of the failure reason that rule 1 recorded for an overflowing node. */
 const LEGACY_OVERFLOW_REASON_PATTERN = "Shortest compaction reply was %";
@@ -226,7 +227,7 @@ export class ContinuousChatScheduler {
 						db.exec(LOCAL_CLAIM_INDEX_SQL);
 						db.exec(`PRAGMA user_version=${SCHEDULER_SCHEMA_VERSION}`);
 					});
-				scheduler.applyLengthRule();
+				scheduler.applyCompactionRules();
 				if (version !== SCHEDULER_SCHEMA_VERSION)
 					harnessLog.info("memory", version === 0 ? "chat scheduler created" : "chat scheduler migrated", {
 						from: version,
@@ -247,35 +248,38 @@ export class ContinuousChatScheduler {
 	close(): void {
 		this.db[Symbol.dispose]();
 	}
-	private storedLengthRule(): number {
+	private storedCompactionRule(): number {
 		if (!this.sql("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='scheduler_rules'").get())
 			return 1;
 		const stored = this.sql("SELECT length_rule FROM scheduler_rules WHERE id=1").get()?.length_rule;
 		return isNonNegativeSafeInteger(stored) ? stored : 1;
 	}
 	/**
-	 * Releases, once, the nodes the previous length rule parked: a node that failed because its shortest reply stayed over
-	 * the node maximum is made ready for a retry with one attempt on record, and the rule marker is stamped. The version is
-	 * re-checked under the write lock, since another process may have applied the rule between the unlocked read and the lock.
+	 * Apply each changed compaction rule once. A previous build could defer even a pair of tool leaves to the model
+	 * lane. Return those candidates to local classification without changing claims, attempts or failure eligibility.
 	 */
-	private applyLengthRule(): void {
-		if (this.storedLengthRule() >= LENGTH_RULE_VERSION) return;
+	private applyCompactionRules(): void {
+		if (this.storedCompactionRule() >= COMPACTION_RULE_VERSION) return;
 		let released = 0;
 		this.transaction(() => {
-			this.db.exec(LENGTH_RULE_SCHEMA_SQL);
-			if (this.storedLengthRule() >= LENGTH_RULE_VERSION) return;
-			this.sql(
-				"DELETE FROM recovery_only WHERE (level,ordinal) IN (SELECT level,ordinal FROM work WHERE status='blocked' AND reason LIKE ?)",
-			).run(LEGACY_OVERFLOW_REASON_PATTERN);
-			released = changesOf(
+			this.db.exec(COMPACTION_RULE_SCHEMA_SQL);
+			const previous = this.storedCompactionRule();
+			if (previous >= COMPACTION_RULE_VERSION) return;
+			if (previous < 2) {
 				this.sql(
-					"UPDATE work SET status='ready',attempts=1,retry_after=-1,last_action='release',reason=NULL WHERE status='blocked' AND reason LIKE ?",
-				).run(LEGACY_OVERFLOW_REASON_PATTERN),
-			);
-			if (released > 0) this.advance(this.meta());
+					"DELETE FROM recovery_only WHERE (level,ordinal) IN (SELECT level,ordinal FROM work WHERE status='blocked' AND reason LIKE ?)",
+				).run(LEGACY_OVERFLOW_REASON_PATTERN);
+				released = changesOf(
+					this.sql(
+						"UPDATE work SET status='ready',attempts=1,retry_after=-1,last_action='release',reason=NULL WHERE status='blocked' AND reason LIKE ?",
+					).run(LEGACY_OVERFLOW_REASON_PATTERN),
+				);
+			}
+			const reclassified = changesOf(this.sql("UPDATE work SET lane=0 WHERE level=1 AND lane=1").run());
+			if (released || reclassified) this.advance(this.meta());
 			this.sql(
 				"INSERT INTO scheduler_rules VALUES(1,?) ON CONFLICT(id) DO UPDATE SET length_rule=excluded.length_rule",
-			).run(LENGTH_RULE_VERSION);
+			).run(COMPACTION_RULE_VERSION);
 		});
 		if (released > 0)
 			harnessLog.info("memory", "chat work parked by an earlier length rule released for retry", {
@@ -537,8 +541,17 @@ export class ContinuousChatScheduler {
 	 * (earliest endpoint, a merge first at a tie). Failed work, once a later generation makes it eligible, comes oldest
 	 * failure first, behind released work.
 	 */
-	private candidate(kind: number, retry: boolean, generation: number, localOnly: boolean): WorkRow | undefined {
-		const filter = localOnly ? "AND lane=0" : "";
+	private candidate(
+		kind: number,
+		retry: boolean,
+		generation: number,
+		scope: ContinuousChatClaimScope,
+	): WorkRow | undefined {
+		const localOnly = scope === "local";
+		const current = typeof scope === "object";
+		// The indexed endpoint of a leaf is its id. A merge ends one past its last id.
+		const filter = localOnly ? "AND lane=0" : current ? `AND ${CONTEXT_END_SQL}>=? AND ${CONTEXT_END_SQL}<?` : "";
+		const parameters = current ? [kind, scope.firstMessage + kind, scope.end + kind] : [kind];
 		const freshIndex = localOnly ? "local_ready" : "fresh_by_context";
 		const retryIndex = localOnly ? "local_retry" : "ready_retry_by_context";
 		const blockedIndex = localOnly ? "local_blocked" : "candidate";
@@ -547,20 +560,21 @@ export class ContinuousChatScheduler {
 			return decodeWork(
 				this.sql(
 					`SELECT * FROM work INDEXED BY ${freshIndex} WHERE kind=? AND status='ready' AND attempts=0 ${filter} ${order}`,
-				).get(kind),
+				).get(...parameters),
 			);
-		return (
-			decodeWork(
-				this.sql(
-					`SELECT * FROM work INDEXED BY ${retryIndex} WHERE kind=? AND status='ready' AND attempts>0 ${filter} ${order}`,
-				).get(kind),
-			) ??
-			decodeWork(
-				this.sql(
-					`SELECT * FROM work INDEXED BY ${blockedIndex} WHERE kind=? AND status='blocked' AND retry_after<? AND attempts<${MAX_RETRY_ATTEMPTS} ${filter} ORDER BY retry_after,sequence LIMIT 1`,
-				).get(kind, generation),
-			)
+		const ready = decodeWork(
+			this.sql(
+				`SELECT * FROM work INDEXED BY ${retryIndex} WHERE kind=? AND status='ready' AND attempts>0 ${filter} ${order}`,
+			).get(...parameters),
 		);
+		if (ready) return ready;
+		// Failed rows are indexed by generation, not endpoint. Inspect only the head and preserve retry order.
+		const blocked = decodeWork(
+			this.sql(
+				`SELECT * FROM work INDEXED BY ${blockedIndex} WHERE kind=? AND status='blocked' AND retry_after<? AND attempts<${MAX_RETRY_ATTEMPTS} ${localOnly ? filter : ""} ORDER BY retry_after,sequence LIMIT 1`,
+			).get(kind, generation),
+		);
+		return blocked && current && !endsInCurrentRange(blocked, scope) ? undefined : blocked;
 	}
 	/**
 	 * Claims the selected kind candidate whose context endpoint is earliest, a merge before a leaf at a tie. Each kind
@@ -568,32 +582,37 @@ export class ContinuousChatScheduler {
 	 * are then compared by endpoint, so the selected parent candidate precedes a selected leaf with a later or equal
 	 * endpoint. Retry-class selection is not a global chronological order over every eligible row.
 	 */
-	claim(localOnly = false): ContinuousChatClaim | undefined {
-		return this.select(localOnly, "claim");
+	claim(scope: ContinuousChatClaimScope = "all"): ContinuousChatClaim | undefined {
+		return this.select(scope, "claim");
 	}
 
 	peekLocal(): ContinuousChatWorkItem | undefined {
-		return this.select(true, "peek");
+		return this.select("local", "peek");
 	}
 
 	deferModelWork(): void {
-		this.select(true, "defer");
+		this.select("local", "defer");
 	}
 
-	private select(localOnly: boolean, mode: "claim"): ContinuousChatClaim | undefined;
-	private select(localOnly: true, mode: "peek" | "defer"): ContinuousChatWorkItem | undefined;
-	private select(localOnly: boolean, mode: "claim" | "peek" | "defer"): ContinuousChatWorkItem | undefined {
+	private select(scope: ContinuousChatClaimScope, mode: "claim"): ContinuousChatClaim | undefined;
+	private select(scope: "local", mode: "peek" | "defer"): ContinuousChatWorkItem | undefined;
+	private select(
+		scope: ContinuousChatClaimScope,
+		mode: "claim" | "peek" | "defer",
+	): ContinuousChatWorkItem | undefined {
 		const claim = this.transaction((): ContinuousChatWorkItem | ContinuousChatClaim | undefined => {
 			const snapshot = this.snapshot();
 			const { running: _running, builtLeafPrefix: _built, ...meta } = snapshot;
 			if (snapshot.running.length >= CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS) return undefined;
-			const retryLeaf = this.candidate(0, true, meta.generation, localOnly);
-			const storedLeaf = this.candidate(0, false, meta.generation, localOnly);
-			const freshLeaf =
-				storedLeaf ?? (meta.nextLeaf < meta.totalMessages ? { level: 0, ordinal: meta.nextLeaf } : undefined);
+			const retryLeaf = this.candidate(0, true, meta.generation, scope);
+			const storedLeaf = this.candidate(0, false, meta.generation, scope);
+			const next = { level: 0, ordinal: meta.nextLeaf };
+			const admit =
+				meta.nextLeaf < meta.totalMessages && (typeof scope !== "object" || endsInCurrentRange(next, scope));
+			const freshLeaf = storedLeaf ?? (admit ? next : undefined);
 			const leaf = retryLeaf && (!freshLeaf || meta.leafRetryNext) ? retryLeaf : freshLeaf;
-			const freshParent = this.candidate(1, false, meta.generation, localOnly);
-			const retryParent = this.candidate(1, true, meta.generation, localOnly);
+			const freshParent = this.candidate(1, false, meta.generation, scope);
+			const retryParent = this.candidate(1, true, meta.generation, scope);
 			const parent = meta.parentRetryNext ? (retryParent ?? freshParent) : (freshParent ?? retryParent);
 			let selected: ContinuousChatWorkItem;
 			let row: WorkRow | undefined;
@@ -610,7 +629,7 @@ export class ContinuousChatScheduler {
 					selected = storedLeaf;
 					row = storedLeaf;
 				} else {
-					selected = { level: 0, ordinal: meta.nextLeaf };
+					selected = next;
 				}
 				meta.leafRetryNext = true;
 			} else return undefined;

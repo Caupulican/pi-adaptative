@@ -1,7 +1,6 @@
 import {
 	type Api,
 	type CacheRetention,
-	type Message,
 	type Model,
 	planToolSchemaDisclosure,
 	TOOL_SCHEMA_SEARCH_NAME,
@@ -10,7 +9,7 @@ import {
 import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
-import type { AgentTool } from "../../kernel/types.ts";
+import type { AgentMessage, AgentTool } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { codeModePrompt, isWorkerCodeModeChild } from "../codemode/wiring.ts";
@@ -248,7 +247,7 @@ export function workerAttemptProviderTools(model: Model<Api>, tools: AgentTool[]
 export function workerCacheRetention(
 	systemPrompt: string,
 	tools: readonly AgentTool[],
-	history: readonly Message[],
+	history: readonly AgentMessage[],
 	reused: boolean,
 ): CacheRetention {
 	if (!reused && tools.length === 0) return "short";
@@ -303,7 +302,7 @@ export function prepareWorkerAttemptPrompt(
 	return {
 		systemPrompt,
 		promptCacheKey,
-		cacheOptions(history: readonly Message[], reused: boolean, birth?: UserMessage) {
+		cacheOptions(history: readonly AgentMessage[], reused: boolean, birth?: UserMessage) {
 			return {
 				promptCacheKey:
 					typeof birth?.content !== "string" ? promptCacheKey : sha256Json([promptCacheKey, birth.content]),

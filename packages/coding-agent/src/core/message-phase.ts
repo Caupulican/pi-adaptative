@@ -1,6 +1,33 @@
 import type { AssistantMessage, TextContent } from "@caupulican/pi-ai";
 
 import { isAssistantCommentary } from "../kernel/assistant-answer.ts";
+import { messageSourceOf } from "../kernel/message-revision.ts";
+import { NO_ADDITIONAL_ANGLE_MARKER } from "../kernel/session/parent-input-custom-types.ts";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
+
+/** Callers prove this was a nudge. Hold a possible control reply until more text or its terminal arrives. */
+export function isProactiveDeclineText(message: AssistantMessage, streaming = false): boolean {
+	if (message.stopReason !== "stop" || !Array.isArray(message.content)) return false;
+	let text = "";
+	for (const block of message.content) {
+		if (block?.type === "thinking") continue;
+		if (block?.type !== "text" || typeof block.text !== "string") return false;
+		text += block.text;
+		if (!NO_ADDITIONAL_ANGLE_MARKER.startsWith(text.trim())) return false;
+	}
+	return streaming || text.trim() === NO_ADDITIONAL_ANGLE_MARKER;
+}
+
+/** Paged messages are detached copies. Use their saved entry ID, or the original message's identity on reload. */
+export function isSavedProactiveDecline(
+	manager: Pick<SessionManager, "getProactiveAngleWakeEntryIds" | "getMessageEntryId">,
+	message: AssistantMessage,
+	entryId?: string,
+): boolean {
+	if (!isProactiveDeclineText(message)) return false;
+	const id = entryId ?? manager.getMessageEntryId(messageSourceOf(message));
+	return id !== undefined && manager.getProactiveAngleWakeEntryIds().has(id);
+}
 
 /** User-facing prose, optionally including commentary; control payloads never become conversation. */
 export function isAssistantDisplayText(content: TextContent, showCommentary = false): boolean {

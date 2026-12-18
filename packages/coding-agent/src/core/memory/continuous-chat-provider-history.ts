@@ -33,6 +33,8 @@ const MAX_RETAINED_HANDOFF_ATTEMPTS = 128;
 export interface ProviderHistoryContinuation {
 	/** The proven current handoff and the pinned view rows that account for its new chat work. */
 	readonly work?: { readonly text: string; isCurrent(): boolean };
+	/** An accepted turn can outlive the branch on which its proactive wake settled. */
+	readonly settledWake?: { readonly wakeId: string; isCurrent(): boolean };
 }
 
 export interface ProviderHistoryRetentionSource {
@@ -44,6 +46,7 @@ export interface ProviderHistoryRetentionSource {
 	): ProviderHistoryContinuation | undefined;
 	readLiveHandoffAttempts?(message: AgentMessage): readonly string[] | undefined;
 	readLiveTerminalReceipt?(message: AgentMessage): readonly string[] | undefined;
+	readLiveProactiveWakeId?(opening: AgentMessage, manifest: AgentMessage): string | undefined;
 	allowsHistoryTokens?(model: Model<Api>, tokens: number): boolean;
 }
 
@@ -52,8 +55,9 @@ export interface ProviderHistoryFrame {
 	head: readonly AgentMessage[];
 	turnMessages: readonly AgentMessage[];
 	legend?: readonly PathAliasLegendEntry[];
+	activeParentWakeId?: string;
 	bodyAliases(
-		handoff: AgentMessage | undefined,
+		openings: readonly AgentMessage[],
 		retainTerminalReceipt: (message: AgentMessage) => boolean,
 	): readonly PathAliasLegendEntry[] | undefined;
 	verifyAliases: AgentContextPlan["verifyPathAliases"];
@@ -232,7 +236,7 @@ function sameTerminal(provider: AssistantMessage, final: AssistantMessage, model
 
 function captureHandoff(
 	read: () => readonly string[] | undefined,
-	kind: "worker" | "terminal",
+	kind: "worker" | "terminal" | "wake",
 ): HandoffEvidence | undefined {
 	try {
 		const ids = read()?.slice();
@@ -313,8 +317,12 @@ export class ContinuousChatProviderHistory {
 		const handoffEvidence = (retain?: PreviousTurn): readonly HandoffEvidence[] => {
 			const prior = retain?.request.handoffs ?? [];
 			const worker = handoff && retain && continuation?.work ? bindHandoffWork(handoff, continuation.work) : handoff;
-			if (!worker && receipts.length === 0) return prior;
-			return [...prior, ...(worker ? [worker] : []), ...receipts];
+			const settled = retain && continuation?.settledWake;
+			if (!worker && !settled && receipts.length === 0) return prior;
+			const evidence = [...prior, ...receipts];
+			if (worker) evidence.push(worker);
+			if (settled) evidence.push({ keys: [`settled:${settled.wakeId}`], isCurrent: settled.isCurrent });
+			return evidence;
 		};
 		const aliasesCurrent = (aliases: readonly PathAliasLegendEntry[]): boolean => {
 			try {
@@ -353,7 +361,11 @@ export class ContinuousChatProviderHistory {
 		};
 		const authorized = (): boolean => {
 			const current = prove();
-			return current !== undefined && current.work?.text === continuation?.work?.text;
+			return (
+				current !== undefined &&
+				current.work?.text === continuation?.work?.text &&
+				current.settledWake?.wakeId === continuation?.settledWake?.wakeId
+			);
 		};
 
 		return {
@@ -370,20 +382,42 @@ export class ContinuousChatProviderHistory {
 				const scope = providerHistoryScope(candidate);
 				const fixed = fixedFrameEvidence(candidate, frame);
 				if (scope === undefined || !fixed) return undefined;
-				const openingEvidence =
-					durableOpening && captureHandoff(() => this.source.readLiveHandoffAttempts?.(durableOpening), "worker");
-				if (durableOpening && openingEvidence) {
-					const { start, count } = candidate.requestOnly;
-					const wire = candidate.context.messages[start + count];
+				const first = candidate.requestOnly.start + candidate.requestOnly.count;
+				const wire = candidate.context.messages;
+				const openings: AgentMessage[] = [];
+				const wakeId = frame.activeParentWakeId;
+				if (wakeId) {
+					const next = messages[start + 1];
+					const manifest = next && sourceMessage ? sourceMessage(next) : next;
+					if (durableOpening?.role !== "custom" || manifest?.role !== "custom") return undefined;
+					const wake = captureHandoff(
+						() =>
+							this.source.readLiveProactiveWakeId?.(durableOpening, manifest) === wakeId ? [wakeId] : undefined,
+						"wake",
+					);
+					if (!wake || !wire[first] || !wasDelivered(durableOpening, wire[first])) return undefined;
+					// Replayed skill headers sit after the first row, never before the opening or in its place.
+					const headers = skillHeaderRows(candidate, frame);
+					let index = first + 1;
+					while (headers.has(index)) index++;
+					const marker = wire[index];
+					if (!marker || !wasDelivered(manifest, marker)) return undefined;
+					receipts.push(wake);
+					openings.push(durableOpening, manifest);
+				} else if (durableOpening) {
+					handoff = captureHandoff(() => this.source.readLiveHandoffAttempts?.(durableOpening), "worker");
+				}
+				if (durableOpening && handoff) {
+					const row = wire[first];
 					if (
-						!wire ||
-						wire.timestamp !== durableOpening.timestamp ||
-						!equalWireMessages([wire], convertToLlm([durableOpening]))
+						!row ||
+						row.timestamp !== durableOpening.timestamp ||
+						!equalWireMessages([row], convertToLlm([durableOpening]))
 					)
 						return undefined;
-					handoff = openingEvidence;
+					openings.push(durableOpening);
 				}
-				const bodyAliases = frame.bodyAliases(handoff ? durableOpening : undefined, (message) => {
+				const bodyAliases = frame.bodyAliases(openings, (message) => {
 					const durable = sourceMessage?.(message) ?? message;
 					if (durable.role !== "custom" || message.role !== "custom" || message.content !== durable.content)
 						return false;

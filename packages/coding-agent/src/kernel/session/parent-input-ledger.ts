@@ -7,7 +7,7 @@ import {
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	ROUTINE_SESSION_PROMPT_TYPE,
 } from "./parent-input-custom-types.ts";
-import { canSkipScheduledWake, parentInputSkipOf } from "./parent-input-skip.ts";
+import { canRetireUnboundWake, parentInputSkipOf } from "./parent-input-skip.ts";
 
 export {
 	PARENT_INPUT_SKIPPED_CUSTOM_TYPE,
@@ -563,9 +563,15 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 }
 
 /** A retired singleton manifest carries no instruction into future requests or checkpoints. */
-export function isSkippedScheduledWake(entry: SessionEntry, skipped: ReadonlySet<string>): boolean {
+export function isSkippedParentWake(
+	entry: SessionEntry,
+	skipped: ReadonlySet<string>,
+	isAngleInput: (entryId: string) => boolean,
+): boolean {
 	const wake = parentWakeOf(entry);
-	return wake?.scope === ROUTINE_SESSION_PROMPT_TYPE && skipped.has(wake.inputs[0]!.deliveryId);
+	if (wake?.inputs.length !== 1) return false;
+	const item = wake.inputs[0]!;
+	return skipped.has(item.deliveryId) && (wake.scope === ROUTINE_SESSION_PROMPT_TYPE || isAngleInput(item.entryId));
 }
 
 /** SessionManager owns this incremental projection; encoded bodies are verified once per append/load. */
@@ -794,7 +800,7 @@ export class ParentInputIndex {
 			const wake = this.openWake();
 			const inOpenWake = wake?.inputs.some((item) => item.deliveryId === skip.deliveryId) ?? false;
 			const retireWake =
-				held && canSkipScheduledWake(wake, held, lookup(held.entryId), skip.reason, this.bound(skip.deliveryId));
+				held && canRetireUnboundWake(wake, held, lookup(held.entryId), skip.reason, this.bound(skip.deliveryId));
 			if (
 				!held ||
 				(held.metadata.mode !== "next-owner-turn" && held.metadata.mode !== "turn") ||
@@ -805,7 +811,10 @@ export class ParentInputIndex {
 			)
 				throw new Error("Parent input skip does not name an exact unselected held input.");
 			this.pending.delete(skip.deliveryId);
-			if (retireWake) this.currentWakeId = undefined;
+			if (retireWake && wake) {
+				this.clearOpenAngleWake(wake.wakeId);
+				this.currentWakeId = undefined;
+			}
 			this.skipped.add(skip.deliveryId);
 			return;
 		}
@@ -829,7 +838,7 @@ export class ParentInputIndex {
 			if (wake.scope && (scopedInput?.type !== "custom_message" || scopedInput.customType !== wake.scope))
 				throw new Error("Scheduled wake does not name a scheduled prompt.");
 			const hasForeignInput = wake.inputs.some((item) => this.isForeignDelivery(item.deliveryId));
-			const isAngleWake = wake.inputs.some((item) => this.angleInputIds.has(item.entryId));
+			const isAngleWake = wake.inputs.some((item) => this.isAngleInput(item.entryId));
 			if (hasForeignInput) {
 				this.foreignWakes.set(wake.wakeId, wake);
 				this.activeOwnerNote = undefined;
@@ -956,7 +965,7 @@ export class ParentInputIndex {
 			}
 			if (
 				requestBinding.requestId !== this.currentRequestId ||
-				!this.wakes.has(requestBinding.wakeId) ||
+				requestBinding.wakeId !== this.currentWakeId ||
 				this.settled.has(requestBinding.wakeId) ||
 				this.requestWakes.has(requestBinding.requestId)
 			)
@@ -1097,6 +1106,9 @@ export class ParentInputIndex {
 	getAngleWakeEntryIds(): ReadonlySet<string> {
 		return this.angleWakeEntryIds;
 	}
+	isAngleInput(entryId: string): boolean {
+		return this.angleInputIds.has(entryId);
+	}
 }
 
 export function branchParentInputs(
@@ -1138,7 +1150,9 @@ export function parentCompactionInputs(
 ) {
 	const ledger = index instanceof ParentInputIndex ? index : branchParentInputs(index, sessionId);
 	const pending = new Set(ledger.pendingInputs().map((input) => input.metadata.deliveryId));
-	const hiddenIds = hiddenParentInputIds(pending, ledger.skippedInputs(), activeWake);
+	const skipped = ledger.skippedInputs();
+	const hiddenIds = hiddenParentInputIds(pending, skipped, activeWake);
+	const isAngleInput = (id: string) => ledger.isAngleInput(id);
 	return {
 		preservedIds: ledger.contextIds(),
 		hasHiddenInputs: hiddenIds.size !== 0,
@@ -1148,7 +1162,7 @@ export function parentCompactionInputs(
 			const input = hiddenIds.size && entry.type === "custom_message" && parentInputOf(entry);
 			if (
 				(!input || !hiddenIds.has(input.metadata.deliveryId)) &&
-				!isSkippedScheduledWake(entry, ledger.skippedInputs())
+				!isSkippedParentWake(entry, skipped, isAngleInput)
 			)
 				return entry;
 			return {

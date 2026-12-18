@@ -13,12 +13,44 @@ import {
 	type WorkerControlRecord,
 	workerControlOf,
 } from "../../kernel/worker-control-stamp.ts";
+import type { OrchestrationDispatchRequest } from "../orchestration/contracts.ts";
 import { INLINE_WORKER_MESSAGE_CHARS } from "./worker-agent-message-options.ts";
 
 export type WorkerTaskControl = Pick<
 	WorkerControlRecord,
-	"externalEvidence" | "mailboxId" | "from" | "to" | "th" | "reply"
+	"externalEvidence" | "mailboxId" | "from" | "to" | "th" | "reply" | "nativeTask"
 >;
+
+/** Bind a dispatch to a task body only when the runner preserved its complete words. */
+export function nativeTaskControl(
+	{
+		parentSessionId,
+		dispatch,
+	}: {
+		parentSessionId: string;
+		dispatch: Pick<
+			OrchestrationDispatchRequest,
+			"instructions" | "controlMessageId" | "senderAgentId" | "turnOrigin"
+		>;
+	},
+	{ userPrompt, userPromptBody }: { userPrompt: string; userPromptBody?: WorkerControlBody },
+): WorkerTaskControl | undefined {
+	if (
+		dispatch.senderAgentId ||
+		dispatch.turnOrigin?.thirdParty ||
+		!userPromptBody ||
+		userPromptBody.to > userPrompt.length
+	)
+		return undefined;
+	const sameBody = userPrompt.slice(userPromptBody.from, userPromptBody.to) === dispatch.instructions;
+	return {
+		nativeTask: {
+			parentSessionId,
+			contextFrom: userPrompt.length,
+			...(sameBody && dispatch.controlMessageId ? { dispatchId: dispatch.controlMessageId } : {}),
+		},
+	};
+}
 
 export interface WorkerControlTranscriptExpectation {
 	messageId: string;
@@ -438,6 +470,12 @@ export function workerRecoveryEntryCharge(
 	return { bytes: size - encodedBodyBytes, bodyChars: chars };
 }
 
+export const WORKER_TASK_CONTEXT_PREFIX = "\n\nCONTEXT FOR THIS TASK\n";
+
+function workerTaskContent(prompt: string, taskContext?: string): string {
+	return taskContext ? prompt + WORKER_TASK_CONTEXT_PREFIX + taskContext : prompt;
+}
+
 /** Recognize an attempt's durable task and whether it already carries its admitted context. */
 export function reconcileWorkerTaskContext(
 	previous: boolean | undefined,
@@ -454,7 +492,16 @@ export function reconcileWorkerTaskContext(
 	if (previous !== undefined) throw new Error("Worker attempt prompt appears more than once in its durable boundary.");
 	if (control?.externalEvidence === true && stamp?.externalEvidence !== true)
 		throw new Error("Worker attempt prompt conflicts with its peer evidence provenance.");
-	if (control) {
+	if (control?.nativeTask) {
+		// Old tasks retain their original context. A retry must never rebind an admitted dispatch.
+		if (
+			stamp?.externalEvidence ||
+			(stamp?.nativeTask &&
+				(stamp.nativeTask.parentSessionId !== control.nativeTask.parentSessionId ||
+					stamp.nativeTask.dispatchId !== control.nativeTask.dispatchId))
+		)
+			throw new Error("Worker attempt prompt conflicts with its native dispatch.");
+	} else if (control) {
 		if (
 			!stamp ||
 			stamp.mailboxId !== control.mailboxId ||
@@ -464,10 +511,7 @@ export function reconcileWorkerTaskContext(
 			stamp.reply !== control.reply
 		)
 			throw new Error("Worker attempt prompt conflicts with its peer control identity.");
-		if (
-			typeof message.content !== "string" ||
-			message.content !== (taskContext ? `${prompt}\n\nCONTEXT FOR THIS TASK\n${taskContext}` : prompt)
-		)
+		if (message.content !== workerTaskContent(prompt, taskContext))
 			throw new Error("Worker attempt prompt conflicts with its peer body.");
 	}
 	return stamp?.taskContext === true;
@@ -481,7 +525,7 @@ export function projectWorkerAttemptTask(
 	taskContext: string | undefined,
 	control?: WorkerTaskControl,
 ): UserMessage {
-	const content = taskContext ? `${prompt}\n\nCONTEXT FOR THIS TASK\n${taskContext}` : prompt;
+	const content = workerTaskContent(prompt, taskContext);
 	const task: UserMessage = { role: "user", content, timestamp: Date.now() };
 	stampWorkerControl(task, {
 		v: 1,

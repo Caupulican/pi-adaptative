@@ -128,7 +128,7 @@ function submitReportSchema(blockerCodes: readonly WorkerDeclarableBlocker[]) {
 					),
 					{
 						description:
-							"For command checks, copy the checks entry from the tool result. For file tools only, use checks: []. Put edits and writes in changes and describe reads or searches in the summary.",
+							"Copy command checks from host receipts. For file tools only, use checks: []. Describe reads and searches in the summary.",
 						maxItems: MAX_WORKER_REPORT_ENTRIES,
 					},
 				),
@@ -139,7 +139,7 @@ function submitReportSchema(blockerCodes: readonly WorkerDeclarableBlocker[]) {
 						{
 							file: Type.String({
 								description:
-									"Use the exact path from your successful edit or the host's changed-file list. Relative paths resolve from the worker's working directory, including after a shell command used cd.",
+									"Copy the exact path from a host file-change receipt or its changed-file list. Relative paths use the worker's working directory even after shell cd.",
 							}),
 							what: Type.String(),
 							serves: Type.Optional(
@@ -148,7 +148,10 @@ function submitReportSchema(blockerCodes: readonly WorkerDeclarableBlocker[]) {
 						},
 						{ additionalProperties: false },
 					),
-					{ description: "Each file you changed and what the change does." },
+					{
+						description:
+							"List each file the host recorded for this attempt once. Use [] if none. Describe unrecorded shell changes or uncertain effects in the summary.",
+					},
 				),
 			),
 			assumptions: Type.Optional(Type.Array(Type.String())),
@@ -478,7 +481,7 @@ export function createSubmitReportTool(
 		label: "Submit report",
 		readOnly: true,
 		description:
-			"Submit your final report: what you did, the status of each task requirement with its evidence, the command checks you ran (copy the host's receipt citation, or use checks: [] for file tools only), the files you changed, what remains. Calling it ends your task. A plain text answer is also accepted, but it cannot be checked against the host's records.",
+			"Report what you did, each requirement's status and evidence, command checks, host-recorded files and remaining work. Copy host receipts for checks or use checks: [] for file tools only. Calling this ends your task. A plain text answer is accepted but cannot be checked against host records.",
 		parameters: submitReportParametersFor(capabilities),
 		execute: async (toolCallId, params) => {
 			capture.submitted = submittedReportFromArguments(params, capabilities, receipts);
@@ -569,6 +572,8 @@ function receiptLine(receipt: WorkerCommandReceipt): string {
 }
 
 function recordedChangesLine(files: readonly string[]): string {
+	if (!files.length)
+		return "This attempt has no recorded file changes. Leave changes empty and describe inspected work, unrecorded shell changes or uncertain effects in the summary.";
 	return `Files the host recorded as changed: ${files.slice(0, 40).map(quotedSpan).join(", ")}${files.length > 40 ? ", ..." : ""}. List each under changes with what changed and which requirement it serves.`;
 }
 
@@ -598,7 +603,7 @@ export function buildReportRequest(input: {
 		);
 		lines.push(...receipts.slice(-24).map(receiptLine));
 	} else lines.push("No command receipts were recorded for this attempt. Use checks: [] if you only used file tools.");
-	if (changedFiles.length > 0) lines.push(recordedChangesLine(changedFiles));
+	if (changedFiles.length > 0 || context.writeCapable) lines.push(recordedChangesLine(changedFiles));
 	lines.push(
 		"Say what remains, what you assumed and what could regress. If something is still unproven, run the check now, then report. If you cannot finish, submit status blocked with the blocker.",
 	);
@@ -666,15 +671,14 @@ export function buildNeedsMoreRequest(
 	const repairChanges = verdict.reasonCodes.some(
 		(code) => code === "change_not_recorded" || code === "unreported_changes",
 	);
-	const pathGuidance = changedFiles.length
-		? "Copy the listed path into changes.file for the edit you made. Correct the report without repeating that edit."
-		: "This attempt has no recorded file changes. Leave changes empty and describe any inspected work or uncertain changes in the summary.";
 	return [
 		"REPORT REVIEW",
 		"The host checked your report against its records and found:",
 		...verdict.missing.map((line) => `- ${line}`),
-		...(repairChanges && changedFiles.length ? [recordedChangesLine(changedFiles)] : []),
-		...(repairChanges ? [pathGuidance] : []),
+		...(repairChanges ? [recordedChangesLine(changedFiles)] : []),
+		...(repairChanges && changedFiles.length
+			? ["Copy each listed path into changes.file. Correct the report without repeating that edit."]
+			: []),
 		...recorded,
 		"Run what is missing or correct the report, then submit it again with submit_report. Finished work stays status completed: only submit blocked for something that actually stopped you. If a requirement cannot be met, say so in the report and mark it not_met; that is accepted.",
 	].join("\n");

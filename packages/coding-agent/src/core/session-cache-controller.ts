@@ -59,7 +59,6 @@ const ZERO_WORKER_PRICING: EffectiveModelPricing = {
 	output: 0,
 	cacheRead: 0,
 	cacheWrite: 0,
-	tierActive: false,
 };
 
 export interface SessionCacheControllerDeps {

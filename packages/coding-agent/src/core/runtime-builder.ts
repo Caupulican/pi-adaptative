@@ -77,8 +77,8 @@ import { buildSessionPathEnvelopes, type SessionPathEnvelopes } from "./autonomy
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { CapabilityTierPolicy } from "./capability-tier.ts";
-import { CODEMODE_PROMPT_TOOL_NAMES } from "./codemode/receipt.ts";
-import { codeModeOptions, isCodeModeTool } from "./codemode/wiring.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES, isCodeModeTool } from "./codemode/receipt.ts";
+import { codeModeOptions } from "./codemode/wiring.ts";
 import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
 import type { SelfCompactionView } from "./compaction/self-compaction-controller.ts";
 import { readScoutCitedFile } from "./context/cited-file-reader.ts";

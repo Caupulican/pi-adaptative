@@ -11,12 +11,18 @@ import {
 	renderContinuousChatMergeTask,
 	renderContinuousChatOverlengthCorrection,
 } from "./continuous-chat-prompt.ts";
-import { buildContinuousChatLeafWithoutCall, clipUtf8SingleLine } from "./continuous-chat-tool-leaf.ts";
+import type { ContinuousChatSummaryAdmission } from "./continuous-chat-summary-demand.ts";
+import {
+	buildContinuousChatLeafWithoutCall,
+	clipUtf8SingleLine,
+	mergeToolEvidence,
+} from "./continuous-chat-tool-leaf.ts";
 import {
 	CONTINUOUS_CHAT_NODE_MAX_BYTES,
 	CONTINUOUS_CHAT_NODE_TARGET_BYTES,
 	type ContinuousChatNodeCoordinate,
 	type ContinuousChatTreeNode,
+	continuousChatNodeLabel,
 	continuousChatParentCoordinate,
 	createContinuousChatLeaf,
 	createContinuousChatParent,
@@ -52,6 +58,8 @@ export interface ContinuousChatCompactionRequest {
 
 /** One open node build. Each send is an independent request over the node's frozen view and task, resolved with the model's plain-text reply. */
 export interface ContinuousChatCompactionConversation {
+	/** An adapter that reserves per provider attempt returns the same admission here. Otherwise each send spends one. */
+	readonly physicalAdmission?: ContinuousChatSummaryAdmission;
 	send(request: ContinuousChatCompactionRequest, signal?: AbortSignal): Promise<string>;
 }
 
@@ -84,6 +92,7 @@ export interface ContinuousChatCompactionPort {
 		prefix: ContinuousChatCompactionPrefix,
 		target: ContinuousChatNodeCoordinate,
 		closing?: AbortSignal,
+		admission?: ContinuousChatSummaryAdmission,
 	): ContinuousChatCompactionConversation;
 }
 
@@ -99,9 +108,34 @@ export type ContinuousChatCompactionTarget =
 	| { kind: "leaf"; record: ContinuousChatRecord }
 	| { kind: "merge"; left: ContinuousChatTreeNode; right: ContinuousChatTreeNode };
 
+/** Local classification and eventual construction must read identical evidence. Never infer a tool from its text. */
+export async function readContinuousChatTarget(
+	item: ContinuousChatNodeCoordinate,
+	readNode: ContinuousChatCompactionSink["readNode"],
+	readRecord: (id: number) => Promise<ContinuousChatRecord | undefined>,
+): Promise<ContinuousChatCompactionTarget> {
+	const recordAt = async (id: number) => {
+		const record = await readRecord(id);
+		if (!record || record.id !== id) throw new Error(`Continuous-chat message ${id} is not logged.`);
+		return record;
+	};
+	if (item.level === 0) return { kind: "leaf", record: await recordAt(item.ordinal) };
+	const child = async (ordinal: number) => {
+		const node = await readNode({ level: item.level - 1, ordinal });
+		if (!node) throw new Error(`Continuous-chat children of ${continuousChatNodeLabel(item)} are not built.`);
+		// Legacy leaves can be verified by one indexed record each. Unknown parents never trigger a subtree scan.
+		return node.level === 0 && node.toolOnly === undefined
+			? createContinuousChatLeaf(await recordAt(ordinal), node.text)
+			: node;
+	};
+	return { kind: "merge", left: await child(item.ordinal * 2), right: await child(item.ordinal * 2 + 1) };
+}
+
 /** One compaction request. Its causal view ends before a leaf target or at a merge target's last message. */
 export interface ContinuousChatCompactionJob {
 	target: ContinuousChatCompactionTarget;
+	/** Every physical provider attempt, including transport retries, must reserve from the same turn. */
+	admission?: ContinuousChatSummaryAdmission;
 	prefix: ContinuousChatCompactionPrefix | (() => Promise<ContinuousChatCompactionPrefix | undefined>);
 	signal?: AbortSignal;
 	/**
@@ -187,7 +221,7 @@ export class ContinuousChatCompactionCoordinator {
 	}
 
 	private async compose(job: ContinuousChatCompactionJob): Promise<ContinuousChatCompactionOutcome> {
-		const { target, signal, closing } = job;
+		const { target, signal, closing, admission } = job;
 		const held = () => signal?.aborted || closing?.aborted || this.port.dispatchHold?.();
 		if (held()) return { status: "cancelled", replies: 0 };
 		const prefix = typeof job.prefix === "function" ? await job.prefix() : job.prefix;
@@ -195,7 +229,7 @@ export class ContinuousChatCompactionCoordinator {
 		assertChatPrefix(prefix);
 		let conversation: ContinuousChatCompactionConversation;
 		try {
-			conversation = this.port.open(prefix, targetCoordinate(target), closing);
+			conversation = this.port.open(prefix, targetCoordinate(target), closing, admission);
 		} catch (error) {
 			return portFailure(job, 0, error);
 		}
@@ -207,11 +241,21 @@ export class ContinuousChatCompactionCoordinator {
 		let replies = 0;
 		let shortest: ContinuousChatCompactionCandidate | undefined;
 		while (replies < CONTINUOUS_CHAT_COMPACTION_MAX_REPLIES) {
-			if (held()) return { status: "cancelled", replies };
+			// A completed reply is still useful when another correction must wait. Only a port that explicitly
+			// meters this job's physical requests may defer its reservation beyond send.
+			if (
+				held() ||
+				(admission && !(conversation.physicalAdmission === admission ? admission.available() : admission.reserve()))
+			) {
+				if (shortest) break;
+				return { status: "cancelled", replies };
+			}
 			let reply: string;
 			try {
 				reply = await conversation.send(correction === undefined ? { task } : { task, correction }, signal);
 			} catch (error) {
+				// The allowance can expire while a correction waits for physical admission.
+				if (shortest && admission && !admission.available() && error instanceof ContinuousChatAccountingHold) break;
 				return portFailure(job, replies, error, shortest);
 			}
 			replies++;
@@ -232,7 +276,7 @@ export class ContinuousChatCompactionCoordinator {
 			correction = renderContinuousChatOverlengthCorrection(candidate);
 		}
 		if (shortest === undefined) return failure("empty-reply", replies, "Compaction produced no candidate.");
-		// Every reply was over the maximum (a shorter one would have been published). Code ends the node: the shortest
+		// Every available reply was over the maximum (a shorter one would have been published). Code ends the node: the shortest
 		// reply is cut at a word boundary and marked, so a model that cannot hold the limit never leaves a node unbuilt.
 		const text = cutContinuousChatToFit(shortest.text, CONTINUOUS_CHAT_NODE_MAX_BYTES);
 		harnessLog.info("memory", "chat summary cut to fit", {
@@ -291,6 +335,9 @@ export function continuousChatNoCallNode(target: ContinuousChatCompactionTarget)
 	if (target.kind === "merge") {
 		const exact = createContinuousChatParentWithoutCall(target.left, target.right);
 		if (exact !== undefined) return exact;
+		if (target.left.toolOnly && target.right.toolOnly) {
+			return createContinuousChatParent(target.left, target.right, mergeToolEvidence(target.left, target.right));
+		}
 		if (isLegacyNoteNodeText(target.left.text) && isLegacyNoteNodeText(target.right.text)) {
 			const halfBudget = Math.floor((CONTINUOUS_CHAT_NODE_TARGET_BYTES - 1) / 2);
 			const merged = `${clipUtf8SingleLine(target.left.text, halfBudget)}\n${clipUtf8SingleLine(target.right.text, halfBudget)}`;

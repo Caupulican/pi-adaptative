@@ -6,6 +6,7 @@ import { type GoalState, isGoalExecutionActive, isGoalUnfinishedStatus } from ".
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PlanView } from "../../../core/plan/plan-view.ts";
 import { runningRootPlan } from "../../../core/plan/plan-view.ts";
+import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import type { TaskStep, TaskStepsState } from "../../../core/tasks/task-state.ts";
 import { workerTitle } from "../../../presentation/plain-text.ts";
 import type { Theme, ThemeColor } from "../../../presentation/theme-model.ts";
@@ -498,6 +499,7 @@ export interface ActivityStatusRow {
 }
 
 type ActivityIndicator = (width: number) => readonly string[];
+type ActivityWork = Pick<SessionWorkState, "phase" | "foregroundBusy">;
 
 function queueChoices({ queue: item, overlay }: LaneSlots, foregroundBusy: boolean) {
 	if (!item?.queueControls) return undefined;
@@ -524,7 +526,7 @@ function activityStatusRow(
 	now: number,
 	animate: boolean,
 	compatibilityIndicator?: ActivityIndicator,
-	foregroundBusy = false,
+	work?: ActivityWork,
 ): ActivityStatusRow | undefined {
 	const slots = classifySlots(items);
 	if (!slots.turn && !slots.overlay) slots.overlay = slots.externalWait;
@@ -545,7 +547,8 @@ function activityStatusRow(
 	)
 		return undefined;
 
-	const queue = queueChoices(slots, foregroundBusy);
+	// Compaction can settle before the next sample. Its busy flag never enables empty submit.
+	const queue = queueChoices(slots, work?.phase !== "compacting" && work?.foregroundBusy === true);
 	let subjectMinimum = indicator || slots.turn || slots.overlay || slots.running.length ? TURN_TEXT_MIN_LABEL + 2 : 0;
 	// A finished turn can leave a held queue. Its failure or cancellation is still the leading fact.
 	if (
@@ -574,7 +577,8 @@ function activityStatusRow(
 		preferredWidth,
 		minimumWidth,
 		awaitingInput: slots.overlay?.phase === "input" && !slots.running.some((item) => isActivityRunning(item.status)),
-		render: (width) => renderActivityLaneLine(theme, slots, width, now, animate, indicator, queue, subjectMinimum),
+		render: (width) =>
+			renderActivityLaneLine(theme, slots, width, now, animate, indicator, queue, subjectMinimum, work),
 	};
 }
 
@@ -587,6 +591,7 @@ function renderActivityLaneLine(
 	indicator: string,
 	queue: ReturnType<typeof queueChoices>,
 	subjectMinimum: number,
+	work?: ActivityWork,
 ): string {
 	if (safeWidth < 3) return "";
 	let subjectWidth = safeWidth;
@@ -630,11 +635,12 @@ function renderActivityLaneLine(
 				: undefined;
 		let mode: ActivityStatusMode | undefined;
 		if (!slots.overlay && !toolSubject) {
-			if (slots.running.some((item) => item.phase === "worker-wait")) mode = "worker-wait";
+			if (work?.phase !== "proactive_nudge" && slots.running.some((item) => item.phase === "worker-wait"))
+				mode = "worker-wait";
 			else if (slots.turn?.label === interfaceText().frame.working.thinkingMessage) mode = "thinking";
 			else if (slots.turn?.label === interfaceText().frame.working.workingMessage) mode = "working";
-			else if (backgroundSubject?.id.startsWith("worker:") && isActivityRunning(backgroundSubject.status))
-				mode = "workers";
+			else if (backgroundSubject?.kind === "worker" && isActivityRunning(backgroundSubject.status))
+				mode = work?.phase === "waiting_worker" ? "worker-wait" : "workers";
 		}
 		const turnTextMax = mode && !slots.queue ? ANIMATED_TURN_TEXT_MAX : TURN_TEXT_MAX;
 		let animatedLabel = "";
@@ -647,11 +653,17 @@ function renderActivityLaneLine(
 				suffix = ` (${kind}${formatElapsed((item.completedAt ?? now) - item.startedAt)})`;
 			}
 			if (queue && visibleWidth(suffix) + subjectMinimum - 2 > available) suffix = "";
+			if (
+				(mode === "worker-wait" || work?.phase === "proactive_nudge") &&
+				visibleWidth(suffix) + TURN_TEXT_MIN_LABEL > available
+			)
+				suffix = "";
 			if (!label) return suffix.trim();
 			const labelWidth = Math.max(0, available - visibleWidth(suffix));
 			if (mode) label = activityStatusPhrase(mode);
 			if (mode && subjectWidth < 24 && visibleWidth(label) > labelWidth)
-				label = interfaceText().frame.activity.working;
+				label =
+					mode === "worker-wait" ? interfaceText().frame.activity.waiting : interfaceText().frame.activity.working;
 			const renderedLabel = truncateToWidth(label, labelWidth, "…");
 			if (mode) animatedLabel = renderedLabel;
 			return `${renderedLabel}${suffix}`;
@@ -1128,7 +1140,7 @@ export class ActivityLaneComponent {
 		this.requestRender();
 	}
 
-	readStatusRow(indicator?: ActivityIndicator, foregroundBusy = false): ActivityStatusRow | undefined {
+	readStatusRow(indicator?: ActivityIndicator, work?: ActivityWork): ActivityStatusRow | undefined {
 		return activityStatusRow(
 			this.theme,
 			this.getItems().filter(
@@ -1138,7 +1150,7 @@ export class ActivityLaneComponent {
 			this.now(),
 			!reducedMotionFromEnv(),
 			indicator,
-			foregroundBusy,
+			work,
 		);
 	}
 

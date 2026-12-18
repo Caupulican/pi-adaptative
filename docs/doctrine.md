@@ -157,8 +157,10 @@ disappearance or authority change requires a fresh frame. Optional history can l
 active turn at a measured token or message limit. Record the limit and size on acceptance.
 Only a preserved active tail and a change inside that lane's rebuilt frame can explain the
 resulting cache break. Rejected and superseded requests earn no such authorization.
-A tail-only parent-input wake can
-extend an accepted frame. An empty error or abort can retain it only with the same provider and
+A single proactive input at the tail can extend an accepted frame when its original input and
+wake manifest match the delivered rows. Reuse beyond the wake also requires a live settlement
+for that exact answer on the same branch. A restricted window or a mixed batch rebuilds the frame.
+An empty error or abort can retain it only with the same provider and
 terminal identity and either its exact durable terminal or the accepted input endpoint.
 A prior request-only suffix, a partial reply, or a tool call disqualifies empty-failure recovery. Goal triggers and tool-failure directives preserve frozen rows.
 Enforced by: packages/coding-agent/test/continuous-chat-provider-history.test.ts; packages/coding-agent/test/skill-header-discovery.test.ts; packages/coding-agent/src/core/goals/compact-goal-context.ts; packages/coding-agent/src/kernel/tool-failure-memory.ts
@@ -187,6 +189,26 @@ message. A lean or minimal capability budget also bounds admitted task context. 
 guidance in the system prompt. A reusable or tool-enabled worker whose opening prefix exceeds
 4,096 estimated tokens requests extended retention when the provider supports it.
 Enforced by: packages/coding-agent/src/core/delegation/worker-system-prompt.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts
+
+**A worker retry keeps the original request evidence.** Replay preserves typed authority and
+path-alias records through planning, including on a cold read. Only the provider request can
+shorten identical task guidance with a visible anchor or the adjacent delivery of the same native
+dispatch. Changed grants, peer messages and missing anchors require the original text. A transcript
+review may resume only across matching boundaries with the earlier evidence fully reviewed.
+Successful native file operations can supply path receipts. Shell effects still require proof.
+Enforced by: packages/coding-agent/test/worker-mutation-review.test.ts; packages/coding-agent/test/worker-task-provider-projection.test.ts; packages/coding-agent/test/worker-transcript-projection.test.ts; packages/coding-agent/test/worker-terminal-handoff-guidance.test.ts; packages/coding-agent/test/foreground-history-work.test.ts
+
+**Cache reporting includes expected rebuilds.** Session reports count retained decisions for the
+session and its workers. These counts alone cannot establish a cache miss or a dollar amount.
+Enforced by: packages/coding-agent/test/cache-expiry-policy.test.ts; packages/coding-agent/test/cost-unresolved-display.test.ts
+
+**Code Mode output stays recoverable.** Only successful discovery or shell-only results with
+complete receipts can enter stale-output cleanup. Keep recent, failed, mixed and uncertain
+results in full. The request must have retrieval access and a saved original before replacing
+an eligible result. Stage at most one stride of originals at a time. A failed write gets one
+later retry before waiting for the storage lease to change. Each change to an already sent
+prefix still needs the ordinary batch pricing decision, using the same rates as usage accounting.
+Enforced by: packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/idle-compaction.test.ts
 
 **A cache break passes the custody gate, or it is a defect.** Every foreground and worker request is
 classified against its lane's previous one: an append, the lane's first request, a break the gate
@@ -225,6 +247,14 @@ survives plan commit and asynchronous snapshot, redaction and admission work. A 
 must synchronously return true; stale or malformed proof yields a normal terminal refusal before
 physical accounting begins. Consumable reflection and brief validators remain precommit checks.
 Enforced by: packages/coding-agent/src/kernel/provider-request-planner.ts (isContextPlanDispatchCurrent); packages/coding-agent/test/request-dispatch-freshness.test.ts; packages/coding-agent/test/request-dispatch-lifecycle.test.ts
+
+**History catch-up has a separate limit within the current turn.** A turn or explicit recovery
+retry replaces the previous allowance with at most eight physical summary requests. Only one
+can cover entirely older work. A replay can open initial recovery once. Chunks, idle time,
+completed jobs and hold wakeups cannot refill it. Retries and corrections count at dispatch.
+An undispatched reservation returns only to its original allowance. Tool-only subtrees can
+merge locally from typed evidence while zoom retains the original records.
+Enforced by: packages/coding-agent/src/core/memory/continuous-chat-summary-demand.ts; packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts; packages/coding-agent/test/continuous-chat-reduced-output.test.ts
 
 **Summary accounting admission survives the process that dispatched it.** The shared spend owner
 records a fenced physical claim before transport, rechecks the daily limit under that same lock, and
@@ -1091,6 +1121,14 @@ prepare a proposed diff, or replace only text introduced by its own edits. The e
 subscription, budget, tool and cancellation rules still apply. A missing track record never blocks
 required work. Idle review prioritizes unfinished work and risks without overriding explicit preferences.
 Enforced by: packages/coding-agent/src/core/models/initiative.ts; packages/coding-agent/src/core/ordinary-initiative.ts; packages/coding-agent/src/core/delegation/worker-report-follow-up.ts; packages/coding-agent/test/initiative-evidence.test.ts; packages/coding-agent/test/worker-initiative.test.ts; packages/coding-agent/test/proactivity-priority.test.ts
+
+**A worker wait and an active reminder are separate states.** A foreground reminder needs a
+permitted inspection tool available to the model. A follow-up to the same worker does not erase
+a decline without new owner input. A stale single reminder may retire only before the first
+provider request binds it. Retired reminders and manifests stay out of requests and compaction.
+Only a running reminder owns the nudge label. Its instructions and exact no-finding reply stay
+out of the conversation on both live delivery and replay.
+Enforced by: packages/coding-agent/test/active-work-proactivity.test.ts; packages/coding-agent/test/session-work-state.test.ts; packages/coding-agent/test/workbench-status.test.ts; packages/coding-agent/test/workbench-conversation.test.ts; packages/coding-agent/test/session-prompt-tui.test.ts; packages/coding-agent/test/tree-config-viewport.test.ts; packages/coding-agent/test/session-prompt-delivery.test.ts; packages/coding-agent/test/session-prompt-ledger.test.ts; packages/coding-agent/test/interactive-streaming-work.test.ts
 
 **The first tool-enabled turn owns the requested outcome.** A generated lead prompt covers
 action, recovery and verification before a goal or plan exists. A status question keeps the task

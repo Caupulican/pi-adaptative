@@ -7,6 +7,7 @@ import {
 	type Context,
 	collectToolActivationNames,
 	createEmptyUsage,
+	getModel,
 	type ToolSchemaDisclosurePlan,
 } from "@caupulican/pi-ai";
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
@@ -41,6 +42,7 @@ import type {
 	ForegroundRecoveryController,
 	ForegroundSubmissionLease,
 } from "../src/core/foreground-recovery-controller.ts";
+import { createGoalState, type GoalState } from "../src/core/goals/goal-state.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import {
@@ -60,7 +62,6 @@ import {
 	enforceProactiveAngleToolPolicy,
 	isPureProactiveAngleWake,
 	lastProactiveAngleLackedEmpiricalProgress,
-	NO_ADDITIONAL_ANGLE_MARKER,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	resolveProactiveAnglePlan,
 	WORKER_INITIATIVE_START,
@@ -89,14 +90,15 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { isHostReservedCustomType } from "../src/core/turn-origin.ts";
 import { AsyncRetainedReleases } from "../src/core/util/resource-release.ts";
 import { prepareBranchEntries } from "../src/kernel/compaction/branch-summarization.ts";
-import type { AgentTool } from "../src/kernel/index.ts";
+import type { AgentMessage, AgentTool } from "../src/kernel/index.ts";
 import { isSuppressedPathAliasLegend, LegacyPathAliasLegendSanitizer } from "../src/kernel/legacy-path-alias-legend.ts";
 import type { AgentLoopConfig } from "../src/kernel/loop-config.ts";
 import { createVersionedMessageHistory, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
 import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
-import { toolActivationHistory } from "../src/kernel/provider-tool-projection.ts";
+import { CODEMODE_PURE_WIRE_SYMBOL, toolActivationHistory } from "../src/kernel/provider-tool-projection.ts";
+import { NO_ADDITIONAL_ANGLE_MARKER } from "../src/kernel/session/parent-input-custom-types.ts";
 import {
 	PARENT_INPUT_WAKE_CUSTOM_TYPE,
 	parentInputMessage,
@@ -117,6 +119,26 @@ function seedLegacyAliases(databasePath: string, rows: readonly SqlitePathAliasR
 
 function removeAngleRoot(root: string) {
 	return rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
+function inspectionTool(name = "read"): AgentTool {
+	return {
+		name,
+		label: name,
+		description: name,
+		readOnly: true,
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("An idle gate must never run a tool.");
+		},
+	};
+}
+
+function foregroundSurface() {
+	const model = getModel("openai", "gpt-4.1");
+	if (!model) throw new Error("Missing disclosure fixture model");
+	const surface = { model, tools: [inspectionTool()], messages: [] as AgentMessage[] };
+	return { getForegroundToolSurface: () => surface, isToolBuiltin: (_name: string) => true };
 }
 
 describe("Active-work empirical proactivity", () => {
@@ -321,6 +343,58 @@ describe("Active-work empirical proactivity", () => {
 		expect(scopedSnap.hasPendingHandoff).toBe(false);
 	});
 
+	it("carries a decline across mailbox turns until the owner speaks, without sharing task identity", () => {
+		const work = (task: string, agent: string) =>
+			collectInFlightWorkSnapshot([{ laneId: task, attemptId: "attempt-1", type: "worker", status: "running" }], {
+				attempts: {
+					"attempt-1": {
+						attemptId: "attempt-1",
+						taskId: task,
+						dispatch: { logicalLaneId: agent },
+					},
+				},
+			} as unknown as TaskRuntimeProjection);
+		const started = work("mailbox-first", "specialist");
+		const next = work("mailbox-next", "specialist");
+		expect(started.workers[0]?.agentId).toBe("specialist");
+		expect(computeWorkEpochKey(started)).not.toBe(computeWorkEpochKey(next));
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		manager.appendCustomMessageEntry(PROACTIVE_ANGLE_CUSTOM_TYPE, "angle", false, {
+			workEpochKey: computeWorkEpochKey(started),
+			progressKey: computeWorkEpochKey(started, undefined, "agent"),
+		});
+		const declined = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4.1",
+			content: [{ type: "text" as const, text: NO_ADDITIONAL_ANGLE_MARKER }],
+			stopReason: "stop" as const,
+			usage: createEmptyUsage(),
+			timestamp: 1,
+		};
+		manager.appendMessage(declined);
+		manager.appendCustomMessageEntry("background-worker-completion", "done", true, {});
+		manager.appendMessage({ ...declined, content: [{ type: "text", text: "Another handoff" }] });
+		const blocked = (snapshot: ActiveInFlightWorkSnapshot, goal?: string) =>
+			lastProactiveAngleLackedEmpiricalProgress(
+				manager.getBranch(),
+				computeWorkEpochKey(snapshot, goal),
+				undefined,
+				undefined,
+				computeWorkEpochKey(snapshot, goal, "agent"),
+			);
+		expect(blocked(next)).toBe(true);
+		expect(blocked(next, "different goal")).toBe(false);
+		expect(blocked(work("mailbox-other", "another-agent"))).toBe(false);
+		for (const source of ["host-steer", "prompt"]) {
+			const message = { role: "user" as const, content: "next", timestamp: 2 };
+			stampOwnerInput(message, `${source}:next` as OwnerInputId);
+			manager.appendMessage(message);
+			expect(blocked(next)).toBe(source === "host-steer");
+		}
+	});
+
 	it("resolves proactive angle plans across single-angle and multi-angle epochs", () => {
 		expect(resolveProactiveAnglePlan(1, 1)).toEqual({
 			kind: "ideation",
@@ -349,6 +423,7 @@ describe("Active-work empirical proactivity", () => {
 
 		const angle1 = buildActiveWorkAnglePrompt({
 			snapshot,
+			inspectionTools: ["read", "grep"],
 			angleIndex: 1,
 			maxAngles: 2,
 			priorAngles: [],
@@ -362,12 +437,27 @@ describe("Active-work empirical proactivity", () => {
 		);
 		expect(angle1).toContain("Rules for this wake:");
 		expect(angle1).toContain("Empirical work is mandatory");
+		expect(angle1).toContain("direct read-only tools: read, grep.");
 		expect(angle1).toContain("Reserved write paths (DO NOT MODIFY): src/cache.ts");
 		expect(angle1).toContain(NO_ADDITIONAL_ANGLE_MARKER);
 		expect(angle1).toContain("In-flight work:\n- Worker w-cache: Refactor cache\n- Tool bt-1: bash: cargo check");
+		const oversized = buildActiveWorkAnglePrompt({
+			snapshot: {
+				...snapshot,
+				workers: [{ id: "worker", summary: "x".repeat(10_000), writeScope: ["a".repeat(10_000)] }],
+			},
+			inspectionTools: ["read"],
+			angleIndex: 1,
+			maxAngles: 2,
+			priorAngles: ["z".repeat(10_000)],
+		});
+		expect(oversized.length).toBeLessThan(4_000);
+		expect(oversized).toContain("stay read-only");
+		expect(oversized).toContain(NO_ADDITIONAL_ANGLE_MARKER);
 
 		const singleAngle = buildActiveWorkAnglePrompt({
 			snapshot,
+			inspectionTools: ["read"],
 			angleIndex: 1,
 			maxAngles: 1,
 			priorAngles: [],
@@ -381,6 +471,7 @@ describe("Active-work empirical proactivity", () => {
 
 		const angle2 = buildActiveWorkAnglePrompt({
 			snapshot,
+			inspectionTools: ["read"],
 			angleIndex: 2,
 			maxAngles: 2,
 			priorAngles: ["Out-of-the-box empirical ideation & framing challenge"],
@@ -395,6 +486,7 @@ describe("Active-work empirical proactivity", () => {
 
 		const angle3 = buildActiveWorkAnglePrompt({
 			snapshot,
+			inspectionTools: ["read"],
 			angleIndex: 3,
 			maxAngles: 3,
 			priorAngles: [
@@ -420,8 +512,10 @@ describe("Active-work empirical proactivity", () => {
 		let busy = true;
 		let pending = false;
 		let racing: boolean | undefined;
+		const foreground = foregroundSurface();
 		const create = () =>
 			new ActiveWorkProactivityController({
+				...foreground,
 				isDisposed: () => false,
 				standing: { runsProactiveReview: true },
 				isForegroundBusy: () => busy,
@@ -461,7 +555,10 @@ describe("Active-work empirical proactivity", () => {
 		expect(
 			controller.reserveWorkerInitiative({ ...first, dispatch: { ...first.dispatch, receiptOrigin: undefined } }),
 		).toBe(false);
+		// A worker has its own surface. A missing parent tool must not block an otherwise eligible initiative.
+		foreground.getForegroundToolSurface().tools = [];
 		expect(controller.reserveWorkerInitiative(first)).toBe(true);
+		foreground.getForegroundToolSurface().tools = [inspectionTool()];
 		current = attempt("lane", "same-epoch");
 		expect(create().reserveWorkerInitiative(current)).toBe(false);
 		expect((await controller.runOnce()).skipReason).toBe("epoch_cap_reached");
@@ -476,9 +573,98 @@ describe("Active-work empirical proactivity", () => {
 		expect(isHostReservedCustomType(WORKER_INITIATIVE_START)).toBe(true);
 	});
 
+	it("requires a usable direct inspection tool at scheduling, acceptance and pending wake replay", async () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		manager.appendCustomEntry("anchor", {});
+		const foreground = foregroundSurface();
+		const surface = foreground.getForegroundToolSurface();
+		const read = inspectionTool();
+		const execute = Object.assign(inspectionTool("execute"), { [CODEMODE_PURE_WIRE_SYMBOL]: true });
+		const pure = [read, execute, inspectionTool("search")];
+		const deferred = [
+			inspectionTool("tool_search"),
+			...Array.from({ length: 10 }, (_, i) => ({
+				...inspectionTool(`resident_${i}`),
+				description: "x".repeat(2_000),
+				neverDefer: true,
+			})),
+			read,
+		];
+		const setTimeout = vi.fn(() => Symbol("idle"));
+		let builtin = true;
+		let switchSurface = false;
+		let attemptId = "attempt-1";
+		const controller = new ActiveWorkProactivityController({
+			...foreground,
+			isToolBuiltin: () => builtin,
+			isDisposed: () => false,
+			standing: { runsProactiveReview: true },
+			isForegroundBusy: () => false,
+			getSessionId: () => manager.getSessionId(),
+			getSessionManager: () => manager,
+			getSettingsManager: () => ({
+				getProactivitySettings: () => resolveProactivitySettings({ proactivity: { enabled: true } }),
+			}),
+			getGoalStateSnapshot: () => undefined,
+			subscribeForegroundActivity: () => () => {},
+			timers: { now: Date.now, setTimeout, clearTimeout: vi.fn() },
+			getInFlightWorkSnapshot: () => ({
+				workers: [{ id: "a", attemptId, summary: "Review", writeScope: [] }],
+				backgroundTools: [],
+				hasPendingHandoff: false,
+			}),
+			deliverParentInput: async ({ deliveryId, payloadDigest, origin, message }, options) => {
+				if (switchSurface) surface.tools = pure;
+				options?.beforeOwnership?.();
+				const input = parentInputMessage({ deliveryId, payloadDigest, origin, mode: "turn" }, message);
+				const receipt = manager.appendParentInput(input);
+				return { entryId: receipt.entries[0]!.id, sessionId: receipt.sessionId };
+			},
+		});
+		for (const tools of [pure, [inspectionTool("peer")], [{ ...read, readOnly: false }], deferred]) {
+			surface.tools = tools;
+			controller.scheduleFromIdle();
+			expect(controller.getLastSkipReason()).toBe("no_inspection_tool");
+			expect((await controller.runOnce()).skipReason).toBe("no_inspection_tool");
+		}
+		expect(setTimeout).not.toHaveBeenCalled();
+		expect(manager.getPendingParentInputs()).toHaveLength(0);
+		surface.tools = [read];
+		builtin = false;
+		expect((await controller.runOnce()).skipReason).toBe("no_inspection_tool");
+		builtin = true;
+		switchSurface = true;
+		expect((await controller.runOnce()).skipReason).toBe("yielded");
+		expect(manager.getPendingParentInputs()).toHaveLength(0);
+
+		// Previously admitted deferred tools can run directly without tool_search.
+		switchSurface = false;
+		surface.tools = deferred;
+		surface.messages = [
+			{
+				role: "compactionSummary",
+				summary: "Prior work",
+				tokensBefore: 1_000,
+				timestamp: 1,
+				details: { activatedTools: ["read"] },
+			},
+		];
+		expect((await controller.runOnce()).started).toBe(true);
+		const pending = manager.getPendingParentInputs("turn")[0]!;
+		expect(controller.shouldSkipPendingTurnInput(pending)).toBe(false);
+		surface.tools = pure;
+		expect(controller.shouldSkipPendingTurnInput(pending)).toBe(true);
+		surface.tools = [inspectionTool("grep")];
+		expect(controller.shouldSkipPendingTurnInput(pending)).toBe(true);
+		surface.tools = [read];
+		attemptId = "attempt-2";
+		expect(controller.shouldSkipPendingTurnInput(pending)).toBe(true);
+	});
+
 	it("enforces anti-deadlock, anti-uprising, empirical progress, and yield-before-ownership brakes", async () => {
 		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
 		let currentManager = manager;
+		let goal: GoalState | undefined;
 		const clearTimeout = vi.fn();
 		const setTimeout = vi.fn(() => Symbol("idle"));
 		const unsubscribe = vi.fn();
@@ -512,7 +698,9 @@ describe("Active-work empirical proactivity", () => {
 			return { entryId, sessionId: manager.getSessionId() };
 		});
 
+		const foreground = foregroundSurface();
 		const controller = new ActiveWorkProactivityController({
+			...foreground,
 			isDisposed: () => false,
 			standing: {
 				get runsProactiveReview() {
@@ -531,7 +719,7 @@ describe("Active-work empirical proactivity", () => {
 						},
 					}),
 			}),
-			getGoalStateSnapshot: () => undefined,
+			getGoalStateSnapshot: () => goal,
 			subscribeForegroundActivity,
 			timers: { now: Date.now, setTimeout, clearTimeout },
 			getInFlightWorkSnapshot: () => snapshot,
@@ -542,7 +730,9 @@ describe("Active-work empirical proactivity", () => {
 		expect((await controller.runOnce()).skipReason).toBe("no_in_flight_work");
 
 		snapshot = {
-			workers: [{ id: "worker-x", summary: "Fix cache eviction", writeScope: ["src/cache.ts"] }],
+			workers: [
+				{ id: "worker-x", agentId: "stable-x", summary: "Fix cache eviction", writeScope: ["src/cache.ts"] },
+			],
 			backgroundTools: [],
 			hasPendingHandoff: false,
 		};
@@ -568,17 +758,27 @@ describe("Active-work empirical proactivity", () => {
 		expect((await controller.runOnce()).skipReason).toBe("pending_handoff");
 		snapshot = { ...snapshot, hasPendingHandoff: false };
 
+		goal = createGoalState({ goalId: "held", userGoal: "Investigate", now: new Date(0).toISOString() });
+		for (const status of ["blocked", "completed", "paused"] as const) {
+			goal.status = status;
+			expect((await controller.runOnce()).skipReason).toBe("inactive_goal");
+		}
+		goal = undefined;
+
 		// Angle 1 delivers cleanly
 		const r1 = await controller.runOnce();
 		expect(r1.started).toBe(true);
 		expect(r1.angleIndex).toBe(1);
 		expect(delivered[0]?.customType).toBe(PROACTIVE_ANGLE_CUSTOM_TYPE);
+		expect(deliverParentInput.mock.calls[0]?.[0].message.display).toBe(false);
+		expect(delivered[0]?.content).toContain("direct read-only tools: read.");
 		expect(delivered[0]?.deliveryId).toContain("proactive-angle:");
 		expect(delivered[0]?.content).toContain("src/cache.ts");
 		expect(delivered[0]?.content).toContain(NO_ADDITIONAL_ANGLE_MARKER);
 		expect(delivered[0]?.details).toMatchObject({
 			angleIndex: 1,
 			angleKind: "ideation",
+			progressKey: computeWorkEpochKey(snapshot, undefined, "agent"),
 			mode: "empirical_ideation",
 		});
 
@@ -600,6 +800,8 @@ describe("Active-work empirical proactivity", () => {
 			},
 			timestamp: Date.now(),
 		});
+		expect((await controller.runOnce()).skipReason).toBe("no_empirical_progress");
+		snapshot = { ...snapshot, workers: [{ ...snapshot.workers[0]!, id: "mailbox-new-task" }] };
 		expect((await controller.runOnce()).skipReason).toBe("no_empirical_progress");
 
 		// Fresh work epoch + empirical tool call permits Angle 2, then stops at maxAnglesPerWorkEpoch
@@ -655,6 +857,7 @@ describe("Active-work empirical proactivity", () => {
 		// Prompt rendering preserves reserved write paths and mandatory empirical instructions
 		const prompt = buildActiveWorkAnglePrompt({
 			snapshot,
+			inspectionTools: ["read"],
 			angleIndex: 1,
 			maxAngles: 2,
 			priorAngles: [],
@@ -788,7 +991,9 @@ describe("Active-work empirical proactivity", () => {
 			backgroundTools: [],
 			hasPendingHandoff: false,
 		};
+		const foreground = foregroundSurface();
 		const controller = new ActiveWorkProactivityController({
+			...foreground,
 			isDisposed: () => false,
 			standing: { runsProactiveReview: true },
 			isForegroundBusy: () => false,
@@ -877,6 +1082,9 @@ describe("Active-work empirical proactivity", () => {
 		const persisted = manager.getPendingParentInputs("turn").find((p) => p.entryId === appended.entries[0]!.id)!;
 		// Replay already counted toward the session cap, but still yields to a new handoff.
 		expect(controller.shouldSkipPendingTurnInput(persisted)).toBe(false);
+		foreground.getForegroundToolSurface().tools = [inspectionTool("peer")];
+		expect(controller.shouldSkipPendingTurnInput(persisted)).toBe(true);
+		foreground.getForegroundToolSurface().tools = [inspectionTool()];
 		snapshot = { ...snapshot, hasPendingHandoff: true };
 		expect(controller.shouldSkipPendingTurnInput(persisted)).toBe(true);
 		snapshot = { ...snapshot, hasPendingHandoff: false };

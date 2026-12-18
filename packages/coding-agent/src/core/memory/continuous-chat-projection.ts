@@ -347,6 +347,7 @@ export function createContinuousChatPlanWrapper(
 				proveContinuation: source.proveContinuation,
 				readLiveHandoffAttempts: source.readLiveHandoffAttempts,
 				readLiveTerminalReceipt: source.readLiveTerminalReceipt,
+				readLiveProactiveWakeId: source.readLiveProactiveWakeId,
 				allowsHistoryTokens: source.allowsHistoryTokens,
 			})
 		: undefined;
@@ -491,11 +492,14 @@ export function createContinuousChatPlanWrapper(
 					head: head.records,
 					turnMessages: body,
 					legend: frameLegend,
-					bodyAliases: (handoff, retainTerminalReceipt) => {
-						if (!handoff) return replayableBodyAliases(plan.messages, false, retainTerminalReceipt);
-						const first = plan.messages[0];
-						if (!first || (request.sourceMessage?.(first) ?? first) !== handoff) return undefined;
-						return replayableBodyAliases(plan.messages.slice(1), false, retainTerminalReceipt);
+					activeParentWakeId: request.activeParentWakeId,
+					bodyAliases: (openings, retainTerminalReceipt) => {
+						for (const [index, opening] of openings.entries()) {
+							const row = plan.messages[index];
+							if (!row || (request.sourceMessage?.(row) ?? row) !== opening) return undefined;
+						}
+						const rest = openings.length ? plan.messages.slice(openings.length) : plan.messages;
+						return replayableBodyAliases(rest, false, retainTerminalReceipt);
 					},
 					verifyAliases: plan.verifyPathAliases,
 				},

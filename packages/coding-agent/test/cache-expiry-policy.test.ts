@@ -462,6 +462,38 @@ it("uses each compaction once in its lane and global estimates, including new le
 	expect(global?.outputRatio).toBeCloseTo(0.12, 12);
 });
 
+it("counts only the session's recorded cache breaks, including its worker decisions", () => {
+	const ledger = storeAt(":memory:");
+	const guard = new CacheLaneGuard({
+		getSessionId: () => "owner",
+		getCwd: () => "project",
+		getDecisionLedger: () => ledger,
+	});
+	const request = {
+		reason: "change" as const,
+		api: model.api,
+		provider: model.provider,
+		modelId: model.id,
+		effectiveConfigFingerprint: "config",
+		systemFingerprint: "system",
+		toolsFingerprint: "tools",
+		historyFingerprint: "history",
+		messageEntryIds: [],
+		prefixIntact: false,
+	};
+	expect(ledger.cacheBreakCounts("owner")).toEqual({ expected: 0, unexpected: 0 });
+	guard.guardSurface({ ...request, requestId: "append", prefixIntact: true }, {});
+	for (const requestId of ["enter", "return"]) {
+		guard.guardSurface({ ...request, requestId, requestOnlyProjectionReplacement: true }, {});
+	}
+	guard.guardSurface({ ...request, requestId: "worker", firstDivergentKind: "user" }, { conversation: "child" });
+	const unrelated = { cwd: "project", decidedAt: Date.now(), admit: true, reason: "fixture" };
+	ledger.recordCacheDecision({ ...unrelated, sessionId: "owner", kind: "gc_pack" });
+	ledger.recordCacheDecision({ ...unrelated, sessionId: "owner-other", kind: "cache_break" });
+	expect(ledger.cacheBreakCounts("owner")).toEqual({ expected: 2, unexpected: 1 });
+	expect(ledger.cacheBreakCounts("owner-other")).toEqual({ expected: 1, unexpected: 0 });
+});
+
 it("retains request-local account policy from public streamSimple through native SSE into SQLite", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-cache-public-entry-"));
 	dirs.push(dir);

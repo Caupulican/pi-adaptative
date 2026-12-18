@@ -784,6 +784,19 @@ export class DecisionLedgerStore {
 		);
 	}
 
+	/** Workers record their break decisions under the parent session, unlike their response observations. */
+	cacheBreakCounts(sessionId: string) {
+		const row = this.database
+			.statement(
+				`SELECT COUNT(*) FILTER (WHERE admit = 1) AS expected, COUNT(*) FILTER (WHERE admit = 0) AS unexpected
+				 FROM cache_decisions WHERE session_id = ? AND kind = 'cache_break'`,
+			)
+			.get(sessionId);
+		const expected = asInteger(row?.expected);
+		const unexpected = asInteger(row?.unexpected);
+		return expected === undefined || unexpected === undefined ? undefined : { expected, unexpected };
+	}
+
 	/** A session's cache decisions, oldest first. */
 	cacheDecisions(sessionId: string): CacheDecisionRow[] {
 		const rows = this.database

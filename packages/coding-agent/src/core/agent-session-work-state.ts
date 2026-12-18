@@ -31,6 +31,7 @@ export interface AgentSessionWorkStatePorts {
 	hasPendingIdleContinuation(): boolean;
 	deliverablePendingMessageCount(): number;
 	getGoalStateSnapshot(): GoalState | undefined;
+	isProactiveAngleActive(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
 	isRetrying(): boolean;
@@ -169,6 +170,7 @@ export class AgentSessionWorkState {
 		const isAwaitingUser = getResumableHumanInputSnapshot(session)?.status === "pending";
 		const semantic = this.ports.semanticPlane();
 		const state = deriveSessionWorkState({
+			isProactiveAngleActive: this.ports.isProactiveAngleActive(),
 			isStreaming: this.ports.isStreaming(),
 			isCompacting: this.ports.isCompacting(),
 			isRetrying: this.ports.isRetrying(),

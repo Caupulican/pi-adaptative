@@ -57,8 +57,9 @@ export const FRAME = {
 		working: "Working",
 		/** The pulse row's label per state. */
 		thinking: "Thinking",
+		nudging: "Nudging the agent…",
 		subagentsWorking: "Subagents working",
-		awaitingSubagents: "Awaiting subagents",
+		awaitingSubagents: "Waiting for subagents",
 		agentsQueued: "Agents queued",
 		backgroundWork: "Background work",
 		paused: "Paused",

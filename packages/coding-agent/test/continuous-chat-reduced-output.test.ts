@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { continuousChatNoCallNode } from "../src/core/memory/continuous-chat-compaction.ts";
+import { continuousChatNoCallNode, readContinuousChatTarget } from "../src/core/memory/continuous-chat-compaction.ts";
 import {
 	normalizeContinuousChatAppend,
 	parseContinuousChatRecord,
@@ -14,6 +14,11 @@ import {
 	renderContinuousChatNavigationResult,
 } from "../src/core/memory/continuous-chat-navigation.ts";
 import { reductionZoomDetails } from "../src/core/memory/continuous-chat-tool-output.ts";
+import {
+	CONTINUOUS_CHAT_NODE_TARGET_BYTES,
+	createContinuousChatLeaf,
+	parseContinuousChatTreeNode,
+} from "../src/core/memory/continuous-chat-tree.ts";
 import { createLookupToolDefinition } from "../src/core/tools/lookup.ts";
 import { createReadTool } from "../src/core/tools/read.ts";
 import { readSchema } from "../src/core/tools/schemas/read.ts";
@@ -98,6 +103,56 @@ function capture(toolName: string, details: object, text: string) {
 }
 
 describe("reduced tool output in continuous chat", () => {
+	it("merges verified tool-only subtrees locally, preserving bounded UTF-8 evidence and both child links", () => {
+		const pair = (ordinal: number) => {
+			const id = ordinal * 2;
+			const call = { ...capture("bash", {}, 'bash\n{"command":"make"}'), kind: "tool" as const, id };
+			const result = { ...capture("bash", {}, `begin ${"☀".repeat(500)} failure-${ordinal}`), id: id + 1 };
+			const left = continuousChatNoCallNode({ kind: "leaf", record: call })!;
+			const right = continuousChatNoCallNode({ kind: "leaf", record: result })!;
+			const parent = continuousChatNoCallNode({ kind: "merge", left, right })!;
+			expect(parent.text).toContain("make");
+			expect(parent.text).toContain(`failure-${ordinal}`);
+			expect(parent.size).toBeLessThanOrEqual(CONTINUOUS_CHAT_NODE_TARGET_BYTES);
+			const restored = parseContinuousChatTreeNode(JSON.parse(JSON.stringify(parent)))!;
+			expect(restored.toolOnly).toBe(true);
+			return restored;
+		};
+		const left = pair(0);
+		const right = pair(1);
+		const root = continuousChatNoCallNode({ kind: "merge", left, right })!;
+		expect(root.children).toEqual([
+			{ level: 1, ordinal: 0 },
+			{ level: 1, ordinal: 1 },
+		]);
+		expect(root.text).toContain("failure-0");
+		expect(root.text).toContain("failure-1");
+		expect(root.text).not.toContain("�");
+		expect(root.size).toBeLessThanOrEqual(CONTINUOUS_CHAT_NODE_TARGET_BYTES);
+		expect(parseContinuousChatTreeNode({ ...root, toolOnly: "true" })).toBeUndefined();
+		expect(
+			continuousChatNoCallNode({ kind: "merge", left: { ...left, toolOnly: undefined }, right }),
+		).toBeUndefined();
+	});
+
+	it("classifies unmarked leaves by source kind and never trusts a model's tool-like wording", async () => {
+		const records = [0, 1].map((id) => ({ ...capture("bash", {}, "x".repeat(350)), id }));
+		const leaves = records.map((record) => ({ ...createContinuousChatLeaf(record), toolOnly: undefined }));
+		const load = () =>
+			readContinuousChatTarget(
+				{ level: 1, ordinal: 0 },
+				async ({ ordinal }) => leaves[ordinal],
+				async (id) => records[id],
+			);
+		expect(continuousChatNoCallNode(await load())?.toolOnly).toBe(true);
+		records[0] = { ...records[0]!, kind: "work" };
+		expect(continuousChatNoCallNode(await load())).toBeUndefined();
+		const forged = createContinuousChatLeaf(records[0]!, leaves[0]!.text);
+		expect(
+			continuousChatNoCallNode({ kind: "merge", left: forged, right: createContinuousChatLeaf(records[1]!) }),
+		).toBeUndefined();
+	});
+
 	it.each([12, 800])("keeps transient paths out of a %i-character deterministic summary", (size) => {
 		const leaf = (path: string) => {
 			const record = capture(

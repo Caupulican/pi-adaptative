@@ -297,6 +297,8 @@ export const SESSIONS = {
 		output: "Output:",
 		cacheRead: "Cache Read:",
 		cacheWrite: "Cache Write:",
+		cacheBreaks: (expected: string, unexpected: string) =>
+			`Recorded cache breaks (including workers) · ${expected} expected · ${unexpected} unexpected`,
 		cost: "Cost",
 		modelRouter: "Model Router",
 	},

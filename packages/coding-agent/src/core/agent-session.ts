@@ -625,14 +625,13 @@ export class AgentSession {
 	private readonly _workState = new AgentSessionWorkState({
 		getForegroundActivity: () => this.getForegroundActivity(),
 		deliverablePendingMessageCount: () => this.deliverablePendingMessageCount,
-		emitSettled: async () => {
-			await this._extensionRunner.emit({ type: "agent_settled" });
-		},
+		emitSettled: () => this._extensionRunner.emit({ type: "agent_settled" }),
 		warn: (message) => this._emit({ type: "warning", message }),
 		backgroundLanes: () => this._backgroundLanes,
 		backgroundToolTasks: () => this._backgroundToolTasks,
 		hasPendingIdleContinuation: () => this._hasPendingIdleContinuation(),
 		getGoalStateSnapshot: () => this.getGoalStateSnapshot(),
+		isProactiveAngleActive: this._proactiveAngleWakePolicy.isActive,
 		isStreaming: () => this.isStreaming,
 		isCompacting: () => this.isCompacting,
 		isRetrying: () => this.isRetrying,
@@ -1348,7 +1347,7 @@ export class AgentSession {
 			deliverParentInput: (input, options) => this._durableCustomMessageTurns.deliverParentInput(input, options),
 			listBackgroundToolTasks: () => this._backgroundToolTasks?.list() ?? [],
 			hasPendingOwnerInput: () => this._pendingQueue.count > 0,
-			isToolReadOnly: (toolName) => this.agent.state.tools.find((t) => t.name === toolName)?.readOnly,
+			getForegroundToolSurface: () => this.agent.state,
 			isToolBuiltin: (toolName) => this._runtimeBuilder.getToolSourceInfo(toolName)?.source === "builtin",
 			captureReviewContext: (maxChars) => this._memory.captureReviewContext(maxChars),
 			aggregateUsageWindow: (window) => this._analytics.aggregateUsageWindow(window),
@@ -2286,6 +2285,7 @@ export class AgentSession {
 			getModel,
 			...sessionManagers,
 			getPendingSemanticUsage: () => this._semanticUsage.pendingProjection(),
+			getCacheBreaks: (sessionId) => this._semanticPlane.peekDecisionLedger()?.cacheBreakCounts(sessionId),
 			getToolDefinition: (name) => this.getToolDefinition(name),
 			getToolArgumentValidationStats: () => this._toolRecoveryLogger.validationStats(),
 			getAgentDir,

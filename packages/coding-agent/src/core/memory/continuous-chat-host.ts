@@ -25,6 +25,7 @@ import {
 	type ContinuousChatLegacySource,
 	importContinuousChatLegacyHistory,
 } from "./continuous-chat-legacy-import.ts";
+import { readLiveCustomEntry, readLiveProactiveWake } from "./continuous-chat-live-entry.ts";
 import {
 	ContinuousChatMigrationBlockedError,
 	type ContinuousChatSessionLedger,
@@ -179,18 +180,17 @@ export class ContinuousChatHost {
 			},
 			allowsHistoryTokens,
 			...(onTurnFrameRebuilt ? { onTurnFrameRebuilt } : {}),
+			readLiveProactiveWakeId: (opening, manifest) => {
+				const read = this.options.readLiveBranchMessageEntry;
+				if (this.closed || !read || sessionId() !== this.options.sessionId) return undefined;
+				return readLiveProactiveWake(opening, manifest, this.options.sessionId, read)?.wakeId;
+			},
 			readLiveTerminalReceipt: (message) => {
 				if (this.closed || sessionId() !== this.options.sessionId || message.role !== "custom") return undefined;
 				if (message.customType !== BACKGROUND_TOOL_COMPLETION_TYPE || typeof message.content !== "string")
 					return undefined;
-				const entry = this.options.readLiveBranchMessageEntry?.(message);
-				if (
-					entry?.type !== "custom_message" ||
-					entry.customType !== message.customType ||
-					entry.details !== message.details ||
-					entry.content !== message.content
-				)
-					return undefined;
+				const entry = readLiveCustomEntry(message, this.options.readLiveBranchMessageEntry);
+				if (!entry) return undefined;
 				const observations = backgroundToolInvocationObservations(
 					{
 						customType: entry.customType,
@@ -204,11 +204,7 @@ export class ContinuousChatHost {
 				if (this.closed || sessionId() !== this.options.sessionId || message.role !== "custom") return undefined;
 				const handoff = liveWorkerHandoffOf(message.details, message.content);
 				if (!handoff) return undefined;
-				const canonical = this.options.readLiveBranchMessageEntry?.(message);
-				return canonical?.type === "custom_message" &&
-					canonical.customType === message.customType &&
-					canonical.details === message.details &&
-					canonical.content === message.content
+				return readLiveCustomEntry(message, this.options.readLiveBranchMessageEntry)
 					? handoff.attemptIds
 					: undefined;
 			},
@@ -237,6 +233,7 @@ export class ContinuousChatHost {
 					next.boundary.totalMessages,
 					history,
 					reportAuthority,
+					this.options.readLiveBranchMessageEntry,
 				);
 				if (!arrivals) return undefined;
 				if (handoff) {
@@ -244,7 +241,12 @@ export class ContinuousChatHost {
 					if (!terminal || this.options.readLiveBranchMessageEntry?.(terminal)?.type !== "message")
 						return undefined;
 				}
-				if (!arrivals.reports.length) return {};
+				if (!arrivals.reports.length) {
+					// A handoff carries the same check with its work below. An ordinary return still needs the settlement.
+					return arrivals.settledWakeId
+						? { settledWake: { wakeId: arrivals.settledWakeId, isCurrent: arrivals.isCurrent } }
+						: {};
+				}
 				const { boundary } = next;
 				const { reports, isCurrent } = arrivals;
 				if (
@@ -303,6 +305,7 @@ export class ContinuousChatHost {
 			const ingestor = new ContinuousChatIngestor({
 				appender: runtime,
 				readEntry: (entryId) => options.readEntry(entryId),
+				isLiveBranchEntry: options.isLiveBranchEntry,
 				getParentInputConsumptionSource: () => options.getParentInputConsumptionSource(),
 				warn: options.warn,
 			});

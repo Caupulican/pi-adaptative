@@ -70,18 +70,28 @@ export function clipUtf8SingleLine(text: string, maxBytes: number): string {
 }
 
 /** Whole text when it fits the budget; otherwise its head and its tail, so neither the opening nor the ending is lost. */
-function excerpt(text: string, budget: number): string {
+function excerpt(text: string, budget: number, merged = false): string {
 	const collapsed = collapse(text);
 	if (collapsed.length === 0) return "no visible text";
-	if (Buffer.byteLength(EXCERPT_TEXT_LABEL) + Buffer.byteLength(collapsed) <= budget)
-		return `${EXCERPT_TEXT_LABEL}${collapsed}`;
-	const room = Math.max(0, budget - Buffer.byteLength(EXCERPT_HEAD_LABEL) - Buffer.byteLength(EXCERPT_TAIL_JOINT));
+	const whole = merged ? collapsed : `${EXCERPT_TEXT_LABEL}${collapsed}`;
+	if (Buffer.byteLength(whole) <= budget) return whole;
+	const headLabel = merged ? "" : EXCERPT_HEAD_LABEL;
+	const joint = merged ? " … " : EXCERPT_TAIL_JOINT;
+	const room = Math.max(0, budget - Buffer.byteLength(headLabel) - Buffer.byteLength(joint));
 	const headBytes = Math.ceil(room * HEAD_SHARE);
 	const head = utf8PrefixByBytes(collapsed, headBytes, "source").trimEnd();
 	// Preserve the source units even when decoding a lone surrogate would replace it.
 	const tailLength = tailUtf8String(collapsed, room - headBytes).text.length;
 	const tail = collapsed.slice(collapsed.length - tailLength).trimStart();
-	return `${EXCERPT_HEAD_LABEL}${head}${EXCERPT_TAIL_JOINT}${tail}`;
+	return `${headLabel}${head}${joint}${tail}`;
+}
+
+/** A short child leaves the other its unused bytes. Keep both ends of each result, including trailing errors. */
+export function mergeToolEvidence(left: ContinuousChatTreeNode, right: ContinuousChatTreeNode): string {
+	const budget = CONTINUOUS_CHAT_NODE_TARGET_BYTES - 1;
+	const first = excerpt(left.text, Math.max(Math.floor(budget / 2), budget - right.size), true);
+	const second = excerpt(right.text, budget - Buffer.byteLength(first), true);
+	return `${first}\n${second}`;
 }
 
 function scalarText(value: string | number | boolean | null, maxBytes: number): string {
