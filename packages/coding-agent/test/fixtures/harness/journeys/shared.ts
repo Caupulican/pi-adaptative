@@ -1808,6 +1808,9 @@ export async function icmWaitForDeferredImportWork(
 			deferred = rows.map((row) => ({ level: Number(row.level), ordinal: Number(row.ordinal) }));
 			return expectedNodes === undefined || isDeepStrictEqual(deferred, expectedNodes);
 		},
+		expectedNodes
+			? `deferred import (${expectedNodes.length} expected, first ${JSON.stringify(expectedNodes.slice(0, 8))})`
+			: "deferred import",
 	);
 	return deferred;
 }
@@ -1821,6 +1824,7 @@ async function icmWaitForChatQueue(
 		| undefined,
 	context: IcmWaitFailureContext | undefined,
 	queueSettled: (queue: IcmSchedulerState) => boolean,
+	condition = "idle",
 ): Promise<void> {
 	const contextLabel = context?.label;
 	const store = icmContinuousStore(agentDir);
@@ -1912,7 +1916,7 @@ async function icmWaitForChatQueue(
 		try {
 			await withDeadline(
 				world.trace,
-				`ICM continuous chat idle (${expectedMessages} messages)`,
+				`ICM continuous chat ${condition} (${expectedMessages} messages)`,
 				Promise.all([settled, driver]).then(() => undefined),
 			);
 		} catch (error) {
@@ -1937,7 +1941,7 @@ async function icmWaitForChatQueue(
 				workRows =
 					world.guard.peekSqlite(
 						store.queueDatabase,
-						"SELECT level, ordinal, status, retry_after, reason FROM work ORDER BY level, ordinal LIMIT 8",
+						"SELECT level, ordinal, status, lane, attempts, retry_after, reason FROM work ORDER BY level, ordinal LIMIT 8",
 					) ?? [];
 			} catch (diagnosticError) {
 				workRowsFailure = diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError);
@@ -1956,6 +1960,8 @@ async function icmWaitForChatQueue(
 					level: row.level,
 					ordinal: row.ordinal,
 					status: row.status,
+					lane: row.lane,
+					attempts: row.attempts,
 					retryAfter: row.retry_after,
 					reason: typeof row.reason === "string" ? row.reason.slice(0, 160) : row.reason,
 				})),
