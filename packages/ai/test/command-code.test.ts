@@ -9,11 +9,8 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamCommandCode, streamSimpleCommandCode } from "../src/providers/command-code.ts";
 import { fetchCommandCodeAccountUsage } from "../src/providers/command-code-account.ts";
-import {
-	buildCommandCodeRequest,
-	type CommandCodeRequestBody,
-	resolveCommandCodeSessionId,
-} from "../src/providers/command-code-request.ts";
+import { buildCommandCodeRequest, type CommandCodeRequestBody } from "../src/providers/command-code-request.ts";
+import { resolveCommandCodeSessionId } from "../src/providers/command-code-session.ts";
 import type { Context, Model, ToolCall } from "../src/types.ts";
 import { createToolNameMap } from "../src/utils/tool-names.ts";
 
@@ -225,6 +222,61 @@ describe("Command Code provider regressions", () => {
 			expect(generatedA).toMatch(RFC_UUID_PATTERN);
 			expect(generatedB).toMatch(RFC_UUID_PATTERN);
 			expect(generatedA).not.toBe(generatedB);
+		});
+
+		it("keeps the native transport owner while siblings and continuations use their own threads", async () => {
+			const owner = "018f4a7c-8d3b-7e10-9a2b-3c4d5e6f7092";
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const posts: Array<{ url: string; headers: Headers; body: CommandCodeRequestBody }> = [];
+			vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+				posts.push({ url, headers: new Headers(init.headers), body: JSON.parse(String(init.body)) });
+				const finishReason = posts.length === 1 ? "pause_turn" : "stop";
+				return ndjsonResponse([
+					{ type: "text-delta", text: "OK" },
+					{ type: "finish", finishReason, rawFinishReason: finishReason },
+				]);
+			});
+			for (const [index, transportSessionId] of ["worker-a", "worker-b", "worker-a"].entries()) {
+				vi.setSystemTime(new Date(index ? "2026-12-16T00:01:00Z" : "2026-12-15T23:59:00Z"));
+				const message = await streamSimpleCommandCode(
+					makeModel({ id: index ? "other-model" : "first-model" }),
+					makeContext(),
+					{
+						apiKey: "cc-test-key",
+						sessionId: owner,
+						transportSessionId,
+						promptCacheKey: "shared-cache",
+						cacheRetention: "none",
+						headers: { "X-Session-Id": "stale", "commandcode-session-id": "stale" },
+					},
+				).result();
+				expect(message.stopReason).toBe("stop");
+			}
+			const a = await resolveCommandCodeSessionId("worker-a");
+			const b = await resolveCommandCodeSessionId("worker-b");
+			expect(a).not.toBe(b);
+			expect(posts.map(({ body }) => body.threadId)).toEqual([a, a, b, a]);
+			for (const { headers, body, url } of posts) {
+				expect(url).toBe("https://api.commandcode.ai/v1/generate");
+				expect(headers.get("x-command-code-version")).toBe("1.99.1");
+				expect(headers.get("x-session-id")).toBe(owner);
+				expect(headers.has("CommandCode-Session-Id")).toBe(false);
+				expect(body.config.date).toBe("2026-12-15");
+				expect(body.promptCache).toBe("off");
+			}
+		});
+
+		it("rejects an extension replacing the thread before a native request is sent", async () => {
+			const fetchMock = vi.fn();
+			vi.stubGlobal("fetch", fetchMock);
+			const message = await streamCommandCode(makeModel(), makeContext(), {
+				apiKey: "cc-test-key",
+				sessionId: "owner",
+				onPayload: () => ({ threadId: "different" }),
+			}).result();
+			expect(message.stopReason).toBe("error");
+			expect(message.errorMessage).toContain("changed the conversation thread");
+			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
 		it.each([

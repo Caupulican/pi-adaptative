@@ -12,7 +12,6 @@ import type {
 	ThinkingLevel,
 } from "../kernel/index.ts";
 import type { CompactionResult, SessionManager } from "../kernel/node.ts";
-import { sha256Hex } from "../kernel/utils/sha256.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
 import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
@@ -573,14 +572,6 @@ export interface IsolatedCompletionOptions {
 	 * observed cache lifetime). A worker passes the id its cache observations are recorded under.
 	 */
 	conversationId?: string;
-}
-
-export const DEFAULT_ISOLATED_LANE_KIND = "isolated";
-
-export function computeLaneAffinityKey(laneKind: string, model: Model<Api> | undefined, systemPrompt: string): string {
-	const modelKey = model ? `${model.provider}/${model.id}` : "unknown-model";
-	const digest = sha256Hex(["pi-lane-affinity-v1", laneKind, modelKey, systemPrompt].join("\u0000")).slice(0, 32);
-	return `lane:${laneKind}:${digest}`;
 }
 
 export interface IsolatedCompletionResult {

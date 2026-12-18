@@ -36,6 +36,7 @@ import {
 } from "./provider-admission/lane-context.ts";
 import type { ProviderAdmissionLedger } from "./provider-admission/ledger.ts";
 import type { ProviderLimitStore } from "./provider-admission/limit-state.ts";
+import { transportSessionOptions } from "./provider-session-identity.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
 import { CredentialContentProjectionError } from "./secrets/credential-model-content.ts";
 import { CredentialRequestProjection } from "./secrets/credential-request-projection.ts";
@@ -218,10 +219,11 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 			return failedRedactionStream(model, new Error(reason, { cause: error }));
 		}
 		if (isGuardedProviderHandoffStream(baseStreamFn)) {
+			const transportOptions = transportSessionOptions(model, redactedOptions, sessionManager);
 			return dispatchGuardedProviderRequest(
 				model,
-				redactedOptions ? { ...redactedOptions, providerResponseObserver: undefined } : undefined,
-				() => baseStreamFn(model, redactedContext, redactedOptions),
+				transportOptions ? { ...transportOptions, providerResponseObserver: undefined } : undefined,
+				() => baseStreamFn(model, redactedContext, transportOptions),
 				"middleware",
 			);
 		}

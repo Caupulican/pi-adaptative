@@ -182,8 +182,8 @@ Enforced by: packages/coding-agent/test/tool-selection-observation.test.ts; pack
 
 **Worker cache routing is shared independently of transcript ownership.** Sibling workers share
 a cache routing key only for the same parent, model, static system prompt and ordered tool surface.
-Provider session-affinity headers use the shared cache routing key. Codex keeps continuation
-state keyed by the worker's own transport identity. Model guidance is snapshotted for the parent
+Cache-affinity headers use the shared routing key. Codex keeps continuation state keyed
+by the worker's own transport identity. Model guidance is snapshotted for the parent
 session. Task instructions, admitted resources and scoped guidance ride with the worker's task
 message. A lean or minimal capability budget also bounds admitted task context. Existing attempts without that task-context record retain their
 guidance in the system prompt. A reusable or tool-enabled worker whose opening prefix exceeds
@@ -1915,6 +1915,14 @@ A provider alias resolves to its canonical model only within that provider. A pu
 label cannot authorize a request. Incomplete pricing stays marked, and reported cost wins even
 when the provider reports zero.
 Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts
+
+**Command Code keeps conversation identity independent of cache retention.** Native generation
+sends the owner in `x-session-id` and a UUID in `threadId`. Workers share their parent's transport
+owner and retain their own thread across retries, follow-ups and model changes. Each anonymous
+call owns one thread through all continuations. Compatible Chat, Responses and Messages calls
+send `CommandCode-Session-Id` only on Command Code's Provider and Inference endpoints. A
+replacement client must match the endpoint again before it receives the header.
+Enforced by: packages/ai/test/command-code.test.ts; packages/ai/test/command-code-compatible-session.test.ts; packages/coding-agent/test/command-code-transport.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts
 
 **Command Code discovery updates public metadata, not account access.** An active login lets
 explicit listing, picking or Command Code CLI selection revalidate the public catalog. No key,

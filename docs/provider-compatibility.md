@@ -31,6 +31,26 @@ This review covers public model data and local state handling only. The packaged
 identities remain at their separately reviewed versions. No live sign-in or account access
 is established by a catalog comparison.
 
+## Command Code 1.99.1 static client review, December 18, 2026
+
+In `dist/cli.mjs` 1.99.1, `createNodeHarnessSession` binds the owner to the transport.
+`buildCommandAuthHeaders` supplies `x-session-id` and `createModelClient` sends a UUID
+as `threadId` on `/v1/generate`. The main conversation uses the owner UUID. A subagent
+receives its own thread under that owner. Pi keeps existing owner UUIDs on resume and
+derives each durable worker thread independently of prompt-cache keys.
+
+Pi handles Command Code’s compatible text APIs separately. On `https://api.commandcode.ai`,
+OpenAI Chat Completions and Responses use `/provider/v1` or `/inference/v1`. The Anthropic
+SDK appends `/v1/messages` to `/provider` or `/inference`. Pi adds `CommandCode-Session-Id`
+on these routes even with caching disabled. SDK callers should reuse a unique `sessionId`
+for each conversation. Calls without an owner are one-shot.
+
+Pi's generator admits 114 of the 138 entries in the 1.99.1 bundle. It adds
+`mistral/mistral-5-flash` and `mistral/mistral-5-nano`, and hides two Muse Spark contributor
+IDs and `subquadratic/subq-savant-1.4:free`. This is static bundled-catalog evidence and makes no claim
+about live availability. Session IDs require no Pi setting change and do not alter credit
+or billing opt-in.
+
 ## Historical review snapshots (November 30 and December 6)
 
 | Client | Version | SHA-256 |

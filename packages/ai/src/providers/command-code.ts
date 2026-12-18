@@ -22,9 +22,9 @@ import {
 	buildCommandCodeRequest,
 	COMMAND_CODE_GENERATE_ROUTE,
 	commandCodeHeaders,
-	resolveCommandCodeSessionId,
 	sendsNullForUnset,
 } from "./command-code-request.ts";
+import { resolveCommandCodeSessionId } from "./command-code-session.ts";
 import { readLineEvents } from "./line-events.ts";
 import {
 	applyProviderPayloadHook,
@@ -570,6 +570,10 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 			if (!apiKey) throw new Error("No Command Code key. Sign in with /login or set COMMAND_CODE_API_KEY.");
 			const toolNameMap = createToolNameMap(context.tools ?? []);
 			const sessionId = await resolveCommandCodeSessionId(options?.sessionId);
+			// The native transport is session-scoped. Each worker owns its own conversation thread.
+			const threadId = options?.transportSessionId?.trim()
+				? await resolveCommandCodeSessionId(options.transportSessionId)
+				: sessionId;
 			const payload = await applyProviderPayloadHook(
 				buildCommandCodeRequest(model, context, toolNameMap, {
 					maxTokens: options?.maxTokens,
@@ -577,11 +581,14 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 					reasoningEffort: options?.reasoningEffort,
 					cacheRetention: resolveCacheRetention(options?.cacheRetention),
 					sessionId,
+					threadId,
 					sessionDate: options?.sessionDate,
 				}),
 				model,
 				options?.onPayload,
 			);
+			if (payload?.threadId !== threadId)
+				throw new Error("Command Code payload hook changed the conversation thread");
 			const body = JSON.stringify(payload);
 			const headers = commandCodeHeaders(apiKey, sessionId, {
 				...model.headers,

@@ -10,7 +10,7 @@ export const COMMAND_CODE_BASE_URL = "https://api.commandcode.ai";
 export const COMMAND_CODE_CATALOG_URL = `${COMMAND_CODE_BASE_URL}/provider/v1/models?view=client`;
 export const COMMAND_CODE_CATALOG_BYTES = 1024 * 1024;
 
-// A profile unknown to Command Code 1.97.0 needs a client update before selection.
+// A profile unknown to Command Code 1.99.1 needs a client update before selection.
 const SUPPORTED_PROFILES = new Set([
 	"standard-v1",
 	"no-deferred-tools-v1",

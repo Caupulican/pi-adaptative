@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Command Code workers keep distinct conversation IDs across retries and follow-ups, even when they share cached prompts. Pi also sends conversation IDs on Command Code’s compatible text endpoints. The bundled catalog adds Mistral 5 Flash and Nano and retires three hidden entries.
+
 ### Fixed
 
 - The terminal shows “Nudging the agent…” only while a reminder runs. Waiting for subagents has its own status. Internal instructions and the reply that signals a check found nothing stay out of the conversation, including when reopening older sessions.

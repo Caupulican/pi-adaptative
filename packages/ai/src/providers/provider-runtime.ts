@@ -176,7 +176,13 @@ export function prepareSdkRequest(
 		maxRetries: 0 as const,
 	};
 	const retry = createProviderRetryOptions(options, defaults?.maxRetries);
-	return <T>(send: (options: typeof request) => Promise<T>) => retryProviderRequest(() => send(request), retry);
+	return async <T>(
+		send: (options: typeof request & { headers?: Record<string, string> }) => Promise<T>,
+		headers?: Promise<Record<string, string>>,
+	) => {
+		const scoped = headers ? { ...request, headers: await headers } : request;
+		return retryProviderRequest(() => send(scoped), retry);
+	};
 }
 
 export function createProviderRetryOptions(

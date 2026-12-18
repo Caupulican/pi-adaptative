@@ -18,13 +18,14 @@ import type {
 import { withNullableOptionals } from "../utils/nullable-optionals.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import type { ToolNameMap } from "../utils/tool-names.ts";
-import { uuidv7 } from "../utils/uuid.ts";
+import { COMMAND_CODE_BASE_URL } from "./command-code-catalog.ts";
+import { isCommandCodeThreadId, prepareCommandCodeDefaults } from "./command-code-session.ts";
 import { joinTextContent, transformMessages } from "./transform-messages.ts";
 
-export { COMMAND_CODE_BASE_URL } from "./command-code-catalog.ts";
+export { COMMAND_CODE_BASE_URL };
 export const COMMAND_CODE_GENERATE_ROUTE = "/v1/generate";
 /** The Command Code client release whose wire protocol this adapter speaks. */
-export const COMMAND_CODE_CLIENT_VERSION = "1.96.0";
+export const COMMAND_CODE_CLIENT_VERSION = "1.99.1";
 
 type WireText = { type: "text"; text: string };
 type WireImage = { type: "image"; image: string; mimeType: string };
@@ -80,6 +81,8 @@ export interface CommandCodeRequestSettings {
 	reasoningEffort?: string;
 	cacheRetention: CacheRetention;
 	sessionId?: string;
+	/** A child may use a distinct thread under the session that owns the transport. */
+	threadId?: string;
 	/** The conversation's pinned `YYYY-MM-DD` date; unset captures the first turn's date per `sessionId`. */
 	sessionDate?: string;
 }
@@ -87,7 +90,6 @@ export interface CommandCodeRequestSettings {
 /** Maximum conversations whose first-turn `YYYY-MM-DD` date stays pinned in memory at once (FIFO). */
 export const MAX_PINNED_SESSION_DATES = 256;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const pinnedSessionDates = new Map<string, string>();
 
@@ -116,46 +118,6 @@ function resolveCommandCodeDate(settings: CommandCodeRequestSettings): string {
 		return pinSessionDate(sessionKey, new Date().toISOString().slice(0, 10));
 	}
 	return new Date().toISOString().slice(0, 10);
-}
-
-function formatDeterministicUuid(bytes: Uint8Array): string {
-	const copy = bytes.slice(0, 16);
-	copy[6] = (copy[6]! & 0x0f) | 0x50;
-	copy[8] = (copy[8]! & 0x3f) | 0x80;
-	const hex = Array.from(copy, (byte) => byte.toString(16).padStart(2, "0"));
-	return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
-}
-
-function fallbackSessionDigest(input: string): Uint8Array {
-	const bytes = new Uint8Array(16);
-	const seeds = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
-	for (let lane = 0; lane < 4; lane++) {
-		let hash = seeds[lane]!;
-		for (let index = 0; index < input.length; index++) {
-			hash ^= input.charCodeAt(index) + lane * 31;
-			hash = Math.imul(hash, 0x01000193) >>> 0;
-		}
-		bytes[lane * 4] = (hash >>> 24) & 0xff;
-		bytes[lane * 4 + 1] = (hash >>> 16) & 0xff;
-		bytes[lane * 4 + 2] = (hash >>> 8) & 0xff;
-		bytes[lane * 4 + 3] = hash & 0xff;
-	}
-	return bytes;
-}
-
-/**
- * Resolves the one UUID shared by `body.threadId` and `x-session-id` for a conversation: an existing RFC UUID as-is,
- * a deterministic UUID derived from SHA-256 for non-UUID session ids (such as `auto-learn-*`), or a fresh `uuidv7()`.
- */
-export async function resolveCommandCodeSessionId(sessionId?: string): Promise<string> {
-	const trimmed = sessionId?.trim();
-	if (!trimmed) return uuidv7();
-	if (UUID.test(trimmed)) return trimmed;
-	const subtle = globalThis.crypto?.subtle;
-	const digest = subtle
-		? new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(`command-code-session:${trimmed}`)))
-		: fallbackSessionDigest(trimmed);
-	return formatDeterministicUuid(digest);
 }
 
 /** Tool call ids of other providers can carry characters and lengths this route's upstream providers refuse. */
@@ -308,14 +270,17 @@ export function buildCommandCodeRequest(
 		params,
 	};
 	// The route takes a conversation's thread only as a UUID.
-	if (settings.sessionId && UUID.test(settings.sessionId)) body.threadId = settings.sessionId;
+	const threadId = settings.threadId ?? settings.sessionId;
+	if (threadId && isCommandCodeThreadId(threadId)) body.threadId = threadId;
 	if (!caching) body.promptCache = "off";
 	return body;
 }
 
 /** The headers of one generate request; caller headers may add to them but never replace the key. */
 export function commandCodeHeaders(apiKey: string, sessionId: string, extra?: Record<string, string>): Headers {
-	const headers = new Headers(extra);
+	const defaults = { ...extra };
+	prepareCommandCodeDefaults("command-code-generate", COMMAND_CODE_BASE_URL, defaults);
+	const headers = new Headers(defaults);
 	headers.set("Content-Type", "application/json");
 	headers.set("User-Agent", "cli");
 	headers.set("Authorization", `Bearer ${apiKey}`);

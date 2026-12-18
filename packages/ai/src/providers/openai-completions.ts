@@ -42,6 +42,7 @@ import {
 	renderTextProtocolToolResult,
 } from "../utils/tool-repair/text-protocol-history.ts";
 import { parseChatCompletionUsage } from "./chat-completion-usage.ts";
+import { prepareCommandCodeSessionHeaders } from "./command-code-session.ts";
 import { createOpenAIClient } from "./openai-client.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { detectOpenRouterCacheControlFormat, resolveCachePolicyFormat } from "./openrouter-cache.ts";
@@ -200,11 +201,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 					supportsLongCacheRetention: compat.supportsLongCacheRetention,
 				},
 			);
+			const sessionHeaders = prepareCommandCodeSessionHeaders(model.api, options, model.headers);
 			const send = prepareSdkRequest(options);
 			const result = await send((requestOptions) => {
 				assertProviderTransportAuthorized(options);
 				return client.chat.completions.create(params, requestOptions).withResponse();
-			});
+			}, sessionHeaders(client.baseURL));
 			response = result.response;
 			const openaiStream = result.data;
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);

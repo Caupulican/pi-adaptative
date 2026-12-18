@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Updated the Command Code adapter and bundled model catalog to 1.99.1. Native generation keeps one owner session across worker threads. Command Code’s compatible Chat, Responses and Messages endpoints now receive a conversation ID even when caching is off.
+
 ## [0.105.39] - 2026-12-17
 
 ## [0.105.38] - 2026-12-16

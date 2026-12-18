@@ -243,7 +243,7 @@ export interface StreamOptions {
 	sessionId?: string;
 	/** Prompt cache routing key independent of provider conversation and transport state. */
 	promptCacheKey?: string;
-	/** Local continuation state identity when the routing session is shared. */
+	/** Opaque conversation identity when several threads share a transport or prompt-cache route. */
 	transportSessionId?: string;
 	/**
 	 * Optional callback for inspecting or replacing provider payloads before sending.

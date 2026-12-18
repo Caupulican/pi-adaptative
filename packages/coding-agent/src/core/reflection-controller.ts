@@ -16,12 +16,7 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 import { combineUsage, createEmptyUsage } from "../kernel/usage.ts";
 import { isolatedReviewReasoning } from "./agent-session-agent-hooks.ts";
-import {
-	computeLaneAffinityKey,
-	DEFAULT_ISOLATED_LANE_KIND,
-	type IsolatedCompletionOptions,
-	type IsolatedCompletionResult,
-} from "./agent-session-contracts.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import type { LearningDecision } from "./autonomy/contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
@@ -106,6 +101,7 @@ import {
 	providerLaneForIsolatedLaneKind,
 	runInProviderLaneScope,
 } from "./provider-admission/lane-context.ts";
+import { DEFAULT_ISOLATED_LANE_KIND, isolatedProviderSession } from "./provider-session-identity.ts";
 import { registerInFlightWork } from "./reload-blockers.ts";
 import { runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { redactKnownSecrets } from "./security/secret-text.ts";
@@ -1477,9 +1473,8 @@ export class ReflectionController {
 	 * consumers. Automatic reflection never reaches this primitive.
 	 *
 	 * Isolation invariants (audited by codex): builds fresh context (no main history), defaults to no
-	 * tools, and passes **no real `sessionId`** — only a deterministic SYNTHETIC cache-affinity key
-	 * (see {@link computeLaneAffinityKey}) derived from `(laneKind, model, systemPrompt)`, which can never
-	 * equal or embed the real session id. A tool-enabled call receives only caller-owned tools and hooks,
+	 * tools, and sends only synthetic routing and thread identities (see {@link isolatedProviderSession}).
+	 * A tool-enabled call receives only caller-owned tools and hooks,
 	 * and applies a turn bound only when its owner explicitly supplies one. It cannot mutate `agent.state.messages`, append session entries, or touch the
 	 * foreground tool registry. Mirrors `generateSummary()`'s one-shot mechanics otherwise.
 	 *
@@ -1487,6 +1482,7 @@ export class ReflectionController {
 	 * act, and a model-level error is returned rather than thrown.
 	 */
 	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
+		const ownerId = this.deps.getSessionManager().getSessionId();
 		const runtimeLease = await runtimeGenerationAdmission(this.deps.getAgentDir()).admitWork({
 			kind: "isolated-completion",
 			label: opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND,
@@ -1500,7 +1496,7 @@ export class ReflectionController {
 			// to `worker`, everything else to `background`) so the machine-wide admission gate can let
 			// the owner's foreground turn go first; see core/provider-admission/.
 			const scope = createProviderLaneScope(providerLaneForIsolatedLaneKind(opts.laneKind));
-			const result = await runInProviderLaneScope(scope, () => this.runIsolatedCompletionInLane(opts));
+			const result = await runInProviderLaneScope(scope, () => this.runIsolatedCompletionInLane(opts, ownerId));
 			// A completion loop reports a refused request as an error reply with only the message; the refusal the gate
 			// noted on the scope rides on the result so the caller can wait for its `retryAt`.
 			return scope.refusal && result.stopReason === "error" ? { ...result, providerRefusal: scope.refusal } : result;
@@ -1509,7 +1505,10 @@ export class ReflectionController {
 		}
 	}
 
-	private async runIsolatedCompletionInLane(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
+	private async runIsolatedCompletionInLane(
+		opts: IsolatedCompletionOptions,
+		ownerId: string,
+	): Promise<IsolatedCompletionResult> {
 		if (opts.maxTurns !== undefined && (!Number.isSafeInteger(opts.maxTurns) || opts.maxTurns <= 0)) {
 			throw new Error("runIsolatedCompletion: maxTurns must be a positive safe integer when provided");
 		}
@@ -1539,24 +1538,12 @@ export class ReflectionController {
 				tools: opts.tools ?? [],
 			};
 
-			// The provider sees only synthetic identities. A shared cache key may span isolated transports.
-			const sessionId =
-				opts.promptCacheKey ??
-				computeLaneAffinityKey(opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND, model, opts.systemPrompt);
-			const conversation = {
-				conversationId: opts.conversationId,
-				promptCacheKey: opts.promptCacheKey,
-				transportSessionId:
-					opts.promptCacheKey && opts.conversationId
-						? computeLaneAffinityKey("isolated-conversation", model, opts.conversationId)
-						: undefined,
-			};
+			const conversation = isolatedProviderSession(model, ownerId, opts);
 			const options: AgentStreamOptions = {
 				maxTokens: opts.maxTokens,
 				signal: opts.signal,
 				interactionMode: "background",
 				cacheRetention: opts.cacheRetention,
-				sessionId,
 				...conversation,
 				requestGuard: opts.requestGuard,
 				providerResponseObserver: opts.providerResponseObserver,
@@ -1571,7 +1558,6 @@ export class ReflectionController {
 				interactionMode: "background",
 				maxTokens: opts.maxTokens,
 				cacheRetention: opts.cacheRetention,
-				sessionId,
 				...conversation,
 				getApiKey: agent.getApiKey,
 				resolveProviderRequestAuth:

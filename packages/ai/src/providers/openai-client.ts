@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
 import type { Api, Context, Model, SessionAffinityFormat, StreamOptions } from "../types.ts";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./cloudflare.ts";
+import { prepareCommandCodeDefaults } from "./command-code-session.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { assertProviderTransportAuthorized, prepareSdkRequest } from "./provider-runtime.ts";
 
@@ -60,12 +61,15 @@ export function createOpenAIClient<TApi extends Api>(
 	apiKey: string,
 	options: OpenAIClientOptions = {},
 ): OpenAI {
+	const baseURL =
+		options.baseUrl ?? (isCloudflareProvider(model.provider) ? resolveCloudflareBaseUrl(model) : model.baseUrl);
+	const defaultHeaders = buildOpenAIClientHeaders(model, apiKey, options);
+	prepareCommandCodeDefaults(model.api, baseURL, defaultHeaders);
 	return new OpenAI({
 		apiKey,
-		baseURL:
-			options.baseUrl ?? (isCloudflareProvider(model.provider) ? resolveCloudflareBaseUrl(model) : model.baseUrl),
+		baseURL,
 		dangerouslyAllowBrowser: true,
-		defaultHeaders: buildOpenAIClientHeaders(model, apiKey, options),
+		defaultHeaders,
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 }
@@ -75,11 +79,12 @@ export function prepareResponsesRequest(
 	params: ResponseCreateParamsStreaming,
 	options: StreamOptions | undefined,
 	defaults?: Pick<StreamOptions, "timeoutMs" | "maxRetries">,
+	sessionHeaders?: (baseUrl: string) => Promise<Record<string, string>> | undefined,
 ) {
 	const send = prepareSdkRequest(options, defaults);
 	return (client: OpenAI) =>
 		send((request) => {
 			assertProviderTransportAuthorized(options);
 			return client.responses.create(params, request).withResponse();
-		});
+		}, sessionHeaders?.(client.baseURL));
 }

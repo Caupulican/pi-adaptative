@@ -11,6 +11,7 @@ import type {
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { prepareCommandCodeSessionHeaders } from "./command-code-session.ts";
 import { createOpenAIClient, prepareResponsesRequest } from "./openai-client.ts";
 import { resolveOpenAIResponsesBaseUrl } from "./openai-endpoints.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
@@ -140,6 +141,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 				params,
 				options,
 				model.provider === "fugu" ? FUGU_REQUEST_DEFAULTS : { maxRetries: 0 },
+				prepareCommandCodeSessionHeaders(model.api, options, model.headers),
 			);
 			const { data: openaiStream, response } = await executeWithAuthRecovery(
 				model.provider,

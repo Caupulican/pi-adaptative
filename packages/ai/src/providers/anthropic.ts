@@ -69,6 +69,7 @@ import {
 } from "./anthropic-oauth-headers.ts";
 import { AnthropicUsageAccumulator } from "./anthropic-usage.ts";
 import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
+import { prepareCommandCodeDefaults, prepareCommandCodeSessionHeaders } from "./command-code-session.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { readLineEvents } from "./line-events.ts";
 import {
@@ -489,8 +490,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 		let compatibility: Promise<AnthropicCompatibilitySnapshot> | undefined;
 
 		try {
-			let client: Anthropic;
-			let isOAuth: boolean;
 			let apiKey = options?.apiKey;
 			let copilotDynamicHeaders: Record<string, string> | undefined;
 			const cacheRetention = options?.cacheRetention ?? resolveCacheRetention();
@@ -544,15 +543,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				}
 				return created;
 			};
-
-			if (options?.client) {
-				client = options.client;
-				isOAuth = false;
-			} else {
-				const created = await initClient(apiKey);
-				client = created.client;
-				isOAuth = created.isOAuthToken;
-			}
+			let { client, isOAuthToken: isOAuth } = options?.client
+				? { client: options.client, isOAuthToken: false }
+				: await initClient(apiKey);
+			const sessionHeaders = prepareCommandCodeSessionHeaders(model.api, options, model.headers);
 			const preparePayload = async (prior?: {
 				send: ReturnType<typeof prepareSdkRequest>;
 				sharedWorkerPrefix: boolean;
@@ -596,7 +590,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					if (!guarded.wrapped) prepareProviderWireSend(options);
 					else assertProviderTransportAuthorized(options);
 					return guarded.client.messages.create({ ...payload.params, stream: true }, requestOptions).asResponse();
-				});
+				}, sessionHeaders(client.baseURL));
 			});
 			appendAnthropicSubscriptionRateLimitDiagnostics(output, response.headers);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
@@ -786,9 +780,13 @@ export const streamSimpleAnthropic: StreamFunction<"anthropic-messages", SimpleS
 	return streamAnthropic(model, context, propagateProviderTransportGuard(options, anthropicOptions));
 };
 
-type AnthropicClientOptions = NonNullable<ConstructorParameters<typeof Anthropic>[0]>;
+type AnthropicClientOptions = Pick<NonNullable<ConstructorParameters<typeof Anthropic>[0]>, "apiKey" | "authToken"> & {
+	baseURL: string;
+	defaultHeaders: Record<string, string | null>;
+};
 
 function createAnthropicSdkClient(options: AnthropicClientOptions): Anthropic {
+	prepareCommandCodeDefaults("anthropic-messages", options.baseURL, options.defaultHeaders);
 	return new Anthropic({ ...options, dangerouslyAllowBrowser: true });
 }
 
