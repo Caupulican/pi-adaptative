@@ -8,11 +8,12 @@ import {
 } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../../../src/kernel/session/session-entries.ts";
 import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
-import type { HarnessWorld } from "../session-fixture.ts";
+import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmReadContinuousRecords,
+	icmReadScheduler,
 	icmWaitForChatIdle,
 	registerCompactionTracks,
 	utf8Text,
@@ -69,6 +70,38 @@ export function legacyTurnEntries(captured: CapturedProactiveTurn): SessionEntry
 		}
 	}
 	return entries;
+}
+
+/** Import can finish with one known model-only parent parked until a genuine turn funds it. */
+export async function waitForDeferredImportParent(
+	world: HarnessWorld,
+	store: ReturnType<typeof icmContinuousStore>,
+	messages: number,
+	parent: { level: number; ordinal: number },
+): Promise<void> {
+	await withDeadline(
+		world.trace,
+		`import of ${messages} records with deferred parent ${parent.level}/${parent.ordinal}`,
+		world.io.waitForMutation(() => {
+			const root = world.io.peekFile(store.rootFile);
+			if (!root || !world.io.existsSync(store.migrationFile) || JSON.parse(root).nextId !== messages) return false;
+			const queue = icmReadScheduler(world, store);
+			if (
+				!queue ||
+				queue.totalMessages !== messages ||
+				queue.running ||
+				queue.blocked ||
+				queue.readyLeaves ||
+				queue.readyParents !== 1
+			)
+				return false;
+			const deferred = world.guard.peekSqlite(
+				store.queueDatabase,
+				"SELECT level, ordinal FROM work WHERE status='ready' AND lane=1 AND attempts=0",
+			);
+			return deferred?.[0]?.level === parent.level && deferred[0].ordinal === parent.ordinal;
+		}),
+	);
 }
 
 /** Invoked after the durability phase has retired its summary tracks; never creates a separate journey. */
@@ -143,6 +176,9 @@ export async function runJourney1LegacyProactiveImport(
 				autoLearn: { enabled: false },
 				proactivity: { enabled: false },
 			});
+			const requestMark = world.provider.requests.length;
+			const summaryCount = () =>
+				world.provider.requests.slice(requestMark).filter((request) => request.model.id === "worker-c").length;
 			let root = await world.createRootSession("root", {
 				agentDir,
 				sessionManager: manager,
@@ -151,7 +187,12 @@ export async function runJourney1LegacyProactiveImport(
 			});
 			active = root.session;
 			const store = icmContinuousStore(agentDir);
-			await icmWaitForChatIdle(world, agentDir, 1, () => world.io.existsSync(store.migrationFile));
+			const waitForImport = () =>
+				secondSource
+					? waitForDeferredImportParent(world, store, 8, { level: 1, ordinal: 3 })
+					: icmWaitForChatIdle(world, agentDir, 1, () => world.io.existsSync(store.migrationFile));
+			await waitForImport();
+			const imported = icmReadContinuousRecords(world, store);
 			const remembered = () =>
 				icmReadContinuousRecords(world, store).filter((record) => record.text.includes(captured.note));
 			expect(
@@ -181,6 +222,9 @@ export async function runJourney1LegacyProactiveImport(
 			const firstDisposal = await world.disposeSessionInBody(root.session);
 			active = undefined;
 			expect(firstDisposal).toBeUndefined();
+			const importRequests = summaryCount();
+			if (secondSource) expect(importRequests, "the two sources share one recovery allowance").toBe(1);
+			else expect(importRequests).toBeLessThanOrEqual(1);
 			root = await world.createRootSession("root", {
 				agentDir,
 				sessionManager: world.createSessionManager(agentDir),
@@ -188,13 +232,15 @@ export async function runJourney1LegacyProactiveImport(
 				settings,
 			});
 			active = root.session;
-			await icmWaitForChatIdle(world, agentDir, 1, () => world.io.existsSync(store.migrationFile));
+			await waitForImport();
+			expect(icmReadContinuousRecords(world, store)).toEqual(imported);
 			expect(remembered(), "reopening cannot duplicate or invent legacy proactive consumption").toHaveLength(
 				expectedCount,
 			);
 			const finalDisposal = await world.disposeSessionInBody(root.session);
 			active = undefined;
 			expect(finalDisposal).toBeUndefined();
+			expect(summaryCount(), "an empty reopen cannot fund another summary").toBe(importRequests);
 		} catch (error) {
 			failures.push(error);
 		} finally {

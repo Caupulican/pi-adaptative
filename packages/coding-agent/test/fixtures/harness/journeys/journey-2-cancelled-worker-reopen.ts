@@ -487,15 +487,17 @@ export async function verifyCancelledWorkerCleanReopen(world: HarnessWorld): Pro
 		expect(JSON.stringify(bRequest.context.messages), diagnostic).not.toContain(
 			`[Worker control ${queued.messageId}`,
 		);
-		const bFrames = requestTexts(bRequest).filter((value) => value.includes(bWords));
-		expect(bFrames, diagnostic).toHaveLength(2);
-		const bTaskFrames = bFrames.filter(isWorkerTaskPrompt);
-		expect(bTaskFrames, diagnostic).toHaveLength(1);
-		expect(bTaskFrames[0], diagnostic).toContain(`TASK\n${bWords}\nEND TASK\n`);
+		const texts = requestTexts(bRequest);
+		const bFrames = texts.filter((value) => value.includes(bWords));
+		expect(bFrames, diagnostic).toHaveLength(1);
+		expect(isWorkerTaskPrompt(bFrames[0]!), diagnostic).toBe(true);
+		expect(bFrames[0], diagnostic).toContain(`TASK\n${bWords}\nEND TASK\n`);
+		const control = `[Worker control ${bMessageId}]`;
 		expect(
-			bFrames.filter((value) => !isWorkerTaskPrompt(value)),
+			texts.filter((value) => value.startsWith(control)),
 			diagnostic,
-		).toEqual([`[Worker control ${bMessageId}]\n${bWords}`]);
+		).toEqual([`${control}\nTask above.`]);
+		expect(texts[texts.indexOf(bFrames[0]!) + 1], diagnostic).toBe(`${control}\nTask above.`);
 		freshGate.release();
 		await withDeadline(world.trace, `${label}: B terminal parent`, terminalReached.promise);
 		await withDeadline(world.trace, `${label}: B parent idle`, fresh.session.waitForForegroundIdle());
@@ -581,8 +583,7 @@ export async function verifyCancelledWorkerCleanReopen(world: HarnessWorld): Pro
 	expect(durableBFrames.filter((content) => typeof content !== "string" || !isWorkerTaskPrompt(content))).toEqual([
 		`[Worker control ${bMessageId}]\n${bWords}`,
 	]);
-	// The rendered frames above are for the model; each host-written entry also names itself in its typed `workerControl` record: the
-	// attempt's task prompt as a task, the mailbox message by its id.
+	// The durable task and control retain both complete bodies and their separate typed identities.
 	const durableBEntries = transcript.flatMap((entry) =>
 		entry.type === "message" &&
 		entry.message.role === "user" &&

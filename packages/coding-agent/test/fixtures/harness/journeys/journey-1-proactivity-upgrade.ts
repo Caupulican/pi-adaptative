@@ -23,14 +23,17 @@ import {
 import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
 import { calls, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
-import { type CapturedProactiveTurn, legacyTurnEntries } from "./journey-1-proactivity-legacy.ts";
+import {
+	type CapturedProactiveTurn,
+	legacyTurnEntries,
+	waitForDeferredImportParent,
+} from "./journey-1-proactivity-legacy.ts";
 import {
 	icmCompactionTasks,
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmLatestResult,
 	icmReadContinuousRecords,
-	icmReadScheduler,
 	icmWaitForChatIdle,
 	utf8Text,
 } from "./shared.ts";
@@ -252,27 +255,7 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				const beforeNavigation = original.length + expectedConsumed + 6 * pass;
 				if (pass === 0) {
 					// Recovery pays for one older leaf. The next genuine turn may fund the remaining mixed parent.
-					await withDeadline(
-						world.trace,
-						"one old upgrade summary and a deferred root",
-						world.io.waitForMutation(() => {
-							const queue = icmReadScheduler(world, layout);
-							if (
-								!queue ||
-								queue.totalMessages !== beforeNavigation ||
-								queue.running ||
-								queue.blocked ||
-								queue.readyLeaves ||
-								queue.readyParents !== 1
-							)
-								return false;
-							const deferred = world.guard.peekSqlite(
-								layout.queueDatabase,
-								"SELECT level, ordinal FROM work WHERE lane=1 AND attempts=0",
-							);
-							return deferred?.[0]?.level === 3 && deferred[0].ordinal === 0;
-						}),
-					);
+					await waitForDeferredImportParent(world, layout, beforeNavigation, { level: 3, ordinal: 0 });
 				} else {
 					await icmWaitForChatIdle(
 						world,

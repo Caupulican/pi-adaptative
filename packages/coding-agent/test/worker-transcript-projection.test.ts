@@ -59,6 +59,33 @@ it("continues at exact raw boundaries after EOF and detects a replaced transcrip
 	expect(read(0).messages).toMatchObject([{ content: "replacement" }]);
 });
 
+/** Each fixture exceeds the aggregate byte limit, but every projected message fits individually. */
+function readInspectionPages(conversation: WorkerConversation, maxMessages: number) {
+	const maxBytes = 48 * 1024;
+	const read = (cursor: number) =>
+		conversation.getRawTranscriptPage({ projection: "inspection", cursor, maxMessages, maxBytes });
+	const first = read(0);
+	expect(first.nextCursor).toBeDefined();
+	expect(first.nextCursor).toBe(first.resumeCursor);
+	expect(first.resumeTag).toBeDefined();
+	const last = read(first.resumeCursor);
+	expect(last.cursorTag).toBe(first.resumeTag);
+	expect(last.nextCursor).toBeUndefined();
+	expect(last.resumeCursor).toBe(conversation.transcriptEntryCount);
+	for (const page of [first, last]) {
+		expect(page.omittedMessages).toBe(0);
+		expect(page.messages.length).toBeGreaterThan(0);
+		expect(page.messages.length).toBeLessThanOrEqual(maxMessages);
+		expect(page.serializedBytes).toBe(Buffer.byteLength(JSON.stringify(page.messages)));
+		expect(page.serializedBytes).toBeLessThanOrEqual(maxBytes);
+	}
+	// One comma and the next entry must exceed the first page's budget.
+	expect(first.serializedBytes + 1 + Buffer.byteLength(JSON.stringify(last.messages[0]))).toBeGreaterThan(maxBytes);
+	const messages = [...first.messages, ...last.messages];
+	expect(messages).toEqual(conversation.getRawTranscript().map(projectWorkerTranscriptForInspection));
+	return messages;
+}
+
 it("compacts inspection transcript projections without altering raw transcript replay", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-worker-inspection-compact-"));
 	try {
@@ -112,15 +139,9 @@ it("compacts inspection transcript projections without altering raw transcript r
 			conversation.appendMessage(assistant);
 			conversation.appendMessage(result);
 		}
-		const page = conversation.getRawTranscriptPage({
-			projection: "inspection",
-			maxMessages: 64,
-			maxBytes: 48 * 1024,
-		});
-		expect(page.messages).toHaveLength(64);
-		expect(page.omittedMessages).toBe(0);
-		expect(page.nextCursor).toBeUndefined();
-		const inspectedAssistant = projectWorkerTranscriptForInspection(conversation.getRawTranscript()[0]!);
+		const inspected = readInspectionPages(conversation, 64);
+		expect(inspected).toHaveLength(64);
+		const inspectedAssistant = inspected[0]!;
 		expect("usage" in inspectedAssistant).toBe(false);
 		expect(JSON.stringify(inspectedAssistant)).toContain("[truncated ");
 		const raw = conversation.getRawTranscript();
@@ -196,14 +217,9 @@ it("projects oversized >128 KiB messages, multi-toolCall messages, __proto__, no
 		expect(conversation.getRawTranscript(conversation.transcriptEntryCount)).toEqual([]);
 		expect(() => conversation.getRawTranscript(conversation.transcriptEntryCount + 1)).toThrow(/cursor/);
 
-		const page = conversation.getRawTranscriptPage({
-			projection: "inspection",
-			maxMessages: 16,
-			maxBytes: 48 * 1024,
-		});
-		expect(page.omittedMessages).toBe(0);
-		expect(page.messages).toHaveLength(2);
-		for (const msg of page.messages) {
+		const inspected = readInspectionPages(conversation, 16);
+		expect(inspected).toHaveLength(2);
+		for (const msg of inspected) {
 			expect(Buffer.byteLength(JSON.stringify(msg), "utf8")).toBeLessThanOrEqual(48 * 1024 - 2);
 		}
 

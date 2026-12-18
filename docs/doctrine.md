@@ -193,8 +193,10 @@ Enforced by: packages/coding-agent/src/core/delegation/worker-system-prompt.ts; 
 **A worker retry keeps the original request evidence.** Replay preserves typed authority and
 path-alias records through planning, including on a cold read. Only the provider request can
 shorten identical task guidance with a visible anchor or the adjacent delivery of the same native
-dispatch. Changed grants, peer messages and missing anchors require the original text. A transcript
-review may resume only across matching boundaries with the earlier evidence fully reviewed.
+dispatch. The provider sees the task body once and the adjacent control retains its delivery ID.
+Changed grants, peer messages and missing anchors require the original text. Transcript count
+and byte limits apply per page. Review must follow matching boundaries through all pages in
+order, with the earlier evidence fully reviewed.
 Successful native file operations can supply path receipts. Shell effects still require proof.
 Enforced by: packages/coding-agent/test/worker-mutation-review.test.ts; packages/coding-agent/test/worker-task-provider-projection.test.ts; packages/coding-agent/test/worker-transcript-projection.test.ts; packages/coding-agent/test/worker-terminal-handoff-guidance.test.ts; packages/coding-agent/test/foreground-history-work.test.ts
 
@@ -253,7 +255,8 @@ retry replaces the previous allowance with at most eight physical summary reques
 can cover entirely older work. A replay can open initial recovery once. Chunks, idle time,
 completed jobs and hold wakeups cannot refill it. Retries and corrections count at dispatch.
 An undispatched reservation returns only to its original allowance. Tool-only subtrees can
-merge locally from typed evidence while zoom retains the original records.
+merge locally from typed evidence while zoom retains the original records. A completed import
+can leave a model summary deferred. Opening an empty session cannot fund that summary.
 Enforced by: packages/coding-agent/src/core/memory/continuous-chat-summary-demand.ts; packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts; packages/coding-agent/test/continuous-chat-reduced-output.test.ts
 
 **Summary accounting admission survives the process that dispatched it.** The shared spend owner
