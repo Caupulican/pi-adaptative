@@ -10,6 +10,8 @@ import {
 } from "../../../../src/core/memory/continuous-chat-migration.ts";
 import { ContinuousChatStore } from "../../../../src/core/memory/continuous-chat-store.ts";
 import {
+	CONTINUOUS_CHAT_NODE_MAX_BYTES,
+	continuousChatNodeLabel,
 	createContinuousChatLeaf,
 	createContinuousChatParent,
 } from "../../../../src/core/memory/continuous-chat-tree.ts";
@@ -215,13 +217,16 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				if (world.io.existsSync(path)) world.io.unlinkSync(path);
 			}
 			const paidLeaf = `upgrade-${tag}-4+1`;
+			// Both consumed deliveries retain their full guidance. Their 8+2 merge needs the next
+			// turn's one older request, so let 0+8 fit locally in that case. Pending has no 8+2.
+			const deferredParent = consumed ? { level: 1, ordinal: 4 } : { level: 3, ordinal: 0 };
+			const deferredTrack = `upgrade-${tag}-${continuousChatNodeLabel(deferredParent)}`;
+			const leafSummary = consumed
+				? "History retained."
+				: "The owner's ordinary history is retained through the repair. Later records remain navigable under their original permanent identifiers.";
 			for (const { name, task } of icmCompactionTasks(`upgrade-${tag}`, 64)) {
 				tracks.push(name);
-				// Keep 4+4 under the exact-join limit and 0+8 safely over it in both projection variants.
-				const summary =
-					name === paidLeaf
-						? "The owner's ordinary history is retained through the repair. Later records remain navigable under their original permanent identifiers."
-						: "Ordinary history and verified background consumption.";
+				const summary = name === paidLeaf ? leafSummary : "Ordinary history and verified background consumption.";
 				world.provider.enqueueTrack(
 					name,
 					"worker-c",
@@ -255,7 +260,7 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				const beforeNavigation = original.length + expectedConsumed + 6 * pass;
 				if (pass === 0) {
 					// Recovery pays for one older leaf. The next genuine turn may fund the remaining mixed parent.
-					await waitForDeferredImportParent(world, layout, beforeNavigation, { level: 3, ordinal: 0 });
+					await waitForDeferredImportParent(world, layout, beforeNavigation, deferredParent);
 				} else {
 					await icmWaitForChatIdle(
 						world,
@@ -374,6 +379,11 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 					beforeNavigation + 6,
 					(records) => records.length === beforeNavigation + 6,
 				);
+				if (pass === 0)
+					expect(
+						world.provider.reached.slice(startupReachedMark),
+						"navigation funds the deferred parent",
+					).toContain(`${deferredTrack}:${deferredTrack}`);
 				const disposal = await world.disposeSessionInBody(active);
 				active = undefined;
 				expect(disposal).toBeUndefined();
@@ -425,10 +435,20 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				}
 				expect(JSON.stringify(await store.readDate(date.slice(0, 10)))).not.toContain(leak);
 				const laterNode = await store.readNode({ level: 1, ordinal: 2 });
-				expect(
-					await store.readNode({ level: 3, ordinal: 0 }),
-					"the navigation turn funds the deferred root",
-				).toBeDefined();
+				const left = await store.readNode({ level: 2, ordinal: 0 });
+				const right = await store.readNode({ level: 2, ordinal: 1 });
+				if (!left || !right) throw new Error("Missing repaired history under 0+8.");
+				expect(left.size + 1 + right.size <= CONTINUOUS_CHAT_NODE_MAX_BYTES, "0+8 fits only for consumed").toBe(
+					consumed,
+				);
+				expect(await store.readNode({ level: 3, ordinal: 0 })).toBeDefined();
+				if (consumed) {
+					const pair = visible.slice(8, 10).map((record) => createContinuousChatLeaf(record));
+					expect(pair[0]!.size + 1 + pair[1]!.size, "8+2 exceeds the exact join limit").toBeGreaterThan(
+						CONTINUOUS_CHAT_NODE_MAX_BYTES,
+					);
+					expect(await store.readNode(deferredParent)).toBeDefined();
+				}
 				expect(laterNode, "the invalidated later summary is rebuilt").toBeDefined();
 				expect(laterNode!.text, "a disjoint later summary cannot retain its obsolete causal prefix").not.toContain(
 					leak,
