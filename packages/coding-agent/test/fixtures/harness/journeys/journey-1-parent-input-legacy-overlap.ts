@@ -1,5 +1,6 @@
 /** Normal reopen/import of the old mixed parent-input receipt, copied from a real composed run. */
 import { basename, join } from "node:path";
+import type { AssistantMessage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import {
@@ -11,11 +12,14 @@ import type { SessionManager } from "../../../../src/kernel/session/session-mana
 import type { HarnessWorld } from "../session-fixture.ts";
 import { observeLegacyImportStore, type SummaryTask } from "./journey-1-parent-input-legacy-witness.ts";
 import {
+	assertSummaryReceipts,
+	type IcmDeferredImportNode,
+	type IcmStoredContinuousRecord,
 	icmCompactionTasks,
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmReadContinuousRecords,
-	icmWaitForChatIdle,
+	icmWaitForDeferredImportWork,
 	utf8Text,
 } from "./shared.ts";
 
@@ -151,6 +155,7 @@ export async function verifyParentInputLegacyOverlap(
 	const tracks: string[] = [];
 	const summaryTasks: SummaryTask[] = [];
 	const failures: unknown[] = [];
+	const summaryReplies: AssistantMessage[] = [];
 	let active: AgentSession | undefined;
 	let witness: ReturnType<typeof observeLegacyImportStore> | undefined;
 	try {
@@ -167,6 +172,7 @@ export async function verifyParentInputLegacyOverlap(
 				{
 					name,
 					optional: true,
+					onTerminal: (_request, message) => summaryReplies.push(message),
 					reply: { content: [{ type: "text", text: "Verified background deliveries and earlier history." }] },
 				},
 			);
@@ -181,6 +187,8 @@ export async function verifyParentInputLegacyOverlap(
 			summaryTasks,
 		);
 		let firstRequests: number | undefined;
+		let deferred: readonly IcmDeferredImportNode[] | undefined;
+		let imported: readonly IcmStoredContinuousRecord[] | undefined;
 		for (let pass = 0; pass < 2; pass++) {
 			const opened = await world.createRootSession("root", {
 				agentDir,
@@ -191,11 +199,32 @@ export async function verifyParentInputLegacyOverlap(
 			const store = icmContinuousStore(agentDir);
 			const importPhase = pass === 0 ? "first import" : "reopen";
 			world.trace.mark("root", `H25 legacy ${importPhase} ICM migration wait`);
-			await icmWaitForChatIdle(world, agentDir, 1, () => world.io.existsSync(store.migrationFile), {
-				label: `H25 legacy ${importPhase}`,
-				readEvidence: () => witness?.snapshot(),
-			});
+			deferred = await icmWaitForDeferredImportWork(
+				world,
+				agentDir,
+				imported?.length ?? 1,
+				deferred,
+				() =>
+					world.provider.requests.filter((request) => request.model.id === "worker-b").length ===
+						beforeRequests + 1 && summaryReplies.length === 1,
+				{
+					label: `H25 legacy ${importPhase}`,
+					readEvidence: () => witness?.snapshot(),
+				},
+			);
 			const records = icmReadContinuousRecords(world, store);
+			if (imported) expect(records, "empty reopen preserves every imported record").toEqual(imported);
+			else {
+				expect(
+					deferred.some((node) => node.level === 0),
+					"older leaves await a future turn",
+				).toBe(true);
+				expect(
+					deferred.some((node) => node.level > 0),
+					"older merges await a future turn",
+				).toBe(true);
+				imported = records;
+			}
 			for (const key of keys) expect(records.filter((record) => record.sourceKey === key)).toHaveLength(1);
 			expect(utf8Text(world.io.readFileSync(path, "utf8"))).toBe(bytes);
 			expect(await world.disposeSessionInBody(active)).toBeUndefined();
@@ -203,7 +232,9 @@ export async function verifyParentInputLegacyOverlap(
 			await world.provider.waitForProducers();
 			const requests = world.provider.requests.filter((request) => request.model.id === "worker-b").length;
 			if (pass === 0) {
-				expect(requests, "the imported store dispatches real summaries").toBeGreaterThan(beforeRequests);
+				assertSummaryReceipts(opened.sessionManager, summaryReplies);
+				expect(requests - beforeRequests, "the first import shares exactly one paid summary").toBe(1);
+				expect(summaryReplies, "the imported summary reaches one successful terminal").toHaveLength(1);
 				firstRequests = requests;
 			} else expect(requests, "reopening the imported store starts no duplicate summaries").toBe(firstRequests);
 		}

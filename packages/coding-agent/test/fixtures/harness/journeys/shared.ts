@@ -1754,6 +1754,74 @@ export async function icmWaitForChatIdle(
 	predicate?: (records: readonly IcmStoredContinuousRecord[], nodes: readonly IcmStoredContinuousNode[]) => boolean,
 	context?: IcmWaitFailureContext,
 ): Promise<void> {
+	return icmWaitForChatQueue(
+		world,
+		agentDir,
+		expectedMessages,
+		predicate,
+		context,
+		(queue) => queue.running === 0 && queue.readyLeaves === 0 && queue.readyParents === 0 && queue.blocked === 0,
+	);
+}
+
+export interface IcmDeferredImportNode {
+	readonly level: number;
+	readonly ordinal: number;
+}
+
+/** Only explicitly classified, unattempted model work may survive a completed import. */
+export async function icmWaitForDeferredImportWork(
+	world: HarnessWorld,
+	agentDir: string,
+	expectedMessages: number,
+	expectedNodes: readonly IcmDeferredImportNode[] | undefined,
+	predicate?: (records: readonly IcmStoredContinuousRecord[]) => boolean,
+	context?: IcmWaitFailureContext,
+): Promise<readonly IcmDeferredImportNode[]> {
+	const store = icmContinuousStore(agentDir);
+	let deferred: IcmDeferredImportNode[] = [];
+	await icmWaitForChatQueue(
+		world,
+		agentDir,
+		expectedMessages,
+		(records) => world.io.existsSync(store.migrationFile) && (predicate?.(records) ?? true),
+		context,
+		(queue) => {
+			if (queue.running || queue.blocked) return false;
+			// These import fixtures script at most 256 records; the extra row detects overflow.
+			const rows = world.guard.peekSqlite(
+				store.queueDatabase,
+				"SELECT level, ordinal, status, lane, attempts FROM work ORDER BY level, ordinal LIMIT 257",
+			);
+			if (
+				!rows ||
+				rows.length > 256 ||
+				rows.some((row) => row.status !== "ready" || row.lane !== 1 || row.attempts !== 0)
+			)
+				return false;
+			// Include implicit leaves in the count: none may bypass model-lane classification.
+			if (
+				rows.filter((row) => row.level === 0).length !== queue.readyLeaves ||
+				rows.filter((row) => row.level !== 0).length !== queue.readyParents
+			)
+				return false;
+			deferred = rows.map((row) => ({ level: Number(row.level), ordinal: Number(row.ordinal) }));
+			return expectedNodes === undefined || isDeepStrictEqual(deferred, expectedNodes);
+		},
+	);
+	return deferred;
+}
+
+async function icmWaitForChatQueue(
+	world: HarnessWorld,
+	agentDir: string,
+	expectedMessages: number,
+	predicate:
+		| ((records: readonly IcmStoredContinuousRecord[], nodes: readonly IcmStoredContinuousNode[]) => boolean)
+		| undefined,
+	context: IcmWaitFailureContext | undefined,
+	queueSettled: (queue: IcmSchedulerState) => boolean,
+): Promise<void> {
 	const contextLabel = context?.label;
 	const store = icmContinuousStore(agentDir);
 	const providerStart = world.provider.requests.length;
@@ -1786,7 +1854,7 @@ export async function icmWaitForChatIdle(
 			};
 			return false;
 		}
-		if (queue.running > 0 || queue.readyLeaves > 0 || queue.readyParents > 0 || queue.blocked > 0) {
+		if (!queueSettled(queue)) {
 			lastObservation = { rootNextId: root.nextId, migrationMarker, scheduler: queue, predicate: "not evaluated" };
 			return false;
 		}

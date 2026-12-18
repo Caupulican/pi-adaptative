@@ -260,7 +260,7 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				const beforeNavigation = original.length + expectedConsumed + 6 * pass;
 				if (pass === 0) {
 					// Recovery pays for one older leaf. The next genuine turn may fund the remaining mixed parent.
-					await waitForDeferredImportParent(world, layout, beforeNavigation, deferredParent);
+					await waitForDeferredImportParent(world, agentDir, beforeNavigation, deferredParent);
 				} else {
 					await icmWaitForChatIdle(
 						world,

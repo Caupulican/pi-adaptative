@@ -8,13 +8,13 @@ import {
 } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../../../src/kernel/session/session-entries.ts";
 import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
-import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
+import type { HarnessWorld } from "../session-fixture.ts";
 import {
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmReadContinuousRecords,
-	icmReadScheduler,
 	icmWaitForChatIdle,
+	icmWaitForDeferredImportWork,
 	registerCompactionTracks,
 	utf8Text,
 } from "./shared.ts";
@@ -75,33 +75,11 @@ export function legacyTurnEntries(captured: CapturedProactiveTurn): SessionEntry
 /** Import can finish with one known model-only parent parked until a genuine turn funds it. */
 export async function waitForDeferredImportParent(
 	world: HarnessWorld,
-	store: ReturnType<typeof icmContinuousStore>,
+	agentDir: string,
 	messages: number,
 	parent: { level: number; ordinal: number },
 ): Promise<void> {
-	await withDeadline(
-		world.trace,
-		`import of ${messages} records with deferred parent ${parent.level}/${parent.ordinal}`,
-		world.io.waitForMutation(() => {
-			const root = world.io.peekFile(store.rootFile);
-			if (!root || !world.io.existsSync(store.migrationFile) || JSON.parse(root).nextId !== messages) return false;
-			const queue = icmReadScheduler(world, store);
-			if (
-				!queue ||
-				queue.totalMessages !== messages ||
-				queue.running ||
-				queue.blocked ||
-				queue.readyLeaves ||
-				queue.readyParents !== 1
-			)
-				return false;
-			const deferred = world.guard.peekSqlite(
-				store.queueDatabase,
-				"SELECT level, ordinal FROM work WHERE status='ready' AND lane=1 AND attempts=0",
-			);
-			return deferred?.[0]?.level === parent.level && deferred[0].ordinal === parent.ordinal;
-		}),
-	);
+	await icmWaitForDeferredImportWork(world, agentDir, messages, [parent], (records) => records.length === messages);
 }
 
 /** Invoked after the durability phase has retired its summary tracks; never creates a separate journey. */
@@ -189,7 +167,7 @@ export async function runJourney1LegacyProactiveImport(
 			const store = icmContinuousStore(agentDir);
 			const waitForImport = () =>
 				secondSource
-					? waitForDeferredImportParent(world, store, 8, { level: 1, ordinal: 3 })
+					? waitForDeferredImportParent(world, agentDir, 8, { level: 1, ordinal: 3 })
 					: icmWaitForChatIdle(world, agentDir, 1, () => world.io.existsSync(store.migrationFile));
 			await waitForImport();
 			const imported = icmReadContinuousRecords(world, store);
