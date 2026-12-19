@@ -1,27 +1,9 @@
-/**
- * Session-role identity: distinguishes a MAIN session (an interactive/direct `pi` session) from a
- * WORKER session (lane-bound or explicitly dispatched) — the seam every worker-scoped UAC ceiling
- * and zero-footprint store gates on (see runtime-builder.ts's `isAllowedTool`, the worktree_sync
- * tool's worker scoping, and the read-only store options threaded through the persistence layer).
- *
- * A session is a worker iff EITHER:
- * - `PI_SESSION_ROLE=worker` is set (an explicit launcher declaration),
- * - a valid `PI_PARENT_PID` declares this process as a managed child, or
- * - it is bound to a worktree-sync lane (`PI_WORKTREE_LANE`; see worktree-sync/runtime.ts) — a
- *   lane-bound session is a worker by construction, regardless of how it was launched.
- *
- * `PI_SESSION_ROLE=main` is deliberately NOT an escalation: it can never override a bound lane.
- * There is no environment value a lane-bound process can set to shed the worker ceiling — the env
- * var is additive evidence for "worker", never a downgrade signal.
- */
+/** Session-role identity distinguishing main sessions from lane-bound or child worker sessions. */
 
-import { getParentPid } from "../kernel/process-identity.ts";
-import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
+import { getSessionRole, PI_SESSION_ROLE_ENV, type SessionRole } from "../kernel/boundary-ports.ts";
 
-export type SessionRole = "main" | "worker";
+export { getSessionRole, PI_SESSION_ROLE_ENV, type SessionRole };
 export type TerminalSessionMode = "user" | "worker";
-
-export const PI_SESSION_ROLE_ENV = "PI_SESSION_ROLE";
 
 export function isTerminalSessionMode(value: string): value is TerminalSessionMode {
 	return value === "user" || value === "worker";
@@ -29,19 +11,8 @@ export function isTerminalSessionMode(value: string): value is TerminalSessionMo
 
 /** Apply the terminal audience declaration without bypassing worker inference or UAC ceilings. */
 export function setTerminalSessionMode(mode: TerminalSessionMode, env: NodeJS.ProcessEnv = process.env): void {
-	if (mode === "worker") {
-		env[PI_SESSION_ROLE_ENV] = "worker";
-	} else if (env[PI_SESSION_ROLE_ENV] !== "worker") {
-		env[PI_SESSION_ROLE_ENV] = "main";
-	}
-}
-
-/** Derive this process's session role from the environment (env-injectable for tests). */
-export function getSessionRole(env: NodeJS.ProcessEnv = process.env): SessionRole {
-	if (env[PI_SESSION_ROLE_ENV] === "worker") return "worker";
-	if (getParentPid(env) !== undefined) return "worker";
-	if (getBoundWorktreeLaneKey(env) !== undefined) return "worker";
-	return "main";
+	if (mode === "worker") env[PI_SESSION_ROLE_ENV] = "worker";
+	else if (env[PI_SESSION_ROLE_ENV] !== "worker") env[PI_SESSION_ROLE_ENV] = "main";
 }
 
 /** True iff this process is a worker session (lane-bound or explicitly declared). */

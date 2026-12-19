@@ -1,14 +1,12 @@
 import type { Transport } from "@caupulican/pi-ai";
 import { Container, getCapabilities, type SelectItem, type SettingItem, SettingsList } from "@caupulican/pi-tui";
 import { getContextGcSettings } from "../../../core/context-gc.ts";
-import { type CostGuardSettings, DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD } from "../../../core/cost-guard.ts";
 import {
 	HMOE_INDEPENDENCE_LEVELS,
 	HMOE_PREFERENCES,
 	HMOE_PRESETS,
 	HMOE_TEAM_STRATEGIES,
 } from "../../../core/expert-routing/vocabulary.ts";
-import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { LanguageSetting } from "../../../core/language/language.ts";
 import {
@@ -64,6 +62,8 @@ import {
 } from "../../../core/settings/settings-schema.ts";
 import type { WorkerDelegationSettingsPatch } from "../../../core/settings/worker-delegation-settings.ts";
 import { SYSTEM_ONE_PROVIDER_CHOICES, type SystemOneProviderChoice } from "../../../core/system-one/access.ts";
+import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/util/http-dispatcher.ts";
+import { type CostGuardSettings, DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD } from "../../../kernel/cost-guard.ts";
 import type { ThinkingLevel } from "../../../kernel/index.ts";
 import { keyDisplayText } from "../../../presentation/keybinding-hints.ts";
 import { getSettingsListTheme } from "../../../presentation/theme-model.ts";

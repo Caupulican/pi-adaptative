@@ -4,6 +4,7 @@
  * (`background-lane-controller.ts`) is the one module that names them.
  */
 import type { SessionManager } from "../kernel/node.ts";
+import type { NestedCallAdmitter } from "../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { GoalContinuationLoopOptions, GoalContinuationLoopResult } from "./agent-session-contracts.ts";
 import type { SessionConfinement } from "./autonomy/session-confinement.ts";
 import type { BackgroundToolTaskRecord } from "./background-tool-task-controller.ts";
@@ -27,7 +28,6 @@ import type { RoutineScope } from "./routines/routine-holder.ts";
 import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
 import type { SettingsManager } from "./settings-manager.ts";
-import type { NestedCallAdmitter } from "./tools/nested-tool-call.ts";
 import type { WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
 
 /** The parent execution context serves worker execution; the other members serve the remaining lanes and routines. */

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { countHistoryWork, inheritHistoryWork, sameUnversionedSequence } from "@caupulican/pi-ai/history-work";
 import { isLiteralCommittedToolReceipt } from "../../kernel/committed-tool-receipt.ts";
+import { COMMS_RECORD_VERSION } from "../../kernel/comms-records.ts";
 import { readTransientRecordPayload } from "../../kernel/index.ts";
 import { hasLiteralPathEvidence, LegacyPathAliasLegendSanitizer } from "../../kernel/legacy-path-alias-legend.ts";
 import {
@@ -18,7 +19,6 @@ import { PrefixFold, PrefixFoldByFirstItem } from "../../kernel/prefix-fold.ts";
 import { transientRecordMessageOf } from "../../kernel/transient-records.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import { COMMS_RECORD_VERSION } from "../comms/comms-records.ts";
 import {
 	PATH_ALIAS_LEGEND_PAUSED_LINE,
 	PATH_ALIAS_LEGEND_RESUMED_LINE,

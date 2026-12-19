@@ -54,12 +54,6 @@ import {
 } from "./owner-decisions/return-brief.ts";
 import type { CurrentTurnReflectionCuePlan } from "./reflection-controller.ts";
 import { EMPTY_SKILL_PROMPT_SECTIONS, type SkillDiscovery, type SkillPromptSection } from "./skill-header-discovery.ts";
-import {
-	clearedDiscoveredSkillText,
-	DISCOVERED_SKILL_RECORD_KIND,
-	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
-	replayableDiscoveredSkill,
-} from "./skill-header-record.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import type { TaskStepsContextPlan } from "./tasks/session-task-state.ts";
 import {
@@ -68,6 +62,12 @@ import {
 	type TaskDirectoryContextPlan,
 } from "./tasks/task-directory-context.ts";
 import { TASK_STEPS_CONTEXT_CLEARED } from "./tasks/task-state.ts";
+import {
+	clearedDiscoveredSkillText,
+	DISCOVERED_SKILL_RECORD_KIND,
+	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
+	replayableDiscoveredSkill,
+} from "./util/skill-header-record.ts";
 
 /**
  * The steps one request's context is planned with. The mechanics every conversation needs (context GC,
@@ -148,7 +148,7 @@ export { PATH_ALIAS_LEGEND_CUSTOM_TYPE };
  * skill's identity and its kind never changes for a loaded skill, so a change re-sends only that skill's record.
  */
 export const ACTIVE_SKILL_RECORD_KIND_PREFIX = "active_skill_context:";
-export { DISCOVERED_SKILL_RECORD_KIND_PREFIX } from "./skill-header-record.ts";
+export { DISCOVERED_SKILL_RECORD_KIND_PREFIX } from "./util/skill-header-record.ts";
 /** The combined kind the skill context used before it split per skill. Nothing produces it now; a session holding it gets one cleared record. */
 export const ACTIVE_SKILL_CONTEXT_CUSTOM_TYPE = "active_skill_context";
 /** Kind of the session-wide exclusion reminder, which rides beside the per-skill records. */

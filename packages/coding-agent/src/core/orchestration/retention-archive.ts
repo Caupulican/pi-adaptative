@@ -8,8 +8,8 @@
 
 import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { strictCanonicalDigest, strictCanonicalJson } from "../../kernel/canonical.ts";
 import type { JsonObject } from "../../kernel/utils/json-types.ts";
-import { strictCanonicalDigest, strictCanonicalJson } from "../steering/canonical.ts";
 import {
 	readDirectoryNamesIfPresentSync,
 	readTextIfPresent,

@@ -10,8 +10,8 @@ import {
 } from "../src/core/learning/owner-evidence-ledger.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
-import { isCompatibleOwnerSourceEntry } from "../src/core/owner-input-ledger.ts";
 import { ownerOriginKind } from "../src/core/turn-origin.ts";
+import { isCompatibleOwnerSourceEntry } from "../src/kernel/owner-input-ledger.ts";
 import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";

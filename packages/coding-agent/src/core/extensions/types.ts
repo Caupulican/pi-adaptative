@@ -1,12 +1,4 @@
-/**
- * Extension system types.
- *
- * Extensions are TypeScript modules that can:
- * - Subscribe to agent lifecycle events
- * - Register LLM-callable tools
- * - Register commands, keyboard shortcuts, and CLI flags
- * - Interact with the user via UI primitives
- */
+/** Extension system types: events, tools, commands, shortcuts, flags, and UI primitives. */
 
 import type {
 	Api,
@@ -33,6 +25,8 @@ import type {
 	TUI,
 } from "@caupulican/pi-tui";
 import type { Static, TSchema } from "typebox";
+import type { EventBus } from "../../kernel/event-bus.ts";
+import type { ReadonlyFooterDataProvider } from "../../kernel/footer-data-contract.ts";
 import type {
 	AgentMessage,
 	AgentTool,
@@ -56,36 +50,39 @@ import type {
 	SessionEntry,
 	SessionManager,
 } from "../../kernel/node.ts";
+import type { SourceInfo } from "../../kernel/source-info.ts";
+import type {
+	BashOperations,
+	BashResult,
+	BashToolDetails,
+	BashToolInput,
+} from "../../kernel/tool-contracts/bash-schema.ts";
 import type { LsToolDetails, LsToolInput } from "../../kernel/tool-contracts/ls.ts";
 import type { WriteToolInput } from "../../kernel/tool-contracts/write.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { WorkRetentionOptions, WorkRunLease } from "../../utils/work-directory.ts";
 import type { MemoryPromptBudget } from "../context/memory-prompt-budget.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "../context/memory-provider-contract.ts";
-import type { EventBus } from "../event-bus.ts";
-import type { ReadonlyFooterDataProvider } from "../footer-data-contract.ts";
-import type { HumanInputPresentationRequest, HumanInputPresentationResult } from "../human-input.ts";
-import type { KeybindingsManager } from "../keybindings.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { KnowledgeHandoffProjection } from "../memory/knowledge-projection.ts";
 import type { MemoryCapabilities, MemoryLifecycleContext, MemoryProviderEgress } from "../memory/memory-provider.ts";
 import type { ModelCapabilityProfile } from "../model-capability.ts";
 import type { ModelRegistryContract } from "../model-registry-contract.ts";
+import type { HumanInputPresentationRequest, HumanInputPresentationResult } from "../orchestration/human-input.ts";
 import type { ResourceProfileSettings } from "../settings/settings-schema.ts";
 import type { Skill } from "../skills.ts";
 import type { SlashCommandInfo } from "../slash-commands.ts";
-import type { SourceInfo } from "../source-info.ts";
-import type { BashOperations, BashResult, BashToolDetails, BashToolInput } from "../tools/schemas/bash.ts";
 import type { EditToolDetails, EditToolInput } from "../tools/schemas/edit.ts";
 import type { FindToolDetails, FindToolInput } from "../tools/schemas/find.ts";
 import type { GrepToolDetails, GrepToolInput } from "../tools/schemas/grep.ts";
 import type { PythonToolDetails, PythonToolInput } from "../tools/schemas/python.ts";
 import type { ReadToolDetails, ReadToolInput } from "../tools/schemas/read.ts";
 import type { ExecOptions, ExecResult } from "../util/exec.ts";
+import type { KeybindingsManager } from "../util/keybindings.ts";
 import type { ManagedLaneEvent } from "./managed-lane-records.ts";
 
-export type { AppKeybinding, KeybindingsManager } from "../keybindings.ts";
 export type { ExecOptions, ExecResult } from "../util/exec.ts";
+export type { AppKeybinding, KeybindingsManager } from "../util/keybindings.ts";
 export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
 
 // ============================================================================
@@ -126,10 +123,7 @@ export interface WorkingIndicatorOptions {
 export type AutocompleteProviderFactory = (current: AutocompleteProvider) => AutocompleteProvider;
 export type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
-/**
- * UI context for extensions to request interactive UI.
- * Each mode (interactive, RPC, print) provides its own implementation.
- */
+/** UI context for extensions (interactive, RPC, print). */
 export interface ExtensionUIContext {
 	/** Present a transport-neutral, typed owner-input request. */
 	askQuestions(

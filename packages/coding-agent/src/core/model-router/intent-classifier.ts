@@ -1,4 +1,4 @@
 export {
 	classifyModelRouterRoute,
 	type ModelRouterIntent,
-} from "../risk-classifier.ts";
+} from "../../kernel/risk-classifier.ts";

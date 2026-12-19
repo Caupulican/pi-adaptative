@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { readGoalMailSpentUsd, WorkerMailLedger } from "../src/core/delegation/worker-mail-ledger.ts";
 import { deleteForegroundSessionBundle } from "../src/core/session-artifact-bundle.ts";
-import { readSessionLedger } from "../src/core/session-ledger.ts";
 import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
+import { readSessionLedger } from "../src/core/storage/session-ledger.ts";
 import { readSessionWatchWork, SessionWatchLedger } from "../src/core/watches/session-watch-ledger.ts";
 
 it("distinguishes absent ledgers, malformed data and invalid paths", () => {

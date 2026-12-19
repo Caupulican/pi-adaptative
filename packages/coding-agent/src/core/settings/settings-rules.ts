@@ -1,12 +1,13 @@
 import { readFileSync, statSync } from "fs";
 import { Minimatch } from "minimatch";
 import { basename, dirname, join, relative, resolve } from "path";
+import { readCommonGitDir } from "../../kernel/path-scope.ts";
+import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../../kernel/thinking-level.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
-import { readCommonGitDir } from "../autonomy/path-scope.ts";
 import {
 	HMOE_INDEPENDENCE_LEVELS,
 	HMOE_PREFERENCES,
@@ -22,13 +23,12 @@ import {
 	DEFAULT_GOAL_CONTINUE_MAX_TURNS,
 	DEFAULT_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
 } from "../goals/goal-continuation-defaults.ts";
-import { parseHttpIdleTimeoutMs } from "../http-dispatcher.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
-import { normalizeResourceProfileFilter } from "../resource-profile-blocks.ts";
 import { directoryProfilesDir } from "../storage/agent-paths.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
-import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../thinking-level.ts";
+import { parseHttpIdleTimeoutMs } from "../util/http-dispatcher.ts";
 import { isNonNullObject, isOneOf, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
+import { normalizeResourceProfileFilter } from "./resource-profile-blocks.ts";
 import type {
 	BedrockScopeSettings,
 	DirectoryResourceProfileInfo,
@@ -800,7 +800,7 @@ export function resolveMemorySystem(value: unknown): MemorySystem {
 	return isValidMemorySystem(value) ? value : "icm";
 }
 
-export { VALID_THINKING_LEVELS } from "../thinking-level.ts";
+export { VALID_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
 export { isThinkingLevel };
 
 export function isRelativeProfilePath(value: string): boolean {

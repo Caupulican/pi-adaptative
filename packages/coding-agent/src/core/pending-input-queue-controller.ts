@@ -1,12 +1,5 @@
 import type { ImageContent, TextContent } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
-import type { AgentMessage } from "../kernel/types.ts";
-import type { OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
-import type { ExtensionRunner, ResolvedCommand, SendUserMessageOrigin } from "./extensions/index.ts";
-import type { ForegroundInputPort, ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
-import type { GoalSessionController } from "./goals/goal-session-controller.ts";
-import type { ExplicitGoalStartAuthority } from "./goals/natural-language-goal.ts";
-import type { OwnerTextRange } from "./learning/owner-evidence-ledger.ts";
 import {
 	hostInputSource,
 	isOwnerChannelInputId,
@@ -16,13 +9,14 @@ import {
 	type OwnerInputLedger,
 	ownerInputIdOf,
 	stampOwnerInput,
-} from "./owner-input-ledger.ts";
-import {
-	registerSteerParticipant,
-	STEER_DECISION_DEADLINE_MS,
-	unregisterSteerParticipant,
-} from "./pending-steer-wait.ts";
-import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+} from "../kernel/owner-input-ledger.ts";
+import type { AgentMessage } from "../kernel/types.ts";
+import type { OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
+import type { ExtensionRunner, ResolvedCommand, SendUserMessageOrigin } from "./extensions/index.ts";
+import type { ForegroundInputPort, ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
+import type { GoalSessionController } from "./goals/goal-session-controller.ts";
+import type { ExplicitGoalStartAuthority } from "./goals/natural-language-goal.ts";
+import type { OwnerTextRange } from "./learning/owner-evidence-ledger.ts";
 import {
 	ownerVisibleQueuedText,
 	type PreservedQueuedImages,
@@ -30,11 +24,17 @@ import {
 	type QueuedInputOrigin,
 	type RecordableQueuedInput,
 	recordableQueuedInput,
-} from "./queued-input-record.ts";
-import type { RuntimeMutationHandoff, RuntimeWorkLease } from "./runtime-generation-admission.ts";
+} from "./orchestration/queued-input-record.ts";
+import {
+	registerSteerParticipant,
+	STEER_DECISION_DEADLINE_MS,
+	unregisterSteerParticipant,
+} from "./pending-steer-wait.ts";
+import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import { parseSlashCommand } from "./slash-commands.ts";
 import { isThirdPartyWords, stampChannelInput, type TurnAuthority } from "./turn-origin.ts";
+import type { RuntimeMutationHandoff, RuntimeWorkLease } from "./util/runtime-generation-admission.ts";
 import { type SteerDecision, type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
 export { createSteerAwareWait, ownerSteerWake } from "./pending-steer-wait.ts";

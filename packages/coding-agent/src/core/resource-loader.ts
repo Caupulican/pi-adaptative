@@ -1,10 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import chalk from "chalk";
+import { admitNamedResource, type ResourceDiagnostic } from "../kernel/diagnostics.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { loadThemeFromPath } from "../presentation/theme/theme.ts";
 import type { Theme } from "../presentation/theme-model.ts";
-import { admitNamedResource, type ResourceDiagnostic } from "./diagnostics.ts";
 import {
 	CONFIG_DIR_NAME,
 	getBundledExtensionsDir,
@@ -12,10 +12,16 @@ import {
 	getBundledSkillsDir,
 } from "./storage/runtime-config.ts";
 
-export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
+export type { ResourceCollision, ResourceDiagnostic } from "../kernel/diagnostics.ts";
 
+import { createEventBus, type EventBus } from "../kernel/event-bus.ts";
+import {
+	createSyntheticSourceInfo,
+	type PathMetadata,
+	type SourceInfo,
+	syntheticSourceName,
+} from "../kernel/source-info.ts";
 import { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "../utils/paths.ts";
-import { createEventBus, type EventBus } from "./event-bus.ts";
 import {
 	hasProfileExtensionImportAuthority,
 	isDefaultOnBundledExtension,
@@ -34,10 +40,10 @@ import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResul
 import { DefaultPackageManager } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
-import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./resource-profile-blocks.ts";
 import { collectResourceFilesRecursively, readResourceDirectory } from "./resource-traversal.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
 import { isWorkerSession } from "./session-role.ts";
+import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import { resourceProfileAllowsPath } from "./settings/settings-rules.ts";
 import type {
 	PackageSource,
@@ -54,7 +60,6 @@ import {
 	type Skill,
 	SkillFrontmatterCache,
 } from "./skills.ts";
-import { createSyntheticSourceInfo, type PathMetadata, type SourceInfo, syntheticSourceName } from "./source-info.ts";
 import { configFile, resourceDir } from "./storage/agent-paths.ts";
 import { readWorkerExtensionToolGrants } from "./worker-extension-grants.ts";
 
@@ -256,11 +261,7 @@ function sanitizeContextFileContent(filePath: string, content: string): string {
 	return `[BLOCKED: ${filePath} contained potential prompt injection (${findings.join(", ")}). Content not loaded.]`;
 }
 
-/**
- * RAW (unsanitized) context files from `dir`. Sanitization/threat-scanning is DEFERRED to the caller
- * so a profile-DENIED file's content is never processed into the session — only its embedded
- * `<resource-profile>` blocks are read for discovery (see {@link loadRawProjectContextFiles}).
- */
+/** Returns whether `filePath` resides directly inside `agentDir`. */
 export function isGlobalAgentsFile(
 	filePath: string,
 	agentDir: string,
@@ -290,12 +291,7 @@ function loadRawContextFilesFromDir(dir: string): Array<{ path: string; rawConte
 	return files;
 }
 
-/**
- * Discover project/agent context files with their RAW content (profile blocks intact, no sanitize).
- * The agents-kind profile filter can be DEFINED inside these same files (embedded `<resource-profile>`
- * blocks), so callers must read raw to discover profiles before knowing which files the filter denies;
- * sanitization/exposure is then applied only to files the filter allows.
- */
+/** Discover project/agent context files with raw content (profile blocks intact, unsanitized). */
 export function loadRawProjectContextFiles(options: {
 	cwd: string;
 	agentDir: string;
@@ -340,12 +336,7 @@ export function loadRawProjectContextFiles(options: {
 	return contextFiles;
 }
 
-/**
- * Discover project/agent context files with SANITIZED content (profile blocks stripped, invisible/bidi
- * chars removed, prompt-injection scanned). Every discovered file is sanitized — callers that must
- * respect a profile's agents-kind denial should use {@link loadRawProjectContextFiles} and sanitize
- * only the allowed subset instead, so denied content is never processed.
- */
+/** Discover project/agent context files with sanitized content (profile blocks stripped, threat-scanned). */
 export function loadProjectContextFiles(options: {
 	cwd: string;
 	agentDir: string;

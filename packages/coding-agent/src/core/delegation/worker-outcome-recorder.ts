@@ -1,8 +1,9 @@
 /** Records durable worker outcomes and publishes their bounded navigation digests. */
+
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type MachineObserver, observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { WorkerClaim } from "../autonomy/contracts.ts";
 import type { LaneStatus } from "../autonomy/lane-tracker.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";

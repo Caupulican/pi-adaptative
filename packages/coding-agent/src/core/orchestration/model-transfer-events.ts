@@ -1,5 +1,5 @@
 /** Model-transfer state transitions admitted and replayed by the durable task ledger. */
-import type { JsonObject } from "../autonomy/contracts.ts";
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
 import { assertTransferHasNoDependentWork } from "./agent-retirement-lineage.ts";
 import { pendingApprovalForTask } from "./approval-transitions.ts";
 import { selectedTaskAttempt } from "./attempt-ordering.ts";

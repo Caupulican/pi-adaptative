@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { awaitSessionMutation } from "./session-mutation-queue.ts";
+import { awaitSessionMutation } from "../kernel/session-mutation-queue.ts";
 
 const execFileAsync = promisify(execFile);
 

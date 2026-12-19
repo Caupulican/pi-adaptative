@@ -7,7 +7,7 @@ import {
 	isCommandConfigValue,
 	resolveConfigValue,
 	resolveConfigValueUncached,
-} from "../resolve-config-value.ts";
+} from "../util/resolve-config-value.ts";
 
 /**
  * The identity a machine-wide provider limit or in-flight count is keyed on: the provider id plus

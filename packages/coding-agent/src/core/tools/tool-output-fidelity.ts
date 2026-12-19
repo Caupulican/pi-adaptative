@@ -1,7 +1,8 @@
 /** Normalize producer clipping and reduction metadata before it crosses tool or persistence boundaries. */
+
+import type { OutputReductionDetails } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { getToolResultArtifactIds, MAX_TOOL_RESULT_ARTIFACT_IDS } from "../context/context-tool-result.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
-import type { OutputReductionDetails } from "./output-reduction-types.ts";
 
 type ReductionReceipt = Pick<
 	OutputReductionDetails,

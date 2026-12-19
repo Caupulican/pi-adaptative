@@ -35,6 +35,7 @@ import {
 	resolveFileEncoding,
 } from "../util/file-encoding-metadata.ts";
 import { formatMissingPathLocateEvidence, resolveReadPathAsync, resolveToCwd } from "../util/path-utils.ts";
+import { boundReadResult, type ReadOperationFactory } from "../util/read-operation-context.ts";
 import { readBoundedLocalText } from "./bounded-local-text.ts";
 import { buildCodeOutline, renderCodeOutline } from "./code-outline.ts";
 import {
@@ -47,7 +48,6 @@ import {
 import { decodeReadText, decodeTextChunks } from "./file-text-decoder.ts";
 import { LocalReadSession } from "./local-read-io.ts";
 import { type ReadLine, readLineWindow } from "./read-line-window.ts";
-import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
 import { getTextOutput, renderToolPath, replaceTabs, str } from "./render-utils.ts";
 import { buildPastEndOfFileResult, type ReadToolDetails, readSchema } from "./schemas/read.ts";
 import { isPiSessionJsonlPath, projectPiSessionJsonlLine } from "./session-transcript-read.ts";

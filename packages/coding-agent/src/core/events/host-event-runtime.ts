@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createWorkerHostEventRecord, parseHostEventExecutionIdentity } from "../../kernel/host-event-stamp.ts";
-import { IndependentObserverSet } from "../observer-dispatch.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import type { AppendOrchestrationEventInput } from "../orchestration/contracts.ts";
 import { toJsonObject } from "../orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";

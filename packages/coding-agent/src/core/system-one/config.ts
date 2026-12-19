@@ -3,9 +3,9 @@
  * cuts; this module only shapes them for the System One layer.
  */
 
+import { CHOICE_ACT, COMPLETION_THRESHOLDS, YES_NO_BANDS } from "../../kernel/decision/thresholds.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { strictCanonicalJson, withoutUndefinedMembers } from "../../kernel/utils/strict-canonical-json.ts";
-import { CHOICE_ACT, COMPLETION_THRESHOLDS, YES_NO_BANDS } from "../decision/thresholds.ts";
 import { OpenRouterSystemOneDriver, TypeSafeSystemOneDriver } from "./provider-driver.ts";
 
 /** Tiered System One request deadlines in milliseconds. */

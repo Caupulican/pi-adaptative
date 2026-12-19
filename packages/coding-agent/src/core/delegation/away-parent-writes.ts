@@ -8,10 +8,10 @@
  * silently.
  */
 
-import type { JsonObject } from "../autonomy/contracts.ts";
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { AttemptParentWriteBody } from "../orchestration/task-runtime-state.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { appendUnsettledWorkerFollowUps, ownerFollowUpPath } from "../system-one/owner-question-routing.ts";
 import type { ParentWriteOrigin, ParentWritePort } from "./parent-execution-context.ts";
 import { snapshotHandoff } from "./worker-terminal-handoff-coordinator.ts";

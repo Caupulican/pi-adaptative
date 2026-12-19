@@ -6,7 +6,6 @@ import { afterEach, expect, it } from "vitest";
 import { compactionOwnerContext, projectCompactionOwnerHistory } from "../src/core/compaction/owner-context.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import { nextOwnerEvidenceTime, OwnerEvidenceLedger } from "../src/core/learning/owner-evidence-ledger.ts";
-import type { OwnerInputId } from "../src/core/owner-input-ledger.ts";
 import {
 	type CompactionPreparation,
 	compact,
@@ -25,6 +24,7 @@ import {
 	withoutCompactionOwnerHistory,
 } from "../src/kernel/compaction/owner-history.ts";
 import { verifySummary } from "../src/kernel/compaction/verification.ts";
+import type { OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
 import { stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";

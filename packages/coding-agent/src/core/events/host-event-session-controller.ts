@@ -4,8 +4,8 @@ import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import type { ParentWakeDelivery } from "../proactivity/proactivity-controller.ts";
-import { runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import { runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import {
 	type CiAttemptTerminalEvent,
 	type HostEventConnectionView,

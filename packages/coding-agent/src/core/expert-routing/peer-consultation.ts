@@ -1,5 +1,6 @@
 /** A bounded, text-only view of the active request for an advisory peer consultation. */
 import type { ToolResultMessage } from "@caupulican/pi-ai";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { indexSessionLifecycle } from "../../kernel/session/lifecycle-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
@@ -15,7 +16,6 @@ import { textContentPrefix } from "../context/message-text.ts";
 import { selectSanitizedContextFork } from "../delegation/sanitized-context-fork.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { getOwnerEvidenceSnapshots, isCompleteOwnerSource } from "../learning/owner-evidence-ledger.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { type CredentialExposureBoundary, createOutputRedactor } from "../secrets/credential-exposure-guard.ts";
 import { boundOwnerRequest, fenceOwnerPaste } from "../security/owner-paste-boundary.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";

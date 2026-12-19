@@ -1,5 +1,5 @@
+import type { CapabilityEnvelope, EvidenceSourceKind, GateOutcome } from "../../kernel/autonomy-contracts.ts";
 import type { HarnessCapability } from "../../kernel/capability-contract.ts";
-import type { CapabilityEnvelope, EvidenceSourceKind, GateOutcome } from "../autonomy/contracts.ts";
 
 interface ResearchRequestArgs {
 	envelope?: CapabilityEnvelope | null;

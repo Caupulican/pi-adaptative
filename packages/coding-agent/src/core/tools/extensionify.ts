@@ -1,4 +1,4 @@
-import { createEventBus } from "../event-bus.ts";
+import { createEventBus } from "../../kernel/event-bus.ts";
 import { createExtensionRuntime, loadExtension } from "../extensions/loader.ts";
 import {
 	createExtensionifyToolDefinitionWithRuntime,

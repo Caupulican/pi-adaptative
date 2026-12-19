@@ -1,5 +1,5 @@
 /** Owns the bounded process-local web cache and shared request lifetimes. */
-import { awaitWithSignal } from "../preflight.ts";
+import { awaitWithSignal } from "../../kernel/preflight.ts";
 
 interface Loaded<T> {
 	value: T;

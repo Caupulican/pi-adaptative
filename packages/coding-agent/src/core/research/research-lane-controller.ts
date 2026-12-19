@@ -1,5 +1,6 @@
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Usage } from "@caupulican/pi-ai/types";
+import type { CapabilityEnvelope, EvidenceBundle } from "../../kernel/autonomy-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type {
 	AgentSessionEvent,
@@ -7,7 +8,6 @@ import type {
 	IsolatedCompletionResult,
 	ResearchLaneRunOutcome,
 } from "../agent-session.ts";
-import type { CapabilityEnvelope, EvidenceBundle } from "../autonomy/contracts.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
 import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import type { LaneTracker } from "../autonomy/lane-tracker.ts";
@@ -17,13 +17,13 @@ import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "../
 import { type WorkerCeilingSource, workerCeilingOf } from "../delegation/worker-parent-ceiling.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import type { NormalizedProfile } from "../profile-registry.ts";
-import { runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import type {
 	AutonomySettings,
 	ResolvedEdgeSettings,
 	ResolvedResearchLaneSettings,
 } from "../settings/settings-schema.ts";
+import { runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "./lane-model-resolver.ts";
 import { runResearch } from "./research-runner.ts";
 import type { collectWorkspaceSources } from "./workspace-collector.ts";

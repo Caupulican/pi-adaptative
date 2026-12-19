@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { type AssistantMessage, AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import type { RouteDecision } from "../src/core/autonomy/contracts.ts";
 import { readBatchOutcome } from "../src/core/channels/batch-outcome.ts";
 import { DurableCustomMessageTurnController } from "../src/core/durable-custom-message-turn-controller.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
@@ -26,21 +25,22 @@ import {
 	scheduleOrdinaryWorkResume,
 } from "../src/core/ordinary-work-resume.ts";
 import { OwnerChannelSession } from "../src/core/owner-channel-session.ts";
-import { type OwnerInputId, OwnerInputLedger } from "../src/core/owner-input-ledger.ts";
 import { PLAN_UPDATE_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
-import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { SqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { isForegroundOriginAuthorized, ownerChannelTurnOrigin, RunTurnOrigin } from "../src/core/turn-origin.ts";
 import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
-import { latestUsageWake, USAGE_WAKE_CUSTOM_TYPE } from "../src/core/usage-wake-record.ts";
+import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import type { RouteDecision } from "../src/kernel/autonomy-contracts.ts";
+import { type OwnerInputId, OwnerInputLedger } from "../src/kernel/owner-input-ledger.ts";
 import { stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { ownProcessOwner } from "../src/kernel/reliability/owner-identity.ts";
 import { decodeSessionLifecycleEntry, encodeSessionLifecycleEntry } from "../src/kernel/session/lifecycle-ledger.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { stampTurnOrigin, type TurnOriginRecord } from "../src/kernel/turn-origin-stamp.ts";
+import { latestUsageWake, USAGE_WAKE_CUSTOM_TYPE } from "../src/kernel/usage-wake-record.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
 it("keeps rejecting a sibling frontier on repeated reads and can recover the original branch", () => {

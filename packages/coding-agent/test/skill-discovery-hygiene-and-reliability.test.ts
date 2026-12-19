@@ -46,8 +46,8 @@ import {
 } from "../src/core/skill-repair.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
 import { loadSkillsFromDir } from "../src/core/skills.ts";
-import { boundReadResult, LOCAL_READ_RESULT_BYTES } from "../src/core/tools/read-operation-context.ts";
 import { createSkillVaultToolDefinition } from "../src/core/tools/skill.ts";
+import { boundReadResult, LOCAL_READ_RESULT_BYTES } from "../src/core/util/read-operation-context.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../src/core/util/timer-port.ts";
 import { agentLoop, createAgentLoopContinuationState, runAgentLoopContinue } from "../src/kernel/agent-loop.ts";
 import type { AgentContext, AgentRunawayStopInfo, StreamFn } from "../src/kernel/loop-config.ts";

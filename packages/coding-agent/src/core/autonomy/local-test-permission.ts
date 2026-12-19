@@ -1,4 +1,12 @@
 /** A local execution request lives only on the current task, on the branch that delivered the owner's typed words. */
+
+import {
+	isOwnerSpokenInputId,
+	type OwnerInputDelivery,
+	type OwnerInputId,
+	type OwnerInputLedger,
+} from "../../kernel/owner-input-ledger.ts";
+import { isPathWithinScope, realPathIdentity } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sessionEntryDescendsFrom } from "../../kernel/session/session-tree.ts";
 import { isOwnerTurnOrigin, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
@@ -7,15 +15,8 @@ import type { GoalState } from "../goals/goal-state.ts";
 import { isGoalExecutionActive } from "../goals/goal-status.ts";
 import type { OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import {
-	isOwnerSpokenInputId,
-	type OwnerInputDelivery,
-	type OwnerInputId,
-	type OwnerInputLedger,
-} from "../owner-input-ledger.ts";
 import { captureActiveSessionBranch, isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import { type LiveRunOrigin, turnOriginOf } from "../turn-origin.ts";
-import { isPathWithinScope, realPathIdentity } from "./path-scope.ts";
 
 export type LocalTestScope = "windows" | "local" | { readonly runner: string; readonly target?: string };
 type Instruction = LocalTestScope | "revoke";

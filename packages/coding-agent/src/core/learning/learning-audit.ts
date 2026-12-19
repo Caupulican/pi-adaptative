@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { LearningDecision } from "../../kernel/autonomy-contracts.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import type { LearningDecision } from "../autonomy/contracts.ts";
 import {
 	isOwnerPreferenceAttestation,
 	type OwnerPreferenceAttestation,
 } from "../memory/owner-preference-attestations.ts";
-import { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
+import { classifyCustomEntryPersisted } from "../storage/session-entry-persistence.ts";
 import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../storage/session-snapshot.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {

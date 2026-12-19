@@ -7,6 +7,8 @@
  * The branch and disposal guards are checked before each durable write. The coordinator supplies the lanes, workers and
  * roster through its host port.
  */
+
+import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
@@ -35,7 +37,6 @@ import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orc
 import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import { captureActiveSessionBranch } from "../storage/session-snapshot.ts";
 import type { GroupPeerSend } from "./bot-message-contract.ts";
 import {

@@ -13,8 +13,8 @@ import {
 	Text,
 	type TUI,
 } from "@caupulican/pi-tui";
-import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import type { KeybindingsManager } from "../../../core/util/keybindings.ts";
 import { keyHint } from "../../../presentation/keybinding-hints.ts";
 import { getEditorTheme, theme } from "../../../presentation/theme-model.ts";
 import { openExternalEditor, resolveEditorCommand } from "../external-editor.ts";

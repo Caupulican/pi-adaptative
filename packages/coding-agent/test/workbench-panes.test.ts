@@ -6,11 +6,11 @@ import { createBackgroundToolTerminalMessage } from "../src/core/background-tool
 import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import type { PersistentBotView, PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { PEER_REVIEW_EVIDENCE_SOURCE, PEER_REVIEW_SOURCE } from "../src/core/expert-routing/peer-review-contract.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { resolveWorkbenchSettings } from "../src/core/settings/session-runtime-settings.ts";
 import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
 import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import {
 	type AgentMessage,
 	type AgentTool,

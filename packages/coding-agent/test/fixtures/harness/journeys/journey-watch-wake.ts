@@ -2,7 +2,7 @@ import "../builtin-install.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { SESSION_LEDGER_SUFFIX } from "../../../../src/core/session-ledger.ts";
+import { SESSION_LEDGER_SUFFIX } from "../../../../src/core/storage/session-ledger.ts";
 import { parseSessionWatchRecord, type SessionWatchRecord } from "../../../../src/core/watches/session-watch-ledger.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../../../../src/kernel/provider-prompt-contracts.ts";
 import { createBarrier, type ScriptedRequest, type ScriptStep, text } from "../scripted-provider.ts";

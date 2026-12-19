@@ -8,8 +8,8 @@ import { aggregateDailyUsageAsync } from "../../../../src/core/cost/daily-usage.
 import { BOT_SESSION_USAGE_LABEL } from "../../../../src/core/cost/usage-records.ts";
 import { rollingDayWindow } from "../../../../src/core/proactivity/proactivity-controller.ts";
 import { usageScope } from "../../../../src/core/session-analytics.ts";
-import { spawnedUsageReportIdPrefix } from "../../../../src/core/spawned-usage.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
+import { spawnedUsageReportIdPrefix } from "../../../../src/kernel/spawned-usage.ts";
 import { HARNESS_PROVIDER, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {

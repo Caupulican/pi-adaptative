@@ -1,5 +1,5 @@
+import { CHAT_CUSTOM_MESSAGE_TYPE, CHAT_EXTENSION_NAME } from "../../kernel/chat-constants.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "../extensions/types.ts";
-import { CHAT_CUSTOM_MESSAGE_TYPE, CHAT_EXTENSION_NAME } from "./constants.ts";
 import { createFilesystemIdentity, resolveIdentity } from "./identity.ts";
 import { getChatPlatformInfo } from "./platform.ts";
 import {

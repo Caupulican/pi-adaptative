@@ -12,7 +12,11 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@caupulican/pi-ai";
 import { assistantAnswerTextParts } from "../../kernel/assistant-answer.ts";
+import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
+import { settledAnswer } from "../../kernel/decision/noul.ts";
+import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
 import {
 	isPassingTestVerification,
@@ -20,18 +24,14 @@ import {
 	retainedVerificationDetails,
 	type VerificationRecord,
 } from "../../kernel/verification-obligations.ts";
-import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import { backgroundToolInvocationObservations } from "../background-tool-task-controller.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, codeModeMayHaveChanged, readCodeModeChangedPaths } from "../codemode/receipt.ts";
-import { settledAnswer } from "../decision/noul.ts";
-import { choiceAct } from "../decision/thresholds.ts";
 import {
 	commandReceiptFor,
 	isWorkerStaticCheck,
 	workerCommandOutcome,
 	workerCommandReceiptId,
 } from "../delegation/worker-receipts.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
 import { SHELL_TOOLS } from "../models/initiative-proof.ts";
 import type { ClaimReceipts, DeliveryReceipt } from "../orchestration/claim-receipts.ts";
 import { isRecordObject } from "../util/value-guards.ts";

@@ -1,10 +1,4 @@
 import { isAbsolute, relative } from "node:path";
-import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../kernel/index.ts";
-import { buildVerifierRolePrompt, buildWorkerRolePrompt } from "../../kernel/provider-prompt-contracts.ts";
-import { type InfraDegradationSnapshot, RunInfraDegradationTracker } from "../../kernel/reliability/index.ts";
-import { withRunInfraDegradationTracker } from "../../kernel/reliability/node.ts";
-import type { WorkerControlBody } from "../../kernel/worker-control-stamp.ts";
-import { BoundedCompletionFailureError, runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import type {
 	EvidenceBundle,
 	EvidenceRef,
@@ -13,7 +7,13 @@ import type {
 	WorkerCommandReceipt,
 	WorkerHostVerdict,
 	WorkerRequest,
-} from "../autonomy/contracts.ts";
+} from "../../kernel/autonomy-contracts.ts";
+import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../kernel/index.ts";
+import { buildVerifierRolePrompt, buildWorkerRolePrompt } from "../../kernel/provider-prompt-contracts.ts";
+import { type InfraDegradationSnapshot, RunInfraDegradationTracker } from "../../kernel/reliability/index.ts";
+import { withRunInfraDegradationTracker } from "../../kernel/reliability/node.ts";
+import type { WorkerControlBody } from "../../kernel/worker-control-stamp.ts";
+import { BoundedCompletionFailureError, runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import {
 	type EvidenceFindingDraft,
 	normalizeEvidenceFinding,

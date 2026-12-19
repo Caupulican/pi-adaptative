@@ -13,6 +13,12 @@
 
 import type { Api, AssistantMessage, Message, Model, Usage } from "@caupulican/pi-ai";
 import type {
+	CapabilityEnvelope,
+	WorkerClaim,
+	WorkerCommandReceipt,
+	WorkerRequest,
+} from "../../kernel/autonomy-contracts.ts";
+import type {
 	AgentContextPlan,
 	AgentContextWire,
 	AgentMessage,
@@ -22,13 +28,13 @@ import type {
 import type { SessionManager } from "../../kernel/node.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type {
 	AgentSessionEvent,
 	IsolatedCompletionOptions,
 	IsolatedCompletionResult,
 } from "../agent-session-contracts.ts";
-import type { CapabilityEnvelope, WorkerClaim, WorkerCommandReceipt, WorkerRequest } from "../autonomy/contracts.ts";
 import type { EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { SharedLaneToolOptions } from "../autonomy/lane-tool-surface.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
@@ -82,7 +88,6 @@ import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-s
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
 import type { SystemOneSessionSource } from "../system-one/session-source.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import type { ReadOnlySkillBroker } from "../tools/skill.ts";
 import type { SkillAuditToolOptions } from "../tools/skill-audit.ts";
 import type { TimerSource } from "../util/timer-port.ts";

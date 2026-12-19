@@ -8,6 +8,7 @@ import { harnessLog } from "../kernel/harness-log.ts";
 import { type BeforeToolCallResult, MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../kernel/index.ts";
 import type { SessionEntry } from "../kernel/node.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { isNestedCallPurpose, type NestedCallPurpose } from "../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { sha256Json } from "../kernel/utils/sha256.ts";
 import {
 	classifyAllEdgeOperations,
@@ -48,7 +49,6 @@ import { type HarnessNotice, wordedNotice } from "./harness-notice.ts";
 import { englishText } from "./language/interface-text.ts";
 import { boundedRedactedDiagnosticText, MAX_RETAINED_DIAGNOSTIC_CHARS } from "./security/secret-text.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
-import { isNestedCallPurpose, type NestedCallPurpose } from "./tools/nested-tool-call.ts";
 import {
 	entryTurnOrigin,
 	isRemoteOwnerOrigin,

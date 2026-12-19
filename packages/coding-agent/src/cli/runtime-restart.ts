@@ -1,10 +1,10 @@
 import type { AgentSession } from "../core/agent-session.ts";
 import type { AgentSessionRuntime, AgentSessionRuntimeResource } from "../core/agent-session-runtime.ts";
+import type { RuntimeRestartRequest } from "../core/orchestration/runtime-update-controller.ts";
 import { exitProcess, thrownDetail } from "../core/process-end-recorder.ts";
-import { assertReloadQuiescent } from "../core/reload-blockers.ts";
-import type { RuntimeRestartRequest } from "../core/runtime-update-controller.ts";
 import { isWorkerSession } from "../core/session-role.ts";
-import { describeCause, neutralizeControls } from "../core/terminal-warnings.ts";
+import { assertReloadQuiescent } from "../core/util/reload-blockers.ts";
+import { describeCause, neutralizeControls } from "../kernel/terminal-warnings.ts";
 import type { Args } from "./args.ts";
 import { getRuntimeChildChannel } from "./runtime-channel.ts";
 

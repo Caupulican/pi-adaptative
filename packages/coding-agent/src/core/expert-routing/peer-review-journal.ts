@@ -1,5 +1,6 @@
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { canonicalPathScopeIdentity } from "../../kernel/path-scope.ts";
 import {
 	appendCommittedCustomEntry,
 	SessionAppendCommittedError,
@@ -7,7 +8,6 @@ import {
 import type { CustomEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { type PeerReport, peerFindingsSchema } from "./peer-review-contract.ts";

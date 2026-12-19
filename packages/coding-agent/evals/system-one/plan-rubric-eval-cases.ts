@@ -8,7 +8,7 @@
  * `eval:plan-graph` run calls it.
  */
 
-import type { WorkerReportChange } from "../../src/core/autonomy/contracts.ts";
+import type { WorkerReportChange } from "../../src/kernel/autonomy-contracts.ts";
 import type { ResultPacket } from "../../src/core/plan/plan-evidence.ts";
 import type { RubricReading } from "../../src/core/plan/plan-vote-decision.ts";
 import type { OperationEffectEngine } from "../../src/core/system-one/operation-classifier.ts";

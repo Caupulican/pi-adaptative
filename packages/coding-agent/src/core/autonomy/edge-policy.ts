@@ -2,34 +2,26 @@ import { homedir } from "node:os";
 import nodePath from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+import {
+	argvExecutions,
+	type ShellExecutions,
+	shellExecutions,
+} from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import type { ShellCommandDialect } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../../kernel/tool-failure-memory.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { argvExecutions, type ShellExecutions, shellExecutions } from "../model-router/read-only-shell-policy.ts";
 import { matchToolkitScript, type ToolkitScript } from "../toolkit/script-registry.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import { expandPath } from "../util/path-utils.ts";
 import { DELEGATION_ACTIONS, OWN_WAIT_ACTIONS, THIRD_PARTY_READ_ONLY_ACTIONS } from "./harness-action-tables.ts";
 
 /**
- * The edge: the operations that can need the operator, and whether they still do.
- *
- * Git runs. Publishing, installing, committing, and editing settings run. The operator is asked
- * only before extreme destruction: deleting the repository, a directory that contains it, or its
- * `.git` directory, deleting the home directory or a filesystem root, or formatting a disk. A
- * granted class never asks. An ungranted extreme operation asks once, or is blocked when no one
- * is at the keyboard.
- *
- * One class is conditional rather than literal. Several sessions share one worktree, so a command
- * that discards the whole tree can delete uncommitted work belonging to another session with no
- * reflog to recover it. Those commands are ordinary work when everything dirty is this session's
- * own; they reach the edge only while the tree also holds changes this session never wrote. The
- * session layer resolves that, because the classifier itself never touches the filesystem.
- *
- * Classification is deliberately narrow and literal: a real risk names itself; anything unknown
- * is ordinary work and runs.
+ * The edge: operations that can need the operator (extreme destruction of repo/root/home/disk, or
+ * whole-tree discards when uncommitted changes belong to another session). A granted class never asks;
+ * an ungranted extreme operation asks once or is blocked non-interactively. Classification is narrow
+ * and literal — the session layer resolves dirty-tree ownership without filesystem I/O here.
  */
 export const EDGE_CLASSES = [
 	"git.publish",

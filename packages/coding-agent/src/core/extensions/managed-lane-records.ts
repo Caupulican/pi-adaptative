@@ -1,9 +1,9 @@
 import type { Usage } from "@caupulican/pi-ai";
+import type { LeaderAction } from "../../kernel/leader-action.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { UsageReceipt } from "../cost/usage-receipt.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { ManagedLanePlacement } from "../orchestration/contracts.ts";
-import type { LeaderAction } from "../orchestration/leader-action.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 
 /** A report needs new host preparation after replacement settles; its producer must retain the report. */

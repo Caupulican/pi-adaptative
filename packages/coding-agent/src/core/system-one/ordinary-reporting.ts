@@ -1,8 +1,8 @@
 /** Checks a recorded reply against the current owner's confirmed reporting requirements. */
 
 import { escapeRegExp } from "@caupulican/pi-ai";
+import { parseSingleModelOutputJsonObject } from "../../kernel/model-output-json.ts";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
-import { parseSingleModelOutputJsonObject } from "../model-output-json.ts";
 import {
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	type OrdinaryReportingRequirements,

@@ -14,6 +14,7 @@
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
+import { IndependentObserverSet, notifyActivity } from "../kernel/observer-dispatch.ts";
 import type { PersistedParentInput } from "../kernel/session/parent-input-ledger.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type {
@@ -140,7 +141,6 @@ import type { GoalState } from "./goals/goal-state.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
 import { resolveCliModel } from "./model-resolver.ts";
 import type { StoredFitnessReport } from "./models/fitness-store.ts";
-import { IndependentObserverSet, notifyActivity } from "./observer-dispatch.ts";
 import { subscribeWorkerRouteStarts } from "./operator-projection/worker-route-starts.ts";
 import { workerIdForAttempt } from "./orchestration/attempt-agent-identity.ts";
 import type { OrchestrationEvent, WorkerResultContract } from "./orchestration/contracts.ts";

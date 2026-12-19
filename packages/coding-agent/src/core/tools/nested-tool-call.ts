@@ -3,11 +3,29 @@ import { validateToolArguments } from "@caupulican/pi-ai/validation";
 import {
 	type AgentTool,
 	type AgentToolResult,
-	type ExecutionContext,
-	type ExecutionPathAuthority,
 	readAgentToolExecutionError,
 	readAgentToolPolicyDeniedError,
 } from "../../kernel/index.ts";
+import type {
+	NestedCallOutcome as BaseNestedCallOutcome,
+	NestedOutputEvidence as BaseNestedOutputEvidence,
+	StartedNestedCall as BaseStartedNestedCall,
+	NestedCallAdmission,
+	NestedCallHost,
+	NestedCallRefusal,
+} from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+
+export {
+	isNestedCallPurpose,
+	type NestedCall,
+	type NestedCallAdmission,
+	type NestedCallAdmitter,
+	type NestedCallHost,
+	type NestedCallPurpose,
+	type NestedCallRefusal,
+	type NestedCallStatus,
+} from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
@@ -17,7 +35,6 @@ import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../con
 import { executedCheck } from "../models/initiative-proof.ts";
 import { isUnchangedToolText } from "../security/untrusted-boundary.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
-import type { ReadToolDetails } from "./schemas/read.ts";
 import {
 	readOutputContinuation,
 	type ToolOutputFidelity,
@@ -32,142 +49,12 @@ import {
  * settles as a refusal; it is never run unadmitted.
  */
 
-/**
- * What a sub-call is made for, named to the operator when the call is held: the check a watch would make, by the watch
- * (its routine id) and the call that arms it.
- */
-export interface NestedCallPurpose {
-	readonly kind: "watch_check";
-	readonly watchId: string;
-	readonly parentToolName: string;
-}
+type NestedOutputEvidence = BaseNestedOutputEvidence<ToolOutputFidelity>;
 
-/** An identifier a purpose names (a routine id, a tool name): letters, digits, `_`, `.` and `-`, as both are made. */
-const PURPOSE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-
-/** A stored purpose a reader may name to the owner: a malformed one is not read. */
-export function isNestedCallPurpose(value: unknown): value is NestedCallPurpose {
-	if (typeof value !== "object" || value === null) return false;
-	const watchId: unknown = Reflect.get(value, "watchId");
-	const parentToolName: unknown = Reflect.get(value, "parentToolName");
-	return (
-		Reflect.get(value, "kind") === "watch_check" &&
-		typeof watchId === "string" &&
-		PURPOSE_IDENTIFIER.test(watchId) &&
-		typeof parentToolName === "string" &&
-		PURPOSE_IDENTIFIER.test(parentToolName)
-	);
-}
-
-/** One sub-call a carrying tool asks its surface to admit. */
-export interface NestedCall {
-	/** Unique within the parent call (`<parent id>#<n>`). */
-	readonly id: string;
-	readonly toolName: string;
-	/** Arguments already validated against the tool's own schema. */
-	readonly args: Record<string, unknown>;
-	/** The sub-call's own binding, as its tool acquired it. */
-	readonly executionContext?: ExecutionContext;
-	readonly pathAuthority?: ExecutionPathAuthority;
-	/** What the parent makes this call for, when the operator would not tell it from the call alone. */
-	readonly purpose?: NestedCallPurpose;
-}
-
-/** An admitted sub-call: start it right before its body, finish it with the body's result. */
-export interface NestedCallAdmission {
-	readonly kind: "admitted";
-	/** Runs the hooks the surface registered for the start of the body. A policy refusal throws. */
-	start(): void;
-	/**
-	 * Closes the call after its body returned or threw: the surface's result hooks and terminal records run, then its
-	 * cleanups. Returns the policy-finalized content, details and error flag.
-	 */
-	finish(
-		result: AgentToolResult<unknown>,
-		isError: boolean,
-		signal?: AbortSignal,
-	): Promise<{ content: AgentToolResult<unknown>["content"]; details?: unknown; isError: boolean }>;
-	/** Drops an admitted call whose body never started. */
-	abandon(): void;
-	/**
-	 * Closes an admitted call its parent uses in place of running it (a watch arms the check it admitted): what the
-	 * admission spent stays spent, as at a start (an owner approval it claimed is recorded as used), then its cleanups run.
-	 * A policy refusal throws.
-	 */
-	consume(): void;
-}
-
-export interface NestedCallRefusal {
-	readonly kind: "refused";
-	/** What stopped the call, as a standalone call's refusal reads it (bounded where its gate bounds it). */
-	readonly reason: string;
-	/** The gate's next action, apart from the reason (a held call's draft and how it is released). */
-	readonly correction?: string;
-}
-
-/**
- * The surface's admission of one sub-call of an admitted parent call, through the same checks a standalone call of
- * `call.toolName` faces. A surface with no admission to give refuses; it never admits by default.
- */
-export type NestedCallAdmitter = (
-	parentToolCallId: string,
-	call: NestedCall,
-	signal?: AbortSignal,
-) => Promise<NestedCallAdmission | NestedCallRefusal>;
-
-export interface NestedCallHost {
-	/**
-	 * The executor this surface registers under `name` (credential guard, scope envelopes, verification and
-	 * directory binding included), or undefined when the surface withholds that tool.
-	 */
-	resolveTool(name: string): AgentTool | undefined;
-	admit: NestedCallAdmitter;
-}
-
-export type NestedCallStatus = "ok" | "error" | "refused";
-
-interface NestedOutputEvidence {
-	/** Host result before the reporting hook; not projected to the script. */
-	verifiedCheck?: boolean;
-	producer?: ToolOutputFidelity;
-	data?: Record<string, unknown>;
-	readContinuation?: string;
-	readSourceLines?: ReadToolDetails["sourceLines"];
-	completeReadRangeFooter?: ReadToolDetails["completeRangeFooter"];
-}
-
-export interface NestedCallOutcome extends NestedOutputEvidence {
-	status: NestedCallStatus;
-	/** Physical body outcome before result hooks adjust the model-visible status. */
-	bodySucceeded?: boolean;
-	/** Set when cancellation hit the call or its admission/hooks via the supplied AbortSignal. */
-	abortedReason?: string;
-	/** Bounded, policy-finalized image blocks returned by the nested tool call. */
-	images?: readonly ImageContent[];
-	/** The tool's text; a refusal or a thrown failure reads `refused: <reason>` / `error: <message>`. */
-	text: string;
-	/** The bare reason of a refusal or a thrown failure. */
-	reason?: string;
-	/** True when an inner tool requested immediate turn termination (e.g. `self_compact` handoff). */
-	readonly terminate?: boolean;
-	/** Handoff disposition requested by an inner tool alongside `terminate`. */
-	readonly handoff?: "resume_after_idle";
-}
+export type NestedCallOutcome = BaseNestedCallOutcome<ToolOutputFidelity>;
 
 /** A sub-call that is admitted and waiting to run, or one already settled. */
-export type StartedNestedCall =
-	| {
-			readonly args: Readonly<Record<string, unknown>>;
-			readonly cwd?: string;
-			readonly isMutation: boolean;
-			readonly isReadOnly: boolean;
-			readonly parallelDispatch?: boolean;
-			readonly mutationTarget?: string;
-			run: () => Promise<NestedCallOutcome>;
-			/** Release the pre-acquired admission and binding if `run()` will never execute. */
-			abandon: () => void;
-	  }
-	| { settled: NestedCallOutcome };
+export type StartedNestedCall = BaseStartedNestedCall<ToolOutputFidelity>;
 
 export function refusedNestedOutcome(diagnostic: string, correction?: string): NestedCallOutcome {
 	const reason = correction ? `${diagnostic} ${correction}` : diagnostic;

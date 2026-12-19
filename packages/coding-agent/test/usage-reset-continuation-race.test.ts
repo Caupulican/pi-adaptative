@@ -12,9 +12,9 @@ import {
 } from "../src/core/foreground-recovery-controller.ts";
 import type { IcmTurnHandle } from "../src/core/memory/continuous-chat-turn-coordinator.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
-import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
+import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";

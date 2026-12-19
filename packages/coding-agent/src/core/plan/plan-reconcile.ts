@@ -32,7 +32,7 @@
  */
 
 import { sha256Prefix } from "../../kernel/utils/sha256.ts";
-import { isOutcomeFromNewerBuild, type Outcome, type StoredOutcome } from "../delegation/worker-outcome-contract.ts";
+import { isOutcomeFromNewerBuild, type Outcome, type StoredOutcome } from "../../kernel/worker-outcome-contract.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import {
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,

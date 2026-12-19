@@ -15,7 +15,7 @@ import {
 	readSessionLeaseHolders,
 	SessionHostedError,
 } from "../../../../src/core/orchestration/session-bundle-lifecycle.ts";
-import { hostedSessionRefusal } from "../../../../src/core/session-switch-failures.ts";
+import { hostedSessionRefusal } from "../../../../src/core/orchestration/session-switch-failures.ts";
 import { configFile, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { orchestrationSessionDeletionFile } from "../../../../src/kernel/session/session-bundle-paths.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";

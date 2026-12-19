@@ -6,8 +6,8 @@ import { accountingFragmentPath } from "./cost/accounting-fragments.ts";
 import { sessionJournalPaths } from "./cost/semantic-usage-journal.ts";
 import { canDeleteReservedWorkerBundle } from "./delegation/worker-bundle-deletion.ts";
 import { reserveSessionBundleDeletion, settleSessionBundleDeletion } from "./orchestration/session-bundle-lifecycle.ts";
-import { SESSION_LEDGER_SUFFIX, sessionLedgerPath } from "./session-ledger.ts";
 import { type OrchestrationHome, orchestrationSessionDir } from "./storage/agent-paths.ts";
+import { SESSION_LEDGER_SUFFIX, sessionLedgerPath } from "./storage/session-ledger.ts";
 import { atomicFileFamily, ignoreMissing, isMissingFileError } from "./util/atomic-file.ts";
 
 export type SessionArtifactDeletionMethod = "trash" | "unlink" | "preserved";

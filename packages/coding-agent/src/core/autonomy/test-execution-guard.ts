@@ -7,11 +7,11 @@
 import { readFileSync, statSync } from "node:fs";
 import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
-import { argvExecutions, isWindowsPowerShellInvocation } from "../model-router/read-only-shell-policy.ts";
+import { physicalPathSync, usesWindowsPath } from "../../kernel/path-scope.ts";
+import { argvExecutions, isWindowsPowerShellInvocation } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { normalizeOwnerRule, type OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { commandBasename, extractToolShellArgvs } from "./edge-policy.ts";
 import type { LocalTestPermission, LocalTestScope, WorkerTestCaller } from "./local-test-permission.ts";
-import { physicalPathSync, usesWindowsPath } from "./path-scope.ts";
 
 export interface TestCommandClassification {
 	readonly matched: true;

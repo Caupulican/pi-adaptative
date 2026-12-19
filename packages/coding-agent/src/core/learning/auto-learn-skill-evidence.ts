@@ -1,13 +1,13 @@
 /** Preparation and exact private evidence requirements for automatic skill body revisions. */
 import { accessSync, constants, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
+import { isValidThinkingLevel } from "../../kernel/thinking-level.ts";
 import { boundedRedactedDiagnosticText, cleanRedactBound } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult, SkillInspectSuccess } from "../skill-repair.ts";
 import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
-import { isValidThinkingLevel } from "../thinking-level.ts";
 import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnHandoffRecord, AutoLearnProposalSet } from "./auto-learn-proposals.ts";

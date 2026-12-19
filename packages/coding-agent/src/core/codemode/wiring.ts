@@ -1,4 +1,6 @@
 /** Composes Code Mode tool surfaces, nested admission, and the operator-facing discovery contract. */
+
+import type { NestedCallAdmitter } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { PEER_PLAN_GUIDANCE } from "../delegation/review-loop.ts";
 import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
@@ -7,7 +9,6 @@ import {
 	createCodeModeExecuteToolDefinition,
 	createCodeModeSearchToolDefinition,
 } from "../tools/codemode.ts";
-import type { NestedCallAdmitter } from "../tools/nested-tool-call.ts";
 import {
 	buildCodeModePromptIndex,
 	CODEMODE_EXCLUDED_META_TOOLS,

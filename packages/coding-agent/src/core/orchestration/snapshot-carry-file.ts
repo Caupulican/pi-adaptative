@@ -17,8 +17,8 @@
 
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { JsonObject } from "../autonomy/contracts.ts";
 import { atomicTemporaryTarget, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import type { FaultableFs } from "../util/faultable-fs.ts";

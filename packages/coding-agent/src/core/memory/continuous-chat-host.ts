@@ -6,6 +6,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../../kernel/background-tool-handoff-text.ts";
 import {
 	type ParentInputConsumptionSource,
 	parentInputOriginalDetails,
@@ -13,10 +14,9 @@ import {
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionEntriesPersistedEvent } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../background-tool-handoff-text.ts";
 import { backgroundToolInvocationObservations } from "../background-tool-task-controller.ts";
-import { liveWorkerHandoffOf } from "../delegation/worker-handoff-provenance.ts";
 import type { TimerPort } from "../util/timer-port.ts";
+import { liveWorkerHandoffOf } from "../util/worker-handoff-provenance.ts";
 import type { ContinuousChatCompactionAdapterPort } from "./continuous-chat-compaction-adapter.ts";
 import { ContinuousChatIngestor, type LiveWorkerReportArrival } from "./continuous-chat-ingest.ts";
 import {

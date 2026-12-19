@@ -3,7 +3,7 @@ import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { ExtensionFactory } from "../../../../src/core/extensions/types.ts";
 import { DecisionLedgerStore } from "../../../../src/core/operator-projection/decision-ledger-store.ts";
-import { ownTurnInputRecordPath } from "../../../../src/core/queued-input-record.ts";
+import { ownTurnInputRecordPath } from "../../../../src/core/orchestration/queued-input-record.ts";
 import { decisionLedgerFile } from "../../../../src/core/storage/agent-paths.ts";
 import {
 	OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,
@@ -99,7 +99,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const qmStreaming = createBarrier();
 	const qmCreated = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 	});
 	const qmSession = qmCreated.session;
 	const qmFile = qmCreated.sessionManager.getSessionFile();
@@ -135,7 +135,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 
 	const qmIdleCreated = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 	});
 	const qmIdleFile = qmIdleCreated.sessionManager.getSessionFile();
 	if (qmIdleFile === undefined) throw new Error("the idle-quit control owner has no file");
@@ -169,7 +169,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const tmHold = createBarrier();
 	const tmCreated = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf" },
 	});
 	const tmSession = tmCreated.session;
 	const tmFile = tmCreated.sessionManager.getSessionFile();
@@ -401,7 +400,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const meReached = createBarrier();
 	const meHeld = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf" },
 		extensionFactories: [holdAssistantMessageEnd(meHold, meReached)],
 	});
 	const meHeldSession = meHeld.session;
@@ -454,7 +452,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const meLiveReached = createBarrier();
 	const meLive = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf" },
 		extensionFactories: [holdAssistantMessageEnd(meLiveHold, meLiveReached)],
 	});
 	const meLiveSession = meLive.session;
@@ -672,7 +669,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const qhReached = createBarrier();
 	const qhCreated = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf" },
 	});
 	const qhSession = qhCreated.session;
 	const qhFile = qhCreated.sessionManager.getSessionFile();
@@ -731,7 +727,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const qlReached = createBarrier();
 	const qlCreated = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf" },
 	});
 	const qlSession = qlCreated.session;
 	const qlFile = qlCreated.sessionManager.getSessionFile();
@@ -795,7 +790,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const qhRecords = queuedRecordCount(qhFile);
 	const qhNext = await world.createRootSession("root", {
 		sessionManager: world.openSessionManager(qhFile),
-		settings: { memorySystem: "okf" },
 	});
 	expect(
 		{
@@ -927,7 +921,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	expect(await world.disposeSessionInBody(qhNext.session), "the restoring owner disposes cleanly").toBeUndefined();
 	const qlNext = await world.createRootSession("root", {
 		sessionManager: world.openSessionManager(qlFile),
-		settings: { memorySystem: "okf" },
 	});
 	expect(
 		{
@@ -950,7 +943,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const reopenQl = (extensionFactories?: readonly ExtensionFactory[]) =>
 		world.createRootSession("root", {
 			sessionManager: world.openSessionManager(qlFile),
-			settings: { memorySystem: "okf" },
 			...(extensionFactories ? { extensionFactories } : {}),
 		});
 	const restoredView = (session: AgentSession) => ({
@@ -1128,7 +1120,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		cut: { manifest: () => presentFiles([qlFile, ownTurnPath]), capture: crashCapture },
 		rewindSqlite: false,
 		retainedClaims: [],
-		reopen: { settings: { memorySystem: "okf" } },
 		check: {
 			...crashCutChecks("the crash owner disposes cleanly"),
 			disposed: (result) => {
@@ -1187,7 +1178,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		const promoted = await world.createRootSession("root", {
 			sessionManager: world.createSessionManager(promotedDir),
 			agentDir: promotedDir,
-			settings: { memorySystem: "okf" },
 			extensionFactories: [
 				(pi) => {
 					pi.on("input", async (event) => {
@@ -1336,7 +1326,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			cut: { manifest: () => presentFiles([promotedFile, promotedOwnTurn]), capture: promotedCapture },
 			rewindSqlite: false,
 			retainedClaims: [],
-			reopen: { agentDir: promotedDir, settings: { memorySystem: "okf" } },
+			reopen: { agentDir: promotedDir },
 			check: crashCutChecks("the promoted directives' owner disposes cleanly"),
 		});
 		promotedStart.hold.release();
@@ -1536,7 +1526,7 @@ async function verifyRuntimeUpdateStopHoldsQueuedInput(world: HarnessWorld): Pro
 				agentDir,
 				sessionManager,
 				systemOneEnabled: false,
-				settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+				settings: { autoLearn: { enabled: false } },
 			})
 		).session;
 		world.systemOne.enterPhase(label, {});

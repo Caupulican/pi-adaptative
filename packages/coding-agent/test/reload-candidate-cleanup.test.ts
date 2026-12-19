@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { createEventBus } from "../src/core/event-bus.ts";
-import { getPendingReloadBlockers, getReloadCoordinationDir } from "../src/core/reload-blockers.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { getPendingReloadBlockers, getReloadCoordinationDir } from "../src/core/util/reload-blockers.ts";
+import { createEventBus } from "../src/kernel/event-bus.ts";
 
 it("disposes an unpublished reload candidate while the last good extension remains live", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-reload-generation-"));

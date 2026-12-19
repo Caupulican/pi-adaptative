@@ -8,12 +8,12 @@
  * original gate kept on every call. No worker prose becomes a trusted instruction here.
  */
 
+import type { WorkerCommandReceipt, WorkerHostVerdict } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BeforeToolCallResult, FollowUpState } from "../../kernel/loop-config.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
-import type { WorkerCommandReceipt, WorkerHostVerdict } from "../autonomy/contracts.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME } from "../codemode/receipt.ts";
 import { type InitiativeDecision, type InitiativeOpportunity, initiativeBrief } from "../models/initiative.ts";
 import { matchesIntroducedText } from "../models/initiative-proof.ts";

@@ -11,9 +11,9 @@
  */
 import type { ChildProcess } from "node:child_process";
 import { type KillTreeOutcome, killTree } from "../../kernel/reliability/process-tree.ts";
+import { readOnlyShellViolation } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { spawnProcess } from "../../utils/child-process.ts";
 import { getShellConfig } from "../../utils/shell.ts";
-import { readOnlyShellViolation } from "../model-router/read-only-shell-policy.ts";
 import type { Requirement, RequirementCheck } from "./goal-state.ts";
 
 export const REQUIREMENT_CHECK_TIMEOUT_MS = 30_000;

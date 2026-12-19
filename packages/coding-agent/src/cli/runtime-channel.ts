@@ -1,7 +1,6 @@
 import { isAbsolute } from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import { RUNTIME_SUPERVISOR_ENV } from "../core/harness-environment.ts";
 import {
 	bindSupervisedSelfLaunchTarget,
 	normalizeSelfLaunchTarget,
@@ -11,6 +10,7 @@ import type {
 	RuntimeSupervisorMessage,
 	RuntimeSupervisorReply,
 } from "../core/runtime-supervisor.ts";
+import { RUNTIME_SUPERVISOR_ENV } from "../kernel/harness-environment.ts";
 
 const identity = Type.String({ minLength: 1, maxLength: 256 });
 const restart = Type.Object({

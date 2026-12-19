@@ -1,5 +1,6 @@
 import type { AssistantMessage, Message } from "@caupulican/pi-ai";
 import type { Agent, AgentEvent, AgentMessage, AgentMessageOrigin, CustomMessage } from "../kernel/index.ts";
+import { truncateWithEllipsis } from "../kernel/provider-tool-text.ts";
 import type { SessionAppendFailure } from "../kernel/session/session-append-order.ts";
 import {
 	receiptMatchesMessageBatch,
@@ -20,7 +21,6 @@ import {
 import type { RoutedCommitScope, RoutedSessionAppendPort } from "./model-router/session-buffer.ts";
 import { type ProviderLimitStore, providerLimitFromFailure } from "./provider-admission/limit-state.ts";
 import { ProviderCompatibilityWarnings } from "./provider-compatibility-warnings.ts";
-import { truncateWithEllipsis } from "./provider-tool-text.ts";
 import { runReleaseSteps } from "./util/resource-release.ts";
 
 /**

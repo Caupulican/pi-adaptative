@@ -74,18 +74,9 @@ export function intersectRiskBudgets(...budgets: readonly RiskBudget[]): RiskBud
 	return result;
 }
 
-/** The billing kind of a model's credential: a subscription (a plan with usage windows) or metered (an API key). */
-export interface ModelBilling {
-	isUsingSubscription(model: Model<Api>): boolean;
-}
+import { isMeteredSpend, type ModelBilling } from "../../kernel/cost-contracts.ts";
 
-/**
- * Whether spend on `model` is metered, read from the billing kind of the model's credential. Spend that is no model's own
- * (`model` undefined: a System One request) is metered.
- */
-export function isMeteredSpend(model: Model<Api> | undefined, billing: ModelBilling): boolean {
-	return model === undefined || !billing.isUsingSubscription(model);
-}
+export { isMeteredSpend, type ModelBilling };
 
 /**
  * The dollar ceiling spend is held to, by the owner's cost rule: metered spend (`isMeteredSpend`) is held to the lower of

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { retainedWorkerTaskSpend } from "../src/core/cost/worker-task-spend.ts";
-import type { Outcome, OutcomeStatus } from "../src/core/delegation/worker-outcome-contract.ts";
 import { EMPTY_ATTEMPT_USAGE, recordedAttemptCostUsd } from "../src/core/orchestration/attempt-usage.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import type { AttemptRuntimeState, TaskRuntimeState } from "../src/core/orchestration/task-runtime-state.ts";
+import type { Outcome, OutcomeStatus } from "../src/kernel/worker-outcome-contract.ts";
 
 const at = "2026-11-17T00:00:00Z";
 

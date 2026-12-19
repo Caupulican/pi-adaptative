@@ -1,6 +1,5 @@
 import { homedir } from "node:os";
 import { basename, relative, resolve } from "node:path";
-import { minimatch } from "minimatch";
 import {
 	redirectTakesTarget,
 	stripShellInvocationPrefixes,
@@ -10,75 +9,13 @@ import { isRelativeContained } from "../../kernel/utils/paths.ts";
 import type { TruncationResult } from "../../kernel/utils/truncate.ts";
 import type { BashToolDetails } from "./schemas/bash.ts";
 
-export const BROAD_SEARCH_OUTPUT_ROUTE = "route-to-file" as const;
+export { BROAD_SEARCH_OUTPUT_ROUTE } from "../../kernel/tool-contracts/bash-schema.ts";
 
 export type SearchScopeAssessment =
 	| { kind: "scoped" }
 	| { kind: "broad"; searchTool: "rg" | "grep" | "find" | "fd"; reason: string };
 
-const RG_LONG_VALUE_FLAGS = new Set([
-	"--after-context",
-	"--before-context",
-	"--color",
-	"--colors",
-	"--context",
-	"--context-separator",
-	"--encoding",
-	"--engine",
-	"--field-context-separator",
-	"--field-match-separator",
-	"--glob",
-	"--iglob",
-	"--ignore-file",
-	"--max-columns",
-	"--max-count",
-	"--max-depth",
-	"--max-filesize",
-	"--path-separator",
-	"--pre",
-	"--pre-glob",
-	"--replace",
-	"--sort",
-	"--sortr",
-	"--threads",
-	"--type",
-	"--type-add",
-	"--type-clear",
-	"--type-not",
-]);
-const RG_SHORT_VALUE_FLAGS = new Set("ABCEMTdfgjmrt".split(""));
-const RG_SCOPE_LONG_FLAGS = new Set(["--glob", "--iglob", "--max-depth", "--type", "--type-not"]);
-const RG_SCOPE_SHORT_FLAGS = new Set(["g", "t", "T"]);
-const RG_META_FLAGS = new Set(["--generate", "--help", "--pcre2-version", "--type-list", "--version", "-h"]);
-
 type TargetScope = "current" | "global" | "narrow";
-
-export type ShellContentSearchTool = "rg" | "grep";
-
-export interface ShellSearchInvocationScope {
-	targets: string[];
-	positiveGlobs: string[];
-	hasScopeFilter: boolean;
-	readsStdin: boolean;
-	metaOnly: boolean;
-	/** The search descends into directories: rg always, grep with -r/-R/`--directories=recurse`. */
-	recursive: boolean;
-	/**
-	 * A descent may read dotenv files (`.env`, `.env.*`): rg only when told to search hidden or ignored files, grep
-	 * whenever it recurses; neither when an exclusion glob covers every dotenv name.
-	 */
-	mayReadDotenv: boolean;
-}
-
-/**
- * Dotenv names an exclusion glob must cover to keep a descent out of dotenv files: one glob must cover every
- * `.env*` variant, so excluding only `.env` and `.env.local` still leaves `.env.production` read.
- */
-const DOTENV_NAMES = [".env", ".env.local", ".env.production"];
-
-function excludesDotenv(globs: readonly string[]): boolean {
-	return globs.some((glob) => DOTENV_NAMES.every((name) => minimatch(name, glob, { dot: true, matchBase: true })));
-}
 
 function targetScope(target: string, cwd: string): TargetScope {
 	const normalized = target.trim().replace(/[\\/]+$/u, "") || target.trim();
@@ -94,9 +31,8 @@ function targetScope(target: string, cwd: string): TargetScope {
 		normalized === "%USERPROFILE%" ||
 		resolve(normalized) === resolve(homedir()) ||
 		(cwdFromTarget !== "" && isRelativeContained(cwdFromTarget))
-	) {
+	)
 		return "global";
-	}
 	if (
 		normalized === "." ||
 		normalized === "*" ||
@@ -115,231 +51,16 @@ function targetScope(target: string, cwd: string): TargetScope {
 function hasSafeTarget(targets: string[], cwd: string, hasScopeFilter: boolean): boolean {
 	if (targets.includes("-")) return true;
 	const scopes = (targets.length > 0 ? targets : ["."]).map((target) => targetScope(target, cwd));
-	if (scopes.includes("global")) return false;
-	return scopes.includes("narrow") || hasScopeFilter;
+	return !scopes.includes("global") && (scopes.includes("narrow") || hasScopeFilter);
 }
 
-interface RgArguments {
-	filesMode: boolean;
-	hasPatternOption: boolean;
-	hasScopeFilter: boolean;
-	metaOnly: boolean;
-	positionals: string[];
-	positiveGlobs: string[];
-	negativeGlobs: string[];
-	/** `--hidden`, `-.`, `-u`, `--unrestricted` or a `--no-ignore*` option: hidden or ignored files are searched too. */
-	searchesHidden: boolean;
-}
+import {
+	parseShellSearchInvocationScope,
+	type ShellContentSearchTool,
+	type ShellSearchInvocationScope,
+} from "../../kernel/boundary-ports.ts";
 
-function addRgGlob(parsed: RgArguments, glob: string | undefined): void {
-	if (!glob) return;
-	if (glob.startsWith("!")) parsed.negativeGlobs.push(glob.slice(1));
-	else parsed.positiveGlobs.push(glob);
-}
-
-function parseRgArguments(args: string[]): RgArguments {
-	const parsed: RgArguments = {
-		filesMode: false,
-		hasPatternOption: false,
-		hasScopeFilter: false,
-		metaOnly: false,
-		positionals: [],
-		positiveGlobs: [],
-		negativeGlobs: [],
-		searchesHidden: false,
-	};
-	let pastDoubleDash = false;
-
-	for (let index = 0; index < args.length; index++) {
-		const arg = args[index];
-		if (pastDoubleDash) {
-			parsed.positionals.push(arg);
-			continue;
-		}
-		if (arg === "--") {
-			pastDoubleDash = true;
-			continue;
-		}
-		if (RG_META_FLAGS.has(arg)) {
-			parsed.metaOnly = true;
-			continue;
-		}
-		if (arg === "--files") {
-			parsed.filesMode = true;
-			continue;
-		}
-		if (arg === "--regexp" || arg === "--file") {
-			parsed.hasPatternOption = true;
-			index++;
-			continue;
-		}
-		if (arg.startsWith("--regexp=") || arg.startsWith("--file=")) {
-			parsed.hasPatternOption = true;
-			continue;
-		}
-		if (arg === "--glob" || arg === "--iglob") {
-			parsed.hasScopeFilter = true;
-			addRgGlob(parsed, args[++index]);
-			continue;
-		}
-		if (arg.startsWith("--glob=") || arg.startsWith("--iglob=")) {
-			parsed.hasScopeFilter = true;
-			addRgGlob(parsed, arg.slice(arg.indexOf("=") + 1));
-			continue;
-		}
-		if (arg.startsWith("--")) {
-			const flag = arg.split("=", 1)[0];
-			if (flag === "--hidden" || flag === "--unrestricted" || flag.startsWith("--no-ignore"))
-				parsed.searchesHidden = true;
-			if (RG_SCOPE_LONG_FLAGS.has(flag)) parsed.hasScopeFilter = true;
-			if (RG_LONG_VALUE_FLAGS.has(flag) && !arg.includes("=")) index++;
-			continue;
-		}
-		if (arg.startsWith("-") && arg.length > 1) {
-			const cluster = arg.slice(1);
-			for (let flagIndex = 0; flagIndex < cluster.length; flagIndex++) {
-				const flag = cluster[flagIndex];
-				if (flag === "e" || flag === "f") parsed.hasPatternOption = true;
-				if (flag === "." || flag === "u") parsed.searchesHidden = true;
-				if (RG_SCOPE_SHORT_FLAGS.has(flag)) parsed.hasScopeFilter = true;
-				if (flag === "g") {
-					addRgGlob(parsed, cluster.slice(flagIndex + 1) || args[++index]);
-					break;
-				}
-				if (flag === "e" || RG_SHORT_VALUE_FLAGS.has(flag)) {
-					if (flagIndex === cluster.length - 1) index++;
-					break;
-				}
-			}
-			continue;
-		}
-		parsed.positionals.push(arg);
-	}
-
-	return parsed;
-}
-
-function rgTargets(parsed: RgArguments): string[] {
-	return parsed.filesMode
-		? parsed.positionals
-		: parsed.hasPatternOption
-			? parsed.positionals
-			: parsed.positionals.slice(1);
-}
-
-interface GrepArguments {
-	recursive: boolean;
-	hasScopeFilter: boolean;
-	targets: string[];
-	positiveGlobs: string[];
-	negativeGlobs: string[];
-}
-
-function parseGrepArguments(args: string[]): GrepArguments {
-	const recursive = args.some(
-		(arg, index) =>
-			/^--(?:dereference-)?recursive$|^--directories=recurse$|^-d=?recurse$/u.test(arg) ||
-			(/^(?:-d|--directories)$/u.test(arg) && args[index + 1] === "recurse") ||
-			/^-[^-]*[rR]/u.test(arg),
-	);
-	let hasPatternOption = false;
-	let hasScopeFilter = false;
-	const positiveGlobs: string[] = [];
-	const negativeGlobs: string[] = [];
-	const positionals: string[] = [];
-	const valueFlags = new Set(["-A", "-B", "-C", "-D", "-d", "-e", "-f", "-m", "--regexp", "--file"]);
-	let pastDoubleDash = false;
-
-	for (let index = 0; index < args.length; index++) {
-		const arg = args[index];
-		if (pastDoubleDash) {
-			positionals.push(arg);
-			continue;
-		}
-		if (arg === "--") {
-			pastDoubleDash = true;
-			continue;
-		}
-		if (arg === "--include") {
-			hasScopeFilter = true;
-			const glob = args[++index];
-			if (glob) positiveGlobs.push(glob);
-			continue;
-		}
-		if (arg.startsWith("--include=")) {
-			hasScopeFilter = true;
-			const glob = arg.slice("--include=".length);
-			if (glob) positiveGlobs.push(glob);
-			continue;
-		}
-		if (["--exclude", "--exclude-dir"].includes(arg)) {
-			hasScopeFilter = true;
-			const glob = args[++index];
-			if (arg === "--exclude" && glob) negativeGlobs.push(glob);
-			continue;
-		}
-		if (arg.startsWith("--exclude=") || arg.startsWith("--exclude-dir=")) {
-			hasScopeFilter = true;
-			if (arg.startsWith("--exclude=")) negativeGlobs.push(arg.slice("--exclude=".length));
-			continue;
-		}
-		if (arg === "-e" || arg === "-f" || arg === "--regexp" || arg === "--file") {
-			hasPatternOption = true;
-			index++;
-			continue;
-		}
-		if (arg.startsWith("--regexp=") || arg.startsWith("--file=")) {
-			hasPatternOption = true;
-			continue;
-		}
-		if (valueFlags.has(arg)) {
-			index++;
-			continue;
-		}
-		if (!arg.startsWith("-")) positionals.push(arg);
-	}
-
-	return {
-		recursive,
-		hasScopeFilter,
-		targets: hasPatternOption ? positionals : positionals.slice(1),
-		positiveGlobs,
-		negativeGlobs,
-	};
-}
-
-/** One owner for filesystem targets, include globs, and stdin across both shell search guards. */
-export function parseShellSearchInvocationScope(
-	searchTool: ShellContentSearchTool,
-	args: string[],
-	readsPipe: boolean,
-): ShellSearchInvocationScope {
-	if (searchTool === "rg") {
-		const parsed = parseRgArguments(args);
-		const targets = rgTargets(parsed);
-		return {
-			targets,
-			positiveGlobs: parsed.positiveGlobs,
-			hasScopeFilter: parsed.hasScopeFilter,
-			readsStdin: readsPipe && targets.length === 0 && !parsed.filesMode,
-			metaOnly: parsed.metaOnly,
-			recursive: true,
-			// `--files` lists names and reads no content.
-			mayReadDotenv: !parsed.filesMode && parsed.searchesHidden && !excludesDotenv(parsed.negativeGlobs),
-		};
-	}
-
-	const parsed = parseGrepArguments(args);
-	return {
-		targets: parsed.targets,
-		positiveGlobs: parsed.positiveGlobs,
-		hasScopeFilter: parsed.hasScopeFilter,
-		readsStdin: readsPipe && parsed.targets.length === 0,
-		metaOnly: false,
-		recursive: parsed.recursive,
-		mayReadDotenv: parsed.recursive && !excludesDotenv(parsed.negativeGlobs),
-	};
-}
+export { parseShellSearchInvocationScope, type ShellContentSearchTool, type ShellSearchInvocationScope };
 
 function assessRg(args: string[], cwd: string, readsPipe: boolean): SearchScopeAssessment {
 	const scope = parseShellSearchInvocationScope("rg", args, readsPipe);
@@ -353,9 +74,8 @@ function assessRg(args: string[], cwd: string, readsPipe: boolean): SearchScopeA
 }
 
 function assessRecursiveGrep(args: string[], cwd: string, readsPipe: boolean): SearchScopeAssessment {
-	const parsed = parseGrepArguments(args);
-	if (!parsed.recursive) return { kind: "scoped" };
 	const scope = parseShellSearchInvocationScope("grep", args, readsPipe);
+	if (!scope.recursive) return { kind: "scoped" };
 	if (scope.readsStdin || hasSafeTarget(scope.targets, cwd, scope.hasScopeFilter)) return { kind: "scoped" };
 	return {
 		kind: "broad",

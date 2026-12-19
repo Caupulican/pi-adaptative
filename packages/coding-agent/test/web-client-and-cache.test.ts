@@ -1,9 +1,9 @@
 import { isIP } from "node:net";
 import { expect, it, vi } from "vitest";
-import { readBoundedResponse } from "../src/core/bounded-response.ts";
 import { MAX_WEB_RESPONSE_BYTES, PI_USER_AGENT, PublicWebClient } from "../src/core/web/public-web-client.ts";
 import type { PublicWebOperations } from "../src/core/web/public-web-http.ts";
 import { WebCache } from "../src/core/web/web-cache.ts";
+import { readBoundedResponse } from "../src/kernel/bounded-response.ts";
 
 const publicAddress = { address: "8.8.8.8", family: 4 };
 const url = "https://public.example/page";

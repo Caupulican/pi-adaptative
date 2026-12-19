@@ -7,7 +7,7 @@
  * compaction (`isPlanLostToOlderBuild`), kept by identity like the newer one, never run.
  */
 
-import { parseTaskBrief } from "../comms/comms-records.ts";
+import { parseTaskBrief } from "../../kernel/comms-records.ts";
 import { FANOUT_GROUP_ID_PATTERN, isFanoutMemberId } from "../delegation/worker-fanout-header.ts";
 import {
 	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,

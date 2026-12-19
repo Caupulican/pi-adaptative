@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import { truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import type { ParentInputMode, PersistedParentInput } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { runOrQueueCustomEntry } from "../../kernel/session-mutation-queue.ts";
 import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
 import type { AgentSessionEvent, IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
 import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
@@ -18,14 +21,11 @@ import {
 } from "../harness-notice.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
-import { truncateWithEllipsis } from "../provider-tool-text.ts";
-import { registerInFlightWork } from "../reload-blockers.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "../research/lane-model-resolver.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
-import { runOrQueueCustomEntry } from "../session-mutation-queue.ts";
 import type { ResolvedProactivityFeedbackSettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
+import { registerInFlightWork } from "../util/reload-blockers.ts";
+import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import {
 	ActiveWorkProactivityController,
 	type ActiveWorkProactivityDeps,

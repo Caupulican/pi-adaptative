@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { type Agent, AgentBusyError, RequestAuthorityRefusedError } from "../kernel/agent.ts";
+import { IndependentObserverSet } from "../kernel/observer-dispatch.ts";
 import {
 	type ClassifiedError,
 	DEFAULT_RETRY_POLICY,
@@ -18,16 +19,15 @@ import { HARNESS_NOTICE_CUSTOM_TYPE } from "./harness-notice.ts";
 import type { IcmTurnCoordinator } from "./memory/continuous-chat-turn-coordinator.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { ModelRouterFailoverStatus } from "./model-router/status.ts";
-import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { type ForegroundOrdinaryWork, ordinaryOpening, reviewForegroundStop } from "./ordinary-work-settlement.ts";
+import type { AutonomySettings, FailoverSettings } from "./settings/settings-schema.ts";
+import { isForegroundOriginAuthorized, RunTurnOrigin, turnOriginOf } from "./turn-origin.ts";
+import { runAsyncReleaseSteps, runReleaseSteps } from "./util/resource-release.ts";
 import type {
 	RuntimeGenerationAdmission,
 	RuntimeMutationHandoff,
 	RuntimeWorkLease,
-} from "./runtime-generation-admission.ts";
-import type { AutonomySettings, FailoverSettings } from "./settings/settings-schema.ts";
-import { isForegroundOriginAuthorized, RunTurnOrigin, turnOriginOf } from "./turn-origin.ts";
-import { runAsyncReleaseSteps, runReleaseSteps } from "./util/resource-release.ts";
+} from "./util/runtime-generation-admission.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import { type WaitEndReason, type WaitStatusEvent, waitFor } from "./util/wait.ts";
 

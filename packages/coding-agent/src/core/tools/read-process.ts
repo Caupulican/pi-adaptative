@@ -1,5 +1,5 @@
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
-import type { ReadOperation } from "./read-operation-context.ts";
+import type { ReadOperation } from "../util/read-operation-context.ts";
 
 /** Native processing has a time/process/output budget, not a claim about internal OS reads. */
 export async function runReadProcess(

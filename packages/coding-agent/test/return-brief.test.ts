@@ -14,9 +14,9 @@ import {
 	RETURN_BRIEF_IDLE_GAP_MS,
 	ReturnBriefController,
 } from "../src/core/owner-decisions/return-brief-controller.ts";
-import type { OwnerInputDelivery, OwnerInputId } from "../src/core/owner-input-ledger.ts";
 import { stateFile } from "../src/core/storage/agent-paths.ts";
 import { appendOwnerFollowUp, ownerFollowUpPath } from "../src/core/system-one/owner-question-routing.ts";
+import type { OwnerInputDelivery, OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 
 vi.mock("../src/core/exec.ts", () => ({

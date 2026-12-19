@@ -32,8 +32,8 @@
  * abstentions so a change to a decision rule can be replayed on the same observations.
  */
 
+import { type NoulReading, readNoul } from "../../kernel/decision/noul.ts";
 import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
-import { type NoulReading, readNoul } from "../decision/noul.ts";
 import { type PlanJudgmentRef, type PlanNodeSpec, planPathExists } from "../plan/plan-graph.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "./operation-classifier.ts";

@@ -4,11 +4,11 @@
  */
 
 import { fileURLToPath } from "node:url";
+import { renderTaskBrief } from "../../kernel/comms-records.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import { renderTaskBrief } from "../comms/comms-records.ts";
+import { isOutcomeFromNewerBuild } from "../../kernel/worker-outcome-contract.ts";
 import { advanceReviewFailureStreak, computeReviewDeltaFiles } from "../delegation/review-loop.ts";
 import { type VerifierSubject, verifierBrief, verifierBriefMinBytes } from "../delegation/verifier-brief.ts";
-import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
 import { describeOutcomeForHandoff } from "../delegation/worker-outcome-words.ts";
 import { type FleetDispatch, laneSubtreeId } from "../fleet/fleet-types.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";

@@ -1,8 +1,8 @@
 import { type Static, Type } from "typebox";
+import type { ExecutionEnvironment } from "../../../kernel/execution-environment.ts";
 import type { TruncationResult } from "../../../kernel/node.ts";
-import type { ExecutionEnvironment } from "../../execution-environment.ts";
+import type { OutputReductionDetails } from "../../../kernel/tool-contracts/output-reduction-types.ts";
 import type { ScriptStakes } from "../../proof/proof-stakes.ts";
-import type { OutputReductionDetails } from "../output-reduction-types.ts";
 export const DEFAULT_PYTHON_TIMEOUT_SECONDS = 30;
 export const MAX_PYTHON_TIMEOUT_SECONDS = 300;
 export const MAX_PYTHON_OUTPUT_BYTES = 200_000;

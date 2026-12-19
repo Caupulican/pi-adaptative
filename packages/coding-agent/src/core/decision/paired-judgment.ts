@@ -5,7 +5,7 @@
  * exits give each verdict its own outcome.
  */
 
-import { type NoulReading, readNoul } from "./noul.ts";
+import { type NoulReading, readNoul } from "../../kernel/decision/noul.ts";
 
 export type PairedVerdict = "yes" | "no" | "open";
 

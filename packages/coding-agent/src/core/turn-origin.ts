@@ -9,6 +9,8 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { CHAT_EXTENSION_NAME } from "../kernel/chat-constants.ts";
+import { isHostInputId, isOwnerChannelInputId, isOwnerSpokenInputId } from "../kernel/owner-input-ledger.ts";
 import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
 import {
 	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
@@ -60,7 +62,6 @@ import {
 } from "./background-tool-task-idempotency.ts";
 import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE } from "./bots/bot-runtime-bindings.ts";
 import { OWNER_CHANNEL_REVOCATION_TYPE, type OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
-import { CHAT_EXTENSION_NAME } from "./chat/constants.ts";
 import { RETENTION_AUDIT_CUSTOM_TYPE } from "./compaction/evidence-retention-projection.ts";
 import {
 	SELF_COMPACTION_ABANDONED_CUSTOM_TYPE,
@@ -87,7 +88,6 @@ import { ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE } from "./goals/compact-goal-context.ts
 import { GOAL_STATE_CUSTOM_TYPE } from "./goals/session-goal-state.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "./harness-notice.ts";
 import { HOST_TURN_CUSTOM_TYPES } from "./host-turn-reasoning.ts";
-import { HUMAN_INPUT_CUSTOM_TYPE, HUMAN_INPUT_WORKER_RESPONSE_CUSTOM_TYPE } from "./human-input.ts";
 import { LEARNING_AUDIT_CUSTOM_TYPE } from "./learning/learning-audit.ts";
 import { OWNER_EVIDENCE_CUSTOM_TYPE } from "./learning/owner-evidence-ledger.ts";
 import { CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE } from "./memory/continuous-chat-ingest.ts";
@@ -100,10 +100,10 @@ import { TRANSCRIPT_FRONTIER_CUSTOM_TYPE } from "./memory/transcript-memory-cont
 import { MEMORY_EVIDENCE_CUSTOM_TYPE } from "./memory-controller.ts";
 import { MODEL_POOL_POLICY_CUSTOM_TYPE } from "./model-router/owner-model-policy.ts";
 import { SIDE_TRIP_CONTEXT_CUSTOM_TYPE } from "./model-router/side-trip-brief.ts";
+import { HUMAN_INPUT_CUSTOM_TYPE, HUMAN_INPUT_WORKER_RESPONSE_CUSTOM_TYPE } from "./orchestration/human-input.ts";
 import { SESSION_TASK_PROFILE_CUSTOM_TYPE } from "./orchestration/session-task-profile-store.ts";
 import { ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
 import { OWNER_RETURN_BRIEF_CUSTOM_TYPE } from "./owner-decisions/return-brief.ts";
-import { isHostInputId, isOwnerChannelInputId, isOwnerSpokenInputId } from "./owner-input-ledger.ts";
 import { PIPELINE_RUN_CUSTOM_TYPE } from "./pipelines/types.ts";
 import { ACT_AHEAD_CUSTOM_TYPE } from "./proactivity/act-ahead-record.ts";
 import { WORKER_INITIATIVE_START } from "./proactivity/active-work-proactivity.ts";

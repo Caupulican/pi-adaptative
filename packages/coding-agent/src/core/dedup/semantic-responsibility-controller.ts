@@ -5,8 +5,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { noulProbability, readNoul } from "../decision/noul.ts";
-import { DUPLICATE_INTRODUCED_CUT } from "../decision/thresholds.ts";
+import { noulProbability, readNoul } from "../../kernel/decision/noul.ts";
+import { DUPLICATE_INTRODUCED_CUT } from "../../kernel/decision/thresholds.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import { SteeringProtocolError } from "../steering/types.ts";

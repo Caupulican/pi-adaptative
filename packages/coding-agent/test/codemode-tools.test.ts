@@ -36,7 +36,7 @@ import {
 	compareRequestPrefix,
 	exactToolsFingerprint,
 	toolsFingerprint,
-} from "../src/core/request-snapshot-fingerprints.ts";
+} from "../src/core/orchestration/request-snapshot-fingerprints.ts";
 import { wrapToolWithVerification } from "../src/core/system-one/session-verification-host.ts";
 import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
 import type { SemanticVerificationSnapshot } from "../src/core/system-one/verification-obligations.ts";
@@ -45,12 +45,12 @@ import { bashBackgroundArguments } from "../src/core/tools/bash-background.ts";
 import { createCodeModeExecuteTool, createCodeModeSearchTool } from "../src/core/tools/codemode.ts";
 import { createEditTool } from "../src/core/tools/edit.ts";
 import { FileMutationIntentController } from "../src/core/tools/file-mutation-intent.ts";
-import { withFileMutationQueue } from "../src/core/tools/file-mutation-queue.ts";
 import { createGrepTool } from "../src/core/tools/grep.ts";
 import { type NestedCallHost, startNestedCall } from "../src/core/tools/nested-tool-call.ts";
 import { createReadTool } from "../src/core/tools/read.ts";
 import { bashSchema } from "../src/core/tools/schemas/bash.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
+import { withFileMutationQueue } from "../src/core/util/file-mutation-queue.ts";
 import type { AgentContext, AgentTool, AgentToolCall } from "../src/kernel/index.ts";
 import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.ts";
 import { assessToolFailure } from "../src/kernel/tool-failure-memory.ts";

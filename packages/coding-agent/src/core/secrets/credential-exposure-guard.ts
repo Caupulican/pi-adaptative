@@ -1,6 +1,12 @@
 import { minimatch } from "minimatch";
 import type { TSchema } from "typebox";
 import {
+	extractBuiltinToolPathArguments,
+	parseShellSearchInvocationScope,
+	type ShellContentSearchTool,
+	type ShellSearchInvocationScope,
+} from "../../kernel/boundary-ports.ts";
+import {
 	type AgentTool,
 	AgentToolPolicyDeniedError,
 	type AgentToolResult,
@@ -8,6 +14,7 @@ import {
 	type ExecutionContext,
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
+import { runWithPersistedOutputMask } from "../../kernel/tool-contracts/persisted-output-mask.ts";
 import {
 	MAX_TRACKED_DIRECTORIES,
 	redirectTakesTarget,
@@ -16,15 +23,8 @@ import {
 	tokenizeShellCommand,
 } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
-import { extractToolPathArguments } from "../autonomy/envelope-enforcement.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { type SourceDialect, sourceDialectOf } from "../security/source-scanner.ts";
-import { runWithPersistedOutputMask } from "../tools/persisted-output-mask.ts";
-import {
-	parseShellSearchInvocationScope,
-	type ShellContentSearchTool,
-	type ShellSearchInvocationScope,
-} from "../tools/search-command-guard.ts";
 import { isPathProbeMiss } from "../util/filesystem-errors.ts";
 import { isRecordObject as isRecord } from "../util/value-guards.ts";
 import {
@@ -853,7 +853,7 @@ function* baseCredentialAssessment(
 				: NO_EXPOSURE;
 		default:
 			if (!PATH_ARGUMENT_TOOLS.has(toolName)) return NO_EXPOSURE;
-			for (const path of extractToolPathArguments(toolName, args)) {
+			for (const path of extractBuiltinToolPathArguments(toolName, args)) {
 				if (yield { kind: "protected", path, policy: paths }) return fileBlind;
 			}
 			return NO_EXPOSURE;

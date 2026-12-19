@@ -22,8 +22,8 @@ import type {
 } from "../../core/settings/settings-schema.ts";
 import { configBackupsDir } from "../../core/storage/agent-paths.ts";
 import { getAgentDir, getProfilesDir } from "../../core/storage/runtime-config.ts";
-import { isValidThinkingLevel } from "../../core/thinking-level.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
+import { isValidThinkingLevel } from "../../kernel/thinking-level.ts";
 import { confirmResourceChange, type InteractiveSelectionHost } from "./interactive-selection-prompts.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

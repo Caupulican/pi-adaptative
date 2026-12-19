@@ -13,14 +13,14 @@ import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bund
 import { RemoteHub, RemotePreWriteError } from "../src/core/remote/hub.ts";
 import { RemoteHubController } from "../src/core/remote/hub-controller.ts";
 import { loadIdentity, readHubMachines, renameIdentity } from "../src/core/remote/registry.ts";
-import { TerminalWarnings } from "../src/core/terminal-warnings.ts";
 import { createBotMailToolDefinition } from "../src/core/tools/bot-mail.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { TerminalWarnings } from "../src/kernel/terminal-warnings.ts";
 import { BOT_MAIL_TOOL_NAME } from "../src/kernel/tool-contracts/bot-mail-tool-name.ts";
 import { type RpcCommand, type RpcResponse, type RpcRuntimeHost, runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 
 vi.mock("../src/core/http-dispatcher.ts", async (importOriginal) => ({
-	...(await importOriginal<typeof import("../src/core/http-dispatcher.ts")>()),
+	...(await importOriginal<typeof import("../src/core/util/http-dispatcher.ts")>()),
 	disposeHttpDispatcher: async () => {},
 }));
 

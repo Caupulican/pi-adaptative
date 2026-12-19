@@ -14,11 +14,11 @@ import {
 } from "../memory/continuous-chat-ingest.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { isFileLockContentionError } from "../util/atomic-file.ts";
+import { recordLiveWorkerReport } from "../util/worker-handoff-provenance.ts";
 import { syntheticBotReplyId } from "./bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "./persistent-bot-team-store.ts";
 import { getWorkerClaimSnapshots } from "./session-worker-claim.ts";
 import type { WorkerConversation } from "./worker-conversation-store.ts";
-import { recordLiveWorkerReport } from "./worker-handoff-provenance.ts";
 import { workerReportClaimText } from "./worker-report.ts";
 
 /** The terminal of one worker lane or attempt, as the lane records it. */

@@ -7,15 +7,16 @@
 
 import type { Api, Message, Model, Usage } from "@caupulican/pi-ai";
 import { clampThinkingLevel, modelsAreEqual } from "@caupulican/pi-ai/models";
+import type { RouteDecision } from "../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { Agent, AgentMessage, AgentMessageOrigin, ThinkingLevel } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/node.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import type {
 	AgentSessionEvent,
 	IsolatedCompletionOptions,
 	IsolatedCompletionResult,
 } from "./agent-session-contracts.ts";
-import type { RouteDecision } from "./autonomy/contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { ExpertSelectionPlan } from "./expert-routing/contracts.ts";
@@ -80,7 +81,6 @@ import { hasKnownNoToolPath, shouldEscalateModelRouterTool } from "./model-route
 import type { ModelToolProbeVerdict } from "./models/adaptation-store.ts";
 import { type FitnessReportLookup, FitnessStore } from "./models/fitness-store.ts";
 import { formatModelRef } from "./models/model-identity.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type { ModelCapabilitySettings, ResolvedModelRouterSettings } from "./settings/settings-schema.ts";
 import { findMessageInHistory } from "./turn-window.ts";
 

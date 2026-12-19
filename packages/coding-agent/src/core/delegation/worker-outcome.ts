@@ -1,13 +1,32 @@
 import { fileURLToPath } from "node:url";
-import { harnessLog } from "../../kernel/harness-log.ts";
-import { classifyFailure } from "../../kernel/reliability/index.ts";
 import type {
 	WorkerClaim,
 	WorkerClaimStatus,
 	WorkerHostFindingCode,
 	WorkerHostVerdictKind,
 	WorkerReportRequirementStatus,
-} from "../autonomy/contracts.ts";
+} from "../../kernel/autonomy-contracts.ts";
+import { harnessLog } from "../../kernel/harness-log.ts";
+import { classifyFailure } from "../../kernel/reliability/index.ts";
+import {
+	BLOCKER_ATTRIBUTION,
+	BLOCKER_CODES,
+	type BlockerAttribution,
+	type BlockerCode,
+	isOutcomeFromNewerBuild,
+	OUTCOME_LIMITS,
+	OUTCOME_VERSION,
+	type Outcome,
+	type OutcomeArtifactKind,
+	type OutcomeAssurance,
+	type OutcomeAttempt,
+	type OutcomeStatus,
+	type RequirementCoverage,
+	type StoredOutcome,
+	type UncoveredReason,
+	WORKER_DECLARABLE_BLOCKERS,
+	type WorkerDeclarableBlocker,
+} from "../../kernel/worker-outcome-contract.ts";
 import { WORKER_UNCERTAIN_MUTATION_OBSERVATION } from "../autonomy/host-findings.ts";
 import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
@@ -31,27 +50,8 @@ import {
 	projectWorkerAttemptLaneRecord,
 	WORKER_TIMEOUT_BLOCKERS,
 } from "./worker-lane-projection.ts";
-import {
-	BLOCKER_ATTRIBUTION,
-	BLOCKER_CODES,
-	type BlockerAttribution,
-	type BlockerCode,
-	isOutcomeFromNewerBuild,
-	OUTCOME_LIMITS,
-	OUTCOME_VERSION,
-	type Outcome,
-	type OutcomeArtifactKind,
-	type OutcomeAssurance,
-	type OutcomeAttempt,
-	type OutcomeStatus,
-	type RequirementCoverage,
-	type StoredOutcome,
-	type UncoveredReason,
-	WORKER_DECLARABLE_BLOCKERS,
-	type WorkerDeclarableBlocker,
-} from "./worker-outcome-contract.ts";
 
-export * from "./worker-outcome-contract.ts";
+export * from "../../kernel/worker-outcome-contract.ts";
 export * from "./worker-outcome-words.ts";
 
 // ---------------------------------------------------------------------------------------------------------------------

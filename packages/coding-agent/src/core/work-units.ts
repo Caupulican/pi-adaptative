@@ -1,9 +1,9 @@
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../kernel/background-tool-handoff-text.ts";
 import { sessionHistoryMessage } from "../kernel/session/session-context-builder.ts";
 import { GOAL_STATE_CUSTOM_TYPE, type SessionEntry } from "../kernel/session/session-entries.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { visitSessionAncestry } from "../kernel/session/session-tree.ts";
 import type { AgentMessage } from "../kernel/types.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "./background-tool-handoff-text.ts";
 import { decodeGoalJournalPayload } from "./goals/goal-journal.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 

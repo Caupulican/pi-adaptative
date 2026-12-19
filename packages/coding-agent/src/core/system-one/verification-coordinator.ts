@@ -1,28 +1,28 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { isNoulProbability } from "../../kernel/decision/noul.ts";
+import { choiceProbability } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { AgentToolPolicyDeniedError, type AgentToolResult, safeErrorMessage } from "../../kernel/types.ts";
-import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
 import {
 	canonicalPathScopeIdentity,
 	matchesReviewScope,
 	resolveReviewPath,
 	safeRealpathSync,
-} from "../autonomy/path-scope.ts";
-import { isNoulProbability } from "../decision/noul.ts";
-import { choiceProbability } from "../decision/thresholds.ts";
+} from "../../kernel/path-scope.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES } from "../../kernel/tool-contracts/goal-tool-names.ts";
+import {
+	isEffectfulReadOnlyProgram,
+	readOnlyShellPrograms,
+	shellExecutions,
+} from "../../kernel/tool-contracts/read-only-shell-policy.ts";
+import { AgentToolPolicyDeniedError, type AgentToolResult, safeErrorMessage } from "../../kernel/types.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
 import {
 	PEER_DISPOSITION_GUIDANCE,
 	PEER_REVIEW_EVIDENCE_SOURCE,
 	peerReviewId,
 } from "../expert-routing/peer-review-contract.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES } from "../goals/goal-tool-names.ts";
-import {
-	isEffectfulReadOnlyProgram,
-	readOnlyShellPrograms,
-	shellExecutions,
-} from "../model-router/read-only-shell-policy.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import { toolCallPushesGitAtCwd } from "../objective-execution/local-commit-delivery.ts";
 import type { QuestionPack } from "./catalog.ts";

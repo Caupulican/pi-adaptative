@@ -1,18 +1,18 @@
 import { stat as fsStat } from "node:fs/promises";
 import nodePath from "node:path";
 import { type Static, Type } from "typebox";
+import { withoutHarnessLaunchEnv } from "../../kernel/harness-environment.ts";
 import type { AgentTool } from "../../kernel/index.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
+import type { OutputReductionDetails } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../../kernel/utils/truncate.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
 import { resolveToCwd } from "../util/path-utils.ts";
+import type { ReadOperationFactory } from "../util/read-operation-context.ts";
 import { executeBoundedRepoRead, LOCAL_REPO_GIT_ENV } from "./bounded-repo-read.ts";
 import { reduceToolOutput } from "./output-reduction.ts";
-import type { OutputReductionDetails } from "./output-reduction-types.ts";
-import type { ReadOperationFactory } from "./read-operation-context.ts";
 import { renderCollapsedTextResult, renderTextComponent, str, toolTextResult } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 

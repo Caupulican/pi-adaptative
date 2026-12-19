@@ -35,8 +35,8 @@ import {
 import { attemptAwaitsParent, attemptVerification } from "../orchestration/verification-identity.ts";
 import { evaluateReusableWorkerTaskAdmission } from "../orchestration/worker-fleet-limits.ts";
 import { assertWorkerReceiptAdmission, type WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { DEFAULT_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS } from "../settings/settings-rules.ts";
+import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import { attemptDelegationObjectiveId } from "./delegation-spend.ts";
 import { type SenderTurn, senderTurn } from "./goal-mail.ts";
 import type { WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";

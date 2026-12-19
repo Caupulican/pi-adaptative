@@ -8,15 +8,15 @@
  * releases what was built as a close releases it, the lock last.
  */
 
+import { runAdmissionRefusal } from "../../kernel/run-admission.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { onlyWorkerRetriesWaitBeyond } from "../../kernel/session-work-state.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { HostLock } from "../remote/host-lock.ts";
-import { runAdmissionRefusal } from "../run-admission.ts";
 import { observeSessionTurns } from "../session-turn-boundary.ts";
-import { onlyWorkerRetriesWaitBeyond } from "../session-work-state.ts";
 import { runAsyncReleaseSteps } from "../util/resource-release.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { errorText } from "./bot-error-text.ts";

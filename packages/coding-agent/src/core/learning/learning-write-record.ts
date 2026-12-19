@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { isProcessOwnerRecord, judgeOwner, ownProcessOwner } from "../../kernel/reliability/owner-identity.ts";
-import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
+import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../storage/session-entry-persistence.ts";
 import type { SessionAppendAnchor } from "../storage/session-snapshot.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { isLearningAuditRecord, isLearningWriteId, type LearningAuditRecord } from "./learning-audit.ts";

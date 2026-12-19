@@ -9,7 +9,7 @@ export type WorkspaceExecFileFn = (
 	callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
 ) => unknown;
 
-import type { EvidenceRef } from "../autonomy/contracts.ts";
+import type { EvidenceRef } from "../../kernel/autonomy-contracts.ts";
 
 /**
  * Best-effort workspace research source collector.

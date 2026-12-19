@@ -1,7 +1,7 @@
 /** Private project evidence for comparing two skill bodies on matched hosted-model tasks. */
 
 import { isDeepStrictEqual } from "node:util";
-import { isPathWithinScope, realPathIdentity } from "../autonomy/path-scope.ts";
+import { isPathWithinScope, realPathIdentity } from "../../kernel/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVELS } from "../orchestration/contracts.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import { computeSkillDigest } from "../skill-repair.ts";

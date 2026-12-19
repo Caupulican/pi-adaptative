@@ -5,9 +5,9 @@
  * control, bidirectional or zero-width character shown, so what the owner reads is what runs.
  */
 
+import { canonicalJson, strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { OWNER_DRAFT_RENDERING_MAX_CHARS } from "../channels/owner-channel-types.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
-import { canonicalJson, strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 
 /** The version prefix of a call digest: a later canonical form gets a new prefix, so no old approval matches it. */

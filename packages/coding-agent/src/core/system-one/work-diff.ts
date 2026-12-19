@@ -10,8 +10,8 @@ import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { parseRepositoryHeadRecord } from "../objective-execution/repository-head-state.ts";
-import { createProcessScratchDirectory } from "../process-scratch.ts";
 import { withoutInheritedGitLocation } from "../util/exec.ts";
+import { createProcessScratchDirectory } from "../util/process-scratch.ts";
 import { patchPaths } from "./completion-account.ts";
 import { type AddedSuppression, addedSuppressions } from "./suppression-scan.ts";
 

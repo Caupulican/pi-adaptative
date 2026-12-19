@@ -9,7 +9,7 @@
  * shell's line and the read roots they are the ceiling it holds over its workers (`worker-parent-ceiling.ts`).
  */
 
-import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
+import type { ReadOnlyShellLaneScope } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import type { CredentialExposureBoundary, CredentialExposureMode } from "../secrets/credential-exposure-guard.ts";
 import type { EnvelopeScopedTool } from "./envelope-enforcement.ts";
 import { sessionReadOnlyShellScope, wrapToolWithReadOnlyShell } from "./read-only-shell-admission.ts";

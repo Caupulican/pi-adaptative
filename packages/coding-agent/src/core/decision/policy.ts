@@ -1,5 +1,5 @@
+import type { Consequence } from "../../kernel/decision/primitives.ts";
 import type { SemanticDecisionEngine } from "./engine.ts";
-import type { Consequence } from "./primitives.ts";
 
 export type CompletionAssuranceProfile =
 	| "mechanical"

@@ -1,13 +1,13 @@
 import type { Usage } from "@caupulican/pi-ai";
+import { reportSpawnedUsage } from "../../kernel/spawned-usage.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
 import { runIsolatedTextCompletion } from "../isolated-text-completion.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import { FitnessStore, type StoredFitnessReport } from "../models/fitness-store.ts";
-import { registerInFlightWork } from "../reload-blockers.ts";
-import { runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { redactCredentialValues } from "../secrets/credential-manager.ts";
-import { reportSpawnedUsage } from "../spawned-usage.ts";
+import { registerInFlightWork } from "../util/reload-blockers.ts";
+import { runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import type { LaneModelResolver } from "./lane-model-resolver.ts";
 import { type ModelFitnessReport, runModelFitnessProbe } from "./model-fitness.ts";
 

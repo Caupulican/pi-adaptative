@@ -1,6 +1,7 @@
 /** Drives the session's bounded continuation. A routed cycle can move work without submitting a root turn. */
 import type { AgentRunawayStopInfo } from "../kernel/loop-config.ts";
 import { createEmptyPassRunawayTracker } from "../kernel/reliability/empty-turn-guard.ts";
+import { isContinuationNotAdmitted } from "../kernel/run-admission.ts";
 import type {
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
@@ -18,7 +19,6 @@ import {
 	sameGoalExecution,
 	sameGoalInstance,
 } from "./objective-execution/current-objective-execution.ts";
-import { isContinuationNotAdmitted } from "./run-admission.ts";
 
 export function goalBudgetExhaustion(state: GoalState): string | undefined {
 	if (

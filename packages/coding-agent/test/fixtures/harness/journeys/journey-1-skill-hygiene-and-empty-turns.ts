@@ -15,7 +15,7 @@ import { createReadToolDefinition } from "../../../../src/core/tools/read.ts";
 import {
 	createReadOperationFactory,
 	LOCAL_READ_RESULT_BYTES,
-} from "../../../../src/core/tools/read-operation-context.ts";
+} from "../../../../src/core/util/read-operation-context.ts";
 import { createBarrier, HARNESS_PROVIDER, type ScriptedRequest } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { carriesTask, delegateStart, handoffBlocks } from "./journey-9-shared.ts";

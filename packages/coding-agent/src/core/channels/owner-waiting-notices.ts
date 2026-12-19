@@ -14,8 +14,8 @@
  */
 
 import { basename } from "node:path";
+import { oneLine, truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import { type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { oneLine, truncateWithEllipsis } from "../provider-tool-text.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { digest } from "./channel-journal.ts";

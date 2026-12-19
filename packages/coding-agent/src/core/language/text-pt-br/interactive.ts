@@ -5,7 +5,7 @@
  * identificador no código, para um rótulo traduzido nunca mudar o que o modo decide.
  */
 
-import type { NestedCallPurpose } from "../../tools/nested-tool-call.ts";
+import type { NestedCallPurpose } from "../../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { InterfaceText } from "../interface-text.ts";
 
 /** Os nomes dos níveis de raciocínio: o nível é um identificador no dado, então a palavra é escrita aqui. */

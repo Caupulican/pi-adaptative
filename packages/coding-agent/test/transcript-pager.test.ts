@@ -2,7 +2,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { type Component, Container, InputOnlyTerminal, TUI, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, vi } from "vitest";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { ActionTranscriptComponent } from "../src/modes/interactive/components/action-transcript.ts";
 import { reflowAnchorRow } from "../src/modes/interactive/components/history-reader.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";

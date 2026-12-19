@@ -4,7 +4,7 @@
  * code over the projection.
  */
 
-import { isOutcomeFromNewerBuild, type Outcome } from "../delegation/worker-outcome-contract.ts";
+import { isOutcomeFromNewerBuild, type Outcome } from "../../kernel/worker-outcome-contract.ts";
 import {
 	isCodeSettledJoin,
 	isPlanFromNewerBuild,

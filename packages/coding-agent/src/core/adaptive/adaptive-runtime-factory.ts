@@ -22,10 +22,10 @@ import {
 	ObjectiveExecutionController,
 	type ObjectiveExecutionControllerDeps,
 } from "../objective-execution/objective-execution-controller.ts";
+import type { RuntimeUpdateController } from "../orchestration/runtime-update-controller.ts";
 import type { TaskProfileWriterPort } from "../orchestration/task-profile-writer.ts";
 import { emptyProjection } from "../orchestration/task-runtime-projection.ts";
 import type { WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
-import type { RuntimeUpdateController } from "../runtime-update-controller.ts";
 import type { SteeringCertificateStore } from "../steering/certificate-store.ts";
 import { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import { steeringCertificatesFile } from "../storage/agent-paths.ts";

@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { type Static, Type } from "typebox";
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import { RULE_IDS_DETAIL_KEY } from "../../kernel/session/message-retention.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { EDGE_CLASSES, type EdgeClass, isEdgeClass } from "../autonomy/edge-policy.ts";
 import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -42,7 +43,6 @@ import {
 	unusedGoalEvidenceIds,
 	unverifiedEvidenceReason,
 } from "../goals/goal-tool-core.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
 import { type GoalWorkProposal, preservesGoalObjective } from "../goals/goal-work-admission.ts";
 import { describeRequirementCheckRefusal, proveRequirementChecks } from "../goals/prove-requirement-checks.ts";
 import type { RequirementCheckResult } from "../goals/requirement-checks.ts";

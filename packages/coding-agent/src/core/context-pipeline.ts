@@ -31,6 +31,8 @@ import { harnessLog } from "../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
 import { PrefixFold } from "../kernel/prefix-fold.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { LatestCompactionEntryScan } from "../kernel/session-entry-index.ts";
+import { reportSpawnedUsage } from "../kernel/spawned-usage.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
@@ -120,11 +122,9 @@ import { FitnessStore } from "./models/fitness-store.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import { formatModelRef } from "./models/model-identity.ts";
 import type { CacheDecisionRow } from "./operator-projection/decision-ledger-store.ts";
-import { createProcessScratchDirectory, removeProcessScratchDirectory } from "./process-scratch.ts";
 import { ProviderRequestContextController } from "./provider-request-context-controller.ts";
-import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import { isWorkerSession } from "./session-role.ts";
-import { reportSpawnedUsage } from "./spawned-usage.ts";
+import { createProcessScratchDirectory, removeProcessScratchDirectory } from "./util/process-scratch.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ContextPipelineSettingsSource {

@@ -4,7 +4,7 @@
  * build is kept by identity, and a node's runtime survives a revise only when its spec was not restated.
  */
 
-import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
+import { isOutcomeFromNewerBuild } from "../../kernel/worker-outcome-contract.ts";
 import type { OrchestrationEvent } from "../orchestration/contracts.ts";
 import {
 	DurableTaskRuntimeError,

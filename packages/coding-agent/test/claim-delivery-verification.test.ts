@@ -1,6 +1,5 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
 import {
 	AnswerClaimChecker,
 	claimReceiptFilter,
@@ -9,6 +8,7 @@ import {
 } from "../src/core/system-one/claim-delivery.ts";
 import { classifyShellVerificationCommand } from "../src/core/tools/shell-test-command.ts";
 import { WORKER_RECEIPTS_CUSTOM_TYPE, workUnitWindow } from "../src/core/work-units.ts";
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/kernel/background-tool-handoff-text.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";

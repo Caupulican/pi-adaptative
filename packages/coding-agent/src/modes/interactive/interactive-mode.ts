@@ -30,9 +30,6 @@ import type { CiStatusSource } from "../../core/ci-status-view.ts";
 import { expandArgumentsForDisplay, expandMessageForDisplay } from "../../core/context/path-alias-display.ts";
 import type { AutocompleteProviderFactory } from "../../core/extensions/index.ts";
 import { FooterDataProvider } from "../../core/footer-data-provider.ts";
-import { configureHttpDispatcher } from "../../core/http-dispatcher.ts";
-import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts";
-import { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText, onInterfaceLanguageChange } from "../../core/language/interface-text.ts";
 import {
 	OWNER_EVIDENCE_CUSTOM_TYPE,
@@ -40,23 +37,26 @@ import {
 	sliceOwnerRanges,
 	trimOwnerWords,
 } from "../../core/learning/owner-evidence-ledger.ts";
-import { isSavedProactiveDecline } from "../../core/message-phase.ts";
 import type { ForegroundRouteSnapshot } from "../../core/model-router-controller.ts";
 import type { FitnessRole } from "../../core/models/fitness-role.ts";
 import { planStepByAttempt } from "../../core/plan/plan-panel.ts";
 import { namedPlanViews } from "../../core/plan/plan-views-named.ts";
 import { formatMissingSessionCwdPrompt, type MissingSessionCwdError } from "../../core/session-cwd.ts";
-import { SessionImageStore } from "../../core/session-image-store.ts";
 import { getSessionRole } from "../../core/session-role.ts";
 import type { SelfModificationSettings } from "../../core/settings/settings-schema.ts";
 import { APP_NAME, APP_TITLE, VERSION } from "../../core/storage/runtime-config.ts";
+import { SessionImageStore } from "../../core/storage/session-image-store.ts";
 import { collectSelfModificationSourceCandidates } from "../../core/system-prompt-builder.ts";
 import { observeTaskStepsContract } from "../../core/tasks/task-contract-monitor.ts";
-import { describeCause, type TerminalWarnings } from "../../core/terminal-warnings.ts";
+import { configureHttpDispatcher } from "../../core/util/http-dispatcher.ts";
+import { KeybindingsManager } from "../../core/util/keybindings.ts";
+import { subscribeHumanInputActivity } from "../../kernel/human-input-activity.ts";
+import { isSavedProactiveDecline } from "../../kernel/message-phase.ts";
 import { getUserMessageText } from "../../kernel/messages.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { ownerInputIdOf } from "../../kernel/owner-input-stamp.ts";
 import type { SessionHistoryPage } from "../../kernel/session/session-history-page.ts";
+import { describeCause, type TerminalWarnings } from "../../kernel/terminal-warnings.ts";
 import { turnOriginStampOf } from "../../kernel/turn-origin-stamp.ts";
 import type { AgentMessage, ToolCallRepairInfo } from "../../kernel/types.ts";
 import * as clipboardInput from "../../presentation/clipboard-input.ts";
@@ -174,16 +174,13 @@ export function formatResumeCommand(sessionManager: SessionManager): string | un
 	return args.join(" ");
 }
 
-/**
- * Options for InteractiveMode initialization.
- */
+/** Options for InteractiveMode initialization. */
 export interface InteractiveModeOptions {
 	/** CI projection supplied by the session's host resource. */
 	ciStatus?: CiStatusSource;
-	/**
-	 * Where the closing warnings go. Held while the TUI runs, so they never land on the screen; written to stderr once the terminal is
-	 * restored (stop()).
-	 */
+	/** Optional standalone binary self-updater injected from Layer 6 (`main.ts`). */
+	updateStandaloneRelease?: startupChecks.StandaloneReleaseUpdater;
+	/** Closing warnings held during TUI run and written to stderr on `stop()`. */
 	terminalWarnings?: TerminalWarnings;
 	/** Providers that were migrated to auth.json (shows warning) */
 	migratedProviders?: string[];
@@ -938,6 +935,7 @@ export class InteractiveMode {
 			this.version,
 			(release) => this.showNewVersionNotification(release),
 			(version) => this.showStatus(interfaceText().commandController.startup.selfUpdated(version)),
+			this.options.updateStandaloneRelease,
 		);
 		startupChecks
 			.checkForPackageUpdates(this.startupChecksHost())

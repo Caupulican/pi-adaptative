@@ -21,7 +21,7 @@
  */
 
 import { interfaceText } from "../language/interface-text.ts";
-import { readSessionLedger, sessionLedgerPath } from "../session-ledger.ts";
+import { readSessionLedger, sessionLedgerPath } from "../storage/session-ledger.ts";
 import { setAsideUnreadableSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	hasOnlyKeys,

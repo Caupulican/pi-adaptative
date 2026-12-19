@@ -8,16 +8,17 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { withoutHarnessLaunchEnv } from "../kernel/harness-environment.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { Agent, BashExecutionMessage } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
+import type { BashOperations, BashResult } from "../kernel/tool-contracts/bash-schema.ts";
 import { getShellEnv } from "../utils/shell.ts";
 import type { ManagedToolResolver } from "../utils/tools-manager.ts";
 import { classifyYoloBoundary } from "./autonomy/edge-policy.ts";
 import type { SessionCommandEnvironment } from "./autonomy/session-command-environment.ts";
 import { executeBashWithOperations } from "./bash-executor.ts";
-import { withoutHarnessLaunchEnv } from "./harness-environment.ts";
 import type { ResolvedEdgeSettings } from "./settings/settings-schema.ts";
 import { readShellSettings, type ShellSettingsSource } from "./settings/tool-runtime-settings.ts";
 import {
@@ -26,7 +27,6 @@ import {
 	resolveCommandTimeoutSeconds,
 } from "./tools/bash.ts";
 import { prepareManagedShellEnvironment } from "./tools/managed-shell-preparation.ts";
-import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
 import { acquireShellSessionLanes } from "./tools/shell-lane-pool.ts";
 import { prewarmPowerShell } from "./tools/shell-prewarm.ts";
 import { createWindowsShellEngineOperations } from "./tools/windows-shell-engine.ts";

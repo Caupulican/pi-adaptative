@@ -4,6 +4,11 @@ import { existsSync, rmSync, type WriteStream } from "node:fs";
 import { join, resolve } from "node:path";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import {
+	createScopedPersistedOutputMask,
+	getScopedToolStreamsDirectory,
+	MaskedOutputStream,
+} from "../../kernel/tool-contracts/persisted-output-mask.ts";
+import {
 	hasShellOnlySyntax,
 	isChangeDirectoryInvocation,
 	parseShellCommandSequence,
@@ -14,11 +19,6 @@ import { createSafeWriteStream, endWriteStream } from "../../utils/safe-write-st
 import { trackDetachedChild, untrackDetachedChild } from "../../utils/shell.ts";
 import { getProcessWorkRun } from "../../utils/work-directory.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
-import {
-	createScopedPersistedOutputMask,
-	getScopedToolStreamsDirectory,
-	MaskedOutputStream,
-} from "./persisted-output-mask.ts";
 import { acquireShellSessionLanes } from "./shell-lane-pool.ts";
 import { createShellOutputDecoder } from "./shell-output-decoder.ts";
 import { getOrCreateWindowsShellState, resolveEffectiveCwd } from "./windows-shell-state.ts";

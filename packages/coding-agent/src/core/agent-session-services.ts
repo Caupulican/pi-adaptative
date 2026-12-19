@@ -7,13 +7,13 @@ import { applyPendingProviders } from "./extensions/factory-runtime.ts";
 import { describeToolOnlyIgnored } from "./extensions/tool-only-api.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import { DefaultResourceLoader, type DefaultResourceLoaderOptions, type ResourceLoader } from "./resource-loader.ts";
-import type { ResourceProfileOptions } from "./resource-profile-blocks.ts";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
 	openAgentSession,
 } from "./sdk.ts";
+import type { ResourceProfileOptions } from "./settings/resource-profile-blocks.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { configFile } from "./storage/agent-paths.ts";
 import { getAgentDir } from "./storage/runtime-config.ts";

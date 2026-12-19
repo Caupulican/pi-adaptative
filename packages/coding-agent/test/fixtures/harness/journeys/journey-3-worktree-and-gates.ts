@@ -3,7 +3,6 @@ import "../builtin-install.ts";
 import { basename } from "node:path";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { canonicalPathScopeIdentity } from "../../../../src/core/autonomy/path-scope.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { WorkerLifecycle } from "../../../../src/core/delegation/worker-lifecycle.ts";
 import { workerCommandReceiptId } from "../../../../src/core/delegation/worker-receipts.ts";
@@ -23,6 +22,7 @@ import {
 	WIN32_TRANSIENT_RETRY_MIN_MS,
 } from "../../../../src/core/util/win32-transient-fs.ts";
 import { syncStorePaths } from "../../../../src/core/worktree-sync/store.ts";
+import { canonicalPathScopeIdentity } from "../../../../src/kernel/path-scope.ts";
 import {
 	FOLLOW_THROUGH_RULE,
 	LOCAL_TEST_RULE,

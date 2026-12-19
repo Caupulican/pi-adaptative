@@ -9,7 +9,7 @@ import {
 	exactProviderFingerprint,
 	type LaneRequestPrefix,
 	messageFingerprint,
-} from "../src/core/request-snapshot-fingerprints.ts";
+} from "../src/core/orchestration/request-snapshot-fingerprints.ts";
 import { advanceMessageContentRevision } from "../src/kernel/message-revision.ts";
 
 function prefix(

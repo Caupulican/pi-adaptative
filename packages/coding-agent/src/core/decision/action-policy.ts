@@ -10,10 +10,15 @@
  * uncertainty (`gather_more`), it is never handed to another engine as if the first had not answered.
  */
 
-import type { ConfidenceProvenance } from "./confidence.ts";
+import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
+import type { Consequence } from "../../kernel/decision/primitives.ts";
+import {
+	CHOICE_RUNNER_UP_MARGIN,
+	type ChoiceActReading,
+	type ChoiceRisk,
+	choiceAct,
+} from "../../kernel/decision/thresholds.ts";
 import type { ChoiceDecisionResult, DecisionEvaluation } from "./evaluation.ts";
-import type { Consequence } from "./primitives.ts";
-import { CHOICE_RUNNER_UP_MARGIN, type ChoiceActReading, type ChoiceRisk, choiceAct } from "./thresholds.ts";
 
 export type DecisionPolicyDisposition =
 	| "accept"

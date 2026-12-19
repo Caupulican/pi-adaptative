@@ -8,7 +8,6 @@ import { parseFrontmatter } from "../utils/frontmatter.ts";
 import type { DeferredColdMutation } from "./context-engine/contracts.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
-import { stripResourceProfileBlocks } from "./resource-profile-blocks.ts";
 import {
 	appendSessionSkillExclusion,
 	boundReasonInBytes,
@@ -20,6 +19,7 @@ import {
 	type SessionSkillPolicyReader,
 	type SkillExclusionRecord,
 } from "./session-skill-policy.ts";
+import { stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
 	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
 	EMPTY_SKILL_PROMPT_SECTIONS,

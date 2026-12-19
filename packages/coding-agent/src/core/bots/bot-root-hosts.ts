@@ -13,6 +13,7 @@
 import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import {
 	isOwnerProvenDeadOnThisMachine,
 	isProcessOwnerRecord,
@@ -20,7 +21,6 @@ import {
 	ownProcessOwner,
 	type ProcessOwner,
 } from "../../kernel/reliability/owner-identity.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { botRootHostsDir } from "../storage/agent-paths.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";

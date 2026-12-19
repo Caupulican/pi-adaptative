@@ -2,6 +2,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import {
+	createScopedPersistedOutputMask,
+	getScopedToolStreamsDirectory,
+	MaskedOutputStream,
+} from "../../kernel/tool-contracts/persisted-output-mask.ts";
+import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type TruncationResult,
@@ -10,11 +15,6 @@ import {
 } from "../../kernel/utils/truncate.ts";
 import { getProcessWorkRun } from "../../utils/work-directory.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
-import {
-	createScopedPersistedOutputMask,
-	getScopedToolStreamsDirectory,
-	MaskedOutputStream,
-} from "./persisted-output-mask.ts";
 import { createShellOutputDecoder, type ShellOutputDecoder } from "./shell-output-decoder.ts";
 
 export interface OutputAccumulatorOptions {

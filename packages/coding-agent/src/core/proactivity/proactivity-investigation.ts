@@ -1,5 +1,6 @@
 import type { Api, Context, Message, Model } from "@caupulican/pi-ai";
 import { resolveModelCost } from "@caupulican/pi-ai/usage";
+import { affordableOutputTokenLimit } from "../../kernel/cost-guard.ts";
 import {
 	type AgentLoopConfig,
 	type AgentTool,
@@ -12,7 +13,6 @@ import type { TimerPort } from "../../kernel/timer-port.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
-import { affordableOutputTokenLimit } from "../cost-guard.ts";
 import { LaneMemoryCapacityTracker } from "../delegation/lane-memory-capacity.ts";
 import type { MemoryReadReceipt, WorkerMemoryReadOptions } from "../memory/worker-memory-tools.ts";
 import { usageDeltaFromProviderUsage } from "../orchestration/attempt-usage.ts";
@@ -23,7 +23,7 @@ import {
 	LOCAL_READ_DEADLINE_MS,
 	type ReadOperationFactory,
 	type ReadSourceReceipt,
-} from "../tools/read-operation-context.ts";
+} from "../util/read-operation-context.ts";
 import { type ProactivityInvestigationHost, ProactivityReadAuthority } from "./proactivity-read-authority.ts";
 import { type ProactiveNoteKind, RAISE_NOTE_TOOL_NAME } from "./proactivity-review.ts";
 

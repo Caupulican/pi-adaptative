@@ -13,10 +13,7 @@ import type { ActiveChatTarget, PersistentBotView } from "../../core/delegation/
 import type { FooterDataProvider } from "../../core/footer-data-provider.ts";
 import { GenerationRate } from "../../core/generation-rate.ts";
 import type { GoalState } from "../../core/goals/goal-state.ts";
-import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts";
-import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { isProactiveDeclineText, isSavedProactiveDecline } from "../../core/message-phase.ts";
 import { FlowTrace } from "../../core/operator-projection/flow-trace.ts";
 import { effectiveAccountKey, splitProviderAccountKey } from "../../core/provider-admission/account-key.ts";
 import {
@@ -33,12 +30,15 @@ import {
 } from "../../core/provider-admission/usage-overview.ts";
 import { onPullRequestChange, peekPullRequestView, refreshPullRequestView } from "../../core/pull-request-view.ts";
 import { SessionWatchCount } from "../../core/routines/routine-watch-arming.ts";
-import type { SessionWorkState } from "../../core/session-work-state.ts";
 import type { AdvisorSettings, WorkbenchSettings } from "../../core/settings/settings-schema.ts";
 import { APP_NAME } from "../../core/storage/runtime-config.ts";
 import type { TaskStepStatus } from "../../core/tasks/task-state.ts";
+import type { KeybindingsManager } from "../../core/util/keybindings.ts";
+import { subscribeHumanInputActivity } from "../../kernel/human-input-activity.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { isProactiveDeclineText, isSavedProactiveDecline } from "../../kernel/message-phase.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import type { SessionWorkState } from "../../kernel/session-work-state.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { type ActivityLaneComponent, isBackgroundToolActivityItem } from "./components/activity-lane.ts";
 import type { WorkbenchChatRosterSnapshot } from "./components/chat-roster-pane.ts";

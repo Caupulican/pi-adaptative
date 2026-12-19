@@ -7,6 +7,9 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import { readNoul } from "../../kernel/decision/noul.ts";
+import { createDecisionProgram } from "../../kernel/decision/program.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { claimThenEffect } from "../../kernel/outbox.ts";
 import {
@@ -17,8 +20,6 @@ import {
 	type SpendBilling,
 } from "../cost/request-spend-budget.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import { readNoul } from "../decision/noul.ts";
-import { createDecisionProgram } from "../decision/program.ts";
 import {
 	type HarnessNoticeKind,
 	type HarnessNoticeObservation,
@@ -41,7 +42,6 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { logProviderLanePark, providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
 import { routineNamedRecipient } from "./routine-bot-recipient.ts";

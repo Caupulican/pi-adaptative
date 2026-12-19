@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { RuntimeGenerationAdmissionError } from "../../../../src/core/runtime-generation-admission.ts";
+import { RuntimeGenerationAdmissionError } from "../../../../src/core/util/runtime-generation-admission.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { runManagedReloadRecoveryInteraction } from "./journey-1-managed-reload.ts";

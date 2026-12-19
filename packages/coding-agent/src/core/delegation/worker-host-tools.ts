@@ -9,12 +9,12 @@
  */
 
 import type { AgentTool } from "../../kernel/index.ts";
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { TASK_EVENTS_TOOL_NAME } from "../events/host-event-tool-names.ts";
 import { createTaskEventsTool } from "../events/task-events-tool.ts";
 import { TASK_WATCH_TOOL_NAME } from "../routines/routine-tool-names.ts";
 import { createTaskWatchTool, type TaskWatchPort } from "../routines/task-watch-tool.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import { WatchAutoArm, type WatchAutoArmNote, watchAutoArmNoteText } from "../watches/watch-auto-arm.ts";
 import type { WorkerAttemptExecutorOptions } from "./worker-attempt-executor.ts";
 import { WorkerCompletionProtocolError } from "./worker-provider-turn-protocol.ts";

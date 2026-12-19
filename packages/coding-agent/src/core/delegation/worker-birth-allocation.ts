@@ -1,6 +1,6 @@
 /** Reserves a new conversation birth and its durable dispatch under the same capture lock. */
 import { isDeepStrictEqual } from "node:util";
-import { sameTaskBrief } from "../comms/comms-records.ts";
+import { sameTaskBrief } from "../../kernel/comms-records.ts";
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
 import { DEFAULT_WORKER_FLEET_LIMITS } from "../orchestration/worker-fleet-limits.ts";
 import {

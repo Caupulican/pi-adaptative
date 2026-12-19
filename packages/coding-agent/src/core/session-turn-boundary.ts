@@ -16,12 +16,12 @@
  */
 
 import { harnessLog } from "../kernel/harness-log.ts";
+import { awaitSessionMutation, type SessionMutationQueueTarget } from "../kernel/session-mutation-queue.ts";
 import { safeErrorMessage } from "../kernel/types.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { isInterruptedAssistantStopReason } from "./agent-session-contracts.ts";
 import { stopPersistedGoalFromSystem } from "./goals/goal-lifecycle.ts";
 import { isGoalExecutionActive } from "./goals/goal-status.ts";
-import { awaitSessionMutation, type SessionMutationQueueTarget } from "./session-mutation-queue.ts";
 
 export function reportTurnBoundAbortFailure(error: unknown): void {
 	harnessLog.warn("session", "turn bound abort failed", () => ({ reason: safeErrorMessage(error) }));

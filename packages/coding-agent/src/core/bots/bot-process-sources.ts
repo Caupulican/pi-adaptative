@@ -30,9 +30,9 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { sessionsDir } from "../../kernel/storage/paths.ts";
 import type { AuthStorage } from "../auth-storage.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { sharedExhaustions } from "../billing-failover-controller.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../language/interface-text.ts";

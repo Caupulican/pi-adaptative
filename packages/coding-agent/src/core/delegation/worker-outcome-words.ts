@@ -3,8 +3,7 @@
  * handoff line (codes and requirement ids, no worker words). A leaf beside the contract so the lane projection reads it
  * without importing the outcome projection.
  */
-import type { TaskEscalationRecord } from "../orchestration/task-runtime-state.ts";
-import { boundedText } from "../util/bounded-line.ts";
+
 import {
 	type AbandonReason,
 	type BlockerCode,
@@ -14,7 +13,9 @@ import {
 	type Outcome,
 	type OutcomeStatus,
 	type StoredOutcome,
-} from "./worker-outcome-contract.ts";
+} from "../../kernel/worker-outcome-contract.ts";
+import type { TaskEscalationRecord } from "../orchestration/task-runtime-state.ts";
+import { boundedText } from "../util/bounded-line.ts";
 
 /** The stored outcome when it describes this attempt (its last attempt) and this build can read it. */
 export function sameOutcomeAttempt(stored: StoredOutcome | undefined, attemptId: string): Outcome | undefined {

@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { MechanicalDecisionEngine } from "../src/core/decision/engines/mechanical-decision-engine.ts";
-import { createDecisionProgram } from "../src/core/decision/program.ts";
 import {
 	hasCurrentCorrectedOutcomeProof,
 	reviewCorrectedGoalOutcome,
@@ -41,6 +40,7 @@ import {
 import { projectCanonicalTruth } from "../src/core/system-one/canonical-truth.ts";
 import { terminalProofRef } from "../src/core/system-one/completion-proof.ts";
 import { ExecutionStore } from "../src/core/system-one/execution-state.ts";
+import { createDecisionProgram } from "../src/kernel/decision/program.ts";
 import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import {

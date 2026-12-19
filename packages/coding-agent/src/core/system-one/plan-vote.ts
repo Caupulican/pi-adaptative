@@ -6,8 +6,8 @@
  * read in full. The question is unmeasured: it ships without a measured question set.
  */
 
+import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { choiceAct } from "../decision/thresholds.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "./operation-classifier.ts";
 import { withinPlanRequestBound } from "./plan-request-bound.ts";

@@ -10,10 +10,10 @@
  */
 
 import { singleLinePreview } from "@caupulican/pi-ai";
+import type { HumanInputActivity } from "../../kernel/human-input-activity.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { AgentSessionEvent } from "../agent-session-contracts.ts";
 import type { LaneRecord, LaneStatus } from "../autonomy/lane-tracker.ts";
-import type { HumanInputActivity } from "../human-input-activity.ts";
 import { evaluationResultText, type SemanticEvaluationRecord } from "../system-one/semantic-evaluation-ledger.ts";
 import type { WaitEndKind } from "../util/wait.ts";
 

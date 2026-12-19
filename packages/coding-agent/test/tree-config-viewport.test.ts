@@ -5,8 +5,8 @@ import { CURSOR_MARKER, getKeybindings, setKeybindings, visibleWidth } from "@ca
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { shouldDisplayCustomMessageInChat } from "../src/core/bots/bot-notice-routing.ts";
 import type { ExtensionRunner } from "../src/core/extensions/index.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { SessionTreeNavigator } from "../src/core/session-tree-navigator.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type { SessionTreeNode } from "../src/kernel/node.ts";
 import {

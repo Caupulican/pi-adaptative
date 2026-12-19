@@ -14,8 +14,8 @@ import {
 } from "../../kernel/session/session-bundle-lifecycle.ts";
 import { FileLockDeadlineError, isFileLockContentionError } from "../../kernel/storage/atomic-file.ts";
 import { type InterfaceText, interfaceText } from "../language/interface-text.ts";
+import { holderPlace } from "../orchestration/session-switch-failures.ts";
 import { RoutineRevisionChangedError } from "../routines/routine-revision.ts";
-import { holderPlace } from "../session-switch-failures.ts";
 import { BotBundleSplitError } from "./bot-bundle-move.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
 

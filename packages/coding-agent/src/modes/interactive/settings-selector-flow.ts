@@ -11,9 +11,7 @@
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai";
 import type { Component, Container, EditorComponent, SelectItem, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { CostGuardSettings } from "../../core/cost-guard.ts";
 import { previewWorkerModel } from "../../core/delegation/worker-authority-resolver.ts";
-import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS, resolveAutoLearnSettings } from "../../core/learning/auto-learn-settings.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
@@ -57,6 +55,8 @@ import type { WorkerDelegationSettingsPatch } from "../../core/settings/worker-d
 import type { PlainSettingKey, SettingsManager } from "../../core/settings-manager.ts";
 import type { SystemOneProviderChoice } from "../../core/system-one/access.ts";
 import { describeSystemOneAccess } from "../../core/system-one/access.ts";
+import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/util/http-dispatcher.ts";
+import type { CostGuardSettings } from "../../kernel/cost-guard.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { getAvailableThemes, setTheme } from "../../presentation/theme/theme.ts";
 import type { CustomEditor } from "./components/custom-editor.ts";

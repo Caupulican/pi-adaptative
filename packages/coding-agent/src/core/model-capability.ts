@@ -15,11 +15,11 @@ import {
 	type Model,
 	TOOL_SCHEMA_SEARCH_NAME,
 } from "@caupulican/pi-ai";
+import type { ModelCapabilityClass } from "../kernel/capability-tier.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES } from "../kernel/tool-contracts/goal-tool-names.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
-import type { ModelCapabilityClass } from "./capability-tier.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "./codemode/receipt.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES } from "./goals/goal-tool-names.ts";
 import type { ModelToolProtocolResolution } from "./model-tool-protocol.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "./system-one/tool-names.ts";
 

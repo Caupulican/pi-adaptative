@@ -15,15 +15,15 @@ import { createAgentSessionServices } from "../../../src/core/agent-session-serv
 import type { ExtensionFactory } from "../../../src/core/extensions/types.ts";
 import { FooterDataProvider } from "../../../src/core/footer-data-provider.ts";
 import { PROVIDER_RETRY_CUSTOM_TYPE } from "../../../src/core/foreground-lifecycle-controller.ts";
+import { AUTONOMY_AUTO_LEARN_PRESETS } from "../../../src/core/learning/auto-learn-settings.ts";
+import { AccountModelCatalog } from "../../../src/core/model-router/account-models.ts";
+import { ModelAdaptationStore } from "../../../src/core/models/adaptation-store.ts";
 import {
 	awaitHttpDispatcherRetirements,
 	configureHttpDispatcher,
 	disposeHttpDispatcher,
-} from "../../../src/core/http-dispatcher.ts";
-import { AUTONOMY_AUTO_LEARN_PRESETS } from "../../../src/core/learning/auto-learn-settings.ts";
-import { AccountModelCatalog } from "../../../src/core/model-router/account-models.ts";
-import { ModelAdaptationStore } from "../../../src/core/models/adaptation-store.ts";
-import { TerminalWarnings } from "../../../src/core/terminal-warnings.ts";
+} from "../../../src/core/util/http-dispatcher.ts";
+import { TerminalWarnings } from "../../../src/kernel/terminal-warnings.ts";
 import type { TimerPort } from "../../../src/kernel/timer-port.ts";
 import { FooterComponent } from "../../../src/modes/interactive/components/footer.ts";
 import { screenText } from "../../../src/modes/interactive/components/settings-submenu-primitives.ts";
@@ -1876,7 +1876,7 @@ async function runClosingGateAtStart(world: HarnessWorld): Promise<ClosingGateSt
 	const reached = createBarrier();
 	const held = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 		extensionFactories: [holdBeforeAgentStart(hold, reached)],
 	});
 	const heldSession = held.session;
@@ -1902,7 +1902,7 @@ async function runClosingGateAtStart(world: HarnessWorld): Promise<ClosingGateSt
 	released.release();
 	const control = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 		extensionFactories: [holdBeforeAgentStart(released, createBarrier())],
 	});
 	await control.session.bindExtensions({ uiContext: world.humanInput.ui });
@@ -1968,7 +1968,7 @@ async function runClosingGateAtCalibration(world: HarnessWorld): Promise<Calibra
 	const held = await world.createRootSession("root", {
 		agentDir,
 		sessionManager: world.createSessionManager(agentDir),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 	});
 	const heldSession = held.session;
 	await heldSession.bindExtensions({ uiContext: world.humanInput.ui });
@@ -2027,7 +2027,7 @@ async function runClosingGateAtCalibration(world: HarnessWorld): Promise<Calibra
 	const control = await world.createRootSession("root", {
 		agentDir,
 		sessionManager: world.createSessionManager(agentDir),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 	});
 	await control.session.bindExtensions({ uiContext: world.humanInput.ui });
 	const controlFile = control.sessionManager.getSessionFile();
@@ -2711,7 +2711,7 @@ async function runAccountQuit(world: HarnessWorld, agentDir: string): Promise<Ac
 	const held = await world.createRootSession("root", {
 		agentDir,
 		sessionManager: world.createSessionManager(agentDir),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 	});
 	const heldSession = held.session;
 	await heldSession.bindExtensions({ uiContext: world.humanInput.ui });
@@ -2783,7 +2783,7 @@ async function runAccountControl(world: HarnessWorld, agentDir: string): Promise
 	const control = await world.createRootSession("root", {
 		agentDir,
 		sessionManager: world.createSessionManager(agentDir),
-		settings: { memorySystem: "okf", autoLearn: { enabled: false } },
+		settings: { autoLearn: { enabled: false } },
 	});
 	const controlSession = control.session;
 	await controlSession.bindExtensions({ uiContext: world.humanInput.ui });
@@ -3388,7 +3388,6 @@ async function verifyRetryClosingAndUnicodeQueue(world: HarnessWorld): Promise<v
 			agentDir,
 			sessionManager: world.createSessionManager(agentDir),
 			settings: {
-				memorySystem: "okf",
 				autoLearn: { enabled: false },
 				retry: { enabled: true, maxRetries: 1, baseDelayMs: 5 },
 				autonomy: { maxStallTurns: stopAt === "message-end" || stopAt === "stranded-control" ? 1 : 2 },
@@ -3668,7 +3667,6 @@ async function verifyQueuedGoalRetryRelease(world: HarnessWorld): Promise<void> 
 				sessionManager: world.createSessionManager(agentDir),
 				systemOneEnabled: false,
 				settings: {
-					memorySystem: "okf",
 					autoLearn: { enabled: false },
 					retry: { enabled: true, maxRetries: 1, baseDelayMs: 5 },
 					autonomy: { maxStallTurns: 2, goalAutoContinue: false },
@@ -3822,7 +3820,6 @@ async function verifyBillingContinuation(world: HarnessWorld): Promise<void> {
 				agentDir,
 				sessionManager: world.createSessionManager(agentDir),
 				settings: {
-					memorySystem: "okf",
 					autoLearn: { enabled: false },
 					failover: { subscriptionHop: true },
 					modelRouter: { enabled: false, selectionMode: "manual", expensiveModel: `${HARNESS_PROVIDER}/worker-a` },

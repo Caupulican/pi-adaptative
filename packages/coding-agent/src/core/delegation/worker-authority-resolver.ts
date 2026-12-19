@@ -1,14 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getThinkingCapabilities, resolveModelThinkingLevel, stepThinkingLevel } from "@caupulican/pi-ai/models";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 import { sealSystemPrompt } from "../../kernel/sealed-directives.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { checkSoulText } from "../agent-identity.ts";
 import type { AuthStorage } from "../auth-storage.ts";
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "../context/tool-output-packer.ts";
 import { lendableToolSurface, mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import {
@@ -53,6 +52,7 @@ import {
 	getToolCapabilityPolicy,
 	toolSurvivesReadOnly,
 } from "../tool-capability-policy.ts";
+import { checkSoulText } from "../util/agent-identity.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { selectReviewerSubagentModel } from "./review-loop.ts";
 import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";

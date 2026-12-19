@@ -1,5 +1,8 @@
+import {
+	SessionReplacementCallbackError,
+	SessionReplacementRuntimeError,
+} from "../../core/orchestration/session-switch-failures.ts";
 import { MissingSessionCwdError } from "../../core/session-cwd.ts";
-import { SessionReplacementCallbackError, SessionReplacementRuntimeError } from "../../core/session-switch-failures.ts";
 
 export type NonFatalSessionReplacementDisposition = "previous_restored" | "replacement_committed";
 

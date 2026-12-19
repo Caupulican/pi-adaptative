@@ -22,6 +22,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { PLACEMENT_ABANDONED } from "../orchestration/linked-placement.ts";
 import {
@@ -32,7 +33,6 @@ import {
 import { WorkTreeCapacityError } from "../orchestration/work-tree-capacity.ts";
 import { owesParentItsResult } from "../orchestration/worker-terminal-notification.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import type { BotAskRootResult } from "./bot-message-contract.ts";
 import { delegationAttempts, delegationBudgetLeftUsd, delegationBudgetStop } from "./delegation-spend.ts";
 import { goalMailWait, MAIL_HOLD_RECHECK_MS } from "./goal-mail.ts";

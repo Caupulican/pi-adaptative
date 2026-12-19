@@ -9,7 +9,7 @@ import {
 } from "../src/core/orchestration/thinking-level-schema.ts";
 import { isThinkingLevel } from "../src/core/settings/settings-rules.ts";
 import { loadSkillsFromDir } from "../src/core/skills.ts";
-import { VALID_THINKING_LEVELS } from "../src/core/thinking-level.ts";
+import { VALID_THINKING_LEVELS } from "../src/kernel/thinking-level.ts";
 
 it("loads every settings thinking level as a skill hint and ignores invalid hints", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-skill-thinking-"));

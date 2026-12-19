@@ -5,8 +5,12 @@
  */
 
 import { collectToolActivationNames, planToolSchemaDisclosure } from "@caupulican/pi-ai";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import { isProactiveDeclineText } from "../../kernel/message-phase.ts";
 import { messageSourceOf } from "../../kernel/message-revision.ts";
+import { isOwnerSpokenInputId } from "../../kernel/owner-input-ledger.ts";
 import { projectToolsForProvider, toolActivationHistory } from "../../kernel/provider-tool-projection.ts";
+import { truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import { NO_ADDITIONAL_ANGLE_MARKER } from "../../kernel/session/parent-input-custom-types.ts";
 import {
 	PARENT_INPUT_WAKE_CUSTOM_TYPE,
@@ -23,18 +27,14 @@ import type { BackgroundToolTaskRecord } from "../background-tool-task-controlle
 import { captureWorkerReceiptOrigin, isWorkerReceiptAnchorCurrent } from "../delegation/worker-receipt-origin.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { isGoalExecutionActive } from "../goals/goal-status.ts";
-import { getResumableHumanInputSnapshot } from "../human-input.ts";
-import { isProactiveDeclineText } from "../message-phase.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
+import { getResumableHumanInputSnapshot } from "../orchestration/human-input.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../ordinary-work-policy.ts";
-import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
 import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
-import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import { resolveActiveWorkProactivitySettings } from "../settings/proactivity-lane-settings.ts";
 import type { ResolvedProactivitySettings } from "../settings/settings-schema.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";

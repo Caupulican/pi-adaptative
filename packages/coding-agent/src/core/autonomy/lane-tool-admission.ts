@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import {
 	AgentToolPolicyDeniedError,
 	type BeforeToolCallResult,
@@ -7,8 +8,9 @@ import {
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+import type { ReadOnlyShellLaneScope } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
-import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
 import { type CapabilityGateway, CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { ToolCapabilityManifest } from "../orchestration/contracts.ts";
 import {
@@ -17,8 +19,6 @@ import {
 	DENY_MODE_ESCALATION,
 } from "../secrets/credential-exposure-guard.ts";
 import { requiredEnvelopeCapabilities, type ToolCallFacts } from "../tool-capability-policy.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
 import { classifyYoloBoundary } from "./edge-policy.ts";
 import { evaluateToolGate } from "./gates.ts";
 import { readOnlyShellRefusal, WORKER_READ_ONLY_SHELL_VOICE } from "./read-only-shell-admission.ts";

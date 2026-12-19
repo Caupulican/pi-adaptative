@@ -14,9 +14,10 @@ import { objectiveEvidenceCounts } from "./objective-evidence-capacity.ts";
 export { usageGenerationIdentityFromValue } from "./attempt-usage-generations.ts";
 export { assertAcceptanceCriteria, assertReferencedAcceptanceCriteriaRetained } from "./objective-criteria.ts";
 
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
+import { parseTaskBrief } from "../../kernel/comms-records.ts";
+import { parseLeaderAction } from "../../kernel/leader-action.ts";
 import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { JsonObject } from "../autonomy/contracts.ts";
-import { parseTaskBrief } from "../comms/comms-records.ts";
 import { optionalWorkerReportProgress } from "../delegation/worker-report-progress.ts";
 import { parseHostEventProjection, validateHostEventGraph } from "../events/host-event-codecs.ts";
 import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
@@ -112,7 +113,6 @@ import {
 	reviewScopeDispatchField,
 } from "./dispatch-request-fields.ts";
 import { dispatchForStorage } from "./dispatch-storage.ts";
-import { parseLeaderAction } from "./leader-action.ts";
 import { assertModelTransferSnapshotBinding, modelTransferAttemptFieldsFromValue } from "./model-transfer.ts";
 import { approvalNotificationId } from "./notification-eviction.ts";
 import { orchestrationModelBindingFromValue } from "./profile-registry.ts";

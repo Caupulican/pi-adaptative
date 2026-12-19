@@ -1,6 +1,6 @@
 import { getEventListeners } from "node:events";
 import { expect, it, vi } from "vitest";
-import { awaitPreflight, awaitWithSignal } from "../src/core/preflight.ts";
+import { awaitPreflight, awaitWithSignal } from "../src/kernel/preflight.ts";
 
 it("refuses to start cancelled preflight work but still observes an already started rejection", async () => {
 	const reason = new Error("cancelled");

@@ -11,8 +11,11 @@
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { readAgentToolPolicyDeniedError } from "../../kernel/index.ts";
+import type {
+	NestedCallAdmission,
+	NestedCallAdmitter,
+} from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { NestedCallAdmission, NestedCallAdmitter } from "../tools/nested-tool-call.ts";
 import type { WatchCondition } from "./watch-contract.ts";
 import { type WorkerWatchAuthority, watchCheckCall, watchCheckRefusal } from "./worker-watch-scope.ts";
 

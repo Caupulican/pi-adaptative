@@ -7,6 +7,7 @@
 import type { Usage } from "@caupulican/pi-ai";
 import { stampSessionMessageEntryId } from "../../kernel/message-revision.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { deriveSpawnedUsageReportId, hasReportableUsage } from "../../kernel/spawned-usage.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { createEmptyUsage } from "../../kernel/usage.ts";
 import type { AgentSession } from "../agent-session.ts";
@@ -14,7 +15,6 @@ import type { MeteredUsageShare, SharesPastEntry } from "../cost/session-usage.t
 import type { SpawnedUsageReceiptDisposition } from "../cost/spawned-usage-receipt.ts";
 import { usageReach, usageSince } from "../cost/usage-delta.ts";
 import { BOT_SESSION_USAGE_LABEL } from "../cost/usage-records.ts";
-import { deriveSpawnedUsageReportId, hasReportableUsage } from "../spawned-usage.ts";
 import { BotChargeMark, botSessionInstance } from "./bot-charge-mark.ts";
 import type { BotChargesHeld, BotChargeUnread } from "./bot-charges-held.ts";
 import type { BotCharge, BotChargeReport, BotChargeState, BotSpendLedger } from "./bot-spend-ledger.ts";

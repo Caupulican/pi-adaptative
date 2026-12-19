@@ -1,15 +1,15 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, relative, resolve } from "node:path";
-import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	canonicalPathScopeIdentity,
 	isPathWithinScope,
 	matchesReviewScope,
 	resolveReviewPath,
 	safeRealpathSync,
-} from "../autonomy/path-scope.ts";
+} from "../../kernel/path-scope.ts";
+import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import { captureRepoDeliveryFingerprint } from "../objective-execution/repo-delivery-fingerprint.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";

@@ -8,6 +8,10 @@ import {
 } from "@caupulican/pi-ai";
 import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
+import {
+	buildProjectInstructionIsolationPrompt,
+	type ProjectContextFilesMode,
+} from "../../kernel/project-instruction-isolation.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
 import type { AgentMessage, AgentTool } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
@@ -20,10 +24,6 @@ import {
 	ModelAdaptationStore,
 } from "../models/adaptation-store.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
-import {
-	buildProjectInstructionIsolationPrompt,
-	type ProjectContextFilesMode,
-} from "../project-instruction-isolation.ts";
 import { formatContextFilesForPrompt } from "../system-prompt.ts";
 
 export interface WorkerModelGuidance {

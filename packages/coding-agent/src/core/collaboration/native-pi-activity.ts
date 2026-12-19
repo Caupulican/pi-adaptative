@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { subscribeHumanInputActivity } from "../../kernel/human-input-activity.ts";
+import type { HumanInputRequest } from "../../kernel/human-input-request.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { AgentSessionEventListener } from "../agent-session-contracts.ts";
 import type { ForegroundRecoveryController } from "../foreground-recovery-controller.ts";
-import { subscribeHumanInputActivity } from "../human-input-activity.ts";
-import type { HumanInputRequest } from "../human-input-request.ts";
 import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
 import { herdrTarget } from "./herdr-codec.ts";
 import { herdrPaneOwnership } from "./herdr-pane-ownership.ts";

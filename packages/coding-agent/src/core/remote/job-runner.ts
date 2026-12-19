@@ -13,14 +13,14 @@ import { lstatSync, mkdtempSync, readdirSync, rmdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { judgeOwner, ownProcessOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type WallAlarm } from "../../kernel/timer-port.ts";
+import type { BlockerCode, OutcomeStatus } from "../../kernel/worker-outcome-contract.ts";
 import { isLaneTerminalStatus, type LaneRecord, type LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import { blockerForSourceCode } from "../delegation/worker-outcome.ts";
-import type { BlockerCode, OutcomeStatus } from "../delegation/worker-outcome-contract.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
-import { isProcessAlive } from "../process-liveness.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";

@@ -1,4 +1,5 @@
 import type { Api, ImageContent, Model, ToolResultMessage } from "@caupulican/pi-ai";
+import { type HumanInputRequest, humanInputToolName } from "../kernel/human-input-request.ts";
 import type { AgentMessage } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
@@ -13,9 +14,8 @@ import {
 	resolveHumanInput,
 	restoreHumanInputImages,
 	unansweredOwnerQuestionText,
-} from "./human-input.ts";
-import { type HumanInputRequest, humanInputToolName } from "./human-input-request.ts";
-import type { SessionImageStore } from "./session-image-store.ts";
+} from "./orchestration/human-input.ts";
+import type { SessionImageStore } from "./storage/session-image-store.ts";
 import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "./storage/session-snapshot.ts";
 
 interface HumanInputControllerDeps {

@@ -10,14 +10,14 @@ import type { Agent } from "../kernel/agent.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import type { SessionWorkerState } from "../kernel/session-work-state.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import type { SendUserMessageOptions } from "./extensions/index.ts";
 import type { ForegroundLifecycleAdapter } from "./foreground-lifecycle-adapter.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
-import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import type { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
-import type { SessionWorkerState } from "./session-work-state.ts";
+import type { RuntimeWorkLease } from "./util/runtime-generation-admission.ts";
 
 /** Stages queued `nextTurn` messages for a submission and returns a rollback callback for unpersisted messages. */
 export function stageNextTurnMessages(

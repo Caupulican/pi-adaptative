@@ -9,7 +9,7 @@ import {
 	type ReadWorkKind,
 	ReadWorkLimitError,
 	type ReadWorkTotals,
-} from "./read-operation-context.ts";
+} from "../util/read-operation-context.ts";
 
 export interface LocalReadEntry {
 	name: string;

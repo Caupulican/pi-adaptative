@@ -10,6 +10,7 @@
  */
 import { type Dirent, existsSync, readdirSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { safeRealpathSync } from "../kernel/path-scope.ts";
 import { orchestrationHomeHoldsSession, type SessionHomeNow } from "../kernel/session/session-bundle-lifecycle.ts";
 import {
 	botHomeOrchestrationHome,
@@ -23,8 +24,7 @@ import { readSessionHeaderResult } from "../kernel/session/session-header.ts";
 import { SessionManager } from "../kernel/session/session-manager.ts";
 import { isMissingFileError } from "../kernel/storage/atomic-file.ts";
 import { isRelativeLabel } from "../kernel/utils/paths.ts";
-import { safeRealpathSync } from "./autonomy/path-scope.ts";
-import { sessionHomeChangeOf } from "./session-switch-failures.ts";
+import { sessionHomeChangeOf } from "./orchestration/session-switch-failures.ts";
 import { botsDir } from "./storage/agent-paths.ts";
 
 /**

@@ -12,7 +12,6 @@ import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { describe, expect, it } from "vitest";
-import type { WorkerClaim, WorkerRequest } from "../src/core/autonomy/contracts.ts";
 import { hostFinding } from "../src/core/autonomy/host-findings.ts";
 import {
 	acknowledgeWorkerClaimReview,
@@ -48,6 +47,7 @@ import { createWorkerResultContract } from "../src/core/orchestration/worker-res
 import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { getActiveSessionBranchEntries } from "../src/core/storage/session-snapshot.ts";
 import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/agent-loop.ts";
+import type { WorkerClaim, WorkerRequest } from "../src/kernel/autonomy-contracts.ts";
 import type { AgentContext } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision } from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";

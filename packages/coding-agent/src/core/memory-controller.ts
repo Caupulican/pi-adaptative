@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../kernel/harness-log.ts";
 import { type AgentMessage, createCustomMessage, HOST_TRANSIENT_CLEARED_DETAILS } from "../kernel/index.ts";
 import type { SessionEntriesPersistedEvent } from "../kernel/session/session-manager.ts";
+import { boundedTextPreview } from "../kernel/text-preview.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../kernel/transient-records.ts";
 import { causeHeadline } from "../kernel/utils/error-text.ts";
 import { sha256Json } from "../kernel/utils/sha256.ts";
@@ -204,7 +205,6 @@ import type {
 } from "./settings/settings-schema.ts";
 import { stateFile } from "./storage/agent-paths.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
-import { boundedTextPreview } from "./text-preview.ts";
 import { runAsyncReleaseSteps } from "./util/resource-release.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

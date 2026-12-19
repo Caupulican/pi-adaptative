@@ -25,6 +25,8 @@ function getEnv(): NodeJS.ProcessEnv {
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { globSync } from "glob";
+import { settleIndependentLifecycle } from "../kernel/lifecycle-settlement.ts";
+import type { PathMetadata } from "../kernel/source-info.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
@@ -32,11 +34,10 @@ import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath 
 import { getProcessWorkRun } from "../utils/work-directory.ts";
 import { isExtensionPathAllowedForImport } from "./extension-import-authority.ts";
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
-import { settleIndependentLifecycle } from "./lifecycle-settlement.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
 import { createResourceIgnoreMatcher } from "./resource-ignore.ts";
-import { collectResourceProfileBlocks } from "./resource-profile-blocks.ts";
 import { collectResourceFilesRecursively, readResourceDirectory } from "./resource-traversal.ts";
+import { collectResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
 	isResourceOverridePattern,
 	resourceProfileAllowsPath,
@@ -50,7 +51,6 @@ import type {
 	Settings,
 } from "./settings/settings-schema.ts";
 import { discoverSkillFiles } from "./skill-discovery.ts";
-import type { PathMetadata } from "./source-info.ts";
 import { gitDir, npmDir } from "./storage/agent-paths.ts";
 import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 import { createRollingOutputBuffer } from "./util/exec.ts";

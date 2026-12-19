@@ -4,13 +4,13 @@
  * stronger-model ladder) are the session's `SettlementJudges`.
  */
 
+import { isDecisivelyTrue } from "../kernel/decision/noul.ts";
 import { createCustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
-import { isDecisivelyTrue } from "./decision/noul.ts";
 import { isWorkerReceiptAnchorCurrent } from "./delegation/worker-receipt-origin.ts";
 import type { ExtensionUIContext } from "./extensions/index.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
@@ -22,7 +22,7 @@ import type { GoalState } from "./goals/goal-state.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import { decodeWorkerReceiptPublication } from "./orchestration/worker-receipt-publication.ts";
 import { recordLessonCandidate } from "./proof/lesson-candidates.ts";
-import type { SessionImageStore } from "./session-image-store.ts";
+import type { SessionImageStore } from "./storage/session-image-store.ts";
 import {
 	type AnswerClaimChecker,
 	assistantAnswerText,

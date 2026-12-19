@@ -2,7 +2,7 @@
 import { expect, it, vi } from "vitest";
 import { BotUnreachableError } from "../src/core/bots/bot-unreachable.ts";
 import { LeaderReconciliation } from "../src/core/delegation/leader-reconciliation.ts";
-import { RetryBackoff } from "../src/core/retry-backoff.ts";
+import { RetryBackoff } from "../src/core/util/retry-backoff.ts";
 
 const drain = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 

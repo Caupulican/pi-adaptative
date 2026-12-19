@@ -5,10 +5,10 @@
  */
 import { homedir } from "node:os";
 import path from "node:path";
-import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
+import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
+import type { ReadOnlyShellLaneScope } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
 import { projectLaneSettingsPath } from "./lane-private-paths.ts";
-import { isPathWithinScope, safeRealpathSync } from "./path-scope.ts";
 
 /**
  * What a worker lane's grant fixed about its commands and pages: where they run, whether its shell edits nothing

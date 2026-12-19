@@ -21,9 +21,9 @@ import { join } from "node:path";
 import { PI_PARENT_PID_ENV } from "../../kernel/process-identity.ts";
 import { killTreeNow } from "../../kernel/reliability/process-tree.ts";
 import type { BashSpawnHook } from "../../kernel/tool-catalog-port.ts";
-import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../process-scratch.ts";
 import { PI_SESSION_ROLE_ENV } from "../session-role.ts";
 import { boundedLine, boundedText, quotedSpan } from "../util/bounded-line.ts";
+import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import { sanitizeWorkerLabel, WORKER_LABEL_ENV, workerCommitterEnvironment } from "./worker-git-identity.ts";
 
 /** Per-run ownership marker exported to every command a worker runs. */

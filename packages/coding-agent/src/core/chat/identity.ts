@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { CHAT_AGENT_NAME_ENV, MAX_PEER_FIELD_CHARS } from "./constants.ts";
+import { CHAT_AGENT_NAME_ENV, MAX_PEER_FIELD_CHARS } from "../../kernel/chat-constants.ts";
 import type { ChatIdentity } from "./state.ts";
 
 export type RuntimeIdentity = {

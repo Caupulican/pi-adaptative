@@ -13,7 +13,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { getSystemErrorMap } from "node:util";
 import * as undici from "undici";
-import { disposeHttpDispatcher, HTTP_INSTALL_GLOBAL_NAMES } from "../../../src/core/http-dispatcher.ts";
+import { disposeHttpDispatcher, HTTP_INSTALL_GLOBAL_NAMES } from "../../../src/core/util/http-dispatcher.ts";
 import { builtinBoundary } from "./builtin-boundary.ts";
 import {
 	type SqliteDenial,

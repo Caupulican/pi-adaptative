@@ -1,7 +1,7 @@
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ActiveSessionContext, AgentSessionRuntimeResource } from "../../core/agent-session-runtime.ts";
 import type { CiStatusSource, CiStatusView } from "../../core/ci-status-view.ts";
-import { IndependentObserverSet } from "../../core/observer-dispatch.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { HostEventSessionResource } from "../host-event-session-resource.ts";
 import { createCiHostRuntime } from "./ci-host-event-source.ts";
 import { type CiGitPaths, ciDiagnostic, readCiStatusView, resolveCiGitPathsAsync } from "./ci-status-record.ts";

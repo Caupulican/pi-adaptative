@@ -1,11 +1,11 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import type { SessionEntryIndex } from "../../kernel/session-entry-index.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
 import { isNonNegativeFinite, isPlainRecord, isRecordObject } from "../../kernel/utils/value-guards.ts";
 import type { Expression, Program, SpreadElement } from "../codemode/ast.ts";
 import { parseScript } from "../codemode/parser.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
-import type { SessionEntryIndex } from "../session-entry-index.ts";
 
 export const SELF_COMPACT_TOOL_NAME = "self_compact";
 export const SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE = "self_compaction_guidance";

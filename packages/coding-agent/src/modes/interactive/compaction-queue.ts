@@ -9,8 +9,8 @@
 
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { PendingInputHandle } from "../../core/pending-input-queue-controller.ts";
+import type { OwnerInputEnd } from "../../kernel/owner-input-ledger.ts";
 import type { UserInputSubmission } from "../../presentation/clipboard-input.ts";
 
 export type CompactionQueuedMessage = Omit<UserInputSubmission, "processSlashCommands"> & {

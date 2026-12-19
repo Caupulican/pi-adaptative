@@ -10,7 +10,6 @@ import {
 import { observeHistoryWork, providerMessagePrefix, responsesInputPrefix } from "@caupulican/pi-ai/history-work";
 import { describe, expect, it } from "vitest";
 import { convertResponsesMessages } from "../../ai/src/providers/openai-responses-shared.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
 import {
 	type PathAliasLegendEntry,
 	renderPathAliasLegend,
@@ -19,11 +18,6 @@ import {
 import { CacheCustody, type CustodyTarget } from "../src/core/context/cache-custody.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
 import { applyContextGc } from "../src/core/context-gc.ts";
-import {
-	liveWorkerHandoffOf,
-	recordLiveWorkerHandoff,
-	recordLiveWorkerReport,
-} from "../src/core/delegation/worker-handoff-provenance.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import {
 	type ContinuousChatAppendInput,
@@ -44,10 +38,10 @@ import {
 } from "../src/core/memory/continuous-chat-projection.ts";
 import type { ProviderHistoryContinuation } from "../src/core/memory/continuous-chat-provider-history.ts";
 import { IcmTurnCoordinator } from "../src/core/memory/continuous-chat-turn-coordinator.ts";
+import { buildRequestSnapshotInput } from "../src/core/orchestration/request-snapshot-fingerprints.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
-import { buildRequestSnapshotInput } from "../src/core/request-snapshot-fingerprints.ts";
 import type { SkillPromptSection } from "../src/core/skill-header-discovery.ts";
 import {
 	ACTIVE_SKILL_RECORD_KIND,
@@ -56,7 +50,13 @@ import {
 	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
 	discoveredSkillDigest,
 	replayableActiveSkill,
-} from "../src/core/skill-header-record.ts";
+} from "../src/core/util/skill-header-record.ts";
+import {
+	liveWorkerHandoffOf,
+	recordLiveWorkerHandoff,
+	recordLiveWorkerReport,
+} from "../src/core/util/worker-handoff-provenance.ts";
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/kernel/background-tool-handoff-text.ts";
 import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";

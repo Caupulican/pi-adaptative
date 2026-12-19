@@ -20,10 +20,10 @@
 
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { readSessionLeaseHolders } from "../../kernel/session/session-bundle-lifecycle.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { AuthStorage } from "../auth-storage.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { BotRootHostReader } from "../bots/bot-root-hosts.ts";
 import { AwayParentWriteRefusal } from "../delegation/away-parent-writes.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";

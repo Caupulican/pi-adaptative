@@ -10,6 +10,8 @@ import {
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { registerBuiltInApiProviders } from "@caupulican/pi-ai/register-builtins";
 import { Agent } from "../kernel/agent.ts";
+import type { CapabilityEnvelope } from "../kernel/autonomy-contracts.ts";
+import { resolveFastModeServiceTier } from "../kernel/fast-mode.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { AgentStreamOptions } from "../kernel/loop-config.ts";
 import { createProviderMessageConverter } from "../kernel/messages.ts";
@@ -24,12 +26,10 @@ import {
 	RealMechanicalVerifier,
 	RealWorkerDispatcher,
 } from "./adaptive/index.ts";
-import type { AgentIdentity } from "./agent-identity.ts";
 import { AgentSession } from "./agent-session.ts";
 import { type SessionHostOptions, sessionHostOptions } from "./agent-session-contracts.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { AuthStorage } from "./auth-storage.ts";
-import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
 import { compileExecutionCharter, type ExecutionCharter } from "./autonomy/execution-charter.ts";
 import { registerDefaultToolCatalog } from "./autonomy/lane-tool-surface.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
@@ -49,7 +49,6 @@ import { resolveEffectiveCompletionProfile } from "./decision/completion-profile
 import { DEFAULT_ACTIVE_TOOL_NAMES } from "./default-tool-surface.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
-import { resolveFastModeServiceTier } from "./fast-mode.ts";
 import type { MachineReader } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
 import { ObjectivePrimaryBindingError } from "./goals/goal-session-controller.ts";
@@ -72,6 +71,7 @@ import {
 	assertOrchestrationProfileOwnsOptions,
 	validateOrchestrationProfile,
 } from "./orchestration/profile-registry.ts";
+import type { RuntimeUpdateController } from "./orchestration/runtime-update-controller.ts";
 import { ownerSessionStorageRoots, type SessionLeaseRole } from "./orchestration/session-bundle-lifecycle.ts";
 import { canonicalPath } from "./orchestration-homes.ts";
 import { currentProviderLane } from "./provider-admission/lane-context.ts";
@@ -80,14 +80,13 @@ import { getAttributionHeaders } from "./provider-attribution-headers.ts";
 import { materializeRequestAuth } from "./request-auth.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
-import { applyResourceProfileOptions, type ResourceProfileOptions } from "./resource-profile-blocks.ts";
-import type { RuntimeUpdateController } from "./runtime-update-controller.ts";
 import { conditionalPayloadHook } from "./secrets/credential-request-projection.ts";
 import { acquireOpeningSessionLease, observeSessionCleanupRelease } from "./session-open-lease.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { watchSessionActivation } from "./session-shutdown.ts";
 import { resolveSessionStanding, type SessionStanding, sessionCapabilities } from "./session-standing.ts";
 import { markGuardedProviderHandoffStream } from "./session-stream-chain.ts";
+import { applyResourceProfileOptions, type ResourceProfileOptions } from "./settings/resource-profile-blocks.ts";
 import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
@@ -108,6 +107,7 @@ import { time } from "./timings.ts";
 import type { BashOperations } from "./tools/schemas/bash.ts";
 import { createToolCatalog } from "./tools/surface-builder.ts";
 import { createVisualizeToolDefinition } from "./tools/visualize.ts";
+import type { AgentIdentity } from "./util/agent-identity.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
 /** What a session is created with; its host's own decisions are `SessionHostOptions`. */

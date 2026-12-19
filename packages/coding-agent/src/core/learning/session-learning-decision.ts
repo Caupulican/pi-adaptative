@@ -1,5 +1,5 @@
+import type { LearningDecision } from "../../kernel/autonomy-contracts.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import type { LearningDecision } from "../autonomy/contracts.ts";
 import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../storage/session-snapshot.ts";
 import { cloneLearningDecisionForStorage, isLearningDecision } from "./learning-gate.ts";
 

@@ -7,8 +7,8 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { WorkerRequest } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { WorkerRequest } from "../autonomy/contracts.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../orchestration/attempt-usage.ts";
 import type { SharedCapabilityBudget } from "../orchestration/capability-gateway.ts";
 import type {

@@ -13,8 +13,8 @@
  * tells it, and at its next channel pass otherwise.
  */
 
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import type { ChannelChoice, ChannelProvider } from "../gateways/channel-provider.ts";
-import { isProcessAlive } from "../process-liveness.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { shippedChannelDiagnostic } from "./built-in-providers.ts";
 import {

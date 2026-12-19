@@ -1,7 +1,7 @@
 /** One-time semantic subtype admission for exact current owner-confirmed memory, before request composition. */
 
 import { isDeepStrictEqual } from "node:util";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
+import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { withinPlanRequestBound } from "../system-one/plan-request-bound.ts";
 import type {
 	ReportingRequirementAdmission,

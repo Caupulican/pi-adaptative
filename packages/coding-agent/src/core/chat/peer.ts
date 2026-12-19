@@ -1,5 +1,5 @@
+import { MAX_PEER_FIELD_CHARS } from "../../kernel/chat-constants.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { MAX_PEER_FIELD_CHARS } from "./constants.ts";
 import type { PeerRecord } from "./state.ts";
 
 /** Peer identity text reaches prompts and the UI, so it is bounded and carries no control or line-break characters. */

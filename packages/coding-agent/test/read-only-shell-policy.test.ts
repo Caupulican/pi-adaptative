@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { readOnlyShellPrograms, readOnlyShellViolation } from "../src/core/model-router/read-only-shell-policy.ts";
 import { isMutatingToolCall, isProvablyObservationalToolCall } from "../src/core/model-router/tool-escalation.ts";
+import { readOnlyShellPrograms, readOnlyShellViolation } from "../src/kernel/tool-contracts/read-only-shell-policy.ts";
 
 it.each(["-e", "-u", "-eu", "-o errexit -o nounset", "-euo pipefail"])(
 	"recognizes error-handling set options in a reproduction (%s)",

@@ -7,7 +7,7 @@
  * function names stay as they are in every language.
  */
 
-import type { OutcomeStatus } from "../../src/core/delegation/worker-outcome-contract.ts";
+import type { OutcomeStatus } from "../../src/kernel/worker-outcome-contract.ts";
 import type { ResultPacket } from "../../src/core/plan/plan-evidence.ts";
 
 export type PlanResultsEvalLanguage = "en" | "pt" | "es" | "zh";

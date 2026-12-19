@@ -1,6 +1,6 @@
 /** Brackets adaptive patch activation and proof with a single snapshot and commit. */
 import { randomUUID } from "node:crypto";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
+import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import type {
 	AdaptiveCapabilityControllerDeps,

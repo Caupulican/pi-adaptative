@@ -5,9 +5,9 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { readNoul, settledFromBand } from "../../kernel/decision/noul.ts";
+import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
-import { readNoul, settledFromBand } from "../decision/noul.ts";
-import { choiceAct } from "../decision/thresholds.ts";
 import { parseWorkerDelegationAuthorityRequest } from "../delegation/worker-delegation-request.ts";
 import type { WorkerCapabilityRequest } from "../expert-routing/contracts.ts";
 import type { ExpertSelectionResult, ExpertSelectionService } from "../expert-routing/service.ts";

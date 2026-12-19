@@ -1,6 +1,6 @@
+import type { GateOutcomeKind } from "../../kernel/autonomy-contracts.ts";
 import { formatStatusCostSummary, type SessionCostSummary } from "../cost/cost-summary.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { GateOutcomeKind } from "./contracts.ts";
 
 export interface AutonomyStatusSnapshot {
 	latestRoute?: { tier: string; reasonCode: string; risk?: string };

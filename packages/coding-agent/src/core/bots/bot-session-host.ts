@@ -36,9 +36,9 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import { OWNER_STOPPED_REASON, WHOLE_FLEET_STOP_SCOPE } from "../delegation/worker-fleet-stop.ts";
 import { type GoalProgress, unfinishedGoalProgress } from "../goals/goal-progress.ts";

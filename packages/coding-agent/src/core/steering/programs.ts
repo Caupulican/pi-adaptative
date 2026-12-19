@@ -3,9 +3,9 @@
  * Implements typed Decision Kernel integration (PH-001..PH-005, PH-011, PH-066).
  */
 
+import type { ChoiceOption, DecisionDefinition, ScoreLevel } from "../../kernel/decision/primitives.ts";
+import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
 import { CAPABILITY_KIND_SUPPORT } from "../adaptive/capability-kind-support.ts";
-import type { ChoiceOption, DecisionDefinition, ScoreLevel } from "../decision/primitives.ts";
-import { createDecisionProgram, type DecisionProgram } from "../decision/program.ts";
 import { RESPONSIBILITY_DISPOSITIONS } from "../dedup/types.ts";
 import { getQuestionPack } from "../system-one/catalog.ts";
 import type { ValidationStage } from "../system-one/types.ts";

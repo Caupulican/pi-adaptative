@@ -3,6 +3,7 @@ import { dirname, isAbsolute, relative } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isRelativeContained, isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import type { NextAction, Outcome, UncoveredReason } from "../../kernel/worker-outcome-contract.ts";
 import {
 	type EscalationPinnedAuthority,
 	type FleetDispatch,
@@ -42,7 +43,6 @@ import { type HostRequirementCheck, originalWorkerAttempt } from "./worker-escal
 import { escalationSignature } from "./worker-escalation-policy.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
 import { latestTaskAttempt } from "./worker-lane-projection.ts";
-import type { NextAction, Outcome, UncoveredReason } from "./worker-outcome-contract.ts";
 
 const MAX_LISTED_REQUIREMENT_CHARS = 400;
 const LOCAL_PLACEMENT: Placement = { kind: "local_worker" };

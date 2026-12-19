@@ -1,4 +1,4 @@
-import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
+import { settleIndependentLifecycle } from "../../kernel/lifecycle-settlement.ts";
 
 /** Bounded, task-keyed shell lifecycle. Retirement is event-driven and never evicts an active lease. */
 export class TaskShellSessions {

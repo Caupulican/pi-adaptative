@@ -5,7 +5,7 @@ import {
 	ResearchLaneController,
 	type ResearchLaneControllerDeps,
 } from "../src/core/research/research-lane-controller.ts";
-import { runtimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
+import { runtimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 
 it.each(["research_lane_disabled", "autonomy_mode_off"])(
 	"rechecks %s after an idle run waits for replacement but leaves manual research available",

@@ -3,13 +3,12 @@ import { constants } from "node:fs";
 import { resolve } from "node:path";
 import { Type } from "typebox";
 import { expect } from "vitest";
-import { SOUL_FILE_NAME } from "../../../../src/core/agent-identity.ts";
 import type { AgentSession, AgentSessionEvent } from "../../../../src/core/agent-session.ts";
 import { textContentPrefix } from "../../../../src/core/context/message-text.ts";
 import { defineTool } from "../../../../src/core/extensions/types.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
-import { getResumableHumanInputSnapshot } from "../../../../src/core/human-input.ts";
 import { DecisionLedgerStore } from "../../../../src/core/operator-projection/decision-ledger-store.ts";
+import { getResumableHumanInputSnapshot } from "../../../../src/core/orchestration/human-input.ts";
 import {
 	CURRENT_TURN_REFLECTION_STATE_CUSTOM_TYPE,
 	type ReflectionController,
@@ -45,6 +44,7 @@ import {
 import { localFileMutationIntentOperations } from "../../../../src/core/tools/file-mutation-intent.ts";
 import { routeShellContract } from "../../../../src/core/tools/shell-contract-router.ts";
 import { wrapToolDefinition } from "../../../../src/core/tools/tool-definition-wrapper.ts";
+import { SOUL_FILE_NAME } from "../../../../src/core/util/agent-identity.ts";
 import { parentInputOriginalDetails } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import { QUEUED_INPUT_CUSTOM_TYPE } from "../../../../src/kernel/session/session-entries.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";

@@ -1,6 +1,6 @@
 /** One production lifecycle boundary for every process/state resource owned by a shell session. */
 
-import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
+import { settleIndependentLifecycle } from "../../kernel/lifecycle-settlement.ts";
 import { disposeShellSessionLanes } from "./shell-lane-pool.ts";
 import { disposePersistentShellSession } from "./shell-session.ts";
 import { disposeWindowsShellEngineSession } from "./windows-shell-engine.ts";

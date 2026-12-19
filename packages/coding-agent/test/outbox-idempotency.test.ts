@@ -171,23 +171,21 @@ import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
 import { withModelPerfProfile } from "../src/core/models/perf-profile.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
+import {
+	queuedRecordHoldsOriginRef,
+	readQueuedInputRecord,
+	readQueuedInputRecordKey,
+} from "../src/core/orchestration/queued-input-record.ts";
 import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import { governingOrdinaryWorkOrigin, readOrdinaryLateAnswer } from "../src/core/ordinary-work-late-answer.ts";
 import { ORDINARY_WORK_CONTINUATION_TYPE } from "../src/core/ordinary-work-policy.ts";
 import { resumeRecoveredOrdinaryWork } from "../src/core/ordinary-work-resume.ts";
 import { OwnerChannelSession } from "../src/core/owner-channel-session.ts";
-import { isOwnerSpokenInputId, type OwnerInputId, OwnerInputLedger } from "../src/core/owner-input-ledger.ts";
 import { createOwnerInputPublicationObserver } from "../src/core/owner-input-publication-observer.ts";
 import { PendingInputQueueController } from "../src/core/pending-input-queue-controller.ts";
 import { openProviderAdmission, withProviderAdmission } from "../src/core/provider-admission/gate.ts";
 import { createProviderLaneScope, runInProviderLaneScope } from "../src/core/provider-admission/lane-context.ts";
-import {
-	queuedRecordHoldsOriginRef,
-	readQueuedInputRecord,
-	readQueuedInputRecordKey,
-} from "../src/core/queued-input-record.ts";
 import { SystemOneUsageRefusal } from "../src/core/review/system-one-review-port.ts";
-import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { buildSessionStreamFn, markGuardedProviderHandoffStream } from "../src/core/session-stream-chain.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import {
@@ -197,11 +195,12 @@ import {
 	RunTurnOrigin,
 } from "../src/core/turn-origin.ts";
 import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
-import { latestUsageWake } from "../src/core/usage-wake-record.ts";
+import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { SYSTEM_TIMER_PORT, SYSTEM_TIMER_SOURCE, type TimerPort } from "../src/core/util/timer-port.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import { assertOutboxClaim, claimThenEffect, type OutboxClaim } from "../src/kernel/outbox.ts";
 import { shouldReleaseOutboxClaim, stepOutboxState } from "../src/kernel/outbox-machine.ts";
+import { isOwnerSpokenInputId, type OwnerInputId, OwnerInputLedger } from "../src/kernel/owner-input-ledger.ts";
 import { ownerInputIdOf, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { withStreamIdleWatchdog } from "../src/kernel/reliability/index.ts";
 import { ParentInputIndex, parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";
@@ -219,6 +218,7 @@ import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
 import { stampTurnOrigin } from "../src/kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
+import { latestUsageWake } from "../src/kernel/usage-wake-record.ts";
 import { strictCanonicalJson } from "../src/kernel/utils/strict-canonical-json.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 

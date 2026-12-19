@@ -3,8 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, createEmptyUsage, type UserMessage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
-import { recordLiveWorkerHandoff, recordLiveWorkerReport } from "../src/core/delegation/worker-handoff-provenance.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import { ContinuousChatHost, type ContinuousChatHostOptions } from "../src/core/memory/continuous-chat-host.ts";
 import { CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE } from "../src/core/memory/continuous-chat-ingest.ts";
@@ -19,6 +17,8 @@ import {
 } from "../src/core/memory/continuous-chat-tree.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
+import { recordLiveWorkerHandoff, recordLiveWorkerReport } from "../src/core/util/worker-handoff-provenance.ts";
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/kernel/background-tool-handoff-text.ts";
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
 import { NO_ADDITIONAL_ANGLE_MARKER } from "../src/kernel/session/parent-input-custom-types.ts";
 import { PROACTIVE_ANGLE_CUSTOM_TYPE, parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";

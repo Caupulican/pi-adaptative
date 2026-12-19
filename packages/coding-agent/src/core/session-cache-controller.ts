@@ -26,6 +26,7 @@ import type { CacheCustody } from "./context/cache-custody.ts";
 import type { CacheKnowledge, CompactionCacheFacts } from "./context/cache-knowledge.ts";
 import { CacheLaneGuard } from "./context/cache-lane-guard.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
+import type { ContextEngine } from "./context-engine/index.ts";
 import type { WorkerResponseObservation } from "./delegation/worker-attempt-executor.ts";
 import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
 import type { ContextUsage } from "./extensions/index.ts";
@@ -51,7 +52,7 @@ import {
 } from "./objective-execution/objective-route.ts";
 import type { CacheDecisionRow, DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
 import type { ObjectiveContract } from "./orchestration/contracts.ts";
-import { latestRequestSnapshot } from "./request-snapshot-fingerprints.ts";
+import { latestRequestSnapshot } from "./orchestration/request-snapshot-fingerprints.ts";
 import { MAX_DELEGATE_STATUS_OUTPUT_BYTES } from "./tools/delegate-status.ts";
 
 const ZERO_WORKER_PRICING: EffectiveModelPricing = {
@@ -100,6 +101,7 @@ export interface SessionCacheControllerDeps {
 	): Promise<void>;
 	/** Reports a host failure the session keeps running through. */
 	warn(message: string): void;
+	contextEngine?: ContextEngine;
 }
 
 export class SessionCacheController {
@@ -217,6 +219,8 @@ export class SessionCacheController {
 	 */
 	atColdMoment(reason: string): void {
 		this.custody.flushColdMoment(reason);
+		this.deps.contextEngine?.markCold();
+		this.deps.contextEngine?.drainColdMoment(reason);
 		this.deps.drainDeferredSkills?.(reason);
 		if (this.deps.advancePromptDate()) {
 			this.custody.sanction("date", `the prompt's date advanced (${reason})`);

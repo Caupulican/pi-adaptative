@@ -1,12 +1,12 @@
 import type { Message } from "@caupulican/pi-ai";
 import { Value } from "typebox/value";
 import { assistantResultText } from "../../kernel/assistant-answer.ts";
+import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { sessionLifecycleToolIdentityKey } from "../../kernel/session/lifecycle-ledger.ts";
 import { executionContextScope } from "../../kernel/tool-invocation-binding.ts";
 import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
-import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { reconcileAttemptUsage } from "../orchestration/attempt-usage.ts";
 import type { AttemptUsageSnapshot, ExecutionGrant, ResourcePointer, RiskBudget } from "../orchestration/contracts.ts";

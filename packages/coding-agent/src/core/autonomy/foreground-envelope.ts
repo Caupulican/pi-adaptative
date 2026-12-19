@@ -1,6 +1,6 @@
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import { requiredEnvelopeCapabilities } from "../tool-capability-policy.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
 
 /**
  * Background lanes carry hand-authored {@link CapabilityEnvelope}s; foreground turns have none, so

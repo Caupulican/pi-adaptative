@@ -12,6 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { CHAT_CONFIG_VERSION } from "../../kernel/chat-constants.ts";
 import {
 	isMissingFileError,
 	readTextIfPresent,
@@ -24,7 +25,6 @@ import { isWorkerSession } from "../session-role.ts";
 import { appendBoundedJsonLineSync } from "../util/bounded-jsonl.ts";
 import { assertPrivateWindowsPath, ensurePrivateWindowsDirectory } from "../util/private-windows-state.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
-import { CHAT_CONFIG_VERSION } from "./constants.ts";
 import { isPeerRecord } from "./peer.ts";
 
 export type ChatConfig = {

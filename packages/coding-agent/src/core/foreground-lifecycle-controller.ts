@@ -1,4 +1,5 @@
 import type { AssistantMessage, ToolResultMessage } from "@caupulican/pi-ai";
+import { humanInputToolName } from "../kernel/human-input-request.ts";
 import type {
 	Agent,
 	AgentMessage,
@@ -23,14 +24,13 @@ import type {
 	SessionRequestSnapshotInput,
 } from "../kernel/session/session-manager.ts";
 import { sessionLifecycleToolIdentityKey } from "../kernel/session/session-manager.ts";
-import { getResumableHumanInputSnapshot } from "./human-input.ts";
-import { humanInputToolName } from "./human-input-request.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import type { RoutedCommitScope } from "./model-router/session-buffer.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
+import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
+import { buildRequestSnapshotInput } from "./orchestration/request-snapshot-fingerprints.ts";
 import { dumpProviderRequest } from "./request-dump.ts";
-import { buildRequestSnapshotInput } from "./request-snapshot-fingerprints.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
-import { getMutationLockScope } from "./tools/file-mutation-queue.ts";
+import { getMutationLockScope } from "./util/file-mutation-queue.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 /**

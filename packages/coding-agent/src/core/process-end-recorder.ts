@@ -1,6 +1,6 @@
 import { writeSync } from "node:fs";
+import { describeCause } from "../kernel/terminal-warnings.ts";
 import { type CrashRecordClass, writeCrashRecord } from "./crash-record.ts";
-import { describeCause } from "./terminal-warnings.ts";
 
 /** A thrown value's stack, or its cause text when it has none; never throws. The detail an end's record carries. */
 export function thrownDetail(thrown: unknown): string {

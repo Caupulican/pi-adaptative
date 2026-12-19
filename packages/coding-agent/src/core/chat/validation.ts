@@ -1,4 +1,3 @@
-import { isRecordObject } from "../util/value-guards.ts";
 import {
 	DEFAULT_TIMEOUT_MS,
 	MAX_ENVELOPE_BYTES,
@@ -7,7 +6,8 @@ import {
 	MAX_METADATA_BYTES,
 	MAX_TIMEOUT_MS,
 	MESSAGE_ID_PATTERN,
-} from "./constants.ts";
+} from "../../kernel/chat-constants.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 export type AgentSendInput = {
 	to: string | string[];

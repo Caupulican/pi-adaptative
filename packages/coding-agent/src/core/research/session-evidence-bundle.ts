@@ -1,5 +1,5 @@
+import type { EvidenceBundle } from "../../kernel/autonomy-contracts.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import type { EvidenceBundle } from "../autonomy/contracts.ts";
 import {
 	appendSessionSnapshot,
 	getLatestSessionSnapshot,

@@ -3,8 +3,8 @@
  * room it reports back. Every term here is a code fact; the scheduler never asks a model whether there is room.
  */
 
+import type { TaskBrief } from "../../kernel/comms-records.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { TaskBrief } from "../comms/comms-records.ts";
 import type {
 	HarnessCapability,
 	OrchestrationThinkingLevel,

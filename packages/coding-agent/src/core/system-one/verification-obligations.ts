@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { canonicalPathScopeIdentity } from "../../kernel/path-scope.ts";
 import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isNonNegativeSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 

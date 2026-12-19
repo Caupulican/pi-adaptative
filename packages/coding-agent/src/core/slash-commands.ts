@@ -1,4 +1,4 @@
-import type { SourceInfo } from "./source-info.ts";
+import type { SourceInfo } from "../kernel/source-info.ts";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
 

@@ -22,7 +22,9 @@
 
 import { isIP } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
+import { safeRealpathSync } from "../../kernel/path-scope.ts";
+import { readOnlyShellViolation } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import {
 	classifyAllEdgeOperations,
 	classifyOutwardEdgeOperations,
@@ -38,7 +40,6 @@ import {
 	laneReadRoots,
 	laneRunsOffline,
 } from "../autonomy/lane-shell-scope.ts";
-import { safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { SessionConfinement } from "../autonomy/session-confinement.ts";
 import {
 	privatePathBoundary,
@@ -47,10 +48,8 @@ import {
 	sessionReadScope,
 } from "../autonomy/session-read-scope.ts";
 import { workerCommandRestrictions } from "../autonomy/worker-run-environment.ts";
-import { readOnlyShellViolation } from "../model-router/read-only-shell-policy.ts";
 import { refuseLocalPush } from "../objective-execution/local-commit-delivery.ts";
 import { readEntrySync } from "../process-matrix/store.ts";
-import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../process-scratch.ts";
 import { assessCommandOutputExposure, type CommandOutputExposure } from "../secrets/command-output-exposure.ts";
 import {
 	type CredentialExposureBoundary,
@@ -59,6 +58,7 @@ import {
 	isProtectedCredentialPath,
 } from "../secrets/credential-exposure-guard.ts";
 import { statIfPresentSync } from "../util/atomic-file.ts";
+import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import { watchCommandEnvironment } from "../watches/watch-command-base.ts";
 import { assertReachableAddress, type PublicWebPolicy } from "../web/public-web-client.ts";
 import { isWatchGlob, splitWatchPattern, type WatchCondition } from "./watch-contract.ts";

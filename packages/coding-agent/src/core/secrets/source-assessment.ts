@@ -2,7 +2,7 @@
  * Which one program source file a call prints whole from its first line, so the credential mask may read it as source,
  * and whether a final result really holds that whole output.
  */
-import { extractToolPathArguments } from "../autonomy/envelope-enforcement.ts";
+import { extractBuiltinToolPathArguments } from "../../kernel/boundary-ports.ts";
 import { isProgramSourcePath } from "./program-source-path.ts";
 import { type SourceFileOutput, sourceFileOfShellLine } from "./source-output-rule.ts";
 
@@ -26,7 +26,7 @@ function readsFromTheFirstLine(args: Record<string, unknown>): boolean {
 export function callPrintsProgramSource(toolName: string, args: Record<string, unknown>): SourceFileOutput | undefined {
 	switch (toolName) {
 		case "read": {
-			const paths = extractToolPathArguments(toolName, args);
+			const paths = extractBuiltinToolPathArguments(toolName, args);
 			const [path] = paths;
 			if (paths.length !== 1 || path === undefined) return undefined;
 			return readsFromTheFirstLine(args) && isProgramSourcePath(path)

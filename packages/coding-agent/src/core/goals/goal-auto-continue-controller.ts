@@ -2,13 +2,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AgentBusyError } from "../../kernel/agent.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isRunAdmissionRefusal } from "../../kernel/run-admission.ts";
 import type {
 	AgentSessionEvent,
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
 	PromptOptions,
 } from "../agent-session.ts";
-import { isRunAdmissionRefusal } from "../run-admission.ts";
 import type { AutonomySettings } from "../settings/settings-schema.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import {

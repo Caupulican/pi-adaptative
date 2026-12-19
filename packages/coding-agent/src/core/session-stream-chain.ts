@@ -11,7 +11,6 @@ import { type StreamIdleOptions, withStreamIdleWatchdog } from "../kernel/reliab
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AuthCredential } from "./auth-storage.ts";
 import { accountWindowsFor } from "./fleet/capacity/account-window.ts";
-import { constrainStreamIdleToHttpTimeout } from "./http-dispatcher.ts";
 import type { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { isLocalExecutionModel } from "./models/model-endpoint.ts";
 import { formatModelRef } from "./models/model-identity.ts";
@@ -48,6 +47,7 @@ import type {
 	StreamStallSettings,
 } from "./settings/settings-schema.ts";
 import { resolveStreamStallBudget } from "./stream-stall-budget.ts";
+import { constrainStreamIdleToHttpTimeout } from "./util/http-dispatcher.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SessionStreamChainSettingsSource {

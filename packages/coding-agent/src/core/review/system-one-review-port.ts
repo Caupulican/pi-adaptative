@@ -254,5 +254,4 @@ export interface SystemOneReviewPort {
 	): Promise<SystemOneReviewRecord>;
 }
 
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import type { RequestSpendBudget } from "../cost/request-spend-budget.ts";
+import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";

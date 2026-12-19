@@ -9,9 +9,9 @@
  * admission holds when a check is attached.
  */
 
+import { readOnlyShellViolation } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { SessionConfinement } from "../autonomy/session-confinement.ts";
-import { readOnlyShellViolation } from "../model-router/read-only-shell-policy.ts";
 import { assessCommandOutputExposure } from "../secrets/command-output-exposure.ts";
 import { type CredentialExposureBoundary, credentialToolBlockReason } from "../secrets/credential-exposure-guard.ts";
 import type { RequirementCheck } from "./goal-state.ts";

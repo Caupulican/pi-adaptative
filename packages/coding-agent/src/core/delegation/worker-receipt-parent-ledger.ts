@@ -12,7 +12,10 @@ import {
 	type WorkerReceiptCandidate,
 	type WorkerReceiptPublication,
 } from "../orchestration/worker-receipt-publication.ts";
-import { classifyCustomEntryPersisted, MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
+import {
+	classifyCustomEntryPersisted,
+	MAX_PERSISTED_CUSTOM_ENTRY_BYTES,
+} from "../storage/session-entry-persistence.ts";
 import { WORKER_RECEIPTS_CUSTOM_TYPE } from "../work-units.ts";
 import { WORKER_CLAIM_CUSTOM_TYPE } from "./session-worker-claim.ts";
 import { isWorkerReceiptAnchorCurrent } from "./worker-receipt-origin.ts";

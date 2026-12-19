@@ -1,3 +1,4 @@
+import type { CapabilityEnvelope, GateOutcome } from "../../kernel/autonomy-contracts.ts";
 import type { ExecutionPathAuthority } from "../../kernel/index.ts";
 import {
 	resolveToolCallCapabilities,
@@ -6,7 +7,6 @@ import {
 	toolUsesPathScope,
 } from "../tool-capability-policy.ts";
 import { describeCapabilityRequirementForTool, hasCapabilityPolicyForTool } from "./approval-gate.ts";
-import type { CapabilityEnvelope, GateOutcome } from "./contracts.ts";
 import {
 	assessPathWithinEnvelopeAsync,
 	assessPathWithinEnvelopeSync,

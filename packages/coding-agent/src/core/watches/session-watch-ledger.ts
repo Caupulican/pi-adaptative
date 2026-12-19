@@ -30,7 +30,7 @@ import {
 	type WatchFiredEvent,
 } from "../routines/watch-contract.ts";
 import { parseWorkerWatchScope, type WorkerWatchScope } from "../routines/worker-watch-scope.ts";
-import { readSessionLedger, sessionLedgerPath } from "../session-ledger.ts";
+import { readSessionLedger, sessionLedgerPath } from "../storage/session-ledger.ts";
 import type { TurnAuthority } from "../turn-origin.ts";
 import { setAsideUnreadableSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";

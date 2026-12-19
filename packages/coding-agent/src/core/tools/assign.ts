@@ -1,15 +1,15 @@
 import { Type } from "typebox";
-import { harnessLog } from "../../kernel/harness-log.ts";
-import { ASSIGN_TOOL_NAME, WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
-import type { AgentToolResult } from "../../kernel/types.ts";
-import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import {
 	MAX_TASK_DONE_CHARS,
 	MAX_TASK_GOAL_CHARS,
 	MAX_TASK_NOTE_CHARS,
 	MAX_TASK_OUT_OF_SCOPE,
 	renderCommsErrView,
-} from "../comms/comms-records.ts";
+} from "../../kernel/comms-records.ts";
+import { harnessLog } from "../../kernel/harness-log.ts";
+import { ASSIGN_TOOL_NAME, WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
+import type { AgentToolResult } from "../../kernel/types.ts";
+import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import { assignBatchContext } from "./assign-batch-context.ts";

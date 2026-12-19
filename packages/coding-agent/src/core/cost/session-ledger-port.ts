@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { type SemanticUsageLedgerIdentity, sameIdentity } from "../../kernel/cost-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
+import { classifyCustomEntryPersisted } from "../storage/session-entry-persistence.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, type SemanticUsageReport } from "./usage-records.ts";
 

@@ -6,6 +6,7 @@
  * - Direct calls from modes that need bash execution
  */
 
+import type { BashOperations, BashResult } from "../kernel/tool-contracts/bash-schema.ts";
 import { sanitizeBinaryOutput } from "../kernel/utils/shell-output.ts";
 import { stripAnsi } from "../utils/ansi.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
@@ -13,7 +14,6 @@ import { getAgentDir } from "./storage/runtime-config.ts";
 import { prepareFilteredGit } from "./tools/git-filter.ts";
 import { prepareFilteredGitDisplay } from "./tools/git-filter-display.ts";
 import { OutputAccumulator } from "./tools/output-accumulator.ts";
-import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
 import { createShellOutputDecoder } from "./tools/shell-output-decoder.ts";
 
 export interface BashExecutorOptions {

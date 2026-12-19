@@ -6,9 +6,7 @@ import { saveSessionGoal } from "../src/core/goals/goal-snapshot-admission.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { getLatestGoalStateSnapshot } from "../src/core/goals/session-goal-state.ts";
 import { GoalExecutionCustody } from "../src/core/objective-execution/current-objective-execution.ts";
-import { appendQueuedInputRecord, readQueuedInputRecord } from "../src/core/queued-input-record.ts";
-import { LatestCompactionEntryScan } from "../src/core/session-entry-index.ts";
-import { awaitSessionMutation, runOrQueueCustomEntry } from "../src/core/session-mutation-queue.ts";
+import { appendQueuedInputRecord, readQueuedInputRecord } from "../src/core/orchestration/queued-input-record.ts";
 import {
 	captureActiveSessionBranch,
 	captureSessionBinding,
@@ -22,6 +20,8 @@ import { SessionMutationBusyError } from "../src/kernel/session/session-append-o
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { sessionDirectorySearch } from "../src/kernel/session/session-listing.ts";
 import { getDefaultSessionDirCandidates, SessionManager } from "../src/kernel/session/session-manager.ts";
+import { LatestCompactionEntryScan } from "../src/kernel/session-entry-index.ts";
+import { awaitSessionMutation, runOrQueueCustomEntry } from "../src/kernel/session-mutation-queue.ts";
 import { stampTurnOrigin } from "../src/kernel/turn-origin-stamp.ts";
 import { createEmptyUsage } from "../src/kernel/usage.ts";
 import { stampWorkerControl } from "../src/kernel/worker-control-stamp.ts";

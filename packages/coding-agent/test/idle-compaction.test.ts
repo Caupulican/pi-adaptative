@@ -5,7 +5,7 @@ import {
 	resolveEffectiveModelPricing,
 } from "../src/core/compaction/early-compaction-economics.ts";
 import { IdlePreparation } from "../src/core/compaction/idle-preparation.ts";
-import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
+import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 
 afterEach(() => {
 	vi.useRealTimers();

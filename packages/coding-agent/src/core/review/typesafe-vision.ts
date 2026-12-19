@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
+import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
 import {
 	SystemOneReviewError,
 	type SystemOneReviewPort,

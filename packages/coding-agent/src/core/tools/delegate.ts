@@ -1,12 +1,4 @@
 import { type Static, Type } from "typebox";
-import type { ExecutionContext } from "../../kernel/index.ts";
-import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
-import { stringifySessionJson } from "../../kernel/session/session-json.ts";
-import { WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
-import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { formatWallClockCap } from "../autonomy/bounded-completion.ts";
-import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import {
 	COMMS_RECORD_VERSION,
 	type CommsResultEnvelope,
@@ -27,7 +19,15 @@ import {
 	type TaskOutputKind,
 	taskBriefProblem,
 	taskBriefVersionFor,
-} from "../comms/comms-records.ts";
+} from "../../kernel/comms-records.ts";
+import type { ExecutionContext } from "../../kernel/index.ts";
+import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
+import { stringifySessionJson } from "../../kernel/session/session-json.ts";
+import { WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
+import { formatWallClockCap } from "../autonomy/bounded-completion.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
+import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import { isIncompatibleReuse, reuseAcceptedMessage, reuseRefusal } from "../delegation/delegate-reuse-start.ts";
 import type { SessionRootReply } from "../delegation/session-root-mailbox.ts";
 import {

@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import path from "node:path";
+import { findRepositoryGitPaths, isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { getMachineCredentialBootstrapFiles } from "../secrets/credential-machine-session.ts";
 import {
 	AGENT_ROOT_DIRECTORY_NAMES,
@@ -16,7 +17,6 @@ import {
 	stateDir,
 } from "../storage/agent-paths.ts";
 import type { ProtectedWritePaths } from "./edge-policy.ts";
-import { findRepositoryGitPaths, isPathWithinScope, safeRealpathSync } from "./path-scope.ts";
 
 /** The project's own harness settings file: denied to a lane's file tools, but a file of the project, not harness storage. */
 export function projectLaneSettingsPath(cwd: string): string {

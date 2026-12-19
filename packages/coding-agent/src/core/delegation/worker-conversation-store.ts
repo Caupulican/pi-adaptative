@@ -47,9 +47,14 @@ import {
 	workerConversationMetadataFile,
 	workerTranscriptLocation,
 } from "../../kernel/session/worker-storage-identity.ts";
+import {
+	encodeWorkerTranscriptReference,
+	parseWorkerTranscriptReference,
+} from "../../kernel/session/worker-transcript-reference.ts";
 import type { AgentMessage, AgentMessageOrigin } from "../../kernel/types.ts";
 import { addUsage, createEmptyUsage, getSessionEntryUsage } from "../../kernel/usage.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { WeakValueCache } from "../../kernel/weak-value-cache.ts";
 import {
 	parseWorkerControlRecord,
 	stampWorkerControl,
@@ -76,6 +81,7 @@ import type {
 	AttemptUsageSnapshot,
 	ResourcePointer,
 } from "../orchestration/contracts.ts";
+import { buildRequestSnapshotInput } from "../orchestration/request-snapshot-fingerprints.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
 import {
 	acquireSpecialistContext,
@@ -90,13 +96,11 @@ import {
 } from "../orchestration/specialist-context-ownership.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
-import { buildRequestSnapshotInput } from "../request-snapshot-fingerprints.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { OrchestrationHome } from "../storage/agent-paths.ts";
 import { currentSynchronousFileLockScope, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPlainRecord, isRecordObject, SHA256_HEX } from "../util/value-guards.ts";
-import { WeakValueCache } from "../weak-value-cache.ts";
 import {
 	collectBoundedWorkerClaimChangedFiles,
 	MAX_WORKER_CLAIM_CHANGED_FILES,
@@ -140,7 +144,6 @@ import {
 	workerRecoveryToolResults,
 } from "./worker-transcript-projection.ts";
 import { type BoundedProviderContext, WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
-import { encodeWorkerTranscriptReference, parseWorkerTranscriptReference } from "./worker-transcript-reference.ts";
 
 export const WORKER_CHANGED_FILE_CUSTOM_TYPE = "worker-changed-file";
 export const EXISTING_WORKER_FILE_LOCK_OPTIONS = Object.freeze({ createParentDirectories: false });
@@ -228,15 +231,7 @@ export function projectConversation(
 	return { ...roots, resumeContext: reference.resumeContext, expectedLogicalAgentId: reference.logicalAgentId };
 }
 
-/**
- * Explicit, token-based retention for a durable worker transcript.
- *
- * This deliberately has no default: the worker model/context policy belongs to orchestration, not
- * the transcript store. Call only at a safe worker turn boundary, after all messages from that turn
- * have been durably committed. The execution controller provides `generateVerifiedCompaction`
- * through the shared model-aware pipeline; this store owns only preparation, append-only apply,
- * and its deterministic verified fallback.
- */
+/** Explicit token-based retention policy applied at safe worker turn boundaries (no default). */
 export interface WorkerConversationRetentionPolicy {
 	/** Maximum provider-visible context tokens after a checkpoint is applied. */
 	maxContextTokens: number;

@@ -7,16 +7,16 @@
  * applies each step's result to the plan.
  */
 
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import {
 	MAX_TASK_GOAL_CHARS,
 	MAX_TASK_NOTE_CHARS,
 	MAX_TASK_REF_CHARS,
 	MAX_TASK_REFS,
 	taskBriefVersionFor,
-} from "../comms/comms-records.ts";
+} from "../../kernel/comms-records.ts";
+import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
+import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import { WorkerLaneIsolation, type WorkerLaneIsolationDeps } from "../delegation/worker-lane-isolation.ts";
-import type { Outcome } from "../delegation/worker-outcome-contract.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import { laneBranch } from "../worktree-sync/git-engine.ts";
 import type { LandingItem, LaneLanding } from "../worktree-sync/lane-landing.ts";

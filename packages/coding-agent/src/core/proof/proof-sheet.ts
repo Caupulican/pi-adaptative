@@ -8,9 +8,9 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
+import { isAbandonedWorkerRefusal } from "../../kernel/worker-outcome-contract.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
-import { isAbandonedWorkerRefusal } from "../delegation/worker-outcome-contract.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
 import { englishText } from "../language/interface-text.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";

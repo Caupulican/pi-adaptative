@@ -1,11 +1,10 @@
 /** Original-owner evidence shared by reflection and durable knowledge learning. */
 
-import { mergeTextRanges } from "@caupulican/pi-tui";
+import { isCompatibleOwnerSourceEntry } from "../../kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { isCompatibleOwnerSourceEntry } from "../owner-input-ledger.ts";
 import {
 	appendSessionSnapshot,
 	decodeSessionSnapshotPayload,
@@ -66,17 +65,9 @@ export interface OwnerWords {
 	readonly pasted?: readonly OwnerTextRange[];
 }
 
-/**
- * Ranges in the canonical form a record stores: integral, inside `[0, length)`, non-empty, sorted, with overlapping or
- * touching ranges merged.
- */
-export function normalizeOwnerRanges(ranges: readonly OwnerTextRange[] | undefined, length: number): OwnerTextRange[] {
-	return mergeTextRanges(
-		(ranges ?? [])
-			.filter((range) => Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end))
-			.map((range) => ({ start: Math.max(0, range.start), end: Math.min(length, range.end) })),
-	);
-}
+import { normalizeOwnerRanges } from "../../kernel/boundary-ports.ts";
+
+export { normalizeOwnerRanges };
 
 /** The part of `ranges` inside `[start, end)` of a text, in offsets of that slice. */
 export function sliceOwnerRanges(

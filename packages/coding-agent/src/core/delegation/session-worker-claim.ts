@@ -1,5 +1,5 @@
+import type { WorkerClaim, WorkerRequest } from "../../kernel/autonomy-contracts.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import type { WorkerClaim, WorkerRequest } from "../autonomy/contracts.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import type { AttemptParentWrite } from "../orchestration/task-runtime-state.ts";
 import { decodeWorkerReceiptReview, type WorkerReceiptReview } from "../orchestration/worker-receipt-publication.ts";

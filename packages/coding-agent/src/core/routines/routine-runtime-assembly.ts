@@ -9,10 +9,10 @@
 
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { namedBotSessionRefusal, namedBotWindowRefusal } from "../bots/bot-execution-policy.ts";
 import { captureTeamScheduleTarget } from "../bots/bot-group-room.ts";
@@ -42,7 +42,7 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { findSteeredDelivery } from "../parent-input-steer.ts";
 import { rollingDayWindow } from "../proactivity/proactivity-controller.ts";
-import { sessionLedgerPath } from "../session-ledger.ts";
+import { sessionLedgerPath } from "../storage/session-ledger.ts";
 import { persistedSessionFile } from "../storage/session-snapshot.ts";
 import { latestBranchOrigin, turnAuthorityOf } from "../turn-origin.ts";
 import type { TimerPort } from "../util/timer-port.ts";

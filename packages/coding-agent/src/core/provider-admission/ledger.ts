@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { isProcessAlive } from "../process-liveness.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { KeyedSignal } from "../util/keyed-signal.ts";

@@ -1,9 +1,9 @@
+import type { LeaderAction } from "../../kernel/leader-action.ts";
 import type { AgentIdentityContract, ResourcePointer } from "../../kernel/session/agent-identity.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { BotPeerIdentity } from "./bot-peer.ts";
 import type { ObjectiveRouteOrigin } from "./dispatch-request-fields.ts";
-import type { LeaderAction } from "./leader-action.ts";
 import type { WorkerReceiptOrigin } from "./worker-receipt-origin.ts";
 import type { WorkerResultReceipts } from "./worker-result-receipts.ts";
 
@@ -18,13 +18,13 @@ export {
 	type ResourcePointerKind,
 } from "../../kernel/session/agent-identity.ts";
 
+import type { JsonObject, JsonValue, WorkerReportProgress } from "../../kernel/autonomy-contracts.ts";
 import { HARNESS_CAPABILITIES, type HarnessCapability } from "../../kernel/capability-contract.ts";
+import { renderTaskBrief, type TaskBrief } from "../../kernel/comms-records.ts";
+import { VALID_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { ExecutionContext } from "../../kernel/utils/paths.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
-import type { JsonObject, JsonValue, WorkerReportProgress } from "../autonomy/contracts.ts";
-import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
-import { VALID_THINKING_LEVELS } from "../thinking-level.ts";
 import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import type { WorkerContextForkReference } from "./worker-context-fork-reference.ts";
 

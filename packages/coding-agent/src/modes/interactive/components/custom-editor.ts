@@ -1,6 +1,6 @@
 import { Editor, type EditorComponent, type EditorOptions, type EditorTheme, type TUI } from "@caupulican/pi-tui";
-import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
 import { joinOwnerWords, type OwnerWords } from "../../../core/learning/owner-evidence-ledger.ts";
+import type { AppKeybinding, KeybindingsManager } from "../../../core/util/keybindings.ts";
 
 /** A recalled message must survive Enter without becoming a command or losing a literal >>. */
 export function recalledMessage(words: OwnerWords): OwnerWords {

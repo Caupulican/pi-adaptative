@@ -10,8 +10,8 @@
  * bot continues one session.
  */
 
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { OWNER_STOPPED_REASON, WHOLE_FLEET_STOP_SCOPE } from "../delegation/worker-fleet-stop.ts";
 import { nextWorkerDueAt, owesWorkerExecutionAt } from "../delegation/worker-owed-work.ts";

@@ -4,7 +4,6 @@ import { join } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
-import type { CapabilityEnvelope } from "../src/core/autonomy/contracts.ts";
 import { LaneToolAdmission } from "../src/core/autonomy/lane-tool-admission.ts";
 import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import { expandParams, type PathAliasTable } from "../src/core/context/path-alias-table.ts";
@@ -15,7 +14,6 @@ import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchest
 import { ORDINARY_INITIATIVE_RESERVATION } from "../src/core/ordinary-work-policy.ts";
 import { sessionToolApplicability } from "../src/core/tool-applicability-gate.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
-import { raceAbort } from "../src/core/tools/abortable-queue-wait.ts";
 import {
 	disposeMutationLockScope,
 	getMutationLockScope,
@@ -23,10 +21,11 @@ import {
 	retireToolCall,
 	withExclusiveMutationBarrier,
 	withFileMutationQueue,
-} from "../src/core/tools/file-mutation-queue.ts";
+} from "../src/core/util/file-mutation-queue.ts";
 import { isPlainContainer, NON_PLAIN, snapshotPlainData } from "../src/core/util/plain-data-snapshot.ts";
 import { PublicWebClient } from "../src/core/web/public-web-client.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
+import type { CapabilityEnvelope } from "../src/kernel/autonomy-contracts.ts";
 import {
 	type AgentContext,
 	type AgentTool,
@@ -37,6 +36,7 @@ import {
 import { messageContentRevision } from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { compactRetainedDetails } from "../src/kernel/session/message-retention.ts";
+import { raceAbort } from "../src/kernel/tool-contracts/abortable-queue-wait.ts";
 import {
 	cloneExecutionArgs,
 	cloneToolEventArgs,

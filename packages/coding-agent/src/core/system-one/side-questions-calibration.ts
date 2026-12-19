@@ -1,5 +1,5 @@
 /** Offline fit and held-out evaluation for verification side-question probability fixtures. */
-import { isNoulProbability } from "../decision/noul.ts";
+import { isNoulProbability } from "../../kernel/decision/noul.ts";
 import {
 	decideVerificationOperation,
 	predictVerificationOperation,

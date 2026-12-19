@@ -1,11 +1,11 @@
 import type { ToolCall } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/node.ts";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { isPassingTestVerification, retainedVerificationDetails } from "../../kernel/verification-obligations.ts";
 import type { BackgroundToolTaskRecord } from "../background-tool-task-controller.ts";
 import { findBackgroundToolTask } from "../background-tool-task-views.ts";
 import { textContentPrefix } from "../context/message-text.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import type { GoalToolDependencies, GoalToolEvidenceResolution, GoalUserEvidenceResolution } from "../tools/goal.ts";
 import { ownerMessagesNewestFirst } from "../turn-origin.ts";

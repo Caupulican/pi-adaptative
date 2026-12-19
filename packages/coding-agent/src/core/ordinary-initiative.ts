@@ -1,8 +1,8 @@
 /** A single earned review of a completed local change. The ordinary lease, not message text, owns this pass. */
 import { isAbsolute, relative, resolve } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { CapabilityEnvelope } from "../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
-import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
 import type { RunToolManifests } from "./autonomy-status/tool-manifest.ts";
 import {
 	type InitiativeDecision,

@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { readNoul } from "../decision/noul.ts";
+import { readNoul } from "../../kernel/decision/noul.ts";
 import {
 	ADVISORY_NOUL_BAND_THRESHOLDS,
 	choiceProbability,
 	choiceRunnerUp,
 	SUPERVISION_CHOICE_MIN_MARGIN,
 	SUPERVISION_CHOICE_MIN_PROB,
-} from "../decision/thresholds.ts";
+} from "../../kernel/decision/thresholds.ts";
 import {
 	compileDecisionProgramForCheckpoint,
 	WORKER_SUPERVISION_STATES,

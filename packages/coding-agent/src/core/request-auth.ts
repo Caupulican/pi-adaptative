@@ -3,7 +3,7 @@ import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import type { Api, Model, SimpleStreamOptions } from "@caupulican/pi-ai/types";
 
 import type { ProviderRequestConfig } from "./models-config-schema.ts";
-import { bindConfigValueInputs, resolveHeadersOrThrow } from "./resolve-config-value.ts";
+import { bindConfigValueInputs, resolveHeadersOrThrow } from "./util/resolve-config-value.ts";
 
 export interface RequestAuth {
 	canCacheAccountIdentity?: boolean;

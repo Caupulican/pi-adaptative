@@ -1,4 +1,4 @@
-import { readBoundedResponse } from "../bounded-response.ts";
+import { readBoundedResponse } from "../../kernel/bounded-response.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
 import { isLoopbackModelEndpoint } from "./model-endpoint.ts";
 

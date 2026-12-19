@@ -14,14 +14,14 @@
 
 import { existsSync, realpathSync, statSync } from "node:fs";
 import nodePath from "node:path";
+import { type NoulReading, noulBand } from "../../kernel/decision/noul.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { safeRealpathSync } from "../../kernel/path-scope.ts";
 import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { commandFromToolArgs } from "../acquisition/acquisition-boundary.ts";
 import { computeScriptFileHash } from "../automation/task-automation-hash.ts";
 import { classifyAllEdgeOperations, shellInvocations } from "../autonomy/edge-policy.ts";
-import { safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
-import { type NoulReading, noulBand } from "../decision/noul.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import { noulProbability } from "./answer-acceptance.ts";
 import { decideByAuthority, type JudgmentReading } from "./authority-line.ts";

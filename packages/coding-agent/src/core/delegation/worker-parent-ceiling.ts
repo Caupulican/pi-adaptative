@@ -13,9 +13,9 @@
  * request's own paths are (`WorkerLanePlacement`).
  */
 
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { SessionConfinement } from "../autonomy/session-confinement.ts";
 import type { HarnessCapability } from "../orchestration/contracts.ts";
 import type { SessionCapabilities } from "../session-standing.ts";

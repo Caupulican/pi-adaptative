@@ -1,8 +1,8 @@
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import type { BroadQueryTracker } from "../context/tool-output-packer.ts";
-import { awaitPreflight } from "../preflight.ts";
+import type { ReadOperationFactory } from "../util/read-operation-context.ts";
 import { defaultFffSearchBackend, type FffSearchBackend } from "./fff-search-backend.ts";
-import type { ReadOperationFactory } from "./read-operation-context.ts";
 import { defaultSearchRouter, type SearchRouter } from "./search-router.ts";
 
 /** Detach the caller from a pending read. The backend still owns any required cleanup. */

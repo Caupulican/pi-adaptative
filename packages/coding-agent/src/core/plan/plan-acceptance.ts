@@ -17,7 +17,7 @@
  * The judgments themselves live in `system-one/plan-graph-review.ts`; this module only combines them with the facts.
  */
 
-import { MAX_TASK_GOAL_CHARS, MAX_TASK_NOTE_CHARS } from "../comms/comms-records.ts";
+import { MAX_TASK_GOAL_CHARS, MAX_TASK_NOTE_CHARS } from "../../kernel/comms-records.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { OperationEffectEngine } from "../system-one/operation-classifier.ts";

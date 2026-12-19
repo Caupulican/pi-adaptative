@@ -1,6 +1,7 @@
 /** Keep a few recently used plain specialists ready. The runtime retains each retired transcript and receipt. */
 
-import type { WorkerClaim } from "../autonomy/contracts.ts";
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
+import { isAbandonedWorkerRefusal } from "../../kernel/worker-outcome-contract.ts";
 import { hostFindingBlockerLine } from "../autonomy/host-findings.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
@@ -18,7 +19,6 @@ import { attemptAwaitsParent, attemptVerification } from "../orchestration/verif
 import { generatedWorkerLaneNumber } from "../orchestration/worker-lane-id.ts";
 import { workerTerminalNotificationId } from "../orchestration/worker-terminal-notification.ts";
 import { deriveWorkerDispositionFromProjections } from "./worker-disposition.ts";
-import { isAbandonedWorkerRefusal } from "./worker-outcome-contract.ts";
 import { sameOutcomeAttempt } from "./worker-outcome-words.ts";
 import { recentSpecialistFirst } from "./worker-specialization-match.ts";
 

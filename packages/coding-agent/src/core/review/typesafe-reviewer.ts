@@ -2,12 +2,16 @@ import { randomUUID } from "node:crypto";
 import { combineAbortSignals } from "@caupulican/pi-ai/abort-signals";
 import { type ProviderRetryOptions, retryProviderRequest } from "@caupulican/pi-ai/provider-retry";
 import type * as Undici from "undici";
+import { readBoundedResponse } from "../../kernel/bounded-response.ts";
+import {
+	type AccountingOrigin,
+	isRequestSpendRefusal,
+	type RequestSpendBudget,
+	RequestSpendRefusal,
+} from "../../kernel/cost-contracts.ts";
+import { choiceProbability } from "../../kernel/decision/thresholds.ts";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { readBoundedResponse } from "../bounded-response.ts";
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import { isRequestSpendRefusal, type RequestSpendBudget, RequestSpendRefusal } from "../cost/request-spend-budget.ts";
-import { choiceProbability } from "../decision/thresholds.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { redactCredentialContent } from "../secrets/credential-model-content.ts";
 import { redactTypeSafeKeys, TYPESAFE_API_CREDENTIAL } from "../security/secret-text.ts";

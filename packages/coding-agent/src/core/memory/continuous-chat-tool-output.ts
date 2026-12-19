@@ -5,8 +5,8 @@ import {
 	LOOKUP_TOOL_NAME,
 	MAX_LOOKUP_REQUESTS,
 } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import { formatStructuredOutputCounts } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { getToolResultArtifactIds } from "../context/context-tool-result.ts";
-import { formatStructuredOutputCounts } from "../tools/output-reduction-types.ts";
 import {
 	parseToolOutputFidelity,
 	type ToolOutputFidelity,

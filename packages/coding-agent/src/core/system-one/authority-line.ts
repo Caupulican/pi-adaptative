@@ -12,7 +12,7 @@
  * This is the one table; the steering plane and the decision graph read it, nothing re-derives it.
  */
 
-import { CHOICE_FOLLOW_UP, choiceProbability } from "../decision/thresholds.ts";
+import { CHOICE_FOLLOW_UP, choiceProbability } from "../../kernel/decision/thresholds.ts";
 
 export type AuthorityKind = "reversible_work" | "objective_transition" | "operation";
 

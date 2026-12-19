@@ -1,3 +1,4 @@
+import type { OutputReductionDetails } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -7,7 +8,6 @@ import {
 } from "../../kernel/utils/truncate.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import type { OutputPreview, OutputSnapshot } from "./output-accumulator.ts";
-import type { OutputReductionDetails } from "./output-reduction-types.ts";
 import { isProjectableTestCommand } from "./shell-test-command.ts";
 
 const MIN_PROJECTABLE_LINES = 24;

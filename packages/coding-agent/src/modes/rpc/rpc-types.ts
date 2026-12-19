@@ -9,14 +9,14 @@ import type { ImageContent, Model } from "@caupulican/pi-ai";
 import type { SessionStats, ToolProbeReport } from "../../core/agent-session.ts";
 import type { SessionAutonomyStatus } from "../../core/autonomy-status/autonomy-status.ts";
 import type { SelfCompactionInfo, SelfCompactionNowOutcome } from "../../core/compaction/self-compaction-controller.ts";
-import type { HumanInputAnswer, HumanInputPresentationRequest } from "../../core/human-input.ts";
 import type { OwnerTextRange } from "../../core/learning/owner-evidence-ledger.ts";
-import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
+import type { HumanInputAnswer, HumanInputPresentationRequest } from "../../core/orchestration/human-input.ts";
 import type { SlashCommandInfo } from "../../core/slash-commands.ts";
-import { isValidThinkingLevel } from "../../core/thinking-level.ts";
 import type { BashResult } from "../../core/tools/schemas/bash.ts";
 import type { AgentMessage, ThinkingLevel } from "../../kernel/index.ts";
 import type { CompactionResult } from "../../kernel/node.ts";
+import type { OwnerInputEnd } from "../../kernel/owner-input-ledger.ts";
+import { isValidThinkingLevel } from "../../kernel/thinking-level.ts";
 import { isRecordObject } from "../../kernel/utils/value-guards.ts";
 
 // ============================================================================

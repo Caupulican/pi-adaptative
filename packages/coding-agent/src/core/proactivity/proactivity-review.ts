@@ -1,10 +1,10 @@
 import { Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
+import { isOwnerSpokenInputId } from "../../kernel/owner-input-ledger.ts";
 import { parentInputOf } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE } from "../cost/usage-records.ts";
-import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
 import { messageContentText } from "../util/message-content-text.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

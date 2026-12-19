@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, opendirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
+import { canonicalPathScopeIdentity, isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { assertPortablePathSegment } from "../../utils/work-directory.ts";
-import { canonicalPathScopeIdentity, isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { isRealDirectory } from "../context/context-store-retention.ts";
 import { ignoreMissing, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";

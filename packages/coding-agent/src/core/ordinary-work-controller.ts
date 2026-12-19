@@ -1,6 +1,11 @@
 /** Branch-local ordinary owner work, anchored by its original user entry and recovered from canonical receipts. */
 
 import { randomUUID } from "node:crypto";
+import {
+	isCompatibleOwnerSourceEntry,
+	isOwnerSpokenInputId,
+	type OwnerInputDelivery,
+} from "../kernel/owner-input-ledger.ts";
 import { isOwnerProvenDead, ownProcessOwner } from "../kernel/reliability/owner-identity.ts";
 import {
 	inspectSessionLifecycle,
@@ -45,7 +50,6 @@ import {
 	ordinaryWorkerWaitDeadline,
 	pendingLaunchedAttempts,
 } from "./ordinary-work-wait.ts";
-import { isCompatibleOwnerSourceEntry, isOwnerSpokenInputId, type OwnerInputDelivery } from "./owner-input-ledger.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { entryTurnOrigin, isDecisiveOrigin, matchesOwnerBatch } from "./turn-origin.ts";

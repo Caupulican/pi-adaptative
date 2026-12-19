@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
 import * as os from "node:os";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import type { ExecutionPathAuthority } from "../../kernel/index.ts";
+import { isPathWithinScopeWithDialect, safeRealpathSync } from "../../kernel/path-scope.ts";
+import { awaitPreflight, requireSynchronousPreflight } from "../../kernel/preflight.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import {
@@ -9,40 +12,19 @@ import {
 	resolveExecutionPath,
 	toolPathSpellings,
 } from "../../kernel/utils/paths.ts";
-import { awaitPreflight, requireSynchronousPreflight } from "../preflight.ts";
 import {
 	isGrantedExtensionToolName,
 	resolveToolCallPathAccess,
 	type ToolPathAccess,
 } from "../tool-capability-policy.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
-import { isPathWithinScopeWithDialect, safeRealpathSync } from "./path-scope.ts";
 
 /**
  * Enforce the capability envelope's path grants and exclusions at dispatch, including tools with a bound path authority.
  */
 
-const PATH_ARGUMENT_KEYS = ["path", "file_path", "filePath", "cwd", "directory", "dir", "target"] as const;
-const PATH_LIST_ARGUMENT_KEYS = ["paths", "files", "referenced_image_paths"] as const;
+import { extractBuiltinToolPathArguments, extractPathArguments } from "../../kernel/boundary-ports.ts";
 
-export function extractPathArguments(params: unknown): string[] {
-	if (!params || typeof params !== "object") return [];
-	const record = params as Record<string, unknown>;
-	const found: string[] = [];
-	for (const key of PATH_ARGUMENT_KEYS) {
-		const value = record[key];
-		if (typeof value === "string" && value.length > 0) found.push(value);
-	}
-	for (const key of PATH_LIST_ARGUMENT_KEYS) {
-		const value = record[key];
-		if (Array.isArray(value)) {
-			for (const entry of value) {
-				if (typeof entry === "string" && entry.length > 0) found.push(entry);
-			}
-		}
-	}
-	return found;
-}
+export { extractPathArguments };
 
 const GRANTED_TOOL_PATH_KEY_WORDS: ReadonlySet<string> = new Set([
 	"path",
@@ -126,32 +108,11 @@ function extractGrantedToolPathArguments(params: unknown): string[] {
 /** Tool-aware path projection shared by every envelope/gateway enforcement boundary. */
 export function extractToolPathArguments(toolName: string, params: unknown): string[] {
 	const normalizedToolName = toolName.toLowerCase();
-	const paths = extractPathArguments(params);
+	const paths = extractBuiltinToolPathArguments(normalizedToolName, params);
 	if (isGrantedExtensionToolName(normalizedToolName)) {
 		for (const granted of extractGrantedToolPathArguments(params)) {
 			if (!paths.includes(granted)) paths.push(granted);
 		}
-	}
-	if (normalizedToolName === "secret_store" && params && typeof params === "object") {
-		const record = params as Record<string, unknown>;
-		if (record.action === "migrate" && Array.isArray(record.sources)) {
-			for (const source of record.sources) {
-				if (!source || typeof source !== "object" || !("path" in source)) continue;
-				const sourcePath = source.path;
-				if (typeof sourcePath === "string" && sourcePath.length > 0) paths.push(sourcePath);
-			}
-		}
-		if (record.action === "discover" && paths.length === 0) paths.push(".");
-	}
-	if (
-		paths.length === 0 &&
-		(normalizedToolName === "find" ||
-			normalizedToolName === "grep" ||
-			normalizedToolName === "ls" ||
-			normalizedToolName === "repo_read" ||
-			normalizedToolName === "pipeline")
-	) {
-		paths.push(".");
 	}
 	return paths;
 }

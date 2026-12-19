@@ -1,13 +1,14 @@
 /** The session model as a judge for knowledge and routine intake: one isolated, bounded and accounted structured submission. */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
+import { canonicalDigest } from "../../kernel/canonical.ts";
 import {
 	countsAgainstDollars,
 	RequestSpendBudget,
 	RequestSpendRefusal,
 	type SpendBilling,
-} from "../cost/request-spend-budget.ts";
+} from "../../kernel/cost-contracts.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import {
@@ -19,7 +20,6 @@ import {
 import { DecisionEngineProtocolError } from "../decision/protocol-error.ts";
 import type { MaintenanceUsageRoute } from "../review/system-one-review-port.ts";
 import type { AutoLearnSettings } from "../settings/settings-schema.ts";
-import { canonicalDigest } from "../steering/canonical.ts";
 import { runBoundedSubmissionCompletion } from "./bounded-submission-completion.ts";
 import { KNOWLEDGE_COLLECTION_OPERATION_PREFIX, knowledgeSpending } from "./knowledge-collector.ts";
 

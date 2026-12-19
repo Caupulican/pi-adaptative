@@ -10,12 +10,12 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { withSkillDefinitionLock } from "../skill-mutation.ts";
 import { computeSkillDigest } from "../skill-repair.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_FRONTMATTER_BYTES } from "../skills.ts";
 import { jaccard, tokenize } from "../tools/skill-audit.ts";
 import { withFileLock, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
+import { withSkillDefinitionLock } from "../util/skill-mutation.ts";
 import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 /** Per-promoted-skill signal the proposal logic reasons over. Pure data — no I/O. */

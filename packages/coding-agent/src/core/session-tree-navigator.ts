@@ -15,13 +15,13 @@ import { isInternalParentPrompt } from "../kernel/session/parent-input-custom-ty
 import { SessionAppendCommittedError, SessionAppendUncertainError } from "../kernel/session/session-append-receipt.ts";
 import type { BranchSummaryEntry } from "../kernel/session/session-entries.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { hasReportableUsage, reportSpawnedUsage, type SpawnedUsageReporter } from "../kernel/spawned-usage.ts";
 import { combineUsage } from "../kernel/usage.ts";
 import type { UsageComponent } from "../kernel/usage-components.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { ExtensionRunner, TreePreparation } from "./extensions/index.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
 import type { RequestAuth } from "./request-auth.ts";
-import { hasReportableUsage, reportSpawnedUsage, type SpawnedUsageReporter } from "./spawned-usage.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

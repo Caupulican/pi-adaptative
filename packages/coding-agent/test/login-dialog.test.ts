@@ -1,7 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { getKeybindings, setKeybindings, type TUI, wrapBracketedPaste } from "@caupulican/pi-tui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { LoginDialogComponent } from "../src/modes/interactive/components/login-dialog.ts";
 import { keyText } from "../src/presentation/keybinding-hints.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";

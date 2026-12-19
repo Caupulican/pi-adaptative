@@ -9,8 +9,8 @@ import {
 	type TerminalRows,
 	visibleWidth,
 } from "@caupulican/pi-tui";
-import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import type { KeybindingsManager } from "../../../core/util/keybindings.ts";
 import { primaryKeyText } from "../../../presentation/keybinding-hints.ts";
 import { getSelectionStyle, theme } from "../../../presentation/theme-model.ts";
 import type { HistoryViewport } from "../workbench-history-pager.ts";

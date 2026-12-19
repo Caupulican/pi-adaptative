@@ -1,9 +1,10 @@
 import type { ModelThinkingLevel, Transport } from "@caupulican/pi-ai";
+import type { CostGuardSettings } from "../../kernel/cost-guard.ts";
 import type { CoworkSettings } from "../../kernel/cowork-contracts.ts";
+import type { FastModePreference } from "../../kernel/fast-mode.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
 import type { ContextGcSettings } from "../context-gc.ts";
-import type { CostGuardSettings } from "../cost-guard.ts";
 import type {
 	HmoeIndependence,
 	HmoePreference,
@@ -11,7 +12,6 @@ import type {
 	HmoeTeamStrategy,
 	HmoeWeights,
 } from "../expert-routing/vocabulary.ts";
-import type { FastModePreference } from "../fast-mode.ts";
 import type { LanguageSetting } from "../language/language.ts";
 import type { DurableChangeLayer } from "../learning/learning-gate.ts";
 import type { WorkerModelPinsSettings } from "../orchestration/worker-model-pins.ts";

@@ -16,8 +16,8 @@ import type { ForegroundRouteSnapshot } from "../../../core/model-router-control
 import { isIdleProjection } from "../../../core/operator-projection/decision-stage-log.ts";
 import type { OperatorProjection } from "../../../core/operator-projection/types.ts";
 import { formatRouteValue } from "../../../core/route-text.ts";
-import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../../core/system-one/semantic-plane-health.ts";
+import type { SessionWorkState } from "../../../kernel/session-work-state.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { type OpenFinding, verificationSummary } from "../verification-commands.ts";
 import type { ActivityStatusRow } from "./activity-lane.ts";

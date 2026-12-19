@@ -4,12 +4,12 @@
  */
 
 import type { SessionBundleLease } from "./orchestration/session-bundle-lifecycle.ts";
+import { joinShutdownOperations, settleWithinShutdownBudget } from "./session-shutdown.ts";
 import {
 	type RuntimeGenerationAdmission,
 	RuntimeGenerationAdmissionError,
 	type RuntimeWorkLease,
-} from "./runtime-generation-admission.ts";
-import { joinShutdownOperations, settleWithinShutdownBudget } from "./session-shutdown.ts";
+} from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 

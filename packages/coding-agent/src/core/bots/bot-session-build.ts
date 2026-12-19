@@ -8,7 +8,6 @@
  */
 
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { namedAgentIdentity } from "../agent-identity.ts";
 import type { AgentSession } from "../agent-session.ts";
 import { contextFilesWithinReadScope } from "../delegation/worker-execution-policy.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -17,6 +16,7 @@ import { DefaultResourceLoader } from "../resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../sdk.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import type { SystemOneHostSource } from "../system-one/session-source.ts";
+import { namedAgentIdentity } from "../util/agent-identity.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import type { BotSessionDefinition } from "./bot-session-profile.ts";
 

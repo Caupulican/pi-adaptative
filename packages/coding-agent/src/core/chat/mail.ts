@@ -6,10 +6,10 @@
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { MAX_REPLY_HOPS } from "../../kernel/chat-constants.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { InboxEntry, InboxEnvelope, InboxJson } from "../messaging/inbox.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { MAX_REPLY_HOPS } from "./constants.ts";
 import { isPeerText } from "./peer.ts";
 import type { PeerRecord } from "./state.ts";
 

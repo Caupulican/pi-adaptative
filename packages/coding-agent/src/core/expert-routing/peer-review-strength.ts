@@ -1,7 +1,7 @@
 /** Checks the optional stronger-model claim separately from reviewer-session independence. */
 import type { Api, Model } from "@caupulican/pi-ai";
+import { choiceProbability, PEER_STRENGTH_MIN_PROBABILITY } from "../../kernel/decision/thresholds.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
-import { choiceProbability, PEER_STRENGTH_MIN_PROBABILITY } from "../decision/thresholds.ts";
 import { buildCapabilityCard, describeModelCard } from "./capability-card.ts";
 import type { PeerReviewRequest } from "./peer-review-contract.ts";
 import {

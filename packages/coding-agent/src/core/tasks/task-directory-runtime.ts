@@ -1,14 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { TSchema } from "typebox";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { createExecutionContext, type ExecutionAttachment, type ExecutionContext } from "../../kernel/utils/paths.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
 import { isPathWithinEnvelope } from "../autonomy/envelope-enforcement.ts";
 import { nativeParallelDispatchMetadata } from "../codemode/receipt.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { getToolCapabilityPolicy, isGrantedExtensionToolName } from "../tool-capability-policy.ts";
 import { disposeShellExecutionSession, disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
 import { createNativeTaskDirectoryBackend } from "./native-task-directory-backend.ts";

@@ -1,21 +1,21 @@
 import { join } from "node:path";
-import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
-import type { ExtensionAPI, ExtensionUIContext } from "../extensions/types.ts";
-import { expiredInboxKey, type InboxExpiredUnread } from "../messaging/inbox.ts";
-import { queuedRecordHoldsOriginRef } from "../queued-input-record.ts";
-import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { isWorkerSession } from "../session-role.ts";
-import { getBundledResourcesDir } from "../storage/runtime-config.ts";
-import { branchHoldsTurnRef } from "../turn-origin.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
-import { registerChatCommand } from "./commands.ts";
 import {
 	CHAT_CUSTOM_MESSAGE_TYPE,
 	CHAT_EXTENSION_NAME,
 	defaultChatStateRoot,
 	MAX_PENDING_VISIBLE_CARDS,
 	MAX_REPLY_HOPS,
-} from "./constants.ts";
+} from "../../kernel/chat-constants.ts";
+import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
+import type { ExtensionAPI, ExtensionUIContext } from "../extensions/types.ts";
+import { expiredInboxKey, type InboxExpiredUnread } from "../messaging/inbox.ts";
+import { queuedRecordHoldsOriginRef } from "../orchestration/queued-input-record.ts";
+import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
+import { isWorkerSession } from "../session-role.ts";
+import { getBundledResourcesDir } from "../storage/runtime-config.ts";
+import { branchHoldsTurnRef } from "../turn-origin.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
+import { registerChatCommand } from "./commands.ts";
 import { bindSessionIdentity, createRuntimeIdentity, resolveIdentity } from "./identity.ts";
 import { incomingPeerRecord, incomingPrompt, incomingSummary, lineCount } from "./incoming.ts";
 import { ChatMesh, type IncomingPeerMessage } from "./mesh.ts";

@@ -1,10 +1,10 @@
 import { minimatch } from "minimatch";
 import path from "path";
 import type { AgentTool } from "../../kernel/index.ts";
+import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { isRelativeContained, normalizeSlashes } from "../../kernel/utils/paths.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
-import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { type BroadQueryTracker, packSearchOutput, type SearchPackingOptions } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";

@@ -1,7 +1,7 @@
 import { isAbsolute, win32 } from "node:path";
+import type { TaskBrief } from "../../kernel/comms-records.ts";
 import type { ExecutionContext } from "../../kernel/index.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { TaskBrief } from "../comms/comms-records.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { FleetRank } from "../fleet/fleet-types.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";

@@ -1,7 +1,7 @@
 {
 	"scopes": [
 		"packages/coding-agent/src/core/skill-discovery.ts",
-		"packages/coding-agent/src/core/skill-mutation.ts",
+		"packages/coding-agent/src/core/util/skill-mutation.ts",
 		"packages/coding-agent/src/core/skill-repair.ts",
 		"packages/coding-agent/src/core/skill-work-paths.ts",
 		"packages/coding-agent/src/core/skills.ts"

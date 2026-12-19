@@ -2,13 +2,13 @@ import { asRecord, TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import type { HarnessCapability } from "../kernel/capability-contract.ts";
 import { ASSIGN_TOOL_NAME } from "../kernel/tool-contracts/assign-tool-name.ts";
 import { BOT_MAIL_TOOL_NAME } from "../kernel/tool-contracts/bot-mail-tool-name.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES } from "../kernel/tool-contracts/goal-tool-names.ts";
 import { LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
 import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
 import { BOT_TOOL_NAME } from "./bots/bot-creation.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channels/channel-tool-names.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./delegation/bot-message-contract.ts";
 import { TASK_EVENTS_TOOL_NAME } from "./events/host-event-tool-names.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES } from "./goals/goal-tool-names.ts";
 import { KNOWLEDGE_TOOL_NAME } from "./memory/knowledge-tool.ts";
 import {
 	CONTINUOUS_CHAT_DATE_TOOL_NAME,

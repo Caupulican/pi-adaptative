@@ -16,7 +16,7 @@ import type { CustodyTarget } from "../context/cache-custody.ts";
 import { cacheLaneKey } from "../context/cache-observation-recorder.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
 import type { ContinuousChatAudit } from "../extensions/builtin.ts";
-import { isDiscoveredSkillRecord } from "../skill-header-record.ts";
+import { isDiscoveredSkillRecord } from "../util/skill-header-record.ts";
 import type { ContinuousChatCacheTextContent, ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import { replayableAliasLegend, replayableBodyAliases } from "./continuous-chat-history-aliases.ts";
 import { ContinuousChatMessageDependencies, MAX_RETAINED_MESSAGES } from "./continuous-chat-message-dependencies.ts";

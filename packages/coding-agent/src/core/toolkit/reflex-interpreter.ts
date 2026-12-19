@@ -1,7 +1,7 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { REFLEX_INTERPRETER_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
+import { reportSpawnedUsage, type SpawnedUsageReporter } from "../../kernel/spawned-usage.ts";
 import { type IsolatedCompletionRunner, runIsolatedTextCompletion } from "../isolated-text-completion.ts";
-import { reportSpawnedUsage, type SpawnedUsageReporter } from "../spawned-usage.ts";
 import type { ToolkitScript } from "./script-registry.ts";
 
 export { REFLEX_INTERPRETER_SYSTEM_PROMPT };

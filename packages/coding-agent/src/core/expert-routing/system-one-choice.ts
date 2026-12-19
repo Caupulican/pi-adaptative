@@ -13,8 +13,8 @@
  */
 
 import type { ModelThinkingLevel } from "@caupulican/pi-ai";
-import { settledAnswer } from "../decision/noul.ts";
-import { choiceProbability, choiceRunnerUp } from "../decision/thresholds.ts";
+import { settledAnswer } from "../../kernel/decision/noul.ts";
+import { choiceProbability, choiceRunnerUp } from "../../kernel/decision/thresholds.ts";
 import { choiceGate } from "../system-one/authority-line.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import { isOneOf } from "../util/value-guards.ts";

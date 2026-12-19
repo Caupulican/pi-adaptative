@@ -34,8 +34,13 @@
  */
 
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
+import type { CapabilityEnvelope, WorkerClaim } from "../kernel/autonomy-contracts.ts";
+import type { CapabilityTierPolicy } from "../kernel/capability-tier.ts";
 import type { Agent, AgentContext, AgentMessage, AgentTool, ThinkingLevel } from "../kernel/index.ts";
+import { settleIndependentLifecycle } from "../kernel/lifecycle-settlement.ts";
 import type { SessionManager } from "../kernel/node.ts";
+import { createSyntheticSourceInfo, type SourceInfo } from "../kernel/source-info.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../kernel/tool-contracts/goal-tool-names.ts";
 import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
 import { wrapToolExecution } from "../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { getShellEnv } from "../utils/shell.ts";
@@ -46,7 +51,6 @@ import {
 	TaskAutomationRuntimeAdapter,
 } from "./automation/task-automation-runtime-adapter.ts";
 import { deriveCompositeChildEnvelope, wrapToolWithCapabilityEnvelopeGate } from "./autonomy/composite-tool-gate.ts";
-import type { CapabilityEnvelope, WorkerClaim } from "./autonomy/contracts.ts";
 import {
 	buildToolkitScriptOperation,
 	type EdgeClass,
@@ -69,7 +73,6 @@ import {
 import { buildSessionPathEnvelopes, type SessionPathEnvelopes } from "./autonomy/session-path-envelopes.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
-import type { CapabilityTierPolicy } from "./capability-tier.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES, isCodeModeTool } from "./codemode/receipt.ts";
 import { codeModeOptions } from "./codemode/wiring.ts";
 import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
@@ -106,7 +109,6 @@ import { sessionClarificationWriter } from "./goals/goal-clarification-log.ts";
 import type { GoalCompletionSources } from "./goals/goal-completion-admission.ts";
 import { type GoalEvidenceRef, type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import type { GoalStartGrant } from "./goals/goal-tool-core.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "./goals/goal-tool-names.ts";
 import { admitGoalWork, type GoalWorkSource } from "./goals/goal-work-admission.ts";
 import { sessionGoalCompletionSources } from "./goals/session-goal-completion.ts";
 import {
@@ -116,7 +118,6 @@ import {
 } from "./goals/session-goal-evidence.ts";
 import { runSessionRequirementCheck, sessionRequirementCheckViolation } from "./goals/session-requirement-check.ts";
 import { createImprovementLoopTool } from "./improvement-loop.ts";
-import { settleIndependentLifecycle } from "./lifecycle-settlement.ts";
 import type { MemoryController, MemoryControllerReloadSnapshot } from "./memory-controller.ts";
 import type { LaneWorkerRefusal } from "./model-capability.ts";
 import type { ModelRegistry } from "./model-registry.ts";
@@ -134,20 +135,12 @@ import { PROACTIVITY_TOOL_NAME } from "./proactivity/proactivity-tool.ts";
 import type { ProfileFilterController, ProfileFilterReloadSnapshot } from "./profile-filter-controller.ts";
 import { buildGoalProofSheet } from "./proof/goal-proof-sheet.ts";
 import { proofSheetsAwaitingReview } from "./proof/review-gauge.ts";
-import { assertReloadQuiescent } from "./reload-blockers.ts";
 import type { ModelFitnessReport } from "./research/model-fitness.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { SystemOneUsageSink } from "./review/system-one-review-port.ts";
 import { TypeSafeEvidenceMaterializer } from "./review/typesafe-evidence-materializer.ts";
 import { TypeSafeEvidenceStore } from "./review/typesafe-evidence-store.ts";
 import type { RuleHookRefusal } from "./rule-hooks/rule-hook-delivery.ts";
-import {
-	RuntimeGenerationAdmissionError,
-	type RuntimeMutationHandoff,
-	type RuntimeMutationLease,
-	type RuntimeWorkLease,
-	runtimeGenerationAdmission,
-} from "./runtime-generation-admission.ts";
 import { SCOUT_CITED_FILE_MAX_BYTES, ScoutController } from "./scout-controller.ts";
 import { resolveScoutModel } from "./scout-model-admission.ts";
 import { BitwardenCredentialStorageRouter } from "./secrets/bitwarden-credential-storage-router.ts";
@@ -163,7 +156,6 @@ import {
 import { CredentialManager } from "./secrets/credential-manager.ts";
 import { resolveCredentialProject } from "./secrets/credential-project.ts";
 import { discoverCredentialMigrationSources } from "./secrets/credential-source-discovery.ts";
-import type { SessionImageStore } from "./session-image-store.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { matchesResourceProfilePattern } from "./settings/settings-rules.ts";
 import type {
@@ -180,7 +172,6 @@ import type {
 } from "./settings/settings-schema.ts";
 import { readShellSettings, type ShellSettingsSource } from "./settings/tool-runtime-settings.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
-import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import {
 	acquireWorkRun,
@@ -191,6 +182,7 @@ import {
 	resourceDir,
 	secretVaultFile,
 } from "./storage/agent-paths.ts";
+import type { SessionImageStore } from "./storage/session-image-store.ts";
 import { isSystemOneEnabled } from "./system-one/access.ts";
 import type { ClarificationDecisionEngine } from "./system-one/clarification.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
@@ -260,6 +252,14 @@ import { createWorktreeSyncToolDefinition } from "./tools/worktree-sync.ts";
 import { execCommand } from "./util/exec.ts";
 import type { FileEncodingRule } from "./util/file-encoding-metadata.ts";
 import { resolveToCwd } from "./util/path-utils.ts";
+import { assertReloadQuiescent } from "./util/reload-blockers.ts";
+import {
+	RuntimeGenerationAdmissionError,
+	type RuntimeMutationHandoff,
+	type RuntimeMutationLease,
+	type RuntimeWorkLease,
+	runtimeGenerationAdmission,
+} from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 import { readWorkerExtensionToolGrants, registerWorkerExtensionToolPolicies } from "./worker-extension-grants.ts";

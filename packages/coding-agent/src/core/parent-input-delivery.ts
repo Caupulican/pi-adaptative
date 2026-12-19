@@ -15,11 +15,11 @@ import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "./orchestration/worker-receipt-origin.ts";
 import { ParentInputSteerController, type ParentInputSteerDeps } from "./parent-input-steer.ts";
 import { batchCarriesProactiveAngle } from "./proactivity/active-work-proactivity.ts";
-import { DeliveryRetry } from "./retry-backoff.ts";
-import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
 import { isSessionAppendAnchorCurrent, persistedSessionFile } from "./storage/session-snapshot.ts";
 import { isFileLockContentionError } from "./util/atomic-file.ts";
+import { DeliveryRetry } from "./util/retry-backoff.ts";
+import type { RuntimeWorkLease } from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 /**

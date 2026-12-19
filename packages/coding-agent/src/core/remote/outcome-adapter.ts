@@ -6,7 +6,7 @@
  * fixed host phrases, so nothing a peer wrote decides how the lane ends.
  */
 
-import type { OutcomeStatus } from "../delegation/worker-outcome-contract.ts";
+import type { OutcomeStatus } from "../../kernel/worker-outcome-contract.ts";
 import type { JobRefusal } from "./job-protocol.ts";
 import type { PlacerEnding, PlacerJobRecord } from "./job-store.ts";
 

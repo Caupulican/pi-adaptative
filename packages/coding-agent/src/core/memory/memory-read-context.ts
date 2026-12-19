@@ -1,4 +1,4 @@
-import { awaitWithSignal } from "../preflight.ts";
+import { awaitWithSignal } from "../../kernel/preflight.ts";
 import { assertBoundedReadActive } from "../util/bounded-file.ts";
 import type { MemoryReadSourceReference } from "./worker-memory-tools.ts";
 

@@ -1,11 +1,11 @@
 import { type Agent, type AgentMessage, type CustomMessage, createCustomMessage } from "../kernel/index.ts";
+import type { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
 import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
 import { runSettlesWithin } from "../kernel/timer-port.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import type { OwnerChannelSession } from "./owner-channel-session.ts";
-import type { OwnerInputLedger } from "./owner-input-ledger.ts";
 import {
 	type ParentInputDelivery,
 	ParentInputDeliveryController,

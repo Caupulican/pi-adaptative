@@ -7,6 +7,7 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { CapabilityTierDemotion } from "../kernel/capability-tier.ts";
 import type { AgentRunawayStopInfo, ToolValidationEscalationEvent } from "../kernel/index.ts";
 import {
 	RUNAWAY_STOP_CUSTOM_TYPE,
@@ -14,7 +15,6 @@ import {
 	TOOL_VALIDATION_ESCALATION_CUSTOM_TYPE,
 	type ToolValidationEscalationRecord,
 } from "./agent-session-contracts.ts";
-import type { CapabilityTierDemotion } from "./capability-tier.ts";
 import type { GoalGuardRecovery } from "./goals/goal-session-controller.ts";
 import { formatModelRef } from "./models/model-identity.ts";
 

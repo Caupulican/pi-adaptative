@@ -4,7 +4,7 @@
  * Implements ADMISSION_AND_SELECTION.md and HMOE-040.
  */
 
-import { resolveCapabilityTier } from "../capability-tier.ts";
+import { resolveCapabilityTier } from "../../kernel/capability-tier.ts";
 import { laneMeetsFitnessBar } from "../model-router/fitness-gate.ts";
 import type { ModelAdaptationStore } from "../models/adaptation-store.ts";
 import type { FitnessReportLookup, FitnessStore } from "../models/fitness-store.ts";

@@ -1,5 +1,5 @@
+import type { Finding } from "../../kernel/autonomy-contracts.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import type { Finding } from "./contracts.ts";
 
 /** Provider-neutral finding shape after model-output validation and before evidence projection. */
 export interface EvidenceFindingDraft {

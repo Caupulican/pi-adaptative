@@ -1,8 +1,8 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { spawnSync } from "child_process";
-import { withoutHarnessLaunchEnv } from "../core/harness-environment.ts";
 import { getBinDir } from "../core/storage/runtime-config.ts";
+import { withoutHarnessLaunchEnv } from "../kernel/harness-environment.ts";
 import { killTreeNow, type OwnedProcessHandle } from "../kernel/reliability/process-tree.ts";
 import { ensureManagedJscpd } from "./bundled-jscpd.ts";
 import { normalizePath } from "./paths.ts";

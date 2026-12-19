@@ -3,8 +3,8 @@
  * Implements S1A-060..S1A-066, JEV-007, and JEV-008.
  */
 
-import { noulProbability, readNoul, settledFromBand } from "../decision/noul.ts";
-import { choiceAct } from "../decision/thresholds.ts";
+import { noulProbability, readNoul, settledFromBand } from "../../kernel/decision/noul.ts";
+import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import { noulHolds } from "../system-one/policy.ts";
 import type { CapabilityCatalog, CapabilityCatalogEntry } from "./capability-catalog.ts";

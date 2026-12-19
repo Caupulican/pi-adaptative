@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { mergeResourceProfileSettings } from "./resource-profile-blocks.ts";
+import { mergeResourceProfileSettings } from "./settings/resource-profile-blocks.ts";
 import {
 	isRelativeProfilePath,
 	normalizeActiveResourceProfiles,

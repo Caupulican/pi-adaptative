@@ -1,17 +1,17 @@
 import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { pruneInactiveRuntimeGenerations } from "../core/agent-disk-retention.ts";
-import { RUNTIME_SUPERVISOR_ENV } from "../core/harness-environment.ts";
 import {
 	getSelfLaunchTarget,
 	normalizeSelfLaunchTarget,
 	type StableSelfLaunchTarget,
 } from "../core/process-matrix/self-launch-target.ts";
 import { type RuntimeChild, RuntimeSupervisor } from "../core/runtime-supervisor.ts";
+import { pruneInactiveRuntimeGenerations } from "../core/storage/agent-disk-retention.ts";
 import { getAgentDir, getPackageDir, isBunBinary } from "../core/storage/runtime-config.ts";
 import { printTimings, time } from "../core/timings.ts";
 import { writeFileAtomicSync } from "../core/util/atomic-file.ts";
+import { RUNTIME_SUPERVISOR_ENV } from "../kernel/harness-environment.ts";
 import { acquireWorkRun, getWorkTenantDir } from "../utils/work-directory.ts";
 import { RuntimeArtifactStore, type RuntimeOrigin } from "./runtime-artifact-store.ts";
 import { getRuntimeChildChannel } from "./runtime-channel.ts";

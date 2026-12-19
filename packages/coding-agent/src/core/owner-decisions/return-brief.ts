@@ -3,7 +3,7 @@
  * words, so the whole text is returned inside an untrusted fence, and it never exceeds `RETURN_BRIEF_MAX_CHARS`.
  */
 
-import { oneLine, truncateWithEllipsis } from "../provider-tool-text.ts";
+import { oneLine, truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import type { OwnerDecisionItem, OwnerDecisionSeenState } from "./owner-decision-queue.ts";
 

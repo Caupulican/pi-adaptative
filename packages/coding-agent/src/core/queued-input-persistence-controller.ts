@@ -4,17 +4,10 @@
  */
 
 import type { ImageContent } from "@caupulican/pi-ai";
+import type { OwnerInputEnd, OwnerInputId, OwnerInputLedger, OwnerInputOutcome } from "../kernel/owner-input-ledger.ts";
+import { truncateWithEllipsis } from "../kernel/provider-tool-text.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { OwnerTextRange, OwnerWords } from "./learning/owner-evidence-ledger.ts";
-import type { OwnerInputEnd, OwnerInputId, OwnerInputLedger, OwnerInputOutcome } from "./owner-input-ledger.ts";
-import type {
-	PendingInputHandle,
-	PendingInputHoldReason,
-	PendingInputQueueController,
-	PendingInputRecord,
-	QueuedInput,
-} from "./pending-input-queue-controller.ts";
-import { truncateWithEllipsis } from "./provider-tool-text.ts";
 import {
 	appendQueuedInputRecord,
 	ownTurnInputRecordPath,
@@ -28,10 +21,17 @@ import {
 	recordedIds,
 	recoverQueuedImages,
 	writeOwnTurnInputRecord,
-} from "./queued-input-record.ts";
-import type { RuntimeMutationHandoff } from "./runtime-generation-admission.ts";
+} from "./orchestration/queued-input-record.ts";
+import type {
+	PendingInputHandle,
+	PendingInputHoldReason,
+	PendingInputQueueController,
+	PendingInputRecord,
+	QueuedInput,
+} from "./pending-input-queue-controller.ts";
 import type { OwnerRequestClassificationOutcome } from "./session-edge-intent-controller.ts";
-import type { SessionImageStore } from "./session-image-store.ts";
+import type { SessionImageStore } from "./storage/session-image-store.ts";
+import type { RuntimeMutationHandoff } from "./util/runtime-generation-admission.ts";
 
 export interface QueuedInputPersistenceControllerDeps {
 	getSessionManager(): SessionManager;

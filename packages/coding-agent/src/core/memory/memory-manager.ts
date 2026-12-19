@@ -1,3 +1,4 @@
+import { neutralizeControls } from "../../kernel/terminal-warnings.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { MemoryPromptBudget } from "../context/memory-prompt-budget.ts";
 import {
@@ -8,7 +9,6 @@ import {
 import type { MemoryProvider, ToolDefinition } from "../extensions/types.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { neutralizeControls } from "../terminal-warnings.ts";
 import { type MemoryLifecycleContext, type MemoryLifecycleInput, memoryLifecycleContext } from "./memory-provider.ts";
 
 export interface MemoryPrefetchOptions {

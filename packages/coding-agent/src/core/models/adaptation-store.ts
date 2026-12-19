@@ -1,4 +1,4 @@
-import { type CapabilityTierDemotion, isCapabilityTierDemotion } from "../capability-tier.ts";
+import { type CapabilityTierDemotion, isCapabilityTierDemotion } from "../../kernel/capability-tier.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 

@@ -1,9 +1,9 @@
 /** Preflights one fanout declaration and dispatches ready members through ordinary worker admission. */
 
+import { renderCommsStateLine } from "../../kernel/comms-records.ts";
 import type { ExecutionContext } from "../../kernel/index.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import { renderCommsStateLine } from "../comms/comms-records.ts";
 import { preflightWorkerBatch } from "../delegation/worker-batch-conflict-guard.ts";
 import {
 	parseWorkerDelegationAuthorityRequest,

@@ -11,7 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
-import type { SourceInfo } from "../../core/source-info.ts";
+import type { SourceInfo } from "../../kernel/source-info.ts";
 import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { parseGitUrl } from "../../utils/git.ts";

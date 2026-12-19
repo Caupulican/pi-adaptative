@@ -7,8 +7,8 @@ import {
 	noulProbability,
 	readNoul,
 	settledFromBand,
-} from "../decision/noul.ts";
-import { choiceProbability, choiceRunnerUp } from "../decision/thresholds.ts";
+} from "../../kernel/decision/noul.ts";
+import { choiceProbability, choiceRunnerUp } from "../../kernel/decision/thresholds.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig, type SystemOneThresholds } from "./config.ts";
 import type { CompletionGate, ExecutionState } from "./types.ts";

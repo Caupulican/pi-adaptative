@@ -1,7 +1,7 @@
-import type { DecisionEngineCapabilities } from "./capabilities.ts";
+import type { DecisionEngineCapabilities } from "../../kernel/decision/capabilities.ts";
+import type { Consequence } from "../../kernel/decision/primitives.ts";
+import type { DecisionProgram } from "../../kernel/decision/program.ts";
 import type { DecisionEvaluation } from "./evaluation.ts";
-import type { Consequence } from "./primitives.ts";
-import type { DecisionProgram } from "./program.ts";
 
 /** Identity boundary carried with a semantic decision into the session's evaluation ledger. */
 export type SemanticEvaluationScope =
@@ -34,5 +34,4 @@ export interface SemanticDecisionEngine {
 	evaluate(program: DecisionProgram, state: unknown, options?: DecisionOptions): Promise<DecisionEvaluation>;
 }
 
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import type { RequestSpendBudget } from "../cost/request-spend-budget.ts";
+import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";

@@ -6,7 +6,7 @@
  */
 
 import { readdirSync } from "node:fs";
-import { isProcessAlive } from "../process-liveness.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { awayChannelTurnKey, awayMeteredReservations } from "../routines/away-metered-runs.ts";
 import {
 	awaySpendMicros,

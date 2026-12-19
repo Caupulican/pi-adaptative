@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { restoreHumanInputImages } from "../src/core/human-input.ts";
+import { restoreHumanInputImages } from "../src/core/orchestration/human-input.ts";
 
 it("replays only the exact byte range of an attachment matching the recorded MIME type", () => {
 	const question = { id: "choice", header: "Image", question: "Which image?", options: [] };

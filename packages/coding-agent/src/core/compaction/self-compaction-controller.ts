@@ -7,15 +7,15 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import { isInterruptedAssistantStopReason } from "../../kernel/isolated-completion.ts";
 import { messageRevision } from "../../kernel/message-revision.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { SessionAppendCommittedError } from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { resolveSessionEntryIndex } from "../../kernel/session-entry-index.ts";
+import { awaitSessionMutation } from "../../kernel/session-mutation-queue.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { isNonNegativeFinite, isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { ContextUsage, ToolDefinition } from "../extensions/types.ts";
-import { IndependentObserverSet } from "../observer-dispatch.ts";
-import { resolveSessionEntryIndex } from "../session-entry-index.ts";
-import { awaitSessionMutation } from "../session-mutation-queue.ts";
 import {
 	batchSelfCompactionNote,
 	captureReleaseEvidence,

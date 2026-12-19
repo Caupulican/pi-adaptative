@@ -6,8 +6,14 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
+import {
+	isOwnerSpokenInputId,
+	type OwnerInputDelivery,
+	type OwnerInputLedger,
+} from "../../kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
+import { isOutcomeFromNewerBuild } from "../../kernel/worker-outcome-contract.ts";
 import { outwardDraftStates } from "../agent-session-edge.ts";
 import {
 	type OwnerDecisionsStatus,
@@ -16,13 +22,11 @@ import {
 	type StatusSection,
 } from "../autonomy-status/autonomy-status.ts";
 import { readWorkerClaimSnapshotForAttempt } from "../delegation/session-worker-claim.ts";
-import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
-import { getResumableHumanInputSnapshot } from "../human-input.ts";
 import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
+import { getResumableHumanInputSnapshot } from "../orchestration/human-input.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
-import { isOwnerSpokenInputId, type OwnerInputDelivery, type OwnerInputLedger } from "../owner-input-ledger.ts";
 import { listPlanViews, type PlanView } from "../plan/plan-view.ts";
 import { actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { ownerTypedText } from "../security/owner-paste-boundary.ts";

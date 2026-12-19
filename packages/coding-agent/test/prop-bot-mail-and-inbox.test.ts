@@ -27,9 +27,9 @@ import {
 	parseBotMailAddress,
 	replayedMailId,
 } from "../src/core/bots/bot-mail.ts";
-import { OUTCOME_STATUSES, type OutcomeStatus } from "../src/core/delegation/worker-outcome-contract.ts";
 import { WORKER_OUTCOME_MACHINE } from "../src/core/delegation/worker-outcome-machine.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { OUTCOME_STATUSES, type OutcomeStatus } from "../src/kernel/worker-outcome-contract.ts";
 
 describe("prop: BotMail, BotInbox conservation, and WORKER_OUTCOME_MACHINE", () => {
 	const tempDirs: string[] = [];

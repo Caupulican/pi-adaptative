@@ -8,7 +8,7 @@ import type { AgentSession } from "../src/core/agent-session.ts";
 import { getExtensionDescription } from "../src/core/extension-metadata.ts";
 import { resolveLaunchedChildModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { decodeResourceSelection } from "../src/core/profile-resource-selection.ts";
-import { applyResourceProfileOptions } from "../src/core/resource-profile-blocks.ts";
+import { applyResourceProfileOptions } from "../src/core/settings/resource-profile-blocks.ts";
 import { selectResourcePaths } from "../src/core/settings/settings-rules.ts";
 import { FileSettingsStorage, InMemorySettingsStorage } from "../src/core/settings/settings-storage.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";

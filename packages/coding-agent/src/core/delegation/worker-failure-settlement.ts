@@ -1,7 +1,7 @@
 /** Worker failure settlement uses canonical usage and terminal evidence without another progress checkpoint. */
 
+import type { WorkerClaim, WorkerHostFinding } from "../../kernel/autonomy-contracts.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import type { WorkerClaim, WorkerHostFinding } from "../autonomy/contracts.ts";
 import { providerUsageFromAttemptUsage } from "../orchestration/attempt-usage.ts";
 import { WorkerCheckpointCapacityError } from "../orchestration/checkpoint-retention.ts";
 import type { AttemptUsageSnapshot } from "../orchestration/contracts.ts";

@@ -6,11 +6,11 @@
  * and decisions in the executor.
  */
 
+import { renderTaskBrief, type TaskBrief } from "../../kernel/comms-records.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
+import type { StoredOutcome } from "../../kernel/worker-outcome-contract.ts";
 import { measureVerifyDispatchFloorBytes } from "../delegation/verifier-brief.ts";
 import { isFanoutMemberId, MAX_FANOUT_MEMBER_ID_CHARS } from "../delegation/worker-fanout-header.ts";
-import type { StoredOutcome } from "../delegation/worker-outcome-contract.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import {

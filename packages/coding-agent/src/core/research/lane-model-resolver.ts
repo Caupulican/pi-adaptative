@@ -1,6 +1,6 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import { configuredModelCapabilityProfile, type ModelCapabilityProfile } from "../model-capability.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import { resolveConfiguredModel } from "../model-resolver.ts";

@@ -5,7 +5,7 @@
  * written reason at its use; a probability is never rounded up to reach one.
  */
 
-import { isNoulProbability } from "../decision/noul.ts";
+import { isNoulProbability } from "../../kernel/decision/noul.ts";
 
 export const ACCEPT_AT = 0.9;
 export const ACCEPT_ABSENCE_AT = 0.1;

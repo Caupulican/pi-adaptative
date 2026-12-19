@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { AssistantMessage, UserMessage } from "@caupulican/pi-ai";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { stampSessionMessageEntryId } from "../../kernel/message-revision.ts";
@@ -21,7 +22,6 @@ import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
 import type { ManagedLaneView } from "../delegation/managed-lane-views.ts";
 import type { BotTeamChange, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { hostTransitionsFile } from "../storage/agent-paths.ts";
 import {
 	isFileLockContentionError,

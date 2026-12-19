@@ -1,11 +1,11 @@
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
+import type { ReadOperation } from "../util/read-operation-context.ts";
 import {
 	FILE_CODEC_TIMEOUT_MS,
 	fileCodecRecoveryError,
 	MAX_FILE_CODEC_PROTOCOL_BYTES,
 	resolveFileCodecLaunch,
 } from "./file-codec-runner.ts";
-import type { ReadOperation } from "./read-operation-context.ts";
 
 interface CodecFrame {
 	sequence: number;

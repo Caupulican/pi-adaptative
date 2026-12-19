@@ -3,11 +3,11 @@ import { Minimatch } from "minimatch";
 import { isRelativeContained, normalizeSlashes } from "../../kernel/utils/paths.ts";
 import { INSTALLED_TOOL_METADATA_BOUND } from "../../utils/tools-manager.ts";
 import { addResourceIgnoreText, createResourceIgnoreMatcher, type ResourceIgnoreMatcher } from "../resource-ignore.ts";
+import { boundReadResult, type ReadOperation, ReadWorkLimitError } from "../util/read-operation-context.ts";
 import { readBoundedLocalText } from "./bounded-local-text.ts";
 import { isValidUTF8 } from "./file-encoding-policy.ts";
 import { LocalReadSession } from "./local-read-io.ts";
 import { resolveInstalledSearchTool } from "./managed-search-tool.ts";
-import { boundReadResult, type ReadOperation, ReadWorkLimitError } from "./read-operation-context.ts";
 import { runReadProcess } from "./read-process.ts";
 
 type IgnoreLayer = { root: string; matcher: ResourceIgnoreMatcher };

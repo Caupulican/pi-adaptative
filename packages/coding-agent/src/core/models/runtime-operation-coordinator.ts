@@ -1,39 +1,4 @@
-interface KeyedOperationRecord<TResult> {
-	readonly promise: Promise<TResult>;
-}
-
-/**
- * Share one exact-key asynchronous transaction while allowing unrelated keys to run in parallel.
- * `retire()` only removes admission to stale work; the owning system remains responsible for
- * fencing that operation's side effects at its own lifecycle boundary.
- */
-export class KeyedSingleFlight<TResult> {
-	private readonly inFlight = new Map<string, KeyedOperationRecord<TResult>>();
-
-	run(key: string, operation: (isCurrent: () => boolean) => Promise<TResult>): Promise<TResult> {
-		const active = this.inFlight.get(key);
-		if (active) return active.promise;
-
-		const deferred = Promise.withResolvers<TResult>();
-		const record = { promise: deferred.promise };
-		this.inFlight.set(key, record);
-		const isCurrent = () => this.inFlight.get(key) === record;
-		const clear = (): void => {
-			if (isCurrent()) this.inFlight.delete(key);
-		};
-		void deferred.promise.then(clear, clear);
-		try {
-			void operation(isCurrent).then(deferred.resolve, deferred.reject);
-		} catch (error) {
-			deferred.reject(error);
-		}
-		return deferred.promise;
-	}
-
-	retire(key: string): void {
-		this.inFlight.delete(key);
-	}
-}
+export { KeyedSingleFlight } from "../../kernel/boundary-ports.ts";
 
 interface SerializedOperationRecord<TResult> {
 	readonly key: string;

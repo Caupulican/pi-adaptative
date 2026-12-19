@@ -1,13 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createConnection, type Server, type Socket } from "node:net";
-import type {
-	InboxEnqueueResult,
-	InboxEntry,
-	InboxExpiredUnread,
-	InboxFate,
-	MessageInbox,
-} from "../messaging/inbox.ts";
-import { isRecordObject } from "../util/value-guards.ts";
 import {
 	CHAT_CREDENTIAL_ENV,
 	CHAT_SESSION_ID_ENV,
@@ -24,7 +16,15 @@ import {
 	RECENT_PEER_WINDOW_MS,
 	RECONNECT_INTERVAL_MS,
 	REPLY_CHAIN_WINDOW_MS,
-} from "./constants.ts";
+} from "../../kernel/chat-constants.ts";
+import type {
+	InboxEnqueueResult,
+	InboxEntry,
+	InboxExpiredUnread,
+	InboxFate,
+	MessageInbox,
+} from "../messaging/inbox.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import type { RuntimeIdentity } from "./identity.ts";
 import { openMail, sealMail } from "./mail.ts";
 import { IncomingChatReceipts, type IncomingOutcome } from "./mesh-idempotency.ts";

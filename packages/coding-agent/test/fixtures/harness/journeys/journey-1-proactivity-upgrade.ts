@@ -15,7 +15,7 @@ import {
 	createContinuousChatLeaf,
 	createContinuousChatParent,
 } from "../../../../src/core/memory/continuous-chat-tree.ts";
-import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../../../../src/core/session-entry-persistence.ts";
+import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../../../../src/core/storage/session-entry-persistence.ts";
 import { runAsyncReleaseSteps } from "../../../../src/core/util/resource-release.ts";
 import {
 	PARENT_INPUT_SETTLED_CUSTOM_TYPE,

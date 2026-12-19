@@ -2,14 +2,14 @@
 
 import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { canonicalPathScopeIdentity, isPathWithinScope } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { canonicalPathScopeIdentity, isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { ReflectionControllerDeps } from "../reflection-controller.ts";
-import { withSkillDefinitionLock } from "../skill-mutation.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
 import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedFileSync } from "../util/bounded-file.ts";
+import { withSkillDefinitionLock } from "../util/skill-mutation.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 import type { LearningRollbackPlan } from "./learning-audit.ts";
 import type { LearningRollbackResult, PreparedLearningRollback } from "./learning-rollback-controller.ts";

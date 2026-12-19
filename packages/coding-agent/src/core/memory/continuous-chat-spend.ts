@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { type SemanticUsageLedgerIdentity, sameIdentity } from "../../kernel/cost-contracts.ts";
+import {
+	receiptCountsAgainstDollars,
+	type SemanticUsageLedgerIdentity,
+	type SpendBilling,
+	sameIdentity,
+} from "../../kernel/cost-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	judgeOwner,
@@ -12,7 +17,6 @@ import {
 import { DEFAULT_RETRY_POLICY } from "../../kernel/reliability/retry.ts";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { type FaultableFs, nodeFs } from "../../kernel/storage/faultable-fs.ts";
-import { receiptCountsAgainstDollars, type SpendBilling } from "../cost/request-spend-budget.ts";
 import {
 	acknowledgeSummarySpend,
 	cancelUndispatchedSummarySpend,

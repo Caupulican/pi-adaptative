@@ -10,7 +10,7 @@
  * recorded when they settled (their command and protected-file facts are read there, not here).
  */
 
-import type { TaskBrief } from "../comms/comms-records.ts";
+import type { TaskBrief } from "../../kernel/comms-records.ts";
 import { type JoinResult, joinStepGaps } from "../plan/joins.ts";
 import { buildProofSheet, type ProofSheetRecord } from "./proof-sheet.ts";
 import { highestProofStakes, type ProofStakesLevel, readProofStakes, recordedStakesReading } from "./proof-stakes.ts";

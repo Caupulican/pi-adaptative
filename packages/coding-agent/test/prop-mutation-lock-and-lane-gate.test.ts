@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
-import { MutationLockScope } from "../src/core/tools/file-mutation-queue.ts";
+import { MutationLockScope } from "../src/core/util/file-mutation-queue.ts";
 import {
 	classifyLaneBashCommand,
 	isPathOutsideLane,

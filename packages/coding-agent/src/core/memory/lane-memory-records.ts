@@ -5,6 +5,7 @@
  * from these.
  */
 
+import { boundedTextPreview } from "../../kernel/text-preview.ts";
 import {
 	LANE_READ_MAX_ESTIMATED_TOKENS,
 	type MemoryPromptBudget,
@@ -15,7 +16,6 @@ import type { MemorySearchResult } from "../context/memory-provider-contract.ts"
 import type { MemoryRetrievalReport } from "../context/memory-retrieval.ts";
 import type { MemoryTierCandidate } from "../context/memory-tier-composer.ts";
 import { TRANSCRIPT_MEMORY_PROVIDER_ID } from "../context/transcript-memory-provider.ts";
-import { boundedTextPreview } from "../text-preview.ts";
 import { TRANSCRIPT_RECALL_MAX_ERROR_CHARS } from "./transcript-memory-contracts.ts";
 import {
 	describeSummaryReference,

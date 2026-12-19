@@ -1,5 +1,5 @@
+import { settleIndependentLifecycle } from "../../kernel/lifecycle-settlement.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
 import {
 	COLLABORATION_PANE_NOT_FOUND,
 	type CollaborationBackend,

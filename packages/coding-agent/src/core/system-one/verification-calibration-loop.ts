@@ -1,7 +1,7 @@
 /** Grounds verification observations and manages the offline calibration lifecycle. */
 
+import { isNoulProbability } from "../../kernel/decision/noul.ts";
 import { sha256Json, sha256Prefix } from "../../kernel/utils/sha256.ts";
-import { isNoulProbability } from "../decision/noul.ts";
 import { isSqliteBusy } from "../storage/sqlite-database.ts";
 import { calibrateVerificationSideQuestions, type SideQuestionFixture } from "./side-questions-calibration.ts";
 import type {

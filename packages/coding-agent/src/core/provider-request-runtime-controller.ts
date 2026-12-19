@@ -13,6 +13,7 @@ import type { AgentMessage } from "../kernel/types.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import type { CompactionController } from "./compaction-controller.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
+import type { ContextEngine, TurnFrame } from "./context-engine/index.ts";
 import { modelIdentityKey } from "./models/model-identity.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import { assertOrdinaryDispatch, ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
@@ -49,6 +50,7 @@ export interface ProviderRequestRuntimeControllerDeps {
 	 */
 	shouldStopGoalExecutionAfterTurn(): boolean;
 	shouldStopForRuntimeUpdate?(): boolean;
+	contextEngine?: ContextEngine;
 }
 
 /** Installs and owns the one provider planning/admission hook generation on an Agent. */
@@ -69,9 +71,45 @@ export class ProviderRequestRuntimeController {
 	private pendingSentEnvelope: RequestEnvelopeSnapshot | undefined;
 	private usageEnvelopeAnchor: UsageEnvelopeAnchor | undefined;
 	private planProjection: ((base: AgentContextPlanFn) => AgentContextPlanFn) | undefined;
+	private activeFrame: { frame: TurnFrame; cleanup(): void } | undefined;
+	private unsubscribeAgent: (() => void) | undefined;
 
 	constructor(deps: ProviderRequestRuntimeControllerDeps) {
 		this.deps = deps;
+	}
+
+	private beginFrame(signal: AbortSignal | undefined): TurnFrame | undefined {
+		if (!this.deps.contextEngine || this.activeFrame || signal?.aborted) return undefined;
+		try {
+			const frame = this.deps.contextEngine.beginTurn();
+			const onAbort = () => this.settleFrame(frame, "rollback");
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.activeFrame = { frame, cleanup: () => signal?.removeEventListener("abort", onAbort) };
+			return frame;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private settleFrame(frame: TurnFrame | undefined, action: "commit" | "accept" | "rollback"): void {
+		if (!frame || this.activeFrame?.frame !== frame) return;
+		try {
+			if (action === "commit") {
+				frame.commit();
+				return;
+			}
+			if (action === "accept") {
+				frame.accept();
+				this.deps.contextEngine?.markWarm();
+			} else frame.rollback();
+		} catch {
+			if (action !== "rollback") {
+				this.settleFrame(frame, "rollback");
+				return;
+			}
+		}
+		this.activeFrame?.cleanup();
+		this.activeFrame = undefined;
 	}
 
 	/** A caller-supplied context transformation may retain or mutate the legacy source rows. */
@@ -255,9 +293,25 @@ export class ProviderRequestRuntimeController {
 			};
 		};
 		this.installedPlanContext = projectParentInputs(
-			(request, signal) => {
-				const projected = this.planProjection ? this.planProjection(sessionPlanContext) : sessionPlanContext;
-				return projected(request, signal);
+			async (request, signal) => {
+				const frame = this.beginFrame(signal);
+				try {
+					const plan = await (this.planProjection?.(sessionPlanContext) ?? sessionPlanContext)(request, signal);
+					if (!frame) return plan;
+					const wrap = (fn: (() => void) | undefined, action: "commit" | "accept" | "rollback") => () => {
+						fn?.();
+						this.settleFrame(frame, action);
+					};
+					return {
+						...plan,
+						commit: wrap(plan.commit, "commit"),
+						discard: wrap(plan.discard, "rollback"),
+						acceptProviderHistory: wrap(plan.acceptProviderHistory, "accept"),
+					};
+				} catch (error) {
+					this.settleFrame(frame, "rollback");
+					throw error;
+				}
 			},
 			this.deps.parentInputs,
 			() => this.deps.getSubmissionEpoch(),
@@ -349,6 +403,16 @@ export class ProviderRequestRuntimeController {
 		agent.admitProviderRequest = this.installedAdmission;
 		agent.resolveResponseMode = this.installedResponseMode;
 		agent.shouldStopAfterTurn = this.installedShouldStopAfterTurn;
+		if (this.deps.contextEngine) {
+			this.unsubscribeAgent = agent.subscribe(
+				(e) => {
+					const m = e.type === "message_end" ? e.message : undefined;
+					if (m?.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted"))
+						this.settleFrame(this.activeFrame?.frame, "rollback");
+				},
+				{ publishesMessageEdits: true },
+			);
+		}
 	}
 
 	/**
@@ -373,6 +437,9 @@ export class ProviderRequestRuntimeController {
 		if (agent.shouldStopAfterTurn === this.installedShouldStopAfterTurn) {
 			agent.shouldStopAfterTurn = this.previousShouldStopAfterTurn;
 		}
+		this.unsubscribeAgent?.();
+		this.unsubscribeAgent = undefined;
+		this.settleFrame(this.activeFrame?.frame, "rollback");
 		this.planProjection = undefined;
 		this.installedTransformContext = undefined;
 		this.installedPlanContext = undefined;

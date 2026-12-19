@@ -3,9 +3,9 @@
  * Reference: policy/steering-policy.yaml
  */
 
-import type { Consequence } from "../decision/primitives.ts";
-import { CONSEQUENCE_MIN_CONFIDENCE } from "../decision/thresholds.ts";
-import { strictCanonicalDigest } from "./canonical.ts";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import type { Consequence } from "../../kernel/decision/primitives.ts";
+import { CONSEQUENCE_MIN_CONFIDENCE } from "../../kernel/decision/thresholds.ts";
 import type { SteeringCertificatePolicyRef } from "./types.ts";
 
 export const STEERING_POLICY_VERSION = "1.2" as const;

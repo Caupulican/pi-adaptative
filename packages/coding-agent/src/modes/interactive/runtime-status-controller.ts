@@ -1,8 +1,8 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { type Container, Loader, type LoaderIndicatorOptions, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { latestAssistantCommentaryLabel } from "../../core/message-phase.ts";
-import type { SessionWorkState } from "../../core/session-work-state.ts";
+import { latestAssistantCommentaryLabel } from "../../kernel/message-phase.ts";
+import type { SessionWorkState } from "../../kernel/session-work-state.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import { applyRuntimeStatusLabel, resolveHiddenThinkingStatus } from "./runtime-status.ts";

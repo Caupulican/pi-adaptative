@@ -4,8 +4,8 @@
  * the blocker line each finding renders is a display of the same fact and is never read back for a decision.
  */
 
+import type { WorkerHostFinding, WorkerHostFindingCode } from "../../kernel/autonomy-contracts.ts";
 import { boundedText } from "../util/bounded-line.ts";
-import type { WorkerHostFinding, WorkerHostFindingCode } from "./contracts.ts";
 
 /** The leading label of the blocker line a finding renders, so the parent reads which observation it is. */
 export const HOST_FINDING_LABEL: Readonly<Record<WorkerHostFindingCode, string>> = {

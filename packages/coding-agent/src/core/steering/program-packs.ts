@@ -2,9 +2,14 @@
  * Steering question packs, work-class types, and answer readers shared by steering decision programs.
  */
 
-import { settledAnswer } from "../decision/noul.ts";
-import type { ChoiceOption } from "../decision/primitives.ts";
-import { type ChoiceActReading, type ChoiceRisk, choiceAct, choiceProbability } from "../decision/thresholds.ts";
+import { settledAnswer } from "../../kernel/decision/noul.ts";
+import type { ChoiceOption } from "../../kernel/decision/primitives.ts";
+import {
+	type ChoiceActReading,
+	type ChoiceRisk,
+	choiceAct,
+	choiceProbability,
+} from "../../kernel/decision/thresholds.ts";
 
 export type QuestionKind = "boolean" | "choice" | "score";
 

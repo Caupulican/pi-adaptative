@@ -21,8 +21,6 @@ import {
 	migrateLegacyContextStores,
 	pruneContextStores,
 } from "./core/context/context-store-retention.ts";
-import { readKeybindingsConfig } from "./core/keybindings.ts";
-import { isLegacyEnvVarNameConfigValue } from "./core/resolve-config-value.ts";
 import {
 	botTeamStoreFile,
 	configBackupsDir,
@@ -39,6 +37,8 @@ import {
 import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./core/storage/runtime-config.ts";
 import { readTrustFile, TRUST_FILE, writeTrustFile } from "./core/trust-manager.ts";
 import { withFileLockSync } from "./core/util/atomic-file.ts";
+import { readKeybindingsConfig } from "./core/util/keybindings.ts";
+import { isLegacyEnvVarNameConfigValue } from "./core/util/resolve-config-value.ts";
 import { legacySessionDirName } from "./kernel/session/session-default-dirs.ts";
 import { readSessionHeaderResult } from "./kernel/session/session-header.ts";
 import { isRecordObject } from "./kernel/utils/value-guards.ts";

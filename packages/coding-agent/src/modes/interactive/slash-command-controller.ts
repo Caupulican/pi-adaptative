@@ -18,12 +18,12 @@ import {
 	MAX_GOAL_CONTINUE_MAX_TURNS,
 	MAX_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
 } from "../../core/goals/goal-continuation-defaults.ts";
-import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { recordLessonCandidate } from "../../core/proof/lesson-candidates.ts";
 import { getSharedAccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { MemorySystem } from "../../core/settings/settings-schema.ts";
 import { isForegroundTurnLive } from "../../core/slash-commands.ts";
+import type { KeybindingsManager } from "../../core/util/keybindings.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { keyText, primaryKeyText } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";

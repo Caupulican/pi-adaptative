@@ -12,11 +12,11 @@ import {
 import type { Api, KnownProvider, Model } from "@caupulican/pi-ai/types";
 import { Minimatch } from "minimatch";
 import type { ThinkingLevel } from "../kernel/index.ts";
+import { isValidThinkingLevel } from "../kernel/thinking-level.ts";
 import { findRenamedFreeTierModel, isCommandCodeReference } from "./models/catalog-reference.ts";
 import { selectLatestProviderModel } from "./models/latest-model-selector.ts";
 import { formatModelRef, modelIdentityKey } from "./models/model-identity.ts";
 import type { SettingsManager } from "./settings-manager.ts";
-import { isValidThinkingLevel } from "./thinking-level.ts";
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface ModelResolverModelSource {

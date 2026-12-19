@@ -5,11 +5,11 @@
 
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../../kernel/autonomy-contracts.ts";
+import { safeRealpathSync } from "../../kernel/path-scope.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
-import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/contracts.ts";
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
 import { isLaneProcessTool } from "../autonomy/lane-tool-surface.ts";
-import { safeRealpathSync } from "../autonomy/path-scope.ts";
 import {
 	CODEMODE_EXECUTE_TOOL_NAME,
 	codeModeMayHaveChanged,

@@ -26,8 +26,8 @@ import {
 	sameProviderResponseRoute,
 } from "@caupulican/pi-ai/stream";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { bindAccountRead, type RequestAuth } from "../request-auth.ts";
 
 export type AccountModelAvailability = "available" | "unavailable" | "unknown";

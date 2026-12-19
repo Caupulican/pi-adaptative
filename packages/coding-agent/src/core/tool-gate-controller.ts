@@ -13,6 +13,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
+import type { CapabilityEnvelope, GateOutcome } from "../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import {
 	type Agent,
@@ -22,11 +23,15 @@ import {
 	AgentToolPolicyDeniedError,
 	type BeforeToolCallResult,
 } from "../kernel/index.ts";
+import { safeRealpathSync } from "../kernel/path-scope.ts";
 import { LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
-import type { CapabilityEnvelope, GateOutcome } from "./autonomy/contracts.ts";
+import type {
+	NestedCall,
+	NestedCallAdmitter,
+	NestedCallPurpose,
+} from "../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { classifyAllEdgeOperations, type EdgeClass } from "./autonomy/edge-policy.ts";
 import { evaluateToolGateAsync } from "./autonomy/gates.ts";
-import { safeRealpathSync } from "./autonomy/path-scope.ts";
 import { hasDefinedSelfCompactionNote } from "./codemode/bridge.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "./codemode/receipt.ts";
 import { isCodeModeSelfCompactionHandoffCall, SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
@@ -47,8 +52,7 @@ import type { SoulController } from "./soul/soul-controller.ts";
 import type { SystemOneController } from "./system-one/index.ts";
 import type { ToolCallFacts } from "./tool-capability-policy.ts";
 import type { ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
-import { retireToolCall } from "./tools/file-mutation-queue.ts";
-import type { NestedCall, NestedCallAdmitter, NestedCallPurpose } from "./tools/nested-tool-call.ts";
+import { retireToolCall } from "./util/file-mutation-queue.ts";
 import {
 	isPlainContainer,
 	materializePlainData,

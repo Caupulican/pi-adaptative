@@ -37,16 +37,16 @@ import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts"
 import { ORDINARY_WORK_CONTINUATION_TYPE } from "../src/core/ordinary-work-policy.ts";
 import { resumeRecoveredOrdinaryWork } from "../src/core/ordinary-work-resume.ts";
 import { OwnerChannelSession } from "../src/core/owner-channel-session.ts";
-import type { OwnerInputId } from "../src/core/owner-input-ledger.ts";
 import { ownerChannelTurnOrigin, RunTurnOrigin } from "../src/core/turn-origin.ts";
 import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
-import { latestUsageWake } from "../src/core/usage-wake-record.ts";
 import { SYSTEM_TIMER_PORT, SYSTEM_TIMER_SOURCE } from "../src/core/util/timer-port.ts";
 import type { BackgroundToolCallCompletion, BackgroundToolCallContext } from "../src/kernel/loop-config.ts";
+import type { OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
 import { stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { stampTurnOrigin } from "../src/kernel/turn-origin-stamp.ts";
+import { latestUsageWake } from "../src/kernel/usage-wake-record.ts";
 
 const tempDirs: string[] = [];
 

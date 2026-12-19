@@ -6,7 +6,7 @@ import { PassThrough, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import type { AgentSession } from "../../../src/core/agent-session.ts";
-import { configFile } from "../../../src/core/storage/agent-paths.ts";
+import { stateFile } from "../../../src/core/storage/agent-paths.ts";
 import { createToolCatalog } from "../../../src/core/tools/surface-builder.ts";
 
 registerDefaultToolCatalog(createToolCatalog());
@@ -42,13 +42,12 @@ import type { WorkerWriteReservationLease } from "../../../src/core/delegation/w
 import type { ExtensionFactory } from "../../../src/core/extensions/types.ts";
 import type { MachineFacts } from "../../../src/core/fleet/capacity/machine-room.ts";
 import { isGoalExecutionActive } from "../../../src/core/goals/goal-state.ts";
-import { getResumableHumanInputSnapshot } from "../../../src/core/human-input.ts";
 import { type MemoryLifecycleDiagnostic, MemoryManager } from "../../../src/core/memory/memory-manager.ts";
 import { ModelRegistry } from "../../../src/core/model-registry.ts";
 import type { OrchestrationProfile } from "../../../src/core/orchestration/contracts.ts";
+import { getResumableHumanInputSnapshot } from "../../../src/core/orchestration/human-input.ts";
 import { ownerSessionStorageRoots } from "../../../src/core/orchestration/session-bundle-lifecycle.ts";
 import { CURRENT_TURN_REFLECTION_STATE_CUSTOM_TYPE } from "../../../src/core/reflection-controller.ts";
-import { getInFlightWorkUnits } from "../../../src/core/reload-blockers.ts";
 import { resetRepoIdentityCache } from "../../../src/core/remote/repo-identity.ts";
 import { DefaultResourceLoader, type ResourceLoader } from "../../../src/core/resource-loader.ts";
 import type { AwayEventSourceFactory } from "../../../src/core/routines/away-event-feed.ts";
@@ -57,17 +56,19 @@ import {
 	type CreateAgentSessionResult,
 	createAgentSession,
 } from "../../../src/core/sdk.ts";
+import { getDirectoryResourceProfileInfo } from "../../../src/core/settings/settings-rules.ts";
 import type { Settings } from "../../../src/core/settings/settings-schema.ts";
 import { SettingsManager } from "../../../src/core/settings-manager.ts";
-import { TerminalWarnings } from "../../../src/core/terminal-warnings.ts";
 import { OPTIONAL_TOOL_INTENT_CUSTOM_TYPE } from "../../../src/core/tool-applicability-gate.ts";
 import type { ToolDef } from "../../../src/core/tools/index.ts";
 import { routeShellContract } from "../../../src/core/tools/shell-contract-router.ts";
 import type { ExecResult } from "../../../src/core/util/exec.ts";
+import { getInFlightWorkUnits } from "../../../src/core/util/reload-blockers.ts";
 import type { TimerOwner, TimerPort, TimerSource } from "../../../src/core/util/timer-port.ts";
 import { isTransientFsShareError } from "../../../src/core/util/win32-transient-fs.ts";
 import { ownProcessOwner } from "../../../src/kernel/reliability/owner-identity.ts";
 import { CURRENT_SESSION_VERSION, SessionManager } from "../../../src/kernel/session/session-manager.ts";
+import { TerminalWarnings } from "../../../src/kernel/terminal-warnings.ts";
 import { SignalLifecycle } from "../../../src/modes/interactive/signal-lifecycle.ts";
 import { type RpcModeIo, runRpcMode } from "../../../src/modes/rpc/rpc-mode.ts";
 import type { TerminationSignalHandler } from "../../../src/modes/shared/termination-signals.ts";
@@ -5361,11 +5362,11 @@ const SDK_SINK_FAILURE = "SDK construction witness: the closing sink refuses the
 const SDK_CONTEXT_CLEANUP_FAILURE = "Context storage cleanup failed";
 
 /**
- * The held warning the failing memory read produces: the provider diagnostic carries the error's name and own text (memory-manager.ts
- * describeProviderError). The fault's per-creation name and the platform's MEMORY.md path are replaced by tokens (see
- * {@link tokenizeMemoryFault}) so one expected value serves every creation on every platform.
+ * The held warning the failing memory read produces: memory-controller.ts emits `causeHeadline(error)`, and the fault's per-creation
+ * name and the platform's continuous-chat `sessions.json` path are replaced by tokens (see {@link tokenizeMemoryFault}) so one expected
+ * value serves every creation on every platform.
  */
-const SDK_MEMORY_WARNING = "Memory subsystem init failed: Error: Scripted IO fault <memory-fault>: read '<MEMORY.md>'";
+const SDK_MEMORY_WARNING = "Memory subsystem init failed: Scripted IO fault <memory-fault>: read '<sessions.json>'";
 
 /** Each held-warning routing with the cause the SDK chained onto its failure, and the normal-order control (see {@link runSdkConstructionFailure}). */
 export const SDK_CONSTRUCTION_FAILURE_EXPECTED: SdkConstructionFailureWitness = {
@@ -5774,23 +5775,31 @@ function describeSdkFailure(error: unknown): SdkFailureDescription {
 	};
 }
 
-/** The outcome with the memory read fault's name and the MEMORY.md path replaced by tokens, wherever they appear in its texts. */
+function sdkMemoryFaultFile(world: HarnessWorld): string {
+	const projectKey = getDirectoryResourceProfileInfo(HARNESS_PROJECT_CWD, world.agentDir).hash.toLowerCase();
+	return resolve(stateFile(world.agentDir, "continuous-chat", projectKey, "sessions.json"));
+}
+
+/** The outcome with the memory read fault's name and the continuous-chat sessions.json path replaced by tokens, wherever they appear in its texts. */
 function tokenizeMemoryFault<T>(world: HarnessWorld, faultName: string, value: T): T {
-	const memoryFile = resolve(configFile(world.agentDir, "MEMORY.md"));
+	const sessionsFile = sdkMemoryFaultFile(world);
 	const text = JSON.stringify(value)
-		.replaceAll(JSON.stringify(memoryFile).slice(1, -1), "<MEMORY.md>")
+		.replaceAll(JSON.stringify(sessionsFile).slice(1, -1), "<sessions.json>")
 		.replaceAll(faultName, "<memory-fault>");
 	return JSON.parse(text) as T;
 }
 
 /**
- * Arms the file-store read of the managed MEMORY.md, the first read of a creation's memory initialization. A read of a missing file fails
- * before the IO fault is consulted, so the file is seeded empty for the read to reach the fault.
+ * Arms the continuous-chat session ledger read (`sessions.json`), a real disk read during ICM memory initialization
+ * (`IcmProvider.initialize()` itself performs no filesystem I/O). A read of a missing file fails before the IO fault is
+ * consulted, so a valid empty ledger is seeded once for the read to reach the fault without corrupting later witnesses.
  */
 function armSdkMemoryReadFault(world: HarnessWorld, name: string): void {
-	const memoryFile = resolve(configFile(world.agentDir, "MEMORY.md"));
-	if (world.io.peekFile(memoryFile) === undefined) world.io.seed(memoryFile, "");
-	world.io.failNext({ name, kind: "read", code: "EIO", matches: (operation) => operation.path === memoryFile });
+	const sessionsFile = sdkMemoryFaultFile(world);
+	if (world.io.peekFile(sessionsFile) === undefined) {
+		world.io.seed(sessionsFile, `${JSON.stringify({ schemaVersion: 1, active: [], settled: [] }, null, 2)}\n`);
+	}
+	world.io.failNext({ name, kind: "read", code: "EIO", matches: (operation) => operation.path === sessionsFile });
 }
 
 /**
@@ -7621,6 +7630,8 @@ export async function runClosingReflectionTimeout(
 	const held = await world.createRootSession("root", {
 		sessionManager: copies.held,
 		extensionFactories: [holdReflectionTurn(hold, reached, reflectionPrompt)],
+		// Pin okf: ReflectionController.isIcmMode() disables automatic closing reflection under icm.
+		settings: { memorySystem: "okf" },
 	});
 	const heldSession = held.session;
 	await heldSession.bindExtensions({ uiContext: world.humanInput.ui });
@@ -7668,6 +7679,8 @@ export async function runClosingReflectionTimeout(
 	const control = await world.createRootSession("root", {
 		sessionManager: copies.control,
 		extensionFactories: [holdReflectionTurn(released, createBarrier(), reflectionPrompt)],
+		// Pin okf: ReflectionController.isIcmMode() disables automatic closing reflection under icm.
+		settings: { memorySystem: "okf" },
 	});
 	const controlSession = control.session;
 	await controlSession.bindExtensions({ uiContext: world.humanInput.ui });

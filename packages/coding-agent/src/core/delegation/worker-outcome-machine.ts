@@ -5,7 +5,7 @@
  */
 
 import { defineMachine } from "../../kernel/machine-spec.ts";
-import { OUTCOME_STATUSES, type OutcomeStatus } from "./worker-outcome-contract.ts";
+import { OUTCOME_STATUSES, type OutcomeStatus } from "../../kernel/worker-outcome-contract.ts";
 
 export type OutcomeMachineState = "none" | OutcomeStatus;
 

@@ -1,4 +1,4 @@
-import type { RuntimeRestartRequest } from "./runtime-update-controller.ts";
+import type { RuntimeRestartRequest } from "./orchestration/runtime-update-controller.ts";
 
 export type RuntimeSupervisorMessage =
 	| { type: "ready" }

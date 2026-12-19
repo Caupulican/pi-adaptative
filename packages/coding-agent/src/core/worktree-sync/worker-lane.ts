@@ -19,7 +19,7 @@
 
 import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { findRepositoryGitPaths, safeRealpathSync } from "../autonomy/path-scope.ts";
+import { findRepositoryGitPaths, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { withFileLock } from "../util/atomic-file.ts";
 import type { LaneFacts, LaneRegistration } from "./codes.ts";
 import {

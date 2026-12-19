@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
 import { asRecord } from "@caupulican/pi-ai/value-guards";
+import { choiceProbability } from "../kernel/decision/thresholds.ts";
 import type { AgentMessage, BeforeToolCallResult } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
-import { choiceProbability } from "./decision/thresholds.ts";
+import type { SourceInfo } from "../kernel/source-info.ts";
 import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
 import {
 	assertOrdinaryDispatch,
@@ -10,7 +11,6 @@ import {
 	ORDINARY_INITIATIVE_RESERVATION,
 } from "./ordinary-work-policy.ts";
 import { enforceProactiveAngleToolPolicy } from "./proactivity/active-work-proactivity.ts";
-import type { SourceInfo } from "./source-info.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG } from "./system-one/config.ts";
 import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
 

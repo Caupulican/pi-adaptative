@@ -3,8 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { ThinkingLevel } from "../../kernel/index.ts";
+import { isValidThinkingLevel, RANKED_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
 import { formatModelRef } from "../models/model-identity.ts";
-import { isValidThinkingLevel, RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { sameReviewModel } from "./independence.ts";
 import type { PeerReviewRequest } from "./peer-review-contract.ts";
 

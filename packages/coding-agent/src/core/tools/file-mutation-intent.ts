@@ -5,21 +5,21 @@ import { join, resolve } from "node:path";
 import { sha256FileHandle } from "../../kernel/storage/bounded-file.ts";
 import { assertExecutionAbsolutePath, executionPathApi, type PathInputOptions } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { createProcessScratchDirectory } from "../process-scratch.ts";
-import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
-import { resolveToCwd } from "../util/path-utils.ts";
-import {
-	type FileFailureRecoveryAuthority,
-	fileMutationRecovery,
-	selectFileFailureRecoveryAuthority,
-} from "./file-failure-recovery.ts";
 import {
 	disposeMutationLockScope,
 	type FileMutationQueueBackend,
 	localFileMutationQueueBackend,
 	retainMutationLockScope,
 	withFileMutationQueue,
-} from "./file-mutation-queue.ts";
+} from "../util/file-mutation-queue.ts";
+import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
+import { createProcessScratchDirectory } from "../util/process-scratch.ts";
+import {
+	type FileFailureRecoveryAuthority,
+	fileMutationRecovery,
+	selectFileFailureRecoveryAuthority,
+} from "./file-failure-recovery.ts";
 
 const DEFAULT_CONTENT_REFERENCE_LIMIT = 64;
 const DEFAULT_CONTENT_REFERENCE_TTL_MS = 60 * 60 * 1000;

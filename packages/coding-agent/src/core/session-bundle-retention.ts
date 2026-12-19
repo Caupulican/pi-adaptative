@@ -5,7 +5,6 @@ import { harnessLog } from "../kernel/harness-log.ts";
 import { isValidSessionId } from "../kernel/session/session-identity.ts";
 import { sweepSessionLeaseRegistries } from "../kernel/session/session-lease-sweep.ts";
 import { toPosixPath } from "../kernel/utils/paths.ts";
-import { pruneExpiredAgentWork } from "./agent-disk-retention.ts";
 import { historyReferencedSessionIds } from "./bots/bot-history.ts";
 import {
 	type BotHomeHold,
@@ -37,12 +36,13 @@ import {
 	settleSessionBundleDeletion,
 	withSessionBundleRetention,
 } from "./orchestration/session-bundle-lifecycle.ts";
+import { holderPlace } from "./orchestration/session-switch-failures.ts";
 import { readTaskRuntimeProjection } from "./orchestration/task-runtime-reader.ts";
 import { workerReceiptPublicationPending } from "./orchestration/worker-receipt-publication.ts";
 import { listEntries } from "./process-matrix/store.ts";
 import { removeDeadProcessLock } from "./remote/host-lock.ts";
 import { type GoneSessionSettlement, settleGoneSessionRoutines } from "./routines/routine-origin-settlement.ts";
-import { holderPlace } from "./session-switch-failures.ts";
+import { pruneExpiredAgentWork } from "./storage/agent-disk-retention.ts";
 import {
 	BOTS_DIR_NAME,
 	botHomeHostLockFile,

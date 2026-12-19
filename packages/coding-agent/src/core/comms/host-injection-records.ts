@@ -20,10 +20,10 @@ export {
 	renderPathAliasLegendFrame,
 } from "../../kernel/path-alias-legend.ts";
 
+import { COMMS_RECORD_VERSION, type CommsRecordVersion } from "../../kernel/comms-records.ts";
 import { quoted, tag } from "../../kernel/tagged-view.ts";
 import type { EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { TaskDirectoryBinding } from "../tasks/task-directory-state.ts";
-import { COMMS_RECORD_VERSION, type CommsRecordVersion } from "./comms-records.ts";
 
 // Authority context
 

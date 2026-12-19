@@ -1,7 +1,7 @@
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { isAssistantDisplayText } from "../../../core/message-phase.ts";
 import { isRecordObject } from "../../../core/util/value-guards.ts";
 import type { AgentMessage } from "../../../kernel/index.ts";
+import { isAssistantDisplayText } from "../../../kernel/message-phase.ts";
 import { sanitizeBinaryOutput } from "../../../kernel/utils/shell-output.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { readTeamMessageView } from "./team-message-view.ts";

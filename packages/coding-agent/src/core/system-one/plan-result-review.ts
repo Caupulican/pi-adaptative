@@ -15,8 +15,8 @@
  * propagates. Every answered request records its exit in the ledger (`noteDecisionTrace`).
  */
 
+import { type NoulDirection, type NoulReading, readNoul } from "../../kernel/decision/noul.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import { type NoulDirection, type NoulReading, readNoul } from "../decision/noul.ts";
 import type { FindingPair, ResultPacket } from "../plan/plan-evidence.ts";
 import type { PlanNodeSpec } from "../plan/plan-graph.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";

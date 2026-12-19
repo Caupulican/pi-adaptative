@@ -14,6 +14,8 @@ import { calculateContextTokens, estimateContextTokens } from "../kernel/compact
 import { messageRevision } from "../kernel/message-revision.ts";
 import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionManager } from "../kernel/session/session-manager.ts";
+import { LatestCompactionEntryScan } from "../kernel/session-entry-index.ts";
+import type { SpawnedUsageOptions } from "../kernel/spawned-usage.ts";
 import { FileSnapshotChangedError } from "../kernel/storage/bounded-file.ts";
 import type { AgentMessage, AgentState } from "../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
@@ -67,9 +69,7 @@ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import type { ContextUsage, ToolDefinition } from "./extensions/index.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
-import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import { writeJsonLinesSync } from "./session-jsonl-writer.ts";
-import type { SpawnedUsageOptions } from "./spawned-usage.ts";
 import { stateFile } from "./storage/agent-paths.ts";
 import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "./storage/session-snapshot.ts";
 import {

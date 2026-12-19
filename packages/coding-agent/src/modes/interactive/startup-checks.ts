@@ -27,10 +27,9 @@ import {
 	isRunningManagedStandaloneRelease,
 	VERSION,
 } from "../../core/storage/runtime-config.ts";
-import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
 import { hasProjectTrustInputs } from "../../core/trust-manager.ts";
 import type { SessionManager } from "../../kernel/node.ts";
-import { updateRunningStandaloneRelease } from "../../package-manager-cli.ts";
+import { describeCause, neutralizeControls, type TerminalWarnings } from "../../kernel/terminal-warnings.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { getChangelogPath, getNewEntries, parseChangelog } from "../../utils/changelog.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
@@ -289,20 +288,23 @@ export function showUpdateNotification(host: StartupChecksHost, update: LatestPi
 	host.ui.requestRender();
 }
 
+export type StandaloneReleaseUpdater = () => Promise<{ status: "unavailable" } | { status: "updated" }>;
+
 /** Install GitHub's latest stable release when this process is a managed standalone binary and that release is newer. */
 export async function applyManagedPiRelease(
 	currentVersion: string,
 	notify: (release: LatestPiRelease) => void,
 	reportUpdated: (version: string) => void,
+	updateStandaloneRelease?: StandaloneReleaseUpdater,
 ): Promise<void> {
 	const release = await checkForNewPiVersion(currentVersion);
 	if (!release) return;
-	if (!isRunningManagedStandaloneRelease()) {
+	if (!isRunningManagedStandaloneRelease() || !updateStandaloneRelease) {
 		notify(release);
 		return;
 	}
 	try {
-		const result = await updateRunningStandaloneRelease();
+		const result = await updateStandaloneRelease();
 		if (result.status === "updated") {
 			reportUpdated(release.version);
 			return;

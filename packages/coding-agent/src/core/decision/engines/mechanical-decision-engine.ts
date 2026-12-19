@@ -1,4 +1,5 @@
-import type { DecisionEngineCapabilities } from "../capabilities.ts";
+import type { DecisionEngineCapabilities } from "../../../kernel/decision/capabilities.ts";
+import type { DecisionProgram } from "../../../kernel/decision/program.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../engine.ts";
 import {
 	certainBooleanResult,
@@ -6,7 +7,6 @@ import {
 	type DecisionEvaluation,
 	type DecisionResult,
 } from "../evaluation.ts";
-import type { DecisionProgram } from "../program.ts";
 
 export interface MechanicalObjectiveState {
 	readonly cancelled?: boolean;

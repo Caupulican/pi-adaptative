@@ -18,8 +18,8 @@ import {
 } from "../src/core/foreground-recovery-controller.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
-import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentTool } from "../src/kernel/types.ts";

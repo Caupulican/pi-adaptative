@@ -1,6 +1,6 @@
 /** Durable commands that hand the current task to a separately bound worker. */
 import { isDeepStrictEqual } from "node:util";
-import type { JsonObject, JsonValue } from "../autonomy/contracts.ts";
+import type { JsonObject, JsonValue } from "../../kernel/autonomy-contracts.ts";
 import { conversationTurnOrigin, nativeAgentIdForAttempt } from "./attempt-agent-identity.ts";
 import { latestAgentAttemptByDurableOrder } from "./attempt-ordering.ts";
 import { dispatchIdentifier } from "./codec-primitives.ts";

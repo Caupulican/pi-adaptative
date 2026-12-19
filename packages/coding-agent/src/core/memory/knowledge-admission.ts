@@ -1,13 +1,14 @@
 /** One admission path for collected and model-proposed knowledge changes. */
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
+import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
+import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
+import { choiceProbability, knowledgeBoolean, meetsKnowledgeFloor } from "../../kernel/decision/thresholds.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
-import type { ConfidenceProvenance } from "../decision/confidence.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
-import { createDecisionProgram, type DecisionProgram } from "../decision/program.ts";
-import { choiceProbability, knowledgeBoolean, meetsKnowledgeFloor } from "../decision/thresholds.ts";
 import { evaluateLearningDecision } from "../learning/learning-gate.ts";
 import {
 	isCompleteOwnerSource,
@@ -16,7 +17,6 @@ import {
 } from "../learning/owner-evidence-ledger.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import type { ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION } from "../system-one/ordinary-reporting.ts";
 import {
 	type ReportingRequirementClassification,

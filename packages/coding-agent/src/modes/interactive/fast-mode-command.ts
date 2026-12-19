@@ -1,11 +1,11 @@
+import { interfaceText } from "../../core/language/interface-text.ts";
 import {
 	type FastModeSession,
 	type FastModeStatus,
 	getFastModeStatus,
 	setFastMode,
 	toggleFastModeTier,
-} from "../../core/fast-mode.ts";
-import { interfaceText } from "../../core/language/interface-text.ts";
+} from "../../kernel/fast-mode.ts";
 
 export interface FastModeCommandHost {
 	session: FastModeSession;

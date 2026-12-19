@@ -25,7 +25,7 @@ import {
 	type RequirementCoverage,
 	type StoredOutcome,
 	UNCOVERED_REASONS,
-} from "../delegation/worker-outcome-contract.ts";
+} from "../../kernel/worker-outcome-contract.ts";
 import { boolean, dispatchIdentifier, oneOf } from "./codec-primitives.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "./contracts.ts";
 import { exactRecord, record } from "./task-runtime-projection.ts";

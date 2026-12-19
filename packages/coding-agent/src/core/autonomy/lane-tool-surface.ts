@@ -1,6 +1,7 @@
 import path from "node:path";
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import {
 	type AgentLoopConfig,
 	type AgentTool,
@@ -8,6 +9,8 @@ import {
 	type BeforeToolCallResult,
 	describeThrownToolError,
 } from "../../kernel/index.ts";
+import { settleIndependentLifecycle } from "../../kernel/lifecycle-settlement.ts";
+import { safeRealpathSync } from "../../kernel/path-scope.ts";
 import type {
 	ToolCatalogPort,
 	ToolMutationIntentHandle,
@@ -22,7 +25,6 @@ import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { expandParams, type PathAliasTable } from "../context/path-alias-table.ts";
 import { wrapToolWithPathAliasExpansion } from "../context/path-alias-tool-wrap.ts";
 import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
-import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
 import { createContinuousChatNavigationTools } from "../memory/continuous-chat-tools.ts";
 import { historyRefusalKind } from "../memory/history-tool.ts";
 import { TRANSCRIPT_RECALL_RESULT_MARKER } from "../memory/transcript-memory-contracts.ts";
@@ -56,11 +58,9 @@ import type { CodeModeSettings } from "../settings/settings-schema.ts";
 import { wrapToolWithVerification } from "../system-one/session-verification-host.ts";
 import type { VerificationCoordinator } from "../system-one/verification-coordinator.ts";
 import { toolSurvivesReadOnly } from "../tool-capability-policy.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
 import { type LaneShellFacts, laneReadOnlyShellScope, laneReadRoots, laneRunsOffline } from "./lane-shell-scope.ts";
 import { LaneToolAdmission, type LaneToolAdmissionEvent } from "./lane-tool-admission.ts";
 import { LaneToolUsage } from "./lane-tool-usage.ts";
-import { safeRealpathSync } from "./path-scope.ts";
 import type { ProtectedPathWatch } from "./protected-path-watch.ts";
 import { privatePathBoundary, type SessionReadScope } from "./session-read-scope.ts";
 import { createWorkerRunEnvironment } from "./worker-run-environment.ts";

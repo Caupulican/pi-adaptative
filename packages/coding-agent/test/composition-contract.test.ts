@@ -7,8 +7,6 @@ import { packSearchOutput } from "../src/core/context/tool-output-packer.ts";
 import { appendWorkerClaimSnapshot, getWorkerClaimSnapshots } from "../src/core/delegation/session-worker-claim.ts";
 import { normalizeWorkerClaimForHost, reviewManagedLaneChangedFiles } from "../src/core/delegation/worker-claim.ts";
 import { aggregateOutcomes } from "../src/core/delegation/worker-outcome.ts";
-import type { Outcome } from "../src/core/delegation/worker-outcome-contract.ts";
-import { createEventBus } from "../src/core/event-bus.ts";
 import { bindExtensionContextProjection } from "../src/core/extensions/extension-context-projection.ts";
 import {
 	createExtension,
@@ -17,7 +15,6 @@ import {
 } from "../src/core/extensions/factory-runtime.ts";
 import { isExtensionGenerationInactive } from "../src/core/extensions/lifecycle.ts";
 import type { ExtensionRunner } from "../src/core/extensions/runner.ts";
-import { publishHumanInputActivity, subscribeHumanInputActivity } from "../src/core/human-input-activity.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../src/core/orchestration/contracts.ts";
 import {
 	storedOutcomeFromValue,
@@ -34,8 +31,11 @@ import { mergeLanes } from "../src/core/plan/plan-merge.ts";
 import { reconcilePlans } from "../src/core/plan/plan-reconcile.ts";
 import { unverifiedWriteSteps } from "../src/core/plan/plan-write-facts.ts";
 import { buildPlanProofSheet } from "../src/core/proof/plan-proof-sheet.ts";
-import { collectResourceProfileBlocks, parseResourceProfileBlocks } from "../src/core/resource-profile-blocks.ts";
 import { resolveModelRouterSettings } from "../src/core/settings/model-routing-settings.ts";
+import {
+	collectResourceProfileBlocks,
+	parseResourceProfileBlocks,
+} from "../src/core/settings/resource-profile-blocks.ts";
 import { normalizeModelRouterSettings } from "../src/core/settings/settings-rules.ts";
 import {
 	FILE_CURRENT_TEXT_RECOVERY_TARGET_KIND,
@@ -53,6 +53,8 @@ import {
 import { appendShellBytes, emitShellPrefix } from "../src/core/tools/shell-output-decoder.ts";
 import { BUILTIN_TOOL_NAMES } from "../src/core/tools/tool-definition-factory.ts";
 import { stampChannelInput } from "../src/core/turn-origin.ts";
+import { createEventBus } from "../src/kernel/event-bus.ts";
+import { publishHumanInputActivity, subscribeHumanInputActivity } from "../src/kernel/human-input-activity.ts";
 import { createCustomMessage } from "../src/kernel/messages.ts";
 import type { CustomEntry } from "../src/kernel/session/session-entries.ts";
 import { ToolFailureRecoveryGate } from "../src/kernel/tool-failure-recovery-gate.ts";
@@ -60,6 +62,7 @@ import { turnOriginStampOf } from "../src/kernel/turn-origin-stamp.ts";
 import { createAgentToolFailureRecoveryAuthority } from "../src/kernel/types.ts";
 import { domainSha256, sha256Base64Url, sha256Json, sha256Prefix } from "../src/kernel/utils/sha256.ts";
 import { DEFAULT_MAX_BYTES } from "../src/kernel/utils/truncate.ts";
+import type { Outcome } from "../src/kernel/worker-outcome-contract.ts";
 import { SelectorListState } from "../src/modes/interactive/components/selector-list.ts";
 import {
 	MAX_STARTUP_DIAGNOSTIC_BYTES,

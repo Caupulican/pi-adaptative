@@ -4,8 +4,8 @@
  * pure over the settings slice it is given; the manager delegates to them.
  */
 
+import { type CostGuardSettings, DEFAULT_COST_GUARD_SETTINGS } from "../../kernel/cost-guard.ts";
 import { isLogLevel, type LogLevel } from "../../kernel/harness-log.ts";
-import { type CostGuardSettings, DEFAULT_COST_GUARD_SETTINGS } from "../cost-guard.ts";
 import {
 	DEFAULT_WORKBENCH_SETTINGS,
 	finiteNumberOrUndefined,

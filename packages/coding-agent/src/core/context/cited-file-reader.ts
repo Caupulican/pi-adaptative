@@ -8,7 +8,7 @@
 
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import { isPathWithinEnvelope } from "../autonomy/envelope-enforcement.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import type { CitedFile } from "./citation-verifier.ts";

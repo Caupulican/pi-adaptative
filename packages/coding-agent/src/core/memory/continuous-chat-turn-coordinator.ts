@@ -5,7 +5,7 @@
  */
 
 import type { AgentMessage } from "../../kernel/index.ts";
-import { awaitWithSignal } from "../preflight.ts";
+import { awaitWithSignal } from "../../kernel/preflight.ts";
 import type { ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import type { ContinuousChatIngestor } from "./continuous-chat-ingest.ts";
 import type { ContinuousChatRuntime, ContinuousChatTurnBoundary } from "./continuous-chat-runtime.ts";

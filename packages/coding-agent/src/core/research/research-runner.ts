@@ -1,12 +1,12 @@
+import type { CapabilityEnvelope, EvidenceBundle, EvidenceRef, GateOutcome } from "../../kernel/autonomy-contracts.ts";
+import { parseModelOutputJsonObject } from "../../kernel/model-output-json.ts";
 import { RESEARCH_LANE_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
-import type { CapabilityEnvelope, EvidenceBundle, EvidenceRef, GateOutcome } from "../autonomy/contracts.ts";
 import {
 	type EvidenceFindingDraft,
 	normalizeEvidenceFinding,
 	projectEvidenceFindings,
 } from "../autonomy/evidence-finding-projection.ts";
-import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import { createEvidenceBundle } from "./evidence-bundle.ts";
 import { evaluateResearchRequest } from "./research-gate.ts";
 

@@ -7,6 +7,7 @@ import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "../../kernel/utils/
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { pathExists, resolveToCwd } from "../util/path-utils.ts";
+import { boundReadResult, type ReadOperationFactory } from "../util/read-operation-context.ts";
 import {
 	FILE_EXISTS_RECOVERY_TARGET_KIND,
 	type FileFailureRecoveryAuthority,
@@ -14,7 +15,6 @@ import {
 } from "./file-failure-recovery.ts";
 import { LocalReadSession } from "./local-read-io.ts";
 import { traceToolCalls } from "./read.ts";
-import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
 import { renderSearchResult, renderTextComponent, renderToolPath, str, toolTextResult } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 

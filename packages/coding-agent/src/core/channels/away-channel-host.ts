@@ -32,6 +32,7 @@
 
 import { existsSync, mkdirSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
@@ -54,7 +55,6 @@ import {
 	SessionHeldError,
 	sessionLeaseHolderRef,
 } from "../orchestration/session-bundle-lifecycle.ts";
-import { isProcessAlive } from "../process-liveness.ts";
 import { isEmergencyStopEngaged, subscribeEmergencyStop } from "../provider-admission/emergency-stop.ts";
 import { awaySpendGate, reserveAwayChannelTurns } from "../routines/away-metered-runs.ts";
 import { type RoutineAwayChargesRead, routineAwaySpendRoom } from "../routines/routine-away-spend.ts";

@@ -1,8 +1,8 @@
 /** Attributes concurrent in-process writes and carries unknown workspace effects into peer claim review. */
 import path from "node:path";
-import type { WorkerHostFinding } from "../autonomy/contracts.ts";
+import type { WorkerHostFinding } from "../../kernel/autonomy-contracts.ts";
+import { findRepositoryGitPaths, realPathIdentity } from "../../kernel/path-scope.ts";
 import { hostFinding } from "../autonomy/host-findings.ts";
-import { findRepositoryGitPaths, realPathIdentity } from "../autonomy/path-scope.ts";
 import { boundedText, quotedSpan } from "../util/bounded-line.ts";
 
 const MAX_FINISHED_SPANS = 128;

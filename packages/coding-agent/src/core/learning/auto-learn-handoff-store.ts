@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import {
 	ignoreMissing,
 	isMissingFileError,

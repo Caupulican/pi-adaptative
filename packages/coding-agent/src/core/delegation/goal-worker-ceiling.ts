@@ -1,5 +1,5 @@
 /** Goal-scoped write authority for worker admission and reuse. */
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import {
 	HARNESS_CAPABILITIES,
 	type OrchestrationDispatchRequest,

@@ -1,6 +1,7 @@
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import { Value } from "typebox/value";
 import type { ThinkingLevel } from "../../kernel/index.ts";
+import { awaitWithSignal } from "../../kernel/preflight.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import {
@@ -10,7 +11,6 @@ import {
 	summarizePeerReviewLoop,
 } from "../delegation/review-loop.ts";
 import { formatModelRef } from "../models/model-identity.ts";
-import { awaitWithSignal } from "../preflight.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 import {
 	PeerReviewAttempts,

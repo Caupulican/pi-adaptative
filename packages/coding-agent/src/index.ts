@@ -64,7 +64,6 @@ export * from "./core/decision/index.ts";
 export { mapToolNamesForPlatform } from "./core/default-tool-surface.ts";
 // The bound a host sets on each run of a session's workers (`CreateAgentSessionOptions.workerRunCostBound`)
 export type { RunCostBound } from "./core/delegation/parent-execution-context.ts";
-export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
 export {
 	type CiAttemptIdentity,
 	type CiAttemptTerminalEvent,
@@ -193,8 +192,6 @@ export {
 	wrapRegisteredTools,
 } from "./core/extensions/index.ts";
 export { createExtensionRuntime, discoverAndLoadExtensions } from "./core/extensions/loader.ts";
-// Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
-export type { ReadonlyFooterDataProvider } from "./core/footer-data-contract.ts";
 // Channel and scheduler providers a deployment wrapper registers on a session (see docs/channels.md)
 export type {
 	ChannelCapabilities,
@@ -356,6 +353,10 @@ export {
 	type SessionStorageRoots,
 	sessionLeaseHolderRef,
 } from "./core/orchestration/session-bundle-lifecycle.ts";
+export {
+	SessionReplacementCallbackError,
+	SessionReplacementRuntimeError,
+} from "./core/orchestration/session-switch-failures.ts";
 export * from "./core/orchestration/task-runtime.ts";
 export { orchestrationThinkingLevelSchema } from "./core/orchestration/thinking-level-schema.ts";
 export { managerSessionHomeNow } from "./core/orchestration-homes.ts";
@@ -367,27 +368,8 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
-export {
-	ACTIVE_TURN_TTL_MS,
-	AUTO_RELOAD_COORDINATOR_TTL_MS,
-	describeReloadSession,
-	getPendingReloadBlockers,
-	getReloadCoordinationDir,
-	isReloadSessionProcessAlive,
-	type PendingReloadBlockers,
-	type ReloadBlockerOptions,
-	type ReloadSessionRecord,
-} from "./core/reload-blockers.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
-export {
-	mergeResourceProfileMap,
-	mergeResourceProfileSettings,
-	parseResourceProfileBlocks,
-	parseResourceProfileInput,
-	parseResourceProfileJson,
-	stripResourceProfileBlocks,
-} from "./core/resource-profile-blocks.ts";
 // SDK for programmatic usage
 export {
 	type CreateAgentSessionOptions,
@@ -451,8 +433,15 @@ export {
 } from "./core/secrets/credential-migration-source.ts";
 export { createPortableGitProjectKey, resolveCredentialProject } from "./core/secrets/credential-project.ts";
 export { type SessionCapabilities, type SessionStanding, sessionCapabilities } from "./core/session-standing.ts";
-export { SessionReplacementCallbackError, SessionReplacementRuntimeError } from "./core/session-switch-failures.ts";
 export type { TreeNavigationResult } from "./core/session-tree-navigator.ts";
+export {
+	mergeResourceProfileMap,
+	mergeResourceProfileSettings,
+	parseResourceProfileBlocks,
+	parseResourceProfileInput,
+	parseResourceProfileJson,
+	stripResourceProfileBlocks,
+} from "./core/settings/resource-profile-blocks.ts";
 export { getDirectoryResourceProfileInfo, matchesResourceProfilePattern } from "./core/settings/settings-rules.ts";
 export type {
 	CompactionSettings,
@@ -491,7 +480,6 @@ export {
 	type Skill,
 	type SkillFrontmatter,
 } from "./core/skills.ts";
-export { createSyntheticSourceInfo, type PathMetadata } from "./core/source-info.ts";
 // Config paths
 export { getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
 export {
@@ -607,6 +595,17 @@ export {
 	tokenize,
 } from "./core/tools/skill-audit.ts";
 export { hasProjectTrustInputs, type ProjectTrustDecision, ProjectTrustStore } from "./core/trust-manager.ts";
+export {
+	ACTIVE_TURN_TTL_MS,
+	AUTO_RELOAD_COORDINATOR_TTL_MS,
+	describeReloadSession,
+	getPendingReloadBlockers,
+	getReloadCoordinationDir,
+	isReloadSessionProcessAlive,
+	type PendingReloadBlockers,
+	type ReloadBlockerOptions,
+	type ReloadSessionRecord,
+} from "./core/util/reload-blockers.ts";
 export { WORKER_FORBIDDEN_TOOLS } from "./core/worker-tool-ceiling.ts";
 export { CiSessionResource } from "./host/ci/ci-session-resource.ts";
 export {
@@ -614,6 +613,9 @@ export {
 	HostEventSessionResource,
 	type HostEventSessionResourceOptions,
 } from "./host/host-event-session-resource.ts";
+export { createEventBus, type EventBus, type EventBusController } from "./kernel/event-bus.ts";
+// Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
+export type { ReadonlyFooterDataProvider } from "./kernel/footer-data-contract.ts";
 export { convertToLlm } from "./kernel/index.ts";
 // Compaction
 export {
@@ -661,6 +663,7 @@ export {
 } from "./kernel/node.ts";
 export { PI_ORCHESTRATION_AGENT_ID_ENV } from "./kernel/process-identity.ts";
 export { SessionMutationBusyError } from "./kernel/session/session-append-order.ts";
+export { createSyntheticSourceInfo, type PathMetadata } from "./kernel/source-info.ts";
 // Main entry point
 export { type MainOptions, main } from "./main.ts";
 // Run modes for programmatic SDK usage

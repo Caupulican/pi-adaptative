@@ -25,10 +25,10 @@ import { type BedrockSsoLoginOptions, loginBedrockSsoProfile } from "../../core/
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { cliProviderAliases, resolveDefaultModelForProvider } from "../../core/model-resolver.ts";
-import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../core/provider-display-names.ts";
 import { TYPESAFE_PROVIDER } from "../../core/review/typesafe-contract.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
 import { getAuthPath, getDocsPath } from "../../core/storage/runtime-config.ts";
+import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../kernel/provider-display-names.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";

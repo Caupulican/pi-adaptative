@@ -1,6 +1,6 @@
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { ModelCapabilityClass } from "../../kernel/capability-tier.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { ModelCapabilityClass } from "../capability-tier.ts";
 import { deriveModelCapabilityProfile } from "../model-capability.ts";
 import type { ModelToolProbeVerdict } from "../models/adaptation-store.ts";
 import type { ModelRouterPoolPreference } from "../settings/settings-schema.ts";

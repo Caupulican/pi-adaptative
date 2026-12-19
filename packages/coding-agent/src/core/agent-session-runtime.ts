@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, constants as fsConstants, mkdirSync, unlinkSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { SessionManager } from "../kernel/session/session-manager.ts";
+import { writeTerminalWarnings } from "../kernel/terminal-warnings.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
@@ -24,6 +25,11 @@ import { recoverGoalUsage } from "./goals/session-goal-state.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
 import { SessionBundleLeaseReleaseError, withSessionBundleLeases } from "./orchestration/session-bundle-lifecycle.ts";
+import {
+	refuseHostedSessionFile,
+	SessionReplacementCallbackError,
+	SessionReplacementRuntimeError,
+} from "./orchestration/session-switch-failures.ts";
 import { newSessionStorageRoots, retryOnSessionHomeChange, sessionStorageRootsOfFile } from "./orchestration-homes.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
@@ -34,12 +40,6 @@ import {
 	shutdownSessionRuntime,
 	waitForProcessRuntimeShutdown,
 } from "./session-shutdown.ts";
-import {
-	refuseHostedSessionFile,
-	SessionReplacementCallbackError,
-	SessionReplacementRuntimeError,
-} from "./session-switch-failures.ts";
-import { writeTerminalWarnings } from "./terminal-warnings.ts";
 
 /**
  * Result returned by runtime creation.

@@ -1,8 +1,9 @@
 /** Binds attempt-owned controls to the worker catalog and records physical calls within an admitted carrier. */
+
+import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
 import type { BeforeToolCallResult } from "../../kernel/loop-config.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { type AgentTool, AgentToolPolicyDeniedError } from "../../kernel/types.ts";
-import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import type { LaneToolExecutionObserver, LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import { MAX_WORKER_REPORT_ENTRIES, MAX_WORKER_REPORT_TEXT_CHARS } from "./worker-claim.ts";

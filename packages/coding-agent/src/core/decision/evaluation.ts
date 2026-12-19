@@ -1,6 +1,6 @@
+import type { ConfidenceProvenance, DecisionConfidence } from "../../kernel/decision/confidence.ts";
+import { type NoulBand, type NoulDirection, noulBand, settledFromBand } from "../../kernel/decision/noul.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
-import type { ConfidenceProvenance, DecisionConfidence } from "./confidence.ts";
-import { type NoulBand, type NoulDirection, noulBand, settledFromBand } from "./noul.ts";
 
 /**
  * A noul answer, carrying what it actually decided.

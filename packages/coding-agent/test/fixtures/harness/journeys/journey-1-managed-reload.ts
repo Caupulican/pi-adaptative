@@ -4,7 +4,7 @@ import { collaborationLaneId } from "../../../../src/core/collaboration/job-reco
 import { CollaborationJobStore } from "../../../../src/core/collaboration/job-store.ts";
 import { deriveWorkerLaunchProfile } from "../../../../src/core/collaboration/launch-profile.ts";
 import type { ExtensionUIContext } from "../../../../src/core/extensions/types.ts";
-import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
+import { getInFlightWorkUnits } from "../../../../src/core/util/reload-blockers.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 

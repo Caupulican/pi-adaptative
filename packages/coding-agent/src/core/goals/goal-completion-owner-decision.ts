@@ -8,8 +8,8 @@ import {
 	DEFAULT_OWNER_WAIT_TIMEOUT_MS,
 	formatHumanInputAnswerText,
 	resolveHumanInput,
-} from "../human-input.ts";
-import type { SessionImageStore } from "../session-image-store.ts";
+} from "../orchestration/human-input.ts";
+import type { SessionImageStore } from "../storage/session-image-store.ts";
 import { formatClarificationQuestion } from "../system-one/clarification.ts";
 import {
 	clarificationAnsweredEvent,

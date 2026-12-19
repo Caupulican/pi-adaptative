@@ -10,8 +10,8 @@
 
 import path from "node:path";
 import type { SessionManager } from "../../kernel/node.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { getHarnessWriteProtectedPaths } from "../autonomy/lane-private-paths.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { GoalEvidenceRef, GoalState } from "../goals/goal-state.ts";
 import type { CompletionAccount } from "../system-one/completion-account.ts";
 import {

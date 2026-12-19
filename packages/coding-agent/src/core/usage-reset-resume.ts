@@ -30,17 +30,10 @@ import {
 	type Model,
 	modelsAreEqual,
 } from "@caupulican/pi-ai";
+import { awaitPreflight } from "../kernel/preflight.ts";
 import { type ClassifiedError, classifyFailure } from "../kernel/reliability/index.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../kernel/types.ts";
-import type { GoalSessionController } from "./goals/goal-session-controller.ts";
-import type { GoalState, GoalStopModel } from "./goals/goal-state.ts";
-import { interfaceText } from "./language/interface-text.ts";
-import type { ModelRegistryContract } from "./model-registry-contract.ts";
-import { awaitPreflight } from "./preflight.ts";
-import { usageResetWaitMs } from "./provider-admission/usage-reset.ts";
-import { bindAccountRead } from "./request-auth.ts";
-import type { RunAuthorizationScope } from "./turn-origin.ts";
 import {
 	latestUsageWake,
 	recordUsageWake,
@@ -49,7 +42,14 @@ import {
 	type UsageWakeWriter,
 	usageStopContinuesAt,
 	usageWakeRetryDelayMs,
-} from "./usage-wake-record.ts";
+} from "../kernel/usage-wake-record.ts";
+import type { GoalSessionController } from "./goals/goal-session-controller.ts";
+import type { GoalState, GoalStopModel } from "./goals/goal-state.ts";
+import { interfaceText } from "./language/interface-text.ts";
+import type { ModelRegistryContract } from "./model-registry-contract.ts";
+import { usageResetWaitMs } from "./provider-admission/usage-reset.ts";
+import { bindAccountRead } from "./request-auth.ts";
+import type { RunAuthorizationScope } from "./turn-origin.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "./util/timer-port.ts";
 
 /** The session's transcript: its messages, and the entries the wait's records are read from and written to. */

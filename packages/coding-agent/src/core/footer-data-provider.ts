@@ -1,12 +1,11 @@
 import { type ExecFileException, execFile, spawnSync } from "child_process";
 import { existsSync, type FSWatcher, readFileSync, type Stats, unwatchFile, watchFile } from "fs";
 import { dirname, join } from "path";
+import type { ReadonlyFooterDataProvider } from "../kernel/footer-data-contract.ts";
+import { IndependentObserverSet } from "../kernel/observer-dispatch.ts";
+import { findRepositoryGitPaths } from "../kernel/path-scope.ts";
 import { closeWatcher, FS_WATCH_RETRY_DELAY_MS, watchWithErrorHandler } from "../utils/fs-watch.ts";
-import { findRepositoryGitPaths } from "./autonomy/path-scope.ts";
 import { type AutonomyStatusSnapshot, formatAutonomyStatus } from "./autonomy/status.ts";
-import type { ReadonlyFooterDataProvider } from "./footer-data-contract.ts";
-
-import { IndependentObserverSet } from "./observer-dispatch.ts";
 
 type GitPaths = {
 	repoDir: string;

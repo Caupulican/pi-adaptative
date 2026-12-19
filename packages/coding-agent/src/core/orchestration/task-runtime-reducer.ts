@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
 import { isPositiveSafeInteger } from "../../kernel/utils/value-guards.ts";
-import type { JsonObject } from "../autonomy/contracts.ts";
-import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
+import { isOutcomeFromNewerBuild } from "../../kernel/worker-outcome-contract.ts";
 import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { applyHostEvent, replaceHostEventSubscriptions } from "../events/host-event-reducer.ts";
 import { reducePlanEvent } from "../plan/plan-reducer.ts";

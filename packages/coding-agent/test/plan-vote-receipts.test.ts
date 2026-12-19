@@ -2,12 +2,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import type { Outcome } from "../src/core/delegation/worker-outcome-contract.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime.ts";
 import { planStepEvidence } from "../src/core/plan/plan-evidence.ts";
 import type { PlanNodeSpec, PlanRecord, PlanRuntimeState } from "../src/core/plan/plan-graph.ts";
 import type { OperationEffectEngine } from "../src/core/system-one/operation-classifier.ts";
 import { judgeCandidates, judgeVoteStep } from "../src/core/system-one/plan-vote-rubric.ts";
+import type { Outcome } from "../src/kernel/worker-outcome-contract.ts";
 
 it("preserves failed and unknown command outcomes through both vote questions", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "plan-receipts-"));

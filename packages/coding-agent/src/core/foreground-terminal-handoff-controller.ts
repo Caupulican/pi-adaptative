@@ -1,8 +1,9 @@
+import type { WorkerHostVerdict } from "../kernel/autonomy-contracts.ts";
+import { COMMS_RECORD_VERSION, renderCommsStateLine } from "../kernel/comms-records.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { CustomMessage } from "../kernel/index.ts";
 import type { CommsStateCode } from "../kernel/provider-prompt-contracts.ts";
 import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
-import type { WorkerHostVerdict } from "./autonomy/contracts.ts";
 import type { LaneTerminalStatus } from "./autonomy/lane-tracker.ts";
 import {
 	type BackgroundToolTaskRecord,
@@ -11,7 +12,6 @@ import {
 	projectBackgroundToolTerminalDelivery,
 	sameBackgroundToolTerminal,
 } from "./background-tool-task-controller.ts";
-import { COMMS_RECORD_VERSION, renderCommsStateLine } from "./comms/comms-records.ts";
 import type { WorkerClaimSnapshotPayload } from "./delegation/session-worker-claim.ts";
 import {
 	fenceWorkerClaimValues,
@@ -29,7 +29,6 @@ import {
 	workerLaneStateCodes,
 } from "./delegation/worker-disposition.ts";
 import { FANOUT_LINE_MAX_CHARS, type FanoutGroupReport, fanoutNoteForLane } from "./delegation/worker-fanout.ts";
-import { recordLiveWorkerHandoff } from "./delegation/worker-handoff-provenance.ts";
 import {
 	type WorkerTerminalHandoffRecord,
 	workerTerminalGenerationIdentity,
@@ -62,6 +61,7 @@ import { buildWorkerProofSheet } from "./proof/worker-proof-sheet.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "./util/bounded-line.ts";
 import { isPlainRecord, isRecordObject } from "./util/value-guards.ts";
+import { recordLiveWorkerHandoff } from "./util/worker-handoff-provenance.ts";
 
 export type BackgroundActivitySummaryKind = "agent" | "task";
 export type BackgroundActivitySummaryStatus = "success" | "attention" | "failed" | "canceled";

@@ -4,7 +4,7 @@ import { getAmbiguousWidthMode, setAmbiguousWidthMode, visibleWidth } from "@cau
 import { beforeAll, expect, it } from "vitest";
 import { latestAssistantText } from "../src/core/context/message-text.ts";
 import { englishText, interfaceText } from "../src/core/language/interface-text.ts";
-import { isSavedProactiveDecline } from "../src/core/message-phase.ts";
+import { isSavedProactiveDecline } from "../src/kernel/message-phase.ts";
 import { withMessageSource } from "../src/kernel/message-revision.ts";
 import { NO_ADDITIONAL_ANGLE_MARKER } from "../src/kernel/session/parent-input-custom-types.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";

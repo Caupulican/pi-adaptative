@@ -1,8 +1,9 @@
 /** Attributes terminal reports to one ordinary request and identifies new evidence since its last checkpoint. */
+
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../kernel/background-tool-handoff-text.ts";
 import { parentInputOriginalDetails } from "../kernel/session/parent-input-ledger.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import { isLaneTerminalStatus } from "./autonomy/lane-tracker.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "./background-tool-handoff-text.ts";
 import { backgroundToolInvocationObservations } from "./background-tool-task-controller.ts";
 import type { OrdinaryWorkEvidence } from "./ordinary-work-controller.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE, PLAN_UPDATE_CUSTOM_TYPE } from "./proof/proof-sheet.ts";

@@ -11,10 +11,10 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@caupulican/pi-tui";
-import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { canonicalPath, sessionStorageRootsOfFile } from "../../../core/orchestration-homes.ts";
 import { deleteForegroundSessionBundle } from "../../../core/session-artifact-bundle.ts";
+import { KeybindingsManager } from "../../../core/util/keybindings.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import type { SessionInfo, SessionListProgress } from "../../../kernel/node.ts";
 import { keyHint, keyText } from "../../../presentation/keybinding-hints.ts";

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	currentStorageRecord,
@@ -9,7 +10,6 @@ import {
 	type WorkerStorageIdentity,
 } from "../../kernel/session/worker-storage-identity.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { JsonObject } from "../autonomy/contracts.ts";
 import { type OrchestrationHome, orchestrationEventStoreDir } from "../storage/agent-paths.ts";
 import {
 	type AtomicFileLockOptions,

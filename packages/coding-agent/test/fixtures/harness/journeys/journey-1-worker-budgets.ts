@@ -8,9 +8,9 @@ import {
 	type OrchestrationProfile,
 } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
-import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
 import { MAX_RETAINED_DIAGNOSTIC_CHARS } from "../../../../src/core/security/secret-text.ts";
 import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
+import { getInFlightWorkUnits } from "../../../../src/core/util/reload-blockers.ts";
 import { getManagedToolBinaryPath } from "../../../../src/utils/tools-manager.ts";
 import { calls, createBarrier, fail, type ScriptedRequest } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";

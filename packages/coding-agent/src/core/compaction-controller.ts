@@ -37,6 +37,7 @@ import {
 	isWholePathCompaction,
 	type SessionManager,
 } from "../kernel/session/session-manager.ts";
+import { LatestCompactionEntryScan } from "../kernel/session-entry-index.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 import { combineUsage } from "../kernel/usage.ts";
 import { MaintenanceUsageRetentionError, type UsageComponent } from "../kernel/usage-components.ts";
@@ -99,9 +100,8 @@ import type { ExtensionRunner, SessionBeforeCompactResult } from "./extensions/i
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
 import { type ContinuousChatWire, resolveContinuousChatTurnStart } from "./memory/continuous-chat-projection.ts";
 import type { IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts";
-import type { RuntimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
-import { LatestCompactionEntryScan } from "./session-entry-index.ts";
+import type { RuntimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 

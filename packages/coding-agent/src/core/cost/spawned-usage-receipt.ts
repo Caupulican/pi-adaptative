@@ -4,12 +4,12 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Usage } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
-import type { SpawnedUsageOptions, SpawnedUsageReporter } from "../spawned-usage.ts";
+import type { SpawnedUsageOptions, SpawnedUsageReporter } from "../../kernel/spawned-usage.ts";
+import { classifyCustomEntryPersisted } from "../storage/session-entry-persistence.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { SPAWNED_USAGE_CUSTOM_TYPE } from "./usage-records.ts";
 
-export { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
+export { classifyCustomEntryPersisted } from "../storage/session-entry-persistence.ts";
 
 export interface SpawnedUsageReceiptOptions extends SpawnedUsageOptions {
 	parentSessionId: string;

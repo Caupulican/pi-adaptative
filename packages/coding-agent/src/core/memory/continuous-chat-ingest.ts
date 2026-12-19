@@ -17,11 +17,11 @@ import {
 } from "../../kernel/session/parent-input-ledger.ts";
 import type { CustomEntry, SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionEntriesPersistedEvent } from "../../kernel/session/session-manager.ts";
+import { parseWorkerTranscriptReference } from "../../kernel/session/worker-transcript-reference.ts";
 import { isExternalEvidenceMessage, parseWorkerControlRecord } from "../../kernel/worker-control-stamp.ts";
-import { isLiveWorkerReport } from "../delegation/worker-handoff-provenance.ts";
-import { parseWorkerTranscriptReference } from "../delegation/worker-transcript-reference.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
+import { isLiveWorkerReport } from "../util/worker-handoff-provenance.ts";
 import type {
 	ContinuousChatAppendInput,
 	ContinuousChatImageInput,

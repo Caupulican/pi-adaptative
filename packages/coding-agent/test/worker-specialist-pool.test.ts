@@ -1,5 +1,4 @@
 import { expect, it, vi } from "vitest";
-import type { WorkerClaim } from "../src/core/autonomy/contracts.ts";
 import { BackgroundLaneController } from "../src/core/background-lane-controller.ts";
 import { failedWorkerClaim } from "../src/core/delegation/worker-failure-settlement.ts";
 import {
@@ -16,6 +15,7 @@ import type { OrchestrationEvent, WorkerExecutionContract } from "../src/core/or
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
 import { workerTerminalNotificationId } from "../src/core/orchestration/worker-terminal-notification.ts";
+import type { WorkerClaim } from "../src/kernel/autonomy-contracts.ts";
 
 const contract = {
 	worker: {

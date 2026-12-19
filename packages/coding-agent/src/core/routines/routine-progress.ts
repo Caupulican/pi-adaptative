@@ -16,8 +16,8 @@
  * fences it, and nothing here can reach the routine's prompt, schedule, authority or tools.
  */
 
+import type { WorkerReportProgress } from "../../kernel/autonomy-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { WorkerReportProgress } from "../autonomy/contracts.ts";
 import {
 	MAX_PROGRESS_DONE_ITEMS,
 	MAX_PROGRESS_ITEM_CHARS,

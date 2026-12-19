@@ -1,8 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../process-scratch.ts";
 import { withoutInheritedGitLocation } from "../util/exec.ts";
+import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
 
 /**

@@ -14,7 +14,7 @@
  * session, a worker) hosts no bots: it gets a host of its own that no other session shares.
  */
 import { resolve } from "node:path";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { withBotAwayChargesReach } from "./bot-away-charges.ts";

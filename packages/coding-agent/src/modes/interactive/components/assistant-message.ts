@@ -14,9 +14,9 @@ import {
 	VisibilityContainer,
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { isAssistantDisplayText, isProactiveDeclineText } from "../../../core/message-phase.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../../kernel/index.ts";
+import { isAssistantDisplayText, isProactiveDeclineText } from "../../../kernel/message-phase.ts";
 import { isModelFacingText } from "../../../presentation/plain-text.ts";
 import { getMarkdownTheme, theme } from "../../../presentation/theme-model.ts";
 import { abortedTurnScreenText } from "../aborted-turn.ts";

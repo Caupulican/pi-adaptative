@@ -8,6 +8,7 @@
 import type { Usage } from "@caupulican/pi-ai";
 import type { BackgroundToolCallHost } from "../kernel/loop-config.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import type { AgentSessionEvent } from "./agent-session-contracts.ts";
 import {
 	BackgroundToolTaskController,
@@ -20,7 +21,6 @@ import {
 	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
 	loadBackgroundToolTaskRecordsNewestFirst,
 } from "./background-tool-task-idempotency.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 export interface SessionBackgroundToolTaskDeps {

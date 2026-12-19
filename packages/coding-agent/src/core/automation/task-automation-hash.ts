@@ -1,7 +1,7 @@
 import { readSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { sha256FileRangeSync, withStableFileDescriptorSync } from "../util/bounded-file.ts";
 import type { TaskAutomationHashPort } from "./contracts.ts";
 

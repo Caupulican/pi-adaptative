@@ -5,7 +5,7 @@ import type {
 	Finding,
 	JsonObject,
 	JsonValue,
-} from "../autonomy/contracts.ts";
+} from "../../kernel/autonomy-contracts.ts";
 import { createReportReader } from "../autonomy/report-reader.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 

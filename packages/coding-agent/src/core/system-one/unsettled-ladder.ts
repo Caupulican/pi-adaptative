@@ -16,8 +16,8 @@
  * most {@link GATHER_MORE_LIMIT} System One passes and never re-asks System One on unchanged evidence.
  */
 
+import { isDecisivelyTrue } from "../../kernel/decision/noul.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import { isDecisivelyTrue } from "../decision/noul.ts";
 import { GATHER_MORE_LIMIT } from "./authority-line.ts";
 import { ModelEvaluationBudgetError } from "./model-evaluation-batches.ts";
 

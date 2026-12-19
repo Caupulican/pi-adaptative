@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { usesWindowsPath } from "../../kernel/path-scope.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { usesWindowsPath } from "../autonomy/path-scope.ts";
 import {
 	withSessionBundleAdmission,
 	withSessionBundleFileInspection,

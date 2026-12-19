@@ -2,14 +2,17 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
+import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../../kernel/autonomy-contracts.ts";
+import { sameTaskBrief } from "../../kernel/comms-records.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type AgentMessage, decodeExecutionContext, type ExecutionContext } from "../../kernel/index.ts";
+import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../kernel/provider-display-names.ts";
+import { WORKER_TRANSCRIPT_REFERENCE_PREFIX } from "../../kernel/session/worker-transcript-reference.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
-import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/contracts.ts";
 import {
 	buildToolkitScriptOperation,
 	classifyAllEdgeOperations,
@@ -36,7 +39,6 @@ import {
 import type { PreparePlanBot } from "../bots/bot-plan-target.ts";
 import { isIsolatedGroupBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import { type BotSessionCompilation, compileBotSessionContract } from "../bots/bot-session-compile.ts";
-import { sameTaskBrief } from "../comms/comms-records.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { chooseHostRouteProfile, MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "../expert-routing/system-one-choice.ts";
@@ -130,12 +132,9 @@ import { PROACTIVITY_TOOL_NAME } from "../proactivity/proactivity-tool.ts";
 import { resolveProviderAccountKey } from "../provider-admission/account-key.ts";
 import { isEmergencyStopEngaged } from "../provider-admission/emergency-stop.ts";
 import { ProviderLimitStore } from "../provider-admission/limit-state.ts";
-import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../provider-display-names.ts";
-import { registerInFlightWork } from "../reload-blockers.ts";
 import { placedJobRef } from "../remote/job-protocol.ts";
 import { linkedTurnLiabilities } from "../remote/leader-liabilities.ts";
 import { TypeSafeEvidenceStore } from "../review/typesafe-evidence-store.ts";
-import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { ResolvedWorkerDelegationSettings } from "../settings/settings-schema.ts";
 import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
@@ -146,7 +145,9 @@ import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { executeToolkitScript } from "../toolkit/script-runner.ts";
 import { disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
 import { boundedLine } from "../util/bounded-line.ts";
+import { registerInFlightWork } from "../util/reload-blockers.ts";
 import { AsyncRetainedReleases, type ReleaseAttemptResult, RetainedReleases } from "../util/resource-release.ts";
+import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import { BotGroupWorkerIsolation } from "./bot-group-worker-isolation.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageDirectory } from "./bot-message-contract.ts";
 import { createBotMessageBroker } from "./bot-message-directory.ts";
@@ -335,7 +336,6 @@ import {
 	WorkerTerminalHandoffCoordinator,
 	type WorkerTerminalHandoffDelivery,
 } from "./worker-terminal-handoff-coordinator.ts";
-import { WORKER_TRANSCRIPT_REFERENCE_PREFIX } from "./worker-transcript-reference.ts";
 import { assertTransferClaimRecoverable, canControlTransferSource } from "./worker-transfer-source.ts";
 import { collectWorkerTreeBudgetSeeds, workerTreeCanAdmitAttempt } from "./worker-tree-budget-coordinator.ts";
 import { WorkerWriteOverlapTracker } from "./worker-write-overlap.ts";

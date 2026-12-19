@@ -1,6 +1,6 @@
 import type { Message } from "@caupulican/pi-ai";
+import type { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
 import type { SessionAppendIdentity, SessionAppendWriteIdentity } from "../kernel/session/session-append-receipt.ts";
-import type { OwnerInputLedger } from "./owner-input-ledger.ts";
 import { runReleaseSteps } from "./util/resource-release.ts";
 
 interface OwnerInputPublicationDeps {

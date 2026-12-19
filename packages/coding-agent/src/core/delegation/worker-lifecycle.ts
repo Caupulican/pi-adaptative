@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	currentStorageRecord,
@@ -7,7 +8,6 @@ import {
 	workerConversationMetadataFile,
 	workerTranscriptLocation,
 } from "../../kernel/session/worker-storage-identity.ts";
-import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { laneSubtreeId } from "../fleet/fleet-types.ts";
 import type { GoalState } from "../goals/goal-state.ts";

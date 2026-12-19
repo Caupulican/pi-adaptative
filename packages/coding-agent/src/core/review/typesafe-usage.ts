@@ -1,6 +1,6 @@
 import { calculateCost, createEmptyUsage, getModels, type KnownProvider, type Usage } from "@caupulican/pi-ai";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
-import { RequestSpendRefusal } from "../cost/request-spend-budget.ts";
+import { RequestSpendRefusal } from "../../kernel/cost-contracts.ts";
 
 export interface TypeSafeCostProvenance {
 	readonly provider: string;

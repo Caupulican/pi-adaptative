@@ -13,8 +13,9 @@
  * Nothing is dropped that the model could need to act: every distinct line survives verbatim, so an
  * `edit` anchored on a printed line still matches.
  */
+
+import type { OutputReductionLevel } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
-import type { OutputReductionLevel } from "./output-reduction-types.ts";
 
 export interface GenericReduction {
 	text: string;

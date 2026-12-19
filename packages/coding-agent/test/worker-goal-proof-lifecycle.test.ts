@@ -1,5 +1,4 @@
 import { expect, it } from "vitest";
-import type { WorkerClaim } from "../src/core/autonomy/contracts.ts";
 import { projectOutcome } from "../src/core/delegation/worker-outcome.ts";
 import { applyGoalEvent, createGoalState } from "../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../src/core/goals/goal-tool-core.ts";
@@ -19,6 +18,7 @@ import { sameGoalExecution } from "../src/core/objective-execution/current-objec
 import { SessionObjectiveRuntime } from "../src/core/objective-execution/session-objective-runtime.ts";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contracts.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
+import type { WorkerClaim } from "../src/kernel/autonomy-contracts.ts";
 
 const now = "2026-11-26T12:00:00.000Z";
 function fixture(checked = false) {

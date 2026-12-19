@@ -1,5 +1,8 @@
 import type { ExtensionUIContext } from "../../../src/core/extensions/types.ts";
-import type { HumanInputPresentationRequest, HumanInputPresentationResult } from "../../../src/core/human-input.ts";
+import type {
+	HumanInputPresentationRequest,
+	HumanInputPresentationResult,
+} from "../../../src/core/orchestration/human-input.ts";
 
 export interface HumanInputStep {
 	readonly name: string;

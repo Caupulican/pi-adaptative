@@ -8,6 +8,7 @@
 import { existsSync, statSync } from "node:fs";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { latestUsageWake, type UsageWakeRecord } from "../../kernel/usage-wake-record.ts";
 import { type WorkerWorkFacts, workerWorkFacts } from "../delegation/worker-owed-work.ts";
 import { goalResumesOnRestore } from "../goals/goal-lifecycle.ts";
 import type { GoalState } from "../goals/goal-state.ts";
@@ -17,7 +18,6 @@ import { OrchestrationSnapshotRequiredError } from "../orchestration/event-store
 import { readTaskRuntimeProjection } from "../orchestration/task-runtime-reader.ts";
 import { botSessionStorageRoots } from "../orchestration-homes.ts";
 import { goalUsageStop, type RestoredUsageRules, restoredUsageStop } from "../usage-reset-resume.ts";
-import { latestUsageWake, type UsageWakeRecord } from "../usage-wake-record.ts";
 import { botSessionInstance } from "./bot-charge-mark.ts";
 import { botHomeOf } from "./bot-home.ts";
 import { fileIdentity } from "./bot-home-records.ts";

@@ -1,11 +1,11 @@
 /** Prepares the exact bytes and inverse of a promoted skill, then writes only a new definition. */
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { withSkillDefinitionLock } from "../skill-mutation.ts";
 import { computeSkillDigest } from "../skill-repair.ts";
 import { MAX_SKILL_NAME_LENGTH } from "../skills.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
 import { withFileLockSync } from "../util/atomic-file.ts";
+import { withSkillDefinitionLock } from "../util/skill-mutation.ts";
 import type { LearningRollbackPlan } from "./learning-audit.ts";
 
 export function prepareSkillPromotion(rawName: string, description: string, body: string) {

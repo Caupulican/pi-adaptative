@@ -1,6 +1,6 @@
+import { getSessionRole } from "../../kernel/boundary-ports.ts";
 import { harnessLog, type LogLevel } from "../../kernel/harness-log.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
-import { getSessionRole } from "../session-role.ts";
 import { harnessLogDir } from "../storage/agent-paths.ts";
 import { openHarnessLogFiles } from "./harness-log-files.ts";
 

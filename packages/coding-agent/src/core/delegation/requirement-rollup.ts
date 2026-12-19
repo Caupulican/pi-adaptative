@@ -1,4 +1,4 @@
-import type { WorkerClaim } from "../autonomy/contracts.ts";
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { latestAgentAttemptsByDurableOrder } from "../orchestration/attempt-ordering.ts";
 import { attemptReviewVerdict } from "../orchestration/review-verdict.ts";

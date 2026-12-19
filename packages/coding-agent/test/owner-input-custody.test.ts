@@ -1,7 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
-import { OwnerInputLedger, stampOwnerInput } from "../src/core/owner-input-ledger.ts";
 import { PendingInputQueueController } from "../src/core/pending-input-queue-controller.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import { OwnerInputLedger, stampOwnerInput } from "../src/kernel/owner-input-ledger.ts";
 import {
 	captureSessionAppendIdentity,
 	captureSessionAppendWriteIdentity,

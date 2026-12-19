@@ -9,7 +9,7 @@ import {
 } from "../orchestration/contracts.ts";
 import type { NormalizedProfile } from "../profile-registry.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
-import { mergeResourceProfileSettings } from "../resource-profile-blocks.ts";
+import { mergeResourceProfileSettings } from "../settings/resource-profile-blocks.ts";
 import { matchesResourceProfilePattern } from "../settings/settings-rules.ts";
 import type { ResourceProfileSettings } from "../settings/settings-schema.ts";
 

@@ -23,6 +23,7 @@ import {
 } from "@caupulican/pi-ai/oauth";
 import { join } from "path";
 import { isDeepStrictEqual } from "util";
+import { IndependentObserverSet } from "../kernel/observer-dispatch.ts";
 import { stripBom } from "../utils/text.ts";
 import {
 	type AuthStorageBackend,
@@ -37,10 +38,9 @@ import {
 	type StoredOAuthStatus,
 	storedOAuthStatus,
 } from "./oauth-credential-status.ts";
-import { IndependentObserverSet } from "./observer-dispatch.ts";
-import { resolveConfigValue } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
 import { getAgentDir } from "./storage/runtime-config.ts";
+import { resolveConfigValue } from "./util/resolve-config-value.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 export {

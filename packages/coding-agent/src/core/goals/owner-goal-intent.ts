@@ -9,6 +9,7 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { CustomMessage } from "../../kernel/messages.ts";
+import { LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { AdaptiveRuntimeReadiness } from "../adaptive/adaptive-runtime-readiness.ts";
 import { interfaceText } from "../language/interface-text.ts";
@@ -22,7 +23,6 @@ import { noteDecisionTrace } from "../system-one/semantic-evaluation-ledger.ts";
 import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import type { GoalSessionController } from "./goal-session-controller.ts";
 import { isGoalUnfinishedStatus, MAX_GOAL_OBJECTIVE_LENGTH } from "./goal-state.ts";
-import { LEGACY_GOAL_TOOL_NAME } from "./goal-tool-names.ts";
 import { greetingWorkRefusal } from "./goal-work-admission.ts";
 import { GoalTokenBudgetParseError, parseExplicitGoalStartAuthority } from "./natural-language-goal.ts";
 

@@ -2,22 +2,25 @@ import "../builtin-install.ts";
 import { dirname } from "node:path";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { canonicalPathScopeIdentity } from "../../../../src/core/autonomy/path-scope.ts";
 import { type PathAliasTable, rewriteText } from "../../../../src/core/context/path-alias-table.ts";
 import { TRANSCRIPT_MEMORY_PROVIDER_ID } from "../../../../src/core/context/transcript-memory-provider.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { parseLocalWorkerProcessOwnerId } from "../../../../src/core/delegation/worker-process-owner.ts";
-import { DEFAULT_OWNER_WAIT_TIMEOUT_MS, getLatestHumanInputSnapshots } from "../../../../src/core/human-input.ts";
 import {
 	ORCHESTRATION_SCHEMA_VERSION,
 	type OrchestrationProfile,
 } from "../../../../src/core/orchestration/contracts.ts";
+import {
+	DEFAULT_OWNER_WAIT_TIMEOUT_MS,
+	getLatestHumanInputSnapshots,
+} from "../../../../src/core/orchestration/human-input.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
-import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
 import { orchestrationSessionDir, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { createAskQuestionToolDefinition } from "../../../../src/core/tools/ask-question.ts";
 import { createBashToolDefinition } from "../../../../src/core/tools/bash.ts";
 import { disposeShellExecutionSessionAndWait } from "../../../../src/core/tools/shell-execution-session.ts";
+import { getInFlightWorkUnits } from "../../../../src/core/util/reload-blockers.ts";
+import { canonicalPathScopeIdentity } from "../../../../src/kernel/path-scope.ts";
 import { LOCAL_TEST_RULE } from "../../../../src/kernel/provider-prompt-contracts.ts";
 import { calls, createBarrier, type ScriptedReply } from "../scripted-provider.ts";
 import {

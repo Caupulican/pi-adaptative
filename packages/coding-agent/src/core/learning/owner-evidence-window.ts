@@ -1,6 +1,7 @@
 /** Deterministic source-bound views. Windows never create new owner observations. */
+
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { codePointBoundary } from "../util/code-point-boundary.ts";
 import type { OwnerEvidenceRecord } from "./owner-evidence-ledger.ts";
 

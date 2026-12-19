@@ -7,8 +7,8 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
 import { BUILTIN_SLASH_COMMANDS, BUILTIN_SLASH_COMMANDS_BY_NAME } from "../../core/slash-commands.ts";
-import type { SourceInfo } from "../../core/source-info.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import type { SourceInfo } from "../../kernel/source-info.ts";
 import { createModelSearch } from "../../presentation/model-catalog.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 

@@ -7,7 +7,6 @@ import {
 	MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
 	ORCHESTRATION_SCHEMA_VERSION,
 } from "../src/core/orchestration/contracts.ts";
-import type { LeaderAction } from "../src/core/orchestration/leader-action.ts";
 import {
 	LINKED_WORKER_RESULT_ORIGIN,
 	REMOTE_HELPER_PROFILE,
@@ -15,6 +14,7 @@ import {
 	remoteJobAuthorization,
 } from "../src/core/orchestration/linked-placement.ts";
 import type { AttemptRuntimeState } from "../src/core/orchestration/task-runtime-state.ts";
+import type { LeaderAction } from "../src/kernel/leader-action.ts";
 
 const session = "hub-session";
 const machineId = "machine-one";

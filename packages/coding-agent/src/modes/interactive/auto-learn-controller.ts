@@ -41,18 +41,18 @@ import {
 	bindAutoLearnSkillBaselines,
 	captureAutoLearnSkillHistory,
 } from "../../core/learning/auto-learn-skill-evidence.ts";
-import { isProcessAlive } from "../../core/process-liveness.ts";
 import { LessonCandidateStore, ownerLessonAnchors } from "../../core/proof/lesson-candidates.ts";
-import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/reload-blockers.ts";
-import { describeInFlightWorkUnit } from "../../core/runtime-generation-admission.ts";
 import { isWorkerSession, PI_SESSION_ROLE_ENV } from "../../core/session-role.ts";
 import type { AutoLearnSettings, AutonomyMode, SettingsScope } from "../../core/settings/settings-schema.ts";
 import { stateFile } from "../../core/storage/agent-paths.ts";
 import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { readFileTailSync, sameFileVersion } from "../../core/util/bounded-file.ts";
+import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/util/reload-blockers.ts";
+import { describeInFlightWorkUnit } from "../../core/util/runtime-generation-admission.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { isPositiveSafePid } from "../../kernel/reliability/process-tree.ts";
 import { isAutoLearnSessionId, readSessionHeaderResult } from "../../kernel/session/session-manager.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";

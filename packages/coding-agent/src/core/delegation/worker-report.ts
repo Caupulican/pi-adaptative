@@ -16,16 +16,21 @@
 
 import { isAbsolute, resolve } from "node:path";
 import { type Static, Type } from "typebox";
-import type { AgentTool } from "../../kernel/index.ts";
 import type {
 	WorkerCommandReceipt,
 	WorkerHostVerdict,
 	WorkerReportCheck,
 	WorkerReportRequirementStatus,
 	WorkerSubmittedReport,
-} from "../autonomy/contracts.ts";
+} from "../../kernel/autonomy-contracts.ts";
+import type { AgentTool } from "../../kernel/index.ts";
+import { leaderActionSchema, parseLeaderAction } from "../../kernel/leader-action.ts";
+import {
+	LEAF_WORKER_DECLARABLE_BLOCKERS,
+	WORKER_DECLARABLE_BLOCKERS,
+	type WorkerDeclarableBlocker,
+} from "../../kernel/worker-outcome-contract.ts";
 import type { OrchestrationDelegationLimits } from "../orchestration/contracts.ts";
-import { leaderActionSchema, parseLeaderAction } from "../orchestration/leader-action.ts";
 import { isVerdictReasonCodeList, REASON_CODE_LIST_CORRECTION } from "../orchestration/verification-verdict.ts";
 import { boundedText, quotedSpan } from "../util/bounded-line.ts";
 import {
@@ -40,11 +45,6 @@ import {
 	MAX_WORKER_REPORT_TEXT_CHARS,
 } from "./worker-claim.ts";
 import { delegationLimitsGrantChildren } from "./worker-nested-start.ts";
-import {
-	LEAF_WORKER_DECLARABLE_BLOCKERS,
-	WORKER_DECLARABLE_BLOCKERS,
-	type WorkerDeclarableBlocker,
-} from "./worker-outcome-contract.ts";
 import {
 	receiptAlias,
 	workerCommandCheckCitation,

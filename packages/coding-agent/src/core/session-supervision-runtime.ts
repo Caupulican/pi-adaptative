@@ -1,4 +1,5 @@
 import type { ProcessObservation } from "../kernel/reliability/process-tree.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { ActiveSessionContext, AgentSessionRuntimeResource } from "./agent-session-runtime.ts";
 import { createCollaborationPeerContext } from "./collaboration/peer-context.ts";
@@ -13,7 +14,6 @@ import {
 	type ResumeWorkerLaunchOutcome,
 	startProcessMatrixRuntime,
 } from "./process-matrix/runtime.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
 import { startWorktreeSyncRuntime, type WorktreeSyncRuntimeHandle } from "./worktree-sync/runtime.ts";
 

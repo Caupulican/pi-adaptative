@@ -3,9 +3,9 @@ import { stripVTControlCharacters } from "node:util";
 import { Container, getKeybindings, setKeybindings, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { SelfCompactionView } from "../src/core/compaction/self-compaction-controller.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import type { AccountUsageSnapshot } from "../src/core/provider-admission/usage-overview.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import {
 	formatQuotaStatus,
 	formatResetCountdown,

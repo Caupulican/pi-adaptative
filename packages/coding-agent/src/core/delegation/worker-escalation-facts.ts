@@ -1,3 +1,4 @@
+import type { BlockerCode, Outcome, OutcomeStatus, RequirementCoverage } from "../../kernel/worker-outcome-contract.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
 import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import { costCeilingUsd } from "../orchestration/risk-budget.ts";
@@ -10,7 +11,6 @@ import { currentTaskOf } from "../orchestration/task-successor.ts";
 import type { VerifierVerdict } from "../orchestration/verification-verdict.ts";
 import { DEFAULT_WORKER_OUTCOME_SETTINGS } from "../settings/worker-outcome-settings.ts";
 import type { LadderCandidate, LadderFacts } from "./worker-escalation-policy.ts";
-import type { BlockerCode, Outcome, OutcomeStatus, RequirementCoverage } from "./worker-outcome-contract.ts";
 
 /**
  * What the ladder reads beyond the durable journal, supplied by the session that owns the worker controller. Every

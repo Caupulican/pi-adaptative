@@ -1,6 +1,6 @@
 /** Own the single speculative compaction of an idle lane, including its wake, epoch binding, and runtime reader. */
 import { type PrefixEpoch, samePrefixEpoch } from "../context-engine/contracts.ts";
-import type { RuntimeGenerationAdmission } from "../runtime-generation-admission.ts";
+import type { RuntimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 
 type Armed = { readonly state: "armed"; readonly prepareAt: number; readonly valueUsd: number };

@@ -1,6 +1,6 @@
+import { awaitWithSignal } from "../../kernel/preflight.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { Lfm3MediaClient } from "../models/lfm3-media.ts";
-import { awaitWithSignal } from "../preflight.ts";
 
 export type Lfm3FitnessModality = "text" | "vision" | "speech" | "transcription" | "audio-understanding" | "omni";
 export interface Lfm3FitnessJudgment {

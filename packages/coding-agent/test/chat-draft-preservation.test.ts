@@ -4,8 +4,8 @@ import { join } from "node:path";
 import type { TUI } from "@caupulican/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import {
 	BotTeamChatController,
 	type BotTeamChatHost,

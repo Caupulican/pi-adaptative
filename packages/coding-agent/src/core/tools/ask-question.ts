@@ -9,6 +9,7 @@ import {
 	wrapTextWithAnsi,
 } from "@caupulican/pi-tui";
 import { type Static, Type } from "typebox";
+import { type HumanInputQuestion, humanInputToolName } from "../../kernel/human-input-request.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import {
 	bindClipboardQueue,
@@ -26,6 +27,7 @@ import {
 	type GoalClarificationEvent,
 } from "../goals/goal-clarification-log.ts";
 import type { GoalClarification, GoalClarificationCategory } from "../goals/goal-state.ts";
+import { interfaceText } from "../language/interface-text.ts";
 import {
 	beginHumanInputRequest,
 	createHumanInputRequest,
@@ -37,11 +39,8 @@ import {
 	OWNER_UNAVAILABLE_REASON,
 	resolveHumanInput,
 	unansweredOwnerQuestionText,
-} from "../human-input.ts";
-import { type HumanInputQuestion, humanInputToolName } from "../human-input-request.ts";
-import type { KeybindingsManager } from "../keybindings.ts";
-import { interfaceText } from "../language/interface-text.ts";
-import type { SessionImageStore } from "../session-image-store.ts";
+} from "../orchestration/human-input.ts";
+import type { SessionImageStore } from "../storage/session-image-store.ts";
 import {
 	type ClarificationDecisionEngine,
 	type ClarificationVerdict,
@@ -49,6 +48,7 @@ import {
 	formatClarificationQuestion,
 } from "../system-one/clarification.ts";
 import type { OwnerQuestionConsult } from "../system-one/owner-question-routing.ts";
+import type { KeybindingsManager } from "../util/keybindings.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import {
 	emptyOrchestrationCall,

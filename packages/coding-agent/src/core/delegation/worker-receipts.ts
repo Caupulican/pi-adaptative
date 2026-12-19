@@ -4,9 +4,9 @@
  * report says about a command against what the receipt holds (exit code, error state).
  */
 
+import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
 import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import { isCheckCommand, proofCommandEdge, pythonCodeFacts, scriptStakesFromDetail } from "../proof/proof-stakes.ts";
 import { containsCredential } from "../system-one/projector.ts";
 import { boundedText } from "../util/bounded-line.ts";

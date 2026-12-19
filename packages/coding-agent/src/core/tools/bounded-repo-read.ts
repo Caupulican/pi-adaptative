@@ -1,13 +1,13 @@
 import { realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { withoutHarnessLaunchEnv } from "../../kernel/harness-environment.ts";
 import { AgentToolExecutionError } from "../../kernel/types.ts";
 import { isRelativeContained } from "../../kernel/utils/paths.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { truncateHead } from "../../kernel/utils/truncate.ts";
 import { INSTALLED_TOOL_METADATA_BOUND, resolveInstalledExecutable } from "../../utils/tools-manager.ts";
-import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
+import { boundReadResult, type ReadOperation } from "../util/read-operation-context.ts";
 import { LocalReadSession } from "./local-read-io.ts";
-import { boundReadResult, type ReadOperation } from "./read-operation-context.ts";
 import { runReadProcess } from "./read-process.ts";
 import { toolTextResult } from "./render-utils.ts";
 import type { RepoReadAction, RepoReadToolInput } from "./repo-read.ts";

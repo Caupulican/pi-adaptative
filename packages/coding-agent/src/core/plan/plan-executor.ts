@@ -13,14 +13,14 @@
 
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
+import { renderCommsStateLine } from "../../kernel/comms-records.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import type { WorkerClaim } from "../autonomy/contracts.ts";
-import { renderCommsStateLine } from "../comms/comms-records.ts";
+import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import type { WorkerLaneIsolationDeps } from "../delegation/worker-lane-isolation.ts";
-import type { Outcome } from "../delegation/worker-outcome-contract.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { HarnessNoticeObservation } from "../harness-notice.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
@@ -30,11 +30,11 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import type { ParentInputDelivery, ParentInputDeliveryOptions } from "../parent-input-delivery.ts";
 import type { ProofStakesLevel } from "../proof/stakes-levels.ts";
 import { workerResultStakes } from "../proof/worker-proof-sheet.ts";
-import { DeliveryRetry } from "../retry-backoff.ts";
 import { type OrchestrationHome, orchestrationSessionDir } from "../storage/agent-paths.ts";
 import type { OperationEffectEngine } from "../system-one/operation-classifier.ts";
 import { judgeVoteStep } from "../system-one/plan-vote-rubric.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
+import { DeliveryRetry } from "../util/retry-backoff.ts";
 import {
 	decideCodeJoin,
 	isJoinResult,

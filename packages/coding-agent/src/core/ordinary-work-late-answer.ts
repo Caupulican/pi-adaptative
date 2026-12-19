@@ -5,12 +5,12 @@
  * the one the chat was sent, once the request settled; it writes nothing.
  */
 import { assistantAnswerTextParts } from "../kernel/assistant-answer.ts";
+import { isOwnerSpokenInputId } from "../kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import { ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
 import type { OrdinaryWorkRecord } from "./ordinary-work-store.ts";
 import { awaitsLaunchedWork } from "./ordinary-work-wait.ts";
-import { isOwnerSpokenInputId } from "./owner-input-ledger.ts";
 import { entryTurnOrigin, isDecisiveOrigin, isHostContextEntry, matchesOwnerBatch } from "./turn-origin.ts";
 
 /** What one model call of the request's later turns cost, by the model that made it. */

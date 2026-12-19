@@ -1,6 +1,7 @@
 /** Delivery identities and bounded in-flight receipts shared by live and held pi-chat messages. */
+
+import { MAX_REMEMBERED_MESSAGES } from "../../kernel/chat-constants.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { MAX_REMEMBERED_MESSAGES } from "./constants.ts";
 
 export type IncomingOutcome = { failed: boolean; reply?: string };
 

@@ -9,6 +9,7 @@ import {
 	parentCompactionInputs,
 	sessionContextItems,
 } from "../../kernel/session/session-manager.ts";
+import { boundedTextPreview } from "../../kernel/text-preview.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { plainName } from "../../presentation/plain-text.ts";
 import type { SelfCompactionView } from "../compaction/self-compaction-controller.ts";
@@ -27,7 +28,6 @@ import {
 	CONTINUOUS_CHAT_VIEW_CUSTOM_TYPE,
 } from "../memory/continuous-chat-projection.ts";
 import type { KnowledgeCollectionStatus } from "../memory/knowledge-collector.ts";
-import { boundedTextPreview } from "../text-preview.ts";
 import type { ToolDefinition, ToolInfo } from "./types.ts";
 
 type ContextAuditParams = {

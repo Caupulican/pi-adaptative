@@ -21,8 +21,8 @@ import {
 	recalculateVisibleTreeLayout,
 } from "../../../core/export-html/session-tree-foundations.mjs";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { isProactiveDeclineText } from "../../../core/message-phase.ts";
 import { type TreeFilterMode as FilterMode, TREE_FILTER_MODES } from "../../../core/settings/settings-schema.ts";
+import { isProactiveDeclineText } from "../../../kernel/message-phase.ts";
 import { isSessionLifecycleEntry, type SessionTreeNode } from "../../../kernel/node.ts";
 import { isInternalParentPrompt } from "../../../kernel/session/parent-input-custom-types.ts";
 import { keyHint, keyText } from "../../../presentation/keybinding-hints.ts";

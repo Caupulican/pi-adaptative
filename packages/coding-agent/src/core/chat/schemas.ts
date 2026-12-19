@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 
-import { MAX_MESSAGE_ID_CHARS, MAX_TIMEOUT_MS, MESSAGE_ID_PATTERN } from "./constants.ts";
+import { MAX_MESSAGE_ID_CHARS, MAX_TIMEOUT_MS, MESSAGE_ID_PATTERN } from "../../kernel/chat-constants.ts";
 
 export const ListPeersParameters = Type.Object(
 	{

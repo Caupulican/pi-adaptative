@@ -1,9 +1,9 @@
 import type { Api, Model, ProviderResponseObserver, ProviderResponseTicket } from "@caupulican/pi-ai";
 import { resolveModelCost } from "@caupulican/pi-ai/usage";
+import { affordableOutputTokenLimit } from "../../kernel/cost-guard.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentLoopConfig, RequestPreflightContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
-import { affordableOutputTokenLimit } from "../cost-guard.ts";
 import type { MaintenanceUsageRoute } from "../review/system-one-review-port.ts";
 import { CompletionResponseUsage } from "./completion-response-usage.ts";
 import { RequestSpendBudget, RequestSpendRefusal } from "./request-spend-budget.ts";

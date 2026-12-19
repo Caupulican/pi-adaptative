@@ -12,9 +12,9 @@
  * charter stays `interaction_mode: "start_only"` and an owner answer is evidence, never permission.
  */
 
-import { readNoul, settledFromBand } from "../decision/noul.ts";
+import { readNoul, settledFromBand } from "../../kernel/decision/noul.ts";
+import type { HumanInputQuestion } from "../../kernel/human-input-request.ts";
 import type { GoalClarification, GoalClarificationCategory } from "../goals/goal-state.ts";
-import type { HumanInputQuestion } from "../human-input-request.ts";
 import { compileDecisionProgramForCheckpoint } from "../steering/programs.ts";
 
 /**

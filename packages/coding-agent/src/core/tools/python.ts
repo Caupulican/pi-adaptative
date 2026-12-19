@@ -1,6 +1,10 @@
 import { readFile, stat } from "node:fs/promises";
 import { Text } from "@caupulican/pi-tui";
+import { composeExecutionEnvironment, type ExecutionEnvironment } from "../../kernel/execution-environment.ts";
+import { withoutHarnessLaunchEnv } from "../../kernel/harness-environment.ts";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
+import type { OutputReductionDetails } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import type { AgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import {
 	type AgentTool,
@@ -12,22 +16,19 @@ import { spawnProcess } from "../../utils/child-process.ts";
 import { type PathInputOptions, resolvePath } from "../../utils/paths.ts";
 import { waitForOwnedProcessTreeWithTermination } from "../../utils/process-group-wait.ts";
 import { readScopeRefusal, sessionReadScope } from "../autonomy/session-read-scope.ts";
-import { composeExecutionEnvironment, type ExecutionEnvironment } from "../execution-environment.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { MAX_SCRIPT_STAKES_FILE_BYTES, type ScriptStakes, scriptStakesOf } from "../proof/proof-stakes.ts";
 import { ensurePythonRuntime, type PythonRuntimeOutcome } from "../python-runtime.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { clampPositiveInteger } from "../util/bounded-value.ts";
+import { releaseExclusiveHold, withExclusiveMutationBarrier } from "../util/file-mutation-queue.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
 import {
 	FILE_ENCODING_RECOVERY_TARGET_KIND,
 	type FileFailureRecoveryAuthority,
 	selectFileFailureRecoveryAuthority,
 } from "./file-failure-recovery.ts";
-import { releaseExclusiveHold, withExclusiveMutationBarrier } from "./file-mutation-queue.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import { loadToolOutputReducers, outputReductionEnabled } from "./output-reducers.ts";
 import {
@@ -37,7 +38,6 @@ import {
 	type ReduceToolOutputOptions,
 	resolveOutputReductionLevel,
 } from "./output-reduction.ts";
-import type { OutputReductionDetails } from "./output-reduction-types.ts";
 import { compileOutputRulesDocument, OUTPUT_RULES_FILE_NAME } from "./output-rules.ts";
 import {
 	DEFAULT_PYTHON_TIMEOUT_SECONDS,

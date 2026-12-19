@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import type { TaskBrief } from "../../kernel/comms-records.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import { domainSha256, sha256Json } from "../../kernel/utils/sha256.ts";
-import type { TaskBrief } from "../comms/comms-records.ts";
 import type { WorkerDelegationTaskContext } from "../delegation/worker-delegation-request.ts";
 import { deriveWorkerTaskLabel } from "../delegation/worker-task-label.ts";
 import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";

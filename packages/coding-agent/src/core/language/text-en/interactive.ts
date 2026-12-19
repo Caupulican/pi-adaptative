@@ -5,7 +5,7 @@
  * never changes what the mode decides.
  */
 
-import type { NestedCallPurpose } from "../../tools/nested-tool-call.ts";
+import type { NestedCallPurpose } from "../../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 
 export const INTERACTIVE = {
 	/** A held operation as the operator reads it: a watch's check names the watch and the call that arms it first. */

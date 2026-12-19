@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEmptyUsage, getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import type { Outcome } from "../src/core/delegation/worker-outcome-contract.ts";
 import { workerLearningResult } from "../src/core/delegation/worker-outcome-learning.ts";
 import { initiativeScope } from "../src/core/models/initiative.ts";
 import { InitiativeEdits } from "../src/core/models/initiative-proof.ts";
@@ -18,6 +17,7 @@ import { sessionToolApplicability } from "../src/core/tool-applicability-gate.ts
 import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
 import { stampTurnOrigin } from "../src/kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
+import type { Outcome } from "../src/kernel/worker-outcome-contract.ts";
 
 const now = Date.parse("2026-12-01T12:00:00Z");
 const policy = DEFAULT_WORKER_OUTCOME_SETTINGS.learning;

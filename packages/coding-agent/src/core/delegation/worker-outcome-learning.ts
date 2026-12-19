@@ -1,4 +1,5 @@
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import { FitnessStore } from "../models/fitness-store.ts";
 import {
 	type InitiativeDecision,
@@ -25,7 +26,6 @@ import {
 import type { LaneFitnessScore } from "../research/model-fitness.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
 import type { RevisionEvidence } from "../system-one/claim-delivery.ts";
-import type { Outcome } from "./worker-outcome-contract.ts";
 
 /** Pseudo-observations a stored fitness score contributes to a new key's prior. */
 const FITNESS_PRIOR_WEIGHT = 2;

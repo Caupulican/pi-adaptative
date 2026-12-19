@@ -21,7 +21,6 @@ import {
 	requiresOrdinaryReportReview,
 } from "../src/core/ordinary-work-policy.ts";
 import { reviewOrdinaryWork } from "../src/core/ordinary-work-settlement.ts";
-import type { OwnerInputId } from "../src/core/owner-input-ledger.ts";
 import { PLAN_UPDATE_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
 import { ProviderRequestRuntimeController } from "../src/core/provider-request-runtime-controller.ts";
 import type { SystemOneController } from "../src/core/system-one/controller.ts";
@@ -35,6 +34,7 @@ import {
 import { SettlementJudges } from "../src/core/system-one/settlement-judges.ts";
 import { toolResultEvidence } from "../src/core/system-one/unsettled-ladder.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import type { OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
 import { stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

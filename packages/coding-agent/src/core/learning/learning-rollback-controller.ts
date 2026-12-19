@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { KeyedSingleFlight } from "../models/runtime-operation-coordinator.ts";
-import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
+import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../storage/session-entry-persistence.ts";
 import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "../storage/session-snapshot.ts";
 import { hasOnlyKeys, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import {

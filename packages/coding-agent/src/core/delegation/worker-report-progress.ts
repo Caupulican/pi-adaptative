@@ -6,7 +6,7 @@
  */
 
 import { Type } from "typebox";
-import type { WorkerReportProgress } from "../autonomy/contracts.ts";
+import type { WorkerReportProgress } from "../../kernel/autonomy-contracts.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

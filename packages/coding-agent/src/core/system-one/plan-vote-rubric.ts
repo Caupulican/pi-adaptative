@@ -10,10 +10,10 @@
  * (`plan/plan-vote-decision.ts`), and each answered request's trace records the exit it fed (`noteVoteTrace`).
  */
 
+import { readNoul } from "../../kernel/decision/noul.ts";
+import { RUBRIC_FAIL_MASS, RUBRIC_MEET_MASS, scoreBoundaryMass } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { readNoul } from "../decision/noul.ts";
-import { RUBRIC_FAIL_MASS, RUBRIC_MEET_MASS, scoreBoundaryMass } from "../decision/thresholds.ts";
-import { OUTCOME_LIMITS, type Outcome } from "../delegation/worker-outcome-contract.ts";
+import { OUTCOME_LIMITS, type Outcome } from "../../kernel/worker-outcome-contract.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { clipBytes, type PacketReport, planStepEvidence } from "../plan/plan-evidence.ts";
 import type { PlanNodeSpec, PlanRecord, PlanRuntimeState } from "../plan/plan-graph.ts";

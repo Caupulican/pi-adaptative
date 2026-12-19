@@ -26,6 +26,8 @@ import type { Api, ImageContent, Model, TextContent, Usage } from "@caupulican/p
 import type { Agent, ThinkingLevel } from "../kernel/index.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/node.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
+import { spawnedUsageReportIdPrefix } from "../kernel/spawned-usage.ts";
 import type { ExtensionBindings } from "./agent-session-contracts.ts";
 import type { AgentSessionRuntime } from "./agent-session-runtime.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "./context/memory-provider-contract.ts";
@@ -52,8 +54,6 @@ import type { MemoryProvider } from "./extensions/types.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type {
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
@@ -61,8 +61,8 @@ import type {
 } from "./settings/settings-schema.ts";
 import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
 import { listSlashCommands, type SlashCommandResources } from "./slash-commands.ts";
-import { spawnedUsageReportIdPrefix } from "./spawned-usage.ts";
 import { assertExtensionCustomType } from "./turn-origin.ts";
+import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ExtensionBindingControllerSettingsSource {

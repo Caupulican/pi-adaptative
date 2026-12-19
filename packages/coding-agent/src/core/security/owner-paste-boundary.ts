@@ -14,9 +14,9 @@
  */
 
 import { carryTextRanges } from "@caupulican/pi-tui";
+import { normalizeOwnerRanges, type OwnerTextRange, type OwnerWords } from "../../kernel/boundary-ports.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../../kernel/provider-prompt-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { normalizeOwnerRanges, type OwnerTextRange, type OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { wrapUntrustedText } from "./untrusted-boundary.ts";
 
 /** The `source` of an owner-paste fence. */

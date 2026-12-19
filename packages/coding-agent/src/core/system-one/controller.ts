@@ -1,6 +1,6 @@
+import { isDecisivelyFalse, isDecisivelyTrue } from "../../kernel/decision/noul.ts";
+import { choiceProbability } from "../../kernel/decision/thresholds.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { isDecisivelyFalse, isDecisivelyTrue } from "../decision/noul.ts";
-import { choiceProbability } from "../decision/thresholds.ts";
 import {
 	lightweightQuestionId,
 	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,

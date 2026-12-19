@@ -7,7 +7,7 @@ import { fffDisplayPath, fffGlobPattern, fffSearchQuery } from "../src/core/tool
 import { createFindTool } from "../src/core/tools/find.ts";
 import { createGrepTool } from "../src/core/tools/grep.ts";
 import * as managed from "../src/core/tools/managed-search-tool.ts";
-import { createReadOperationFactory } from "../src/core/tools/read-operation-context.ts";
+import { createReadOperationFactory } from "../src/core/util/read-operation-context.ts";
 import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 
 afterEach(() => vi.restoreAllMocks());

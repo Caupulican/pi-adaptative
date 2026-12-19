@@ -1,5 +1,5 @@
 import type { Usage } from "@caupulican/pi-ai";
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
+import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
 import { hasOnlyKeys, isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { SystemOneUsageRoute, TypeSafeUsageReceipt } from "./system-one-review-port.ts";
 

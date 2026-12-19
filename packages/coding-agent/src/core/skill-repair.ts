@@ -2,7 +2,6 @@ import { type Stats, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
-import { withSkillDefinitionLock } from "./skill-mutation.ts";
 import {
 	MAX_ACTIVE_SKILL_BODY_BYTES,
 	MAX_SKILL_DESCRIPTION_LENGTH,
@@ -11,6 +10,7 @@ import {
 } from "./skills.ts";
 import { writeFileAtomicSync } from "./util/atomic-file.ts";
 import { readBoundedTextFileSync } from "./util/bounded-file.ts";
+import { withSkillDefinitionLock } from "./util/skill-mutation.ts";
 
 export interface SkillInspectSuccess {
 	ok: true;

@@ -9,8 +9,6 @@ import { disposeDiscardedSessionUsage, sessionSemanticUsageOf } from "../src/cor
 import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
 import { DecisionEngineRouter } from "../src/core/decision/engine-router.ts";
 import { MechanicalDecisionEngine } from "../src/core/decision/engines/mechanical-decision-engine.ts";
-import { createDecisionProgram } from "../src/core/decision/program.ts";
-import { knowledgeBoolean } from "../src/core/decision/thresholds.ts";
 import { runBoundedSubmissionCompletion } from "../src/core/memory/bounded-submission-completion.ts";
 import { judgeDecision } from "../src/core/memory/knowledge-admission.ts";
 import { sessionJudgment } from "../src/core/memory/knowledge-judgment-runner.ts";
@@ -18,6 +16,8 @@ import { KnowledgeStore } from "../src/core/memory/knowledge-store.ts";
 import { KnowledgeWorkUnresolved } from "../src/core/memory/knowledge-work-journal.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { evidencedAnswer } from "../src/core/system-one/answer-acceptance.ts";
+import { createDecisionProgram } from "../src/kernel/decision/program.ts";
+import { knowledgeBoolean } from "../src/kernel/decision/thresholds.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 it("requires sufficient evidence before accepting either answer at its inclusive threshold", () => {

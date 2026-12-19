@@ -1,7 +1,7 @@
 import type { TSchema } from "typebox";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import { type AgentTool, AgentToolPolicyDeniedError, type BeforeToolCallResult } from "../../kernel/index.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
 import { evaluateToolGateAsync } from "./gates.ts";
 
 function copyEnvelope(

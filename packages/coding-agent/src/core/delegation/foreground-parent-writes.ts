@@ -8,9 +8,9 @@
  * persisted, so a crash between append and acknowledgement leaves an entry the next import finds.
  */
 
+import type { WorkerClaim, WorkerRequest } from "../../kernel/autonomy-contracts.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
 import { withSessionFileMutation } from "../../kernel/session/session-file-admission.ts";
-import type { WorkerClaim, WorkerRequest } from "../autonomy/contracts.ts";
 import { appendLaneRecordSnapshot } from "../autonomy/session-lane-record.ts";
 import { CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE } from "../memory/continuous-chat-ingest.ts";
 import { SESSION_TASK_PROFILE_CUSTOM_TYPE } from "../orchestration/session-task-profile-store.ts";

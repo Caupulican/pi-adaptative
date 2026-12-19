@@ -1,3 +1,4 @@
+import { isPathWithinScopeWithDialect } from "../../kernel/path-scope.ts";
 import {
 	createExecutionContext,
 	type ExecutionAttachment,
@@ -5,7 +6,6 @@ import {
 	executionPathApi,
 	resolveExecutionResource,
 } from "../../kernel/utils/paths.ts";
-import { isPathWithinScopeWithDialect } from "../autonomy/path-scope.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 export const MAX_TASK_WORKSPACES = 32;

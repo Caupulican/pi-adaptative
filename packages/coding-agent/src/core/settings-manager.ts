@@ -2,23 +2,21 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import { DEFAULT_COMPACTION_SETTINGS } from "../kernel/compaction/compaction.ts";
+import type { CostGuardSettings } from "../kernel/cost-guard.ts";
 import type { CoworkSettings } from "../kernel/cowork-contracts.ts";
+import type { FastModePreference } from "../kernel/fast-mode.ts";
 import { harnessLog, type LogLevel } from "../kernel/harness-log.ts";
+import { IndependentObserverSet } from "../kernel/observer-dispatch.ts";
 import { normalizeSteStrictness } from "../kernel/provider-prompt-contracts.ts";
 import { normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { type ChannelPolicyResolution, resolveChannelPolicies } from "./channels/channel-policy.ts";
 import { resolveSelfCompactionSettings, type SelfCompactionSettings } from "./compaction/self-compaction.ts";
 import { getContextGcSettings } from "./context-gc.ts";
-import type { CostGuardSettings } from "./cost-guard.ts";
-import type { FastModePreference } from "./fast-mode.ts";
-import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "./http-dispatcher.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS } from "./learning/auto-learn-settings.ts";
-import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { compileWorkerModelPinPolicy, type WorkerModelPinPolicy } from "./orchestration/worker-model-pins.ts";
 import { resolveActAheadSettings, resolveProactivityFeedbackSettings } from "./proactivity/proactivity-settings.ts";
 import { ProfileRegistry, readExternalProfiles } from "./profile-registry.ts";
-import { mergeResourceProfileMap, mergeResourceProfileSettings } from "./resource-profile-blocks.ts";
 import { isWorkerSession } from "./session-role.ts";
 import {
 	resolveAutonomySettings,
@@ -68,6 +66,7 @@ import {
 	setActiveProfileInSettings,
 	updateStoredProfileDefinition,
 } from "./settings/profile-definition-rules.ts";
+import { mergeResourceProfileMap, mergeResourceProfileSettings } from "./settings/resource-profile-blocks.ts";
 import {
 	normalizeCostGuardSettings,
 	resolveCuratorSettings,
@@ -208,6 +207,7 @@ import { getAgentDir } from "./storage/runtime-config.ts";
 import { isSystemOneEnabled, type SystemOneProviderChoice } from "./system-one/access.ts";
 import type { ToolkitScript } from "./toolkit/script-registry.ts";
 import type { FileEncodingRule } from "./util/file-encoding-metadata.ts";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "./util/http-dispatcher.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /** The retired worker concurrency keys are reported once per process, however many settings layers or reloads carry them. */

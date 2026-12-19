@@ -1,8 +1,8 @@
 /** Bounded, sanitized SQLite observations and versioned weights for verification calibration. */
 
 import { randomUUID } from "node:crypto";
+import { isNoulProbability } from "../../kernel/decision/noul.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { isNoulProbability } from "../decision/noul.ts";
 import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import type {
 	DeterministicVerificationHold,

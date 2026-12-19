@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { JsonObject } from "../autonomy/contracts.ts";
-import type { Outcome, StoredOutcome } from "../delegation/worker-outcome-contract.ts";
+import type { Outcome, StoredOutcome } from "../../kernel/worker-outcome-contract.ts";
 import { HostEventRuntime, type HostEventRuntimeTransaction } from "../events/host-event-runtime.ts";
 import { carriedPlansFold } from "../plan/plan-carry.ts";
 import type {

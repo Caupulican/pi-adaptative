@@ -1,6 +1,6 @@
 /** Shared subtype evidence and independent review protocol; classifications never grant tools or substantive work. */
-import { isDecisivelyFalse, isDecisivelyTrue, noulProbability } from "../decision/noul.ts";
-import { parseSingleModelOutputJsonObject } from "../model-output-json.ts";
+import { isDecisivelyFalse, isDecisivelyTrue, noulProbability } from "../../kernel/decision/noul.ts";
+import { parseSingleModelOutputJsonObject } from "../../kernel/model-output-json.ts";
 import { REPORTING_REQUIREMENT_CRITERIA } from "./ordinary-reporting.ts";
 
 export type ReportingRequirementClassification = "yes" | "no" | "ambiguous" | "unavailable";

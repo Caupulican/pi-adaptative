@@ -1,9 +1,9 @@
+import type { Finding, WorkerClaim } from "../../kernel/autonomy-contracts.ts";
+import { type CommsErrRecord, commsErr, renderCommsErrView, renderCommsStateLine } from "../../kernel/comms-records.ts";
 import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { workerPanelIdentity } from "../../presentation/plain-text.ts";
-import type { Finding, WorkerClaim } from "../autonomy/contracts.ts";
 import { normalizeEvidenceFinding } from "../autonomy/evidence-finding-projection.ts";
 import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import { type CommsErrRecord, commsErr, renderCommsErrView, renderCommsStateLine } from "../comms/comms-records.ts";
 import type { WorkerClaimSnapshotPayload } from "../delegation/session-worker-claim.ts";
 import type { WorkerAgentControlPort } from "../delegation/worker-agent-control.ts";
 import { workerClaimSettlementLines } from "../delegation/worker-claim.ts";

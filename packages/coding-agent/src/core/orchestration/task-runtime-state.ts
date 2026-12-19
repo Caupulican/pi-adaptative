@@ -1,6 +1,6 @@
+import type { JsonObject } from "../../kernel/autonomy-contracts.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { JsonObject } from "../autonomy/contracts.ts";
-import type { StoredOutcome } from "../delegation/worker-outcome-contract.ts";
+import type { StoredOutcome } from "../../kernel/worker-outcome-contract.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { HostEventProjection } from "../events/host-event-state.ts";
 import type { GoalObjectiveCursor } from "../goals/goal-correction-contract.ts";

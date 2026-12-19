@@ -1,4 +1,4 @@
-import type { LearningDecision } from "../autonomy/contracts.ts";
+import type { LearningDecision } from "../../kernel/autonomy-contracts.ts";
 import { isOneOf, isPlainRecord } from "../util/value-guards.ts";
 
 const CHANGE_LAYERS = ["memory", "skill", "prompt", "extension", "tool", "script", "settings", "source"] as const;

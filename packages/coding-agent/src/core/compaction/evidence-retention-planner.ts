@@ -1,7 +1,7 @@
+import { noulProbability, readNoul } from "../../kernel/decision/noul.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
-import { noulProbability, readNoul } from "../decision/noul.ts";
 import {
 	noteDecisionTrace,
 	type SemanticDecisionTrace,

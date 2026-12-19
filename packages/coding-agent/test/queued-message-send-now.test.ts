@@ -14,7 +14,6 @@ import { expandPromptTemplate } from "../src/core/prompt-templates.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
 import {
 	captureSessionAppendIdentity,
@@ -24,6 +23,7 @@ import {
 } from "../src/kernel/session/session-append-receipt.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { createSyntheticSourceInfo } from "../src/kernel/source-info.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 import {
 	BotTeamChatController,

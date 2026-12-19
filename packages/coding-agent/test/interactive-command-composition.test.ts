@@ -1,9 +1,9 @@
 import { stripVTControlCharacters } from "node:util";
 import { Container, getKeybindings, setKeybindings, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
-import { KEYBINDINGS, type Keybinding, KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { MissingSessionCwdError } from "../src/core/session-cwd.ts";
+import { KEYBINDINGS, type Keybinding, KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import { CardFrame } from "../src/modes/interactive/components/card-frame.ts";
 import { type ShortcutSection, ShortcutsWindow } from "../src/modes/interactive/components/shortcuts-window.ts";

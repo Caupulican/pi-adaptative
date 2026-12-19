@@ -4,7 +4,7 @@
  * the screen and the executor never disagree about a step.
  */
 
-import type { NextAction, Outcome, OutcomeStatus } from "../delegation/worker-outcome-contract.ts";
+import type { NextAction, Outcome, OutcomeStatus } from "../../kernel/worker-outcome-contract.ts";
 import { planStepSettledOutcome } from "../orchestration/plan-review-subjects.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";

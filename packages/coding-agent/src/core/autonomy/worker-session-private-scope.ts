@@ -1,7 +1,7 @@
 import * as path from "node:path";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import { emergencyStopPath } from "../provider-admission/emergency-stop.ts";
 import type { CredentialExposureMode } from "../secrets/credential-exposure-guard.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
 import { getHarnessWriteProtectedPaths, getPrivateLaneDeniedPaths } from "./lane-private-paths.ts";
 
 export const PI_WORKER_ALLOWED_PATHS_ENV = "PI_WORKER_ALLOWED_PATHS";

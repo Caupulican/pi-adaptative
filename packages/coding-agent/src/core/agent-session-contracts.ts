@@ -16,12 +16,13 @@ import {
 
 export { type IsolatedCompletionOptions, type IsolatedCompletionResult, isInterruptedAssistantStopReason };
 
+import type { CapabilityEnvelope } from "../kernel/autonomy-contracts.ts";
 import type { CoworkSettings, SessionCoworkFactory, SessionCoworkPort } from "../kernel/cowork-contracts.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { CompactionResult, SessionManager } from "../kernel/node.ts";
+import type { OwnerInputEnd } from "../kernel/owner-input-ledger.ts";
+import type { BashOperations } from "../kernel/tool-contracts/bash-schema.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
-import type { AgentIdentity } from "./agent-identity.ts";
-import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
 import type { LaneRecord, LaneTerminalStatus } from "./autonomy/lane-tracker.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
 import type { BackgroundToolTaskLiveView } from "./background-tool-task-views.ts";
@@ -58,7 +59,6 @@ import type { InitialRouterPool } from "./models/session-model-scope.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import type { OrchestrationProfile } from "./orchestration/contracts.ts";
 import type { SessionBundleLease } from "./orchestration/session-bundle-lifecycle.ts";
-import type { OwnerInputEnd } from "./owner-input-ledger.ts";
 import type { PendingInputHandle } from "./pending-input-queue-controller.ts";
 import type { ProviderAdmissionWaitEvent } from "./provider-admission/gate.ts";
 import type { SubscriptionAllowancePort } from "./provider-admission/subscription-allowance.ts";
@@ -73,7 +73,7 @@ import type { FileLister } from "./system-one/code-duplicates.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
 import type { SystemOneSessionSource } from "./system-one/session-source.ts";
 import type { ToolArgumentValidationStats } from "./tool-recovery-stats.ts";
-import type { BashOperations } from "./tools/schemas/bash.ts";
+import type { AgentIdentity } from "./util/agent-identity.ts";
 import type { TimerSource } from "./util/timer-port.ts";
 import type { WaitEndReport, WaitStatusEvent } from "./util/wait.ts";
 import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";

@@ -5,7 +5,7 @@ import { leadRequestFrom } from "../../../../src/core/delegation/leader-delegati
 import type { DelegationRecord } from "../../../../src/core/delegation/leader-delegation-ledger.ts";
 import type { RemoteHubController } from "../../../../src/core/remote/hub-controller.ts";
 import { JobStore } from "../../../../src/core/remote/job-store.ts";
-import { RETRY_MAX_MS } from "../../../../src/core/retry-backoff.ts";
+import { RETRY_MAX_MS } from "../../../../src/core/util/retry-backoff.ts";
 import { calls, createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { acceptedJson, loadBotToolStep, offeredTools, refusedResult } from "./journey-7-shared.ts";

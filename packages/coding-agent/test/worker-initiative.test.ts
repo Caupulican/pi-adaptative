@@ -1,6 +1,5 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import type { WorkerHostVerdict } from "../src/core/autonomy/contracts.ts";
 import { LaneToolUsage } from "../src/core/autonomy/lane-tool-usage.ts";
 import { workerExecutionEvidence } from "../src/core/delegation/worker-attempt-tools.ts";
 import { WorkerMutationEvidence } from "../src/core/delegation/worker-mutation-evidence.ts";
@@ -21,6 +20,7 @@ import {
 import { workerRecoveryToolResults } from "../src/core/delegation/worker-transcript-projection.ts";
 import type { InitiativeDecision, InitiativeOpportunity } from "../src/core/models/initiative.ts";
 import { editAnchors } from "../src/core/models/initiative-proof.ts";
+import type { WorkerHostVerdict } from "../src/kernel/autonomy-contracts.ts";
 import { AgentToolPolicyDeniedError } from "../src/kernel/index.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";

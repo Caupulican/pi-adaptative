@@ -6,11 +6,11 @@
  * sequence, so a redelivery after restart is the same input and never a second wake.
  */
 
+import { renderCommsStateLine, type TaskBrief } from "../../kernel/comms-records.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { renderCommsStateLine, type TaskBrief } from "../comms/comms-records.ts";
-import type { Outcome } from "../delegation/worker-outcome-contract.ts";
+import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import { describeOutcomeForHandoff } from "../delegation/worker-outcome-words.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";

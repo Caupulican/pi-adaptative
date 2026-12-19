@@ -1,7 +1,9 @@
 /** The host of a named bot executes a verified channel command on that bot's existing session. Its inbox holds only a
  * pointer. Identity, target, words and spend reservation come from the channel's private journal. */
+
+import { realPathIdentity } from "../../kernel/path-scope.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { type ChannelBatchRecord, ChannelJournal, DAY_MS, digest } from "../channels/channel-journal.ts";
 import { readChannelReply } from "../channels/channel-message.ts";
 import {
@@ -13,7 +15,6 @@ import {
 } from "../channels/owner-channel.ts";
 import { type OwnerTaskCommand, phoneCommandRef, readOwnerTask } from "../channels/owner-task.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
-import { isProcessAlive } from "../process-liveness.ts";
 import { isEmergencyStopEngaged, subscribeEmergencyStop } from "../provider-admission/emergency-stop.ts";
 import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";

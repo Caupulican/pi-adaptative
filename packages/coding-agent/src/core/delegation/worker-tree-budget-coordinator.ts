@@ -1,8 +1,8 @@
 import { resolveModelCost } from "@caupulican/pi-ai/usage";
+import { affordableOutputTokenLimit, estimateTurnCostUsd } from "../../kernel/cost-guard.ts";
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
 import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
-import { affordableOutputTokenLimit, estimateTurnCostUsd } from "../cost-guard.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import {
 	attemptUsageFromGatewayUsage,

@@ -6,17 +6,22 @@
 import { basename } from "node:path";
 import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
+import type { CapabilityEnvelope, WorkerClaim } from "../kernel/autonomy-contracts.ts";
 import { estimateTokensFromChars } from "../kernel/compaction/token-budget.ts";
+import { noulProbability } from "../kernel/decision/noul.ts";
+import { createDecisionProgram } from "../kernel/decision/program.ts";
+import type { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../kernel/reliability/classifier.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
+import type { SessionWorkState } from "../kernel/session-work-state.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveCapabilityController } from "./adaptive/adaptive-capability-controller.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { AgentSessionConfig, AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
-import type { CapabilityEnvelope, WorkerClaim } from "./autonomy/contracts.ts";
 import type { EdgeGrantView } from "./autonomy/edge-policy.ts";
 import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
 import { formatForegroundEnvelopeObservation } from "./autonomy/foreground-envelope.ts";
@@ -35,8 +40,6 @@ import type { ContextPipeline } from "./context-pipeline.ts";
 import type { SessionSemanticUsageDelivery } from "./cost/semantic-usage-delivery.ts";
 import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
-import { noulProbability } from "./decision/noul.ts";
-import { createDecisionProgram } from "./decision/program.ts";
 import type { ExpertSelectionService } from "./expert-routing/service.ts";
 import type { ContextUsage } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
@@ -64,7 +67,6 @@ import {
 	recordAcceptedWorkerRequirementEvidence,
 } from "./goals/worker-requirement-evidence.ts";
 import type { HarnessNoticeKind, HarnessNoticeObservation } from "./harness-notice.ts";
-import { getResumableHumanInputSnapshot } from "./human-input.ts";
 import type { AutoLearnApplyPorts } from "./learning/auto-learn-proposals.ts";
 import { activeAutoLearnSkillContext } from "./learning/auto-learn-skill-evidence.ts";
 import { ObservationStore, observationKey } from "./learning/observation-store.ts";
@@ -105,10 +107,10 @@ import {
 	SessionOperatorProjection,
 } from "./operator-projection/session-operator-projection.ts";
 import type { AdaptationProjection } from "./operator-projection/types.ts";
+import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
 import { NONTERMINAL_WORKER_ATTEMPT_STATUSES, type TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import { goalObjectiveId } from "./orchestration/work-state-projection.ts";
 import { ReturnBriefController } from "./owner-decisions/return-brief-controller.ts";
-import type { OwnerInputLedger } from "./owner-input-ledger.ts";
 import type { ProfileFilterController } from "./profile-filter-controller.ts";
 import type { DurableOwnerRuleStore } from "./project-rules/durable-owner-rules.ts";
 import {
@@ -121,9 +123,7 @@ import type { ReflectionController } from "./reflection-controller.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { RuntimeBuilder } from "./runtime-builder.ts";
 import type { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
-import type { SessionWorkState } from "./session-work-state.ts";
 import type { ResolvedEdgeSettings, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SkillVaultController } from "./skill-vault.ts";

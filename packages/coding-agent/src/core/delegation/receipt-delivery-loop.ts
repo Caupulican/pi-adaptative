@@ -1,5 +1,5 @@
 /** Coalesce receipt signals and schedule bounded retries for failed delivery effects. */
-import { DeliveryRetry } from "../retry-backoff.ts";
+import { DeliveryRetry } from "../util/retry-backoff.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 
 interface ReceiptDeliveryLoopDeps {

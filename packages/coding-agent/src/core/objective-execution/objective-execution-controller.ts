@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { settledAnswer } from "../../kernel/decision/noul.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type {
 	AdaptiveCapabilityController,
@@ -22,7 +23,6 @@ import {
 } from "../autonomy/execution-charter.ts";
 import { DurableHumanEdgeLedger, type HumanEdgeRequest, requiresHumanEdge } from "../autonomy/human-edge.ts";
 import { resolveEffectiveCompletionProfile } from "../decision/completion-profile.ts";
-import { settledAnswer } from "../decision/noul.ts";
 import type { CompletionAssuranceProfile } from "../decision/policy.ts";
 import type { SemanticResponsibilityController } from "../dedup/index.ts";
 import type { ExpertBinding, ExpertOutcomeRecorder, ExpertSelectionService } from "../expert-routing/index.ts";

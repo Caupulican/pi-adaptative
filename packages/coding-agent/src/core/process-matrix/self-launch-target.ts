@@ -1,6 +1,6 @@
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import type { PiSelfLaunchTarget } from "./resume-launcher.ts";
 
 export interface StableSelfLaunchTarget extends PiSelfLaunchTarget {

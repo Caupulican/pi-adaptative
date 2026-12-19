@@ -30,6 +30,7 @@ import {
 import type { ManagedToolResolver } from "../../utils/tools-manager.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
 import type { SettingsManager } from "../settings-manager.ts";
+import { releaseExclusiveHold, withExclusiveMutationBarrier } from "../util/file-mutation-queue.ts";
 import { bashBackgroundArguments } from "./bash-background.ts";
 import { createBashRouteServer } from "./bash-route-serve.ts";
 import { classifyCommandFamily, isAdHocInterpreterProbe } from "./command-family.ts";
@@ -39,7 +40,6 @@ import {
 	WORKSPACE_MUTATED_RECOVERY_TARGET_KIND,
 	workspaceRecoveryTarget,
 } from "./file-failure-recovery.ts";
-import { releaseExclusiveHold, withExclusiveMutationBarrier } from "./file-mutation-queue.ts";
 import { prepareFilteredGit } from "./git-filter.ts";
 import { prepareFilteredGitDisplay } from "./git-filter-display.ts";
 import { prepareManagedShellEnvironment } from "./managed-shell-preparation.ts";

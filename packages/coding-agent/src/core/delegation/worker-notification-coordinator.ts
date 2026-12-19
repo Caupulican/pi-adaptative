@@ -1,6 +1,6 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { notifyActivity } from "../../kernel/observer-dispatch.ts";
 import { isActiveLaneStatus, type LaneRecord, type LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
-import { notifyActivity } from "../observer-dispatch.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isOwnerStoppedEnd } from "./worker-fleet-stop.ts";
 

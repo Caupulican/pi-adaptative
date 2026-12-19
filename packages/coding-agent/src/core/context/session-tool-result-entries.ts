@@ -1,7 +1,7 @@
 /** Branch-scoped tool-result provenance with immutable lookup snapshots for lazy context projections. */
 
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import { resolveSessionEntryIndex, type SessionEntryIndex } from "../session-entry-index.ts";
+import { resolveSessionEntryIndex, type SessionEntryIndex } from "../../kernel/session-entry-index.ts";
 
 type SessionToolResultEntrySource = Parameters<typeof resolveSessionEntryIndex>[0] & {
 	getSessionId(): string;

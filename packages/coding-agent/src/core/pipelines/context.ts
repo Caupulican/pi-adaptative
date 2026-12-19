@@ -1,6 +1,6 @@
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
-import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
+import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { readFilePrefixSync } from "../util/bounded-file.ts";
 import {
 	type AssembledLayer,

@@ -33,7 +33,7 @@ import {
 	accountUsageApiKey,
 	listAuthenticatedAccounts,
 } from "../src/core/provider-admission/usage-overview.ts";
-import * as configValues from "../src/core/resolve-config-value.ts";
+import * as configValues from "../src/core/util/resolve-config-value.ts";
 import * as quotaStatus from "../src/modes/interactive/components/usage-window-status.ts";
 import { MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS } from "../src/modes/interactive/components/usage-window-status.ts";
 import { InteractiveLayout, type InteractiveLayoutPort } from "../src/modes/interactive/interactive-layout.ts";

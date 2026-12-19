@@ -13,7 +13,7 @@ import {
 	type CostGuardSettings,
 	estimateTurnCostUsd,
 	evaluateCostGuard,
-} from "./cost-guard.ts";
+} from "../kernel/cost-guard.ts";
 import { estimateContextPromptTokens } from "./models/perf-profile.ts";
 
 export interface CostGuardControllerDeps {

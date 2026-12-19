@@ -1,6 +1,6 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { canonicalPathScopeIdentity } from "../../kernel/path-scope.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { AtomicFileLockOptions } from "../util/atomic-file.ts";
 import { RetainedReleases } from "../util/resource-release.ts";

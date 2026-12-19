@@ -132,7 +132,7 @@ if (!supervised) {
 
 /** Configure network defaults before the request-handling process loads its providers and extensions. */
 async function configureDefaultHttpDispatcher(): Promise<void> {
-	const { configureHttpDispatcher } = await import("./core/http-dispatcher.ts");
+	const { configureHttpDispatcher } = await import("./core/util/http-dispatcher.ts");
 	configureHttpDispatcher();
 }
 

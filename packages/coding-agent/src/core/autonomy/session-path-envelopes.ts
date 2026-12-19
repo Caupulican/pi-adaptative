@@ -6,7 +6,7 @@
  * (`readScope`, applied by `wrapToolWithReadScope`). A session with neither keeps host-wide access.
  */
 import { resolve } from "node:path";
-import type { CapabilityEnvelope } from "./contracts.ts";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import { WORKER_WRITE_SCOPE_GUIDANCE } from "./lane-tool-admission.ts";
 import type { SessionReadScope } from "./session-read-scope.ts";
 import {

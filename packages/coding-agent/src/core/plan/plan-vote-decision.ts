@@ -18,8 +18,8 @@
  * An open vote returns the reports to the root. Checks already declared in the graph settle from their recorded verdicts.
  */
 
-import type { NoulReading } from "../decision/noul.ts";
-import type { Outcome } from "../delegation/worker-outcome-contract.ts";
+import type { NoulReading } from "../../kernel/decision/noul.ts";
+import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import type { PlanNodeSpec, PlanRecord } from "./plan-graph.ts";
 import { voteCriteria } from "./plan-revision.ts";
 

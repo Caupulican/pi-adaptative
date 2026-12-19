@@ -6,7 +6,9 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import type { JsonObject } from "../../kernel/utils/json-types.ts";
+import { isOutcomeFromNewerBuild, type Outcome } from "../../kernel/worker-outcome-contract.ts";
 import { MAX_ORCHESTRATION_DESCRIPTION_LENGTH, type ObjectiveStatus } from "../orchestration/contracts.ts";
 import {
 	isLeaderDelegationObjectiveId,
@@ -15,7 +17,6 @@ import {
 import { linkedTurnRole } from "../orchestration/linked-placement.ts";
 import type { AttemptRuntimeState, DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { storedOutcomeFromValue } from "../orchestration/worker-outcome-codec.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -31,7 +32,6 @@ import {
 	leadRequestFrom,
 } from "./leader-delegation.ts";
 import { assertLinkedBrief } from "./linked-leader.ts";
-import { isOutcomeFromNewerBuild, type Outcome } from "./worker-outcome-contract.ts";
 
 export const DELEGATION_OBJECTIVE_PREFIX = LEADER_DELEGATION_OBJECTIVE_PREFIX;
 const CHARTER_EVIDENCE = "delegation-charter";

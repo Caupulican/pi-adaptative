@@ -9,13 +9,14 @@
  * `diagnostics-output-reducer.ts`, ...). This module only knows how to pick one and describe the
  * outcome, so the bash tool, the python tool and the census script share exactly one decision.
  */
-import { type CommandFamilyClassification, classifyCommandFamily, commandFamilyLabel } from "./command-family.ts";
-import { reduceGenericOutput } from "./generic-output-reducer.ts";
+
 import {
 	formatStructuredOutputCounts,
 	type OutputReductionDetails,
 	type OutputReductionLevel,
-} from "./output-reduction-types.ts";
+} from "../../kernel/tool-contracts/output-reduction-types.ts";
+import { type CommandFamilyClassification, classifyCommandFamily, commandFamilyLabel } from "./command-family.ts";
+import { reduceGenericOutput } from "./generic-output-reducer.ts";
 import type { ShellOutputProjection, ShellOutputProjectorLike } from "./shell-output-projection.ts";
 
 export interface OutputReductionRequest {

@@ -1,9 +1,9 @@
 import { AgentToolExecutionError } from "../../kernel/types.ts";
 import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
+import type { ReadOperation } from "../util/read-operation-context.ts";
 import { ENCODING_EVIDENCE_REQUIRED, PythonCodecUnavailableError } from "./file-codec-runner.ts";
 import { createFileCodecReadSession } from "./file-codec-stream.ts";
 import { firstInvalidUtf8Offset } from "./file-encoding-policy.ts";
-import type { ReadOperation } from "./read-operation-context.ts";
 
 const DECODE_CHUNK_BYTES = 1024 * 1024;
 const EMPTY = Buffer.alloc(0);

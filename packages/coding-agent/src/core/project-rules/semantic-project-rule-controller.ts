@@ -1,5 +1,5 @@
+import { readNoul } from "../../kernel/decision/noul.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import { readNoul } from "../decision/noul.ts";
 import {
 	noteDecisionTrace,
 	type SemanticDecisionTrace,

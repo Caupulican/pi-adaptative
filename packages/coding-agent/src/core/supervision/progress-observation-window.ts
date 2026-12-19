@@ -6,8 +6,8 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { canonicalDigest } from "../../kernel/canonical.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
-import { canonicalDigest } from "../steering/canonical.ts";
 import type { WorkerProgressObservation } from "./worker-supervision-coordinator.ts";
 
 const RECENT_SUPERVISION_TOOL_WINDOW = 8;

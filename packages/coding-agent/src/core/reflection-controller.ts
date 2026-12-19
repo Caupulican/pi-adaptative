@@ -8,16 +8,17 @@ import type { Api, AssistantMessage, Message, Model, SimpleStreamOptions, Usage 
 import type { Agent } from "../kernel/agent.ts";
 import { createAgentLoopContinuationState, runAgentLoop, startAgentProviderRequest } from "../kernel/agent-loop.ts";
 import { assistantResultText, isAssistantCommentary } from "../kernel/assistant-answer.ts";
+import type { LearningDecision } from "../kernel/autonomy-contracts.ts";
 import type { AgentContext, AgentLoopConfig, AgentStreamOptions } from "../kernel/index.ts";
 import { convertToLlm } from "../kernel/messages.ts";
 import { resolveProviderRequestOptions, resolveRequestPreflightMaxTokens } from "../kernel/provider-request-planner.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { boundedTextPreview } from "../kernel/text-preview.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 import { combineUsage, createEmptyUsage } from "../kernel/usage.ts";
 import { isolatedReviewReasoning } from "./agent-session-agent-hooks.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
-import type { LearningDecision } from "./autonomy/contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
@@ -88,18 +89,17 @@ import {
 	runInProviderLaneScope,
 } from "./provider-admission/lane-context.ts";
 import { DEFAULT_ISOLATED_LANE_KIND, isolatedProviderSession } from "./provider-session-identity.ts";
-import { registerInFlightWork } from "./reload-blockers.ts";
-import { runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { redactKnownSecrets } from "./security/secret-text.ts";
-import { classifyCustomEntryPersisted } from "./session-entry-persistence.ts";
 import { checkSkillEvolutionEligibility } from "./session-skill-policy.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
 import type { MemorySystem, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
 import type { Skill } from "./skills.ts";
+import { classifyCustomEntryPersisted } from "./storage/session-entry-persistence.ts";
 import { persistedSessionFile } from "./storage/session-snapshot.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
-import { boundedTextPreview } from "./text-preview.ts";
 import { DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS, runSkillAudit } from "./tools/skill-audit.ts";
+import { registerInFlightWork } from "./util/reload-blockers.ts";
+import { runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

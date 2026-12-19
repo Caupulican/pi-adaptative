@@ -14,11 +14,11 @@
  * persisted by the caller, so an omitted item is one read away.
  */
 
+import type { OutputReductionLevel } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { isRecordObject as isObjectRecord } from "../util/value-guards.ts";
 import type { CommandFamilyClassification } from "./command-family.ts";
 import { jsonOutputCanReserialize } from "./json-output-lexemes.ts";
 import { MAX_BUFFERED_REDUCTION_BYTES, type OutputReducer, type OutputReductionRequest } from "./output-reduction.ts";
-import type { OutputReductionLevel } from "./output-reduction-types.ts";
 
 /** Below this size a document is cheaper to send than to describe. */
 const MIN_JSON_BYTES = 2 * 1024;

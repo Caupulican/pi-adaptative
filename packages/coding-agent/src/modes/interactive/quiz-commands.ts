@@ -3,8 +3,12 @@
  * the question panel. The owner's answers are scored by code and each answer is explained from the record. It informs
  * only: taking it, skipping it or failing it changes nothing about the work.
  */
-import type { HumanInputPresentationRequest, HumanInputPresentationResult } from "../../core/human-input.ts";
+
 import { interfaceText } from "../../core/language/interface-text.ts";
+import type {
+	HumanInputPresentationRequest,
+	HumanInputPresentationResult,
+} from "../../core/orchestration/human-input.ts";
 import { buildChangeQuiz, scoreChangeQuiz } from "../../core/proof/change-quiz.ts";
 import type { ProofSheetRecord } from "../../core/proof/proof-sheet.ts";
 

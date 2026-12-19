@@ -7,6 +7,7 @@ import { sourceGoalId } from "../orchestration/goal-objective-id.ts";
 
 export { attemptAwaitsParent, attemptVerification } from "../orchestration/verification-identity.ts";
 
+import type { BlockerCode } from "../../kernel/worker-outcome-contract.ts";
 import {
 	type AttemptRuntimeState,
 	isInFlightAttemptStatus,
@@ -15,7 +16,6 @@ import {
 import { attemptVerification, currentTaskTerminalOverride } from "../orchestration/verification-identity.ts";
 import { BUDGET_EXHAUSTED_REASON_CODES, UNPRICED_BUDGET_REASON_CODES } from "./budget-reason-codes.ts";
 import type { WorkerAgentLaneResolution } from "./worker-agent-control.ts";
-import type { BlockerCode } from "./worker-outcome-contract.ts";
 import { describeNextAction, sameOutcomeAttempt } from "./worker-outcome-words.ts";
 import { deriveWorkerTaskLabel } from "./worker-task-label.ts";
 

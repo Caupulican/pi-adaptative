@@ -7,7 +7,6 @@ import type { ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
-import { checkSoulText } from "../agent-identity.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { assertFreshBot, findRosterCreation, type RosterCreationReceipt } from "../bots/bot-creation.ts";
 import { namedBotWindowRefusal, RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
@@ -69,6 +68,7 @@ import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "../routi
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { botTeamStoreFile } from "../storage/agent-paths.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
+import { checkSoulText } from "../util/agent-identity.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {

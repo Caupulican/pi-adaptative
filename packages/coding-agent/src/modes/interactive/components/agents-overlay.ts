@@ -2,7 +2,6 @@ import { type Component, truncateToWidth } from "@caupulican/pi-tui";
 import type { EdgeGrantView } from "../../../core/autonomy/edge-policy.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
 import type { GoalState } from "../../../core/goals/goal-state.ts";
-import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { panelPlans, planPanelRows } from "../../../core/plan/plan-panel.ts";
 import { type PlanView, planIsMoving, planNeedsAttention } from "../../../core/plan/plan-view.ts";
@@ -16,6 +15,7 @@ import {
 	renderOrchestrationPanelLines,
 	taskStepPanelRow,
 } from "../../../core/tools/orchestration-panel.ts";
+import type { KeybindingsManager } from "../../../core/util/keybindings.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import type { VerificationObligationView } from "../../../kernel/verification-obligations.ts";
 import { formatKeyText } from "../../../presentation/keybinding-hints.ts";

@@ -1,7 +1,8 @@
 import { type BigIntStats, lstatSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { WorkerClaim } from "../autonomy/contracts.ts";
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
+import { type LeaderAction, parseLeaderAction } from "../../kernel/leader-action.ts";
 import { WORKER_UNCERTAIN_MUTATION_OBSERVATION } from "../autonomy/host-findings.ts";
 import { normalizeWorkerClaimForHost } from "../delegation/worker-claim.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
@@ -17,7 +18,6 @@ import {
 	type WorkerResultContract,
 } from "./contracts.ts";
 import type { StartedDelegationAttempt } from "./delegation-ledger.ts";
-import { type LeaderAction, parseLeaderAction } from "./leader-action.ts";
 import { decodeWorkerResultReceipts, type WorkerResultReceipts } from "./worker-result-receipts.ts";
 
 /** Matches the default text-read ceiling while keeping synchronous result capture bounded. */

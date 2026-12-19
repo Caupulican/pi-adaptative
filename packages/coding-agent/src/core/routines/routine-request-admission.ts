@@ -1,7 +1,8 @@
 /** Shared bounds, preview and explicit intent checks for automatic intake and model-authored session clocks. */
+
+import { createDecisionProgram } from "../../kernel/decision/program.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
-import { createDecisionProgram } from "../decision/program.ts";
 import {
 	calendarClockSpacingMs,
 	countCalendarSlots,

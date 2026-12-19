@@ -12,7 +12,7 @@ import {
 } from "@caupulican/pi-ai";
 import type { AgentMessage, AgentToolResult } from "../kernel/index.ts";
 import { detectSupportedImageMimeType } from "../utils/mime.ts";
-import type { SessionImageStore } from "./session-image-store.ts";
+import type { SessionImageStore } from "./storage/session-image-store.ts";
 import { readFilePrefixSync } from "./util/bounded-file.ts";
 import { resolveToCwd } from "./util/path-utils.ts";
 

@@ -1,6 +1,5 @@
 import { stepThinkingLevel, type ThinkingCapabilities } from "@caupulican/pi-ai/models";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import type {
 	AbandonReason,
 	BlockerCode,
@@ -8,7 +7,8 @@ import type {
 	OutcomeScope,
 	OutcomeStatus,
 	RequirementCoverage,
-} from "./worker-outcome-contract.ts";
+} from "../../kernel/worker-outcome-contract.ts";
+import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 
 /**
  * The escalation ladder: the only producer of an outcome's `nextAction`. An ordered decision table over code facts

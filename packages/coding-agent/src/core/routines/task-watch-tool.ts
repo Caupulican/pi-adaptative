@@ -21,9 +21,9 @@
 import { StringEnum } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import type { AgentTool, AgentToolResult, BeforeToolCallResult } from "../../kernel/index.ts";
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import { operationFailureReason, operationJsonResult, operationTextResult } from "../util/operation-result.ts";
 import type { SessionWatchView } from "../watches/session-watch-service.ts";
 import type { WatchAutoArmPort } from "../watches/watch-auto-arm.ts";

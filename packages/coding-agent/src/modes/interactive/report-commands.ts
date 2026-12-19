@@ -18,7 +18,6 @@ import {
 } from "../../core/cost/cost-summary.ts";
 import { retainedWorkerTaskSpend } from "../../core/cost/worker-task-spend.ts";
 import type { ExtensionRunner } from "../../core/extensions/index.ts";
-import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../../core/learning/auto-learn-settings.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
@@ -26,6 +25,7 @@ import type { SettingsManager } from "../../core/settings-manager.ts";
 import { isForegroundTurnLive } from "../../core/slash-commands.ts";
 import { getDebugLogPath } from "../../core/storage/runtime-config.ts";
 import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
+import type { KeybindingsManager } from "../../core/util/keybindings.ts";
 import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";

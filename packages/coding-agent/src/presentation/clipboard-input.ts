@@ -13,7 +13,7 @@ import type { ImageContent } from "@caupulican/pi-ai";
 import { carryTextRanges, type EditorComponent, pasteIntoEditor, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../core/language/interface-text.ts";
 import type { OwnerWords } from "../core/learning/owner-evidence-ledger.ts";
-import { type SessionImageStore, sessionImageContent } from "../core/session-image-store.ts";
+import { type SessionImageStore, sessionImageContent } from "../core/storage/session-image-store.ts";
 import { readClipboardText } from "../utils/clipboard.ts";
 import { readClipboardImage } from "../utils/clipboard-image.ts";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize.ts";

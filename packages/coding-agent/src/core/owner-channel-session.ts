@@ -9,7 +9,9 @@
 
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import { RequestAuthorityRefusedError } from "../kernel/agent.ts";
+import { IndependentObserverSet } from "../kernel/observer-dispatch.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { awaitSessionMutation } from "../kernel/session-mutation-queue.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { AgentEvent, AgentMessage } from "../kernel/types.ts";
 import type { PromptOptions } from "./agent-session-contracts.ts";
@@ -29,14 +31,12 @@ import {
 	type OwnerSessionWork,
 } from "./channels/owner-channel-types.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
-import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { isMeteredSpend, type ModelBilling } from "./orchestration/risk-budget.ts";
 import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
 import { governingOrdinaryWorkOrigin, ordinaryWorkOwnership } from "./ordinary-work-late-answer.ts";
 import { cancelScheduledOrdinaryWorkResume } from "./ordinary-work-resume.ts";
 import { awaitsLaunchedWork } from "./ordinary-work-wait.ts";
 import type { OwnerDecisionItem } from "./owner-decisions/owner-decision-queue.ts";
-import { awaitSessionMutation } from "./session-mutation-queue.ts";
 import {
 	entryTurnOrigin,
 	isDecisiveOrigin,

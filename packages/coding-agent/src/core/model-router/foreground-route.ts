@@ -5,7 +5,7 @@
  * snapshot.
  */
 
-import type { RouteDecision } from "../autonomy/contracts.ts";
+import type { RouteDecision } from "../../kernel/autonomy-contracts.ts";
 
 /** Who owns the model that is executing the foreground turn right now. */
 export type ForegroundRouteSource =

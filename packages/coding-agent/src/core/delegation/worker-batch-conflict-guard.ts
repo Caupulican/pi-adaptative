@@ -1,5 +1,5 @@
 /** Preflights concurrent batch write scopes before any worker can start. */
-import { canonicalPathScopeIdentity, pathScopesOverlap, realPathIdentity } from "../autonomy/path-scope.ts";
+import { canonicalPathScopeIdentity, pathScopesOverlap, realPathIdentity } from "../../kernel/path-scope.ts";
 import { WorkerFanoutError } from "./worker-fanout.ts";
 import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
 

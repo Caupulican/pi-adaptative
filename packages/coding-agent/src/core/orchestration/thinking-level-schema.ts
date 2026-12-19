@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import { RANKED_THINKING_LEVELS, VALID_THINKING_LEVELS } from "../thinking-level.ts";
+import { RANKED_THINKING_LEVELS, VALID_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
 
 /** Shared provider-facing thinking-level vocabulary for schemas at the orchestration boundary. */
 export function orchestrationThinkingLevelSchema(description?: string) {

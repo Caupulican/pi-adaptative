@@ -28,6 +28,7 @@ import type { OrchestrationHome } from "../../kernel/session/session-bundle-path
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { declineUsageWaitForOwner, type UsageWakeLog, type UsageWakeWriter } from "../../kernel/usage-wake-record.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import {
@@ -52,9 +53,8 @@ import { jobCancelReasonOf } from "../remote/remote-jobs.ts";
 import { MAX_ROUTINE_OCCURRENCES, type PersistentRoutineDefinition } from "../routines/routine-contract.ts";
 import { routineResultInputIds } from "../routines/routine-parent-input.ts";
 import { isWatchSchedule } from "../routines/routine-watch-arming.ts";
-import { sessionLedgerPath } from "../session-ledger.ts";
 import { botHostLockFile, orchestrationEventStoreDir } from "../storage/agent-paths.ts";
-import { declineUsageWaitForOwner, type UsageWakeLog, type UsageWakeWriter } from "../usage-wake-record.ts";
+import { sessionLedgerPath } from "../storage/session-ledger.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { SessionWatchLedger } from "../watches/session-watch-ledger.ts";
 import { errorText } from "./bot-error-text.ts";

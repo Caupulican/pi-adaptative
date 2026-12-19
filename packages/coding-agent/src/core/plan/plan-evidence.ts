@@ -8,16 +8,16 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import type { WorkerSubmittedReport } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../../kernel/provider-prompt-contracts.ts";
-import type { WorkerSubmittedReport } from "../autonomy/contracts.ts";
 import {
 	OUTCOME_LIMITS,
 	type Outcome,
 	type OutcomeAssurance,
 	type OutcomeDigest,
 	type OutcomeStatus,
-} from "../delegation/worker-outcome-contract.ts";
+} from "../../kernel/worker-outcome-contract.ts";
 import { workerCommandOutcome } from "../delegation/worker-receipts.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
 import { boundedLine } from "../util/bounded-line.ts";

@@ -2,8 +2,8 @@
  * Runs a Bitwarden credential CLI command with an injected auth environment under timeout, abort and output-size bounds.
  */
 import type { ChildProcess } from "node:child_process";
+import { composeExecutionEnvironment } from "../../kernel/execution-environment.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
-import { composeExecutionEnvironment } from "../execution-environment.ts";
 
 const MAX_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 30_000;

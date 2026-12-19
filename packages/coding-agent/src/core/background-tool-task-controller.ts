@@ -1,4 +1,5 @@
 import type { ImageContent, Usage } from "@caupulican/pi-ai";
+import { BACKGROUND_TOOL_COMPLETION_TYPE, handoffStubText } from "../kernel/background-tool-handoff-text.ts";
 import {
 	type BackgroundToolCallCompletion,
 	type BackgroundToolCallContext,
@@ -13,6 +14,8 @@ import {
 	type ToolInvocationObservation,
 	type ToolInvocationReceipt,
 } from "../kernel/index.ts";
+import { notifyActivity } from "../kernel/observer-dispatch.ts";
+import { oneLine } from "../kernel/provider-tool-text.ts";
 import { runSettlesWithin, type TimerPort } from "../kernel/timer-port.ts";
 import { readToolFailureTelemetry, type ToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
 import { invocationSucceeded } from "../kernel/tool-invocation-receipt.ts";
@@ -26,7 +29,6 @@ import {
 	retainedVerificationDetails,
 	type VerificationRecord,
 } from "../kernel/verification-obligations.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE, handoffStubText } from "./background-tool-handoff-text.ts";
 import {
 	type BackgroundToolImageCapture,
 	type BackgroundToolImageManifest,
@@ -45,10 +47,8 @@ import {
 } from "./background-tool-task-views.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
 import { formatArtifactNotice, packToolOutput } from "./context/tool-output-packer.ts";
-import { notifyActivity } from "./observer-dispatch.ts";
-import { oneLine } from "./provider-tool-text.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
-import { releaseExclusiveHold } from "./tools/file-mutation-queue.ts";
+import { releaseExclusiveHold } from "./util/file-mutation-queue.ts";
 import { hasOnlyKeys, isPlainRecord, isRecordObject } from "./util/value-guards.ts";
 import { type WaitEndReason, type WaitStatusEvent, type WaitSteer, type WakeSource, waitFor } from "./util/wait.ts";
 

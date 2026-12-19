@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
-import { BROKER_PROBE_TIMEOUT_MS } from "../src/core/chat/constants.ts";
 import { ChatMesh } from "../src/core/chat/mesh.ts";
 import { getChatPlatformInfo, openChatChannel, socketIdentity, unlinkIfSameSocket } from "../src/core/chat/platform.ts";
+import { BROKER_PROBE_TIMEOUT_MS } from "../src/kernel/chat-constants.ts";
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 function simulateWindows() {

@@ -5,7 +5,6 @@ import type { TransientRecordPayload } from "../kernel/transient-records.ts";
 import { sha256Json } from "../kernel/utils/sha256.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { SemanticDecisionEngine, SemanticEvaluationScope } from "./decision/engine.ts";
-import { DISCOVERED_SKILL_RECORD_KIND, discoveredSkillDigest } from "./skill-header-record.ts";
 import {
 	SKILL_RANKING_TIMEOUT_MS,
 	type SkillRankingSource,
@@ -15,6 +14,7 @@ import {
 } from "./skill-semantic-ranking.ts";
 import { triggerWords } from "./skill-triggers.ts";
 import type { Skill } from "./skills.ts";
+import { DISCOVERED_SKILL_RECORD_KIND, discoveredSkillDigest } from "./util/skill-header-record.ts";
 
 export const EMPTY_SKILL_PROMPT_SECTIONS: readonly SkillPromptSection[] = Object.freeze([]);
 

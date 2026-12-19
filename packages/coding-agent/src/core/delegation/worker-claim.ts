@@ -1,5 +1,4 @@
 import path from "node:path";
-import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 import type {
 	CapabilityEnvelope,
 	GateOutcome,
@@ -12,17 +11,18 @@ import type {
 	WorkerReportRequirementStatus,
 	WorkerRequest,
 	WorkerSubmittedReport,
-} from "../autonomy/contracts.ts";
-import { checkPathScope } from "../autonomy/path-scope.ts";
+} from "../../kernel/autonomy-contracts.ts";
+import { parseLeaderAction } from "../../kernel/leader-action.ts";
+import { checkPathScope } from "../../kernel/path-scope.ts";
+import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
+import { WORKER_DECLARABLE_BLOCKERS } from "../../kernel/worker-outcome-contract.ts";
 import { createReportReader } from "../autonomy/report-reader.ts";
 import { INCONCLUSIVE_LINE_PREFIX } from "../extensions/managed-lane-records.ts";
-import { parseLeaderAction } from "../orchestration/leader-action.ts";
 import { normalizeEvidenceBundleForStorage } from "../research/evidence-bundle.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
-import { WORKER_DECLARABLE_BLOCKERS } from "./worker-outcome-contract.ts";
 import { optionalWorkerReportProgress } from "./worker-report-progress.ts";
 import type { WorkerRunOutcome } from "./worker-runner.ts";
 

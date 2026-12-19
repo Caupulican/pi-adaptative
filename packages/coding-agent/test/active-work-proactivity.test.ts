@@ -18,7 +18,6 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
-import { COMMS_RECORD_VERSION } from "../src/core/comms/comms-records.ts";
 import { type PathAliasLegendRecord, renderPathAliasLegend } from "../src/core/comms/host-injection-records.ts";
 import { compactionToolActivationDetails } from "../src/core/compaction/compaction-entry-details.ts";
 import { sessionLaneSummarizerRequest } from "../src/core/compaction-support.ts";
@@ -89,6 +88,7 @@ import {
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { isHostReservedCustomType } from "../src/core/turn-origin.ts";
 import { AsyncRetainedReleases } from "../src/core/util/resource-release.ts";
+import { COMMS_RECORD_VERSION } from "../src/kernel/comms-records.ts";
 import { prepareBranchEntries } from "../src/kernel/compaction/branch-summarization.ts";
 import type { AgentMessage, AgentTool } from "../src/kernel/index.ts";
 import { isSuppressedPathAliasLegend, LegacyPathAliasLegendSanitizer } from "../src/kernel/legacy-path-alias-legend.ts";

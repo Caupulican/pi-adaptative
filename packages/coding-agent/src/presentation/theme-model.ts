@@ -6,8 +6,8 @@ import type {
 	SettingsListTheme,
 } from "@caupulican/pi-tui";
 import chalk from "chalk";
-import type { SourceInfo } from "../core/source-info.ts";
 import type { ThinkingLevel } from "../kernel/index.ts";
+import type { SourceInfo } from "../kernel/source-info.ts";
 import type { ThemeBg, ThemeColor } from "./theme/theme-schema.ts";
 
 export type { ThemeBg, ThemeColor };

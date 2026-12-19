@@ -2,7 +2,7 @@
  * Three-stage CodeMode call admission, pool isolation, and canonical per-path mutation scheduler.
  */
 
-import type { NestedCallOutcome, StartedNestedCall } from "../tools/nested-tool-call.ts";
+import type { NestedCallOutcome, StartedNestedCall } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import {
 	acquireConcurrencyPoolSlot,
 	type ConcurrencyPoolBucket,
@@ -39,17 +39,20 @@ export type CallPolicy =
 	| Readonly<{ kind: "serial_read"; admission: "fifo"; pool: PoolKind; locksPath: false }>
 	| Readonly<{ kind: "mutation"; admission: "fifo"; pool: PoolKind; locksPath: true }>;
 
-export type StartedRunCall = Extract<StartedNestedCall, { run: () => Promise<NestedCallOutcome> }>;
+export type StartedRunCall<TProducer = unknown> = Extract<
+	StartedNestedCall<TProducer>,
+	{ run: () => Promise<NestedCallOutcome<TProducer>> }
+>;
 
-export interface ScheduleCallRequest<T> {
+export interface ScheduleCallRequest<T, TProducer = unknown> {
 	readonly policy: CallPolicy;
 	readonly signal: AbortSignal;
 	readonly defaultCwd?: string;
 	readonly isParallelPolicyStillValid: () => boolean;
-	readonly admitCall: () => Promise<StartedNestedCall>;
+	readonly admitCall: () => Promise<StartedNestedCall<TProducer>>;
 	readonly onNonReadOnly: () => void;
-	readonly onBodySettled: (started: StartedRunCall, outcome: NestedCallOutcome) => T;
-	readonly onImmediateSettled: (settled: NestedCallOutcome) => T;
+	readonly onBodySettled: (started: StartedRunCall<TProducer>, outcome: NestedCallOutcome<TProducer>) => T;
+	readonly onImmediateSettled: (settled: NestedCallOutcome<TProducer>) => T;
 }
 
 type PoolLimiter = <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
@@ -141,7 +144,7 @@ function waitForSignalOrPromise<T>(promise: Promise<T>, signal: AbortSignal, onL
 	});
 }
 
-function abandonLateAdmission(started: StartedNestedCall | undefined): void {
+function abandonLateAdmission(started: StartedNestedCall<unknown> | undefined): void {
 	if (started && "run" in started) started.abandon();
 }
 
@@ -173,7 +176,7 @@ export class CodeModeScheduler {
 		return assertNever(pool);
 	}
 
-	async schedule<T>(request: ScheduleCallRequest<T>): Promise<T> {
+	async schedule<T, TProducer = unknown>(request: ScheduleCallRequest<T, TProducer>): Promise<T> {
 		const {
 			policy,
 			signal,
@@ -186,9 +189,9 @@ export class CodeModeScheduler {
 		} = request;
 		let abandonStarted: (() => void) | undefined;
 
-		const runBody = async (started: StartedRunCall): Promise<T> => {
+		const runBody = async (started: StartedRunCall<TProducer>): Promise<T> => {
 			abandonStarted = started.abandon;
-			const guardedRun = async (): Promise<NestedCallOutcome> => {
+			const guardedRun = async (): Promise<NestedCallOutcome<TProducer>> => {
 				signal.throwIfAborted();
 				return started.run();
 			};
@@ -196,7 +199,7 @@ export class CodeModeScheduler {
 			return onBodySettled(started, outcome);
 		};
 
-		const startLockedBody = (started: StartedRunCall): Promise<T> => {
+		const startLockedBody = (started: StartedRunCall<TProducer>): Promise<T> => {
 			abandonStarted = started.abandon;
 			if (!started.isReadOnly || started.isMutation) {
 				onNonReadOnly();

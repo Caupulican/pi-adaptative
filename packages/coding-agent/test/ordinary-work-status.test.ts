@@ -19,8 +19,8 @@ import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/in
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import { reviewOrdinaryWork } from "../src/core/ordinary-work-settlement.ts";
-import type { OwnerInputId } from "../src/core/owner-input-ledger.ts";
 import { ownerChannelTurnOrigin } from "../src/core/turn-origin.ts";
+import type { OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
 import { stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

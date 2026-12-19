@@ -14,9 +14,9 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { Consequence } from "../decision/primitives.ts";
+import type { Consequence } from "../../kernel/decision/primitives.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { IndependentObserverSet } from "../observer-dispatch.ts";
 import { systemOneFailureReasons } from "../review/system-one-failure-diagnostics.ts";
 import { semanticFailureReceipts } from "../review/system-one-review-port.ts";
 import {

@@ -24,9 +24,9 @@
 
 import { randomUUID } from "node:crypto";
 import { relative, resolve } from "node:path";
+import type { WorkerHostFinding } from "../../kernel/autonomy-contracts.ts";
 import type { ExecutionContext } from "../../kernel/index.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
-import type { WorkerHostFinding } from "../autonomy/contracts.ts";
 import { hostFinding } from "../autonomy/host-findings.ts";
 import type {
 	OrchestrationProfile,

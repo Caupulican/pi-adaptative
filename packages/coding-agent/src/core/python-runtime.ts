@@ -1,8 +1,8 @@
 import { accessSync, constants, mkdirSync, statSync } from "node:fs";
+import { withoutHarnessLaunchEnv } from "../kernel/harness-environment.ts";
 import { assertExecutionAbsolutePath } from "../kernel/utils/paths.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { ensureTool, getToolPath } from "../utils/tools-manager.ts";
-import { withoutHarnessLaunchEnv } from "./harness-environment.ts";
 import { installedPythonCandidates } from "./python-installed.ts";
 import { cacheFile, runtimesDir } from "./storage/agent-paths.ts";
 import { getAgentDir } from "./storage/runtime-config.ts";

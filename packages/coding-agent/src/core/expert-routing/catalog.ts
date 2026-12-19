@@ -5,7 +5,7 @@
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
-import { resolveCapabilityTier } from "../capability-tier.ts";
+import { resolveCapabilityTier } from "../../kernel/capability-tier.ts";
 import { deriveModelCapabilityProfile } from "../model-capability.ts";
 import type { ModelAdaptationStore } from "../models/adaptation-store.ts";
 import type { FitnessStore } from "../models/fitness-store.ts";

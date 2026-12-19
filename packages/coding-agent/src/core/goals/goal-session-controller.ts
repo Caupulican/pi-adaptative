@@ -4,6 +4,7 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentRunawayStopInfo } from "../../kernel/index.ts";
 import { classifyFailure, formatRunawayGoalReason } from "../../kernel/reliability/index.ts";
+import { isContinuationNotAdmitted } from "../../kernel/run-admission.ts";
 import { SessionAppendUncertainError } from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
@@ -31,7 +32,6 @@ import type { ObjectiveExecutionControllerDeps } from "../objective-execution/ob
 import { isWaitRecoveryRoute } from "../objective-execution/objective-route-policy.ts";
 import { budgetedTokens } from "../orchestration/capability-gateway.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
-import { isContinuationNotAdmitted } from "../run-admission.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { type ChatGoalAdmission, planExplicitChatGoal } from "./chat-goal-admission.ts";
 import type { GoalTurnContext } from "./compact-goal-context.ts";

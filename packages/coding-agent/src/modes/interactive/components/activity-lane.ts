@@ -6,8 +6,8 @@ import { type GoalState, isGoalExecutionActive, isGoalUnfinishedStatus } from ".
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PlanView } from "../../../core/plan/plan-view.ts";
 import { runningRootPlan } from "../../../core/plan/plan-view.ts";
-import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import type { TaskStep, TaskStepsState } from "../../../core/tasks/task-state.ts";
+import type { SessionWorkState } from "../../../kernel/session-work-state.ts";
 import { workerTitle } from "../../../presentation/plain-text.ts";
 import type { Theme, ThemeColor } from "../../../presentation/theme-model.ts";
 import {

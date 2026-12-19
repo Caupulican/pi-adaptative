@@ -3,8 +3,8 @@
  * override, the built-in key map those actions define, and the warnings a conflicting or duplicated shortcut leaves.
  */
 import type { KeyId } from "@caupulican/pi-tui";
-import type { ResourceDiagnostic } from "../diagnostics.ts";
-import type { KeybindingsConfig } from "../keybindings.ts";
+import type { ResourceDiagnostic } from "../../kernel/diagnostics.ts";
+import type { KeybindingsConfig } from "../util/keybindings.ts";
 import type { Extension, ExtensionShortcut } from "./types.ts";
 
 // Extension shortcuts compete with canonical keybinding ids from keybindings.json.

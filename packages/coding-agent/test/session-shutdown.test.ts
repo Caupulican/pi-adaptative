@@ -5,7 +5,6 @@ import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
-import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionRuntimeAdmissionController } from "../src/core/session-runtime-admission-controller.ts";
 import {
@@ -17,6 +16,7 @@ import {
 	watchSessionActivation,
 } from "../src/core/session-shutdown.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { orchestrationHomeHoldsSession } from "../src/kernel/session/session-bundle-lifecycle.ts";
 import { ownerOrchestrationHome } from "../src/kernel/session/session-bundle-paths.ts";
 import { SIGNAL_SHUTDOWN_DEADLINE_MS } from "../src/modes/interactive/signal-lifecycle.ts";

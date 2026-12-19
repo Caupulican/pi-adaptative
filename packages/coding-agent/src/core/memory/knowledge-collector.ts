@@ -1,8 +1,7 @@
 /** Idle original-owner learning, with durable claims and one extraction/admission spending allowance. */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { canonicalDigest, strictCanonicalDigest } from "../../kernel/canonical.ts";
 import {
 	countsAgainstDollars,
 	isRequestSpendRefusal,
@@ -11,16 +10,17 @@ import {
 	receiptCountsAgainstDollars,
 	referenceCountsAgainstDollars,
 	type SpendBilling,
-} from "../cost/request-spend-budget.ts";
+} from "../../kernel/cost-contracts.ts";
+import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SemanticOperationSpending, SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
-import type { ConfidenceProvenance } from "../decision/confidence.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { OwnerEvidenceDescriptor, OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
 import { logProviderLanePark, providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import type { LaneModelResolver } from "../research/lane-model-resolver.ts";
 import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
-import { canonicalDigest, strictCanonicalDigest } from "../steering/canonical.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import {
 	judgeDecision,

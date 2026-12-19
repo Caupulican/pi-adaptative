@@ -7,8 +7,8 @@
  * the file.
  */
 
+import { oneLine, truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import { PROOF_STAKES_LEVEL_RANK, type ProofStakesLevel } from "../proof/stakes-levels.ts";
-import { oneLine, truncateWithEllipsis } from "../provider-tool-text.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 
 export const OWNER_DECISION_WHAT_MAX_CHARS = 160;

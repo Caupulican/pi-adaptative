@@ -37,15 +37,14 @@ import {
 import { refusedGoalActionText } from "../../core/goals/goal-refusal.ts";
 import { isGoalExecutionActive, isGoalResumableStatus } from "../../core/goals/goal-state.ts";
 import { applyGoalAction } from "../../core/goals/goal-tool-core.ts";
-import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import { isCommandCodeReference } from "../../core/models/catalog-reference.ts";
 import { modelScopeEditor } from "../../core/models/session-model-scope.ts";
 import { refuseHostedSession, SessionHostedError } from "../../core/orchestration/session-bundle-lifecycle.ts";
+import { hostedSessionRefusal } from "../../core/orchestration/session-switch-failures.ts";
 import { sessionStorageRootsOfFile } from "../../core/orchestration-homes.ts";
-import { hostedSessionRefusal } from "../../core/session-switch-failures.ts";
 import type { TreeNavigationResult } from "../../core/session-tree-navigator.ts";
 import type { ModelFavorite, TreeFilterMode } from "../../core/settings/settings-schema.ts";
 import { isForegroundTurnLive } from "../../core/slash-commands.ts";
@@ -61,6 +60,7 @@ import {
 	updateTaskStep,
 } from "../../core/tasks/task-state.ts";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
+import type { KeybindingsManager } from "../../core/util/keybindings.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
 import { SessionManager } from "../../kernel/node.ts";

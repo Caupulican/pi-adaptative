@@ -1,7 +1,8 @@
 /** The stop judge's bounded evidence projection and the consequential Choice it may settle. */
+
+import { isDecisivelyTrue, readNoul, settledAnswer } from "../../kernel/decision/noul.ts";
+import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
-import { isDecisivelyTrue, readNoul, settledAnswer } from "../decision/noul.ts";
-import { choiceAct } from "../decision/thresholds.ts";
 import {
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	type OrdinaryWorkCorrection,

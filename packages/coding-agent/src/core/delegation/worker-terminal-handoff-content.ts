@@ -1,9 +1,9 @@
 /** Renders the terminal handoff a parent reads when a worker's lane ends: the fenced claim, the host verdict, the advice and the next step, as one durable mailbox text. */
 
+import type { WorkerHostVerdict } from "../../kernel/autonomy-contracts.ts";
+import { renderCommsStateLine } from "../../kernel/comms-records.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { WorkerHostVerdict } from "../autonomy/contracts.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import { renderCommsStateLine } from "../comms/comms-records.ts";
 import type { ArtifactContract } from "../orchestration/contracts.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import {

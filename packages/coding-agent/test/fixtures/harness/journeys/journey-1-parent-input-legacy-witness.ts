@@ -1,7 +1,7 @@
 import { normalize, sep } from "node:path";
 import { ContinuousChatStore } from "../../../../src/core/memory/continuous-chat-store.ts";
-import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
-import { runtimeGenerationAdmission } from "../../../../src/core/runtime-generation-admission.ts";
+import { getInFlightWorkUnits } from "../../../../src/core/util/reload-blockers.ts";
+import { runtimeGenerationAdmission } from "../../../../src/core/util/runtime-generation-admission.ts";
 import type { HarnessWorld } from "../session-fixture.ts";
 
 export type SummaryTask = {

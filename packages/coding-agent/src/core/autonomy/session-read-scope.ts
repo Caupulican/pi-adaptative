@@ -1,12 +1,12 @@
 import { resolve } from "node:path";
+import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
+import { isPathWithinScope, pathScopesOverlap, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { toolPathSpellings } from "../../kernel/utils/paths.ts";
 import { workerMachinePathRoots } from "../delegation/worker-machine-scope.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { isNeverExemptReadPath } from "../secrets/credential-path-policy.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
-import type { CapabilityEnvelope } from "./contracts.ts";
 import { getPrivateLaneDeniedPaths, projectLaneSettingsPath } from "./lane-private-paths.ts";
-import { isPathWithinScope, pathScopesOverlap, safeRealpathSync } from "./path-scope.ts";
 
 export { isNeverExemptReadPath };
 

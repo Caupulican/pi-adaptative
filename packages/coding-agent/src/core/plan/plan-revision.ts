@@ -16,7 +16,7 @@ import {
 	MAX_TASK_OUT_OF_SCOPE_CHARS,
 	type TaskBrief,
 	taskBriefVersionFor,
-} from "../comms/comms-records.ts";
+} from "../../kernel/comms-records.ts";
 import type { PlacementPin } from "../placement/placement-types.ts";
 import type { PlanToolInput, PlanToolStep } from "./plan-executor-port.ts";
 import {

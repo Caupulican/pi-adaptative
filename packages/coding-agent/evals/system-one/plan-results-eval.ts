@@ -9,7 +9,7 @@
  * reading at all, counts as a miss, because it settles nothing.
  */
 
-import type { NoulReading } from "../../src/core/decision/noul.ts";
+import type { NoulReading } from "../../src/kernel/decision/noul.ts";
 import { type FindingPair, findingPairs, type ResultPacket } from "../../src/core/plan/plan-evidence.ts";
 import type { OperationEffectEngine } from "../../src/core/system-one/operation-classifier.ts";
 import { reviewDependents, reviewFindingPairs } from "../../src/core/system-one/plan-result-review.ts";

@@ -1,4 +1,4 @@
-import type { RouteSelectionSource } from "../autonomy/contracts.ts";
+import type { RouteSelectionSource } from "../../kernel/autonomy-contracts.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { ModelRouterPoolPreference, ModelRouterSelectionMode } from "../settings/settings-schema.ts";
 import { formatRouterPoolSourceLabel, type RouterPoolSource } from "./candidate-pool.ts";

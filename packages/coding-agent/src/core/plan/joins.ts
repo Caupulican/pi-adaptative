@@ -19,8 +19,8 @@
  * read as conflicting (`plan-result-gates.ts`).
  */
 
+import { BLOCKER_ATTRIBUTION, type Outcome, type OutcomeStatus } from "../../kernel/worker-outcome-contract.ts";
 import { aggregateOutcomes } from "../delegation/worker-outcome.ts";
-import { BLOCKER_ATTRIBUTION, type Outcome, type OutcomeStatus } from "../delegation/worker-outcome-contract.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { highestStakesLevel, type ProofStakesLevel } from "../proof/stakes-levels.ts";
 import type { ConflictReading } from "../system-one/plan-result-review.ts";

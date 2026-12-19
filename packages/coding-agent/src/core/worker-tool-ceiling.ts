@@ -5,13 +5,13 @@
 
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import { ASSIGN_TOOL_NAME } from "../kernel/tool-contracts/assign-tool-name.ts";
+import { GOAL_LIFECYCLE_TOOL_NAMES } from "../kernel/tool-contracts/goal-tool-names.ts";
 import { LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
 import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
 import { BOT_TOOL_NAME } from "./bots/bot-creation.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channels/channel-tool-names.ts";
 import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
 import { TASK_EVENTS_TOOL_NAME } from "./events/host-event-tool-names.ts";
-import { GOAL_LIFECYCLE_TOOL_NAMES } from "./goals/goal-tool-names.ts";
 import { KNOWLEDGE_TOOL_NAME } from "./memory/knowledge-tool.ts";
 import { ROOT_MEMORY_TOOL_NAME, WORKER_MEMORY_BROKER_TOOL_NAMES } from "./memory/worker-memory-tools.ts";
 import { PROACTIVITY_TOOL_NAME } from "./proactivity/proactivity-tool.ts";

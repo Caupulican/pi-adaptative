@@ -14,8 +14,11 @@ import {
 	createProactiveAngleExecutionPolicyState,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 } from "../src/core/proactivity/active-work-proactivity.ts";
-import { RuntimeGenerationAdmission, type RuntimeMutationHandoff } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import {
+	RuntimeGenerationAdmission,
+	type RuntimeMutationHandoff,
+} from "../src/core/util/runtime-generation-admission.ts";
 import { Agent, AgentBusyError } from "../src/kernel/agent.ts";
 import { SessionAppendCommittedError } from "../src/kernel/session/session-append-receipt.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

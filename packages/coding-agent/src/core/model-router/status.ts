@@ -1,6 +1,6 @@
+import type { ModelTier, RouteDecision, RouteRisk } from "../../kernel/autonomy-contracts.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
-import type { ModelTier, RouteDecision, RouteRisk } from "../autonomy/contracts.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { ModelRouterIntent } from "./intent-classifier.ts";
 

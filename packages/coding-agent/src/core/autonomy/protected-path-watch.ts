@@ -21,6 +21,7 @@
 
 import { readdirSync } from "node:fs";
 import path from "node:path";
+import type { WorkerHostFinding } from "../../kernel/autonomy-contracts.ts";
 import {
 	hostExplainsFileChange,
 	hostFileIdentity,
@@ -37,7 +38,6 @@ import {
 	remoteDir,
 } from "../storage/agent-paths.ts";
 import { quotedSpan } from "../util/bounded-line.ts";
-import type { WorkerHostFinding } from "./contracts.ts";
 import { hostFinding } from "./host-findings.ts";
 import { getHarnessWriteProtectedPaths, projectLaneSettingsPath } from "./lane-private-paths.ts";
 

@@ -1,12 +1,12 @@
+import { type NoulReading, noulProbability, readAskedNoul } from "../../kernel/decision/noul.ts";
+import { createDecisionProgram } from "../../kernel/decision/program.ts";
+import { isOwnerSpokenInputId } from "../../kernel/owner-input-ledger.ts";
 import { parentInputConsumptionOf, parentInputOriginalDetails } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
-import { type NoulReading, noulProbability, readAskedNoul } from "../decision/noul.ts";
-import { createDecisionProgram } from "../decision/program.ts";
 import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
-import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
 import { ownerTypedText } from "../security/owner-paste-boundary.ts";
 import type { ResolvedProactivityFeedbackSettings } from "../settings/settings-schema.ts";
 import { messageContentText } from "../util/message-content-text.ts";

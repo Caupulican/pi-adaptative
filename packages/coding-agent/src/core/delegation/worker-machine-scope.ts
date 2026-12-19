@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 
 type PathExists = (candidate: string) => boolean;
 

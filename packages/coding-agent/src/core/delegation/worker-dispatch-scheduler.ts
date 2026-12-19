@@ -1,12 +1,12 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { FleetQueue } from "../fleet/fleet-queue.ts";
 import type { WeightClass } from "../fleet/fleet-types.ts";
-import { IndependentObserverSet } from "../observer-dispatch.ts";
-import { registerInFlightWork } from "../reload-blockers.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
+import { registerInFlightWork } from "../util/reload-blockers.ts";
 import { RetainedReleases } from "../util/resource-release.ts";
+import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 

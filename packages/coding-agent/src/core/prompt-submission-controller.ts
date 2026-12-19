@@ -6,7 +6,16 @@
 import type { Api, AssistantMessage, ImageContent, Model, TextContent } from "@caupulican/pi-ai";
 import { type Agent, AgentBusyError } from "../kernel/agent.ts";
 import { type CustomMessage, createCustomMessage } from "../kernel/messages.ts";
+import {
+	type OwnerInputEnd,
+	type OwnerInputId,
+	type OwnerInputLedger,
+	type OwnerInputSource,
+	ownerInputIdOf,
+	stampOwnerInput,
+} from "../kernel/owner-input-ledger.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import type { SessionWorkState } from "../kernel/session-work-state.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import { bindSubmissionInputOptions } from "./agent-session-composition.ts";
@@ -32,25 +41,15 @@ import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import { ObjectiveExecutionInterruptedError } from "./objective-execution/current-objective-execution.ts";
 import type { OwnerChannelSession } from "./owner-channel-session.ts";
-import {
-	type OwnerInputEnd,
-	type OwnerInputId,
-	type OwnerInputLedger,
-	type OwnerInputSource,
-	ownerInputIdOf,
-	stampOwnerInput,
-} from "./owner-input-ledger.ts";
 import type { PendingInputHandle, PendingInputQueueController } from "./pending-input-queue-controller.ts";
 import { createActivePipelineContextMessage, type PipelineRun } from "./pipelines/index.ts";
 import type { DurableOwnerRuleStore } from "./project-rules/durable-owner-rules.ts";
 import type { ReflectionController } from "./reflection-controller.ts";
 import type { ReflectionTurnLifecycle } from "./reflection-turn-lifecycle.ts";
 import type { RuntimeBuilder } from "./runtime-builder.ts";
-import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { carryOwnerWords, fenceOwnerPaste, ownerTypedText } from "./security/owner-paste-boundary.ts";
 import type { OwnerRequestClassificationOutcome } from "./session-edge-intent-controller.ts";
 import { runClaimCorrection } from "./session-unsettled-ladder-controller.ts";
-import type { SessionWorkState } from "./session-work-state.ts";
 import type { MemorySystem } from "./settings/settings-schema.ts";
 import { resourceDir } from "./storage/agent-paths.ts";
 import { assistantAnswerText } from "./system-one/claim-delivery.ts";
@@ -61,6 +60,7 @@ import type { ToolProtocolController } from "./tool-protocol-controller.ts";
 import { sendUserMessageOriginError, stampChannelInput } from "./turn-origin.ts";
 import { boundedLine } from "./util/bounded-line.ts";
 import { runReleaseSteps } from "./util/resource-release.ts";
+import type { RuntimeWorkLease } from "./util/runtime-generation-admission.ts";
 
 /** An owner interrupt arrived while a submission was still preparing its turn (see `prompt`). */
 export class SubmissionPreflightAborted extends Error {

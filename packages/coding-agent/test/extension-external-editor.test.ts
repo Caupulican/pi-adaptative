@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { Container, Editor, type TUI } from "@caupulican/pi-tui";
 import { afterEach, expect, it, vi } from "vitest";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { ExtensionEditorComponent } from "../src/modes/interactive/components/extension-editor.ts";
 import { EditorOverlayHost } from "../src/modes/interactive/editor-overlay-host.ts";
 import { ExtensionUiHost, type ExtensionUiHostDeps } from "../src/modes/interactive/extension-ui-host.ts";

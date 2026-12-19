@@ -9,7 +9,7 @@
  * label is not proof. When System One is unavailable the lexical ranking is returned marked `unjudged`.
  */
 
-import { isNoulProbability, noulBand } from "../decision/noul.ts";
+import { isNoulProbability, noulBand } from "../../kernel/decision/noul.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import type { JevAdapter } from "./adapter.ts";
 import { type QuestionDefinition, SYSTEM_ONE_PINNED_MODEL, toTypeSafeEvaluationQuestions } from "./catalog.ts";

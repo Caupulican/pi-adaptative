@@ -8,15 +8,16 @@
  */
 
 import { existsSync } from "node:fs";
+import type { SpendBilling } from "../../kernel/cost-contracts.ts";
 import { listMachines, type MachineSnapshot } from "../../kernel/machine-spec.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
 import { parentInputOriginalDetails } from "../../kernel/session/parent-input-ledger.ts";
+import { isNestedCallPurpose, type NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { outwardDraftStates } from "../agent-session-edge.ts";
 import type { EdgeClass, EdgeGrantSource, EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { AwayChannelStatus } from "../channels/away-channels.ts";
 import type { ChannelJournalSummary, ChannelRuntimeState, ChannelStateView } from "../channels/channel-views.ts";
 import type { DailyUsageTotals } from "../cost/daily-usage.ts";
-import type { SpendBilling } from "../cost/request-spend-budget.ts";
 import { type DaemonBotsOwed, OWN_DAEMON_BUILD } from "../delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import type { HostEventConnectionView } from "../events/host-event-contract.ts";
@@ -69,7 +70,6 @@ import type { WatchCondition } from "../routines/watch-contract.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { SessionSemanticPlaneController } from "../session-semantic-plane-controller.ts";
 import type { SettingsManager } from "../settings-manager.ts";
-import { isNestedCallPurpose, type NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import type { TurnAuthority, TurnOriginKind } from "../turn-origin.ts";
 import type { SessionWatchSource, SessionWatchStatus } from "../watches/session-watch-ledger.ts";
 import type { SessionWatchView } from "../watches/session-watch-service.ts";

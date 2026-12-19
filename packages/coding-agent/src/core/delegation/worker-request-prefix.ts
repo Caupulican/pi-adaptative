@@ -18,7 +18,7 @@ import { createToolFailureContextMemory } from "../../kernel/tool-failure-memory
 import { ToolFailureRecoveryHistory } from "../../kernel/tool-failure-recovery-gate.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { VerificationHistory } from "../../kernel/verification-obligations.ts";
-import { exactToolsFingerprint } from "../request-snapshot-fingerprints.ts";
+import { exactToolsFingerprint } from "../orchestration/request-snapshot-fingerprints.ts";
 
 interface WorkerPrefixScope {
 	readonly accountKey: string;

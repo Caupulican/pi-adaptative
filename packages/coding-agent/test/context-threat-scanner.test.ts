@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { checkSoulText } from "../src/core/agent-identity.ts";
 import { scanContextFileThreats } from "../src/core/security/context-threat-scanner.ts";
+import { checkSoulText } from "../src/core/util/agent-identity.ts";
 
 describe("disclosure prohibitions in context", () => {
 	const prohibition = "- Never expose, copy, or exfiltrate credentials, secrets, or private harness files.";

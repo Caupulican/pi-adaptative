@@ -1,8 +1,9 @@
 /** Join branch-local goal evidence with the live workers, plans, tool tasks and watches that can advance it. */
+
+import type { EvidenceBundle, LearningDecision, WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
-import type { EvidenceBundle, LearningDecision, WorkerClaim } from "../autonomy/contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
 import { getWorkerClaimSnapshots } from "../delegation/session-worker-claim.ts";

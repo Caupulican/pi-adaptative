@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { CURSOR_MARKER, getKeybindings, setKeybindings } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { canonicalPath } from "../src/core/orchestration-homes.ts";
+import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import type { SessionInfo } from "../src/kernel/node.ts";
 import { SessionSelectorComponent } from "../src/modes/interactive/components/session-selector.ts";
 import {

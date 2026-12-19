@@ -7,10 +7,10 @@
  * 0.104.65 neither write nor read these records.
  */
 
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { stateFile } from "../../kernel/storage/paths.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { readTextIfPresent, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

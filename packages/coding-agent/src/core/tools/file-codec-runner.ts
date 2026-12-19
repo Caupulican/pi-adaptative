@@ -1,11 +1,11 @@
 import { join } from "node:path";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { INSTALLED_TOOL_METADATA_BOUND } from "../../utils/tools-manager.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { PYTHON_DISCOVERY_METADATA_BOUND } from "../python-installed.ts";
 import { ensurePythonRuntime } from "../python-runtime.ts";
 import { getBundledResourcesDir } from "../storage/runtime-config.ts";
 import { execCommand } from "../util/exec.ts";
-import type { ReadOperation } from "./read-operation-context.ts";
+import type { ReadOperation } from "../util/read-operation-context.ts";
 import { runReadProcess } from "./read-process.ts";
 
 export const MAX_FILE_CODEC_PROTOCOL_BYTES = 64 * 1024 * 1024;

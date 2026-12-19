@@ -1,9 +1,9 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentTool } from "../../kernel/index.ts";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import { createExecutionContext, type ExecutionContext } from "../../kernel/utils/paths.ts";
 import type { WorkerExecutionContract, WorkerProfileExecutionContract } from "../orchestration/contracts.ts";
 import { parseWorkerExecutionContract } from "../orchestration/worker-execution-contract.ts";
-import { awaitPreflight } from "../preflight.ts";
 import { createNativeTaskDirectoryBackend } from "../tasks/native-task-directory-backend.ts";
 import { createTaskDirectoryValidator } from "../tasks/task-directory-validation.ts";
 

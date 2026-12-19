@@ -13,11 +13,6 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
-import {
-	pruneExpiredAgentWork,
-	pruneInactiveRuntimeGenerations,
-	scheduleTransformCacheRetention,
-} from "../src/core/agent-disk-retention.ts";
 import { createWorkerRunEnvironment } from "../src/core/autonomy/worker-run-environment.ts";
 import { CONTINUOUS_CHAT_SCHEMA_VERSION } from "../src/core/memory/continuous-chat-contracts.ts";
 import { pruneOrphanedChatImagesLocked } from "../src/core/memory/continuous-chat-image-retention.ts";
@@ -31,6 +26,11 @@ import {
 	SESSION_BUNDLE_MAX_REMOVALS_PER_RUN,
 	SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS,
 } from "../src/core/session-bundle-retention.ts";
+import {
+	pruneExpiredAgentWork,
+	pruneInactiveRuntimeGenerations,
+	scheduleTransformCacheRetention,
+} from "../src/core/storage/agent-disk-retention.ts";
 import { constructSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import {
 	MAX_TOOL_PERFORMANCE_HOSTS,

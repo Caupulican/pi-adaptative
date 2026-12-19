@@ -1,7 +1,7 @@
 /** One foreground lease and its run, from reservation through history ownership, queue delivery and release. */
 import { AgentBusyError } from "../kernel/agent.ts";
 import { defineMachine } from "../kernel/machine-spec.ts";
-import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
+import type { RuntimeWorkLease } from "./util/runtime-generation-admission.ts";
 
 const foregroundSubmissionLeaseMarker: unique symbol = Symbol("foregroundSubmissionLease");
 

@@ -11,6 +11,7 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
+import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { normalizeSlashes } from "../../kernel/utils/paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
@@ -28,7 +29,6 @@ import {
 } from "./edge-policy.ts";
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
 import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
-import { findRepositoryGitDirectory, readCommonGitDir } from "./path-scope.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
 export type RepoTier = "personal" | "shared" | "client";

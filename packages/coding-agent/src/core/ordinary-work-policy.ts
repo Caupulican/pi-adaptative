@@ -1,9 +1,9 @@
 /** Stop decisions for an ordinary owner request. Its original turn is free of the continuation budget. */
 import type { StopReason } from "@caupulican/pi-ai";
+import type { NoulReading } from "../kernel/decision/noul.ts";
 import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../kernel/utils/value-guards.ts";
-import type { NoulReading } from "./decision/noul.ts";
 import type { OrdinaryWorkRecord } from "./ordinary-work-store.ts";
 
 export const ORDINARY_WORK_MAX_CONTINUATIONS = 3;

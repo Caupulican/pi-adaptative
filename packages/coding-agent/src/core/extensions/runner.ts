@@ -4,20 +4,20 @@
 
 import type { ImageContent, Usage } from "@caupulican/pi-ai";
 import type { KeyId } from "@caupulican/pi-tui";
+import type { ResourceDiagnostic } from "../../kernel/diagnostics.ts";
 import type { ExecutionContext } from "../../kernel/index.ts";
 import { snapshotMessageData } from "../../kernel/message-data.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
 import { type AgentMessage, safeErrorMessage } from "../../kernel/types.ts";
 import { combineUsage } from "../../kernel/usage.ts";
 import { type Theme, theme } from "../../presentation/theme-model.ts";
-import type { ResourceDiagnostic } from "../diagnostics.ts";
-import type { KeybindingsConfig } from "../keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
-import { IndependentObserverSet } from "../observer-dispatch.ts";
 import { assertToolResultProofUnchanged } from "../proof/proof-sheet.ts";
-import { runRuntimeCandidateHandler } from "../runtime-generation-admission.ts";
 import { assertExtensionCustomType, isUnchangedCustomMessage } from "../turn-origin.ts";
+import type { KeybindingsConfig } from "../util/keybindings.ts";
+import { runRuntimeCandidateHandler } from "../util/runtime-generation-admission.ts";
 import { applyPendingProviders, extensionSetupSessionManager } from "./factory-runtime.ts";
 import { resolveExtensionShortcuts } from "./shortcut-resolution.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";

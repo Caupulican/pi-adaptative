@@ -26,13 +26,13 @@ import type { TypeSafeEvidenceStore } from "../review/typesafe-evidence-store.ts
 import { SystemOneReviewer } from "../review/typesafe-reviewer.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
+import { mutationScopeForWorktree } from "../util/file-mutation-queue.ts";
 import { createArtifactRetrieveTool } from "./artifact-retrieve.ts";
 import { type BashToolOptions, createBashTool } from "./bash.ts";
 import { createBotMessageToolDefinition } from "./bot-message.ts";
 import { type CodeModeExecuteToolOptions, createCodeModeExecuteTool, createCodeModeSearchTool } from "./codemode.ts";
 import { createEditTool, type EditToolOptions } from "./edit.ts";
 import { FileMutationIntentController } from "./file-mutation-intent.ts";
-import { mutationScopeForWorktree } from "./file-mutation-queue.ts";
 import { createFindTool, type FindToolOptions } from "./find.ts";
 import { createGrepTool, type GrepToolOptions } from "./grep.ts";
 import { createLookupToolDefinition } from "./lookup.ts";

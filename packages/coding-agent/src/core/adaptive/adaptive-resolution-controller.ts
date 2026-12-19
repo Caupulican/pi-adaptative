@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { choiceAct } from "../decision/thresholds.ts";
+import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import { type AdaptationTier, readAdaptationTier } from "../steering/programs.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import { AdaptationGraph } from "./adaptation-graph.ts";

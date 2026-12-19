@@ -13,7 +13,7 @@
  * working now (a metered bot's turns, any bot's metered workers) at the bound of one run until its spend is recorded.
  */
 
-import { realPathIdentity } from "../autonomy/path-scope.ts";
+import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { readAwayCharges } from "../routines/away-spend-charges.ts";
 import {
 	awaySpendMicros,

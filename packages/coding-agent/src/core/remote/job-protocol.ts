@@ -9,16 +9,16 @@
  * never steers this machine as the owner's words. Codes are closed sets, so a peer cannot invent a classification.
  */
 
+import { type LeaderAction, parseLeaderAction } from "../../kernel/leader-action.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { type UsageReceipt, validUsageReceipt } from "../cost/usage-receipt.ts";
 import {
 	BLOCKER_CODES,
 	type BlockerCode,
 	OUTCOME_STATUSES,
 	type OutcomeStatus,
-} from "../delegation/worker-outcome-contract.ts";
-import { type LeaderAction, parseLeaderAction } from "../orchestration/leader-action.ts";
+} from "../../kernel/worker-outcome-contract.ts";
+import { type UsageReceipt, validUsageReceipt } from "../cost/usage-receipt.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
 import {

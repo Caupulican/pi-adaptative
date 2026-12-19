@@ -21,7 +21,7 @@ import {
 } from "../../src/core/goals/goal-state.ts";
 import { describeRequirementCheckRefusal, proveRequirementChecks } from "../../src/core/goals/prove-requirement-checks.ts";
 import { requirementCheckViolation, runRequirementCheck } from "../../src/core/goals/requirement-checks.ts";
-import { withoutHarnessLaunchEnv } from "../../src/core/harness-environment.ts";
+import { withoutHarnessLaunchEnv } from "../../src/kernel/harness-environment.ts";
 import type { JevAdapter } from "../../src/core/system-one/adapter.ts";
 import { projectCanonicalTruth } from "../../src/core/system-one/canonical-truth.ts";
 import type { CompletionAccount } from "../../src/core/system-one/completion-account.ts";

@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { collectEdgeGrants } from "../src/core/autonomy/edge-policy.ts";
 import { LocalTestPermission, localTestInstruction } from "../src/core/autonomy/local-test-permission.ts";
-import { findRepositoryGitPaths } from "../src/core/autonomy/path-scope.ts";
 import {
 	classifyTier1BoundaryOperations,
 	enforceRepoTierBoundary,
@@ -13,11 +12,12 @@ import {
 } from "../src/core/autonomy/repo-tier-policy.ts";
 import { classifyTestExecutionCommand, enforceLocalTestOnDemand } from "../src/core/autonomy/test-execution-guard.ts";
 import { FooterDataProvider } from "../src/core/footer-data-provider.ts";
-import { OwnerInputLedger, stampOwnerInput } from "../src/core/owner-input-ledger.ts";
 import { normalizeOwnerRule } from "../src/core/project-rules/durable-owner-rules.ts";
 import { ownerTypedText } from "../src/core/security/owner-paste-boundary.ts";
 import { resolveEdgeSettings } from "../src/core/settings/autonomy-edge-settings.ts";
 import { findDirectoryProfileRoot } from "../src/core/settings/settings-rules.ts";
+import { OwnerInputLedger, stampOwnerInput } from "../src/kernel/owner-input-ledger.ts";
+import { findRepositoryGitPaths } from "../src/kernel/path-scope.ts";
 
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

@@ -21,6 +21,7 @@ export type {
 	WriteToolDetails,
 	WriteToolInput,
 } from "../../kernel/tool-contracts/write.ts";
+export { withFileMutationQueue } from "../util/file-mutation-queue.ts";
 export {
 	type ArtifactRetrieveToolDetails,
 	type ArtifactRetrieveToolInput,
@@ -88,7 +89,6 @@ export {
 	normalizeFilePathIdentity,
 	type OpenEditFileInspection,
 } from "./file-mutation-intent.ts";
-export { withFileMutationQueue } from "./file-mutation-queue.ts";
 export {
 	createFindTool,
 	createFindToolDefinition,

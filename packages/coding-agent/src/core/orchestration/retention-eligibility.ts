@@ -12,8 +12,8 @@
  * judge a prune before it is appended (`assertRetentionPruneAllowed`). retention.ts states which is which.
  */
 
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import { isPlanCarried, isPlanFromNewerBuild, type PlanRuntimeState } from "../plan/plan-graph.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { nativeAgentIdForAttempt } from "./attempt-agent-identity.ts";
 import { latestAgentAttemptByDurableOrder, latestAgentAttemptsByDurableOrder } from "./attempt-ordering.ts";
 import type { AgentPrunedTurns } from "./contracts.ts";

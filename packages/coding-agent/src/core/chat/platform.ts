@@ -5,10 +5,10 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import { release } from "node:os";
 import { win32 } from "node:path";
 import type { Duplex } from "node:stream";
+import { BROKER_PROBE_TIMEOUT_MS } from "../../kernel/chat-constants.ts";
 import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
-import { BROKER_PROBE_TIMEOUT_MS } from "./constants.ts";
 import { getChatStatePaths } from "./state.ts";
 
 export type ChatPlatformInfo = {

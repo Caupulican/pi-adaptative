@@ -1,8 +1,14 @@
 import type { Usage } from "@caupulican/pi-ai";
+import type {
+	CapabilityEnvelope,
+	WorkerClaim,
+	WorkerClaimStatus,
+	WorkerRequest,
+} from "../../kernel/autonomy-contracts.ts";
+import { type LeaderAction, parseLeaderAction } from "../../kernel/leader-action.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { AgentSessionEvent } from "../agent-session-contracts.ts";
-import type { CapabilityEnvelope, WorkerClaim, WorkerClaimStatus, WorkerRequest } from "../autonomy/contracts.ts";
 import { hostFindingBlockerLine } from "../autonomy/host-findings.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
 import {
@@ -27,7 +33,6 @@ import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.
 import { EMPTY_ATTEMPT_USAGE, validateProviderUsage } from "../orchestration/attempt-usage.ts";
 import { type ExecutionGrant, objectiveTakesNewWork } from "../orchestration/contracts.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
-import { type LeaderAction, parseLeaderAction } from "../orchestration/leader-action.ts";
 import {
 	linkedInvoiceOwner,
 	linkedMachineId,
@@ -40,16 +45,16 @@ import {
 	isLeasedOrRunningAttemptStatus,
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 } from "../orchestration/task-runtime-state.ts";
-import { registerInFlightWork } from "../reload-blockers.ts";
 import {
 	endAbandonedPlacements,
 	type PlacedLateCharge,
 	type PlacedLateReceipt,
 } from "../remote/abandoned-placements.ts";
 import { JobStore } from "../remote/job-store.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
+import { registerInFlightWork } from "../util/reload-blockers.ts";
+import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import type { WorktreeLaneLifecycle } from "../worktree-sync/lane-lifecycle.ts";
 import { getWorkerClaimSnapshotForAttempt } from "./session-worker-claim.ts";
 import {

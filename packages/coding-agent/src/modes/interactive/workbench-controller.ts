@@ -16,7 +16,6 @@ import {
 	type PersistentBotView,
 	sameActiveChatTarget,
 } from "../../core/delegation/persistent-bot-team-store.ts";
-import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ForegroundRouteSnapshot } from "../../core/model-router-controller.ts";
 import type { OperatorProjection } from "../../core/operator-projection/types.ts";
@@ -34,6 +33,7 @@ import {
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../core/system-one/semantic-plane-health.ts";
 import { type OrchestrationPanelModel, renderOrchestrationPanelRows } from "../../core/tools/orchestration-panel.ts";
 import { formatCompactDuration } from "../../core/util/format-duration.ts";
+import type { KeybindingsManager } from "../../core/util/keybindings.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import { type AgentMessage, type ToolInvocationObservation, ToolInvocationReport } from "../../kernel/index.ts";
 import { sanitizeBinaryOutput } from "../../kernel/utils/shell-output.ts";

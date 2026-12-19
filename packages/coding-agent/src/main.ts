@@ -32,8 +32,6 @@ import { SessionNativePiActivityRuntime } from "./core/collaboration/native-pi-r
 import { createCollaborationPeerContext } from "./core/collaboration/peer-context.ts";
 import { onToolOnlyIgnored } from "./core/extensions/tool-only-api.ts";
 import type { ExtensionFactory } from "./core/extensions/types.ts";
-import { dropSessionSecretsFromProcess } from "./core/harness-environment.ts";
-import { configureHttpDispatcher, disposeHttpDispatcher } from "./core/http-dispatcher.ts";
 import { applyInterfaceLanguage, bindInterfaceLanguage } from "./core/language/language-binding.ts";
 import { configureTuiDiagnosticWorkDir } from "./core/log/debug-work-run.ts";
 import { formatLaneWorkerRefusal } from "./core/model-capability.ts";
@@ -53,6 +51,7 @@ import { resolveConfiguredOrchestrationModel } from "./core/orchestration/model-
 import { OrchestrationProfileStore } from "./core/orchestration/profile-store.ts";
 import { envelopeCostCeilings } from "./core/orchestration/risk-budget.ts";
 import { SessionHostedError } from "./core/orchestration/session-bundle-lifecycle.ts";
+import { hostedSessionRefusal, hostedSessionRefusalOf } from "./core/orchestration/session-switch-failures.ts";
 import { retryOnSessionHomeChange } from "./core/orchestration-homes.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { exitProcess, type ProcessEndReason, thrownDetail } from "./core/process-end-recorder.ts";
@@ -60,7 +59,6 @@ import type { ResumablePayload } from "./core/process-matrix/codes.ts";
 import { launchResumablePiAgent } from "./core/process-matrix/resume-launcher.ts";
 import type { ResumeWorkerLaunchOutcome } from "./core/process-matrix/runtime.ts";
 import { getSelfLaunchTarget } from "./core/process-matrix/self-launch-target.ts";
-import { applyResourceProfileOptions } from "./core/resource-profile-blocks.ts";
 import { closeTypeSafePool } from "./core/review/typesafe-pool.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
 import { sweepSessionBundles } from "./core/session-bundle-retention.ts";
@@ -81,18 +79,20 @@ import {
 } from "./core/session-manager-factory.ts";
 import { getSessionRole } from "./core/session-role.ts";
 import { SessionSupervisionRuntime } from "./core/session-supervision-runtime.ts";
-import { hostedSessionRefusal, hostedSessionRefusalOf } from "./core/session-switch-failures.ts";
+import { applyResourceProfileOptions } from "./core/settings/resource-profile-blocks.ts";
 import { readGlobalProjectTrustDefault } from "./core/settings/settings-storage.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
-import { describeCause, neutralizeControls, TerminalWarnings } from "./core/terminal-warnings.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts";
+import { configureHttpDispatcher, disposeHttpDispatcher } from "./core/util/http-dispatcher.ts";
 import { getBoundWorktreeLaneKey } from "./core/worktree-sync/lane-binding.ts";
 import { CiSessionResource } from "./host/ci/ci-session-resource.ts";
+import { dropSessionSecretsFromProcess } from "./kernel/harness-environment.ts";
 import { getOrchestrationAgentId } from "./kernel/process-identity.ts";
 import { probeProcessLiveness } from "./kernel/reliability/process-tree.ts";
 import { assertValidSessionId, type SessionInfo, type SessionManager } from "./kernel/session/session-manager.ts";
+import { describeCause, neutralizeControls, TerminalWarnings } from "./kernel/terminal-warnings.ts";
 import { isTruthyEnvFlag } from "./kernel/utils/environment-flags.ts";
 import { causeHeadline } from "./kernel/utils/error-text.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
@@ -1122,6 +1122,8 @@ export async function main(args: string[], options?: MainOptions) {
 		const { InteractiveMode } = await import("./modes/interactive/interactive-mode.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
 			ciStatus: ciEvents,
+			updateStandaloneRelease: () =>
+				import("./package-manager-cli.ts").then((m) => m.updateRunningStandaloneRelease()),
 			terminalWarnings,
 			migratedProviders,
 			modelFallbackMessage,

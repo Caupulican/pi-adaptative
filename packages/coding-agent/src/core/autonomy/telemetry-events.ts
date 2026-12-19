@@ -1,5 +1,5 @@
+import type { JsonValue } from "../../kernel/autonomy-contracts.ts";
 import type { InfraDegradationSnapshot } from "../../kernel/reliability/index.ts";
-import type { JsonValue } from "./contracts.ts";
 
 export const AUTONOMY_TELEMETRY_EVENT_TYPES = {
 	routeDecision: "autonomy.route_decision",

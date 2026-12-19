@@ -5,8 +5,8 @@
  * action does, so a long id never pushes the command or page out of the line.
  */
 
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { englishText, type InterfaceText } from "../language/interface-text.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import { boundedActionLine, type EdgeOperation } from "./edge-policy.ts";
 
 /** The shortest a watch id is cut to before the action itself is shortened. */

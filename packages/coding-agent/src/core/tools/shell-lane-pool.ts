@@ -12,9 +12,9 @@
  * Windows coordinator owner supplies `disposeLane` to release its engine resources.
  */
 
+import { settleIndependentLifecycle } from "../../kernel/lifecycle-settlement.ts";
+import { waitInQueue } from "../../kernel/tool-contracts/abortable-queue-wait.ts";
 import { buildBashExportReplayGate } from "../../utils/shell.ts";
-import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
-import { waitInQueue } from "./abortable-queue-wait.ts";
 import { disposePersistentShellSession, ShellExportLedger } from "./shell-session.ts";
 
 /** Warm lanes created on the first acquire; these are never retired. */

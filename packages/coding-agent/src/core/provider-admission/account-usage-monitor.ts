@@ -14,8 +14,8 @@ import {
 	XaiAccountError,
 } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import type { OAuthCredential } from "../auth-storage.ts";
-import { IndependentObserverSet } from "../observer-dispatch.ts";
 import {
 	type AccountUsageAdapter,
 	type AccountUsageFetchState,

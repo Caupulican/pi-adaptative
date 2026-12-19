@@ -42,13 +42,16 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionWidgetOptions,
 } from "../../core/extensions/index.ts";
-import type { ReadonlyFooterDataProvider } from "../../core/footer-data-contract.ts";
 import type { FooterDataProvider } from "../../core/footer-data-provider.ts";
-import type { HumanInputPresentationRequest, HumanInputPresentationResult } from "../../core/human-input.ts";
-import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { SessionImageStore } from "../../core/session-image-store.ts";
+import type {
+	HumanInputPresentationRequest,
+	HumanInputPresentationResult,
+} from "../../core/orchestration/human-input.ts";
+import type { SessionImageStore } from "../../core/storage/session-image-store.ts";
 import { AskQuestionDialog } from "../../core/tools/ask-question.ts";
+import type { KeybindingsManager } from "../../core/util/keybindings.ts";
+import type { ReadonlyFooterDataProvider } from "../../kernel/footer-data-contract.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { handleClipboardImagePaste } from "../../presentation/clipboard-input.ts";

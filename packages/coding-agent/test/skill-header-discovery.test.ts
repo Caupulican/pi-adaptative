@@ -19,7 +19,7 @@ import {
 import { SkillDiscovery } from "../src/core/skill-header-discovery.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
 import { loadSkills, loadSkillsFromDir, SkillFrontmatterCache } from "../src/core/skills.ts";
-import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
+import { createSyntheticSourceInfo } from "../src/kernel/source-info.ts";
 import { adaptHostTransients, reconcileTransientRecords } from "../src/kernel/transient-records.ts";
 
 function writeSkill(root: string, name: string, description: string, extra = ""): void {

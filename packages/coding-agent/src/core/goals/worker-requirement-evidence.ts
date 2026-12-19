@@ -1,6 +1,6 @@
+import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { WorkerClaim } from "../autonomy/contracts.ts";
 import {
 	currentWorkerLaneGenerations,
 	type RequirementCoverageRef,

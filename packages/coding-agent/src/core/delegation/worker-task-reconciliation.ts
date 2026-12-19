@@ -5,7 +5,7 @@ import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
 import { objectiveIsPaused } from "../orchestration/contracts.ts";
 import { type AttemptRuntimeState, isInFlightAttemptStatus } from "../orchestration/task-runtime-state.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
+import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
 import type { WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
 import type { WorkerAgentActivity, WorkerAgentMailbox, WorkerAgentMessage } from "./worker-agent-control.ts";
 import { canUseUnscopedWorkerTranscript, goalWorkerContinuationAllowed } from "./worker-control-mailbox-admission.ts";

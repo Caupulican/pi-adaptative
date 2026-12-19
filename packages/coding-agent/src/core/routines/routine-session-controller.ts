@@ -1,14 +1,14 @@
 /** Authorizes, saves and projects the routines held by a single session. */
 import { isDeepStrictEqual } from "node:util";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { NestedCallAdmission } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
 import { englishText } from "../language/interface-text.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { strictCanonicalDigest } from "../steering/canonical.ts";
 import type { RoutineCallFacts } from "../tool-capability-policy.ts";
-import type { NestedCallAdmission } from "../tools/nested-tool-call.ts";
 import { type TurnAuthority, turnAuthorityCovers } from "../turn-origin.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
 import { type RoutineAwayHostFacts, routineAwayReadiness } from "./routine-away-readiness.ts";

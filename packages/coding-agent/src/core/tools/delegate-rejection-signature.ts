@@ -11,8 +11,8 @@
  * entry leaves the window when it expires or is displaced.
  */
 
+import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 
 export const REJECTION_WINDOW_MS = 10 * 60_000;
 export const MAX_TRACKED_REJECTIONS = 16;

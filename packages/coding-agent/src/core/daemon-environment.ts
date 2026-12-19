@@ -28,16 +28,16 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter } from "node:path";
 import { findEnvKeys, getProviders } from "@caupulican/pi-ai";
+import { HARNESS_LAUNCH_ENV_KEYS, RUNTIME_SUPERVISOR_ENV } from "../kernel/harness-environment.ts";
+import { isPathWithinScope } from "../kernel/path-scope.ts";
 import {
 	PI_ORCHESTRATION_AGENT_ID_ENV,
 	PI_PARENT_PID_ENV,
 	PI_PARENT_SESSION_ENV,
 	PI_TASK_REF_ENV,
 } from "../kernel/process-identity.ts";
-import { isPathWithinScope } from "./autonomy/path-scope.ts";
-import { HARNESS_LAUNCH_ENV_KEYS, RUNTIME_SUPERVISOR_ENV } from "./harness-environment.ts";
-import { getConfigValueEnvVarNames } from "./resolve-config-value.ts";
 import { PI_SESSION_ROLE_ENV } from "./session-role.ts";
+import { getConfigValueEnvVarNames } from "./util/resolve-config-value.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 import { PI_WORKTREE_LANE_ENV } from "./worktree-sync/lane-binding.ts";
 

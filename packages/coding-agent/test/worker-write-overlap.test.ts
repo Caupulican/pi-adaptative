@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { WorkerClaim, WorkerRequest } from "../src/core/autonomy/contracts.ts";
 import { ProtectedPathWatch } from "../src/core/autonomy/protected-path-watch.ts";
 import { validateWorkerClaim } from "../src/core/delegation/worker-claim.ts";
 import {
@@ -11,6 +10,7 @@ import {
 } from "../src/core/delegation/worker-mutation-evidence.ts";
 import { WorkerWriteOverlapTracker } from "../src/core/delegation/worker-write-overlap.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
+import type { WorkerClaim, WorkerRequest } from "../src/kernel/autonomy-contracts.ts";
 
 describe("concurrent worker write claims", () => {
 	let tracker: WorkerWriteOverlapTracker;

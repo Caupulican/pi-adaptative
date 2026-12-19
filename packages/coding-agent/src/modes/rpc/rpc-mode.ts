@@ -21,9 +21,8 @@ import type {
 	ExtensionWidgetOptions,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
-import { disposeHttpDispatcher } from "../../core/http-dispatcher.ts";
-import type { HumanInputPresentationResult } from "../../core/human-input.ts";
 import { setInterfaceLanguage } from "../../core/language/interface-text.ts";
+import type { HumanInputPresentationResult } from "../../core/orchestration/human-input.ts";
 import {
 	flushRawStdout,
 	setRawStdoutFailureHandler,
@@ -31,10 +30,11 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
-import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import { listSlashCommands } from "../../core/slash-commands.ts";
-import { strictCanonicalDigest } from "../../core/steering/canonical.ts";
-import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
+import { disposeHttpDispatcher } from "../../core/util/http-dispatcher.ts";
+import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import type { OwnerInputEnd } from "../../kernel/owner-input-ledger.ts";
+import { describeCause, neutralizeControls, type TerminalWarnings } from "../../kernel/terminal-warnings.ts";
 import { runSettlesWithin, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isRecordObject } from "../../kernel/utils/value-guards.ts";

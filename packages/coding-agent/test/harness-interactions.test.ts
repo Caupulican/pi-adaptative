@@ -8,8 +8,8 @@
 
 import "./fixtures/harness/builtin-install.ts";
 import { describe, expect, it } from "vitest";
-import { canonicalPathScopeIdentity } from "../src/core/autonomy/path-scope.ts";
 import { workerMachinePathRoots } from "../src/core/delegation/worker-machine-scope.ts";
+import { canonicalPathScopeIdentity } from "../src/kernel/path-scope.ts";
 import { runJourney1, STANDALONE_TIMEOUT_MS } from "./fixtures/harness/journeys/journey-1.ts";
 import { VirtualFileSystem } from "./fixtures/harness/virtual-io.ts";
 

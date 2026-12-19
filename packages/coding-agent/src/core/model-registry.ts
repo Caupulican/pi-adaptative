@@ -23,6 +23,8 @@ import { existsSync, readFileSync } from "fs";
 import { dirname, join } from "path";
 import { Compile } from "typebox/compile";
 import { isDeepStrictEqual } from "util";
+import { IndependentObserverSet } from "../kernel/observer-dispatch.ts";
+import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../kernel/provider-display-names.ts";
 import { warnDeprecation } from "../utils/deprecation.ts";
 import { stripJsonComments } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
@@ -47,15 +49,15 @@ import {
 	type ProviderOverride,
 	type ProviderRequestConfig,
 } from "./models-config-schema.ts";
-import { IndependentObserverSet } from "./observer-dispatch.ts";
 import {
 	configuredUsageAccount,
 	fenceRecoveredProviderApiKey,
 	resolveProviderAccountKey,
 } from "./provider-admission/account-key.ts";
-import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "./provider-display-names.ts";
 import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestAuth } from "./request-auth.ts";
 import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-snapshots.ts";
+import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import {
 	clearConfigValueCache,
 	getConfigValueEnvVarNames,
@@ -65,9 +67,7 @@ import {
 	resolveConfigValue,
 	resolveConfigValueOrThrow,
 	resolveConfigValueUncached,
-} from "./resolve-config-value.ts";
-import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
-import { getAgentDir } from "./storage/runtime-config.ts";
+} from "./util/resolve-config-value.ts";
 
 // Schema for custom model definition
 const DEFAULT_MODEL_CONTEXT_WINDOW = 128000;

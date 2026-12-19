@@ -3,11 +3,11 @@
  * through the ports declared here. `readMessageDate` yields the exact persisted RFC 3339 timestamp.
  */
 
-import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import {
 	parseWorkerTranscriptReference,
 	WORKER_TRANSCRIPT_REFERENCE_PREFIX,
-} from "../delegation/worker-transcript-reference.ts";
+} from "../../kernel/session/worker-transcript-reference.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import { firstUnknownKey, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import {
 	CONTINUOUS_CHAT_MAX_IMAGE_BYTES,

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
 import { lendableToolSurface } from "../default-tool-surface.ts";
 import type { ParentExecutionContext } from "../delegation/parent-execution-context.ts";

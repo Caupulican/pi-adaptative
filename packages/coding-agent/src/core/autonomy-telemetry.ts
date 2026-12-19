@@ -8,10 +8,11 @@
  * rather than the whole AgentSession — they never mutate anything but the owned gate-outcome fields.
  */
 
+import type { GateOutcome } from "../kernel/autonomy-contracts.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import type { InfraDegradationSnapshot } from "../kernel/reliability/index.ts";
+import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import { getProcessMemoryMb } from "../utils/process-memory.ts";
-import type { GateOutcome } from "./autonomy/contracts.ts";
 import { getLaneRecordSnapshots } from "./autonomy/session-lane-record.ts";
 import type {
 	AutonomyDiagnosticSnapshot,
@@ -37,7 +38,6 @@ import type { LearningAuditRecord } from "./learning/learning-audit.ts";
 import { getLearningDecisionSnapshots } from "./learning/session-learning-decision.ts";
 import { getRecentModelRouterDecisions, type ModelRouterDecisionStatus } from "./model-router/status.ts";
 import { getEvidenceBundleSnapshots } from "./research/session-evidence-bundle.ts";
-import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 
 /** Custom-entry type for G3 autonomy telemetry. Distinct from the router/lane record types so a
  * telemetry consumer can filter on it without decoding operational snapshots. */

@@ -1,12 +1,12 @@
+import { isProvablyObservationalToolCall } from "../../kernel/boundary-ports.ts";
+import { isPathWithinScopeWithDialect } from "../../kernel/path-scope.ts";
+import { requireSynchronousPreflight } from "../../kernel/preflight.ts";
 import {
 	assertExecutionAbsolutePath,
 	type ExecutionPathFlavor,
 	executionPathApi,
 	resolveExecutionPath,
 } from "../../kernel/utils/paths.ts";
-import { isPathWithinScopeWithDialect } from "../autonomy/path-scope.ts";
-import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
-import { requireSynchronousPreflight } from "../preflight.ts";
 import { isDotenvFilename } from "./secret-dotenv.ts";
 
 export interface CredentialPathProtection {

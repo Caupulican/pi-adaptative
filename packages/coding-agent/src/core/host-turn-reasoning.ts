@@ -13,10 +13,10 @@
 
 import type { Api, Model, ModelThinkingLevel, ThinkingLevelMap } from "@caupulican/pi-ai";
 import { getThinkingCapabilities, stepThinkingLevel } from "@caupulican/pi-ai/models";
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../kernel/background-tool-handoff-text.ts";
 import type { AgentMessage } from "../kernel/index.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "./background-tool-handoff-text.ts";
+import { RANKED_THINKING_LEVELS } from "../kernel/thinking-level.ts";
 import type { ThinkingLevel } from "./settings/settings-schema.ts";
-import { RANKED_THINKING_LEVELS } from "./thinking-level.ts";
 
 /**
  * The completion messages the host delivers on its own initiative. Both carry a finished result the

@@ -7,7 +7,7 @@
  * on System One).
  */
 
-import { type NoulDirection, readNoul } from "../decision/noul.ts";
+import { type NoulDirection, readNoul } from "../../kernel/decision/noul.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "./operation-classifier.ts";
 import { withinPlanRequestBound } from "./plan-request-bound.ts";

@@ -27,7 +27,7 @@ self-compaction checkpoint, with no packed-to-original flip. The gate's cache re
 rewrites: bytes the provider could not serve from its prefix cache, overall and on rewrites, each
 rewrite's depth before the previous request's end, and packed stubs replaced by their original,
 because a rewrite 30 messages deep and one 300 messages deep are not the same cost.
-Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/request-snapshot-fingerprints.ts; packages/coding-agent/test/cache-trace.test.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts
+Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/orchestration/request-snapshot-fingerprints.ts; packages/coding-agent/test/cache-trace.test.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts
 
 **Sent bytes are never rewritten.** Deduplication and erasure act only on history the provider has
 not seen (`sentPrefixCount`); host records are opaque to path aliasing so their bytes are the same
@@ -243,7 +243,7 @@ non-projection message still agree, with ordinary history append allowed. Missin
 incomplete proof never grants an exception. The actual prefix remains broken in cache observations;
 authorization changes its custody classification, never the measured cache fact. Current knowledge
 is still replaced immediately and never committed to durable conversation history.
-Enforced by: packages/coding-agent/src/kernel/provider-request-planner.ts; packages/coding-agent/src/core/request-snapshot-fingerprints.ts; packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts
+Enforced by: packages/coding-agent/src/kernel/provider-request-planner.ts; packages/coding-agent/src/core/orchestration/request-snapshot-fingerprints.ts; packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts
 
 **Accepted knowledge stays current through the final dispatch handoff.** A nonconsumptive predicate
 survives plan commit and asynchronous snapshot, redaction and admission work. A present predicate
@@ -1248,7 +1248,7 @@ Status exposes only validated permission names bound to the selected
 attempt, never permission guesses or raw resource grants. Inspection pages omit opaque provider
 replay signatures before output sizing; raw replay remains exact and both input and output are
 bounded. Unsupported status selectors refuse instead of expanding the selection.
-Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only isWorkerProcessToolAllowed); packages/coding-agent/src/core/model-router/read-only-shell-policy.ts (readOnlyShellViolation); packages/coding-agent/src/core/tools/repo-read.ts (only compileRepoReadOptions)
+Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only isWorkerProcessToolAllowed); packages/coding-agent/src/kernel/tool-contracts/read-only-shell-policy.ts (readOnlyShellViolation); packages/coding-agent/src/core/tools/repo-read.ts (only compileRepoReadOptions)
 
 **A fresh worker captures the task directory without re-anchoring authority.** Native delegate and
 goal dispatch inherit the caller's admitted task cwd before queueing. An explicit relative worker
@@ -2086,7 +2086,7 @@ even if late cleanup reported a failure (callers or fixtures removing the orches
 after `disposeAndWait()` must wait for the session's bundle lease to clear first). Concurrent
 session mutations serialize through
 `runOrQueue` and `awaitSessionMutation`.
-Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
+Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/kernel/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
 
 **Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS` (3) non-duplicate headers (Jaccard overlap `< 0.7`) once per new user turn within the `MAX_DISCOVERED_SKILL_HEADERS` (8) session LRU capacity and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
 Keep at most one workflow header with declared triggers, including when restoring a session.
@@ -2184,7 +2184,7 @@ ordered edge and the first path to each node. A search that runs out of space pr
 Enforced by: packages/coding-agent/test/machine-model-explore.test.ts
 
 **Worker wall-clock timeouts distinguish `infra_degraded` from task exhaustion.** `RunInfraDegradationTracker` records retry backoff waits and stream stalls (`worker-provider-backoff.ts`, `retry-controller.ts`, `watchdogs.ts`), reclassifies timeouts meeting the lost-time floor/ratio to `infra_degraded` (`provider_transient` -> E5b escalation), emits `autonomy.infra_degraded` telemetry, and aligns bounded `read` continuation `offset=<N>` hints strictly with retained newlines inside the 8 KB byte cap.
-Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; packages/coding-agent/src/core/delegation/worker-provider-backoff.ts; packages/coding-agent/src/core/delegation/worker-runner.ts; packages/coding-agent/src/core/tools/read-operation-context.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
+Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; packages/coding-agent/src/core/delegation/worker-provider-backoff.ts; packages/coding-agent/src/core/delegation/worker-runner.ts; packages/coding-agent/src/core/util/read-operation-context.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
 
 ## Changes to this file
 

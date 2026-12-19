@@ -1,5 +1,5 @@
 /** Verification admission bands, side questions, and optional calibrated rejection. */
-import { isNoulProbability, noulBand, readAskedNoul } from "../decision/noul.ts";
+import { isNoulProbability, noulBand, readAskedNoul } from "../../kernel/decision/noul.ts";
 import type { QuestionPack } from "./catalog.ts";
 
 export const OPERATION_RECOVERY_GUIDANCE =

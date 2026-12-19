@@ -1,17 +1,17 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync, type Stats, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
+import { admitNamedResource, type ResourceDiagnostic } from "../kernel/diagnostics.ts";
 import type { ThinkingLevel } from "../kernel/index.ts";
+import { createSyntheticSourceInfo, type SourceInfo } from "../kernel/source-info.ts";
+import { isValidThinkingLevel } from "../kernel/thinking-level.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { admitNamedResource, type ResourceDiagnostic } from "./diagnostics.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { discoverSkillFiles } from "./skill-discovery.ts";
 import { parseSkillTriggers } from "./skill-triggers.ts";
-import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import { CONFIG_DIR_NAME, getAgentDir } from "./storage/runtime-config.ts";
-import { isValidThinkingLevel } from "./thinking-level.ts";
 import { sameFileVersion } from "./util/bounded-file.ts";
 
 export const MAX_SKILL_FRONTMATTER_BYTES = 16 * 1024;

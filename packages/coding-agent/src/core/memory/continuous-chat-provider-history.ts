@@ -17,7 +17,7 @@ import {
 } from "../../kernel/provider-request-estimator.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { PathAliasLegendEntry } from "../comms/host-injection-records.ts";
-import { isActiveSkillRecord, isReplayableSkillRecord, replayableSkillRecord } from "../skill-header-record.ts";
+import { isActiveSkillRecord, isReplayableSkillRecord, replayableSkillRecord } from "../util/skill-header-record.ts";
 import {
 	mergeRetainedAliases,
 	renderRetainedAliasAdditions,

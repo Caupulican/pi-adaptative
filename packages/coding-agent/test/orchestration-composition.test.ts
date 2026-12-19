@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempDisposableSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { parseTaskBrief } from "../src/core/comms/comms-records.ts";
 import { workerBatchHeadroom } from "../src/core/delegation/worker-batch-preflight.ts";
 import type { WorkerAdmission } from "../src/core/delegation/worker-fit-route.ts";
 import { projectWorkerLaneRecords } from "../src/core/delegation/worker-lane-projection.ts";
@@ -48,6 +47,7 @@ import { pendingVerifierSlots } from "../src/core/orchestration/worker-fleet-lim
 import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { SystemOneController } from "../src/core/system-one/controller.ts";
 import { ExecutionStore } from "../src/core/system-one/execution-state.ts";
+import { parseTaskBrief } from "../src/kernel/comms-records.ts";
 
 it("distinguishes missing and invalid durable values before decoding other fields", () => {
 	expect(() => evidenceFromPayload({ evidence: { kind: "" } })).toThrow("evidence.kind is required.");

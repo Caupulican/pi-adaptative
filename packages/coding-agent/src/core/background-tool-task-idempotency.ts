@@ -4,8 +4,8 @@
  * branch as durable delivery proof even when a separate receipt write failed or crashed before landing.
  */
 
+import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../kernel/background-tool-handoff-text.ts";
 import type { SessionEntry, SessionManager } from "../kernel/node.ts";
-import { BACKGROUND_TOOL_COMPLETION_TYPE } from "./background-tool-handoff-text.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "./proof/proof-sheet.ts";
 import { hasOnlyKeys, isPlainRecord } from "./util/value-guards.ts";
 

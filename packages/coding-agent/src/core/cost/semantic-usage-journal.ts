@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import { isSessionIdentity, visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import type { TypeSafeUsageReceipt, UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
 import {
 	isReceiptText,

@@ -1,5 +1,9 @@
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import { isRequestSpendRefusal, type RequestSpendBudget, RequestSpendRefusal } from "../cost/request-spend-budget.ts";
+import {
+	type AccountingOrigin,
+	isRequestSpendRefusal,
+	type RequestSpendBudget,
+	RequestSpendRefusal,
+} from "../../kernel/cost-contracts.ts";
 import {
 	SemanticResponseError,
 	SystemOneInvalidResponseError,
@@ -55,7 +59,7 @@ export interface JevAdapterEvaluateOptions {
 	prepared?: PreparedJevRequest;
 }
 
-import type { ConfidenceProvenance } from "../decision/confidence.ts";
+import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
 
 export interface JevAdapter {
 	readonly requestLifecycle?: true;

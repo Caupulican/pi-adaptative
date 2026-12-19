@@ -5,9 +5,12 @@
  * same command gets the same verdict and the same refusal wording wherever it runs, in every execution mode.
  */
 
+import {
+	type ReadOnlyShellLaneScope,
+	readOnlyShellViolation,
+} from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
-import { type ReadOnlyShellLaneScope, readOnlyShellViolation } from "../model-router/read-only-shell-policy.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { READ_ONLY_SHELL_TOOL_NAMES } from "../tool-capability-policy.ts";
 import type { EnvelopeScopedTool } from "./envelope-enforcement.ts";

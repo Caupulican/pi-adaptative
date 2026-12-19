@@ -17,6 +17,7 @@ import {
 } from "../kernel/message-revision.ts";
 import { TASK_STEPS_CONTEXT_CUSTOM_TYPE } from "../kernel/session/parent-input-custom-types.ts";
 import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
+import { boundedTextPreview } from "../kernel/text-preview.ts";
 import { invocationSucceeded, retainedToolInvocation } from "../kernel/tool-invocation-receipt.ts";
 import { classifyTransientRecord, transientRecordPackedDetails } from "../kernel/transient-records.ts";
 import { domainSha256 } from "../kernel/utils/sha256.ts";
@@ -38,7 +39,6 @@ import {
 import { getToolResultArtifactIds } from "./context/context-tool-result.ts";
 import { quantizeRecentBoundary, resolveRecentBoundaryStride } from "./context/prefix-stability.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "./context/tool-output-packer.ts";
-import { boundedTextPreview } from "./text-preview.ts";
 import { writeFileAtomicSync } from "./util/atomic-file.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
