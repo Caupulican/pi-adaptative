@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
-import { savedRoutineSchedule } from "../src/core/delegation/routine-save-writes.ts";
 import {
 	initialRoutineCursor,
 	nextRoutineAt,
@@ -13,6 +12,7 @@ import {
 	type UpsertPersistentRoutineInput,
 } from "../src/core/routines/routine-contract.ts";
 import type { SessionClockCommand } from "../src/core/routines/routine-request-admission.ts";
+import { savedRoutineSchedule } from "../src/core/routines/routine-save-writes.ts";
 import { RoutineSessionController } from "../src/core/routines/routine-session-controller.ts";
 import type { RoutineToolInput } from "../src/core/routines/routine-tool.ts";
 

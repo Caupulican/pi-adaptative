@@ -1,10 +1,10 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { stateFile } from "../../../../src/core/agent-paths.ts";
 import { collectModelRouterConfigDiagnostics } from "../../../../src/core/model-router/config-diagnostics.ts";
 import { ModelAdaptationStore } from "../../../../src/core/models/adaptation-store.ts";
 import { FitnessStore } from "../../../../src/core/models/fitness-store.ts";
 import type { ModelFitnessReport } from "../../../../src/core/research/model-fitness.ts";
+import { stateFile } from "../../../../src/core/storage/agent-paths.ts";
 import { HARNESS_API, HARNESS_PROVIDER } from "../scripted-provider.ts";
 import type { HarnessWorld } from "../session-fixture.ts";
 

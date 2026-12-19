@@ -1,7 +1,6 @@
 /** Telegram command replay, independent private conversations and a selected routine replaced from the desktop. */
 import { basename, join } from "node:path";
 import { expect, vi } from "vitest";
-import { botInboxDir } from "../../../../src/core/agent-paths.ts";
 import { enqueueBotInbox } from "../../../../src/core/bots/bot-inbox.ts";
 import { OWED_INBOX_SWEEP_MS } from "../../../../src/core/bots/bot-session-owed-work.ts";
 import { ChannelJournal } from "../../../../src/core/channels/channel-journal.ts";
@@ -12,6 +11,7 @@ import { interfaceText } from "../../../../src/core/language/interface-text.ts";
 import { queueNamedBotSchedule } from "../../../../src/core/routines/named-bot-schedule.ts";
 import type { RoutineOccurrence } from "../../../../src/core/routines/routine-contract.ts";
 import { routineBotMessageOrigin } from "../../../../src/core/routines/routine-parent-input.ts";
+import { botInboxDir } from "../../../../src/core/storage/agent-paths.ts";
 import { calls } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { FakeBotApi, OWNER_ID, ownerLegUpdate, seedTelegramToken, withFakeBotApi } from "./journey-4-telegram.ts";

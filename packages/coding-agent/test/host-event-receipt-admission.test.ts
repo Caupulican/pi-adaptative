@@ -2,12 +2,12 @@ import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
 import { ciThreadKey, createCiAttemptTerminalEvent } from "../src/core/events/host-event-contract.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { retainWorkerReceiptAdmission } from "../src/core/orchestration/worker-receipt-origin.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 
 it("reads the locked projection during host event and mailbox admission without repeating guards on replay", () => {

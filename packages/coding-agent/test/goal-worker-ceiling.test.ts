@@ -2,7 +2,6 @@ import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import {
 	goalScopedShipment,
 	goalWorkerAdmission,
@@ -30,6 +29,7 @@ import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { assertWorkerReceiptAdmission } from "../src/core/orchestration/worker-receipt-origin.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 const goalId = "delegation-ceiling";
 const at = "2026-01-01T00:00:00.000Z";

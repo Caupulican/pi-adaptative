@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { type OrchestrationHome, workerActionJournalFile } from "../agent-paths.ts";
 import { usesWindowsPath } from "../autonomy/path-scope.ts";
 import {
 	withSessionBundleAdmission,
 	withSessionBundleFileInspection,
 } from "../orchestration/session-bundle-lifecycle.ts";
+import { type OrchestrationHome, workerActionJournalFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";

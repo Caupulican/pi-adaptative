@@ -5,11 +5,11 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
 import { listModels } from "../src/cli/list-models.ts";
-import { configFile } from "../src/core/agent-paths.ts";
 import { type AgentSessionServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { findInitialModel, resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { configFile } from "../src/core/storage/agent-paths.ts";
 import { canUseFastListModelsPath, prepareFastListModelsRegistry } from "../src/main.ts";
 import { createModelSearch } from "../src/presentation/model-catalog.ts";
 

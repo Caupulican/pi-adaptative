@@ -6,7 +6,6 @@
 
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import type { SpawnedUsageReceiptDisposition } from "../cost/spawned-usage-receipt.ts";
-import type { BotSessionCompilation } from "../delegation/bot-session-compile.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import type { MachineReader } from "../fleet/capacity/machine-room.ts";
 import type { ModelRegistry } from "../model-registry.ts";
@@ -20,6 +19,7 @@ import type { BotInboxFrom } from "./bot-inbox-send.ts";
 import type { LinkedSessionNotices } from "./bot-link-notices.ts";
 import type { BotModelRefusal } from "./bot-model-refusal.ts";
 import type { SavedUsageResumeRules } from "./bot-owed-ledgers.ts";
+import type { BotSessionCompilation } from "./bot-session-compile.ts";
 import type { BotSpendCeiling } from "./bot-session-turns.ts";
 import type { BotChargeReport } from "./bot-spend-ledger.ts";
 import type { UnrecordedBotStops } from "./bot-stop.ts";

@@ -28,8 +28,6 @@ export type LearningRollbackKind =
 	| "memory_remove"
 	| "memory_restore"
 	| "memory_add"
-	| "okf_remove"
-	| "okf_organize"
 	| "archive_skill"
 	| "skill_restore"
 	| "script_or_automation_remove"
@@ -47,8 +45,6 @@ export interface LearningRollbackPlan {
 	expectedDigest?: string;
 	/** Extension inverse only: the previous definition was loaded. */
 	restoreLoaded?: boolean;
-	/** Organization rollback only: false when the OKF record predated this hot-memory move. */
-	removeOkf?: boolean;
 	instructions: string;
 }
 
@@ -82,10 +78,6 @@ function describeWrite(write: ReflectionWrite): string {
 	switch (write.kind) {
 		case "memory_add":
 			return `Add ${write.section} memory: ${write.text}`;
-		case "okf_add":
-			return `Add OKF ${write.type}: ${write.title}`;
-		case "okf_organize":
-			return `Organize MEMORY fact into OKF ${write.type}: ${write.title}`;
 		case "memory_replace":
 			return `Replace memory "${write.target}" with "${write.text}"`;
 		case "memory_remove":
@@ -112,8 +104,6 @@ export function contradictionsForReflectionWrite(write: ReflectionWrite): number
 		case "memory_remove":
 			return 1;
 		case "memory_add":
-		case "okf_add":
-		case "okf_organize":
 		case "promote_skill":
 			return 0;
 	}
@@ -128,20 +118,6 @@ export function rollbackPlanForReflectionWrite(
 				kind: "memory_remove",
 				target: write.text,
 				instructions: `Remove the added ${write.section} memory text.`,
-			};
-		case "okf_add":
-			return {
-				kind: "okf_remove",
-				target: `${write.type}\0${write.title}`,
-				instructions: "Remove the added structured OKF memory record.",
-			};
-		case "okf_organize":
-			return {
-				kind: "okf_organize",
-				target: `${write.type}\0${write.title}`,
-				previous: write.sourceText,
-				removeOkf: true,
-				instructions: "Restore the exact hot-memory source first, then remove only the audited OKF record.",
 			};
 		case "memory_replace":
 			return {
@@ -168,8 +144,6 @@ const ROLLBACK_KINDS: readonly string[] = [
 	"memory_remove",
 	"memory_restore",
 	"memory_add",
-	"okf_remove",
-	"okf_organize",
 	"archive_skill",
 	"skill_restore",
 	"script_or_automation_remove",
@@ -198,7 +172,6 @@ function isLearningRollbackPlan(value: unknown): value is LearningRollbackPlan {
 		(value.kind !== "extension_unload_restore" || typeof value.restoreLoaded !== "boolean")
 	)
 		return false;
-	if (value.removeOkf !== undefined && typeof value.removeOkf !== "boolean") return false;
 	return typeof value.instructions === "string";
 }
 

@@ -12,8 +12,8 @@ import { CONFIG_DIR_NAME, getAgentDir, isBunBinary } from "../../config.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { scheduleTransformCacheRetention } from "../agent-disk-retention.ts";
-import { cacheFile } from "../agent-paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
+import { cacheFile } from "../storage/agent-paths.ts";
 import { extensionToolNameError } from "../turn-origin.ts";
 import { resolveExtensionIndexEntry } from "./entry-resolution.ts";
 import {

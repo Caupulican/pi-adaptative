@@ -6,7 +6,6 @@
  */
 
 import { readdirSync } from "node:fs";
-import { channelsDir } from "../agent-paths.ts";
 import { isProcessAlive } from "../process-liveness.ts";
 import { awayChannelTurnKey, awayMeteredReservations } from "../routines/away-metered-runs.ts";
 import {
@@ -15,6 +14,7 @@ import {
 	type RoutineAwayChargesRead,
 } from "../routines/routine-away-spend.ts";
 import type { SettingsManager } from "../settings-manager.ts";
+import { channelsDir } from "../storage/agent-paths.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 import {
 	awayBoundResetUntil,

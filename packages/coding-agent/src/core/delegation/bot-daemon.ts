@@ -37,12 +37,10 @@ import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { ownProcessOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
-import { configFile } from "../agent-paths.ts";
 import { AuthStorage } from "../auth-storage.ts";
 import { type BotDaemonHost, startBotDaemonHost } from "../bots/bot-daemon-host.ts";
 import { BotRootHostReader } from "../bots/bot-root-hosts.ts";
 import { AwayChannelHosts, type AwayChannelProviderFactory } from "../channels/away-channel-host.ts";
-
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { applyInterfaceLanguage, bindInterfaceLanguage } from "../language/language-binding.ts";
@@ -52,6 +50,7 @@ import type { AwayEventSourceFactory } from "../routines/away-event-feed.ts";
 import { AwayRoutineSupervisor } from "../routines/away-routine-host.ts";
 import { readAwayCharges } from "../routines/away-spend-charges.ts";
 import { SettingsManager } from "../settings-manager.ts";
+import { configFile } from "../storage/agent-paths.ts";
 import { repeatEvery, SYSTEM_TIMER_SOURCE, type TimerSource } from "../util/timer-port.ts";
 import {
 	type BotDaemonLeaseClaim,

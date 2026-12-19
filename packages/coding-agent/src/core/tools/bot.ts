@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { BOT_TOOL_NAME, type BotToolPort, botCreationRequestFrom } from "../delegation/bot-creation.ts";
-import { BotUnreachableError } from "../delegation/bot-unreachable.ts";
+import { BOT_TOOL_NAME, type BotToolPort, botCreationRequestFrom } from "../bots/bot-creation.ts";
+import { BotUnreachableError } from "../bots/bot-unreachable.ts";
 import { leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { operationJsonResult } from "./operation-result.ts";

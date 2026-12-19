@@ -1546,7 +1546,7 @@ floor while checking worker transcript files so `worker-N` ids never collide aft
 durability checks match the session's storage mode (`isEntryDurableForSession`), so ephemeral
 `--no-session` (`SessionManager.inMemory(roots)`) runs deliver parent inputs and record harness notices
 without requiring an on-disk session file.
-Enforced by: packages/coding-agent/src/core/delegation/bot-lifecycle-controller.ts (serializes child bot starts); packages/coding-agent/src/core/delegation/leader-controller.ts (serializes per-leader dispatches); packages/coding-agent/src/core/delegation/worker-fleet-limits.ts (excludes retired bindings from live caps); packages/coding-agent/src/core/orchestration/notification-eviction.ts (evicts oldest unbound delivered notifications); packages/coding-agent/src/core/orchestration/retention-eligibility.ts (v: 2 retired-agent and notification pruning); packages/coding-agent/src/kernel/session/session-manager.ts (isEntryDurableForSession admits in-memory parent input); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-8-orchestration-retention.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-in-memory.ts
+Enforced by: packages/coding-agent/src/core/delegation/bot-lifecycle-controller.ts (serializes child bot starts); packages/coding-agent/src/core/delegation/leader-controller.ts (serializes per-leader dispatches); packages/coding-agent/src/core/orchestration/worker-fleet-limits.ts (excludes retired bindings from live caps); packages/coding-agent/src/core/orchestration/notification-eviction.ts (evicts oldest unbound delivered notifications); packages/coding-agent/src/core/orchestration/retention-eligibility.ts (v: 2 retired-agent and notification pruning); packages/coding-agent/src/kernel/session/session-manager.ts (isEntryDurableForSession admits in-memory parent input); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-8-orchestration-retention.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-in-memory.ts
 
 **Linked machines pair once, run fenced read-only jobs silently on the joiner, and place plan steps
 only across open gates.** Pairing over `sealed/1` consumes a one-time join token and refuses replays
@@ -1905,7 +1905,8 @@ sessions.
 Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only: isWorkerProcessToolAllowed denies the memory tool; files and budgets are prose only)
 
 **A managed memory file can always be recovered, and only the operator adopts an external edit.** The managed state stores the committed content with its digest; an empty file against a non-empty managed revision is restored on start and before a write (nothing of anyone's is in an empty file); any other drift refuses the model's write and names `/memory accept` and `/memory restore`, which only the operator can run.
-Enforced by: packages/coding-agent/src/core/memory/providers/file-store.ts (refuses memory writes on drift until /memory accept or /memory restore)
+Legacy B1 `file-store.ts` and `durable-learning-state.ts` have been retired in favor of ICM continuous chat (`icm.ts`), and `memory-retrieval-turn.test.ts` now exercises an in-memory `ContextMemoryProvider` fixture.
+Enforced by: packages/coding-agent/src/core/memory/providers/icm.ts; packages/coding-agent/test/memory-retrieval-turn.test.ts
 
 **Memory projections share the final prompt allowance.** Static memory receives only the capacity
 left after the core contract, tool surface, paths, and caller instructions. The core contract fits
@@ -2031,7 +2032,7 @@ only in its open conversation. Only a current worker in the same conversation an
 can supply a bot's live state. A branch change invalidates both worker ownership and the roster.
 The terminal may combine partial updates for a frame. Completion flushes the last update, and
 shutdown discards pending paints.
-Enforced by: packages/coding-agent/src/core/bots/bot-roster.ts; packages/coding-agent/src/core/delegation/bot-runtime-bindings.ts; packages/coding-agent/test/bot-awaiting-parent.test.ts; packages/coding-agent/test/chat-draft-preservation.test.ts; packages/coding-agent/test/interactive-streaming-work.test.ts
+Enforced by: packages/coding-agent/src/core/bots/bot-roster.ts; packages/coding-agent/src/core/bots/bot-runtime-bindings.ts; packages/coding-agent/test/bot-awaiting-parent.test.ts; packages/coding-agent/test/chat-draft-preservation.test.ts; packages/coding-agent/test/interactive-streaming-work.test.ts
 
 **Settings follow the selected scope.** Changing the destination of an edit leaves every saved
 value intact. The next edit writes only the chosen field to that destination. Reopening the menu
@@ -2140,7 +2141,8 @@ the next capacity check reads that root. Without an injected reading the fleet u
 Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-7-bot-delegate.ts
 
 **Cancelling a search releases the caller.** The search still owns the physical read until the worker acknowledges it.
-Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-1-proactivity-memory.ts
+Legacy B3 `TranscriptRecallProvider` (`journey-1-proactivity-memory.ts`) has been retired while search read-flight cancellation remains enforced.
+Enforced by: packages/coding-agent/src/core/memory/memory-read-flight.ts
 
 **A queued worker owns its worktree before it starts.** Refusing a fresh request removes its unused worktree.
 Recovery keeps a persisted attempt on its original worktree.

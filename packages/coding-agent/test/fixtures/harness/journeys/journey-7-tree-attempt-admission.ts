@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { WorkerDelegationController } from "../../../../src/core/delegation/worker-delegation-controller.ts";
 import type { WorkerDelegationRequest } from "../../../../src/core/delegation/worker-delegation-request.ts";
 import {

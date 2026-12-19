@@ -1,4 +1,5 @@
-/** Own the single speculative compaction of an idle lane, including its wake and runtime reader. */
+/** Own the single speculative compaction of an idle lane, including its wake, epoch binding, and runtime reader. */
+import { type PrefixEpoch, samePrefixEpoch } from "../context-engine/contracts.ts";
 import type { RuntimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 
@@ -11,11 +12,18 @@ export type IdlePreparationView = Armed | Preparing | Prepared | Resumed;
 interface Preparation {
 	readonly abort: AbortController;
 	readonly settingsKey: string;
+	readonly epoch?: PrefixEpoch;
 	readonly done: Promise<boolean>;
 	isStillValid?: () => boolean;
 }
 
-type Pending = { kind: "timer" | "runtime"; settingsKey: string; view: Armed; stop: () => void };
+type Pending = {
+	kind: "timer" | "runtime";
+	settingsKey: string;
+	epoch?: PrefixEpoch;
+	view: Armed;
+	stop: () => void;
+};
 type Phase =
 	| Pending
 	| { kind: "preparing"; job: Preparation; view: Preparing }
@@ -42,6 +50,24 @@ export class IdlePreparation {
 		return this.phase && "settingsKey" in this.phase ? this.phase.settingsKey : this.job?.settingsKey;
 	}
 
+	get epoch(): PrefixEpoch | undefined {
+		return this.phase && "epoch" in this.phase ? this.phase.epoch : this.job?.epoch;
+	}
+
+	/** Whether any pending or running preparation matches `current` (unscoped preparations always match). */
+	isEpochMatch(current: PrefixEpoch | undefined): boolean {
+		const bound = this.epoch;
+		if (!bound) return true;
+		return current !== undefined && samePrefixEpoch(bound, current);
+	}
+
+	/** Discard or abort any pending/running preparation whose bound epoch no longer matches `current`. */
+	invalidateIfEpochMismatch(current: PrefixEpoch | undefined, resume?: Resumed): boolean {
+		if (!this.phase || this.isEpochMatch(current)) return false;
+		this.cancel(resume);
+		return true;
+	}
+
 	/** A new request cancels pending wakes but can still choose to use a running preparation. */
 	disarm(): void {
 		const phase = this.phase;
@@ -65,6 +91,7 @@ export class IdlePreparation {
 		runtime: Pick<RuntimeGenerationAdmission, "subscribeAvailability" | "tryAdmitWork">,
 		prepare: (signal: AbortSignal, setStillValid?: (check: () => boolean) => void) => Promise<boolean>,
 		isStillValid?: () => boolean,
+		epoch?: PrefixEpoch,
 	): void {
 		this.disarm();
 		if (this.job) return;
@@ -83,6 +110,7 @@ export class IdlePreparation {
 			const job: Preparation = {
 				abort,
 				settingsKey,
+				...(epoch ? { epoch } : {}),
 				isStillValid,
 				done: Promise.resolve().then(async () => {
 					let prepared = false;
@@ -108,7 +136,13 @@ export class IdlePreparation {
 			this.phase = { kind: "preparing", job, view: { state: "preparing", since: this.timers.now() } };
 		};
 		const timer = this.timers.setTimeout(wake, Math.max(0, view.prepareAt - this.timers.now()));
-		const pending: Pending = { kind: "timer", view, settingsKey, stop: () => this.timers.clearTimeout(timer) };
+		const pending: Pending = {
+			kind: "timer",
+			view,
+			settingsKey,
+			...(epoch ? { epoch } : {}),
+			stop: () => this.timers.clearTimeout(timer),
+		};
 		this.phase = pending;
 	}
 }

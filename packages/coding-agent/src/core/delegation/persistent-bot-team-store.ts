@@ -9,10 +9,17 @@ import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { checkSoulText } from "../agent-identity.ts";
-import { botTeamStoreFile } from "../agent-paths.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { assertFreshBot, findRosterCreation, type RosterCreationReceipt } from "../bots/bot-creation.ts";
 import { namedBotWindowRefusal, RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
+import { projectTeamReports } from "../bots/bot-group-reports.ts";
+import { captureGroupRoomContext, isCurrentTeamMember, teamIncarnation } from "../bots/bot-group-room.ts";
+import { type BotMemoryRuntime, botMemoryContext } from "../bots/bot-memory-context.ts";
+import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText } from "../bots/bot-memory-files.ts";
+import { assertBotId, isBotId } from "../bots/bot-runtime-bindings.ts";
 import { readBotScheduleStatus } from "../bots/bot-schedule-receipt.ts";
+import { type BotStoreRead, readBotTeamStore } from "../bots/bot-team-store-file.ts";
+import { assertBotReachable, requireLocalGroupBot } from "../bots/bot-unreachable.ts";
 import { defaultFallbackWorkhorseModelId } from "../models/latest-model-selector.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import {
@@ -61,14 +68,9 @@ import { ROUTINE_STORE_VERSIONS, routineStoreFormatVersion } from "../routines/r
 import type { RoutineStorePort } from "../routines/routine-store-port.ts";
 import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "../routines/routine-watch-edge.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
+import { botTeamStoreFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { assertFreshBot, findRosterCreation, type RosterCreationReceipt } from "./bot-creation.ts";
-import { projectTeamReports } from "./bot-group-reports.ts";
-import { captureGroupRoomContext, isCurrentTeamMember, teamIncarnation } from "./bot-group-room.ts";
-import { type BotMemoryRuntime, botMemoryContext } from "./bot-memory-context.ts";
-import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText } from "./bot-memory-files.ts";
-import { assertBotId, isBotId } from "./bot-runtime-bindings.ts";
 import {
 	acceptsBotNotice,
 	applyBotTurnOutcome,
@@ -110,8 +112,6 @@ import {
 	visibleTeamMessage,
 	withTeamMessageDelivery,
 } from "./bot-team-routine-helpers.ts";
-import { type BotStoreRead, readBotTeamStore } from "./bot-team-store-file.ts";
-import { assertBotReachable, requireLocalGroupBot } from "./bot-unreachable.ts";
 import {
 	admitNewTeam,
 	assertTeamCoordinatorUpdate,
@@ -124,7 +124,52 @@ import {
 
 export { normalizeBotOrTeamId, normalizedMemberIds } from "./persistent-bot-team-codecs.ts";
 
-import { BOT_OR_TEAM_ID_REGEX } from "./bot-runtime-id.ts";
+import { BOT_OR_TEAM_ID_REGEX } from "../bots/bot-runtime-id.ts";
+import {
+	assertRoutineMessageDispatch,
+	claimDueRoutineOccurrences,
+	clearRoutineAwayRefusals,
+	decideAwayEventRoutines,
+	recordRoutineAwayRefusals,
+	releaseLapsedAwayClaims,
+} from "../routines/routine-claim-admission.ts";
+import {
+	admitRoutineIntake,
+	consumeRoutineIntake,
+	recordRoutineIntake,
+	recordRoutineToolAnswers,
+} from "../routines/routine-intake-state.ts";
+import {
+	assertRoutineStatePersistable,
+	clearRoutineState,
+	type RoutineStoreState,
+	recordRetiredRoutine,
+	restoreRoutineState,
+	snapshotRoutineState,
+} from "../routines/routine-occurrence-journal.ts";
+import {
+	cancelUndispatchedRoutineOccurrences,
+	pendingRoutineResult,
+	recordRoutineResult,
+	withResult,
+} from "../routines/routine-result-writes.ts";
+import { assertRoutineRevision } from "../routines/routine-revision.ts";
+import {
+	awaySettlement,
+	desktopQueueAt,
+	listedRoutineOccurrences,
+	namedBotClockWork,
+	releasedRoutineClaim,
+} from "../routines/routine-run-state.ts";
+import {
+	assertRoutineSaveWindow,
+	type RoutineSaveRevertInput,
+	revertRoutineSave,
+	routineViewAfterSave,
+	savedRoutineSchedule,
+} from "../routines/routine-save-writes.ts";
+import { commitTaskStop, readStopWitnesses, type TaskStopRequest } from "../routines/routine-stop-witness.ts";
+import { claimManualRoutineOccurrence, observeWatch, retireEndedRoutines } from "../routines/routine-trigger-writes.ts";
 import {
 	normalizeBotOrTeamId,
 	normalizedMemberIds,
@@ -140,54 +185,9 @@ import {
 	parseModelRef,
 	workerLaneByAgentId,
 } from "./persistent-bot-view-state.ts";
-import {
-	assertRoutineMessageDispatch,
-	claimDueRoutineOccurrences,
-	clearRoutineAwayRefusals,
-	decideAwayEventRoutines,
-	recordRoutineAwayRefusals,
-	releaseLapsedAwayClaims,
-} from "./routine-claim-admission.ts";
-import {
-	admitRoutineIntake,
-	consumeRoutineIntake,
-	recordRoutineIntake,
-	recordRoutineToolAnswers,
-} from "./routine-intake-state.ts";
-import {
-	assertRoutineStatePersistable,
-	clearRoutineState,
-	type RoutineStoreState,
-	recordRetiredRoutine,
-	restoreRoutineState,
-	snapshotRoutineState,
-} from "./routine-occurrence-journal.ts";
-import {
-	cancelUndispatchedRoutineOccurrences,
-	pendingRoutineResult,
-	recordRoutineResult,
-	withResult,
-} from "./routine-result-writes.ts";
-import { assertRoutineRevision } from "./routine-revision.ts";
-import {
-	awaySettlement,
-	desktopQueueAt,
-	listedRoutineOccurrences,
-	namedBotClockWork,
-	releasedRoutineClaim,
-} from "./routine-run-state.ts";
-import {
-	assertRoutineSaveWindow,
-	type RoutineSaveRevertInput,
-	revertRoutineSave,
-	routineViewAfterSave,
-	savedRoutineSchedule,
-} from "./routine-save-writes.ts";
-import { commitTaskStop, readStopWitnesses, type TaskStopRequest } from "./routine-stop-witness.ts";
-import { claimManualRoutineOccurrence, observeWatch, retireEndedRoutines } from "./routine-trigger-writes.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
 
-export { type ActiveChatTarget, parseDirectChatAddress, sameActiveChatTarget } from "./bot-chat-target.ts";
+export { type ActiveChatTarget, parseDirectChatAddress, sameActiveChatTarget } from "../bots/bot-chat-target.ts";
 export {
 	formatDurationIntervalMs,
 	type PersistentBotDaemonStatus,
@@ -265,7 +265,7 @@ export interface UpsertPersistentBotInput {
 	readonly lastReadAt?: number;
 }
 
-export type { BotOperatorMessageDispatchResult } from "./bot-operator-message-options.ts";
+export type { BotOperatorMessageDispatchResult } from "../bots/bot-operator-message-options.ts";
 export type {
 	PersistentTeamMemberDelivery,
 	PersistentTeamMessage,

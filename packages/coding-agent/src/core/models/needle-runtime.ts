@@ -4,7 +4,7 @@ import { platform as osPlatform } from "node:os";
 import { join } from "node:path";
 import { Transform } from "node:stream";
 import { sha256File } from "../../kernel/storage/bounded-file.ts";
-import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../agent-paths.ts";
+import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../storage/agent-paths.ts";
 import {
 	createRuntimeCommandRunner,
 	fetchRuntimeDownload,

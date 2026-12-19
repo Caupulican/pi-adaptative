@@ -33,6 +33,9 @@ import {
 	WORKER_TOOL_ADAPTER_NAMES,
 	type WorkerToolAdapterSources,
 } from "../autonomy/worker-tool-adapter-registry.ts";
+import type { PreparePlanBot } from "../bots/bot-plan-target.ts";
+import { isIsolatedGroupBotRuntimeId } from "../bots/bot-runtime-id.ts";
+import { type BotSessionCompilation, compileBotSessionContract } from "../bots/bot-session-compile.ts";
 import { sameTaskBrief } from "../comms/comms-records.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
@@ -106,6 +109,12 @@ import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
 import { verifierWorkerExecutionContract, workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
 import {
+	evaluateNewWorkerAdmission,
+	evaluateReusableWorkerTaskAdmission,
+	pendingVerifierSlots,
+	resolveWorkerFleetLimits,
+} from "../orchestration/worker-fleet-limits.ts";
+import {
 	isPinBypass,
 	pinnedModelSkipReason,
 	resolveWorkerModelPin,
@@ -141,9 +150,6 @@ import { AsyncRetainedReleases, type ReleaseAttemptResult, RetainedReleases } fr
 import { BotGroupWorkerIsolation } from "./bot-group-worker-isolation.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageDirectory } from "./bot-message-contract.ts";
 import { createBotMessageBroker } from "./bot-message-directory.ts";
-import type { PreparePlanBot } from "./bot-plan-target.ts";
-import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
-import { type BotSessionCompilation, compileBotSessionContract } from "./bot-session-compile.ts";
 import { importRecordedParentWrites } from "./foreground-parent-writes.ts";
 import { unmetGoalDependencyReason } from "./goal-dependency-gate.ts";
 import { goalScopedShipment, goalWorkerAdmission, type WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
@@ -247,12 +253,6 @@ import {
 	WorkerFitRoute,
 	type WorkerFitRoutePort,
 } from "./worker-fit-route.ts";
-import {
-	evaluateNewWorkerAdmission,
-	evaluateReusableWorkerTaskAdmission,
-	pendingVerifierSlots,
-	resolveWorkerFleetLimits,
-} from "./worker-fleet-limits.ts";
 import { buildWorkerHostExecutionPlan, workerToolAdapterNames } from "./worker-host-execution-plan.ts";
 import { assertInitialPeerRecipient, retainInitialPeerFence } from "./worker-initial-peer.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";

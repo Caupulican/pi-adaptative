@@ -7,7 +7,6 @@ import { packSearchOutput } from "../src/core/context/tool-output-packer.ts";
 import { appendWorkerClaimSnapshot, getWorkerClaimSnapshots } from "../src/core/delegation/session-worker-claim.ts";
 import { normalizeWorkerClaimForHost, reviewManagedLaneChangedFiles } from "../src/core/delegation/worker-claim.ts";
 import { aggregateOutcomes } from "../src/core/delegation/worker-outcome.ts";
-import { storedOutcomeFromValue, taskEscalationRecordFromValue } from "../src/core/delegation/worker-outcome-codec.ts";
 import type { Outcome } from "../src/core/delegation/worker-outcome-contract.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { bindExtensionContextProjection } from "../src/core/extensions/extension-context-projection.ts";
@@ -20,6 +19,10 @@ import { isExtensionGenerationInactive } from "../src/core/extensions/lifecycle.
 import type { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { publishHumanInputActivity, subscribeHumanInputActivity } from "../src/core/human-input-activity.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../src/core/orchestration/contracts.ts";
+import {
+	storedOutcomeFromValue,
+	taskEscalationRecordFromValue,
+} from "../src/core/orchestration/worker-outcome-codec.ts";
 import { decideCodeJoin, joinReadsAsReport, mergeResult, workerJoinResult } from "../src/core/plan/joins.ts";
 import {
 	PLAN_RECORD_VERSION,

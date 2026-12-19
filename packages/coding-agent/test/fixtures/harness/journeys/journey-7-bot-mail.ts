@@ -1,8 +1,8 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { BOT_TOOL_NAME } from "../../../../src/core/delegation/bot-creation.ts";
-import { BOT_MAIL_TOOL_NAME } from "../../../../src/core/tools/bot-mail-tool-name.ts";
+import { BOT_TOOL_NAME } from "../../../../src/core/bots/bot-creation.ts";
+import { BOT_MAIL_TOOL_NAME } from "../../../../src/kernel/tool-contracts/bot-mail-tool-name.ts";
 import type { TurnOriginRecord } from "../../../../src/kernel/turn-origin-stamp.ts";
 import { createBarrier, phasedReply, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

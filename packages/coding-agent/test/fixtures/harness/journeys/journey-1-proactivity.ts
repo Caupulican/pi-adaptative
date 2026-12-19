@@ -15,7 +15,6 @@ import { calls, createBarrier, type ScriptStep, text } from "../scripted-provide
 import { type HarnessWorld, type ScriptedJudgment, withDeadline } from "../session-fixture.ts";
 import { runJourney1ProactivityDurability } from "./journey-1-proactivity-durability.ts";
 import { runJourney1ProactivityInvestigation } from "./journey-1-proactivity-investigation.ts";
-import { runJourney1ProactivityMemory } from "./journey-1-proactivity-memory.ts";
 import { rejectionOf } from "./shared.ts";
 
 const NOTE_TEXT = "The changelog entry you asked for is still not written.";
@@ -579,7 +578,7 @@ export async function runJourney1ProactivityPhase(world: HarnessWorld): Promise<
 	expect(await world.disposeSessionInBody(off.session), "the off session closes cleanly").toBeUndefined();
 	trace.mark("root", "proactivity.done");
 	await runJourney1ProactivityInvestigation(world);
-	await runJourney1ProactivityMemory(world);
+	// B3 TranscriptRecallProvider retired; journey-1-proactivity-memory removed with it.
 	await runJourney1ProactivityDurability(world);
 }
 

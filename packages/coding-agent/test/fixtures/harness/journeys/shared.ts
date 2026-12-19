@@ -6,13 +6,6 @@ import { writeHeapSnapshot } from "node:v8";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import type { CheckOptions, LockOptions, UnlockOptions } from "proper-lockfile";
 import { expect, vi } from "vitest";
-import {
-	orchestrationSessionDir,
-	ownerOrchestrationHome,
-	stateFile,
-	workerContextForkFile,
-	workerProjectSpecializationFile,
-} from "../../../../src/core/agent-paths.ts";
 import type { AgentSession, AgentSessionEvent } from "../../../../src/core/agent-session.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
@@ -25,6 +18,13 @@ import { SERIAL_CALL_HINT_PREFIX } from "../../../../src/core/serial-call-hint.t
 import { sessionCapabilities } from "../../../../src/core/session-standing.ts";
 import { getDirectoryResourceProfileInfo } from "../../../../src/core/settings/settings-rules.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
+import {
+	orchestrationSessionDir,
+	ownerOrchestrationHome,
+	stateFile,
+	workerContextForkFile,
+	workerProjectSpecializationFile,
+} from "../../../../src/core/storage/agent-paths.ts";
 import type { ExecutionState } from "../../../../src/core/system-one/types.ts";
 import { OPTIONAL_TOOL_INTENT_CUSTOM_TYPE } from "../../../../src/core/tool-applicability-gate.ts";
 import { localFileMutationIntentOperations } from "../../../../src/core/tools/file-mutation-intent.ts";

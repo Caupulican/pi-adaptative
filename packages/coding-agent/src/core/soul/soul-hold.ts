@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs";
-import { soulHeldFile } from "../agent-paths.ts";
+import { soulHeldFile } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";

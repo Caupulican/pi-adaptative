@@ -10,7 +10,7 @@ import { readFileSync } from "fs";
 import { getAgentDir } from "../config.ts";
 import { isWslEnvironment } from "../utils/platform.ts";
 import { stripBom } from "../utils/text.ts";
-import { configFile } from "./agent-paths.ts";
+import { configFile } from "./storage/agent-paths.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 export interface AppKeybindings {

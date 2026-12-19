@@ -92,6 +92,7 @@ import type { CompactionCacheFacts } from "./context/cache-knowledge.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import { latestAssistantMessage } from "./context/message-text.ts";
 import { estimateRequestEnvelopeTokens } from "./context/prompt-headroom.ts";
+import { type PrefixEpoch, samePrefixEpoch } from "./context-engine/contracts.ts";
 import { packSupersededHostRecords } from "./context-gc.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "./extensions/index.ts";
@@ -293,6 +294,8 @@ export interface CompactionControllerDeps {
 		savingUsd?: number;
 		detail?: Readonly<Record<string, number | string>>;
 	}): void;
+	/** Current prefix epoch for binding idle preparations; defaults to lane + compaction counter. */
+	getPrefixEpoch?(model: Model<Api>): PrefixEpoch;
 	/** Records an applied compaction's measured effect on the session model's lane. */
 	recordCompactionOutcome?(outcome: {
 		model: Model<Api>;
@@ -309,6 +312,7 @@ interface PreparedCompactionRecord {
 	readonly result: CompactionResult;
 	readonly lane: { readonly provider: string; readonly id: string; readonly api: string };
 	readonly settingsKey: string;
+	readonly prefixEpoch?: PrefixEpoch;
 	readonly preparedAt: number;
 }
 
@@ -373,6 +377,7 @@ export class CompactionController {
 	/** The last early-compaction verdict (`proceed` or its deferral reason), so a deferral is reported once. */
 	private lastEarlyVerdictKey: string | undefined;
 	private readonly idle = new IdlePreparation();
+	private idleEpoch = 0;
 	private readonly messageTokens = new MessageTokenTotals();
 	private compactableHistory: { key: string; value: boolean } | undefined;
 	/** The running ICM turn's entries from its start to the leaf, remembered with the leaf they were walked to. */
@@ -1862,13 +1867,14 @@ export class CompactionController {
 			detail: { prefixTokens, prepareAtMs: plan.prepareAtMs, holder },
 		});
 		const settingsKey = this.idlePreparationKey(settings);
+		const prefixEpoch = this.currentPrefixEpoch(model);
 		this.idle.arm(
 			{ state: "armed", prepareAt: now + plan.prepareAtMs, valueUsd: plan.valueUsd },
 			settingsKey,
 			this.deps.runtimeAdmission,
 			async (signal, setStillValid) => {
 				try {
-					return await this.runIdlePreparation(signal, model, settingsKey, setStillValid);
+					return await this.runIdlePreparation(signal, model, settingsKey, prefixEpoch, setStillValid);
 				} catch (error) {
 					if (!signal.aborted)
 						this.deps.emit({
@@ -1878,6 +1884,8 @@ export class CompactionController {
 					return false;
 				}
 			},
+			undefined,
+			prefixEpoch,
 		);
 	}
 
@@ -1924,7 +1932,7 @@ export class CompactionController {
 			},
 			bound: {
 				kind: "watchdog",
-				overdueMs: 60_000,
+				overdueMs: 5_000,
 				holder: () => "cancelled idle compaction auth/provider cleanup",
 			},
 			clock: this.deps.retryTimers,
@@ -1938,6 +1946,7 @@ export class CompactionController {
 		signal: AbortSignal,
 		plannedModel: Model<Api>,
 		settingsKey: string,
+		prefixEpoch: PrefixEpoch,
 		setStillValid?: (check: () => boolean) => void,
 	): Promise<boolean> {
 		if (signal.aborted || this.closed || (this.isRunning() && this.active?.operation.signal !== signal)) return false;
@@ -1946,6 +1955,7 @@ export class CompactionController {
 		if (
 			!model ||
 			!sameCacheLane(model, plannedModel) ||
+			!samePrefixEpoch(prefixEpoch, this.currentPrefixEpoch(model)) ||
 			!settings.enabled ||
 			this.idlePreparationKey(settings) !== settingsKey ||
 			this.deps.getExtensionRunner().hasHandlers("session_before_compact") ||
@@ -1960,7 +1970,8 @@ export class CompactionController {
 		const readLeafId = this.deps.sessionManager.getLeafEntry()?.id;
 		const preparation = this.prepareCompactionWithPackedHostRecords(this.getRawCompactionBranch(), settings);
 		if (!preparation || readLeafId === undefined) return false;
-		setStillValid?.(() => this.leadsFrom(readLeafId));
+		const valid = () => this.leadsFrom(readLeafId) && samePrefixEpoch(prefixEpoch, this.currentPrefixEpoch(model));
+		setStillValid?.(valid);
 		const summarizer = this.deps.resolveModel(model);
 		let auth = await this.deps.resolveModelAndAuth(summarizer, model);
 		if (auth.failure && auth.modelTier === "cheap" && this.deps.isRawStream() && !signal.aborted && !this.closed)
@@ -1993,7 +2004,7 @@ export class CompactionController {
 			if (!this.leadsFrom(readLeafId)) return false;
 			result = await runIdleCompact(2);
 		}
-		if (signal.aborted || this.closed || !this.leadsFrom(readLeafId)) return false;
+		if (signal.aborted || this.closed || !valid()) return false;
 		assertCurrent();
 		const coveredThroughEntryId = result.coveredThroughEntryId ?? preparation.coveredThroughEntryId ?? readLeafId;
 		const record: PreparedCompactionRecord = {
@@ -2006,6 +2017,7 @@ export class CompactionController {
 			},
 			lane: { provider: model.provider, id: model.id, api: model.api },
 			settingsKey,
+			prefixEpoch,
 			preparedAt: Date.now(),
 		};
 		this.deps.sessionManager.appendCustomEntry(COMPACTION_PREPARED_CUSTOM_TYPE, record);
@@ -2050,6 +2062,7 @@ export class CompactionController {
 					record.settingsKey !== settingsKey ||
 					!record.result ||
 					record.result.scopeStartEntryId !== scopeStartEntryId ||
+					(record.prefixEpoch && !samePrefixEpoch(record.prefixEpoch, this.currentPrefixEpoch(model))) ||
 					lane.provider !== model.provider ||
 					lane.id !== model.id ||
 					lane.api !== model.api
@@ -2073,18 +2086,16 @@ export class CompactionController {
 		nonCompactableTokens?: number,
 	): Promise<boolean> {
 		if (this.closed || this.isRunning()) return false;
-		const candidate = this.idle.job;
-		const inFlight =
-			candidate && !candidate.abort.signal.aborted && candidate.settingsKey === settingsKey ? candidate : undefined;
-		if (candidate && !inFlight) this.idle.cancel();
+		const now = Date.now();
+		this.idle.invalidateIfEpochMismatch(this.currentPrefixEpoch(model));
+		if (this.idle.job) this.idle.cancel({ state: "resumed", fresh: false, at: now });
 		const sessionId = this.deps.sessionManager.getSessionId();
 		const recorded = this.findPreparedCompaction(model, settingsKey);
-		if (!recorded && !inFlight) {
+		if (!recorded) {
 			if (this.idle.view?.state === "prepared") this.idle.cancel();
 			return false;
 		}
 		const settings = this.deps.getAdaptedSettings(model);
-		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);
 		const compactableTokens = facts?.outcome && this.idleCompactableTokens(settings);
 		const pricing =
@@ -2097,76 +2108,58 @@ export class CompactionController {
 		}
 		const verdict = priceCompaction({ ...pricing, summaryPrepared: true });
 		this.deps.recordCacheDecision?.(
-			compactionVerdictDecision("prepared_resume", verdict, now, {
-				prefixTokens: requestTokens,
-				inFlight: recorded ? 0 : 1,
-			}),
+			compactionVerdictDecision("prepared_resume", verdict, now, { prefixTokens: requestTokens, inFlight: 0 }),
 		);
 		if (!verdict.proceed) {
 			this.idle.cancel({ state: "resumed", fresh: false, at: now });
 			return false;
 		}
-		if (!recorded && inFlight?.isStillValid && !inFlight.isStillValid()) {
-			this.idle.cancel();
-			return false;
-		}
 		if (this.closed || this.isRunning()) return false;
-		const decision = await this.trackAutomaticCompaction(
-			"prepared",
-			"threshold",
-			async (operation) => {
-				const available = recorded || (await inFlight?.done);
-				if (!recorded && inFlight && !available)
-					harnessLog.debug("compaction", "in-flight idle preparation resolved unavailable");
-				const prepared =
-					available && !operation.signal.aborted && !this.closed
-						? this.findPreparedCompaction(model, settingsKey)
-						: undefined;
-				if (!prepared || (recorded && recorded.entryId !== prepared.entryId)) {
-					operation.finish("cancelled");
-					return operation.decision();
-				}
-				// Keep the durable prepared entry immutable. Older records were appended as a child of
-				// the leaf the summary read, so restore that implicit coverage only on the applied copy.
-				const result = { ...prepared.record.result };
-				if (result.summarizedGapEntryIds) result.summarizedGapEntryIds = [...result.summarizedGapEntryIds];
-				if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && prepared.parentId)
-					result.coveredThroughEntryId = prepared.parentId;
-				try {
-					this.deps.emit({ type: "compaction_start", reason: "threshold" });
-					operation.prepare();
-					if (
-						this.deps.sessionManager.getSessionId() !== sessionId ||
-						this.idlePreparationKey(this.deps.getAdaptedSettings(model)) !== settingsKey ||
-						this.findPreparedCompaction(model, settingsKey)?.entryId !== prepared.entryId
-					)
-						throw new Error("Compaction cancelled");
-					operation.generate(result);
-					const entryId = await this.applyResult(operation, result, false);
-					this.pendingRequestFrontier = this.pendingFrontier(entryId, model, settings);
-					operation.finish("success");
-				} catch (error) {
-					this.failAutomaticCompaction(operation, error, false, false);
-					return operation.decision();
-				}
-				this.idle.cancel({
-					state: "resumed",
-					fresh: true,
-					...(verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {}),
-					at: now,
-				});
-				this.deps.emit({
-					type: "compaction_end",
-					reason: "threshold",
-					result: operation.checkpoint?.result,
-					aborted: false,
-					willRetry: false,
-				});
+		const decision = await this.trackAutomaticCompaction("prepared", "threshold", async (operation) => {
+			const prepared =
+				this.closed || operation.signal.aborted ? undefined : this.findPreparedCompaction(model, settingsKey);
+			if (!prepared || recorded.entryId !== prepared.entryId) {
+				operation.finish("cancelled");
 				return operation.decision();
-			},
-			inFlight?.abort,
-		);
+			}
+			const result = { ...prepared.record.result };
+			if (result.summarizedGapEntryIds) result.summarizedGapEntryIds = [...result.summarizedGapEntryIds];
+			if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && prepared.parentId)
+				result.coveredThroughEntryId = prepared.parentId;
+			try {
+				this.deps.emit({ type: "compaction_start", reason: "threshold" });
+				operation.prepare();
+				if (
+					this.deps.sessionManager.getSessionId() !== sessionId ||
+					this.idlePreparationKey(this.deps.getAdaptedSettings(model)) !== settingsKey ||
+					this.findPreparedCompaction(model, settingsKey)?.entryId !== prepared.entryId
+				)
+					throw new Error("Compaction cancelled");
+				operation.generate(result);
+				const entryId = await this.applyResult(operation, result, false);
+				this.pendingRequestFrontier = this.pendingFrontier(entryId, model, settings);
+				operation.finish("success");
+			} catch (error) {
+				this.failAutomaticCompaction(operation, error, false, false);
+				return operation.decision();
+			}
+			const saved = verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {};
+			this.idle.cancel({ state: "resumed", fresh: true, ...saved, at: now });
+			this.deps.emit({
+				type: "compaction_end",
+				reason: "threshold",
+				result: operation.checkpoint?.result,
+				aborted: false,
+				willRetry: false,
+			});
+			return operation.decision();
+		});
 		return decision.checkpointId !== undefined;
+	}
+
+	private currentPrefixEpoch(model: Model<Api>): PrefixEpoch {
+		const ext = this.deps.getPrefixEpoch?.(model);
+		return ext ?? { epoch: this.idleEpoch, laneFingerprint: cacheLaneKey(model.api, model.provider, model.id) };
 	}
 
 	private idlePreparationKey(settings: CompactionSettings): string {
@@ -2347,6 +2340,7 @@ export class CompactionController {
 			applied.usageReceiptOwned,
 			operation.beginApply(applied, receipt),
 		);
+		this.idleEpoch++;
 		if (this.closed) return compactionEntryId;
 		// Telemetry only: the messages compaction could shrink, before and after. A turn whose start no longer resolves
 		// measures as empty here; the chat projection refuses that turn's next request with the precise reason.

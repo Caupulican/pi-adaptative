@@ -1,6 +1,6 @@
 /** Group worker trees derive their room from the root's durable binding and never receive owner memory tools. */
 
-import { BOT_MAIL_TOOL_NAME } from "../tools/bot-mail-tool-name.ts";
+import { BOT_MAIL_TOOL_NAME } from "../../kernel/tool-contracts/bot-mail-tool-name.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { type WorkerExecutionPlan, withoutOwnerMemory } from "./worker-execution-policy.ts";
 

@@ -1,8 +1,8 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { botSessionsDir } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { interfaceText } from "../../../../src/core/language/interface-text.ts";
+import { botSessionsDir } from "../../../../src/core/storage/agent-paths.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import {

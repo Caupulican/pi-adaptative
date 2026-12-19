@@ -15,8 +15,6 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
-import type { BotToolPort } from "../delegation/bot-creation.ts";
-import type { BotOperatorMessageOptions } from "../delegation/bot-operator-message-options.ts";
 import { botReplyMessageKey, mailIdOfReply, replyTurnOver } from "../delegation/goal-mail.ts";
 import type { LeaderController } from "../delegation/leader-controller.ts";
 import { linkedLeaderMachine } from "../delegation/leader-delegation-ledger.ts";
@@ -35,7 +33,9 @@ import { interfaceText } from "../language/interface-text.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { createBotToolDefinition } from "../tools/bot.ts";
 import { AGENT_MAIL_CHANNEL } from "../turn-origin.ts";
+import type { BotToolPort } from "./bot-creation.ts";
 import { errorText } from "./bot-error-text.ts";
+import type { BotOperatorMessageOptions } from "./bot-operator-message-options.ts";
 import { botFailureForModel } from "./bot-owner-error.ts";
 import { RootBotReplies, type WorkerBotReply } from "./root-bot-replies.ts";
 

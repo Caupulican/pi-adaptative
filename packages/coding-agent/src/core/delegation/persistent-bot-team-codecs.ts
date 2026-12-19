@@ -3,10 +3,11 @@
  * builds wrote: a stored value that cannot be trusted is rejected here, not repaired. The store holds the live state, the file
  * and every mutation; this module only reads a value out of the file.
  */
+
+import type { RosterCreationReceipt } from "../bots/bot-creation.ts";
+import { MAX_GROUP_ROOM_CONTEXT_BYTES } from "../bots/bot-group-room.ts";
+import { BOT_OR_TEAM_ID_REGEX } from "../bots/bot-runtime-id.ts";
 import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
-import type { RosterCreationReceipt } from "./bot-creation.ts";
-import { MAX_GROUP_ROOM_CONTEXT_BYTES } from "./bot-group-room.ts";
-import { BOT_OR_TEAM_ID_REGEX } from "./bot-runtime-id.ts";
 import type {
 	PersistentBotRecord,
 	PersistentTeamMemberDelivery,

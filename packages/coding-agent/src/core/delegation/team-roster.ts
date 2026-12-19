@@ -1,7 +1,7 @@
 /** Team identity and roster contents for locked creation and explicit owner edits. */
-import { findRosterCreation, type RosterCreationReceipt } from "./bot-creation.ts";
-import { teamIncarnation } from "./bot-group-room.ts";
-import { botNameKey } from "./bot-naming.ts";
+import { findRosterCreation, type RosterCreationReceipt } from "../bots/bot-creation.ts";
+import { teamIncarnation } from "../bots/bot-group-room.ts";
+import { botNameKey } from "../bots/bot-naming.ts";
 import { normalizeBotOrTeamId, normalizedMemberIds, validTeamCoordinator } from "./persistent-bot-team-codecs.ts";
 
 export interface PersistentTeamRecord {

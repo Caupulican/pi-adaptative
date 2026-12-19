@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
-import { orchestrationEventStoreDir, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
 import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
@@ -26,6 +25,7 @@ import type { ProviderAdmissionWaitEvent } from "../../../../src/core/provider-a
 import { providerExhaustionsDir } from "../../../../src/core/provider-admission/ledger.ts";
 import { providerRecordPath } from "../../../../src/core/provider-admission/record-storage.ts";
 import { SERIAL_CALL_HINT_PREFIX } from "../../../../src/core/serial-call-hint.ts";
+import { orchestrationEventStoreDir, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import type { WaitEndReport } from "../../../../src/core/util/wait.ts";
 import { VerificationObligationTracker } from "../../../../src/kernel/verification-obligations.ts";

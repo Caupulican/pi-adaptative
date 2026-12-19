@@ -12,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { lessonCandidatesFile } from "../src/core/agent-paths.ts";
 import { renderAutoLearnPrompt } from "../src/core/learning/auto-learn-prompt.ts";
 import { getAutoLearnPreset } from "../src/core/learning/auto-learn-settings.ts";
 import {
@@ -21,6 +20,7 @@ import {
 	type OwnerLessonCandidate,
 	ownerLessonAnchors,
 } from "../src/core/proof/lesson-candidates.ts";
+import { lessonCandidatesFile } from "../src/core/storage/agent-paths.ts";
 import { assertWindowsCurrentUserOnly } from "../src/core/util/windows-user-acl.ts";
 import { writeFileAtomicSync } from "../src/kernel/storage/atomic-file.ts";
 

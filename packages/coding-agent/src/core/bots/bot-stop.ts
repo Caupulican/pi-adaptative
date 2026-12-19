@@ -28,7 +28,6 @@ import type { OrchestrationHome } from "../../kernel/session/session-bundle-path
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import { botHostLockFile, orchestrationEventStoreDir } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import {
@@ -54,6 +53,7 @@ import { MAX_ROUTINE_OCCURRENCES, type PersistentRoutineDefinition } from "../ro
 import { routineResultInputIds } from "../routines/routine-parent-input.ts";
 import { isWatchSchedule } from "../routines/routine-watch-arming.ts";
 import { sessionLedgerPath } from "../session-ledger.ts";
+import { botHostLockFile, orchestrationEventStoreDir } from "../storage/agent-paths.ts";
 import { declineUsageWaitForOwner, type UsageWakeLog, type UsageWakeWriter } from "../usage-wake-record.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { SessionWatchLedger } from "../watches/session-watch-ledger.ts";

@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UserMessage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome, sessionRootMailboxFile } from "../src/core/agent-paths.ts";
 import { mailboxTransitionTime, readMailboxTransition } from "../src/core/delegation/replay-safe-mailbox-bounds.ts";
 import { SessionRootMailbox } from "../src/core/delegation/session-root-mailbox.ts";
 import {
@@ -24,6 +23,7 @@ import { MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK } from "../src/core/events/host-e
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../src/core/orchestration/worker-brief-attachment.ts";
+import { ownerOrchestrationHome, sessionRootMailboxFile } from "../src/core/storage/agent-paths.ts";
 import type { SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { domainSha256 } from "../src/kernel/utils/sha256.ts";

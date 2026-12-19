@@ -7,8 +7,8 @@
 import { stripVTControlCharacters } from "node:util";
 import { truncateToWidth } from "@caupulican/pi-tui";
 import { FANOUT_GROUP_ID_PATTERN, isFanoutMemberId } from "../core/delegation/worker-fanout-header.ts";
-import { isGeneratedWorkerLaneId } from "../core/delegation/worker-lane-id.ts";
 import { interfaceText } from "../core/language/interface-text.ts";
+import { isGeneratedWorkerLaneId } from "../core/orchestration/worker-lane-id.ts";
 
 /** Words that stay upper case when a stored name is spelled out. */
 const ACRONYMS = new Set(["icm", "okf", "usd", "ci", "id", "api", "url", "mcp", "ui", "tui", "cpu", "gpu", "pid"]);

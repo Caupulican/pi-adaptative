@@ -5,9 +5,9 @@
  */
 
 import { type Static, type TSchema, Type } from "typebox";
+import { BOT_MAIL_TOOL_NAME } from "../../kernel/tool-contracts/bot-mail-tool-name.ts";
 import type { BotMailPort } from "../bots/bot-mail.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { BOT_MAIL_TOOL_NAME } from "./bot-mail-tool-name.ts";
 import { operationJsonResult } from "./operation-result.ts";
 
 const schema = Type.Object(

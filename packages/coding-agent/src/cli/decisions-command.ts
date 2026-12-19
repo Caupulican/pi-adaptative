@@ -9,13 +9,13 @@
 import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { getAgentDir } from "../config.ts";
-import { decisionLedgerFile } from "../core/agent-paths.ts";
 import {
 	type DecisionAnalysisScope,
 	type DecisionLedgerAnalysis,
 	type DecisionReport,
 	openDecisionLedgerAnalysis,
 } from "../core/operator-projection/decision-ledger-analysis.ts";
+import { decisionLedgerFile } from "../core/storage/agent-paths.ts";
 import { answeringRefusals, CommandRefusal, DECISIONS_HELP } from "./maintenance-command.ts";
 
 const DAY_MS = 86_400_000;

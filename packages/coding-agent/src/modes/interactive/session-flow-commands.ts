@@ -15,7 +15,6 @@ import { randomUUID } from "node:crypto";
 import { type Api, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { EditorComponent } from "@caupulican/pi-tui";
 import { type Component, type Container, Loader, Spacer, type TUI } from "@caupulican/pi-tui";
-import { sessionsDir } from "../../core/agent-paths.ts";
 import type {
 	AgentSession,
 	GoalContinuationLoopOptions,
@@ -49,6 +48,7 @@ import { sessionStorageRootsOfFile } from "../../core/orchestration-homes.ts";
 import { hostedSessionRefusal } from "../../core/session-switch-failures.ts";
 import type { TreeNavigationResult } from "../../core/session-tree-navigator.ts";
 import type { ModelFavorite, TreeFilterMode } from "../../core/settings/settings-schema.ts";
+import { sessionsDir } from "../../core/storage/agent-paths.ts";
 import { parseTaskCommand } from "../../core/tasks/task-command.ts";
 import {
 	addTaskStep,

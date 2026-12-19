@@ -10,9 +10,9 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { CacheObservationRecord } from "../../kernel/cache-lane.ts";
 import { readCacheExpiryPolicy } from "../context/cache-observation-recorder.ts";
-import type { CacheExpiryPolicy, RecordedLineage, SurvivalObservation } from "../context/cache-survival.ts";
-import { constructSqliteDatabase, type SqliteDatabase } from "../context/sqlite-database.ts";
+import type { CacheExpiryPolicy, RecordedLineage } from "../context/cache-survival.ts";
 import {
 	initializeOwnerPreferenceAttestations,
 	OwnerPreferenceAttestationStore,
@@ -22,6 +22,7 @@ import type { ObjectiveRouteOrigin } from "../orchestration/dispatch-request-fie
 import { initializeOrdinaryWorkSchema, OrdinaryWorkStore } from "../ordinary-work-store.ts";
 import { getParentPid } from "../process-identity.ts";
 import { getSessionRole, type SessionRole } from "../session-role.ts";
+import { constructSqliteDatabase, type SqliteDatabase } from "../storage/sqlite-database.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import type {
 	SemanticDecisionTrace,
@@ -97,22 +98,7 @@ export interface DecisionLedgerSessionRow {
 }
 
 /** One cache observation together with the session and history that produced it. */
-export interface CacheObservationRow extends SurvivalObservation {
-	readonly cachePolicy?: CacheExpiryPolicy;
-	readonly sessionId: string;
-	readonly cwd: string;
-	readonly divergenceKind?: string;
-	/**
-	 * The history lineage the request was made on: the compaction it follows, or `root` before the first
-	 * one. A session's requests on one lineage are that lineage's lifetime, which ends at the next compaction.
-	 */
-	readonly lineage?: string;
-	/**
-	 * What held the lane while it idled before this request: `owner` (a person's message ended the wait),
-	 * `tool` (tool results did), or `host` (a host turn). The return-gap distribution is learned per holder.
-	 */
-	readonly holder?: "owner" | "tool" | "host";
-}
+export type CacheObservationRow = CacheObservationRecord;
 
 /**
  * One priced decision to break (or keep) a provider cache: what was proposed (`kind`, e.g. `gc_pack`),

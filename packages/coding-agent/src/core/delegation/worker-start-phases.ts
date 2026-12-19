@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import type { PreparePlanBot } from "../bots/bot-plan-target.ts";
 import {
 	dispatchReceiptOrigin,
 	dispatchTurnOrigin,
@@ -36,7 +37,6 @@ import {
 import type { WorkerExecutionAuthorityContract, WorkerRole } from "../orchestration/contracts.ts";
 import { type AttemptRuntimeState, isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { WORK_TREE_CAPACITY_EXHAUSTED, WorkTreeCapacityError } from "../orchestration/work-tree-capacity.ts";
-import type { PreparePlanBot } from "./bot-plan-target.ts";
 import { awaitWorkerStartSettlement, type WorkerModelMove } from "./worker-credential-health.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { workerPreflightSignal } from "./worker-directory-admission.ts";

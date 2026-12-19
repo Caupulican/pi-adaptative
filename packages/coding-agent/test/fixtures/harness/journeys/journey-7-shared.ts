@@ -3,8 +3,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
-import { botSessionsDir } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { readBotNotices } from "../../../../src/core/bots/bot-notices.ts";
 import {
 	BOT_SESSION_USAGE_LABEL,
@@ -13,7 +13,6 @@ import {
 	SPAWNED_USAGE_CUSTOM_TYPE,
 	type SpawnedUsageReport,
 } from "../../../../src/core/cost/usage-records.ts";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
 import type { DelegationRecord } from "../../../../src/core/delegation/leader-delegation-ledger.ts";
 import type {
 	PersistentBotRecord,
@@ -23,6 +22,7 @@ import type {
 import type { WorkerAgentView } from "../../../../src/core/delegation/worker-agent-control.ts";
 import type { GoalMail } from "../../../../src/core/delegation/worker-mail-ledger.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
+import { botSessionsDir } from "../../../../src/core/storage/agent-paths.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { HARNESS_PROVIDER, type ScriptedRequest, type ScriptStep } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

@@ -6,7 +6,6 @@
  * decides.
  */
 
-import { botHomeHostLockFile } from "../agent-paths.ts";
 import { botHomeOf } from "../bots/bot-home.ts";
 import { readBotHomeHost } from "../bots/bot-host-state.ts";
 import { botInboxHoldsMail, botInboxStopWaiting } from "../bots/bot-inbox.ts";
@@ -22,6 +21,7 @@ import { OrchestrationEventStore } from "../orchestration/event-store.ts";
 import { readTaskRuntimeProjection } from "../orchestration/task-runtime-reader.ts";
 import type { SubscriptionAllowancePort } from "../provider-admission/subscription-allowance.ts";
 import { processLockHolder } from "../remote/host-lock.ts";
+import { botHomeHostLockFile } from "../storage/agent-paths.ts";
 import { entryTurnOrigin } from "../turn-origin.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import { leaderBotViewOf } from "./leader-delegation.ts";

@@ -2,9 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { BotRoster, type BotRosterHost } from "../src/core/bots/bot-roster.ts";
-import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, BotRuntimeBindings } from "../src/core/delegation/bot-runtime-bindings.ts";
+import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, BotRuntimeBindings } from "../src/core/bots/bot-runtime-bindings.ts";
 import { botLiveState, indexBotViewState } from "../src/core/delegation/persistent-bot-view-state.ts";
 import { WorkerAgentMailbox, type WorkerAgentView } from "../src/core/delegation/worker-agent-control.ts";
 import { parseThirdPartyTurnAndOwnerDirect } from "../src/core/delegation/worker-agent-message-options.ts";
@@ -15,6 +14,7 @@ import { WorkerRecoveryCoordinator } from "../src/core/delegation/worker-recover
 import { ForegroundTerminalHandoffController } from "../src/core/foreground-terminal-handoff-controller.ts";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contracts.ts";
 import { createWorkerExecutionContract } from "../src/core/orchestration/worker-execution-contract.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { createBotToolDefinition } from "../src/core/tools/bot.ts";
 import { SYSTEM_TIMER_PORT } from "../src/core/util/timer-port.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";

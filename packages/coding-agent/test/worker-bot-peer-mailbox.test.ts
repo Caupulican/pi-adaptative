@@ -2,10 +2,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { sessionRootAddress } from "../src/core/delegation/session-root-mailbox.ts";
 import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
 import { workerMailboxPath } from "../src/core/delegation/worker-mailbox-record.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 it("persists bot peer identity and binds it to retained and receipt-only retries", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-worker-bot-peer-"));

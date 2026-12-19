@@ -1,7 +1,9 @@
 import { asRecord, TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
+import { BOT_MAIL_TOOL_NAME } from "../kernel/tool-contracts/bot-mail-tool-name.ts";
+import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
+import { BOT_TOOL_NAME } from "./bots/bot-creation.ts";
 import type { HarnessCapability } from "./capability-contract.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channels/channel-tool-names.ts";
-import { BOT_TOOL_NAME } from "./delegation/bot-creation.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./delegation/bot-message-contract.ts";
 import { TASK_EVENTS_TOOL_NAME } from "./events/host-event-tool-names.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "./goals/goal-tool-names.ts";
@@ -18,9 +20,7 @@ import { PROACTIVITY_TOOL_NAME } from "./proactivity/proactivity-tool.ts";
 import { ROUTINE_TOOL_NAME, TASK_WATCH_TOOL_NAME, WATCH_TOOL_NAME } from "./routines/routine-tool-names.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "./system-one/tool-names.ts";
 import { ASSIGN_TOOL_NAME } from "./tools/assign-tool-name.ts";
-import { BOT_MAIL_TOOL_NAME } from "./tools/bot-mail-tool-name.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
-import { PLAN_TOOL_NAME } from "./tools/plan-tool-name.ts";
 import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
 
 export interface ToolCapabilityPolicy {

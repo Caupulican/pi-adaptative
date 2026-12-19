@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { captureGroupRoomContext } from "../src/core/delegation/bot-group-room.ts";
+import { captureGroupRoomContext } from "../src/core/bots/bot-group-room.ts";
+import { assertBotId } from "../src/core/bots/bot-runtime-bindings.ts";
+import { isolatedGroupBotRuntimeId } from "../src/core/bots/bot-runtime-id.ts";
 import { BotGroupWorkerIsolation } from "../src/core/delegation/bot-group-worker-isolation.ts";
 import {
 	createBotMessageBroker,
 	createBotMessageDirectory,
 	createSessionScopedBotMessageDirectory,
 } from "../src/core/delegation/bot-message-directory.ts";
-import { assertBotId } from "../src/core/delegation/bot-runtime-bindings.ts";
-import { isolatedGroupBotRuntimeId } from "../src/core/delegation/bot-runtime-id.ts";
 import { leadRequestFrom } from "../src/core/delegation/leader-delegation.ts";
 import { sessionRootAddress } from "../src/core/delegation/session-root-mailbox.ts";
 import { ReplyAuthorizationError } from "../src/core/delegation/worker-reply-authorization.ts";

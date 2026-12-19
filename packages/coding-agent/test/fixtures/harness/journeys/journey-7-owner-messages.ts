@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect } from "vitest";
-import { botHostLockFile, botInboxDir } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { createAgentSessionRuntime, prepareAgentSessionRuntime } from "../../../../src/core/agent-session-runtime.ts";
 import { LEFTOVER_REREAD_MAX_MINUTES } from "../../../../src/core/bots/bot-home-records.ts";
@@ -20,6 +19,7 @@ import { OWED_INBOX_SWEEP_MS } from "../../../../src/core/bots/bot-session-owed-
 import { OWNER_STOPPED_REASON } from "../../../../src/core/delegation/worker-fleet-stop.ts";
 import { interfaceText } from "../../../../src/core/language/interface-text.ts";
 import { takeProcessLock } from "../../../../src/core/remote/host-lock.ts";
+import { botHostLockFile, botInboxDir } from "../../../../src/core/storage/agent-paths.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {

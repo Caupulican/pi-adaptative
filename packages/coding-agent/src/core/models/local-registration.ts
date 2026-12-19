@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { OpenAICompletionsCompat } from "@caupulican/pi-ai";
-import { configFile } from "../agent-paths.ts";
+import { configFile } from "../storage/agent-paths.ts";
 
 /**
  * Persistent registration for pulled local models: merges an "ollama" provider entry into the

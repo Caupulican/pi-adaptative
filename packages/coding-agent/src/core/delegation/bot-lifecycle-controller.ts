@@ -8,18 +8,24 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import { withBotMemoryBlock } from "../bots/bot-chat-text.ts";
+import {
+	type BotCreationRequest,
+	type BotToolPort,
+	type CreatedBotView,
+	MAX_BOTS_PER_LEADER,
+} from "../bots/bot-creation.ts";
+import { ownerBotCreationGuard } from "../bots/bot-creation-owner-guard.ts";
 import { RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
+import { botIdForDisplayName, displayNameFor, suggestBotId } from "../bots/bot-naming.ts";
+import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
+import { leaderOwnedBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
+import { botWorkerStart } from "../bots/bot-worker-start.ts";
 import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { withBotMemoryBlock } from "./bot-chat-text.ts";
-import { type BotCreationRequest, type BotToolPort, type CreatedBotView, MAX_BOTS_PER_LEADER } from "./bot-creation.ts";
-import { ownerBotCreationGuard } from "./bot-creation-owner-guard.ts";
+import { isGeneratedWorkerLaneId } from "../orchestration/worker-lane-id.ts";
 import type { BotMessageDirectory, BotOwnedStartOutcome, GroupPeerSend } from "./bot-message-contract.ts";
 import { createBotMessageDirectory, createSessionScopedBotMessageDirectory } from "./bot-message-directory.ts";
-import { botIdForDisplayName, displayNameFor, suggestBotId } from "./bot-naming.ts";
-import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
-import { leaderOwnedBotRuntimeId } from "./bot-runtime-id.ts";
-import { botWorkerStart } from "./bot-worker-start.ts";
 import type { LeaderController } from "./leader-controller.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";
 import {
@@ -37,7 +43,6 @@ import type {
 	WorkerAgentView,
 } from "./worker-agent-control.ts";
 import type { WorkerDelegationController } from "./worker-delegation-controller.ts";
-import { isGeneratedWorkerLaneId } from "./worker-lane-id.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import type { WorkerMailLedger } from "./worker-mail-ledger.ts";
 import { contractGrantsChildren } from "./worker-nested-start.ts";

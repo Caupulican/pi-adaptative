@@ -7,7 +7,6 @@ import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
-import { directoryProfilesDir } from "../agent-paths.ts";
 import { readCommonGitDir } from "../autonomy/path-scope.ts";
 import {
 	HMOE_INDEPENDENCE_LEVELS,
@@ -27,6 +26,7 @@ import {
 import { parseHttpIdleTimeoutMs } from "../http-dispatcher.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
 import { normalizeResourceProfileFilter } from "../resource-profile-blocks.ts";
+import { directoryProfilesDir } from "../storage/agent-paths.ts";
 import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../thinking-level.ts";
 import { isNonNullObject, isOneOf, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import type {

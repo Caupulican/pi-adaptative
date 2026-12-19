@@ -12,13 +12,13 @@ import {
 	WORKER_PROJECT_ENROLLMENT_CUSTOM_TYPE,
 } from "../../kernel/session/worker-project-enrollment.ts";
 import { workerConversationMetadataFile } from "../../kernel/session/worker-storage-identity.ts";
-import { type OrchestrationHome, workerConversationSessionsDir } from "../agent-paths.ts";
 import {
 	reserveSessionBundleDeletion,
 	type SessionBundleDeletionPolicy,
 	type SessionBundleDeletionReservation,
 	withPermanentSessionBundleDeletion,
 } from "../orchestration/session-bundle-lifecycle.ts";
+import { type OrchestrationHome, workerConversationSessionsDir } from "../storage/agent-paths.ts";
 import { withFileLockSync } from "../util/atomic-file.ts";
 import { scanWorkerSessionFile } from "./worker-conversation-revision.ts";
 import { EXISTING_WORKER_FILE_LOCK_OPTIONS } from "./worker-conversation-store.ts";

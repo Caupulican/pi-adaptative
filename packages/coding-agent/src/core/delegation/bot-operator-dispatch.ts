@@ -10,8 +10,25 @@
 import type { SessionManager } from "../../kernel/node.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import { withBotMemoryBlock } from "../bots/bot-chat-text.ts";
+import { isCurrentTeamMember, teamIncarnation } from "../bots/bot-group-room.ts";
 import { rootAskMail } from "../bots/bot-mail.ts";
+import {
+	type BotDeliveryOrigin,
+	type BotOperatorMessageDispatchResult,
+	type BotOperatorMessageOptions,
+	leaderMessageSource,
+} from "../bots/bot-operator-message-options.ts";
+import { assertBotId, type BotRuntimeBindings, type BotRuntimeContext } from "../bots/bot-runtime-bindings.ts";
+import {
+	freshBotRuntimeId,
+	isIsolatedGroupBotRuntimeId,
+	isolatedGroupBotRuntimeId,
+	keyedBotRuntimeId,
+} from "../bots/bot-runtime-id.ts";
 import type { BotSessionDelivery } from "../bots/bot-session-host.ts";
+import { assertBotReachable, requireLocalGroupBot } from "../bots/bot-unreachable.ts";
+import { botWorkerStart } from "../bots/bot-worker-start.ts";
 import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { isSameBotPeer } from "../orchestration/bot-peer.ts";
 import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orchestration/contracts.ts";
@@ -20,24 +37,7 @@ import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
-import { withBotMemoryBlock } from "./bot-chat-text.ts";
-import { isCurrentTeamMember, teamIncarnation } from "./bot-group-room.ts";
 import type { GroupPeerSend } from "./bot-message-contract.ts";
-import {
-	type BotDeliveryOrigin,
-	type BotOperatorMessageDispatchResult,
-	type BotOperatorMessageOptions,
-	leaderMessageSource,
-} from "./bot-operator-message-options.ts";
-import { assertBotId, type BotRuntimeBindings, type BotRuntimeContext } from "./bot-runtime-bindings.ts";
-import {
-	freshBotRuntimeId,
-	isIsolatedGroupBotRuntimeId,
-	isolatedGroupBotRuntimeId,
-	keyedBotRuntimeId,
-} from "./bot-runtime-id.ts";
-import { assertBotReachable, requireLocalGroupBot } from "./bot-unreachable.ts";
-import { botWorkerStart } from "./bot-worker-start.ts";
 import {
 	normalizeBotOrTeamId,
 	type PersistentBotTeamStore,

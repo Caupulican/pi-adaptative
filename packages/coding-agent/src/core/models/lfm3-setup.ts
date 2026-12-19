@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getProfilesDir } from "../../config.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
-import { stateFile } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import { AuthStorage } from "../auth-storage.ts";
 import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
@@ -19,6 +18,7 @@ import { type Lfm3FitnessModality, runLfm3ModalityFitness } from "../research/lf
 import { isProbeAllFailed, projectModelFitnessReport } from "../research/model-fitness.ts";
 import { createAgentSession } from "../sdk.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../settings-manager.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { systemOneAccessFromSession } from "../system-one/access.ts";
 import { createSystemOneAdapter } from "../system-one/session-source.ts";
 import type { ToolProbeResult } from "../tool-protocol-controller.ts";

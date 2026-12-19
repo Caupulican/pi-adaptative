@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { attemptCostUsd, delegationSubtree, sumMeteredSpendUsd } from "../src/core/delegation/delegation-spend.ts";
 import { leadRequestFrom, rootLeaderEnvelope } from "../src/core/delegation/leader-delegation.ts";
 import { LeaderDelegationLedger } from "../src/core/delegation/leader-delegation-ledger.ts";
@@ -20,6 +19,7 @@ import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts"
 import { ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contracts.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 const parent = "delegation-parent";
 const first = "delegation-first";

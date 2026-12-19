@@ -11,17 +11,17 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawnProcess } from "../../utils/child-process.ts";
-import { configFile } from "../agent-paths.ts";
-import { daemonBaselineEnvironment, daemonGhCredentialPayload } from "../daemon-environment.ts";
-import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
-import type { TimerPort } from "../util/timer-port.ts";
-import { botDaemonCommandArgs } from "./bot-daemon-command.ts";
+import { botDaemonCommandArgs } from "../bots/bot-daemon-command.ts";
 import {
 	describeLegacyDaemonRetirement,
 	type LegacyDaemonRetirement,
 	retireLegacyBotDaemons,
-} from "./bot-daemon-legacy.ts";
+} from "../bots/bot-daemon-legacy.ts";
+import { daemonBaselineEnvironment, daemonGhCredentialPayload } from "../daemon-environment.ts";
+import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
+import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
+import { configFile } from "../storage/agent-paths.ts";
+import type { TimerPort } from "../util/timer-port.ts";
 import {
 	type BotDaemonEnd,
 	describeDaemonBuild,

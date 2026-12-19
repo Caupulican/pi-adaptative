@@ -1,7 +1,6 @@
 import { getAgentDir } from "../config.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { configFile } from "./agent-paths.ts";
 import { AuthStorage } from "./auth-storage.ts";
 import { bindSavedBedrockScope } from "./bedrock-scope.ts";
 import { isExtensionAllowedAtRuntime } from "./extension-import-authority.ts";
@@ -17,6 +16,7 @@ import {
 	openAgentSession,
 } from "./sdk.ts";
 import { SettingsManager } from "./settings-manager.ts";
+import { configFile } from "./storage/agent-paths.ts";
 
 /**
  * Non-fatal issues collected while creating services or sessions.

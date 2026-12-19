@@ -2,8 +2,8 @@
 
 import { randomUUID } from "node:crypto";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { SqliteDatabase } from "../context/sqlite-database.ts";
 import type { LearningAuditRecord } from "../learning/learning-audit.ts";
+import type { SqliteDatabase } from "../storage/sqlite-database.ts";
 import { isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import {
 	isValidOwnerSourceId,

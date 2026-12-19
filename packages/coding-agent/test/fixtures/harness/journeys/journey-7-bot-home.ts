@@ -14,7 +14,6 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { expect } from "vitest";
-import { botHostLockFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { sessionStatePieces } from "../../../../src/core/bots/bot-bundle-move.ts";
 import { type BotHome, botHomeOf } from "../../../../src/core/bots/bot-home.ts";
@@ -33,6 +32,7 @@ import { earlierAwayFleetQueueMetadataPath } from "../../../../src/core/fleet/fl
 import { interfaceText } from "../../../../src/core/language/interface-text.ts";
 import { managerSessionHomeNow } from "../../../../src/core/orchestration-homes.ts";
 import { processLockHolder } from "../../../../src/core/remote/host-lock.ts";
+import { botHostLockFile } from "../../../../src/core/storage/agent-paths.ts";
 import { branchHoldsTurnRef, latestBranchOrigin } from "../../../../src/core/turn-origin.ts";
 import {
 	acquireSessionBundleLease,

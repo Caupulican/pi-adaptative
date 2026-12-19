@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
+import type { CacheObservationRecord } from "../../kernel/cache-lane.ts";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
-import type { CacheObservationRow } from "../operator-projection/decision-ledger-store.ts";
 import {
 	type CacheExpiryPolicy,
 	type CachePromptUsage,
@@ -114,7 +114,7 @@ export class CacheObservationRecorder {
 		this.seed = seed;
 	}
 
-	observe(input: CacheObservationInput): Omit<CacheObservationRow, "sessionId" | "cwd"> | undefined {
+	observe(input: CacheObservationInput): Omit<CacheObservationRecord, "sessionId" | "cwd"> | undefined {
 		const { cacheRead, prompt: promptTokens } = cachePromptCounts(input.usage);
 		if (promptTokens <= 0) return undefined;
 		const key = `${input.sessionId}\u0000${input.lane}`;

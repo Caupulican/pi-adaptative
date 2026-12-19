@@ -2,6 +2,7 @@ import { readdir as fsReaddir, stat as fsStat } from "node:fs/promises";
 import nodePath from "path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentTool } from "../../kernel/index.ts";
+import { type LsOperations, type LsToolDetails, lsSchema } from "../../kernel/tool-contracts/ls.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -15,7 +16,6 @@ import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { traceToolCalls } from "./read.ts";
 import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
 import { renderSearchResult, renderTextComponent, renderToolPath, str, toolTextResult } from "./render-utils.ts";
-import { type LsOperations, type LsToolDetails, lsSchema } from "./schemas/ls.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const DEFAULT_LIMIT = 500;

@@ -14,7 +14,6 @@ import type { AgentMessage } from "../kernel/types.ts";
 import { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveCapabilityController } from "./adaptive/adaptive-capability-controller.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
-import { continuousChatSpendFile, orchestrationEventStoreDir } from "./agent-paths.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { AgentSessionConfig, AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import type { CapabilityEnvelope, WorkerClaim } from "./autonomy/contracts.ts";
@@ -129,6 +128,7 @@ import type { ResolvedEdgeSettings, ResolvedLearningPolicySettings } from "./set
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
+import { continuousChatSpendFile, orchestrationEventStoreDir } from "./storage/agent-paths.ts";
 import { WorkerSemanticSupervisor } from "./supervision/worker-semantic-supervisor.ts";
 import { type WorkerControlPort, WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
 import { SystemOneDisabledError } from "./system-one/access.ts";

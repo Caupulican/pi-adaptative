@@ -38,15 +38,6 @@ import type { Agent, AgentContext, AgentMessage, AgentTool, ThinkingLevel } from
 import type { SessionManager } from "../kernel/node.ts";
 import { getShellEnv } from "../utils/shell.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
-import {
-	acquireWorkRun,
-	bitwardenSecretsManagerCoordinationFile,
-	managedSecretEnvDir,
-	type OrchestrationHome,
-	removeWorkRun,
-	resourceDir,
-	secretVaultFile,
-} from "./agent-paths.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import {
 	type TaskAutomationContextPlan,
@@ -190,6 +181,15 @@ import { readShellSettings, type ShellSettingsSource } from "./settings/tool-run
 import type { SkillVaultController } from "./skill-vault.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
+import {
+	acquireWorkRun,
+	bitwardenSecretsManagerCoordinationFile,
+	managedSecretEnvDir,
+	type OrchestrationHome,
+	removeWorkRun,
+	resourceDir,
+	secretVaultFile,
+} from "./storage/agent-paths.ts";
 import { isSystemOneEnabled } from "./system-one/access.ts";
 import type { ClarificationDecisionEngine } from "./system-one/clarification.ts";
 import type { SystemOneController } from "./system-one/controller.ts";

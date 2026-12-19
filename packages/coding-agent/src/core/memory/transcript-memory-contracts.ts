@@ -12,6 +12,9 @@ import { RECALLED_HISTORY_DETAIL_KEY } from "../../kernel/session/message-retent
 import { domainSha256, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { MemoryReadLifetime } from "./memory-read-context.ts";
 
+/** Maximum length in characters of a bounded transcript recall diagnostic error message. */
+export const TRANSCRIPT_RECALL_MAX_ERROR_CHARS = 500;
+
 // ---------------------------------------------------------------------------------------------
 // Source identity
 // ---------------------------------------------------------------------------------------------

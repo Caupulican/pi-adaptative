@@ -1,7 +1,5 @@
 /** Durable ordinary owner work and its compare-and-swap lease, on the shared decision-ledger connection. */
 import { isProcessOwnerRecord, type ProcessOwner } from "../kernel/reliability/owner-identity.ts";
-import type { SqliteDatabase } from "./context/sqlite-database.ts";
-import { withSqliteTransaction } from "./context/sqlite-database.ts";
 import {
 	ORDINARY_ANSWER_RESERVATION,
 	ORDINARY_INITIATIVE_RESERVATION,
@@ -10,6 +8,8 @@ import {
 	type OrdinaryReportingRequirements,
 	ordinaryReportingChangedAtSettlement,
 } from "./ordinary-work-policy.ts";
+import type { SqliteDatabase } from "./storage/sqlite-database.ts";
+import { withSqliteTransaction } from "./storage/sqlite-database.ts";
 
 export type OrdinaryWorkStatus = "active" | "waiting" | "owner_needed" | "unverified" | "fulfilled" | "cancelled";
 

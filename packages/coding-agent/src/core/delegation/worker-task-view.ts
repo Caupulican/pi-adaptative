@@ -16,8 +16,8 @@ import {
 } from "../orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { attemptVerification, taskStatusWithVerification } from "../orchestration/verification-identity.ts";
+import { DEFAULT_WORKER_FLEET_LIMITS } from "../orchestration/worker-fleet-limits.ts";
 import { isOneOf, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
-import { DEFAULT_WORKER_FLEET_LIMITS } from "./worker-fleet-limits.ts";
 
 /** Keep task views within the same durable session fan-out ceiling as the worker fleet. */
 export const MAX_WORKER_TASK_VIEW_ENTRIES = DEFAULT_WORKER_FLEET_LIMITS.maxAgentsPerSession;

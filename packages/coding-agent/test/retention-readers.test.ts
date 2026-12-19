@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
 import { workerMailboxPath } from "../src/core/delegation/worker-mailbox-record.ts";
 import { delegatedMessagesPending, hasPendingControlMessages } from "../src/core/orchestration/retention-readers.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 it("rereads pending work and holds every delegation but only the affected agent on an unreadable mailbox", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "retention-mailbox-"));

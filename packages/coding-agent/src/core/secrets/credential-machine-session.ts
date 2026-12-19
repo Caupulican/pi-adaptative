@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { stateFile } from "../agent-paths.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import {
 	type CredentialStorageProvider,
 	type MachineCredentialSession,

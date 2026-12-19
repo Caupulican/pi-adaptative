@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { captureTeamScheduleTarget } from "../src/core/delegation/bot-group-room.ts";
+import { captureTeamScheduleTarget } from "../src/core/bots/bot-group-room.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { parseRoutineOccurrence, type RoutineOccurrence } from "../src/core/routines/routine-contract.ts";
 import { RoutineRuntimeAssembly } from "../src/core/routines/routine-runtime-assembly.ts";

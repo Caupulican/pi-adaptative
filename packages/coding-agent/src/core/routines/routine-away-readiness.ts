@@ -1,6 +1,6 @@
 /** Operator view of the daemon that can take a saved routine, and the conditions it would wait for. */
 import { realPathIdentity } from "../autonomy/path-scope.ts";
-import { teamIncarnation } from "../delegation/bot-group-room.ts";
+import { teamIncarnation } from "../bots/bot-group-room.ts";
 import type { PersistentBotRecord, PersistentTeamRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { RoutineAwayAutostart } from "../settings/settings-schema.ts";
 import { type AwayModelSource, awaySavedRoutineRefusal } from "./away-routine-admission.ts";

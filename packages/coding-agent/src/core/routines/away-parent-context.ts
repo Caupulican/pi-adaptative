@@ -29,7 +29,6 @@ import {
 	sessionBundleLeaseToken,
 } from "../../kernel/session/session-bundle-lifecycle.ts";
 import { type ReadonlySessionManager, SessionManager } from "../../kernel/session/session-manager.ts";
-import { configFile } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import { edgeRecordsOnBranch, sessionEdgeGrants, standingEdgeGrants } from "../agent-session-edge.ts";
 import { AuthStorage } from "../auth-storage.ts";
@@ -71,6 +70,7 @@ import { followedOrchestrationHome, sessionHomeNow, sessionHomes } from "../orch
 import { openSubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
 import { createAgentSession } from "../sdk.ts";
 import type { SettingsManager } from "../settings-manager.ts";
+import { configFile } from "../storage/agent-paths.ts";
 import { createSessionOperationGate } from "../system-one/operation-gate-wiring.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import type { AwayMeteredRunHold, AwayMeteredRunRefusal } from "./away-metered-runs.ts";

@@ -1,11 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { AutoLearnHandoffStore } from "../src/core/learning/auto-learn-handoff-store.ts";
 import type { AutoLearnHandoffRecord } from "../src/core/learning/auto-learn-proposals.ts";
-import { type DurableLearningClaimToken, DurableLearningState } from "../src/core/learning/durable-learning-state.ts";
 import {
 	createLearningAuditId,
 	getLearningAuditSnapshots,
@@ -72,29 +70,6 @@ it("rejects duplicate write admission without cancelling the original or reopeni
 	journal.recover();
 	expect(journal.begin(journal.capture(), audit)).toBeUndefined();
 	expect(getLearningAuditSnapshots(manager.getEntries())).toEqual([audit]);
-});
-
-it("releases a failed cue and lets only the replacement token renew or complete it", () => {
-	const state = DurableLearningState.forAgentDir(root);
-	const versions = { runtimeVersion: "1", memoryPolicyVersion: "1" };
-	const tokens: DurableLearningClaimToken[] = [];
-	const owner = randomUUID();
-	for (const outcome of ["failed", "attached", "coalesced"] as const) {
-		expect(
-			state.reconcileClaimAndAttach(versions, owner, (token) => {
-				tokens.push(token);
-				return outcome;
-			}).status,
-		).toBe(outcome);
-	}
-	expect(tokens[0].claimId).not.toBe(tokens[1].claimId);
-	expect(tokens[2]).toEqual(tokens[1]);
-	expect(state.renewClaim(tokens[0])).toBe(false);
-	expect(state.releaseClaim(tokens[0])).toBe(false);
-	expect(state.completeReview(tokens[0])).toBe(false);
-	expect(state.renewClaim(tokens[1])).toBe(true);
-	expect(state.completeReview(tokens[1])).toBe(true);
-	expect(state.readSnapshot()?.resolvedTransitions).toBe(1);
 });
 
 it("requires the original claimed handoff before publication and again before acknowledgement", () => {

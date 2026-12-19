@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { soulHistoryFile, soulVersionsDir } from "../agent-paths.ts";
+import { soulHistoryFile, soulVersionsDir } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 

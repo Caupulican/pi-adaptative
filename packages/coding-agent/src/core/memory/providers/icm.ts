@@ -12,9 +12,9 @@
 
 import { join } from "node:path";
 import { sha256Hex } from "../../../kernel/utils/sha256.ts";
-import { resourceDir } from "../../agent-paths.ts";
 import { type MemoryPromptBudget, memoryTextFitsBudget } from "../../context/memory-prompt-budget.ts";
 import type { MemoryProvider, ToolDefinition } from "../../extensions/types.ts";
+import { resourceDir } from "../../storage/agent-paths.ts";
 import { renderContinuousChatSystemPrompt } from "../continuous-chat-prompt.ts";
 import { type ContinuousChatPortSource, createContinuousChatTools } from "../continuous-chat-tools.ts";
 import { createHistoryMemoryTool, type HistoryToolBackends } from "../history-tool.ts";

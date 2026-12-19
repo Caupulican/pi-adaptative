@@ -5,6 +5,7 @@ import { judgeOwner, type ProcessOwner } from "../../kernel/reliability/owner-id
 import { isPositiveSafePid, probeProcessLiveness } from "../../kernel/reliability/process-tree.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { comparePackageVersions } from "../../utils/version-check.ts";
+import { teamIncarnation } from "../bots/bot-group-room.ts";
 import { englishText, type InterfaceText } from "../language/interface-text.ts";
 import {
 	MIN_ROUTINE_INTERVAL_MS,
@@ -22,7 +23,6 @@ import {
 	writeFileAtomicSync,
 } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { teamIncarnation } from "./bot-group-room.ts";
 import { MAX_RECENT_OUTCOME_KEYS } from "./persistent-bot-team-codecs.ts";
 import type {
 	PersistentBotRecord,

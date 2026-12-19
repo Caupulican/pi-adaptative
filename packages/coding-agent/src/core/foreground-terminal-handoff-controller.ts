@@ -40,7 +40,6 @@ import {
 	projectOutcome,
 	sameOutcomeAttempt,
 } from "./delegation/worker-outcome.ts";
-import { taskOutcomeId } from "./delegation/worker-outcome-codec.ts";
 import { workerTerminalOutputArtifact } from "./delegation/worker-terminal-output-artifact.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
@@ -48,6 +47,7 @@ import { conversationTurnOrigin, nativeAgentIdForAttempt } from "./orchestration
 import { selectedTaskAttempt } from "./orchestration/attempt-ordering.ts";
 import type { ArtifactContract, WorkerResultContract } from "./orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
+import { taskOutcomeId } from "./orchestration/worker-outcome-codec.ts";
 import {
 	BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE,
 	PROOF_SHEET_BATCH_MAX_BYTES,

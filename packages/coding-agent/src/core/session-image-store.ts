@@ -4,7 +4,7 @@ import { basename, isAbsolute, resolve } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
 import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { IMAGE_FORMATS, imageExtension } from "../utils/mime.ts";
-import { attachmentsDir } from "./agent-paths.ts";
+import { attachmentsDir } from "./storage/agent-paths.ts";
 import { ignoreMissing, isMissingFileError, withFileLockSync, writeFileAtomicSync } from "./util/atomic-file.ts";
 import {
 	BoundedReadError,

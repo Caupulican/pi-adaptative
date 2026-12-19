@@ -6,7 +6,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
-import type { OrchestrationHome } from "../agent-paths.ts";
 import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/contracts.ts";
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
 import { isLaneProcessTool } from "../autonomy/lane-tool-surface.ts";
@@ -20,6 +19,7 @@ import {
 import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
+import type { OrchestrationHome } from "../storage/agent-paths.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { readWorkerActionMutationProgress } from "./worker-action-journal.ts";

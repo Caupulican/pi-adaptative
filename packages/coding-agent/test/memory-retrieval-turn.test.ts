@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { createFileStoreMemoryProvider } from "../src/core/context/file-store-memory-provider.ts";
 import { shouldQueryLongTermMemory } from "../src/core/context/long-term-memory-trigger.ts";
 import { resolveMemoryPromptBudget } from "../src/core/context/memory-prompt-budget.ts";
+import type { MemoryProvider as ContextMemoryProvider } from "../src/core/context/memory-provider-contract.ts";
 import { memoryRetrievalTurn } from "../src/core/context/memory-retrieval.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { MemoryController } from "../src/core/memory-controller.ts";
@@ -83,17 +83,31 @@ it("rejects a report invalidated during retrieval or before composition and reus
 	try {
 		vi.spyOn(memory.getMemoryManager(), "hasActiveTurnSyncProvider").mockReturnValue(true);
 		let searches = 0;
-		memory.registerContextMemoryProvider({
-			...createFileStoreMemoryProvider({
-				providerId: "fixture",
-				memoryFilePath: join(root, "facts"),
-				userFilePath: join(root, "prefs"),
-			}),
+		const fixtureProvider: ContextMemoryProvider = {
+			id: "fixture",
+			label: "Fixture",
+			source: "custom_local",
+			capabilities: {
+				search: true,
+				fetch: false,
+				write: false,
+				delete: false,
+				shortTerm: true,
+				longTerm: true,
+				graph: false,
+				citations: false,
+				scopes: ["project"],
+				localOnly: true,
+			},
 			async search() {
 				if (++searches === 1) memory.scheduleTurnSync("update", "done");
 				return [];
 			},
-		});
+			async fetch() {
+				return undefined;
+			},
+		};
+		memory.registerContextMemoryProvider(fixtureProvider);
 		const messages: AgentMessage[] = [{ role: "user", timestamp: 7, content: "recall our previous work" }, custom];
 		const stale = await memory.runMemoryRetrieval(messages);
 		expect(memory.appendPromptMemory(messages, stale).isCurrent()).toBe(false);

@@ -1,6 +1,6 @@
 /** A chat switch transfers the editor immediately and commits the visible conversation after history loads. */
 import type { EditorTextRange } from "@caupulican/pi-tui";
-import type { ActiveChatTarget } from "../../core/delegation/bot-chat-target.ts";
+import type { ActiveChatTarget } from "../../core/bots/bot-chat-target.ts";
 import type { OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
 import type { ClipboardQueueState } from "../../presentation/clipboard-input.ts";
 

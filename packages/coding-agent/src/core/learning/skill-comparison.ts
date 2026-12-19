@@ -1,12 +1,12 @@
 /** Private project evidence for comparing two skill bodies on matched hosted-model tasks. */
 
 import { isDeepStrictEqual } from "node:util";
-import { stateFile } from "../agent-paths.ts";
 import { isPathWithinScope, realPathIdentity } from "../autonomy/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVELS } from "../orchestration/contracts.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import { computeSkillDigest } from "../skill-repair.ts";
 import { validateSkillName } from "../skills.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isCanonicalIsoTimestamp, isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";

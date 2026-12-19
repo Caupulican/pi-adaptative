@@ -33,6 +33,7 @@ import {
 	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 } from "../orchestration/task-runtime-state.ts";
 import { attemptAwaitsParent, attemptVerification } from "../orchestration/verification-identity.ts";
+import { evaluateReusableWorkerTaskAdmission } from "../orchestration/worker-fleet-limits.ts";
 import { assertWorkerReceiptAdmission, type WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { DEFAULT_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS } from "../settings/settings-rules.ts";
@@ -104,7 +105,6 @@ import {
 	deriveWorkerDispositionFromProjections,
 	workerHostVerdictView,
 } from "./worker-disposition.ts";
-import { evaluateReusableWorkerTaskAdmission } from "./worker-fleet-limits.ts";
 import { normalizeWorkerHaltReason, WorkerLaneHalts } from "./worker-halt.ts";
 import { type HostEventConsumingExecution, WorkerHostEventTransport } from "./worker-host-event-transport.ts";
 import {

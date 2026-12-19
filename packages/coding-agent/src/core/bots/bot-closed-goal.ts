@@ -9,7 +9,7 @@
 
 import { rmSync } from "node:fs";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
-import { botClosedGoalFile } from "../agent-paths.ts";
+import { botClosedGoalFile } from "../storage/agent-paths.ts";
 import { readTextIfPresent, writeFileAtomicSync } from "../util/atomic-file.ts";
 
 /** A closed goal: the session file instance that held it and the goal's identity. */

@@ -2,7 +2,6 @@ import { ownerSessionStorageRoots } from "../../../../src/core/orchestration/ses
 import "../builtin-install.ts";
 import { basename } from "node:path";
 import { expect } from "vitest";
-import { ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { canonicalPathScopeIdentity } from "../../../../src/core/autonomy/path-scope.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
@@ -23,6 +22,7 @@ import {
 	TASK_OWNERSHIP_RULE,
 	WORKER_ESCALATION_RULE,
 } from "../../../../src/core/provider-prompt-contracts.ts";
+import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import {
 	WIN32_TRANSIENT_RETRY_MAX_MS,

@@ -15,14 +15,14 @@ import { thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts
 import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { namedBotSessionRefusal, namedBotWindowRefusal } from "../bots/bot-execution-policy.ts";
+import { captureTeamScheduleTarget } from "../bots/bot-group-room.ts";
 import { botInboxStopWaiting } from "../bots/bot-inbox.ts";
-import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
-import { captureTeamScheduleTarget } from "../delegation/bot-group-room.ts";
 import type {
 	BotOperatorMessageDispatchResult,
 	BotOperatorMessageOptions,
-} from "../delegation/bot-operator-message-options.ts";
-import { BotUnreachableError } from "../delegation/bot-unreachable.ts";
+} from "../bots/bot-operator-message-options.ts";
+import { BotUnreachableError } from "../bots/bot-unreachable.ts";
+import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
 import type {
 	PersistentBotTeamStore,
 	TeamOperatorMessageDispatchResult,

@@ -7,8 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { configFile } from "../src/core/agent-paths.ts";
-import { botDaemonCommandArgs } from "../src/core/delegation/bot-daemon-command.ts";
+import { botDaemonCommandArgs } from "../src/core/bots/bot-daemon-command.ts";
 import { claimBotDaemonLease } from "../src/core/delegation/bot-daemon-launch.ts";
 import { DAEMON_STALE_MS } from "../src/core/delegation/bot-team-routine-helpers.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
@@ -26,6 +25,7 @@ import { JobStore, placedJobFinished, publishRunner } from "../src/core/remote/j
 import { JobTransport } from "../src/core/remote/job-transport.ts";
 import { LinkClient } from "../src/core/remote/link-client.ts";
 import { enrollJoin, renameIdentity } from "../src/core/remote/registry.ts";
+import { configFile } from "../src/core/storage/agent-paths.ts";
 import { SYSTEM_TIMER_SOURCE } from "../src/core/util/timer-port.ts";
 
 const poll = { interval: 50, timeout: 30_000 };

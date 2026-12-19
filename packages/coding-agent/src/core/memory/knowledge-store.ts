@@ -3,8 +3,8 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { knowledgeDatabaseFile } from "../agent-paths.ts";
-import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { knowledgeDatabaseFile } from "../storage/agent-paths.ts";
+import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { KNOWLEDGE_COLLECTION_SCHEMA, KnowledgeCollectionJournal } from "./knowledge-collection-journal.ts";

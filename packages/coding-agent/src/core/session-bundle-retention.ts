@@ -6,17 +6,6 @@ import { isValidSessionId } from "../kernel/session/session-identity.ts";
 import { sweepSessionLeaseRegistries } from "../kernel/session/session-lease-sweep.ts";
 import { toPosixPath } from "../kernel/utils/paths.ts";
 import { pruneExpiredAgentWork } from "./agent-disk-retention.ts";
-import {
-	BOTS_DIR_NAME,
-	botHomeHostLockFile,
-	capabilityArtifactsDir,
-	type OrchestrationHome,
-	orchestrationSessionDir,
-	orchestrationSessionsDir,
-	ownerOrchestrationHome,
-	sessionRootMailboxFile,
-	sessionsDir,
-} from "./agent-paths.ts";
 import { historyReferencedSessionIds } from "./bots/bot-history.ts";
 import {
 	type BotHomeHold,
@@ -54,6 +43,17 @@ import { listEntries } from "./process-matrix/store.ts";
 import { removeDeadProcessLock } from "./remote/host-lock.ts";
 import { type GoneSessionSettlement, settleGoneSessionRoutines } from "./routines/routine-origin-settlement.ts";
 import { holderPlace } from "./session-switch-failures.ts";
+import {
+	BOTS_DIR_NAME,
+	botHomeHostLockFile,
+	capabilityArtifactsDir,
+	type OrchestrationHome,
+	orchestrationSessionDir,
+	orchestrationSessionsDir,
+	ownerOrchestrationHome,
+	sessionRootMailboxFile,
+	sessionsDir,
+} from "./storage/agent-paths.ts";
 import { readDirectoryEntriesIfPresent } from "./util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync } from "./util/bounded-file.ts";
 import { isPlainRecord } from "./util/value-guards.ts";

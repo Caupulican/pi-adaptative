@@ -2,12 +2,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { expect, it } from "vitest";
-import {
-	orchestrationSessionDir,
-	orchestrationSessionsDir,
-	ownerOrchestrationHome,
-	sessionRootMailboxFile,
-} from "../src/core/agent-paths.ts";
 import { botHomeOf } from "../src/core/bots/bot-home.ts";
 import { obligationLedgerFile } from "../src/core/delegation/obligation-ledger.ts";
 import { SessionRootMailbox } from "../src/core/delegation/session-root-mailbox.ts";
@@ -15,6 +9,12 @@ import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.
 import { workerMailboxPath, writeWorkerMailboxRecord } from "../src/core/delegation/worker-mailbox-record.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
 import { SESSION_BUNDLE_MAX_AGE_MS, sweepSessionBundles } from "../src/core/session-bundle-retention.ts";
+import {
+	orchestrationSessionDir,
+	orchestrationSessionsDir,
+	ownerOrchestrationHome,
+	sessionRootMailboxFile,
+} from "../src/core/storage/agent-paths.ts";
 
 it("holds all obligations until both inboxes are readable and independently settleable", async () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-retention-mailboxes-"));

@@ -8,7 +8,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
-import { stateFile } from "../agent-paths.ts";
 import { outwardDraftStates } from "../agent-session-edge.ts";
 import {
 	type OwnerDecisionsStatus,
@@ -29,6 +28,7 @@ import { listPlanViews, type PlanView } from "../plan/plan-view.ts";
 import { actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { ownerTypedText } from "../security/owner-paste-boundary.ts";
 import type { SessionBranchEntrySource } from "../session-snapshot.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { ownerFollowUpPath, readOwnerFollowUps } from "../system-one/owner-question-routing.ts";
 import type { LiveRunOrigin } from "../turn-origin.ts";
 import { messageContentText } from "../util/message-content-text.ts";

@@ -1,7 +1,7 @@
 /** Persist path aliases and their scan cursor. Opening older session indexes preserves all existing tables. */
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "./sqlite-database.ts";
+import { existsSync } from "node:fs";
+import type { SqliteDatabase } from "../storage/sqlite-database.ts";
+import { openSqliteStore, type SqliteStoreDatabase, withStoreTransaction } from "../storage/sqlite-store.ts";
 
 export const SQLITE_RUNTIME_INDEX_SCHEMA_VERSION = 2;
 
@@ -10,13 +10,13 @@ export interface SqliteRuntimeIndexOptions {
 	busyTimeoutMs?: number;
 }
 
-function currentSchemaVersion(database: SqliteDatabase): number {
+function currentSchemaVersion(database: SqliteDatabase | SqliteStoreDatabase): number {
 	const row = database.prepare("PRAGMA user_version").get();
 	const value = row?.user_version;
 	return typeof value === "number" ? value : 0;
 }
 
-export function migrateSqliteRuntimeIndex(database: SqliteDatabase): void {
+export function migrateSqliteRuntimeIndex(database: SqliteDatabase | SqliteStoreDatabase): void {
 	const version = currentSchemaVersion(database);
 	if (version > SQLITE_RUNTIME_INDEX_SCHEMA_VERSION) {
 		throw new Error(
@@ -24,7 +24,7 @@ export function migrateSqliteRuntimeIndex(database: SqliteDatabase): void {
 		);
 	}
 
-	withSqliteTransaction(
+	withStoreTransaction(
 		database,
 		() => {
 			database.exec(`
@@ -76,7 +76,7 @@ export interface SqlitePathAliasStore extends SqlitePathAliasReadOnlyStore {
 }
 
 /** These statements are shared by the writer and export's read-only connection. */
-function preparePathAliasReads(database: SqliteDatabase): Pick<SqlitePathAliasReadOnlyStore, "list" | "getMeta"> {
+function preparePathAliasReads(database: SqliteStoreDatabase): Pick<SqlitePathAliasReadOnlyStore, "list" | "getMeta"> {
 	const listAll = database.prepare(
 		"SELECT full_path, alias_id, created_at_turn FROM path_aliases ORDER BY created_at_turn, alias_id",
 	);
@@ -97,10 +97,16 @@ function preparePathAliasReads(database: SqliteDatabase): Pick<SqlitePathAliasRe
 }
 
 export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): SqlitePathAliasStore {
-	if (options.databasePath !== ":memory:") mkdirSync(dirname(options.databasePath), { recursive: true });
-	return constructSqliteDatabase(options, (database) => {
-		database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-		migrateSqliteRuntimeIndex(database);
+	const store = openSqliteStore({
+		databasePath: options.databasePath,
+		...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
+		schemaVersion: SQLITE_RUNTIME_INDEX_SCHEMA_VERSION,
+		migrate: (database) => {
+			migrateSqliteRuntimeIndex(database);
+		},
+	});
+	const { database } = store;
+	try {
 		const { list, getMeta } = preparePathAliasReads(database);
 		const insert = database.prepare(
 			"INSERT INTO path_aliases(full_path, alias_id, created_at_turn) VALUES(?, ?, ?) ON CONFLICT(full_path) DO NOTHING",
@@ -120,7 +126,7 @@ export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): 
 			upsert,
 			upsertMany(rows: readonly SqlitePathAliasRow[]): void {
 				if (rows.length === 0) return;
-				withSqliteTransaction(
+				withStoreTransaction(
 					database,
 					() => {
 						for (const row of rows) upsert(row);
@@ -137,7 +143,7 @@ export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): 
 			},
 			insertScanned(fingerprints: readonly string[]): void {
 				if (fingerprints.length === 0) return;
-				withSqliteTransaction(
+				withStoreTransaction(
 					database,
 					() => {
 						for (const fingerprint of fingerprints) insertScanned.run(fingerprint);
@@ -146,13 +152,18 @@ export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): 
 				);
 			},
 			close(): void {
-				try {
-					database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-				} catch {}
-				database[Symbol.dispose]();
+				// openSqliteStore performs a best-effort PASSIVE checkpoint (never TRUNCATE) and always disposes.
+				store.close();
 			},
 		};
-	});
+	} catch (error) {
+		try {
+			store.close();
+		} catch (cleanup) {
+			throw new AggregateError([error, cleanup], "SQLite runtime-index construction and cleanup failed");
+		}
+		throw error;
+	}
 }
 
 /** An export may inspect another session. It must not create, migrate or checkpoint its index. */
@@ -160,8 +171,18 @@ export function openPathAliasStoreReadOnly(
 	options: SqliteRuntimeIndexOptions,
 ): SqlitePathAliasReadOnlyStore | undefined {
 	if (!existsSync(options.databasePath)) return undefined;
-	return constructSqliteDatabase({ ...options, readOnly: true }, (database) => ({
-		...preparePathAliasReads(database),
-		close: () => database[Symbol.dispose](),
-	}));
+	const store = openSqliteStore({ ...options, readOnly: true });
+	try {
+		return {
+			...preparePathAliasReads(store.database),
+			close: () => store.close(),
+		};
+	} catch (error) {
+		try {
+			store.close();
+		} catch (cleanup) {
+			throw new AggregateError([error, cleanup], "SQLite runtime-index read-only open and cleanup failed");
+		}
+		throw error;
+	}
 }

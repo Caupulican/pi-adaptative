@@ -1,30 +1,34 @@
 import type { Usage } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
+import type { ToolCatalogPort } from "../../kernel/tool-catalog-port.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageBroker } from "../delegation/bot-message-contract.ts";
-import { TypeSafeEvidenceMaterializer } from "../review/typesafe-evidence-materializer.ts";
 import type { TypeSafeEvidenceStore } from "../review/typesafe-evidence-store.ts";
-import { SystemOneReviewer } from "../review/typesafe-reviewer.ts";
-import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
+import type { SystemOneReviewer } from "../review/typesafe-reviewer.ts";
+import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import { createArtifactRetrieveTool } from "../tools/artifact-retrieve.ts";
-import { createBotMessageToolDefinition } from "../tools/bot-message.ts";
-import {
-	createRunToolkitScriptToolDefinition,
-	type RunToolkitScriptDependencies,
-} from "../tools/run-toolkit-script.ts";
-import { createReadOnlySkillToolDefinition, type ReadOnlySkillBroker } from "../tools/skill.ts";
-import {
-	createSkillAuditToolDefinition,
-	DEFAULT_WORKER_SKILL_AUDIT_MAX_COMPARISON_PAIRS,
-	DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS,
-	DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS,
-	type SkillAuditToolOptions,
-} from "../tools/skill-audit.ts";
-import { createSystemOneToolDefinition } from "../tools/systemone.ts";
-import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
 import { WORKER_FORBIDDEN_TOOLS, WORKER_LEAF_LANE_ONLY_FORBIDDEN_TOOLS } from "../worker-tool-ceiling.ts";
+
+let defaultToolCatalog: ToolCatalogPort | undefined;
+
+/**
+ * Register the Layer 5 `ToolCatalogPort` implementation from the Layer 6 composition root
+ * (`sdk.ts` / `runtime-builder.ts`) so `core/autonomy/*` never imports `core/tools/*`.
+ */
+export function registerDefaultToolCatalog(catalog: ToolCatalogPort): void {
+	defaultToolCatalog = catalog;
+}
+
+/** Return the registered `ToolCatalogPort`, failing explicitly if L6 bootstrap never wired one. */
+export function getDefaultToolCatalog(): ToolCatalogPort {
+	if (!defaultToolCatalog) {
+		throw new Error(
+			"ToolCatalogPort is not registered. Pass `toolCatalog` explicitly or call `registerDefaultToolCatalog(createToolCatalog())` from L6 bootstrap (`sdk.ts` / `runtime-builder.ts`).",
+		);
+	}
+	return defaultToolCatalog;
+}
 
 /**
  * Host-owned inputs available while constructing one fresh worker tool.
@@ -68,6 +72,72 @@ export type WorkerToolAdapterMaterialization =
 	| { ok: true; tool: AgentTool<TSchema, unknown> }
 	| { ok: false; reason: string };
 
+/** Structural shape matching `ToolkitScript` without importing `core/toolkit/*` or `core/tools/*`. */
+export interface WorkerToolkitScript {
+	name: string;
+	description: string;
+	aliases?: string[];
+	runner: "uv" | "powershell" | "bash";
+	path: string;
+	danger?: boolean;
+}
+
+/** Structural shape matching `ScriptExecution`. */
+export interface WorkerToolkitScriptExecution {
+	exitCode: number | null;
+	stdout: string;
+	stderr: string;
+	durationMs: number;
+	timedOut: boolean;
+}
+
+/** Structural shape matching `RunToolkitScriptDependencies`. */
+export interface WorkerToolkitScriptSource {
+	getScripts: () => WorkerToolkitScript[];
+	execute: (
+		script: WorkerToolkitScript,
+		args: readonly string[],
+		signal?: AbortSignal,
+	) => Promise<WorkerToolkitScriptExecution>;
+	artifactStore?: ArtifactStore;
+	interpret?: (request: string, scripts: readonly WorkerToolkitScript[]) => Promise<unknown>;
+	authorize?: (
+		request: { readonly script: WorkerToolkitScript; readonly args: readonly string[] },
+		signal?: AbortSignal,
+	) =>
+		| Promise<{ authorized: boolean; reason?: string; correction?: string }>
+		| { authorized: boolean; reason?: string; correction?: string };
+}
+
+/** Structural shape matching `Pick<SkillDiscovery, "previewSkillHeaders" | "restoreSkillHeaders">` without importing L4. */
+export interface WorkerSkillHeaderDiscovery {
+	restoreSkillHeaders(
+		readRecord: (id: string) =>
+			| {
+					readonly content: string | undefined;
+					readonly record: unknown;
+			  }
+			| undefined,
+	): void;
+	previewSkillHeaders(inventory?: readonly any[], isEligible?: (skill: any) => boolean): readonly any[];
+}
+
+/** Structural shape matching `ReadOnlySkillBroker`. */
+export interface WorkerReadOnlySkillBroker {
+	search(query: string, signal?: AbortSignal): unknown;
+	readonly headers?: WorkerSkillHeaderDiscovery;
+	read(name: string): unknown;
+}
+
+/** Structural shape matching bounded worker `SkillAuditToolOptions`. */
+export interface WorkerSkillAuditSource {
+	getSkills?: () => readonly unknown[];
+	redactPath: (path: string) => string;
+	maxSkills?: number;
+	maxComparisonPairs?: number;
+	maxDraftFieldChars?: number;
+}
+
 export interface WorkerToolAdapterSources {
 	botMessages?: BotMessageBroker;
 	/** Host-owned credential lookup; workers receive judgments, never credential access. */
@@ -77,41 +147,11 @@ export interface WorkerToolAdapterSources {
 	/** The parent session's context-GC store: a forked worker can retrieve the stubs it inherited. */
 	getContextGcStoreDir?: () => string | undefined;
 	/** Host-owned script registry and bounded executor. */
-	runToolkitScript?: RunToolkitScriptDependencies;
+	runToolkitScript?: WorkerToolkitScriptSource;
 	/** Optional brokered read-only skill surface. */
-	skill?: ReadOnlySkillBroker;
+	skill?: WorkerReadOnlySkillBroker;
 	/** Optional read-only skill audit broker with host-path redaction. */
-	skillAudit?: Pick<SkillAuditToolOptions, "getSkills" | "maxSkills" | "maxComparisonPairs" | "maxDraftFieldChars"> &
-		Required<Pick<SkillAuditToolOptions, "redactPath">>;
-}
-
-function composeCredentialExposureBoundaries(
-	host: CredentialExposureBoundary | undefined,
-	lane: CredentialExposureBoundary | undefined,
-): CredentialExposureBoundary | undefined {
-	if (!host) return lane;
-	if (!lane) return host;
-	const hostTextRedactor = host.createSensitiveTextRedactor;
-	const laneTextRedactor = lane.createSensitiveTextRedactor;
-	return {
-		protectedFiles: [...new Set([...(host.protectedFiles ?? []), ...(lane.protectedFiles ?? [])])],
-		protectedDirectories: [...new Set([...(host.protectedDirectories ?? []), ...(lane.protectedDirectories ?? [])])],
-		searchableFiles: [...new Set([...(host.searchableFiles ?? []), ...(lane.searchableFiles ?? [])])],
-		...((host.agentDir ?? lane.agentDir) ? { agentDir: host.agentDir ?? lane.agentDir } : {}),
-		redactSensitiveText: (text, additionalValues) =>
-			host.redactSensitiveText(lane.redactSensitiveText(text), additionalValues),
-		...(hostTextRedactor && laneTextRedactor
-			? {
-					createSensitiveTextRedactor: (additionalValues?: readonly string[]) => {
-						const laneRedact = laneTextRedactor.call(lane);
-						const hostRedact = hostTextRedactor.call(host, additionalValues);
-						return (text: string) => hostRedact(laneRedact(text));
-					},
-				}
-			: {}),
-		...(host.getSensitiveValues ? { getSensitiveValues: () => host.getSensitiveValues?.() ?? [] } : {}),
-		...((lane.getPathProbe ?? host.getPathProbe) ? { getPathProbe: lane.getPathProbe ?? host.getPathProbe } : {}),
-	};
+	skillAudit?: WorkerSkillAuditSource;
 }
 
 /**
@@ -169,113 +209,26 @@ export class WorkerToolAdapterRegistry {
 }
 
 /** Build the default safe adapters from host-owned brokers. Omitted sources stay unsupported. */
-export function createWorkerToolAdapterRegistry(sources: WorkerToolAdapterSources = {}): WorkerToolAdapterRegistry {
+export function createWorkerToolAdapterRegistry(
+	sources: WorkerToolAdapterSources = {},
+	toolCatalog?: ToolCatalogPort,
+): WorkerToolAdapterRegistry {
 	const registry = new WorkerToolAdapterRegistry();
-	if (sources.botMessages) {
-		const broker = sources.botMessages;
+	const hasSources = Boolean(
+		sources.botMessages ||
+			sources.systemOne ||
+			sources.artifactStore ||
+			sources.runToolkitScript ||
+			sources.skill ||
+			sources.skillAudit,
+	);
+	if (!hasSources) return registry;
+	const catalog = toolCatalog ?? getDefaultToolCatalog();
+	for (const adapter of catalog.createDefaultWorkerAdapters(sources)) {
 		registry.register({
-			name: BOT_MESSAGE_TOOL_NAME,
-			description: "Message existing bots through the parent-owned mailbox.",
-			create: () => {
-				const definition = createBotMessageToolDefinition(broker);
-				return wrapToolDefinition({
-					...definition,
-					promptSnippet: definition.description,
-				});
-			},
-		});
-	}
-	if (sources.systemOne) {
-		const dependencies = sources.systemOne;
-		registry.register({
-			name: SYSTEM_ONE_TOOL_NAME,
-			description: "Use System One through the host-owned review service.",
-			create: (context) => {
-				const credentialBoundary = composeCredentialExposureBoundaries(
-					dependencies.credentialBoundary,
-					context.credentialBoundary,
-				);
-				const definition = createSystemOneToolDefinition(
-					new SystemOneReviewer(dependencies),
-					dependencies.evidenceStore,
-					context.reportUsage,
-					new TypeSafeEvidenceMaterializer({
-						getCwd: () => context.cwd,
-						...(sources.artifactStore ? { artifactStore: sources.artifactStore } : {}),
-						...(credentialBoundary ? { credentialBoundary } : {}),
-					}),
-				);
-				// Isolated workers receive the full tool description as their provider description.
-				return wrapToolDefinition<typeof definition.parameters, unknown>({
-					...definition,
-					promptSnippet: definition.description,
-				});
-			},
-		});
-	}
-	if (sources.artifactStore) {
-		registry.register({
-			name: "artifact_retrieve",
-			description: "Retrieve a bounded slice from a host-owned packed tool-output artifact.",
-			create: (context) =>
-				createArtifactRetrieveTool(context.cwd, {
-					artifactStore: sources.artifactStore,
-					...(sources.getContextGcStoreDir ? { getContextStoreDir: sources.getContextGcStoreDir } : {}),
-				}),
-		});
-	}
-	if (sources.runToolkitScript) {
-		registry.register({
-			name: "run_toolkit_script",
-			description: "Run a registered toolkit script through the host-owned bounded executor.",
-			create: (context) => {
-				const dependencies = sources.runToolkitScript!;
-				return wrapToolDefinition(
-					createRunToolkitScriptToolDefinition({
-						...dependencies,
-						getScripts: () =>
-							dependencies
-								.getScripts()
-								.filter(
-									(script) =>
-										!context.credentialBoundary ||
-										!isProtectedCredentialPath(script.path, context.cwd, context.credentialBoundary),
-								),
-					}),
-				);
-			},
-		});
-	}
-	if (sources.skill) {
-		registry.register({
-			name: "skill",
-			description: "Use the host-owned read-only skill broker.",
-			create: () => wrapToolDefinition(createReadOnlySkillToolDefinition(sources.skill!)),
-		});
-	}
-	if (sources.skillAudit) {
-		const skillAudit = sources.skillAudit;
-		registry.register({
-			name: "skill_audit",
-			description: "Audit skills through the host-owned read-only broker.",
-			create: (context) =>
-				wrapToolDefinition(
-					createSkillAuditToolDefinition(context.cwd, {
-						...skillAudit,
-						maxSkills: Math.min(
-							skillAudit.maxSkills ?? DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS,
-							DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS,
-						),
-						maxComparisonPairs: Math.min(
-							skillAudit.maxComparisonPairs ?? DEFAULT_WORKER_SKILL_AUDIT_MAX_COMPARISON_PAIRS,
-							DEFAULT_WORKER_SKILL_AUDIT_MAX_COMPARISON_PAIRS,
-						),
-						maxDraftFieldChars: Math.min(
-							skillAudit.maxDraftFieldChars ?? DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS,
-							DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS,
-						),
-					}),
-				),
+			name: adapter.name,
+			description: adapter.description,
+			create: (context) => adapter.create(context),
 		});
 	}
 	return registry;

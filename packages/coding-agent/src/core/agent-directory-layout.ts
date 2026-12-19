@@ -1,6 +1,6 @@
 import { type Dir, existsSync, opendirSync } from "node:fs";
 import { resolve } from "node:path";
-import { isCanonicalAgentRootEntry } from "./agent-paths.ts";
+import { isCanonicalAgentRootEntry } from "./storage/agent-paths.ts";
 
 const MAX_SCANNED_ROOT_ENTRIES = 10_000;
 const MAX_REPORTED_ROOT_ENTRIES = 64;

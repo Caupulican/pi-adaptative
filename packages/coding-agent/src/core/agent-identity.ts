@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { harnessLog } from "../kernel/harness-log.ts";
-import { configFile } from "./agent-paths.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
+import { configFile } from "./storage/agent-paths.ts";
 
 /** Name the agent uses when `<agentDir>/soul.md` is absent or names nobody. */
 export const DEFAULT_AGENT_NAME = "Pi-Adaptative";

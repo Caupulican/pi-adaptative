@@ -16,7 +16,6 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { PersistedParentInput } from "../kernel/session/parent-input-ledger.ts";
 import type { AgentMessage } from "../kernel/types.ts";
-import { orchestrationEventStoreDir } from "./agent-paths.ts";
 import type {
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
@@ -33,8 +32,16 @@ import {
 } from "./autonomy-status/autonomy-status.ts";
 import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
 import { replayUnlandedPendingTerminals } from "./background-tool-task-idempotency.ts";
+import { botExecutionRoute, botToolListEntry, leaderDelegationLimits } from "./bots/bot-creation.ts";
+import type { BotDaemonStopResult } from "./bots/bot-daemon-stop.ts";
+import { displayNameFor } from "./bots/bot-naming.ts";
+import type { BotOperatorMessageOptions } from "./bots/bot-operator-message-options.ts";
+import { planBotPorts } from "./bots/bot-plan-target.ts";
 import { BotRoster } from "./bots/bot-roster.ts";
+import { BotRuntimeBindings } from "./bots/bot-runtime-bindings.ts";
 import { attachBotSessions } from "./bots/bot-session-ports.ts";
+import { subscribeBotTeamUpdates } from "./bots/bot-team-updates.ts";
+import { botWorkerPorts } from "./bots/bot-worker-ports.ts";
 import { RootBots } from "./bots/root-bots.ts";
 import { rootTeamCommands } from "./bots/root-team-commands.ts";
 import { type AwayChannelStatus, readAwayChannelStatus } from "./channels/away-channels.ts";
@@ -43,18 +50,10 @@ import { createLaneSessionChannels } from "./channels/lane-session-channels.ts";
 import type { SessionChannels } from "./channels/session-channels.ts";
 import { deliverSpawnedUsageReceipt } from "./cost/spawned-usage-receipt.ts";
 import { BotChatTranscript } from "./delegation/bot-chat-transcript.ts";
-import { botExecutionRoute, botToolListEntry, leaderDelegationLimits } from "./delegation/bot-creation.ts";
 import { BotDaemonKeeper } from "./delegation/bot-daemon-keeper.ts";
 import type { BotDaemonLaunchResult } from "./delegation/bot-daemon-launch.ts";
-import type { BotDaemonStopResult } from "./delegation/bot-daemon-stop.ts";
 import { BotLifecycleController } from "./delegation/bot-lifecycle-controller.ts";
-import { displayNameFor } from "./delegation/bot-naming.ts";
 import { BotOperatorDispatch } from "./delegation/bot-operator-dispatch.ts";
-import type { BotOperatorMessageOptions } from "./delegation/bot-operator-message-options.ts";
-import { planBotPorts } from "./delegation/bot-plan-target.ts";
-import { BotRuntimeBindings } from "./delegation/bot-runtime-bindings.ts";
-import { subscribeBotTeamUpdates } from "./delegation/bot-team-updates.ts";
-import { botWorkerPorts } from "./delegation/bot-worker-ports.ts";
 import {
 	createForegroundTranscriptWrites,
 	type ForegroundTranscriptWriteDeps,
@@ -189,6 +188,7 @@ import type { RoutineToolFields, RoutineToolView } from "./routines/routine-tool
 import { SessionRoutines } from "./routines/session-routines.ts";
 import { joinShutdownOperations } from "./session-shutdown.ts";
 import { getActiveSessionBranchEntries } from "./session-snapshot.ts";
+import { orchestrationEventStoreDir } from "./storage/agent-paths.ts";
 import { createPlanToolDefinition } from "./tools/plan.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 import { GithubWatchLink } from "./watches/github-watch-poller.ts";

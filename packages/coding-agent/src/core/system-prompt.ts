@@ -4,6 +4,7 @@
 
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { TOOL_FAILURE_RETRY_MODEL_RULE } from "../kernel/index.ts";
+import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
 import { localDayKey } from "../kernel/utils/local-day.ts";
 import { codeModePrompt } from "./codemode/wiring.ts";
 import { LEAD_REVIEW_RULE } from "./delegation/review-loop.ts";
@@ -20,7 +21,6 @@ import {
 	TASK_OWNERSHIP_RULE,
 } from "./provider-prompt-contracts.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
-import { PLAN_TOOL_NAME } from "./tools/plan-tool-name.ts";
 import { workspaceSnapshotLine } from "./workspace-snapshot.ts";
 
 export { OWNER_AUTHORIZATION_RULE };

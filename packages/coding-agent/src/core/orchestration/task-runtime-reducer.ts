@@ -1,11 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { isPositiveSafeInteger } from "../../kernel/utils/value-guards.ts";
 import type { JsonObject } from "../autonomy/contracts.ts";
-import {
-	storedOutcomeFromValue,
-	taskEscalationRecordFromValue,
-	taskOutcomeId,
-} from "../delegation/worker-outcome-codec.ts";
 import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
 import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { applyHostEvent, replaceHostEventSubscriptions } from "../events/host-event-reducer.ts";
@@ -121,6 +116,7 @@ import {
 	taskStatusWithVerification,
 	verificationSubjectAttempt,
 } from "./verification-identity.ts";
+import { storedOutcomeFromValue, taskEscalationRecordFromValue, taskOutcomeId } from "./worker-outcome-codec.ts";
 import { workerReceiptAcknowledgementFor } from "./worker-receipt-publication.ts";
 
 function updateObjectiveStatus(

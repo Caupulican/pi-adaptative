@@ -10,7 +10,6 @@ import { buildCommandCodeRequest } from "../../ai/src/providers/command-code-req
 import { createToolNameMap } from "../../ai/src/utils/tool-names.ts";
 import { parseArgs } from "../src/cli/args.ts";
 import { listModels } from "../src/cli/list-models.ts";
-import { cacheFile, configFile } from "../src/core/agent-paths.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
@@ -19,6 +18,7 @@ import { refreshCommandCodeCatalog } from "../src/core/models/command-code-catal
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { cacheFile, configFile } from "../src/core/storage/agent-paths.ts";
 import { withFileLock } from "../src/core/util/atomic-file.ts";
 import { SessionManager } from "../src/kernel/node.ts";
 import {

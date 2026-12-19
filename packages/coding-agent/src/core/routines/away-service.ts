@@ -33,9 +33,8 @@ import { APP_NAME } from "../../config.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
-import { configFile, stateFile } from "../agent-paths.ts";
+import { BOT_DAEMON_COMMAND } from "../bots/bot-daemon-command.ts";
 import { daemonServiceEnvironment, environmentOnlyCredentialNames } from "../daemon-environment.ts";
-import { BOT_DAEMON_COMMAND } from "../delegation/bot-daemon-command.ts";
 import {
 	daemonLeasePath,
 	isOlderDaemonBuild,
@@ -48,6 +47,7 @@ import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.t
 import { interfaceText } from "../language/interface-text.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
 import type { RoutineAwayAutostart } from "../settings/settings-schema.ts";
+import { configFile, stateFile } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";

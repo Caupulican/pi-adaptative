@@ -4,11 +4,11 @@ import type { AgentToolCall, BeforeToolCallResult } from "../../kernel/index.ts"
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { checkSoulText, DEFAULT_AGENT_NAME, SOUL_FILE_NAME } from "../agent-identity.ts";
-import { configFile, soulLockFile } from "../agent-paths.ts";
 import { canonicalPathScopeIdentity, safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import type { InterfaceText } from "../language/interface-text.ts";
+import { configFile, soulLockFile } from "../storage/agent-paths.ts";
 import type { SemanticEvaluationRecord } from "../system-one/semantic-evaluation-ledger.ts";
 import { SYSTEM_ONE_NO_ENGINE_CAUSE } from "../system-one/semantic-plane-health.ts";
 import {

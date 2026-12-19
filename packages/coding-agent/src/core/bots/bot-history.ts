@@ -33,14 +33,14 @@ import {
 } from "../../kernel/session/worker-transcript-reference.ts";
 import { sessionsDir as rootSessionsDir } from "../../kernel/storage/paths.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { botHistoryFile, botHistoryScanFile } from "../agent-paths.ts";
-import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, directBindingAlias, isBotId } from "../delegation/bot-runtime-bindings.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { botHistoryFile, botHistoryScanFile } from "../storage/agent-paths.ts";
 import { readDirectoryEntriesIfPresent, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { ensureBotHome, writeBotHomeJsonIfChanged } from "./bot-home.ts";
 import { readTranscriptMessages } from "./bot-remote-view.ts";
+import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, directBindingAlias, isBotId } from "./bot-runtime-bindings.ts";
 import type { BotSessionHolds } from "./bot-session-holds.ts";
 
 /** Runs one bot's index keeps, the newest. */

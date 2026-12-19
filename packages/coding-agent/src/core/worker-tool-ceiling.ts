@@ -4,9 +4,10 @@
  */
 
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
+import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
+import { BOT_TOOL_NAME } from "./bots/bot-creation.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channels/channel-tool-names.ts";
 import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
-import { BOT_TOOL_NAME } from "./delegation/bot-creation.ts";
 import { TASK_EVENTS_TOOL_NAME } from "./events/host-event-tool-names.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "./goals/goal-tool-names.ts";
 import { KNOWLEDGE_TOOL_NAME } from "./memory/knowledge-tool.ts";
@@ -18,7 +19,6 @@ import { hasCataloguedToolCapabilityPolicy } from "./tool-capability-policy.ts";
 import { ASSIGN_TOOL_NAME } from "./tools/assign-tool-name.ts";
 import { DECISION_LEDGER_READ_TOOL_NAME } from "./tools/decision-ledger-read.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
-import { PLAN_TOOL_NAME } from "./tools/plan-tool-name.ts";
 
 /**
  * Tools forbidden on EVERY worker surface (in-process leaf lanes and worker processes): agent

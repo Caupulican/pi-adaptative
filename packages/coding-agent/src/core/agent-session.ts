@@ -3,7 +3,6 @@ import type { Api, AssistantMessage, ImageContent, Model, TextContent, Usage } f
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { cleanupSessionResources } from "@caupulican/pi-ai/session-resources";
 import { streamSimple } from "@caupulican/pi-ai/stream";
-import { VERSION, VERSION_SOURCE_AVAILABLE } from "../config.ts";
 import type { Agent } from "../kernel/agent.ts";
 import type { CompactionResult, CompactionSettings } from "../kernel/compaction/compaction.ts";
 import type { SessionCoworkPort } from "../kernel/cowork-contracts.ts";
@@ -20,7 +19,6 @@ import { screenAcquisition } from "./acquisition/acquisition-boundary.ts";
 import type { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import { readAgentIdentity } from "./agent-identity.ts";
-import { resourceDir, stateFile } from "./agent-paths.ts";
 import {
 	type AgentSessionAgentHookPorts,
 	installSessionRequestHooks,
@@ -179,7 +177,6 @@ import {
 	type AutoLearnProposalSet,
 	applyAutoLearnProposals as decideAutoLearnProposals,
 } from "./learning/auto-learn-proposals.ts";
-import { DURABLE_LEARNING_MEMORY_POLICY_VERSION, DurableLearningState } from "./learning/durable-learning-state.ts";
 import type { LearningAuditRecord } from "./learning/learning-audit.ts";
 import { appendLearningDecisionSnapshot, getLearningDecisionSnapshots } from "./learning/session-learning-decision.ts";
 import { type CurationProposals, SkillCurator } from "./learning/skill-curator.ts";
@@ -314,6 +311,7 @@ import { resolveActiveSkillBodyByteLimit, SkillVaultController } from "./skill-v
 import { skillsForSessionRole } from "./skills.ts";
 import { SoulController } from "./soul/soul-controller.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
+import { resourceDir, stateFile } from "./storage/agent-paths.ts";
 import type { WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
 import { formatClarificationQuestion } from "./system-one/clarification.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
@@ -523,7 +521,6 @@ export class AgentSession {
 	private _branchGeneration = 0;
 	/** Owns the lifetime of the one detached end-of-work reflection turn; see reflection-turn-lifecycle.ts. */
 	private readonly _reflectionTurnLifecycle: ReflectionTurnLifecycle;
-	private readonly _durableLearningState: DurableLearningState | undefined; // root-owned; skipped in ICM mode
 	/** Root current-turn reflection cue + explicit learning-apply/rollback compatibility path. */
 	private readonly _reflection: ReflectionController;
 	/** Durable goal lifecycle, accounting, and raw continuation loop. */
@@ -803,6 +800,7 @@ export class AgentSession {
 			getContextUsage,
 			getDecisionLedger: () => this.getDecisionLedger(),
 			advancePromptDate: () => this._systemPromptBuilder.advancePromptDate(),
+			drainDeferredSkills: (reason) => this._skillVault.drainDeferredAtColdMoment(reason),
 			isLiveReloadBusy: () => this._disposed || this._foregroundRecovery.isForegroundOccupied,
 			isLiveReloadCompacting: () => this.isCompacting,
 			getLiveReloadGeneration: () => this._branchGeneration,
@@ -1030,9 +1028,8 @@ export class AgentSession {
 		this._timers = config.timers;
 		const pinHost = { isDisposed, warn: (message: string) => this.emitHostWarning(message) };
 		if (this._caps.answersForCheckout) void reportGithubOriginPinForSession(this._cwd, this.sessionManager, pinHost);
-		const legacyLearning = this._caps.ownsLearning && this.getMemorySystem() !== "icm";
-		this._durableLearningState = legacyLearning ? DurableLearningState.forAgentDir(agentDir) : undefined;
 		this._skillVault = new SkillVaultController({
+			isWarmTurn: () => !this._cache.isSystemPromptCold(),
 			getSkills: () => skillsForSessionRole(this._resourceLoader.getActiveSkills()),
 			getFullSkills: () => skillsForSessionRole(this._resourceLoader.getSkills().skills),
 			refreshSkills: (onBlocked) => this._resourceLoader.refreshSkills?.(onBlocked),
@@ -1984,9 +1981,6 @@ export class AgentSession {
 			isRawStreamSimple: () => isRawStreamSimpleFn(this.agent.streamFn),
 			getModelRegistry,
 			getMemoryManager: () => this._memory.getMemoryManager(),
-			getFreshOkfMemoryForReflection: () => this._memory.getFreshOkfMemoryForReflection(),
-			applyStructuredReflectionWrite: (write, signal) => this._memory.applyStructuredReflectionWrite(write, signal),
-			rollbackStructuredReflectionWrite: this._memory.rollbackStructuredReflectionWrite.bind(this._memory),
 			...sessionManagers,
 			getContextGeneration: () => this._branchGeneration,
 			observeLearningReceipt: (receipt) => this.getDecisionLedger()?.ownerPreferences.observe(receipt),
@@ -1994,9 +1988,6 @@ export class AgentSession {
 			getReportingRequirementClassifier: () =>
 				this._semanticPlane.controller ? this._unsettledLadder.judges.classifyReportingRequirement : undefined,
 			getAgentDir,
-			getDurableLearningState: () => (this.getMemorySystem() === "icm" ? undefined : this._durableLearningState),
-			getRuntimeVersion: () => (VERSION_SOURCE_AVAILABLE ? VERSION : undefined),
-			getMemoryPolicyVersion: () => DURABLE_LEARNING_MEMORY_POLICY_VERSION,
 			warn: (message) => this._emit({ type: "warning", message }),
 			getCwd,
 			getSkillsForAudit: () => this._resourceLoader.getActiveSkills(),

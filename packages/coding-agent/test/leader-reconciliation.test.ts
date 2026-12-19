@@ -1,6 +1,6 @@
 /** The leader scheduler coalesces changes, bounds retries and closes its pending lifetime. */
 import { expect, it, vi } from "vitest";
-import { BotUnreachableError } from "../src/core/delegation/bot-unreachable.ts";
+import { BotUnreachableError } from "../src/core/bots/bot-unreachable.ts";
 import { LeaderReconciliation } from "../src/core/delegation/leader-reconciliation.ts";
 import { RetryBackoff } from "../src/core/retry-backoff.ts";
 

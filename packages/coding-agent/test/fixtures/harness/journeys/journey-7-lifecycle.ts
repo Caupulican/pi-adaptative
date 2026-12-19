@@ -1,7 +1,7 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { createBarrier, HARNESS_PROVIDER, type ScriptedReply, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { deliveredLines } from "./journey-5-shared.ts";

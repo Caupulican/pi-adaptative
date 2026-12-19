@@ -1,6 +1,5 @@
 import "../builtin-install.ts";
 import { expect, vi } from "vitest";
-import { stateFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { decodeOwnerDecisionSeen } from "../../../../src/core/owner-decisions/owner-decision-queue.ts";
 import {
@@ -10,6 +9,7 @@ import {
 import { RETURN_BRIEF_IDLE_GAP_MS } from "../../../../src/core/owner-decisions/return-brief-controller.ts";
 import { buildChangeQuiz, scoreChangeQuiz } from "../../../../src/core/proof/change-quiz.ts";
 import { latestProofSheet, proofSheetsAwaitingReview } from "../../../../src/core/proof/review-gauge.ts";
+import { stateFile } from "../../../../src/core/storage/agent-paths.ts";
 import { appendOwnerFollowUp, ownerFollowUpPath } from "../../../../src/core/system-one/owner-question-routing.ts";
 import { routeShellContract } from "../../../../src/core/tools/shell-contract-router.ts";
 import { TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../../../../src/kernel/index.ts";

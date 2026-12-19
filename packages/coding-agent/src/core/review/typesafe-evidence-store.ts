@@ -1,10 +1,10 @@
 import { dirname } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { type OrchestrationHome, typeSafeEvidenceDir } from "../agent-paths.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
 import { type ArtifactStore, createFileArtifactStore, isMissingArtifactMarker } from "../context/context-artifacts.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
 import { sessionStorageRootsOfDir } from "../orchestration-homes.ts";
+import { type OrchestrationHome, typeSafeEvidenceDir } from "../storage/agent-paths.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 
 export interface TypeSafeEvidenceRef {

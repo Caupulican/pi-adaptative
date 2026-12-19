@@ -36,13 +36,13 @@ import {
 	type TurnOriginRecord,
 } from "../../kernel/turn-origin-stamp.ts";
 import { isPlainRecord, isSha256Hex } from "../../kernel/utils/value-guards.ts";
-import { botInboxDir } from "../agent-paths.ts";
 import { isOwnerChannelName } from "../channels/channel-policy.ts";
 import { type FleetStopScope, WHOLE_FLEET_STOP_SCOPE } from "../delegation/worker-fleet-stop.ts";
 import { jobsDir } from "../remote/job-store.ts";
 import { withRoutineScopeAdmission } from "../remote/routine-job-index.ts";
 import { routineJobScopeFromRef, scheduledBotSourceRef } from "../remote/routine-job-origin.ts";
 import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
+import { botInboxDir } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	type BotHomeRecord,

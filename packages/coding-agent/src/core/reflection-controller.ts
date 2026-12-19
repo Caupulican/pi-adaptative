@@ -26,15 +26,6 @@ import {
 	isCurrentSessionReflectionEnabled,
 	readAutoLearnPolicy,
 } from "./learning/auto-learn-settings.ts";
-import {
-	type DurableLearningClaimToken,
-	type DurableLearningCueAttachOutcome,
-	type DurableLearningReviewMetadata,
-	type DurableLearningState,
-	isDurableLearningClaimToken,
-	isDurableLearningReviewMetadata,
-	sameDurableLearningClaim,
-} from "./learning/durable-learning-state.ts";
 import { applyAuditedSkillEvolution } from "./learning/evolution-application.ts";
 import { EvolutionGate } from "./learning/evolution-gate.ts";
 import {
@@ -79,11 +70,6 @@ import type { MemoryManager } from "./memory/memory-manager.ts";
 import { MemoryMutationOutcomeError } from "./memory/memory-mutation-outcome.ts";
 import { createOwnerPreferenceProofMigration } from "./memory/owner-preference-proof-migration.ts";
 import { prepareOwnerPreferenceAttestation } from "./memory/owner-reporting-admission.ts";
-import type {
-	StructuredReflectionApplyResult,
-	StructuredReflectionRollback,
-	StructuredReflectionWrite,
-} from "./memory/providers/file-store.ts";
 import {
 	formatUserPreferenceScope,
 	newUserPreferenceId,
@@ -137,15 +123,6 @@ export interface ReflectionControllerDeps {
 	getModelRegistry(): ModelRegistry;
 	/** Memory subsystem — the bundled `memory` tool applies durable writes; fresh block feeds reflection. */
 	getMemoryManager(): MemoryManager;
-	/** Fresh bounded structured OKF snapshot, read at reflection time for confront-before-write. */
-	getFreshOkfMemoryForReflection(): string;
-	/** Main-orchestrator-only structured memory mutation port. */
-	applyStructuredReflectionWrite(
-		write: StructuredReflectionWrite,
-		signal?: AbortSignal,
-	): Promise<StructuredReflectionApplyResult>;
-	/** Main-orchestrator-only inverse for an audited structured write. */
-	rollbackStructuredReflectionWrite(rollback: StructuredReflectionRollback, signal?: AbortSignal): Promise<boolean>;
 	/** Settings — the learning-apply policy (gate thresholds, auto-apply layers) is read here. */
 	getSettingsManager(): ReflectionControllerSettingsSource;
 	/** Session log — audit snapshots and learning-audit reads go through this. */
@@ -190,12 +167,6 @@ export interface ReflectionControllerDeps {
 	getCwd?(): string;
 	/** Already-loaded root skill universe; avoids a second unbounded filesystem discovery during reflection. */
 	getSkillsForAudit?(): readonly Skill[];
-	/** Root-owned durable version transition state; omitted by legacy or test hosts. */
-	getDurableLearningState?(): DurableLearningState | undefined;
-	/** Installed runtime identity used only for root-owned durable transition detection. */
-	getRuntimeVersion?(): string | undefined;
-	/** Versioned durable-memory interpretation policy. */
-	getMemoryPolicyVersion?(): string | undefined;
 	/** Bounded host warning sink for fail-safe state degradation. */
 	warn?(message: string): void;
 }
@@ -229,7 +200,8 @@ const MAX_CUE_EVIDENCE_SOURCES = 3;
 const MAX_CUE_EVIDENCE_EXCERPT_CHARS = 100;
 const MAX_CITATIONS_PER_WRITE = 16;
 
-export type CurrentTurnReflectionTrigger = "root-turn" | "version-change" | Exclude<DemandSignals["trigger"], "none">;
+export type CurrentTurnReflectionTrigger = "root-turn" | Exclude<DemandSignals["trigger"], "none">;
+export type ReflectionCueAttachOutcome = "attached" | "coalesced" | "replaced-stale" | "disabled" | "failed";
 
 export interface CurrentTurnReflectionCueState {
 	version: 1;
@@ -249,11 +221,6 @@ export interface CurrentTurnReflectionCueState {
 	triggers: CurrentTurnReflectionTrigger[];
 	createdAt: string;
 	updatedAt: string;
-	/** Provider-hidden token proving exact ownership of one version transition. */
-	versionChange?: {
-		token: DurableLearningClaimToken;
-		metadata: DurableLearningReviewMetadata;
-	};
 	/** Provider-hidden identity of the currently accepted cue-bearing request. */
 	activeRunToken?: string;
 }
@@ -268,7 +235,6 @@ const CURRENT_TURN_REFLECTION_CUE = [
 	"Root reflection contract — this turn exists only to reflect on the work that just ended:",
 	"- Decide now, in this turn, whether that completed work warrants durable learning.",
 	"- When warranted, confront existing memory first, then use this root session's memory or skill tools now.",
-	"- Route canonical project semantics and evidence to OKF; keep ICM/workflow context as status plus OKF references, never duplicated project truth.",
 	"- Route stable collaborator preferences to USER, compact hot facts to MEMORY, and reusable procedures to skills.",
 	"- A USER preference write names its scope (global, or project for a choice tied to this repository), its basis (explicit only when the owner's own words ask for it; otherwise inferred), and evidence: owner source ids from the list below with a verbatim quote. Cite what the owner said, never text they pasted, a worker reported or a tool returned. A one-off instruction for the current task is not a preference.",
 	"- Do not defer reflection, ask for a further turn, call an isolated completion, or launch a background learner or worker for it. This turn is the whole budget.",
@@ -289,13 +255,8 @@ const REFLECTION_TURN_PROMPT = "Reflection checkpoint: the unit of work above ha
  * Triggers that justify spending an extra provider turn — the demand signals `analyzeCompletedTurn`
  * raises from what actually happened in a completed turn.
  *
- * Two triggers are deliberately absent. `root-turn` means only "a root turn happened"; buying a
- * reflection turn on that would make every single turn cost two. `version-change` is excluded on its
- * own authority: the cue's own version line states that first observation is audit-only and that
- * version movement alone is never semantic evidence, so paying a provider turn for it would
- * contradict the thing it says. It still rides the cue whenever real evidence buys a turn, and an
- * unreviewed claim is released rather than lost (see `dismissCurrentTurnCue`), so the next session
- * re-observes the transition.
+ * `root-turn` is deliberately absent: buying a reflection turn on that would make every single turn
+ * cost two.
  */
 const REFLECTION_TURN_WORTHY_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"complex",
@@ -306,7 +267,6 @@ const REFLECTION_TURN_WORTHY_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 
 const CURRENT_TURN_REFLECTION_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"root-turn",
-	"version-change",
 	"complex",
 	"corrective",
 	"durable",
@@ -331,11 +291,7 @@ function parseCurrentTurnReflectionCueState(value: unknown): CurrentTurnReflecti
 		candidate.triggers.some((trigger) => !CURRENT_TURN_REFLECTION_TRIGGERS.has(trigger)) ||
 		typeof candidate.createdAt !== "string" ||
 		typeof candidate.updatedAt !== "string" ||
-		(candidate.activeRunToken !== undefined && typeof candidate.activeRunToken !== "string") ||
-		(candidate.versionChange !== undefined &&
-			(!candidate.versionChange ||
-				!isDurableLearningClaimToken(candidate.versionChange.token) ||
-				!isDurableLearningReviewMetadata(candidate.versionChange.metadata)))
+		(candidate.activeRunToken !== undefined && typeof candidate.activeRunToken !== "string")
 	) {
 		return undefined;
 	}
@@ -347,26 +303,8 @@ function parseCurrentTurnReflectionCueState(value: unknown): CurrentTurnReflecti
 		triggers: [...new Set(candidate.triggers)],
 		createdAt: candidate.createdAt,
 		updatedAt: candidate.updatedAt,
-		...(candidate.versionChange
-			? {
-					versionChange: {
-						token: { ...candidate.versionChange.token },
-						metadata: { ...candidate.versionChange.metadata },
-					},
-				}
-			: {}),
 		...(candidate.activeRunToken ? { activeRunToken: candidate.activeRunToken } : {}),
 	};
-}
-
-function hasStrictSuccessfulAssistantTerminal(messages: AgentMessage[]): boolean {
-	for (let index = messages.length - 1; index >= 0; index -= 1) {
-		const message = messages[index];
-		if (message.role !== "assistant") continue;
-		if (message.stopReason !== "stop" || message.errorMessage) return false;
-		return message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
-	}
-	return false;
 }
 
 type PreparedWrite =
@@ -386,7 +324,6 @@ export class ReflectionController {
 	readonly userPreferenceLearning: UserPreferenceLearningPort;
 	private readonly deps: ReflectionControllerDeps;
 	private readonly unsubscribeSettingsChanges: () => void;
-	private readonly durableLearningOwnerId = randomUUID();
 	private readonly emittedWarningCodes = new Set<string>();
 	private cueStateCacheInitialized = false;
 	private cueStateCache: CurrentTurnReflectionCueState | undefined;
@@ -453,10 +390,7 @@ export class ReflectionController {
 			getSessionManager: deps.getSessionManager,
 			getContextGeneration: deps.getContextGeneration,
 			isDisposed: deps.isDisposed,
-			blocked: ({ kind }) =>
-				this.isIcmMode() && (kind.startsWith("memory_") || kind.startsWith("okf_"))
-					? "icm_memory_offline"
-					: undefined,
+			blocked: ({ kind }) => (this.isIcmMode() && kind.startsWith("memory_") ? "icm_memory_offline" : undefined),
 			execute: (rollback, current) =>
 				executeLearningInverse(
 					rollback,
@@ -468,7 +402,6 @@ export class ReflectionController {
 					},
 					{
 						apply: (write, signal, explicit) => this._applyReflectionWrite(write, signal, explicit),
-						rollbackStructuredReflectionWrite: deps.rollbackStructuredReflectionWrite,
 						archivePromotedSkill: deps.archivePromotedSkill,
 						refreshLiveSkills: deps.refreshLiveSkills,
 					},
@@ -531,18 +464,6 @@ export class ReflectionController {
 	/** Branch/session navigation invalidates the lazy latest-state index; ordinary appends do not. */
 	invalidateCurrentTurnCueStateCache(options: { releaseActiveClaim?: boolean } = {}): void {
 		if (options.releaseActiveClaim) {
-			let current = this.cueStateCacheInitialized ? this.cueStateCache : undefined;
-			if (!this.cueStateCacheInitialized) {
-				try {
-					current = this.getCurrentTurnCueState();
-				} catch {
-					current = undefined;
-				}
-			}
-			const isActive = this.ownsLiveClaim(current);
-			if (isActive && current?.versionChange) {
-				this.deps.getDurableLearningState?.()?.releaseClaim(current.versionChange.token);
-			}
 			this.activeRunToken = undefined;
 		}
 		this.cueStateCacheInitialized = false;
@@ -719,15 +640,9 @@ export class ReflectionController {
 				updatedAt: new Date().toISOString(),
 			});
 		} catch {
-			if (current.versionChange) {
-				this.warnOnce(
-					"cue-dismiss-failed",
-					"Automatic reflection cue dismissal failed; its durable claim will expire safely.",
-				);
-			}
+			// Best-effort dismissal; active run token is cleared in finally.
 		} finally {
 			this.activeRunToken = undefined;
-			if (current.versionChange) this.deps.getDurableLearningState?.()?.releaseClaim(current.versionChange.token);
 		}
 	}
 
@@ -750,68 +665,37 @@ export class ReflectionController {
 	 */
 	private attachCurrentTurnCue(
 		trigger: CurrentTurnReflectionTrigger,
-		options: {
-			readyForDelivery: boolean;
-			versionChange?: { token: DurableLearningClaimToken; metadata: DurableLearningReviewMetadata };
-			clearVersionChange?: boolean;
-		},
-	): DurableLearningCueAttachOutcome {
-		const { readyForDelivery, versionChange, clearVersionChange = false } = options;
+		options: { readyForDelivery: boolean },
+	): ReflectionCueAttachOutcome {
+		const { readyForDelivery } = options;
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		try {
 			const current = this.getCurrentTurnCueState();
 			const updatedAt = new Date().toISOString();
 			if (current?.status === "pending" || current?.status === "due") {
 				const status = current.status === "due" || readyForDelivery ? "due" : "pending";
-				if (clearVersionChange && current.versionChange) {
-					const triggers: CurrentTurnReflectionTrigger[] = current.triggers.filter(
-						(existing) => existing !== "version-change",
-					);
-					if (!triggers.includes(trigger)) triggers.push(trigger);
-					this.persistCurrentTurnCueState({
-						...current,
-						revision: current.revision + 1,
-						status,
-						triggers,
-						versionChange: undefined,
-						updatedAt,
-					});
-					return "replaced-stale";
-				}
 				const alreadyHasTrigger = current.triggers.includes(trigger);
-				const alreadyHasVersionTrigger = !versionChange || current.triggers.includes("version-change");
-				const sameVersionClaim =
-					!versionChange ||
-					(!!current.versionChange && sameDurableLearningClaim(current.versionChange.token, versionChange.token));
-				if (alreadyHasTrigger && alreadyHasVersionTrigger && sameVersionClaim && status === current.status) {
+				if (alreadyHasTrigger && status === current.status) {
 					return "coalesced";
 				}
-				const replacingVersionClaim = !!versionChange && !!current.versionChange && !sameVersionClaim;
-				const triggers = [...current.triggers];
-				if (!triggers.includes(trigger)) triggers.push(trigger);
-				if (versionChange && !triggers.includes("version-change")) triggers.push("version-change");
+				const triggers = alreadyHasTrigger ? current.triggers : [...current.triggers, trigger];
 				this.persistCurrentTurnCueState({
 					...current,
 					revision: current.revision + 1,
 					status,
 					triggers,
 					updatedAt,
-					...(versionChange ? { versionChange } : {}),
 				});
-				if (alreadyHasTrigger && alreadyHasVersionTrigger && sameVersionClaim) return "coalesced";
-				return replacingVersionClaim ? "replaced-stale" : "attached";
+				return alreadyHasTrigger ? "coalesced" : "attached";
 			}
-			const triggers: CurrentTurnReflectionTrigger[] = [trigger];
-			if (versionChange && !triggers.includes("version-change")) triggers.push("version-change");
 			this.persistCurrentTurnCueState({
 				version: 1,
 				revision: 1,
 				cueId: randomUUID(),
 				status: readyForDelivery ? "due" : "pending",
-				triggers,
+				triggers: [trigger],
 				createdAt: updatedAt,
 				updatedAt,
-				...(versionChange ? { versionChange } : {}),
 			});
 			return "attached";
 		} catch {
@@ -869,42 +753,9 @@ export class ReflectionController {
 	 * the work this cue will ask the model to reflect on has not happened yet. `finishCurrentTurnCue`
 	 * promotes it the moment that work ends.
 	 */
-	queueExternalRootTurnCue(): DurableLearningCueAttachOutcome {
+	queueExternalRootTurnCue(): ReflectionCueAttachOutcome {
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
-		const state = this.deps.getDurableLearningState?.();
-		const runtimeVersion = this.deps.getRuntimeVersion?.();
-		const memoryPolicyVersion = this.deps.getMemoryPolicyVersion?.();
-		if (!state || !runtimeVersion || !memoryPolicyVersion) {
-			if (state && (!runtimeVersion || !memoryPolicyVersion)) {
-				this.warnOnce(
-					"version-identity-unavailable",
-					"Installed runtime identity is unavailable; continuing with ordinary root reflection only.",
-				);
-			}
-			return this.attachCurrentTurnCue("root-turn", { readyForDelivery: false, clearVersionChange: true });
-		}
-		const result = state.reconcileClaimAndAttach(
-			{ runtimeVersion, memoryPolicyVersion },
-			this.durableLearningOwnerId,
-			(token, metadata) =>
-				this.attachCurrentTurnCue("root-turn", { readyForDelivery: false, versionChange: { token, metadata } }),
-		);
-		if (result.warningCode) {
-			this.warnOnce(
-				result.warningCode,
-				`Durable learning state warning (${result.warningCode}); semantic memory remained unchanged.`,
-			);
-		}
-		if (
-			result.status === "attached" ||
-			result.status === "coalesced" ||
-			result.status === "replaced-stale" ||
-			result.status === "disabled" ||
-			result.status === "failed"
-		) {
-			return result.status;
-		}
-		return this.attachCurrentTurnCue("root-turn", { readyForDelivery: false, clearVersionChange: true });
+		return this.attachCurrentTurnCue("root-turn", { readyForDelivery: false });
 	}
 
 	/**
@@ -922,41 +773,13 @@ export class ReflectionController {
 	 * rather than attaching itself to the next unrelated request.
 	 */
 	previewCurrentTurnCue(): CurrentTurnReflectionCuePlan | undefined {
-		let current = this.getCurrentTurnCueState();
+		const current = this.getCurrentTurnCueState();
 		if (!current || !this.isAutomaticReflectionEnabled()) return undefined;
 		if (current.status !== "due" || !this.reflectionTurnInFlight) return undefined;
-		if (current.versionChange) {
-			// A `due` cue can wait through an arbitrary gap (the run that ended may be the session's
-			// last for a while), so its lease is renewed at the delivery boundary rather than assumed
-			// fresh from attach time.
-			const renewed = this.deps.getDurableLearningState?.()?.renewClaim(current.versionChange.token) ?? false;
-			if (!renewed) {
-				const withoutStaleClaim = {
-					...current,
-					revision: current.revision + 1,
-					triggers: current.triggers.filter((trigger) => trigger !== "version-change"),
-					versionChange: undefined,
-					updatedAt: new Date().toISOString(),
-				} satisfies CurrentTurnReflectionCueState;
-				try {
-					this.persistCurrentTurnCueState(withoutStaleClaim);
-					current = withoutStaleClaim;
-				} catch {
-					this.warnOnce(
-						"cue-stale-claim-removal-failed",
-						"A stale durable version claim could not be removed from provider cue state; version metadata was withheld.",
-					);
-					return undefined;
-				}
-			}
-		}
 		const cueId = current.cueId;
 		const revision = current.revision;
 		const expectedStatus = current.status;
 		const expectedRunToken = current.activeRunToken;
-		const versionLine = current.versionChange
-			? `\n- Installed-state transition: ${current.versionChange.metadata.reason}; runtime ${current.versionChange.metadata.previousRuntimeVersion ?? "unobserved"} to ${current.versionChange.metadata.runtimeVersion}; memory policy ${current.versionChange.metadata.previousMemoryPolicyVersion ?? "unobserved"} to ${current.versionChange.metadata.memoryPolicyVersion}. First observation is audit-only, and version movement alone is never semantic evidence. Revalidate current sources; update only the canonical durable owner when warranted.`
-			: "";
 		const message: AgentMessage = {
 			role: "custom",
 			customType: CURRENT_TURN_REFLECTION_CUSTOM_TYPE,
@@ -978,7 +801,7 @@ export class ReflectionController {
 			content: [
 				{
 					type: "text",
-					text: `${CURRENT_TURN_REFLECTION_CUE}\n- Pending evidence classes: ${current.triggers.join(", ")}.${versionLine}${this.describeOwnerEvidenceForCue()}`,
+					text: `${CURRENT_TURN_REFLECTION_CUE}\n- Pending evidence classes: ${current.triggers.join(", ")}.${this.describeOwnerEvidenceForCue()}`,
 				},
 			],
 			display: false,
@@ -988,7 +811,6 @@ export class ReflectionController {
 				automaticProviderRequests: 0,
 				cueId: current.cueId,
 				triggers: current.triggers,
-				...(current.versionChange ? { versionChange: { ...current.versionChange.metadata } } : {}),
 			},
 			// Derived from the cue state's own updatedAt, never a fresh Date.now() read: this message is
 			// rebuilt on every provider request (ProviderRequestContextController.plan), and its text only
@@ -1034,7 +856,7 @@ export class ReflectionController {
 	 * Settle an accepted claim and promote pending work to due after the terminal attempt.
 	 * A retry keeps pending evidence in place and releases a consumed claim for redelivery.
 	 */
-	finishCurrentTurnCue(messages: AgentMessage[], options: { willRetry: boolean }): void {
+	finishCurrentTurnCue(_messages: AgentMessage[], options: { willRetry: boolean }): void {
 		// The run answered its owner turn; a later run cannot treat these statements as its own request.
 		if (!options.willRetry) this.ownerEvidence.endOwnerTurn();
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return;
@@ -1059,20 +881,14 @@ export class ReflectionController {
 		if (current?.status !== "consumed" || !current.activeRunToken || current.activeRunToken !== this.activeRunToken) {
 			return;
 		}
-		const state = this.deps.getDurableLearningState?.();
 		if (options.willRetry) {
-			let versionChange = current.versionChange;
-			if (versionChange && !state?.renewClaim(versionChange.token)) versionChange = undefined;
 			try {
 				this.persistCurrentTurnCueState({
 					...current,
 					revision: current.revision + 1,
 					status: "due",
 					activeRunToken: undefined,
-					triggers: versionChange
-						? current.triggers
-						: current.triggers.filter((trigger) => trigger !== "version-change"),
-					versionChange,
+					triggers: current.triggers,
 					updatedAt: new Date().toISOString(),
 				});
 				this.activeRunToken = undefined;
@@ -1085,7 +901,6 @@ export class ReflectionController {
 			return;
 		}
 
-		const success = hasStrictSuccessfulAssistantTerminal(messages);
 		try {
 			this.persistCurrentTurnCueState({
 				...current,
@@ -1100,16 +915,6 @@ export class ReflectionController {
 				"Automatic reflection cue completion persistence failed; any durable claim will expire safely.",
 			);
 			return;
-		}
-		if (!current.versionChange || !state) return;
-		const settled = success
-			? state.completeReview(current.versionChange.token)
-			: state.releaseClaim(current.versionChange.token);
-		if (!settled) {
-			this.warnOnce(
-				"version-claim-settle-failed",
-				"Durable version claim no longer matched its exact transition; no semantic memory state was marked complete.",
-			);
 		}
 	}
 
@@ -1754,11 +1559,9 @@ export class ReflectionController {
 		}
 	}
 
-	/** Include earlier writes and bounded OKF records, even when the prompt prefix is frozen. */
+	/** Include earlier writes even when the prompt prefix is frozen. */
 	private freshReflectionMemory(): string {
-		return [this.deps.getMemoryManager().buildSystemPromptBlockFresh(), this.deps.getFreshOkfMemoryForReflection()]
-			.filter((block) => block.trim().length > 0)
-			.join("\n\n");
+		return this.deps.getMemoryManager().buildSystemPromptBlockFresh().trim();
 	}
 
 	/**
@@ -2204,45 +2007,6 @@ export class ReflectionController {
 				}
 			}
 			return promoted;
-		}
-		if (write.kind === "okf_add" || write.kind === "okf_organize") {
-			try {
-				const result = await this.deps.applyStructuredReflectionWrite(write, signal);
-				if (result.outcomeUnknown)
-					return {
-						applied: result.applied,
-						partial: true,
-						outcomeUnknown: true,
-						rollback: null,
-						detail: result.error,
-					};
-				if (!result.applied || result.digest === undefined) return { applied: false };
-				if (result.warning) this.warnOnce(`structured-write-${result.digest}`, result.warning);
-				return {
-					applied: true,
-					...(result.error ? { partial: true, detail: result.error } : {}),
-					rollback:
-						write.kind === "okf_add" || !result.sourceRemoved
-							? {
-									kind: "okf_remove",
-									target: `${write.type}\0${write.title}`,
-									expectedDigest: result.digest,
-									instructions: "Remove only the exact structured OKF record created by this reflection.",
-								}
-							: {
-									kind: "okf_organize",
-									target: `${write.type}\0${write.title}`,
-									previous: write.sourceText,
-									previousTarget: result.sourceTarget,
-									expectedDigest: result.digest,
-									removeOkf: result.created,
-									instructions:
-										"Restore the exact hot-memory source first, then remove only the OKF record created by this reflection.",
-								},
-				};
-			} catch (error) {
-				return { applied: false, partial: true, outcomeUnknown: true, rollback: null, detail: String(error) };
-			}
 		}
 
 		type MemResult = {

@@ -11,6 +11,14 @@ import { steeredDeliveryOf } from "../parent-input-steer.ts";
 import { ACT_AHEAD_CUSTOM_TYPE, actAheadAccount, actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { PROACTIVE_NOTE_CUSTOM_TYPE } from "../proactivity/proactivity-review.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";
+import {
+	formatLedgerModelKey,
+	formatUtcDay,
+	parseLedgerModelKey,
+	type SessionUsageLedger,
+	type SessionUsageLedgerDeltaRow,
+	type SessionUsageLedgerTotals,
+} from "../storage/index.ts";
 import { ignoreMissing, readDirectoryEntriesIfPresent } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { accountingProjectionPath } from "./accounting-evidence.ts";
@@ -499,6 +507,245 @@ const LINES_WITHOUT_USAGE = [...PARENT_WAKE_KINDS.keys(), ACT_AHEAD_CUSTOM_TYPE,
 	(customType) => `"${customType}"`,
 );
 
+let configuredDailyUsageLedger: SessionUsageLedger | undefined;
+
+/** Configures the optional L1 SQLite usage ledger for O(delta) `aggregateDailyUsageAsync` fast-path reads. */
+export function configureDailyUsageLedger(ledger: SessionUsageLedger | undefined): void {
+	configuredDailyUsageLedger = ledger;
+}
+
+function ledgerEventIdForRecord(
+	sessionId: string,
+	entryId: string,
+	recordIndex: number,
+	record: DailyUsageRecord,
+): string {
+	if (record.kind === "spawned" && record.reportId) return `spawned:${record.reportId}`;
+	if (record.kind === "semantic" && record.reportId) return `semantic:${record.reportId}`;
+	return `${record.kind}:${sessionId}:${entryId}:${recordIndex}`;
+}
+
+/**
+ * Converts session entries into append-only `session_usage_ledger` delta rows using the same
+ * cost resolution and attribution rules as JSONL aggregation.
+ */
+export function buildSessionUsageDeltas(
+	sessionId: string,
+	entries: readonly SessionEntry[],
+	options?: { readonly sourceFragment?: boolean },
+): { readonly deltas: SessionUsageLedgerDeltaRow[]; readonly hasRanged: boolean } {
+	const deltas: SessionUsageLedgerDeltaRow[] = [];
+	const sourceFragment = options?.sourceFragment === true;
+	let hasRanged = false;
+	for (const entry of entries) {
+		const records = usageRecords(entry);
+		for (let recordIndex = 0; recordIndex < records.length; recordIndex++) {
+			const record = records[recordIndex]!;
+			const occurredAt = Date.parse(record.timestamp);
+			if (!Number.isFinite(occurredAt)) continue;
+			const dayUtc = formatUtcDay(occurredAt);
+			const eventId = ledgerEventIdForRecord(sessionId, entry.id, recordIndex, record);
+			const makeZeroCostDelta = (
+				kind: "wake" | "act_ahead",
+				overrides: Partial<
+					Pick<
+						SessionUsageLedgerDeltaRow,
+						| "proactiveTurnWakes"
+						| "hostEventTurnWakes"
+						| "routineResultTurnWakes"
+						| "actAheadAttempts"
+						| "actAheadUsd"
+					>
+				>,
+			): SessionUsageLedgerDeltaRow => ({
+				eventId,
+				sessionId,
+				dayUtc,
+				occurredAt,
+				modelKey: "",
+				kind,
+				ownCost: 0,
+				spawnedCost: 0,
+				historySummaryCost: 0,
+				proactivityCost: 0,
+				reportedTotalCost: 0,
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				reports: 0,
+				modelUnknownTokens: 0,
+				modelUnknownOperations: 0,
+				apiEquivalentPartial: false,
+				costEstimateBaseRates: false,
+				proactiveTurnWakes: 0,
+				hostEventTurnWakes: 0,
+				routineResultTurnWakes: 0,
+				actAheadAttempts: 0,
+				actAheadUsd: 0,
+				sourceFragment,
+				...overrides,
+			});
+			if (record.kind === "wake") {
+				deltas.push(
+					makeZeroCostDelta("wake", {
+						proactiveTurnWakes: record.wake === "proactive_note" ? 1 : 0,
+						hostEventTurnWakes: record.wake === "host_event" ? 1 : 0,
+						routineResultTurnWakes: record.wake === "routine_result" ? 1 : 0,
+					}),
+				);
+				continue;
+			}
+			if (record.kind === "act_ahead") {
+				deltas.push(
+					makeZeroCostDelta("act_ahead", {
+						actAheadAttempts: record.attempts,
+						actAheadUsd: record.usd,
+					}),
+				);
+				continue;
+			}
+			if (record.kind === "spawned" && record.range) {
+				hasRanged = true;
+				continue;
+			}
+			const resolved = resolveEffectiveEntryCost(record.usage, {
+				model: record.model,
+				provider: record.provider,
+				kind: record.kind,
+				perResponse: record.perResponse,
+				costStatus: record.costStatus,
+				priceKnown: record.priceKnown,
+			});
+			if (!resolved) continue;
+			const unknownModel =
+				record.receiptPriceKnown === undefined && hasUnknownUsageModel(record.usage, record.provider, record.model);
+			const isSpawnedBucket = record.kind === "spawned" || record.historySummary;
+			deltas.push({
+				eventId,
+				sessionId,
+				dayUtc,
+				occurredAt,
+				modelKey: formatLedgerModelKey(record.provider, record.model),
+				kind: record.kind,
+				ownCost: isSpawnedBucket ? 0 : resolved.total,
+				spawnedCost: isSpawnedBucket ? resolved.total : 0,
+				historySummaryCost: record.historySummary ? resolved.total : 0,
+				proactivityCost: record.proactivity ? resolved.total : 0,
+				reportedTotalCost: resolved.reportedTotal,
+				inputTokens: record.usage.input,
+				outputTokens: record.usage.output,
+				cacheReadTokens: record.usage.cacheRead,
+				cacheWriteTokens: record.usage.cacheWrite,
+				totalTokens: record.usage.totalTokens,
+				reports: isSpawnedBucket ? 1 : 0,
+				modelUnknownTokens: unknownModel ? record.usage.totalTokens : 0,
+				modelUnknownOperations: unknownModel ? 1 : 0,
+				apiEquivalentPartial: !(record.receiptPriceKnown ?? resolved.pricingComplete) || unknownModel,
+				costEstimateBaseRates: Boolean(resolved.estimated) || record.usage.cost.estimate === "base-rates",
+				proactiveTurnWakes: 0,
+				hostEventTurnWakes: 0,
+				routineResultTurnWakes: 0,
+				actAheadAttempts: 0,
+				actAheadUsd: 0,
+				sourceFragment,
+			});
+		}
+	}
+	return { deltas, hasRanged };
+}
+
+function mergeLedgerTotals(totals: DailyUsageTotals, ledgerTotals: SessionUsageLedgerTotals): void {
+	totals.ownCost += ledgerTotals.ownCost;
+	totals.spawnedCost += ledgerTotals.spawnedCost;
+	totals.historySummaryCost += ledgerTotals.historySummaryCost;
+	totals.proactivityCost += ledgerTotals.proactivityCost;
+	for (const spend of ledgerTotals.proactivitySpend) {
+		addProactivitySpend(totals.proactivitySpend, parseLedgerModelKey(spend.modelKey), spend.usd);
+	}
+	totals.reportedTotalCost = (totals.reportedTotalCost ?? 0) + ledgerTotals.reportedTotalCost;
+	totals.input += ledgerTotals.input;
+	totals.output += ledgerTotals.output;
+	totals.cacheRead += ledgerTotals.cacheRead;
+	totals.cacheWrite += ledgerTotals.cacheWrite;
+	totals.totalTokens += ledgerTotals.totalTokens;
+	totals.reports += ledgerTotals.reports;
+	totals.sessions += ledgerTotals.sessions;
+	if (ledgerTotals.fragments > 0) totals.fragments = (totals.fragments ?? 0) + ledgerTotals.fragments;
+	if (ledgerTotals.modelUnknownTokens > 0) {
+		totals.modelUnknownTokens = (totals.modelUnknownTokens ?? 0) + ledgerTotals.modelUnknownTokens;
+	}
+	if (ledgerTotals.modelUnknownOperations > 0) {
+		totals.modelUnknownOperations = (totals.modelUnknownOperations ?? 0) + ledgerTotals.modelUnknownOperations;
+	}
+	if (ledgerTotals.apiEquivalentPartial) totals.apiEquivalentPartial = true;
+	if (ledgerTotals.costEstimateBaseRates) totals.costEstimate = "base-rates";
+	totals.proactiveTurnWakes += ledgerTotals.proactiveTurnWakes;
+	totals.hostEventTurnWakes += ledgerTotals.hostEventTurnWakes;
+	totals.routineResultTurnWakes += ledgerTotals.routineResultTurnWakes;
+	totals.actAheadAttempts += ledgerTotals.actAheadAttempts;
+	totals.actAheadUsd += ledgerTotals.actAheadUsd;
+}
+
+interface CandidateUsageFile {
+	readonly filePath: string;
+	readonly isLiveSource: boolean;
+	readonly revision: { readonly size: number; readonly mtimeMs: number };
+	readonly projectionMtimeMs: number;
+	readonly fragmentMtimeMs: number;
+}
+
+async function tryAggregateFromLedger(
+	ledger: SessionUsageLedger,
+	candidates: readonly CandidateUsageFile[],
+	window: DailyUsageWindow,
+	liveSession?: LiveSessionDailyUsageSource,
+	pending: readonly SemanticUsageReport[] = [],
+): Promise<DailyUsageTotals | undefined> {
+	const nonLive = candidates.filter((candidate) => !candidate.isLiveSource);
+	if (nonLive.length === 0) return undefined;
+	const coveredSessionIds: string[] = [];
+	try {
+		for (const candidate of nonLive) {
+			const indexed = ledger.getSessionSource(resolve(candidate.filePath));
+			if (!indexed?.complete) return undefined;
+			if (indexed.sourceSize !== candidate.revision.size || indexed.sourceMtimeMs !== candidate.revision.mtimeMs) {
+				return undefined;
+			}
+			const sidecarMtimeMs = Math.max(candidate.projectionMtimeMs, candidate.fragmentMtimeMs);
+			if (sidecarMtimeMs > (indexed.updatedAt ?? 0)) return undefined;
+			coveredSessionIds.push(indexed.sessionId);
+		}
+		const liveRecords = liveSession ? await liveUsageRecords(liveSession) : [];
+		if (liveRecords.some((record) => record.kind === "spawned" && record.range !== undefined)) return undefined;
+		const dedupeIds: string[] = [];
+		for (const record of liveRecords) {
+			if (record.kind === "spawned" && record.reportId) dedupeIds.push(`spawned:${record.reportId}`);
+			else if (record.kind === "semantic" && record.reportId) dedupeIds.push(`semantic:${record.reportId}`);
+		}
+		for (const report of pending) dedupeIds.push(`semantic:${report.reportId}`);
+		const existingIds = dedupeIds.length > 0 ? ledger.findExistingEventIds(dedupeIds) : new Set<string>();
+		const totals = createZeroTotals();
+		mergeLedgerTotals(totals, ledger.readWindowTotals(window, coveredSessionIds));
+		const count = new DailyUsageCount(totals, window);
+		for (const record of liveRecords) {
+			if (
+				(record.kind === "spawned" && record.reportId && existingIds.has(`spawned:${record.reportId}`)) ||
+				(record.kind === "semantic" && record.reportId && existingIds.has(`semantic:${record.reportId}`))
+			) {
+				continue;
+			}
+			count.record(record);
+		}
+		const filteredPending = pending.filter((report) => !existingIds.has(`semantic:${report.reportId}`));
+		return count.finish(filteredPending);
+	} catch {
+		// Graceful fallback to JSONL scan if SQLite ledger query fails or is unavailable.
+		return undefined;
+	}
+}
+
 /**
  * Entire scan is asynchronous; retained cache entries contain usage only, never conversation payloads. The live session
  * counts even before its file is listed, and `pending` adds its held semantic receipts the ledger does not carry yet,
@@ -510,6 +757,7 @@ export async function aggregateDailyUsageAsync(
 	window: DailyUsageWindow,
 	liveSession?: LiveSessionDailyUsageSource,
 	pending: readonly SemanticUsageReport[] = [],
+	ledger: SessionUsageLedger | undefined = configuredDailyUsageLedger,
 ): Promise<DailyUsageTotals> {
 	const totals = createZeroTotals();
 	const count = new DailyUsageCount(totals, window);
@@ -519,6 +767,12 @@ export async function aggregateDailyUsageAsync(
 				.filter((entry) => entry.isDirectory())
 				.map((entry) => join(scope, entry.name))
 		: [scope];
+	const candidates: (CandidateUsageFile & {
+		readonly revisionFull: Awaited<ReturnType<typeof stat>>;
+		readonly projectionRevision: Awaited<ReturnType<typeof stat>> | undefined;
+		readonly fragmentRevision: Awaited<ReturnType<typeof stat>> | undefined;
+	})[] = [];
+	const liveResolved = liveSession ? resolve(liveSession.filePath) : undefined;
 	for (const directory of directories) {
 		for (const { name } of await readDirectoryEntriesIfPresent(directory)) {
 			if (!name.endsWith(".jsonl")) continue;
@@ -531,57 +785,73 @@ export async function aggregateDailyUsageAsync(
 				window.startMs
 			)
 				continue;
-			const projKey = projectionRevision
-				? `${projectionRevision.dev}:${projectionRevision.ino}:${projectionRevision.size}:${projectionRevision.mtimeMs}:${projectionRevision.ctimeMs}`
-				: "0";
-			const fragKey = fragmentRevision
-				? `${fragmentRevision.dev}:${fragmentRevision.ino}:${fragmentRevision.size}:${fragmentRevision.mtimeMs}:${fragmentRevision.ctimeMs}`
-				: "0";
-			const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projKey}:${fragKey}`;
-			let records: DailyUsageRecord[];
-			const isLiveSource = liveSession && resolve(filePath) === resolve(liveSession.filePath);
-			if (isLiveSource) {
-				records = await liveUsageRecords(liveSession);
-			} else {
-				const cached = fileUsageCache.get(filePath);
-				if (cached?.key === key && (!projectionRevision || !cached.pending)) records = cached.records;
-				else {
-					records = [];
-					let projected: readonly SessionEntry[] | undefined;
-					let pending = false;
-					if (projectionRevision) {
-						const accounted = await readAccountedSession(filePath);
-						if (accounted) projected = accounted.entries;
-						else {
-							pending = true;
-							totals.pending = true;
-							if (fragmentRevision) projected = await readAccountingFragment(filePath);
-						}
-					} else if (fragmentRevision) {
-						projected = await readAccountingFragment(filePath);
-					}
-					if (projected) {
-						for (const entry of projected) {
-							records.push(...usageRecords(entry));
-						}
-					} else
-						await visitSessionEntriesAsync(
-							filePath,
-							(line) => line.includes('"usage"') || LINES_WITHOUT_USAGE.some((type) => line.includes(type)),
-							(entry) => {
-								records.push(...usageRecords(entry));
-							},
-						);
-					await retainUsageRecords(filePath, key, records, pending);
-				}
-			}
-			for (let index = 0; index < records.length; index++) {
-				if (index % 256 === 0) await yieldToEventLoop();
-				count.record(records[index]!);
-			}
-			const source = count.sourceEnded(fragmentRevision ? "fragment" : "session");
-			if (isLiveSource) liveSource = source;
+			candidates.push({
+				filePath,
+				isLiveSource: liveResolved !== undefined && resolve(filePath) === liveResolved,
+				revision: { size: revision.size, mtimeMs: revision.mtimeMs },
+				projectionMtimeMs: projectionRevision?.mtimeMs ?? 0,
+				fragmentMtimeMs: fragmentRevision?.mtimeMs ?? 0,
+				revisionFull: revision,
+				projectionRevision,
+				fragmentRevision,
+			});
 		}
+	}
+	if (ledger) {
+		const fastTotals = await tryAggregateFromLedger(ledger, candidates, window, liveSession, pending);
+		if (fastTotals) return fastTotals;
+	}
+	for (const candidate of candidates) {
+		const { filePath, isLiveSource, revisionFull: revision, projectionRevision, fragmentRevision } = candidate;
+		const projKey = projectionRevision
+			? `${projectionRevision.dev}:${projectionRevision.ino}:${projectionRevision.size}:${projectionRevision.mtimeMs}:${projectionRevision.ctimeMs}`
+			: "0";
+		const fragKey = fragmentRevision
+			? `${fragmentRevision.dev}:${fragmentRevision.ino}:${fragmentRevision.size}:${fragmentRevision.mtimeMs}:${fragmentRevision.ctimeMs}`
+			: "0";
+		const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projKey}:${fragKey}`;
+		let records: DailyUsageRecord[];
+		if (isLiveSource && liveSession) {
+			records = await liveUsageRecords(liveSession);
+		} else {
+			const cached = fileUsageCache.get(filePath);
+			if (cached?.key === key && (!projectionRevision || !cached.pending)) records = cached.records;
+			else {
+				records = [];
+				let projected: readonly SessionEntry[] | undefined;
+				let pendingFile = false;
+				if (projectionRevision) {
+					const accounted = await readAccountedSession(filePath);
+					if (accounted) projected = accounted.entries;
+					else {
+						pendingFile = true;
+						totals.pending = true;
+						if (fragmentRevision) projected = await readAccountingFragment(filePath);
+					}
+				} else if (fragmentRevision) {
+					projected = await readAccountingFragment(filePath);
+				}
+				if (projected) {
+					for (const entry of projected) {
+						records.push(...usageRecords(entry));
+					}
+				} else
+					await visitSessionEntriesAsync(
+						filePath,
+						(line) => line.includes('"usage"') || LINES_WITHOUT_USAGE.some((type) => line.includes(type)),
+						(entry) => {
+							records.push(...usageRecords(entry));
+						},
+					);
+				await retainUsageRecords(filePath, key, records, pendingFile);
+			}
+		}
+		for (let index = 0; index < records.length; index++) {
+			if (index % 256 === 0) await yieldToEventLoop();
+			count.record(records[index]!);
+		}
+		const source = count.sourceEnded(fragmentRevision ? "fragment" : "session");
+		if (isLiveSource) liveSource = source;
 	}
 	if (liveSession && !liveSource) for (const record of await liveUsageRecords(liveSession)) count.record(record);
 	return count.finish(pending, liveSource);

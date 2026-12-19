@@ -11,7 +11,7 @@ import { hostname } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
-import { hostTransitionsFile } from "../agent-paths.ts";
+import { hostTransitionsFile } from "../storage/agent-paths.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { restrictWindowsToCurrentUser } from "../util/windows-user-acl.ts";

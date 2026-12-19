@@ -4,12 +4,12 @@ import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { Container } from "@caupulican/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { botNoticesDir, botTeamStoreFile } from "../src/core/agent-paths.ts";
 import {
 	BotChatChronology,
 	followedBotTranscript,
 	isFollowedBotTranscript,
 } from "../src/core/bots/bot-chat-chronology.ts";
+import { teamIncarnation } from "../src/core/bots/bot-group-room.ts";
 import { MAX_HISTORY_MESSAGES } from "../src/core/bots/bot-history.ts";
 import {
 	resolveBotLead,
@@ -28,7 +28,6 @@ import {
 	readBotNotices,
 } from "../src/core/bots/bot-notices.ts";
 import { BotChatTranscript } from "../src/core/delegation/bot-chat-transcript.ts";
-import { teamIncarnation } from "../src/core/delegation/bot-group-room.ts";
 import { BotOperatorDispatch } from "../src/core/delegation/bot-operator-dispatch.ts";
 import {
 	botNoticeUnread,
@@ -51,6 +50,7 @@ import { CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE } from "../src/core/memory/cont
 import { PROACTIVE_NOTE_CUSTOM_TYPE } from "../src/core/proactivity/proactivity-review.ts";
 import { RemoteHubController } from "../src/core/remote/hub-controller.ts";
 import { MachineChatLog, machineMessageReplyId } from "../src/core/remote/machine-chat-log.ts";
+import { botNoticesDir, botTeamStoreFile } from "../src/core/storage/agent-paths.ts";
 import {
 	acquireFileLockSync,
 	currentSynchronousFileLockScope,

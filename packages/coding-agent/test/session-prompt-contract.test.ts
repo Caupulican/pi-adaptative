@@ -1,5 +1,4 @@
 import { expect, it } from "vitest";
-import { savedRoutineSchedule } from "../src/core/delegation/routine-save-writes.ts";
 import {
 	parseRoutineDefinition,
 	parseRoutineIntakeNoticeRecord,
@@ -20,6 +19,7 @@ import {
 	routineRunsWorkers,
 	routineSaveOriginRefusal,
 } from "../src/core/routines/routine-save-origin.ts";
+import { savedRoutineSchedule } from "../src/core/routines/routine-save-writes.ts";
 import { ROUTINE_STORE_VERSIONS, routineStoreFormatVersion } from "../src/core/routines/routine-store-format.ts";
 
 const origin = { sessionId: "session", leafId: "leaf" };

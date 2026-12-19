@@ -14,10 +14,14 @@
  */
 
 import type { SessionManager } from "../../kernel/node.ts";
+import { isCurrentTeamMember } from "../bots/bot-group-room.ts";
 import { MAX_BOT_MAIL_HOPS, replayedMailId, workerMail } from "../bots/bot-mail.ts";
+import { botReplyView } from "../bots/bot-reply-view.ts";
+import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
+import { isIsolatedGroupBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
+import { BotUnreachableError, requireLocalGroupBot } from "../bots/bot-unreachable.ts";
 import { captureActiveSessionBranch } from "../session-snapshot.ts";
-import { isCurrentTeamMember } from "./bot-group-room.ts";
 import type {
 	BotMessageBroker,
 	BotMessageDirectory,
@@ -25,10 +29,6 @@ import type {
 	BotSessionMailInput,
 	GroupPeerSend,
 } from "./bot-message-contract.ts";
-import { botReplyView } from "./bot-reply-view.ts";
-import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
-import { isIsolatedGroupBotRuntimeId } from "./bot-runtime-id.ts";
-import { BotUnreachableError, requireLocalGroupBot } from "./bot-unreachable.ts";
 import type { LeaderController } from "./leader-controller.ts";
 import type { LeadRequest } from "./leader-delegation.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";

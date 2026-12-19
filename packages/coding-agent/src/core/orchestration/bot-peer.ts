@@ -1,6 +1,6 @@
 /** Frozen bot names for a peer handoff. Runtime identities and room membership still authorize delivery. */
 import { readWireRecord } from "../../kernel/wire-record.ts";
-import { isBotId } from "../delegation/bot-runtime-bindings.ts";
+import { isBotId } from "../bots/bot-runtime-bindings.ts";
 
 export interface BotPeerIdentity {
 	readonly sender: string;

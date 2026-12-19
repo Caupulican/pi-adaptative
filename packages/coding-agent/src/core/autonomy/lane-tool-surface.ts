@@ -8,6 +8,12 @@ import {
 	type BeforeToolCallResult,
 	describeThrownToolError,
 } from "../../kernel/index.ts";
+import type {
+	ToolCatalogPort,
+	ToolMutationIntentHandle,
+	ToolNestedCallHost,
+	ToolNestedCallPurpose,
+} from "../../kernel/tool-catalog-port.ts";
 import { resolveInstalledManagedTool } from "../../utils/tools-manager.ts";
 import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
@@ -50,28 +56,6 @@ import type { CodeModeSettings } from "../settings/settings-schema.ts";
 import { wrapToolWithVerification } from "../system-one/session-verification-host.ts";
 import type { VerificationCoordinator } from "../system-one/verification-coordinator.ts";
 import { toolSurvivesReadOnly } from "../tool-capability-policy.ts";
-import { type BashToolOptions, createBashTool } from "../tools/bash.ts";
-import { createCodeModeExecuteTool, createCodeModeSearchTool } from "../tools/codemode.ts";
-import { createEditTool, type EditToolOptions } from "../tools/edit.ts";
-import { FileMutationIntentController } from "../tools/file-mutation-intent.ts";
-import { mutationScopeForWorktree } from "../tools/file-mutation-queue.ts";
-import { createFindTool, type FindToolOptions } from "../tools/find.ts";
-import { createGrepTool, type GrepToolOptions } from "../tools/grep.ts";
-import { createLookupToolDefinition } from "../tools/lookup.ts";
-import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
-import { createLsTool, type LsToolOptions } from "../tools/ls.ts";
-import type { NestedCallHost, NestedCallPurpose } from "../tools/nested-tool-call.ts";
-import { createPythonTool, type PythonToolOptions } from "../tools/python.ts";
-import { createReadTool, type ReadToolOptions } from "../tools/read.ts";
-import { createRepoReadTool, type RepoReadToolOptions } from "../tools/repo-read.ts";
-import { createRunProcessTool, type RunProcessToolOptions } from "../tools/run-process.ts";
-import { disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
-import { createToolSchemaSearchDefinition } from "../tools/tool_search.ts";
-import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
-import { createWebSearchTool } from "../tools/web-search.ts";
-import { createWebFetchTool } from "../tools/webfetch.ts";
-import { createWriteTool } from "../tools/write.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 import { type LaneShellFacts, laneReadOnlyShellScope, laneReadRoots, laneRunsOffline } from "./lane-shell-scope.ts";
 import { LaneToolAdmission, type LaneToolAdmissionEvent } from "./lane-tool-admission.ts";
@@ -80,9 +64,10 @@ import { safeRealpathSync } from "./path-scope.ts";
 import type { ProtectedPathWatch } from "./protected-path-watch.ts";
 import { privatePathBoundary, type SessionReadScope } from "./session-read-scope.ts";
 import { createWorkerRunEnvironment } from "./worker-run-environment.ts";
-import type { WorkerToolAdapterRegistry } from "./worker-tool-adapter-registry.ts";
+import { getDefaultToolCatalog, type WorkerToolAdapterRegistry } from "./worker-tool-adapter-registry.ts";
 
 export { WORKER_WRITE_SCOPE_GUIDANCE } from "./lane-tool-admission.ts";
+export { getDefaultToolCatalog, registerDefaultToolCatalog } from "./worker-tool-adapter-registry.ts";
 
 /**
  * The tool mechanics every agent shares with root: output reduction, the command prefix and shell,
@@ -95,32 +80,41 @@ export interface SharedLaneToolOptions {
 	readonly codeMode?: CodeModeSettings;
 	/** The parent owns unresolved findings even when a worker executes concrete tools. */
 	readonly getVerification?: () => VerificationCoordinator | undefined;
-	readonly bash?: Pick<
-		BashToolOptions,
-		| "outputReduction"
-		| "commandPrefix"
-		| "shellPath"
-		| "platform"
-		| "windowsShellPythonEngine"
-		| "windowsShellEngineOptions"
-		| "scheduleWarmup"
-		| "spawnHook"
-		| "operations"
-		| "managedToolResolver"
-		| "outputDirectory"
-		| "outputReadableByShellOnly"
-	>;
-	readonly python?: Pick<
-		PythonToolOptions,
-		"outputReduction" | "omitEnvironmentVariables" | "environment" | "outputDirectory"
-	>;
-	readonly runProcess?: Pick<RunProcessToolOptions, "attributionEnvironment">;
-	readonly read?: ReadToolOptions;
-	readonly grep?: GrepToolOptions;
-	readonly find?: FindToolOptions;
-	readonly ls?: LsToolOptions;
-	readonly repoRead?: RepoReadToolOptions;
-	readonly edit?: Pick<EditToolOptions, "fileEncodings">;
+	readonly bash?: {
+		readonly outputReduction?: unknown;
+		readonly commandPrefix?: string;
+		readonly shellPath?: string;
+		readonly platform?: NodeJS.Platform;
+		readonly windowsShellPythonEngine?: boolean;
+		readonly windowsShellEngineOptions?: unknown;
+		readonly scheduleWarmup?: (callback: () => Promise<void>) => void;
+		readonly spawnHook?: unknown;
+		readonly operations?: unknown;
+		readonly managedToolResolver?: unknown;
+		readonly outputDirectory?: string;
+		readonly outputReadableByShellOnly?: boolean;
+	};
+	readonly python?: {
+		readonly outputReduction?: unknown;
+		readonly omitEnvironmentVariables?: readonly string[];
+		readonly environment?: (cwd: string) => NodeJS.ProcessEnv;
+		readonly outputDirectory?: string;
+	};
+	readonly runProcess?: {
+		readonly attributionEnvironment?: Readonly<NodeJS.ProcessEnv>;
+	};
+	readonly read?: {
+		readonly fileEncodings?: unknown;
+		readonly readOperation?: unknown;
+		readonly [key: string]: unknown;
+	};
+	readonly grep?: Readonly<Record<string, unknown>>;
+	readonly find?: Readonly<Record<string, unknown>>;
+	readonly ls?: Readonly<Record<string, unknown>>;
+	readonly repoRead?: Readonly<Record<string, unknown>>;
+	readonly edit?: {
+		readonly fileEncodings?: unknown;
+	};
 	/**
 	 * The session's packed tool-output store. grep and find pack into it only on a lane that holds
 	 * `artifact_retrieve`, so a packed handle is always resolvable by the agent that sees it.
@@ -129,7 +123,7 @@ export interface SharedLaneToolOptions {
 }
 
 const WEB_LANE_TOOL_NAMES = ["webfetch", "web_search"] as const;
-const READ_ONLY_LANE_TOOL_NAMES = ["read", "grep", "find", "ls", "repo_read", LOOKUP_TOOL_NAME] as const;
+const READ_ONLY_LANE_BASE_TOOL_NAMES = ["read", "grep", "find", "ls", "repo_read"] as const;
 const WRITE_LANE_TOOL_NAMES = ["write", "edit"] as const;
 const PYTHON_LANE_TOOL_NAME = "python" as const;
 const PROCESS_LANE_TOOL_NAME = "run_process" as const;
@@ -189,7 +183,7 @@ export interface LaneToolSurface {
 		toolName: string,
 		args: unknown,
 		signal?: AbortSignal,
-		purpose?: NestedCallPurpose,
+		purpose?: ToolNestedCallPurpose,
 	): Promise<BeforeToolCallResult | undefined>;
 	/** What the lane's grant fixed about its commands and pages, for what the host keeps doing for it after it ends. */
 	shellFacts: LaneShellFacts;
@@ -300,7 +294,7 @@ export interface LaneToolSurfaceOptions {
 		args: unknown,
 		cwd: string,
 		/** What a host call is made for (a watch's check), for the operation gate's notice. */
-		purpose?: NestedCallPurpose,
+		purpose?: ToolNestedCallPurpose,
 	) => Promise<BeforeToolCallResult | undefined> | BeforeToolCallResult | undefined;
 	/** Synchronous authority check of final arguments immediately before physical execution. */
 	checkBeforeStart?: (toolName: string, args: unknown, cwd: string) => BeforeToolCallResult | undefined;
@@ -308,6 +302,8 @@ export interface LaneToolSurfaceOptions {
 	getPathAliasTable?: () => PathAliasTable;
 	/** Root's tool mechanics, shared (see {@link SharedLaneToolOptions}). */
 	sharedToolOptions?: SharedLaneToolOptions;
+	/** Optional L5 `ToolCatalogPort` injection; falls back to `getDefaultToolCatalog()`. */
+	toolCatalog?: ToolCatalogPort;
 }
 
 function strictLaneProfilePatterns(profile: NormalizedProfile | undefined): {
@@ -328,21 +324,15 @@ function resolveWriteRoots(cwd: string, writePaths: readonly string[]): string[]
 }
 
 /** Host-built local readers, catalogs and lookup's independently accounted nested calls. */
-const UNMETERED_LOCAL_TOOLS = new Set([
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"repo_read",
-	LOOKUP_TOOL_NAME,
-	"search",
-	TOOL_SCHEMA_SEARCH_NAME,
-]);
+function createUnmeteredLocalTools(lookupToolName: string): ReadonlySet<string> {
+	return new Set(["read", "grep", "find", "ls", "repo_read", lookupToolName, "search", TOOL_SCHEMA_SEARCH_NAME]);
+}
 
 function createLaneTools(
+	toolCatalog: ToolCatalogPort,
 	cwd: string,
 	names: readonly string[],
-	fileMutationIntents: FileMutationIntentController,
+	fileMutationIntents: ToolMutationIntentHandle,
 	initiativeEdits: InitiativeEdits,
 	mutationScope: string,
 	toolUsage: LaneToolUsage,
@@ -355,105 +345,59 @@ function createLaneTools(
 	workerToolAdapters?: WorkerToolAdapterRegistry,
 	bindTool?: (tool: AgentTool) => AgentTool,
 	shared: SharedLaneToolOptions = {},
-	nestedHost?: NestedCallHost,
+	nestedHost?: ToolNestedCallHost,
 	getNestedTools?: () => readonly AgentTool[],
 	readOnlyBash = false,
 	onCredentialGuardedTool?: (toolName: string) => void,
 	beforeAuthorizedExecute?: (toolCallId: string, args: unknown, signal?: AbortSignal) => void,
 ): AgentTool[] {
-	const packing =
-		shared.artifactStore && names.includes("artifact_retrieve") ? { artifactStore: shared.artifactStore } : {};
-	const factories = new Map<string, () => AgentTool>([
-		["read", () => createReadTool(cwd, shared.read)],
-		[
-			"grep",
-			() => {
-				// A judgment that cannot be made skips the file: a skipped file is reported nowhere, a read one is exposed.
-				const readPolicy = createCredentialPathPolicy(
+	// A judgment that cannot be made skips the file: a skipped file is reported nowhere, a read one is exposed.
+	let readPolicy: ReturnType<ReturnType<typeof createCredentialPathPolicy>["asReadOnly"]> | undefined;
+	const grepVerdicts = new Map<string, boolean>();
+	const excludeGrepFile = (file: string): boolean => {
+		let verdict = grepVerdicts.get(file);
+		if (verdict === undefined) {
+			try {
+				readPolicy ??= createCredentialPathPolicy(
 					cwd,
 					privatePathBoundary,
 					undefined,
 					privatePathBoundary?.getPathProbe?.(),
 				).asReadOnly();
-				const verdicts = new Map<string, boolean>();
-				const excludeFile = (file: string): boolean => {
-					let verdict = verdicts.get(file);
-					if (verdict === undefined) {
-						try {
-							verdict = readPolicy.isProtected(file);
-						} catch {
-							verdict = true;
-						}
-						verdicts.set(file, verdict);
-					}
-					return verdict;
-				};
-				return createGrepTool(cwd, { ...shared.grep, ...packing, excludeFile });
-			},
-		],
-		["find", () => createFindTool(cwd, { ...shared.find, ...packing })],
-		["ls", () => createLsTool(cwd, shared.ls)],
-		["repo_read", () => createRepoReadTool(cwd, shared.repoRead)],
-		["webfetch", () => createWebFetchTool(cwd, packing)],
-		["web_search", () => createWebSearchTool(packing)],
-		...(nestedHost
-			? [[LOOKUP_TOOL_NAME, () => wrapToolDefinition(createLookupToolDefinition(nestedHost, names))] as const]
-			: []),
-		["write", () => createWriteTool(cwd, { intentController: fileMutationIntents })],
-		[
-			"edit",
-			() =>
-				createEditTool(cwd, {
-					...shared.edit,
-					intentController: fileMutationIntents,
-					initiativeEdits: () => initiativeEdits,
-				}),
-		],
+				verdict = readPolicy.isProtected(file);
+			} catch {
+				verdict = true;
+			}
+			grepVerdicts.set(file, verdict);
+		}
+		return verdict;
+	};
+	const builtInFactories = toolCatalog.createBuiltInToolFactories({
+		cwd,
+		names,
+		mutationScope,
+		mutationIntents: fileMutationIntents,
+		initiativeEdits: () => initiativeEdits,
+		sharedOptions: shared,
+		...(executionPolicy ? { executionPolicy } : {}),
+		processMaxWallClockMs,
+		...(shellSessionKey ? { shellSessionKey } : {}),
+		readOnlyBash,
+		...(nestedHost ? { nestedHost } : {}),
+		...(getNestedTools ? { getNestedTools } : {}),
 		...(nestedHost && getNestedTools
-			? ([
-					["search", () => createCodeModeSearchTool(getNestedTools)],
-					[
-						"execute",
-						() =>
-							createCodeModeExecuteTool(
-								codeModeOptions(shared.codeMode ?? {}, getNestedTools, nestedHost.admit, () => cwd),
-							),
-					],
-				] as const)
-			: []),
-		[TOOL_SCHEMA_SEARCH_NAME, () => wrapToolDefinition(createToolSchemaSearchDefinition())],
-		[
-			PYTHON_LANE_TOOL_NAME,
-			() =>
-				createPythonTool(cwd, {
-					...shared.python,
-					mutationScope,
-					...(shellSessionKey ? { mutationAnnouncer: shellSessionKey } : {}),
-				}),
-		],
-	]);
-	if (executionPolicy) {
-		factories.set(PROCESS_LANE_TOOL_NAME, () =>
-			createRunProcessTool(cwd, {
-				...shared.runProcess,
-				policy: executionPolicy,
-				maxWallClockMs: processMaxWallClockMs,
-			}),
-		);
-	}
-	if (shellSessionKey) {
-		factories.set(STABLE_SHELL_TOOL_NAME, () => {
-			const tool = createBashTool(cwd, {
-				...shared.bash,
-				sessionKey: shellSessionKey,
-				mutationScope,
-				mutationAnnouncer: shellSessionKey,
-				forceCwd: true,
-				prewarmWindowsShell: true,
-			});
-			return readOnlyBash ? { ...tool, readOnly: true } : tool;
-		});
-	}
+			? {
+					codeModeExecuteOptions: codeModeOptions(
+						shared.codeMode ?? {},
+						getNestedTools,
+						nestedHost.admit,
+						() => cwd,
+					),
+				}
+			: {}),
+		excludeGrepFile,
+	});
+	const factories = new Map<string, () => AgentTool>(builtInFactories);
 	if (memoryBroker) {
 		const readOptions = (toolCallId: string, signal: AbortSignal | undefined): WorkerMemoryReadOptions => {
 			const options = memoryReadOptions?.(toolCallId);
@@ -510,7 +454,9 @@ function createLaneTools(
 			(tool, args, signal, toolCallId) => memoryBroker.navigate(tool, args, signal, readOptions(toolCallId, signal)),
 			{ agentLogs: false },
 		);
-		for (const definition of navigation) factories.set(definition.name, () => wrapToolDefinition(definition));
+		for (const definition of navigation) {
+			factories.set(definition.name, () => toolCatalog.wrapToolDefinition(definition));
+		}
 	}
 	return names.flatMap((name) => {
 		const factory = factories.get(name);
@@ -554,10 +500,14 @@ function createLaneTools(
  * positive path scope.
  */
 export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneToolSurface {
+	const toolCatalog = options.toolCatalog ?? getDefaultToolCatalog();
+	const lookupToolName = toolCatalog.lookupToolName;
+	const lookupSubToolNames = toolCatalog.lookupSubToolNames;
+	const unmeteredLocalTools = createUnmeteredLocalTools(lookupToolName);
 	// The lock scope is the worktree's: a lane working in the parent's directory tree interlocks
 	// with the parent's command runs and writes (a lane's write waits for the parent's running
 	// build), while a lane in its own worktree shares nothing (see tools/file-mutation-queue.ts).
-	const mutationScope = mutationScopeForWorktree(options.cwd);
+	const mutationScope = toolCatalog.mutationScopeForWorktree(options.cwd);
 	// YOLO widens a lane to every tool except where the lane is read-only (the parent's promise) or its parent's ceiling
 	// bounds it to the compiled grant (`yoloGrantBound`).
 	const yoloSurface = options.yolo === true && options.yoloGrantBound !== true;
@@ -568,7 +518,8 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	const schemaSearchCapable =
 		options.toolManifests?.some((manifest) => manifest.toolName === TOOL_SCHEMA_SEARCH_NAME) === true;
 	const builtInCandidateNames = [
-		...READ_ONLY_LANE_TOOL_NAMES,
+		...READ_ONLY_LANE_BASE_TOOL_NAMES,
+		lookupToolName,
 		...WEB_LANE_TOOL_NAMES.filter((name) => options.toolManifests?.some((manifest) => manifest.toolName === name)),
 		...(options.sharedToolOptions?.codeMode?.enabled !== false ? CODEMODE_PROMPT_TOOL_NAMES : []),
 		...(schemaSearchCapable ? [TOOL_SCHEMA_SEARCH_NAME] : []),
@@ -618,14 +569,14 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 						!matchesResourceProfilePattern(name, patterns.block) &&
 						!readOnlyDropped.includes(name),
 				);
-	const hasLookupOperation = LOOKUP_SUB_TOOL_NAMES.some((name) => selectedTools.includes(name));
-	const allowedTools = hasLookupOperation ? selectedTools : selectedTools.filter((name) => name !== LOOKUP_TOOL_NAME);
+	const hasLookupOperation = lookupSubToolNames.some((name) => selectedTools.includes(name));
+	const allowedTools = hasLookupOperation ? selectedTools : selectedTools.filter((name) => name !== lookupToolName);
 	const allowedToolSet = new Set<string>(allowedTools);
 	// The rule above that left each candidate off the surface, for the run's tool manifest.
 	const withheld: ToolDecision[] = [
 		...candidateNames.flatMap((name): ToolDecision[] => {
 			if (allowedToolSet.has(name)) return [];
-			if (name === LOOKUP_TOOL_NAME && !hasLookupOperation)
+			if (name === lookupToolName && !hasLookupOperation)
 				return [
 					{
 						tool: name,
@@ -664,7 +615,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	if (!yoloSurface && options.grant?.allowedTools.some((name) => !manifestsByName.has(name))) {
 		throw new Error("Compiled lane grant references a tool without a capability manifest.");
 	}
-	const fileMutationIntents = new FileMutationIntentController({
+	const fileMutationIntents = toolCatalog.createMutationIntentController({
 		mutationScope,
 		...(options.shellSessionKey ? { mutationAnnouncer: options.shellSessionKey } : {}),
 	});
@@ -907,7 +858,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		if (errors.length === 1) throw errors[0];
 		if (errors.length) throw new AggregateError(errors, "Lane tool observers failed to settle.");
 	};
-	const nestedHost: NestedCallHost = {
+	const nestedHost: ToolNestedCallHost = {
 		resolveTool: (name) => laneToolsByName.get(name),
 		admit: async (parentToolCallId, call, signal) => {
 			if (!isWorkerCodeModeChild(call.toolName)) {
@@ -1009,6 +960,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	let rawTools: AgentTool[];
 	try {
 		rawTools = createLaneTools(
+			toolCatalog,
 			options.cwd,
 			allowedTools,
 			fileMutationIntents,
@@ -1049,7 +1001,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	const watchedTools = protectedPathWatch
 		? rawTools.map((tool) =>
 				isLaneProcessTool(tool.name)
-					? wrapToolExecution(tool, (executor) => ({
+					? toolCatalog.wrapToolExecution(tool, (executor) => ({
 							...executor,
 							execute: (toolCallId, ...args) =>
 								protectedPathWatch.guard(() => executor.execute(toolCallId, ...args)),
@@ -1058,7 +1010,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			)
 		: rawTools;
 	const admittedTools = watchedTools.map((tool) =>
-		wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
+		toolCatalog.wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
 			...executor,
 			execute: async (toolCallId, args, signal, onUpdate) => {
 				const invocation = reserve(toolCallId, tool.name);
@@ -1099,7 +1051,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 								endObservers(observers.slice(0, started), toolCallId, result);
 							}
 						},
-						UNMETERED_LOCAL_TOOLS.has(tool.name),
+						unmeteredLocalTools.has(tool.name),
 					);
 				} finally {
 					release(toolCallId, invocation);
@@ -1122,10 +1074,10 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	catalog = nestedTools
 		.filter((tool) => isWorkerCodeModeChild(tool.name))
 		.map((tool) =>
-			wrapToolExecution(tool, (executor) => ({
+			toolCatalog.wrapToolExecution(tool, (executor) => ({
 				...executor,
 				execute: (id, ...args) =>
-					toolUsage.run(id, () => executor.execute(id, ...args), UNMETERED_LOCAL_TOOLS.has(tool.name)),
+					toolUsage.run(id, () => executor.execute(id, ...args), unmeteredLocalTools.has(tool.name)),
 			})),
 		);
 	laneToolsByName = new Map(catalog.map((tool) => [tool.name, tool]));
@@ -1147,7 +1099,9 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				[
 					() => toolUsage.close(),
 					() =>
-						options.shellSessionKey ? disposeShellExecutionSessionAndWait(options.shellSessionKey) : undefined,
+						options.shellSessionKey
+							? toolCatalog.disposeShellExecutionSessionAndWait(options.shellSessionKey)
+							: undefined,
 					() => runEnvironment?.dispose(),
 					() => fileMutationIntents.dispose(),
 				],

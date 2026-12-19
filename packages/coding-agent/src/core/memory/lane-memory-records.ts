@@ -16,7 +16,7 @@ import type { MemoryRetrievalReport } from "../context/memory-retrieval.ts";
 import type { MemoryTierCandidate } from "../context/memory-tier-composer.ts";
 import { TRANSCRIPT_MEMORY_PROVIDER_ID } from "../context/transcript-memory-provider.ts";
 import { boundedTextPreview } from "../text-preview.ts";
-import { TRANSCRIPT_RECALL_MAX_ERROR_CHARS } from "./providers/transcript-recall-worker-protocol.ts";
+import { TRANSCRIPT_RECALL_MAX_ERROR_CHARS } from "./transcript-memory-contracts.ts";
 import {
 	describeSummaryReference,
 	reasonSentence,

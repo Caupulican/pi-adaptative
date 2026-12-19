@@ -2,13 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { goalWorkerDispatchCompatible } from "../src/core/delegation/goal-worker-ceiling.ts";
 import { LeaderController } from "../src/core/delegation/leader-controller.ts";
 import { leaderRuntimePorts } from "../src/core/delegation/leader-runtime.ts";
 import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
 import { assertAgentHasNoLiveDescendant } from "../src/core/orchestration/agent-retirement-lineage.ts";
 import { deriveCarry } from "../src/core/orchestration/retention-eligibility.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 vi.mock("../src/core/delegation/goal-worker-ceiling.ts", () => ({ goalWorkerDispatchCompatible: vi.fn() }));
 vi.mock("../src/core/delegation/worker-nested-start.ts", () => ({ contractGrantsChildren: () => true }));

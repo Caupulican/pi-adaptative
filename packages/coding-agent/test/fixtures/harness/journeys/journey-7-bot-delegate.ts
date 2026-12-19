@@ -4,8 +4,8 @@ import { expect, vi } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { botOrchestrationHome } from "../../../../src/core/bots/bot-home.ts";
 import { botInboxStopNames, requestBotStop } from "../../../../src/core/bots/bot-inbox.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { readStopScope } from "../../../../src/core/bots/bot-stop.ts";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import {
 	OWNER_STOPPED_REASON,

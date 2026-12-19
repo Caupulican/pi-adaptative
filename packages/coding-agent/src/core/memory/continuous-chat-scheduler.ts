@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { ContinuousChatCorruptError } from "./continuous-chat-index.ts";
 import type { LegacyQueueEntry, LegacyQueueHeader } from "./continuous-chat-queue-import.ts";

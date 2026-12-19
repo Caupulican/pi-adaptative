@@ -1,7 +1,7 @@
 /** The journal and completed receipts have separate locks and retention, and share one audit file identity. */
 import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { stateFile } from "../agent-paths.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { withFileLockSync } from "../util/atomic-file.ts";
 import { isLearningWriteId } from "./learning-audit.ts";
 

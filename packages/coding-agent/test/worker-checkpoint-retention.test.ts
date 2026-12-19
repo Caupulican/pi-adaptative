@@ -1,6 +1,5 @@
 import { rmSync } from "node:fs";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { readHistoricalWorkerAccountingState } from "../src/core/cost/worker-accounting-state.ts";
 import {
 	failedWorkerClaim,
@@ -29,6 +28,7 @@ import {
 } from "../src/core/orchestration/task-runtime.ts";
 import { projectionSerializedBytes } from "../src/core/orchestration/task-runtime-projection.ts";
 import { carriedPlansFold } from "../src/core/plan/plan-carry.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import {
 	executionContract,
 	lifecycleFor,

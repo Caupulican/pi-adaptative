@@ -1,7 +1,6 @@
 import "../builtin-install.ts";
 import lockfile from "proper-lockfile";
 import { expect, vi } from "vitest";
-import { botTeamStoreFile, configFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { usageReceiptOf } from "../../../../src/core/cost/usage-receipt.ts";
 import type { PlanNodeSpec } from "../../../../src/core/plan/plan-graph.ts";
@@ -34,6 +33,7 @@ import { resolveRepoIdentity } from "../../../../src/core/remote/repo-identity.t
 import { SEALED_FEATURE } from "../../../../src/core/remote/session-keys.ts";
 import { DirectoryWatch } from "../../../../src/core/remote/store-watch.ts";
 import { redactKnownSecrets } from "../../../../src/core/security/secret-text.ts";
+import { botTeamStoreFile, configFile } from "../../../../src/core/storage/agent-paths.ts";
 import { THIRD_PARTY_MEMORY_WITHHELD } from "../../../../src/core/system-prompt-builder.ts";
 import { acquireFileLockSync, isFileLockContentionError } from "../../../../src/kernel/storage/atomic-file.ts";
 import { runRemoteCommand } from "../../../../src/modes/interactive/remote-commands.ts";

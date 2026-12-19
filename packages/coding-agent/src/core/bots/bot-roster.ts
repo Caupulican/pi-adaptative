@@ -9,11 +9,11 @@
  * (`invalidate`). Reading it never constructs the worker runtime for a session that has no worker state.
  */
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import { teamIncarnation } from "../delegation/bot-group-room.ts";
-import type { BotRuntimeBindings } from "../delegation/bot-runtime-bindings.ts";
 import type { PersistentBotTeamStore, PersistentBotView } from "../delegation/persistent-bot-team-store.ts";
 import type { WorkerAgentView } from "../delegation/worker-agent-control.ts";
 import type { RemoteRosterWords } from "../remote/remote-jobs.ts";
+import { teamIncarnation } from "./bot-group-room.ts";
+import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import type { BotSessionHost, BotSessionState } from "./bot-session-host.ts";
 
 /** What the roster reads from the coordinator. */

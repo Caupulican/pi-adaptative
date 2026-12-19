@@ -1,11 +1,5 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import {
-	orchestrationSessionDir,
-	ownerOrchestrationHome,
-	sessionRootMailboxFile,
-	workerContextForkFile,
-} from "../../../../src/core/agent-paths.ts";
 import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
 import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { sessionRootAddress, sessionRootReplyMessageId } from "../../../../src/core/delegation/session-root-mailbox.ts";
@@ -13,6 +7,12 @@ import { WorkerConversationStore } from "../../../../src/core/delegation/worker-
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
 import { LedgerRouteCheckpoints } from "../../../../src/core/objective-execution/ledger-route-checkpoints.ts";
 import { composeObjectiveRoute } from "../../../../src/core/objective-execution/objective-route-policy.ts";
+import {
+	orchestrationSessionDir,
+	ownerOrchestrationHome,
+	sessionRootMailboxFile,
+	workerContextForkFile,
+} from "../../../../src/core/storage/agent-paths.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import type { ScriptedRequest } from "../scripted-provider.ts";

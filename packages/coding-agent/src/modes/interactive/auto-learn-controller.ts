@@ -8,7 +8,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn } from "child_process";
 import { getAgentDir } from "../../config.ts";
-import { stateFile } from "../../core/agent-paths.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { PI_WORKER_READABLE_FILES_ENV } from "../../core/autonomy/worker-session-private-scope.ts";
 import {
@@ -49,6 +48,7 @@ import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/reloa
 import { describeInFlightWorkUnit } from "../../core/runtime-generation-admission.ts";
 import { isWorkerSession, PI_SESSION_ROLE_ENV } from "../../core/session-role.ts";
 import type { AutoLearnSettings, AutonomyMode, SettingsScope } from "../../core/settings/settings-schema.ts";
+import { stateFile } from "../../core/storage/agent-paths.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { readFileTailSync, sameFileVersion } from "../../core/util/bounded-file.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";

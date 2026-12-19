@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { isNonNegativeSafeInteger } from "../util/value-guards.ts";
 import type { ContinuousChatRecord } from "./continuous-chat-contracts.ts";
 import {

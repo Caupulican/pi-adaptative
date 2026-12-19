@@ -5,7 +5,6 @@ import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { JsonObject } from "../autonomy/contracts.ts";
-import { taskOutcomeId } from "../delegation/worker-outcome-codec.ts";
 import type { Outcome, StoredOutcome } from "../delegation/worker-outcome-contract.ts";
 import { HostEventRuntime, type HostEventRuntimeTransaction } from "../events/host-event-runtime.ts";
 import { carriedPlansFold } from "../plan/plan-carry.ts";
@@ -136,6 +135,7 @@ import {
 } from "./task-runtime-state.ts";
 import { assertVerificationDependenciesReady, taskAwaitsVerification } from "./verification-identity.ts";
 import { workTreeHeadroom } from "./work-tree-capacity.ts";
+import { taskOutcomeId } from "./worker-outcome-codec.ts";
 import { assertWorkerReceiptAdmission } from "./worker-receipt-origin.ts";
 import { type WorkerReceiptAcknowledgement, workerReceiptAcknowledgementFor } from "./worker-receipt-publication.ts";
 

@@ -1,10 +1,10 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { decisionLedgerFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { ExtensionFactory } from "../../../../src/core/extensions/types.ts";
 import { DecisionLedgerStore } from "../../../../src/core/operator-projection/decision-ledger-store.ts";
 import { ownTurnInputRecordPath } from "../../../../src/core/queued-input-record.ts";
+import { decisionLedgerFile } from "../../../../src/core/storage/agent-paths.ts";
 import {
 	OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,
 	readOptionalToolIntent,

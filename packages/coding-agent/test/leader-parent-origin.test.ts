@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
-import { leaderMessageSource } from "../src/core/delegation/bot-operator-message-options.ts";
+import { leaderMessageSource } from "../src/core/bots/bot-operator-message-options.ts";
 import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
 import { sessionRootWorkerMessageOptions } from "../src/core/delegation/worker-control-mailbox-admission.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 it("keeps linked leader provenance when the root delivers its result to a local parent worker", () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-leader-parent-origin-"));

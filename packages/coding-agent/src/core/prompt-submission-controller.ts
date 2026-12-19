@@ -9,7 +9,6 @@ import { type CustomMessage, createCustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
-import { resourceDir } from "./agent-paths.ts";
 import { bindSubmissionInputOptions } from "./agent-session-composition.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import { stageNextTurnMessages } from "./agent-session-message-delivery.ts";
@@ -53,6 +52,7 @@ import type { OwnerRequestClassificationOutcome } from "./session-edge-intent-co
 import { runClaimCorrection } from "./session-unsettled-ladder-controller.ts";
 import type { SessionWorkState } from "./session-work-state.ts";
 import type { MemorySystem } from "./settings/settings-schema.ts";
+import { resourceDir } from "./storage/agent-paths.ts";
 import { assistantAnswerText } from "./system-one/claim-delivery.ts";
 import { type SystemOneController, SystemOneStageInterruptedError } from "./system-one/controller.ts";
 import type { OwnerPolicyQueue } from "./system-one/owner-policy-queue.ts";

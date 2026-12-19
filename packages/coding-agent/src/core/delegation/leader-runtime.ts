@@ -1,12 +1,12 @@
 /** A leader's fleet share and the worker generations behind its persistent alias. */
 
+import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
+import { isGeneratedBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import type { FleetScheduler } from "../fleet/fleet-types.ts";
 import { liveAgentDescendants, retirementWorkBlocker } from "../orchestration/agent-retirement-lineage.ts";
 import { agentTurnBasis } from "../orchestration/agent-turn-basis.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
 import { type TaskRuntimeProjection, terminalAttemptStatus } from "../orchestration/task-runtime-state.ts";
-import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
-import { isGeneratedBotRuntimeId } from "./bot-runtime-id.ts";
 import { goalWorkerDispatchCompatible, type WorkerGoalLanePlacement } from "./goal-worker-ceiling.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import type { WorkerAgentControlPort } from "./worker-agent-control.ts";

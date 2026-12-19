@@ -14,7 +14,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { awayMeteredRunsFile } from "../agent-paths.ts";
+import { awayMeteredRunsFile } from "../storage/agent-paths.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { type AwayModelSource, awayRunMetered } from "./away-routine-admission.ts";
 import {

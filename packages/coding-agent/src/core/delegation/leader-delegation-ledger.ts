@@ -14,6 +14,7 @@ import {
 } from "../orchestration/delegation-ledger.ts";
 import { linkedTurnRole } from "../orchestration/linked-placement.ts";
 import type { AttemptRuntimeState, DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import { storedOutcomeFromValue } from "../orchestration/worker-outcome-codec.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
@@ -30,7 +31,6 @@ import {
 	leadRequestFrom,
 } from "./leader-delegation.ts";
 import { assertLinkedBrief } from "./linked-leader.ts";
-import { storedOutcomeFromValue } from "./worker-outcome-codec.ts";
 import { isOutcomeFromNewerBuild, type Outcome } from "./worker-outcome-contract.ts";
 
 export const DELEGATION_OBJECTIVE_PREFIX = LEADER_DELEGATION_OBJECTIVE_PREFIX;

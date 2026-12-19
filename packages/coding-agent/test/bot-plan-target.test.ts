@@ -6,7 +6,7 @@ import {
 	buildBotPlanWorkerRequest,
 	resolveBotPlanTarget,
 	revalidateBotPlanTarget,
-} from "../src/core/delegation/bot-plan-target.ts";
+} from "../src/core/bots/bot-plan-target.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
 import { fleetWorkerReplayKey } from "../src/core/fleet/fleet-types.ts";

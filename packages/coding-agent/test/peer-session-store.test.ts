@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import { peerSessionFile } from "../src/core/agent-paths.ts";
 import { bindPeerSession } from "../src/core/expert-routing/peer-review-session.ts";
 import {
 	type PeerSessionBinding,
 	PeerSessionStore,
 	type PeerSessionTurn,
 } from "../src/core/expert-routing/peer-session-store.ts";
+import { peerSessionFile } from "../src/core/storage/agent-paths.ts";
 import { orchestrationSessionDir, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 

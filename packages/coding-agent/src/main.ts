@@ -345,7 +345,7 @@ export async function prepareFastListModelsRegistry(options: {
 	const [{ bindSavedBedrockScope }, { ModelRegistry: Registry }, { configFile }] = await Promise.all([
 		import("./core/bedrock-scope.ts"),
 		import("./core/model-registry.ts"),
-		import("./core/agent-paths.ts"),
+		import("./core/storage/agent-paths.ts"),
 	]);
 	const registry = options.agentDir
 		? Registry.create(options.authStorage, configFile(options.agentDir, "models.json"))

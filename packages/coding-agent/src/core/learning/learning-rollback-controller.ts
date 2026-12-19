@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { PI_OKF_TYPES, type PiOkfType } from "../context/okf-memory.ts";
 import { KeyedSingleFlight } from "../models/runtime-operation-coordinator.ts";
 import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
 import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "../session-snapshot.ts";
@@ -24,8 +23,7 @@ export type PreparedLearningRollback =
 	| { kind: "memory_remove"; target: string }
 	| { kind: "memory_restore"; target: string; previous: string }
 	| { kind: "memory_add"; previous: string; section: "USER" | "MEMORY" }
-	| { kind: "archive_skill"; target: string; expectedDigest?: string }
-	| { kind: "okf_remove" | "okf_organize"; type: PiOkfType; title: string; plan: LearningRollbackPlan };
+	| { kind: "archive_skill"; target: string; expectedDigest?: string };
 
 export interface LearningRollbackResult {
 	ok: boolean;
@@ -86,15 +84,6 @@ export function prepareRollback(plan: LearningRollbackPlan): PreparedLearningRol
 			return plan.previous !== undefined
 				? { kind: plan.kind, previous: plan.previous, section: plan.previousTarget === "user" ? "USER" : "MEMORY" }
 				: undefined;
-		case "okf_remove":
-		case "okf_organize": {
-			if (!plan.target || (plan.kind === "okf_organize" && plan.previous === undefined)) return undefined;
-			const separator = plan.target.indexOf("\0");
-			if (separator <= 0 || separator === plan.target.length - 1) return undefined;
-			const type = plan.target.slice(0, separator);
-			if (!PI_OKF_TYPES.includes(type as PiOkfType)) return undefined;
-			return { kind: plan.kind, type: type as PiOkfType, title: plan.target.slice(separator + 1), plan };
-		}
 	}
 }
 

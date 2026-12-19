@@ -6,10 +6,10 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { visitSessionAncestry } from "../../kernel/session/session-tree.ts";
 import { isRoutineBotOccurrenceRef, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { botHomeName } from "../agent-paths.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { botHomeOfDir } from "../orchestration-homes.ts";
 import { ROUTINE_BOT_CHANNEL, routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
+import { botHomeName } from "../storage/agent-paths.ts";
 import { entryTurnOrigin, isAddressedInput } from "../turn-origin.ts";
 
 function scope(homeName: string, ref: string): string {

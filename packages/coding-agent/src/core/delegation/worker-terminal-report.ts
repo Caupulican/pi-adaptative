@@ -7,13 +7,13 @@
 
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
 import {
 	CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE,
 	type ContinuousChatWorkReportEntry,
 } from "../memory/continuous-chat-ingest.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { isFileLockContentionError } from "../util/atomic-file.ts";
-import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { syntheticBotReplyId } from "./bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "./persistent-bot-team-store.ts";
 import { getWorkerClaimSnapshots } from "./session-worker-claim.ts";

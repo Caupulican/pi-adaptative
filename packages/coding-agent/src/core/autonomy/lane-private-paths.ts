@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import path from "node:path";
+import { getMachineCredentialBootstrapFiles } from "../secrets/credential-machine-session.ts";
 import {
 	AGENT_ROOT_DIRECTORY_NAMES,
 	AGENT_ROOT_FILE_NAMES,
@@ -13,8 +14,7 @@ import {
 	remoteDir,
 	sessionsDir,
 	stateDir,
-} from "../agent-paths.ts";
-import { getMachineCredentialBootstrapFiles } from "../secrets/credential-machine-session.ts";
+} from "../storage/agent-paths.ts";
 import type { ProtectedWritePaths } from "./edge-policy.ts";
 import { findRepositoryGitPaths, isPathWithinScope, safeRealpathSync } from "./path-scope.ts";
 

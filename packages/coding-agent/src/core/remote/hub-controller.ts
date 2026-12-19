@@ -18,11 +18,11 @@ import { readFilePrefixSync } from "../../kernel/storage/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
-import { hostTransitionsFile } from "../agent-paths.ts";
 import { RESERVED_BOT_CREATOR_IDS } from "../bots/bot-execution-policy.ts";
 import type { ManagedLaneView } from "../delegation/managed-lane-views.ts";
 import type { BotTeamChange, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { hostTransitionsFile } from "../storage/agent-paths.ts";
 import {
 	isFileLockContentionError,
 	isMissingFileError,

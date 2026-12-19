@@ -2,13 +2,13 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type MachineObserver, observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { type OrchestrationHome, workerOutcomeDigestFile } from "../agent-paths.ts";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import type { LaneStatus } from "../autonomy/lane-tracker.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
+import { type OrchestrationHome, workerOutcomeDigestFile } from "../storage/agent-paths.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import type { OutcomeLadderContext } from "./worker-escalation-facts.ts";
 import {

@@ -5,8 +5,8 @@
  * command handling that surrounds it growing with it.
  */
 
-import type { BotExecutionRoute } from "../../core/delegation/bot-creation.ts";
-import type { BotOperatorMessageDispatchResult } from "../../core/delegation/bot-operator-message-options.ts";
+import type { BotExecutionRoute } from "../../core/bots/bot-creation.ts";
+import type { BotOperatorMessageDispatchResult } from "../../core/bots/bot-operator-message-options.ts";
 import type { PersistentBotView, PersistentTeamRecord } from "../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { routineDeliverySummary, routinePromptDelivered } from "../../core/routines/routine-bot-reference.ts";

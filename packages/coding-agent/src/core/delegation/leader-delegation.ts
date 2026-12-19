@@ -5,12 +5,12 @@
  * leader controller owns persistence and delivery.
  */
 
+import type { BotCreationRequest } from "../bots/bot-creation.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import { MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH } from "../orchestration/contracts.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedText } from "../util/bounded-line.ts";
-import type { BotCreationRequest } from "./bot-creation.ts";
 import type { DelegationCloseReason } from "./leader-delegation-ledger.ts";
 import {
 	aggregateOutcomes,

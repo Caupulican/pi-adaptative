@@ -1,9 +1,9 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { OrchestrationEventStore } from "../../../../src/core/orchestration/event-store.ts";
 import { readTaskRuntimeProjection } from "../../../../src/core/orchestration/task-runtime-reader.ts";
+import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { createBarrier, type ScriptStep } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

@@ -3,7 +3,6 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import { channelsDir } from "../agent-paths.ts";
 import type { SendUserMessageOptions } from "../extensions/types.ts";
 import {
 	type ChannelMessage,
@@ -14,6 +13,7 @@ import {
 import { type HarnessNoticeController, transcriptKeepsNotices, wordedNotice } from "../harness-notice.ts";
 import { englishText, interfaceText } from "../language/interface-text.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
+import { channelsDir } from "../storage/agent-paths.ts";
 import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { type AwayChannelServing, awayHostUnmetered } from "./away-channels.ts";

@@ -2,8 +2,8 @@
 
 import { randomUUID } from "node:crypto";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { isNoulProbability } from "../decision/noul.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import type {
 	DeterministicVerificationHold,
 	GroundedVerificationObservation,

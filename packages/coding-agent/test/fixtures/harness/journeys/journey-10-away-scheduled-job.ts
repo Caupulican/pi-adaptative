@@ -1,6 +1,5 @@
 /** The phone follows a desktop schedule across daemon takeover, an interrupted machine link and desktop handback. */
 import { expect } from "vitest";
-import { botTeamStoreFile, configFile } from "../../../../src/core/agent-paths.ts";
 import { readRemoteBotHost } from "../../../../src/core/bots/bot-host-state.ts";
 import { OWED_INBOX_SWEEP_MS } from "../../../../src/core/bots/bot-session-owed-work.ts";
 import { createBuiltInChannelProvider } from "../../../../src/core/channels/built-in-providers.ts";
@@ -12,6 +11,7 @@ import { linkHostOwner, RUNNER_LOCK } from "../../../../src/core/remote/host-loc
 import { JobStore } from "../../../../src/core/remote/job-store.ts";
 import { enrollJoin, renameIdentity } from "../../../../src/core/remote/registry.ts";
 import { readRoutineBotJobResults, routineJobStatusLines } from "../../../../src/core/remote/routine-job-results.ts";
+import { botTeamStoreFile, configFile } from "../../../../src/core/storage/agent-paths.ts";
 import { formatRoutineList } from "../../../../src/modes/interactive/bot-team-lines.ts";
 import { createBarrier, HARNESS_PROVIDER } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, SCRIPTED_TRACKS, withDeadline } from "../session-fixture.ts";

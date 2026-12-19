@@ -10,12 +10,12 @@
  * erased it). Work that is needed again is new paid work, bounded by the caller's existing spending owner.
  */
 
-import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import type { DecisionProgram } from "../decision/program.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 
 export const KNOWLEDGE_WORK_SCHEMA = `CREATE TABLE knowledge_work (

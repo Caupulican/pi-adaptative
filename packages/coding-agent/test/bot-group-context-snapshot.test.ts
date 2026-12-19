@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { MAX_GROUP_ROOM_CONTEXT_BYTES, teamIncarnation } from "../src/core/delegation/bot-group-room.ts";
+import { MAX_GROUP_ROOM_CONTEXT_BYTES, teamIncarnation } from "../src/core/bots/bot-group-room.ts";
 import {
 	PersistentBotTeamStore,
 	type PersistentTeamMessage,

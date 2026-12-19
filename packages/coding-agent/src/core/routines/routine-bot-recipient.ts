@@ -1,6 +1,6 @@
 /** A clock request must name one complete bot, including any spaces and accents in its display name. */
 
-import { botNameKey } from "../delegation/bot-naming.ts";
+import { botNameKey } from "../bots/bot-naming.ts";
 import { isShownSpan, type OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { RoutineIntakeRefusal } from "./routine-contract.ts";
 

@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { ownerRulesDir } from "../agent-paths.ts";
+import { ownerRulesDir } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { RuleConsequence, SemanticRule } from "./types.ts";
 

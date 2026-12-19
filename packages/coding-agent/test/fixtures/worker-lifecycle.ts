@@ -1,9 +1,9 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ownerOrchestrationHome } from "../../src/core/agent-paths.ts";
 import { WorkerLifecycle } from "../../src/core/delegation/worker-lifecycle.ts";
 import { createWorkerExecutionContract } from "../../src/core/orchestration/worker-execution-contract.ts";
+import { ownerOrchestrationHome } from "../../src/core/storage/agent-paths.ts";
 
 export const ROOT_AGENT = "root-agent";
 export const sessionId = "tree-admission-session";

@@ -78,6 +78,7 @@ export interface SessionCacheControllerDeps {
 	prepareLiveReload?(): Promise<void>;
 	liveExtensionChange?(path: string | undefined, action: "unload" | "load" | "reconcile"): Promise<void>;
 	advancePromptDate(): boolean;
+	drainDeferredSkills?(reason: string): void;
 	refreshBaseSystemPrompt(): boolean;
 	resetSanitizerPrefixHorizon(): void;
 	previewWorkerModel(role?: "explorer" | "implementer"): Model<Api> | undefined;
@@ -216,6 +217,7 @@ export class SessionCacheController {
 	 */
 	atColdMoment(reason: string): void {
 		this.custody.flushColdMoment(reason);
+		this.deps.drainDeferredSkills?.(reason);
 		if (this.deps.advancePromptDate()) {
 			this.custody.sanction("date", `the prompt's date advanced (${reason})`);
 			this.deps.refreshBaseSystemPrompt();

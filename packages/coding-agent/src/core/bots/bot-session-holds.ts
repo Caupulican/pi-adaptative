@@ -10,7 +10,7 @@ import { type Dirent, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
-import { botsDir } from "../agent-paths.ts";
+import { botsDir } from "../storage/agent-paths.ts";
 import { type BotHome, botHomeAt, readBotProfileDisplayName } from "./bot-home.ts";
 import { readBotHomeHost } from "./bot-host-state.ts";
 import { type BotSessionChoice, botSessionChoice } from "./bot-session-pointer.ts";

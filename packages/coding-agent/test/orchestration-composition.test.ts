@@ -2,11 +2,9 @@ import { mkdirSync, mkdtempDisposableSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { parseTaskBrief } from "../src/core/comms/comms-records.ts";
 import { workerBatchHeadroom } from "../src/core/delegation/worker-batch-preflight.ts";
 import type { WorkerAdmission } from "../src/core/delegation/worker-fit-route.ts";
-import { pendingVerifierSlots } from "../src/core/delegation/worker-fleet-limits.ts";
 import { projectWorkerLaneRecords } from "../src/core/delegation/worker-lane-projection.ts";
 import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
 import { GoalCompatibilityAdapter } from "../src/core/objective-execution/goal-compatibility-adapter.ts";
@@ -46,6 +44,8 @@ import {
 	terminalAttemptStatus,
 	terminalTaskStatus,
 } from "../src/core/orchestration/task-runtime-state.ts";
+import { pendingVerifierSlots } from "../src/core/orchestration/worker-fleet-limits.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { SystemOneController } from "../src/core/system-one/controller.ts";
 import { ExecutionStore } from "../src/core/system-one/execution-state.ts";
 

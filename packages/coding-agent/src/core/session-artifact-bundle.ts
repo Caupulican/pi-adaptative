@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { lstat, rm, unlink } from "node:fs/promises";
 import { readSessionHeaderResult } from "../kernel/session/session-manager.ts";
-import { type OrchestrationHome, orchestrationSessionDir } from "./agent-paths.ts";
 import { accountingProjectionPath } from "./cost/accounting-evidence.ts";
 import { accountingFragmentPath } from "./cost/accounting-fragments.ts";
 import { sessionJournalPaths } from "./cost/semantic-usage-journal.ts";
 import { canDeleteReservedWorkerBundle } from "./delegation/worker-bundle-deletion.ts";
 import { reserveSessionBundleDeletion, settleSessionBundleDeletion } from "./orchestration/session-bundle-lifecycle.ts";
 import { SESSION_LEDGER_SUFFIX, sessionLedgerPath } from "./session-ledger.ts";
+import { type OrchestrationHome, orchestrationSessionDir } from "./storage/agent-paths.ts";
 import { atomicFileFamily, ignoreMissing, isMissingFileError } from "./util/atomic-file.ts";
 
 export type SessionArtifactDeletionMethod = "trash" | "unlink" | "preserved";

@@ -10,7 +10,6 @@ import { admitNamedResource, type ResourceDiagnostic } from "./diagnostics.ts";
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
 import { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "../utils/paths.ts";
-import { configFile, resourceDir } from "./agent-paths.ts";
 import { createEventBus, type EventBus } from "./event-bus.ts";
 import {
 	hasProfileExtensionImportAuthority,
@@ -51,6 +50,7 @@ import {
 	SkillFrontmatterCache,
 } from "./skills.ts";
 import { createSyntheticSourceInfo, type PathMetadata, type SourceInfo, syntheticSourceName } from "./source-info.ts";
+import { configFile, resourceDir } from "./storage/agent-paths.ts";
 import { readWorkerExtensionToolGrants } from "./worker-extension-grants.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

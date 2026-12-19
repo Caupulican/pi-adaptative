@@ -3,7 +3,6 @@
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import { generatedWorkerTransferAgentId } from "../delegation/worker-lane-id.ts";
 import { withFileLock } from "../util/atomic-file.ts";
 import {
 	type AppendOrchestrationEventInput,
@@ -21,6 +20,7 @@ import {
 import { pendingModelTransfers, retainedModelTransferCommand } from "./model-transfer-pending-index.ts";
 import { prepareDispatch } from "./task-runtime-codecs.ts";
 import { type AttemptRuntimeState, DurableTaskRuntimeError, type TaskRuntimeProjection } from "./task-runtime-state.ts";
+import { generatedWorkerTransferAgentId } from "./worker-lane-id.ts";
 import { assertWorkerReceiptAdmission } from "./worker-receipt-origin.ts";
 
 interface ModelTransferPort {

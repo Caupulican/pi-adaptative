@@ -16,8 +16,8 @@
  * it changes no schema version, and what it holds is not owner evidence either.
  */
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { knowledgePrefixEnd, MAX_KNOWLEDGE_NAME_CHARS, MAX_KNOWLEDGE_TEXT_CHARS } from "./knowledge-record.ts";
 
 export const KNOWLEDGE_PROPOSAL_SCHEMA = `CREATE TABLE IF NOT EXISTS knowledge_proposals (

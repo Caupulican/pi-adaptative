@@ -4,11 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { join } from "node:path";
 import { getAgentDir, getPackageDir } from "../../config.ts";
-import { stateFile } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult } from "../skill-repair.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnReportEntry } from "./auto-learn-proposals.ts";
 import {

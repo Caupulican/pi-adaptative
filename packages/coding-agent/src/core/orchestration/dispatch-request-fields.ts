@@ -8,7 +8,7 @@ import {
 	MAX_WORKER_AUTHORITY_PATH_LENGTH,
 } from "../../kernel/session/agent-identity.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
-import { isBotId } from "../delegation/bot-runtime-bindings.ts";
+import { isBotId } from "../bots/bot-runtime-bindings.ts";
 import { MAX_MAILBOX_IDENTITY_CHARS, MAX_MAILBOX_MESSAGE_ID_CHARS } from "../delegation/worker-mailbox-byte-bounds.ts";
 import { modelIdentityKey } from "../models/model-identity.ts";
 import { planReleaseKey } from "../plan/plan-graph.ts";

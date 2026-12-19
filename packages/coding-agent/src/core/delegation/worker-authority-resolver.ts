@@ -41,6 +41,7 @@ import {
 	resolvePinnedOrchestrationModelResolution,
 } from "../orchestration/model-binding.ts";
 import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
+import { LEAF_WORKER_DELEGATION_LIMITS } from "../orchestration/worker-fleet-limits.ts";
 import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../provider-prompt-contracts.ts";
 import { DEFAULT_WORKER_DELEGATION_ACCOUNT, DEFAULT_WORKER_DELEGATION_THINKING } from "../settings/settings-rules.ts";
 import type { WorkerAccountRouting, WorkerThinkingPolicy } from "../settings/settings-schema.ts";
@@ -56,7 +57,6 @@ import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { selectReviewerSubagentModel } from "./review-loop.ts";
 import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { type WorkerExecutionPlan, YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
-import { LEAF_WORKER_DELEGATION_LIMITS } from "./worker-fleet-limits.ts";
 import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
 import { workerDelegationLimitsOf } from "./worker-nested-start.ts";
 import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";

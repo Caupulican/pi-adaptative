@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import { type ContinuousChatClaim, ContinuousChatScheduler } from "../src/core/memory/continuous-chat-scheduler.ts";
+import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 
 const directories: string[] = [];
 const schedulers: ContinuousChatScheduler[] = [];

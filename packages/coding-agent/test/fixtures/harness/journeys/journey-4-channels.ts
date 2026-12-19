@@ -1,6 +1,5 @@
 import { basename, join } from "node:path";
 import { expect } from "vitest";
-import { configFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type {
 	ChannelInboundHandler,
@@ -9,6 +8,7 @@ import type {
 	ChannelSenderIds,
 } from "../../../../src/core/gateways/channel-provider.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
+import { configFile } from "../../../../src/core/storage/agent-paths.ts";
 import { THIRD_PARTY_MEMORY_WITHHELD } from "../../../../src/core/system-prompt-builder.ts";
 import { entryTurnOrigin } from "../../../../src/core/turn-origin.ts";
 import { parentInputOriginalDetails } from "../../../../src/kernel/session/parent-input-ledger.ts";

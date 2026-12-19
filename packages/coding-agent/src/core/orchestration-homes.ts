@@ -23,9 +23,9 @@ import { readSessionHeaderResult } from "../kernel/session/session-header.ts";
 import { SessionManager } from "../kernel/session/session-manager.ts";
 import { isMissingFileError } from "../kernel/storage/atomic-file.ts";
 import { isRelativeLabel } from "../kernel/utils/paths.ts";
-import { botsDir } from "./agent-paths.ts";
 import { safeRealpathSync } from "./autonomy/path-scope.ts";
 import { sessionHomeChangeOf } from "./session-switch-failures.ts";
+import { botsDir } from "./storage/agent-paths.ts";
 
 /**
  * The homes a batch of by-id lookups asks, read once: the owner's, and the home of every bot directory (or symlink to

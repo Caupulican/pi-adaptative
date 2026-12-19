@@ -2,9 +2,9 @@
 import type { LocalRoomInput } from "../fleet/fleet-scheduler.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { WORK_TREE_CAPACITY_EXHAUSTED } from "../orchestration/work-tree-capacity.ts";
+import { pendingVerifierSlots } from "../orchestration/worker-fleet-limits.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./worker-delegation-request.ts";
 import type { FreshWorkerAdmission, WorkerAdmission } from "./worker-fit-route.ts";
-import { pendingVerifierSlots } from "./worker-fleet-limits.ts";
 
 export function workerFleetRoomInput(admission: FreshWorkerAdmission, objectiveId: string | undefined): LocalRoomInput {
 	return {

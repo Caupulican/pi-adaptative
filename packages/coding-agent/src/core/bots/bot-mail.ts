@@ -5,17 +5,17 @@
  */
 import { randomUUID } from "node:crypto";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { BOT_MAIL_TOOL_NAME } from "../../kernel/tool-contracts/bot-mail-tool-name.ts";
 import { MAX_TURN_ORIGIN_HOP, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { withBotMemoryBlock } from "../delegation/bot-chat-text.ts";
+import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
+import { agentMailTurnOrigin, entryTurnOrigin, isOutsideInputKind, latestDecisiveEntry } from "../turn-origin.ts";
+import { withBotMemoryBlock } from "./bot-chat-text.ts";
 import type {
 	BotDeliveryOptions,
 	BotDeliveryOrigin,
 	BotOperatorMessageDispatchResult,
-} from "../delegation/bot-operator-message-options.ts";
-import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
-import { BOT_MAIL_TOOL_NAME } from "../tools/bot-mail-tool-name.ts";
-import { agentMailTurnOrigin, entryTurnOrigin, isOutsideInputKind, latestDecisiveEntry } from "../turn-origin.ts";
+} from "./bot-operator-message-options.ts";
 import { botFailureForModel } from "./bot-owner-error.ts";
 import type { BotSender } from "./bot-session-host-ports.ts";
 

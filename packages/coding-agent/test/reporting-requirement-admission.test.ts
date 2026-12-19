@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { describe, expect, it } from "vitest";
-import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import {
 	initializeOwnerPreferenceAttestations,
 	OwnerPreferenceAttestationStore,
 } from "../src/core/memory/owner-preference-attestations.ts";
 import { resolveOwnerReportingRequirement } from "../src/core/memory/owner-reporting-admission.ts";
+import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import type { SystemOneController } from "../src/core/system-one/controller.ts";
 import { reportingVerdict } from "../src/core/system-one/ordinary-reporting.ts";
 import {

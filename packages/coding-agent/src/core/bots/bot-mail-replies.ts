@@ -5,11 +5,6 @@
  */
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type {
-	BotDeliveryOptions,
-	BotDeliveryOrigin,
-	BotOperatorMessageDispatchResult,
-} from "../delegation/bot-operator-message-options.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { agentMailTurnOrigin } from "../turn-origin.ts";
 import { errorText } from "./bot-error-text.ts";
@@ -25,6 +20,11 @@ import {
 	MAX_BOT_MAIL_HOPS,
 	parseBotMailAddress,
 } from "./bot-mail.ts";
+import type {
+	BotDeliveryOptions,
+	BotDeliveryOrigin,
+	BotOperatorMessageDispatchResult,
+} from "./bot-operator-message-options.ts";
 import type { BotSender } from "./bot-session-host-ports.ts";
 import type { BotSessionEntry } from "./bot-session-load.ts";
 import { type BotTurnEvidence, botTurnAnswer, botTurnEvidence } from "./bot-turn-evidence.ts";

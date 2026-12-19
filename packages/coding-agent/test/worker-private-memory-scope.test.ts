@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { agentMemoryDir, knowledgeDatabaseFile } from "../src/core/agent-paths.ts";
 import { readScopeRefusal, sessionReadScope } from "../src/core/autonomy/session-read-scope.ts";
 import { workerMemoryScopeRefusal } from "../src/core/delegation/worker-execution-policy.ts";
+import { agentMemoryDir, knowledgeDatabaseFile } from "../src/core/storage/agent-paths.ts";
 import { delegateStartRejection } from "../src/core/tools/delegate-rejections.ts";
 
 it("keeps raw knowledge private and refuses a workspace or explicit write grant reaching it", () => {

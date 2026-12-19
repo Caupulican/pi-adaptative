@@ -22,6 +22,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `packages/coding-agent/src/kernel/reliability/` | (no header comment) |
 | `packages/coding-agent/src/kernel/session/` | (no index.ts) |
 | `packages/coding-agent/src/kernel/storage/` | (no index.ts) |
+| `packages/coding-agent/src/kernel/tool-contracts/` | (no index.ts) |
 | `packages/coding-agent/src/kernel/utils/` | (no index.ts) |
 | `packages/coding-agent/src/modes/interactive/` | (no index.ts) |
 | `packages/coding-agent/src/modes/rpc/` | (no index.ts) |
@@ -55,6 +56,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/degenerate-assistant-text.ts` | (no header comment) |
 | `kernel/execution-context.ts` | (no header comment) |
 | `kernel/execution-paths.ts` | (no header comment) |
+| `kernel/harness-composition-model.ts` | Finite L0 composition model of the harness across turn phase, prompt-prefix custody epoch, speculative idle compaction prep, deferred SkillVault updates, bounded swarm handoff depth, non-blocking TUI overlays, durable cowork review blocks, and crash recovery. |
 | `kernel/harness-log.ts` | The harness's own log: what it decided and why, so the harness can be improved from evidence. |
 | `kernel/host-event-stamp.ts` | (no header comment) |
 | `kernel/index.ts` | (no header comment) |
@@ -158,6 +160,11 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/timer-port.ts` | Session alarms and bounded waits run on the same timer port as provider requests. |
 | `kernel/tool-call-arguments.ts` | The arguments a tool call runs with. |
 | `kernel/tool-call-batch.ts` | Carries the assistant batch on the invocation signal without changing arguments or requiring a Node runtime. |
+| `kernel/tool-catalog-port.ts` | Pure Layer 0 contracts for concrete tool surface materialization and worker tool adapters. |
+| `kernel/tool-contracts/bot-mail-tool-name.ts` | The name of the tool a bot's own session mails the other bots with (`bots/bot-mail.ts`). |
+| `kernel/tool-contracts/ls.ts` | TypeBox schema and result types for the directory-listing `ls` tool. |
+| `kernel/tool-contracts/plan-tool-name.ts` | A directing session's one call that turns a goal into a running graph of steps. |
+| `kernel/tool-contracts/write.ts` | TypeBox schema for the file-writing `write` tool. |
 | `kernel/tool-failure-code.ts` | (no header comment) |
 | `kernel/tool-failure-ledger-record.ts` | (no header comment) |
 | `kernel/tool-failure-memory.ts` | (no header comment) |
@@ -197,7 +204,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-162 kernel modules, 105 with a header comment.
+168 kernel modules, 111 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

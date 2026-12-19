@@ -1,12 +1,12 @@
 import "../builtin-install.ts";
 import { dirname, join } from "node:path";
 import { expect } from "vitest";
-import { configFile } from "../../../../src/core/agent-paths.ts";
 import { readRemoteBotHost } from "../../../../src/core/bots/bot-host-state.ts";
 import { enqueueBotInbox, readBotInbox } from "../../../../src/core/bots/bot-inbox.ts";
 import { OWED_INBOX_SWEEP_MS } from "../../../../src/core/bots/bot-session-owed-work.ts";
 import { DAEMON_TICK_MS } from "../../../../src/core/delegation/bot-daemon.ts";
 import { routineBotOccurrenceRef } from "../../../../src/core/routines/routine-bot-reference.ts";
+import { configFile } from "../../../../src/core/storage/agent-paths.ts";
 import { createBarrier, HARNESS_PROVIDER, type ScriptStep } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, SCRIPTED_TRACKS, withDeadline } from "../session-fixture.ts";
 import {

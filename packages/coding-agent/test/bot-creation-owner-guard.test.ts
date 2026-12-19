@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { ownerBotCreationGuard } from "../src/core/delegation/bot-creation-owner-guard.ts";
+import { ownerBotCreationGuard } from "../src/core/bots/bot-creation-owner-guard.ts";
 import type { OwnerEvidenceRecord } from "../src/core/learning/owner-evidence-ledger.ts";
 
 function fixture(text: string, pasted?: OwnerEvidenceRecord["pasted"]) {

@@ -12,7 +12,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir, getProfilesDir } from "../../config.ts";
-import { configBackupsDir } from "../../core/agent-paths.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type {
 	GlobalResourceProfileConfiguration,
@@ -22,6 +21,7 @@ import type {
 	Settings,
 	SettingsReloadSnapshot,
 } from "../../core/settings/settings-schema.ts";
+import { configBackupsDir } from "../../core/storage/agent-paths.ts";
 import { isValidThinkingLevel } from "../../core/thinking-level.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import { confirmResourceChange, type InteractiveSelectionHost } from "./interactive-selection-prompts.ts";

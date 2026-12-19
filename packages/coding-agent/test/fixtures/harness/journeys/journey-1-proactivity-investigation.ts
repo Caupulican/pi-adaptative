@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Context, ToolResultMessage } from "@caupulican/pi-ai";
 import { expect, vi } from "vitest";
-import { configFile } from "../../../../src/core/agent-paths.ts";
 import type { IsolatedCompletionResult } from "../../../../src/core/agent-session.ts";
 import { createLaneToolSurface } from "../../../../src/core/autonomy/lane-tool-surface.ts";
 import { LaneModelResolver } from "../../../../src/core/research/lane-model-resolver.ts";
+import { configFile } from "../../../../src/core/storage/agent-paths.ts";
 import { LOCAL_READ_DEADLINE_MS } from "../../../../src/core/tools/read-operation-context.ts";
 import { retainedToolInvocation } from "../../../../src/kernel/tool-invocation-receipt.ts";
 import { calls, createBarrier, type ScriptStep, text } from "../scripted-provider.ts";

@@ -17,9 +17,9 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import { inspectAgentDirectoryLayout } from "../src/core/agent-directory-layout.ts";
-import { configBackupsDir, stateFile, steeringCertificatesFile } from "../src/core/agent-paths.ts";
 import { getHarnessWriteProtectedPaths } from "../src/core/autonomy/lane-private-paths.ts";
 import { type RepoTier, resolveRepoTier } from "../src/core/autonomy/repo-tier-policy.ts";
+import { configBackupsDir, stateFile, steeringCertificatesFile } from "../src/core/storage/agent-paths.ts";
 import { MAX_SESSION_HEADER_BYTES } from "../src/kernel/session/session-identity.ts";
 import { migrateAgentDirLayout, migrateRootSession, runMigrations } from "../src/migrations.ts";
 

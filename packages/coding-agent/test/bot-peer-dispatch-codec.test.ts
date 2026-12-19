@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
 import { dispatchFromValue, prepareDispatch } from "../src/core/orchestration/task-runtime-codecs.ts";
 import { createWorkerExecutionContract } from "../src/core/orchestration/worker-execution-contract.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 const identity = { sender: "leader", recipient: "specialist" };
 const base = {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import { stateFile } from "../agent-paths.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { isMissingFileError, withFileLock } from "../util/atomic-file.ts";
 import { readBoundedFile } from "../util/bounded-file.ts";
 import { boundedLine } from "../util/bounded-line.ts";

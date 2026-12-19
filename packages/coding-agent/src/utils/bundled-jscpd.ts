@@ -2,7 +2,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { arch, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { getAgentDir, getBinDir, getPackageDependencyVersion } from "../config.ts";
-import { hostTransitionsFile } from "../core/agent-paths.ts";
+import { hostTransitionsFile } from "../core/storage/agent-paths.ts";
 import { publishHostFile } from "./host-tree-publication.ts";
 import { runVersionChecksSync, type ToolVersionChecks } from "./managed-tool-probes.ts";
 import { type ModuleRequire, nativeModuleRoots } from "./native-module-roots.ts";

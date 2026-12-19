@@ -26,13 +26,13 @@ import {
 	RealWorkerDispatcher,
 } from "./adaptive/index.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
-import { capabilityArtifactsDir, configFile, steeringCertificatesFile } from "./agent-paths.ts";
 import { AgentSession } from "./agent-session.ts";
 import { type SessionHostOptions, sessionHostOptions } from "./agent-session-contracts.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { AuthStorage } from "./auth-storage.ts";
 import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
 import { compileExecutionCharter, type ExecutionCharter } from "./autonomy/execution-charter.ts";
+import { registerDefaultToolCatalog } from "./autonomy/lane-tool-surface.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
 import {
 	BEDROCK_PROVIDER_ID,
@@ -92,6 +92,7 @@ import { markGuardedProviderHandoffStream } from "./session-stream-chain.ts";
 import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
+import { capabilityArtifactsDir, configFile, steeringCertificatesFile } from "./storage/agent-paths.ts";
 import { isSystemOneEnabled, type SystemOneProviderChoice, systemOneAccessFromSession } from "./system-one/access.ts";
 import { readGitHead } from "./system-one/candidate-snapshot.ts";
 import { projectCanonicalTruth } from "./system-one/canonical-truth.ts";
@@ -105,6 +106,7 @@ import { VERIFICATION_OBLIGATIONS_CUSTOM_TYPE } from "./system-one/verification-
 import { readWorkRepositoryRoot } from "./system-one/work-diff.ts";
 import { time } from "./timings.ts";
 import type { BashOperations } from "./tools/schemas/bash.ts";
+import { createToolCatalog } from "./tools/surface-builder.ts";
 import { createVisualizeToolDefinition } from "./tools/visualize.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
@@ -734,6 +736,7 @@ export async function openAgentSession(
 			void accountModels.refresh();
 			// A throwing constructor can already have live resources; retain its hold until process exit.
 			bundleTransferred = true;
+			registerDefaultToolCatalog(createToolCatalog());
 			const session = new AgentSession({
 				agent,
 				...sessionHostOptions(options),

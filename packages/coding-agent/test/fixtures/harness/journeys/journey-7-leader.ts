@@ -1,7 +1,7 @@
 import "../builtin-install.ts";
 import { expect, vi } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { LEADER_OUTCOME_CUSTOM_TYPE } from "../../../../src/core/delegation/leader-controller.ts";
 import { parentInputMetadataOfMessage } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";

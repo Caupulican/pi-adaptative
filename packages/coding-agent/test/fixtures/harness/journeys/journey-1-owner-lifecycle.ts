@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import { Type } from "typebox";
 import { expect } from "vitest";
 import { SOUL_FILE_NAME } from "../../../../src/core/agent-identity.ts";
-import { decisionLedgerFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession, AgentSessionEvent } from "../../../../src/core/agent-session.ts";
 import { textContentPrefix } from "../../../../src/core/context/message-text.ts";
 import { defineTool } from "../../../../src/core/extensions/types.ts";
@@ -37,6 +36,7 @@ import {
 	sourceDialectOf,
 } from "../../../../src/core/security/source-scanner.ts";
 import { SoulHistory } from "../../../../src/core/soul/soul-history.ts";
+import { decisionLedgerFile } from "../../../../src/core/storage/agent-paths.ts";
 import {
 	enforceExplicitOptionalToolRequest,
 	OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,

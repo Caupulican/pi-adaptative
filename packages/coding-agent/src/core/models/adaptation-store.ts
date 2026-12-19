@@ -1,6 +1,6 @@
-import { stateFile } from "../agent-paths.ts";
 import { type CapabilityTierDemotion, isCapabilityTierDemotion } from "../capability-tier.ts";
 import { isWorkerSession } from "../session-role.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 
 const DEFERRED_PERF_SAMPLE_IDLE_MS = 2_000;
 const DEFERRED_PERF_SAMPLE_CAP = 16;

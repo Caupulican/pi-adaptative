@@ -4,13 +4,13 @@ import { basename, dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { canonicalizeWatchDir } from "../../utils/fs-watch.ts";
-import { stateFile } from "../agent-paths.ts";
 import {
 	canonicalPathScopeIdentity,
 	isPathWithinScope,
 	pathScopesOverlap,
 	safeRealpathSync,
 } from "../autonomy/path-scope.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { type AtomicFileLockOptions, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";

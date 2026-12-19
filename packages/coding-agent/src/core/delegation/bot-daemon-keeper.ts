@@ -10,6 +10,7 @@
  * keeps a daemon; a worker process and a session whose channels the daemon serves never do.
  */
 
+import { type BotDaemonStopResult, stopDetachedBotDaemon } from "../bots/bot-daemon-stop.ts";
 import { errorText } from "../bots/bot-error-text.ts";
 import { botFailureCause } from "../bots/bot-failure-words.ts";
 import { awayChannels, awayChannelsKey } from "../channels/away-channels.ts";
@@ -23,7 +24,6 @@ import type { SettingsManager } from "../settings-manager.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "../util/timer-port.ts";
 import { recordWatchCommandBase } from "../watches/watch-command-base.ts";
 import { type BotDaemonLaunchResult, launchDetachedBotDaemon } from "./bot-daemon-launch.ts";
-import { type BotDaemonStopResult, stopDetachedBotDaemon } from "./bot-daemon-stop.ts";
 import {
 	DAEMON_STALE_MS,
 	type DaemonBotsOwed,

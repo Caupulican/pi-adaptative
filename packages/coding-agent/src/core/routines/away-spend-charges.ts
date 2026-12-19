@@ -15,10 +15,10 @@
  */
 
 import { resolve } from "node:path";
-import { botAwayChargesFile } from "../agent-paths.ts";
 import { botAwayChargeWarning, readBotAwayCharges } from "../bots/bot-away-charges.ts";
 import { readAwayChannelCharges } from "../channels/away-channels.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { botAwayChargesFile } from "../storage/agent-paths.ts";
 import type { RoutineAwayChargesRead } from "./routine-away-spend.ts";
 
 /** The away bounds the charges are read under. */

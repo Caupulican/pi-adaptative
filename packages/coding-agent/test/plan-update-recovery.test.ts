@@ -2,11 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { PlanExecutor, type PlanExecutorDeps } from "../src/core/plan/plan-executor.ts";
 import { PLAN_RECORD_VERSION, type PlanNodeSpec, type PlanRecord } from "../src/core/plan/plan-graph.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 function updateFixture() {
 	const node = {

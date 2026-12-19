@@ -35,7 +35,7 @@ import {
 	HARNESS_LOG_ROOT_NAME,
 	hostTransitionsFile,
 	remoteDir,
-} from "../agent-paths.ts";
+} from "../storage/agent-paths.ts";
 import { quotedSpan } from "../util/bounded-line.ts";
 import type { WorkerHostFinding } from "./contracts.ts";
 import { hostFinding } from "./host-findings.ts";

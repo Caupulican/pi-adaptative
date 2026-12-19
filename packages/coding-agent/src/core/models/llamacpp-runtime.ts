@@ -6,7 +6,7 @@ import { pipeline } from "node:stream/promises";
 import type { OwnedProcessHandle } from "../../kernel/reliability/process-tree.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { killProcessTree, trackDetachedChild, untrackDetachedChild } from "../../utils/shell.ts";
-import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../agent-paths.ts";
+import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../storage/agent-paths.ts";
 import {
 	deriveHostLocalInferenceProfile,
 	type LocalInferenceProfile,

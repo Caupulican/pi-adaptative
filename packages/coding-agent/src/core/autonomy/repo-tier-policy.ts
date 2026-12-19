@@ -13,8 +13,8 @@ import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { normalizeSlashes } from "../../kernel/utils/paths.ts";
-import { configFile, REPO_TIERS_FILE_NAME } from "../agent-paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
+import { configFile, REPO_TIERS_FILE_NAME } from "../storage/agent-paths.ts";
 import { collectMutatedPaths } from "../tool-gate-controller.ts";
 import { expandPath } from "../tools/path-utils.ts";
 import {

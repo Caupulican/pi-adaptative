@@ -14,13 +14,13 @@ import type {
 	ResourcePointer,
 	WorkerExecutionContract,
 } from "../orchestration/contracts.ts";
+import { intersectWorkerDelegationLimits, resolveWorkerFleetLimits } from "../orchestration/worker-fleet-limits.ts";
 import {
 	retainWorkerReceiptAdmission,
 	type WorkerReceiptAdmission,
 	type WorkerReceiptOrigin,
 } from "../orchestration/worker-receipt-origin.ts";
 import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";
-import { intersectWorkerDelegationLimits, resolveWorkerFleetLimits } from "./worker-fleet-limits.ts";
 import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";
 
 /**

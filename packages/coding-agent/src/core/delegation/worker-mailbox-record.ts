@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { currentStoragePath, workerFileStorage } from "../../kernel/session/worker-storage-identity.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { type OrchestrationHome, workerAgentMailboxFile } from "../agent-paths.ts";
+import { type OrchestrationHome, workerAgentMailboxFile } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";

@@ -1,12 +1,12 @@
 import type { Container, EditorComponent, TUI } from "@caupulican/pi-tui";
+import type { BotExecutionRoute } from "../../core/bots/bot-creation.ts";
+import { type BotDaemonStopResult, describeBotDaemonStop } from "../../core/bots/bot-daemon-stop.ts";
+import { captureTeamScheduleTarget, teamIncarnation } from "../../core/bots/bot-group-room.ts";
+import { displayNameFor } from "../../core/bots/bot-naming.ts";
+import type { BotOperatorMessageDispatchResult } from "../../core/bots/bot-operator-message-options.ts";
 import { isChatBot } from "../../core/bots/bot-roster.ts";
 import type { AwayChannelStatus } from "../../core/channels/away-channels.ts";
-import type { BotExecutionRoute } from "../../core/delegation/bot-creation.ts";
 import { type BotDaemonLaunchResult, describeBotDaemonLaunch } from "../../core/delegation/bot-daemon-launch.ts";
-import { type BotDaemonStopResult, describeBotDaemonStop } from "../../core/delegation/bot-daemon-stop.ts";
-import { captureTeamScheduleTarget, teamIncarnation } from "../../core/delegation/bot-group-room.ts";
-import { displayNameFor } from "../../core/delegation/bot-naming.ts";
-import type { BotOperatorMessageDispatchResult } from "../../core/delegation/bot-operator-message-options.ts";
 import {
 	extractBotChatAckSnapshot,
 	extractTeamChatAckSnapshot,

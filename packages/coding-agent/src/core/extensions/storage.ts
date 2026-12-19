@@ -1,4 +1,4 @@
-import { acquireWorkRun, boundedWorkRetention, extensionCacheDir, extensionStateDir } from "../agent-paths.ts";
+import { acquireWorkRun, boundedWorkRetention, extensionCacheDir, extensionStateDir } from "../storage/agent-paths.ts";
 import type { ExtensionStorage, ExtensionWorkRunOptions } from "./types.ts";
 
 /**

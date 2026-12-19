@@ -1,9 +1,9 @@
 /** Conversation commands for the orchestrator's local groups. Group membership never starts work by itself. */
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { teamIncarnation } from "../delegation/bot-group-room.ts";
-import { botIdForDisplayName } from "../delegation/bot-naming.ts";
 import type { BotOperatorDispatch } from "../delegation/bot-operator-dispatch.ts";
 import type { PersistentBotTeamStore, PersistentTeamRecord } from "../delegation/persistent-bot-team-store.ts";
+import { teamIncarnation } from "./bot-group-room.ts";
+import { botIdForDisplayName } from "./bot-naming.ts";
 
 type Roster = Pick<PersistentBotTeamStore, "listTeams" | "getTeam" | "createTeam" | "readTeamReports" | "reload">;
 

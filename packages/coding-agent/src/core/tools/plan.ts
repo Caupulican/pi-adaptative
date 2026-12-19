@@ -1,12 +1,12 @@
 import { Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { PLAN_TOOL_NAME } from "../../kernel/tool-contracts/plan-tool-name.ts";
 import type { AgentToolResult } from "../../kernel/types.ts";
 import { MAX_TASK_DONE_CHARS, MAX_TASK_OUT_OF_SCOPE, MAX_TASK_OUT_OF_SCOPE_CHARS } from "../comms/comms-records.ts";
 import { FANOUT_MEMBER_ID_PATTERN } from "../delegation/worker-fanout-header.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { PlanExecutorPort } from "../plan/plan-executor-port.ts";
 import { PLAN_LIMITS, PLAN_OFFERED_JOIN_KINDS } from "../plan/plan-graph.ts";
-import { PLAN_TOOL_NAME } from "./plan-tool-name.ts";
 
 /** The join kinds a step may use, as one list for the schema and the texts. */
 const JOIN_KIND_LIST = PLAN_OFFERED_JOIN_KINDS.join(", ");

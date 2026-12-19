@@ -1,7 +1,7 @@
 import { harnessLog, type LogLevel } from "../../kernel/harness-log.ts";
-import { harnessLogDir } from "../agent-paths.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { getSessionRole } from "../session-role.ts";
+import { harnessLogDir } from "../storage/agent-paths.ts";
 import { openHarnessLogFiles } from "./harness-log-files.ts";
 
 export interface LoggingSettingsSource {

@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { botTeamStoreFile } from "../src/core/agent-paths.ts";
 import { rootTeamCommands } from "../src/core/bots/root-team-commands.ts";
 import { BotOperatorDispatch } from "../src/core/delegation/bot-operator-dispatch.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
+import { botTeamStoreFile } from "../src/core/storage/agent-paths.ts";
 import { createBotToolDefinition } from "../src/core/tools/bot.ts";
 
 function conversation(store: PersistentBotTeamStore) {

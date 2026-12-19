@@ -1,6 +1,12 @@
 import { mkdir as fsMkdir, writeFile as fsWriteFile } from "node:fs/promises";
 import { Container, Text } from "@caupulican/pi-tui";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import {
+	type WriteOperations,
+	type WriteToolDetails,
+	type WriteToolInput,
+	writeSchema,
+} from "../../kernel/tool-contracts/write.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { keyHint } from "../../presentation/keybinding-hints.ts";
 import { getLanguageFromPath, highlightCode, type Theme } from "../../presentation/theme-model.ts";
@@ -16,7 +22,6 @@ import {
 } from "./file-mutation-intent.ts";
 import { traceToolCalls, trimTrailingEmptyLines } from "./read.ts";
 import { normalizeDisplayText, renderToolPath, replaceTabs, str } from "./render-utils.ts";
-import { type WriteOperations, type WriteToolDetails, type WriteToolInput, writeSchema } from "./schemas/write.ts";
 import { assertNoNulInWriteContent } from "./text-nul-guard.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 

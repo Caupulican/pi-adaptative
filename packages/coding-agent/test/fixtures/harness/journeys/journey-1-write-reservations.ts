@@ -1,7 +1,6 @@
 import "../builtin-install.ts";
 import { dirname } from "node:path";
 import { expect } from "vitest";
-import { orchestrationSessionDir, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { canonicalPathScopeIdentity } from "../../../../src/core/autonomy/path-scope.ts";
 import { type PathAliasTable, rewriteText } from "../../../../src/core/context/path-alias-table.ts";
@@ -16,6 +15,7 @@ import {
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import { LOCAL_TEST_RULE } from "../../../../src/core/provider-prompt-contracts.ts";
 import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
+import { orchestrationSessionDir, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { createAskQuestionToolDefinition } from "../../../../src/core/tools/ask-question.ts";
 import { createBashToolDefinition } from "../../../../src/core/tools/bash.ts";
 import { disposeShellExecutionSessionAndWait } from "../../../../src/core/tools/shell-execution-session.ts";

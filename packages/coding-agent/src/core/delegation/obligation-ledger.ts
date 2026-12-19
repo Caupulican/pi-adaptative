@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { OrchestrationHome } from "../agent-paths.ts";
+import type { OrchestrationHome } from "../storage/agent-paths.ts";
 import { appendBoundedJsonLineSync, type BoundedJsonlLimits } from "../util/bounded-jsonl.ts";
 
 /**

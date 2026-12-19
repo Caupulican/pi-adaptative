@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
-import { type RoutineStoreState, routineJournalHasRoom } from "../src/core/delegation/routine-occurrence-journal.ts";
 import { NamedBotScheduleClock } from "../src/core/routines/named-bot-schedule.ts";
 import { botScheduleWindowEnd, botScheduleWindowOpen } from "../src/core/routines/routine-clock-schedule.ts";
 import {
@@ -14,6 +13,7 @@ import {
 	type RoutineOccurrence,
 } from "../src/core/routines/routine-contract.ts";
 import { routineJournalRoom } from "../src/core/routines/routine-journal-selection.ts";
+import { type RoutineStoreState, routineJournalHasRoom } from "../src/core/routines/routine-occurrence-journal.ts";
 import { RoutineRuntimeAssembly } from "../src/core/routines/routine-runtime-assembly.ts";
 import { routineSaveOriginRefusal } from "../src/core/routines/routine-save-origin.ts";
 import { parseBotSchedule } from "../src/modes/interactive/chat-routines.ts";

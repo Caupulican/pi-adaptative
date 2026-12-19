@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import type { WorkerResultContract } from "../src/core/orchestration/contracts.ts";
@@ -36,6 +35,7 @@ import {
 	remoteRecordName,
 } from "../src/core/remote/job-store.ts";
 import { JobTransport } from "../src/core/remote/job-transport.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT } from "../src/kernel/timer-port.ts";

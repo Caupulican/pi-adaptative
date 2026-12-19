@@ -5,7 +5,6 @@ import type { Api, Model } from "@caupulican/pi-ai/types";
 import { sameElements } from "@caupulican/pi-ai/value-guards";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "../context/tool-output-packer.ts";
-import { LEAF_WORKER_DELEGATION_LIMITS } from "../delegation/worker-fleet-limits.ts";
 import { intersectPathScopes, resolveWorkerWorkspacePath } from "../delegation/worker-machine-scope.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
@@ -19,6 +18,7 @@ import {
 import { validateOrchestrationProfile } from "./profile-registry.ts";
 import { loadOwnerProfiles } from "./profile-store.ts";
 import type { SessionTaskProfileStore } from "./session-task-profile-store.ts";
+import { LEAF_WORKER_DELEGATION_LIMITS } from "./worker-fleet-limits.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface TaskProfileWriterSettingsSource {

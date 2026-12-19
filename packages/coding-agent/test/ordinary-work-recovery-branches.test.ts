@@ -6,7 +6,6 @@ import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { RouteDecision } from "../src/core/autonomy/contracts.ts";
 import { readBatchOutcome } from "../src/core/channels/batch-outcome.ts";
-import type { SqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import { DurableCustomMessageTurnController } from "../src/core/durable-custom-message-turn-controller.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
@@ -31,6 +30,7 @@ import { type OwnerInputId, OwnerInputLedger } from "../src/core/owner-input-led
 import { PLAN_UPDATE_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
 import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import type { SqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { isForegroundOriginAuthorized, ownerChannelTurnOrigin, RunTurnOrigin } from "../src/core/turn-origin.ts";
 import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
 import { latestUsageWake, USAGE_WAKE_CUSTOM_TYPE } from "../src/core/usage-wake-record.ts";

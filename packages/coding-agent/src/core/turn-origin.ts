@@ -58,6 +58,7 @@ import {
 	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
 	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
 } from "./background-tool-task-idempotency.ts";
+import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE } from "./bots/bot-runtime-bindings.ts";
 import { OWNER_CHANNEL_REVOCATION_TYPE, type OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
 import { CHAT_EXTENSION_NAME } from "./chat/constants.ts";
 import { RETENTION_AUDIT_CUSTOM_TYPE } from "./compaction/evidence-retention-projection.ts";
@@ -73,7 +74,6 @@ import { CONTEXT_VISIBILITY_PROJECTION_CUSTOM_TYPE } from "./context/context-pro
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "./context/path-alias-table.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE } from "./cost/usage-receipt.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, SPAWNED_USAGE_CUSTOM_TYPE } from "./cost/usage-records.ts";
-import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE } from "./delegation/bot-runtime-bindings.ts";
 import { LEADER_OUTCOME_CUSTOM_TYPE, LEADER_QUESTION_CUSTOM_TYPE } from "./delegation/leader-controller.ts";
 import { WORKER_CLAIM_CUSTOM_TYPE } from "./delegation/session-worker-claim.ts";
 import {

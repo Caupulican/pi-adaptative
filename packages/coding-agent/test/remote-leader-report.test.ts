@@ -2,7 +2,6 @@ import { Value } from "typebox/value";
 import { expect, it } from "vitest";
 import type { WorkerClaim } from "../src/core/autonomy/contracts.ts";
 import { normalizeWorkerClaimForHost } from "../src/core/delegation/worker-claim.ts";
-import { LEAF_WORKER_DELEGATION_LIMITS } from "../src/core/delegation/worker-fleet-limits.ts";
 import {
 	reportCapabilitiesOf,
 	submitReportParametersFor,
@@ -10,6 +9,7 @@ import {
 } from "../src/core/delegation/worker-report.ts";
 import { type LeaderAction, leaderActionSchema, parseLeaderAction } from "../src/core/orchestration/leader-action.ts";
 import { resultFromValue } from "../src/core/orchestration/task-runtime-codecs.ts";
+import { LEAF_WORKER_DELEGATION_LIMITS } from "../src/core/orchestration/worker-fleet-limits.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
 
 const action = {

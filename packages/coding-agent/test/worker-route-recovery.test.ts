@@ -10,7 +10,6 @@ import {
 	RealWorkerDispatcher,
 } from "../src/core/adaptive/execution-ports.ts";
 import type { CapabilitySpec, MaterializedSpecialist } from "../src/core/adaptive/types.ts";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { SessionOrchestrationCoreCache } from "../src/core/delegation/session-orchestration-core.ts";
 import { startsOwnWorker } from "../src/core/delegation/worker-delegation-request.ts";
 import { composeObjectiveRoute } from "../src/core/objective-execution/objective-route-policy.ts";
@@ -31,6 +30,7 @@ import {
 import { retentionArchiveId } from "../src/core/orchestration/retention-event.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { carriedPlansFold } from "../src/core/plan/plan-carry.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { SYSTEM_TIMER_PORT, SYSTEM_TIMER_SOURCE } from "../src/core/util/timer-port.ts";
 import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 

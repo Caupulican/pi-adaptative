@@ -23,7 +23,6 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { TimerPort } from "../../kernel/timer-port.ts";
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
-import { rootBotRepliesDir } from "../agent-paths.ts";
 import type { GoalMailEnd } from "../delegation/worker-mail-ledger.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { InboxCorruptError, type InboxEntry, type InboxExpiredUnread, MessageInbox } from "../messaging/inbox.ts";
@@ -31,6 +30,7 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../proof/proof-sheet.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
+import { rootBotRepliesDir } from "../storage/agent-paths.ts";
 import { isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { botMailRefusedText } from "./bot-mail.ts";
 

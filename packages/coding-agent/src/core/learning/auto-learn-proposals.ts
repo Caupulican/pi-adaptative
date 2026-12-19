@@ -68,8 +68,6 @@ const REFLECTION_WRITE_KINDS: ReadonlySet<string> = new Set([
 	"memory_add",
 	"memory_replace",
 	"memory_remove",
-	"okf_add",
-	"okf_organize",
 	"promote_skill",
 ]);
 

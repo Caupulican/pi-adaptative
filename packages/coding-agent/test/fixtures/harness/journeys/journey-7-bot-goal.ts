@@ -1,10 +1,10 @@
 import "../builtin-install.ts";
 import { resolve } from "node:path";
 import { expect } from "vitest";
-import { botHostLockFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { processLockHolder } from "../../../../src/core/remote/host-lock.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
+import { botHostLockFile } from "../../../../src/core/storage/agent-paths.ts";
 import type { ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {

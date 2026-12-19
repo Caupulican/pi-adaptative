@@ -4,9 +4,9 @@ import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
-import { type OrchestrationHome, workerTerminalOutputArtifactFile } from "../agent-paths.ts";
 import type { ArtifactContract, WorkerResultContract } from "../orchestration/contracts.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
+import { type OrchestrationHome, workerTerminalOutputArtifactFile } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 

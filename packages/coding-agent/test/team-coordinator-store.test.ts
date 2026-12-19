@@ -2,8 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { botTeamStoreFile } from "../src/core/agent-paths.ts";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
+import { botTeamStoreFile } from "../src/core/storage/agent-paths.ts";
 
 it("persists a team coordinator at creation and keeps it immutable across roster edits", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-team-coordinator-"));

@@ -31,7 +31,6 @@ import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath } from "../utils/paths.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
-import { gitDir, npmDir } from "./agent-paths.ts";
 import { createRollingOutputBuffer } from "./exec.ts";
 import { isExtensionPathAllowedForImport } from "./extension-import-authority.ts";
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
@@ -54,6 +53,7 @@ import type {
 } from "./settings/settings-schema.ts";
 import { discoverSkillFiles } from "./skill-discovery.ts";
 import type { PathMetadata } from "./source-info.ts";
+import { gitDir, npmDir } from "./storage/agent-paths.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface PackageManagerSettingsSource {

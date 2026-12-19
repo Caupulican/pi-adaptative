@@ -7,7 +7,6 @@ import {
 	workerConversationMetadataFile,
 	workerTranscriptLocation,
 } from "../../kernel/session/worker-storage-identity.ts";
-import { type OrchestrationHome, orchestrationEventStoreDir } from "../agent-paths.ts";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { laneSubtreeId } from "../fleet/fleet-types.ts";
@@ -60,11 +59,12 @@ import {
 } from "../orchestration/verification-identity.ts";
 import { type VerifierVerdict, verdictReasonCode } from "../orchestration/verification-verdict.ts";
 import { verifierWorkerExecutionContract } from "../orchestration/worker-execution-contract.ts";
+import { generatedWorkerLaneId, generatedWorkerLaneNumber } from "../orchestration/worker-lane-id.ts";
 import { workerTerminalNotificationId } from "../orchestration/worker-terminal-notification.ts";
 import { placedJobRef } from "../remote/job-protocol.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import { type OrchestrationHome, orchestrationEventStoreDir } from "../storage/agent-paths.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { generatedWorkerLaneId, generatedWorkerLaneNumber } from "./worker-lane-id.ts";
 import {
 	attemptAwaitsVerification,
 	isManagedWorkerAttempt,

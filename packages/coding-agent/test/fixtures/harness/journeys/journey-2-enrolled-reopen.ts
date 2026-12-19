@@ -1,8 +1,8 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
+import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { isPlainRecord } from "../../../../src/core/util/value-guards.ts";
 import { calls, createBarrier, HARNESS_PROVIDER, type ScriptedRequest, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

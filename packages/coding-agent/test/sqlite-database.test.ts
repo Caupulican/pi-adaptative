@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { type BunEngineDatabase, wrapBunDatabase } from "../src/core/context/sqlite-database.ts";
+import { type BunEngineDatabase, wrapBunDatabase } from "../src/core/storage/sqlite-database.ts";
 
 function bunConnection() {
 	return {

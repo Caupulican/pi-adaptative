@@ -2,10 +2,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { readGoalMailSpentUsd, WorkerMailLedger } from "../src/core/delegation/worker-mail-ledger.ts";
 import { deleteForegroundSessionBundle } from "../src/core/session-artifact-bundle.ts";
 import { readSessionLedger } from "../src/core/session-ledger.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { readSessionWatchWork, SessionWatchLedger } from "../src/core/watches/session-watch-ledger.ts";
 
 it("distinguishes absent ledgers, malformed data and invalid paths", () => {

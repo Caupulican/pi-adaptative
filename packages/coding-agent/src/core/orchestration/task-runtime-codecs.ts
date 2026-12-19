@@ -17,7 +17,6 @@ export { assertAcceptanceCriteria, assertReferencedAcceptanceCriteriaRetained } 
 import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { JsonObject } from "../autonomy/contracts.ts";
 import { parseTaskBrief } from "../comms/comms-records.ts";
-import { storedOutcomeFromValue, taskEscalationsFromValue } from "../delegation/worker-outcome-codec.ts";
 import { optionalWorkerReportProgress } from "../delegation/worker-report-progress.ts";
 import { parseHostEventProjection, validateHostEventGraph } from "../events/host-event-codecs.ts";
 import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
@@ -154,6 +153,7 @@ import { decodeWorkerBrief } from "./worker-brief-attachment.ts";
 import { budgetRefusalFromValue } from "./worker-budget-refusal-codec.ts";
 import { normalizeWorkerContextForkReference } from "./worker-context-fork-reference.ts";
 import { parseWorkerExecutionContract } from "./worker-execution-contract.ts";
+import { storedOutcomeFromValue, taskEscalationsFromValue } from "./worker-outcome-codec.ts";
 import { workerReceiptOriginFromValue } from "./worker-receipt-origin.ts";
 import {
 	assertWorkerReceiptAcknowledgement,

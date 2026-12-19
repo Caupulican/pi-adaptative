@@ -5,7 +5,6 @@ import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
-import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
 import { isDecisivelyFalse, isDecisivelyTrue, readNoul, settledAnswer } from "../src/core/decision/noul.ts";
 import { EvolutionGate } from "../src/core/learning/evolution-gate.ts";
@@ -23,6 +22,7 @@ import {
 } from "../src/core/operator-projection/verification-calibration-store.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { computeSkillDigest } from "../src/core/skill-repair.ts";
+import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import {
 	duplicateQuestionId,
 	newCodeUnits,

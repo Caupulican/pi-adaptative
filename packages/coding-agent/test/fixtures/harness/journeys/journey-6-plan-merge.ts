@@ -1,7 +1,6 @@
 import "../builtin-install.ts";
 import { basename, join } from "node:path";
 import { expect } from "vitest";
-import { ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { workerRequestForDispatch } from "../../../../src/core/delegation/worker-start-phases.ts";
 import { OrchestrationEventStore } from "../../../../src/core/orchestration/event-store.ts";
@@ -9,6 +8,7 @@ import { readTaskRuntimeProjection } from "../../../../src/core/orchestration/ta
 import { buildPlanDispatch } from "../../../../src/core/plan/plan-dispatch.ts";
 import { isPlanFromNewerBuild } from "../../../../src/core/plan/plan-graph.ts";
 import { verifyWrapNodes } from "../../../../src/core/plan/plan-revision.ts";
+import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { createBarrier, type ScriptStep } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { TIMEOUTS_PATH } from "./journey-5-plan-verify-rejected.ts";

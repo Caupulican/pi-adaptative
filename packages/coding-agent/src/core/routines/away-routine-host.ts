@@ -22,7 +22,6 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { readSessionLeaseHolders } from "../../kernel/session/session-bundle-lifecycle.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import { awayMeteredRunsFile, configFile } from "../agent-paths.ts";
 import type { AuthStorage } from "../auth-storage.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { BotRootHostReader } from "../bots/bot-root-hosts.ts";
@@ -35,6 +34,7 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import { orchestrationHomeOfSession } from "../orchestration-homes.ts";
 import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
 import type { ResolvedRoutineAwaySettings } from "../settings/settings-schema.ts";
+import { awayMeteredRunsFile, configFile } from "../storage/agent-paths.ts";
 import { alarmAt, type TimerSource, type WallAlarm } from "../util/timer-port.ts";
 import { AwayEventFeed, AwayEventFeedUnavailable, type AwayEventSourceFactory } from "./away-event-feed.ts";
 import {

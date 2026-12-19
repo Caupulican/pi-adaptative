@@ -37,7 +37,6 @@ import { SessionManager } from "../../kernel/session/session-manager.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
-import { channelsDir } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { MeteredMoveGate } from "../agent-session-model-access.ts";
 import type { AuthStorage } from "../auth-storage.ts";
@@ -62,6 +61,7 @@ import { type RoutineAwayChargesRead, routineAwaySpendRoom } from "../routines/r
 import type { RoutineOccurrence } from "../routines/routine-contract.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../sdk.ts";
 import { SettingsManager } from "../settings-manager.ts";
+import { channelsDir } from "../storage/agent-paths.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import {
 	type AwayChannel,

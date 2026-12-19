@@ -9,8 +9,8 @@ import {
 import { VERSION } from "../../config.ts";
 import { isTruthyEnvFlag } from "../../kernel/utils/environment-flags.ts";
 import { isOfflineModeEnabled } from "../../utils/managed-tool-policy.ts";
-import { cacheFile } from "../agent-paths.ts";
 import type { AuthStorage } from "../auth-storage.ts";
+import { cacheFile } from "../storage/agent-paths.ts";
 import { withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPositiveSafeInteger, isRecordObject } from "../util/value-guards.ts";

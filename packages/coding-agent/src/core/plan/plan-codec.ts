@@ -9,7 +9,6 @@
 
 import { parseTaskBrief } from "../comms/comms-records.ts";
 import { FANOUT_GROUP_ID_PATTERN, isFanoutMemberId } from "../delegation/worker-fanout-header.ts";
-import { storedOutcomeFromValue } from "../delegation/worker-outcome-codec.ts";
 import {
 	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
 	parseHostEventSubscriptionInput,
@@ -26,6 +25,7 @@ import {
 } from "../orchestration/contracts.ts";
 import { exactRecord, record } from "../orchestration/task-runtime-projection.ts";
 import { DurableTaskRuntimeError } from "../orchestration/task-runtime-state.ts";
+import { storedOutcomeFromValue } from "../orchestration/worker-outcome-codec.ts";
 import { workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
 import type { Placement, PlacementPin } from "../placement/placement-types.ts";
 import { PROOF_STAKES_LEVELS, type ProofStakesLevel } from "../proof/stakes-levels.ts";

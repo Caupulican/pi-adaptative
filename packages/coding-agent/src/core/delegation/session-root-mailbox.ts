@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { type OrchestrationHome, sessionRootMailboxFile } from "../agent-paths.ts";
 import {
 	type SessionBundleDeletionReservation,
 	withSessionBundleAdmission,
@@ -12,6 +11,7 @@ import {
 	encodeWorkerBrief,
 	MAX_WORKER_BRIEF_ATTACHMENT_BYTES,
 } from "../orchestration/worker-brief-attachment.ts";
+import { type OrchestrationHome, sessionRootMailboxFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { KeyedSignal } from "../util/keyed-signal.ts";

@@ -11,11 +11,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { botNoticesDir } from "../agent-paths.ts";
 import { botNoticeUnread } from "../delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import type { OwnerNoticeLine } from "../harness-notice.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { botNoticesDir } from "../storage/agent-paths.ts";
 import {
 	isFileLockContentionError,
 	isMissingFileError,

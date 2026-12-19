@@ -1,6 +1,6 @@
 import { accessSync, constants, opendirSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
-import { runtimesDir } from "./agent-paths.ts";
+import { runtimesDir } from "./storage/agent-paths.ts";
 
 /** Includes directory discovery, executable stats/access and subsequent identity validation. */
 export const PYTHON_DISCOVERY_METADATA_BOUND = 512;

@@ -1,7 +1,6 @@
 import { sep } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
-import { continuousChatSpendFile } from "../../../../src/core/agent-paths.ts";
 import { journalSlotOf } from "../../../../src/core/cost/semantic-usage-journal.ts";
 import { createSessionManagerLedgerPort } from "../../../../src/core/cost/session-ledger-port.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE } from "../../../../src/core/cost/usage-records.ts";
@@ -9,6 +8,7 @@ import {
 	CONTINUOUS_CHAT_CLOSE_GRACE_MS,
 	CONTINUOUS_CHAT_FOREGROUND_QUIET_MS,
 } from "../../../../src/core/memory/continuous-chat-runtime.ts";
+import { continuousChatSpendFile } from "../../../../src/core/storage/agent-paths.ts";
 import { createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { runSummaryPricingJourney } from "./journey-1-summary-pricing.ts";

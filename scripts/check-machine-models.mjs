@@ -48,6 +48,10 @@ import {
 	DELIVERY_CASCADES,
 	remoteJobDeliveryModel,
 } from "../packages/coding-agent/src/core/remote/remote-job-delivery-model.ts";
+import {
+	HARNESS_COMPOSITION_CASCADES,
+	harnessCompositionModel,
+} from "../packages/coding-agent/src/kernel/harness-composition-model.ts";
 import { OUTBOX_CASCADES, outboxIdempotencyModel } from "../packages/coding-agent/src/kernel/outbox-model.ts";
 import {
 	SESSION_BUNDLE_CASCADES,
@@ -78,6 +82,7 @@ const MODELS = [
 	{ spec: cacheCustodyModel, cascades: CACHE_CUSTODY_CASCADES },
 	{ spec: providerAdmissionModel, cascades: PROVIDER_ADMISSION_CASCADES },
 	{ spec: backgroundToolTaskModel, cascades: BACKGROUND_TOOL_TASK_CASCADES },
+	{ spec: harnessCompositionModel, cascades: HARNESS_COMPOSITION_CASCADES },
 ];
 const selected = modelName === undefined ? MODELS : MODELS.filter(({ spec }) => spec.name === modelName);
 if (!selected.length) throw new Error(`Unknown model ${modelName}. Available: ${MODELS.map(({ spec }) => spec.name).join(", ")}`);

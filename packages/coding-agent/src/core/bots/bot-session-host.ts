@@ -39,12 +39,6 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
-import type {
-	BotDeliveryOptions,
-	BotDeliveryOrigin,
-	BotOperatorMessageDispatchResult,
-	BotOperatorMessageOptions,
-} from "../delegation/bot-operator-message-options.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import { OWNER_STOPPED_REASON, WHOLE_FLEET_STOP_SCOPE } from "../delegation/worker-fleet-stop.ts";
 import { type GoalProgress, unfinishedGoalProgress } from "../goals/goal-progress.ts";
@@ -85,6 +79,12 @@ import { BotMailAnswering, returnedMailSender } from "./bot-mail-replies.ts";
 import { routeBotNoticeForOwnerLine } from "./bot-notice-routing.ts";
 import { type BotNotice, readBotNotices } from "./bot-notices.ts";
 import { botOpenFailure } from "./bot-open-retry.ts";
+import type {
+	BotDeliveryOptions,
+	BotDeliveryOrigin,
+	BotOperatorMessageDispatchResult,
+	BotOperatorMessageOptions,
+} from "./bot-operator-message-options.ts";
 import { submitBotPrompt } from "./bot-origin-submission.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
 import { admitBotPhoneCommand } from "./bot-phone-command.ts";

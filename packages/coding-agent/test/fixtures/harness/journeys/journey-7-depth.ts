@@ -1,7 +1,7 @@
 import "../builtin-install.ts";
 import { expect, vi } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { LeaderDelegationLedger } from "../../../../src/core/delegation/leader-delegation-ledger.ts";
 import { createBarrier, HARNESS_PROVIDER } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

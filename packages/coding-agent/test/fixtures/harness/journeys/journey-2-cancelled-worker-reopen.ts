@@ -1,6 +1,5 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { WorkerAgentControlPort } from "../../../../src/core/delegation/worker-agent-control.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
@@ -10,6 +9,7 @@ import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { sameAgentResumeIdentity } from "../../../../src/core/orchestration/agent-resume.ts";
 import { goalObjectiveId } from "../../../../src/core/orchestration/work-state-projection.ts";
+import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { isPlainRecord } from "../../../../src/core/util/value-guards.ts";
 import { calls, createBarrier, HARNESS_PROVIDER, type ScriptedRequest, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

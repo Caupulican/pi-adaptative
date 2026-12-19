@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { botExecutionRoute, botToolListEntry } from "../src/core/bots/bot-creation.ts";
 import { BotSessionHost } from "../src/core/bots/bot-session-host.ts";
-import { botExecutionRoute, botToolListEntry } from "../src/core/delegation/bot-creation.ts";
 import type { PersistentBotRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
 import { createBotToolDefinition } from "../src/core/tools/bot.ts";

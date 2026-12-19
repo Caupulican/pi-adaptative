@@ -15,9 +15,9 @@ import {
 	terminalTaskStatus,
 } from "../orchestration/task-runtime-state.ts";
 import { attemptAwaitsParent, attemptVerification } from "../orchestration/verification-identity.ts";
+import { generatedWorkerLaneNumber } from "../orchestration/worker-lane-id.ts";
 import { workerTerminalNotificationId } from "../orchestration/worker-terminal-notification.ts";
 import { deriveWorkerDispositionFromProjections } from "./worker-disposition.ts";
-import { generatedWorkerLaneNumber } from "./worker-lane-id.ts";
 import { isAbandonedWorkerRefusal } from "./worker-outcome-contract.ts";
 import { sameOutcomeAttempt } from "./worker-outcome-words.ts";
 import { recentSpecialistFirst } from "./worker-specialization-match.ts";

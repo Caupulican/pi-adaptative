@@ -18,6 +18,13 @@ import {
 import { dirname, join } from "path";
 import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./config.ts";
 import {
+	isRealDirectory,
+	migrateLegacyContextStores,
+	pruneContextStores,
+} from "./core/context/context-store-retention.ts";
+import { readKeybindingsConfig } from "./core/keybindings.ts";
+import { isLegacyEnvVarNameConfigValue } from "./core/resolve-config-value.ts";
+import {
 	botTeamStoreFile,
 	configBackupsDir,
 	directoryProfilesDir,
@@ -29,14 +36,7 @@ import {
 	sessionsDir,
 	stateFile,
 	steeringCertificatesFile,
-} from "./core/agent-paths.ts";
-import {
-	isRealDirectory,
-	migrateLegacyContextStores,
-	pruneContextStores,
-} from "./core/context/context-store-retention.ts";
-import { readKeybindingsConfig } from "./core/keybindings.ts";
-import { isLegacyEnvVarNameConfigValue } from "./core/resolve-config-value.ts";
+} from "./core/storage/agent-paths.ts";
 import { readTrustFile, TRUST_FILE, writeTrustFile } from "./core/trust-manager.ts";
 import { withFileLockSync } from "./core/util/atomic-file.ts";
 import { legacySessionDirName } from "./kernel/session/session-default-dirs.ts";

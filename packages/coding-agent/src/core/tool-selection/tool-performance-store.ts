@@ -1,4 +1,3 @@
-import { stateFile } from "../agent-paths.ts";
 import {
 	encodeHostState,
 	foldKeyedByLargerSample,
@@ -8,6 +7,7 @@ import {
 	isHostFingerprint,
 } from "../models/host-state-store.ts";
 import { isWorkerSession } from "../session-role.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import {
 	isNonNegativeFinite,
 	isNonNegativeSafeInteger,

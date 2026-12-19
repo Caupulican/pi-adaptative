@@ -10,8 +10,8 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { lessonCandidatesFile } from "../agent-paths.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
+import { lessonCandidatesFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { ensurePrivateWindowsDirectory } from "../util/private-windows-state.ts";

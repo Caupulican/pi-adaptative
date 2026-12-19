@@ -11,6 +11,16 @@ export {
 	truncateMiddle,
 	truncateTail,
 } from "../../kernel/node.ts";
+export type {
+	LsOperations,
+	LsToolDetails,
+	LsToolInput,
+} from "../../kernel/tool-contracts/ls.ts";
+export type {
+	WriteOperations,
+	WriteToolDetails,
+	WriteToolInput,
+} from "../../kernel/tool-contracts/write.ts";
 export {
 	type ArtifactRetrieveToolDetails,
 	type ArtifactRetrieveToolInput,
@@ -132,11 +142,6 @@ export type {
 	GrepToolDetails,
 	GrepToolInput,
 } from "./schemas/grep.ts";
-export type {
-	LsOperations,
-	LsToolDetails,
-	LsToolInput,
-} from "./schemas/ls.ts";
 export {
 	DEFAULT_PYTHON_TIMEOUT_SECONDS,
 	MAX_PYTHON_OUTPUT_BYTES,
@@ -151,11 +156,6 @@ export type {
 	ReadToolDetails,
 	ReadToolInput,
 } from "./schemas/read.ts";
-export type {
-	WriteOperations,
-	WriteToolDetails,
-	WriteToolInput,
-} from "./schemas/write.ts";
 export {
 	createSecretStoreToolDefinition,
 	type SecretStoreStatus,

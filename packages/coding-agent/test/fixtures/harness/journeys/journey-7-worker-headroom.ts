@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { displayNameFor } from "../../../../src/core/delegation/bot-naming.ts";
+import { displayNameFor } from "../../../../src/core/bots/bot-naming.ts";
 import { WorkerProviderTurnProtocol } from "../../../../src/core/delegation/worker-provider-turn-protocol.ts";
 import { CapabilityGateway } from "../../../../src/core/orchestration/capability-gateway.ts";
 import {

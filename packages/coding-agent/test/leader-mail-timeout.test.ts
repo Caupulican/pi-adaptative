@@ -6,8 +6,8 @@ import { expect, it } from "vitest";
 import { goalMailWait, MAIL_HOLD_LIMIT_MS } from "../src/core/delegation/goal-mail.ts";
 import { composeDelegationOutcome, LEAD_LIMITS, type LeaderBotView } from "../src/core/delegation/leader-delegation.ts";
 import { WorkerMailLedger } from "../src/core/delegation/worker-mail-ledger.ts";
-import { storedOutcomeFromValue } from "../src/core/delegation/worker-outcome-codec.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime.ts";
+import { storedOutcomeFromValue } from "../src/core/orchestration/worker-outcome-codec.ts";
 
 const bot: LeaderBotView = {
 	agentId: "reader",

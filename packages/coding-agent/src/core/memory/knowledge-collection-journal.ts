@@ -2,9 +2,9 @@
 
 import { randomUUID } from "node:crypto";
 import { Value } from "typebox/value";
-import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isNonNegativeSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import {

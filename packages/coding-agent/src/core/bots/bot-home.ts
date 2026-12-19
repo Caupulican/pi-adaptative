@@ -16,14 +16,14 @@ import {
 	sameOrchestrationHome,
 } from "../../kernel/session/session-bundle-paths.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
+import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import {
 	botHomeDir,
 	botHomeLegacySystemOneEvidenceDir,
 	botHomeProfileFile,
 	botHomeSessionsDir,
 	botHomeSpendLedgerFile,
-} from "../agent-paths.ts";
-import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
+} from "../storage/agent-paths.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { type BotSessionLinks, botFileReadPath } from "./bot-session-pointer.ts";
 

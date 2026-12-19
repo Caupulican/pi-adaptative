@@ -1,5 +1,5 @@
 /** SQLite persistence for immutable advisory semantic doubt decisions, batched under one transaction. */
-import { type SqliteDatabase, type SqliteStatement, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { type SqliteDatabase, type SqliteStatement, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { isWorkerTaskFitQuestion, type SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import { asInteger, asText, storedReasons } from "./semantic-evaluation-row.ts";
 

@@ -20,7 +20,6 @@ import {
 } from "../../core/goals/goal-continuation-defaults.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { ManagedMemoryTarget } from "../../core/memory/providers/file-store.ts";
 import { recordLessonCandidate } from "../../core/proof/lesson-candidates.ts";
 import { getSharedAccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { MemorySystem } from "../../core/settings/settings-schema.ts";
@@ -147,10 +146,6 @@ export class SlashCommandController {
 		return {
 			getTranscriptHistoryStatus: () => this.host.session.getTranscriptHistoryStatus(),
 			getKnowledgeCollectionStatus: () => this.host.session.memoryOperator.getKnowledgeCollectionStatus(),
-			memoryDriftReport: () => this.host.session.memoryOperator.memoryDriftReport(),
-			memoryAcceptDrift: (target: ManagedMemoryTarget) => this.host.session.memoryOperator.memoryAcceptDrift(target),
-			memoryRestoreManaged: (target: ManagedMemoryTarget) =>
-				this.host.session.memoryOperator.memoryRestoreManaged(target),
 			forgetHistorySession: (sessionId: string) => this.host.session.memoryOperator.forgetHistorySession(sessionId),
 			repairHistoryForgetState: () => this.host.session.memoryOperator.repairHistoryForgetState(),
 			getContinuousChatAccountingDiagnostic: () =>

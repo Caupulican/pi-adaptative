@@ -2,7 +2,6 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { stateFile } from "../src/core/agent-paths.ts";
 import { WORKER_CLAIM_CUSTOM_TYPE } from "../src/core/delegation/session-worker-claim.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import {
@@ -16,6 +15,7 @@ import {
 	ReturnBriefController,
 } from "../src/core/owner-decisions/return-brief-controller.ts";
 import type { OwnerInputDelivery, OwnerInputId } from "../src/core/owner-input-ledger.ts";
+import { stateFile } from "../src/core/storage/agent-paths.ts";
 import { appendOwnerFollowUp, ownerFollowUpPath } from "../src/core/system-one/owner-question-routing.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 

@@ -1,8 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { configFile } from "../src/core/agent-paths.ts";
 import type { MemoryPromptBudget } from "../src/core/context/memory-prompt-budget.ts";
 import type { LearningAuditRecord } from "../src/core/learning/learning-audit.ts";
 import { KnowledgeProjectionReader } from "../src/core/memory/knowledge-projection.ts";
@@ -17,17 +16,13 @@ import {
 	prepareOwnerReportingMemory,
 	reportingKnowledgeDigest,
 } from "../src/core/memory/owner-reporting-admission.ts";
-import { FileStoreProvider } from "../src/core/memory/providers/file-store.ts";
 import {
 	knowledgeReportingRequirements,
 	NO_REPORTING_REQUIREMENTS,
 	ReportingRequirementExposure,
 	userReportingRequirements,
 } from "../src/core/memory/reporting-requirement-exposure.ts";
-import {
-	formatUserPreferenceLine,
-	type ParsedUserPreferenceLine,
-} from "../src/core/memory/user-preference-metadata.ts";
+import type { ParsedUserPreferenceLine } from "../src/core/memory/user-preference-metadata.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 
 const directories: string[] = [];
@@ -661,40 +656,4 @@ describe("owner reporting requirement exposure", () => {
 			}
 		},
 	);
-
-	it("uses actual FileStore whole-line static and current persona exposure, and fences a replaced snapshot", async () => {
-		const { root } = fixture();
-		const agentDir = join(root, "agent");
-		const cwd = join(root, "project");
-		mkdirSync(agentDir);
-		mkdirSync(cwd);
-		const value = preference();
-		const userPath = configFile(agentDir, "USER.md");
-		mkdirSync(join(userPath, ".."), { recursive: true });
-		writeFileSync(userPath, formatUserPreferenceLine(value.text, value.metadata!));
-		const writer = new FileStoreProvider();
-		await writer.initialize("synthetic", {
-			agentDir,
-			cwd,
-			readsOwnerMemory: true,
-			ownsMemoryWrites: true,
-			ownsHistory: true,
-			isChildSession: false,
-		});
-		writer.onSystemPromptBlockFrozen(writer.systemPromptBlock());
-		const initial = writer.userPreferenceExposure()!;
-		expect(initial.preferences[0]?.exposed).toBe(true);
-		writer.onSystemPromptBlockFrozen("");
-		expect(initial.isCurrent()).toBe(false);
-		const tiny: MemoryPromptBudget = {
-			enabled: true,
-			compact: false,
-			maxLines: 0,
-			maxChars: 1,
-			maxEstimatedTokens: 1,
-			maxResults: 1,
-		};
-		expect(writer.userPreferenceExposure(tiny)?.preferences[0]?.exposed).toBe(false);
-		expect(writer.userPreferenceExposure()?.preferences[0]?.exposed).toBe(true);
-	});
 });

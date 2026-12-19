@@ -3,9 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { botTeamStoreFile } from "../src/core/agent-paths.ts";
+import { botWorkerStart } from "../src/core/bots/bot-worker-start.ts";
 import { BotLifecycleController } from "../src/core/delegation/bot-lifecycle-controller.ts";
-import { botWorkerStart } from "../src/core/delegation/bot-worker-start.ts";
 import { LeaderController } from "../src/core/delegation/leader-controller.ts";
 import type { LeaderControllerDeps } from "../src/core/delegation/leader-controller-ports.ts";
 import { leaderBotViewOf, leadRequestFrom } from "../src/core/delegation/leader-delegation.ts";
@@ -13,6 +12,7 @@ import type { DelegationRecord } from "../src/core/delegation/leader-delegation-
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import type { OwnerEvidenceRecord } from "../src/core/learning/owner-evidence-ledger.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime.ts";
+import { botTeamStoreFile } from "../src/core/storage/agent-paths.ts";
 import { createBotToolDefinition } from "../src/core/tools/bot.ts";
 
 it("saves a named bot once across replay and restart without renaming, widening access or overwriting", async () => {

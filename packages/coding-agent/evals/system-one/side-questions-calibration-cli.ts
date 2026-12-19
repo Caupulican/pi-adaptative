@@ -1,6 +1,6 @@
 /** Fit and compare side-question weights using saved probability fixtures. */
 import { existsSync, readFileSync } from "node:fs";
-import { openSqliteDatabase } from "../../src/core/context/sqlite-database.ts";
+import { openSqliteDatabase } from "../../src/core/storage/sqlite-database.ts";
 import { VerificationCalibrationStore } from "../../src/core/operator-projection/verification-calibration-store.ts";
 import { refreshVerificationCalibration } from "../../src/core/system-one/verification-calibration-loop.ts";
 import { calibrateVerificationSideQuestions } from "../../src/core/system-one/side-questions-calibration.ts";

@@ -16,14 +16,14 @@ import {
 	ownProcessOwner,
 	type ProcessOwner,
 } from "../../kernel/reliability/owner-identity.ts";
+import { processLockHolder } from "../remote/host-lock.ts";
 import {
 	botHomeDir,
 	botHomeHostLockFile,
 	botHomeHostStateFile,
 	botHomeName,
 	botHostStateFile,
-} from "../agent-paths.ts";
-import { processLockHolder } from "../remote/host-lock.ts";
+} from "../storage/agent-paths.ts";
 import { readTextIfPresent, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

@@ -7,7 +7,7 @@
  */
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { botHomeName, botOwedReleasesDir } from "../agent-paths.ts";
+import { botHomeName, botOwedReleasesDir } from "../storage/agent-paths.ts";
 import { readDirectoryNamesIfPresentSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 
 /** The journal entry of bot `agentId`, named as its home is (`botHomeName`) and holding the exact id. */

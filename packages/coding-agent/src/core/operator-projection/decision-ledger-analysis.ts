@@ -15,7 +15,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { openSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { openSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { redactSecrets } from "../system-one/projector.ts";
 import type {
 	SemanticDecisionTrace,

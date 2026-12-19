@@ -4,6 +4,7 @@ import { minimatch } from "minimatch";
 import { composeRequestSystemPrompt } from "../kernel/provider-request-planner.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
+import type { DeferredColdMutation } from "./context-engine/contracts.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
 import { OWNER_PRECEDENCE_POLICY } from "./provider-prompt-contracts.ts";
@@ -101,6 +102,8 @@ export type SkillLoadResult =
 			/** The load asked to pin this skill but the pin cap was already spent; it is resident unpinned. */
 			pinCapReached?: true;
 			evicted?: string[];
+			/** Deferred to the next cold moment instead of rewriting an already-sent prefix during a warm turn. */
+			deferred?: true;
 	  }
 	| {
 			ok: false;
@@ -171,6 +174,10 @@ export interface SkillVaultControllerOptions {
 	 * opened read-only) and refuses an exclusion rather than keeping one the session never records.
 	 */
 	appendPolicyEntry?: SessionSkillPolicyPort["appendCustomEntry"];
+	/** Returns true when a warm turn is active and prefix-rewriting skill mutations must wait for a cold moment. */
+	isWarmTurn?: () => boolean;
+	/** Optional observer invoked whenever a skill mutation is queued for the next cold moment. */
+	onColdMutationDeferred?: (entry: DeferredColdMutation) => void;
 }
 
 function skillContent(skill: Skill, { body, bodyBytes, file }: Extract<SkillBodyReadResult, { ok: true }>) {
@@ -275,6 +282,9 @@ export class SkillVaultController {
 	private readonly onSkillUsed: ((skill: Skill, usedAtMs: number) => void) | undefined;
 	private getSessionManager: (() => SessionSkillPolicyReader | undefined) | undefined;
 	private readonly appendPolicyEntry: SessionSkillPolicyPort["appendCustomEntry"] | undefined;
+	private readonly isWarmTurn: (() => boolean) | undefined;
+	private readonly onColdMutationDeferred: ((entry: DeferredColdMutation) => void) | undefined;
+	private readonly deferredColdMutations: DeferredColdMutation[] = [];
 	private cachedSessionId: string | undefined;
 	private lastReplayedIndex = 0;
 	private exclusions = new Map<string, SkillExclusionRecord>();
@@ -308,6 +318,8 @@ export class SkillVaultController {
 		this.onSkillUsed = options.onSkillUsed;
 		this.getSessionManager = options.getSessionManager;
 		this.appendPolicyEntry = options.appendPolicyEntry;
+		this.isWarmTurn = options.isWarmTurn;
+		this.onColdMutationDeferred = options.onColdMutationDeferred;
 		this.discovery = this.createDiscovery(false);
 	}
 
@@ -806,8 +818,21 @@ export class SkillVaultController {
 			[...prepared].every(
 				([name, slot]) => this.slots.get(name)?.promptSection.section === slot.promptSection.section,
 			);
+		let deferred = false;
 		if (sameSections) this.slots = next;
-		else this.replaceState(next);
+		else if (
+			this.wouldRewriteActivePrefix(next) &&
+			this.deferIfWarm("cold_skill_swap", "skill swap deferred during warm turn", () => {
+				this.syncExclusions();
+				const filtered = new Map(next);
+				for (const name of filtered.keys()) {
+					if (this.exclusions.has(name)) filtered.delete(name);
+				}
+				this.replaceState(filtered);
+			})
+		) {
+			deferred = true;
+		} else this.replaceState(next);
 		return {
 			ok: true,
 			results: [...prepared.values()].map((slot, index) => ({
@@ -818,21 +843,67 @@ export class SkillVaultController {
 				pinned: slot.pinned,
 				...(pinCapReached.has(slot.skill.name) ? { pinCapReached: true as const } : {}),
 				...(index === prepared.size - 1 && evicted.length > 0 ? { evicted } : {}),
+				...(deferred ? { deferred: true as const } : {}),
 			})),
 			...(failed.length > 0 ? { failed } : {}),
 		};
 	}
 
-	unload(name?: string): { ok: true; unloaded: string[] } {
+	unload(name?: string): { ok: true; unloaded: string[]; deferred?: true } {
 		this.reconcile(this.now());
 		const target = name?.trim();
 		const unloaded = !target ? [...this.slots.keys()] : this.slots.has(target) ? [target] : [];
 		if (unloaded.length > 0) {
 			const next = new Map(this.slots);
 			for (const slotName of unloaded) next.delete(slotName);
+			if (
+				this.wouldRewriteActivePrefix(next) &&
+				this.deferIfWarm(
+					"cold_skill_swap",
+					`skill unload (${unloaded.join(", ")}) deferred during warm turn`,
+					() => {
+						const current = new Map(this.slots);
+						let changed = false;
+						for (const slotName of unloaded) changed = current.delete(slotName) || changed;
+						if (changed) this.replaceState(current, "explicit");
+					},
+				)
+			) {
+				return { ok: true, unloaded: [], deferred: true };
+			}
 			this.replaceState(next, "explicit");
 		}
 		return { ok: true, unloaded };
+	}
+
+	/** Number of prefix-rewriting skill mutations waiting for the next cold moment. */
+	pendingDeferredCount(): number {
+		return this.deferredColdMutations.length;
+	}
+
+	/** Apply all deferred skill mutations together at a cold moment and return their kinds. */
+	drainDeferredAtColdMoment(_reason?: string): readonly string[] {
+		if (this.deferredColdMutations.length === 0) return [];
+		const drained = this.deferredColdMutations.splice(0);
+		for (const entry of drained) entry.apply();
+		return drained.map((entry) => entry.kind);
+	}
+
+	private wouldRewriteActivePrefix(next: ReadonlyMap<string, SkillSlotState>): boolean {
+		for (const [name, slot] of this.slots) {
+			if (slot.state === "active" && next.get(name)?.promptSection.section !== slot.promptSection.section) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private deferIfWarm(kind: string, reason: string, apply: () => void): boolean {
+		if (!this.isWarmTurn?.()) return false;
+		const entry: DeferredColdMutation = { kind, reason, apply };
+		this.deferredColdMutations.push(entry);
+		this.onColdMutationDeferred?.(entry);
+		return true;
 	}
 
 	status(): SkillVaultStatus {

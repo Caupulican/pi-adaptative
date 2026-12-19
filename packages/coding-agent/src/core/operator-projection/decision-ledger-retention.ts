@@ -1,5 +1,5 @@
 /** Bounded age and row-count retention for `decision-ledger.sqlite`. */
-import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { pruneDoubtDecisions } from "./semantic-doubt-store.ts";
 
 export interface DecisionLedgerTablePolicy {
@@ -151,7 +151,7 @@ export function pruneDecisionLedger(
 						: free > pages * 0.25 && pages >= MIN_VACUUM_PAGES;
 				if (shouldVacuum) {
 					database.exec("VACUUM");
-					database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+					database.exec("PRAGMA wal_checkpoint(PASSIVE)");
 				} else if (reclaim === "threshold-vacuum") {
 					database.exec("PRAGMA wal_checkpoint(PASSIVE)");
 				}

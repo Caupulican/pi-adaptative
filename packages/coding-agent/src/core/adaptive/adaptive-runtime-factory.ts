@@ -5,7 +5,6 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
-import { steeringCertificatesFile } from "../agent-paths.ts";
 import { compileExecutionCharter, type ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { CandidateDiscoveryService } from "../dedup/candidate-discovery.ts";
 import { ResponsibilityRegistry } from "../dedup/responsibility-registry.ts";
@@ -29,6 +28,7 @@ import type { WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts
 import type { RuntimeUpdateController } from "../runtime-update-controller.ts";
 import type { SteeringCertificateStore } from "../steering/certificate-store.ts";
 import { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
+import { steeringCertificatesFile } from "../storage/agent-paths.ts";
 import {
 	AdaptiveCapabilityController,
 	type AdaptiveCapabilityControllerDeps,

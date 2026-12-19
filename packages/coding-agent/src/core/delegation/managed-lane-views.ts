@@ -1,5 +1,5 @@
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import { isBotId } from "./bot-runtime-bindings.ts";
+import { isBotId } from "../bots/bot-runtime-bindings.ts";
 import type { PersistentBotLiveState } from "./persistent-bot-team-store.ts";
 
 /**

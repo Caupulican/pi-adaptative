@@ -6,7 +6,7 @@
 import { mkdirSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { channelsDir } from "../agent-paths.ts";
+import { channelsDir } from "../storage/agent-paths.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";

@@ -4,10 +4,10 @@ import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { CONFIG_DIR_NAME } from "../../config.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { resourceDir } from "../agent-paths.ts";
 import { canonicalPathScopeIdentity, isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { ReflectionControllerDeps } from "../reflection-controller.ts";
 import { withSkillDefinitionLock } from "../skill-mutation.ts";
+import { resourceDir } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedFileSync } from "../util/bounded-file.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
@@ -179,10 +179,7 @@ export async function executeFileLearningRollback(
 export async function executeLearningInverse(
 	rollback: PreparedLearningRollback,
 	scope: FileRollbackScope,
-	deps: Pick<
-		ReflectionControllerDeps,
-		"rollbackStructuredReflectionWrite" | "archivePromotedSkill" | "refreshLiveSkills"
-	> & {
+	deps: Pick<ReflectionControllerDeps, "archivePromotedSkill" | "refreshLiveSkills"> & {
 		apply(
 			write: Extract<ReflectionWrite, { kind: "memory_add" | "memory_replace" | "memory_remove" }>,
 			signal?: AbortSignal,
@@ -223,22 +220,6 @@ export async function executeLearningInverse(
 			);
 			if (!applied.applied || applied.partial || applied.outcomeUnknown)
 				return { ok: false, reason: "rollback_apply_failed" };
-			break;
-		}
-		case "okf_remove":
-		case "okf_organize": {
-			const organize = rollback.kind === "okf_organize";
-			const applied = await deps.rollbackStructuredReflectionWrite({
-				type: rollback.type,
-				title: rollback.title,
-				expectedDigest: rollback.plan.expectedDigest,
-				sourceText: organize ? rollback.plan.previous : undefined,
-				...(organize && (rollback.plan.previousTarget === "memory" || rollback.plan.previousTarget === "project")
-					? { sourceTarget: rollback.plan.previousTarget }
-					: {}),
-				removeRecord: !organize || rollback.plan.removeOkf === true,
-			});
-			if (!applied) return { ok: false, reason: "rollback_apply_failed" };
 			break;
 		}
 		case "skill_restore":

@@ -17,7 +17,6 @@
 
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { stateFile } from "../agent-paths.ts";
 import type {
 	ChannelCapabilities,
 	ChannelInboundHandler,
@@ -25,6 +24,7 @@ import type {
 	ChannelProvider,
 	ChannelSenderIds,
 } from "../gateways/channel-provider.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { SYSTEM_TIMER_PORT } from "../util/timer-port.ts";

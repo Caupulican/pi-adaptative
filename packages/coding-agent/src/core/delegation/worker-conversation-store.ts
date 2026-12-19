@@ -57,7 +57,6 @@ import {
 	type WorkerControlRecord,
 	workerControlOf,
 } from "../../kernel/worker-control-stamp.ts";
-import type { OrchestrationHome } from "../agent-paths.ts";
 import { type CompactionToolSurface, compactionToolActivationDetails } from "../compaction/compaction-entry-details.ts";
 import {
 	type HostEventDeliveryBinding,
@@ -93,6 +92,7 @@ import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
 import { buildRequestSnapshotInput } from "../request-snapshot-fingerprints.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import type { OrchestrationHome } from "../storage/agent-paths.ts";
 import { currentSynchronousFileLockScope, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPlainRecord, isRecordObject, SHA256_HEX } from "../util/value-guards.ts";

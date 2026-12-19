@@ -1,13 +1,13 @@
 import "../builtin-install.ts";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { orchestrationEventStoreDir, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
-import { evaluateNewWorkerAdmission } from "../../../../src/core/delegation/worker-fleet-limits.ts";
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
 import { readRetentionArchives, retentionArchiveDir } from "../../../../src/core/orchestration/retention-archive.ts";
 import { RETENTION_IDLE_DELAY_MS } from "../../../../src/core/orchestration/retention-controller.ts";
 import { RETENTION_REPLAY_FLOOR_MS } from "../../../../src/core/orchestration/retention-pass.ts";
+import { evaluateNewWorkerAdmission } from "../../../../src/core/orchestration/worker-fleet-limits.ts";
+import { orchestrationEventStoreDir, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import {
 	workerConversationMetadataFile,
 	workerTranscriptLocation,

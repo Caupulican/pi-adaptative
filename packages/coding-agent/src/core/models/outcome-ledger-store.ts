@@ -1,7 +1,7 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { stateFile } from "../agent-paths.ts";
 import { isWorkerSession } from "../session-role.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { type HostFingerprint, HostStateStore } from "./host-state-store.ts";
 import {

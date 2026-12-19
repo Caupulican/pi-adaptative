@@ -7,8 +7,8 @@
  * agent dir, so no session text enters the repository.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { stateFile } from "../agent-paths.ts";
 import { isWorkerSession } from "../session-role.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isStringArray } from "../util/value-guards.ts";
 import { describeReflectionWrite } from "./learning-audit.ts";
@@ -242,10 +242,6 @@ export async function routeLesson(input: RouteLessonInput): Promise<BacklogRow> 
 	return row;
 }
 
-function evidenceRefsOf(write: ReflectionWrite): readonly string[] {
-	return write.kind === "okf_add" || write.kind === "okf_organize" ? write.evidenceRefs : [];
-}
-
 function quotesOf(write: ReflectionWrite): readonly string[] {
 	switch (write.kind) {
 		case "memory_add":
@@ -254,9 +250,6 @@ function quotesOf(write: ReflectionWrite): readonly string[] {
 			return [write.target, write.text];
 		case "memory_remove":
 			return [write.target];
-		case "okf_add":
-		case "okf_organize":
-			return [write.text];
 		case "promote_skill":
 			return [write.description, write.body];
 	}
@@ -265,14 +258,14 @@ function quotesOf(write: ReflectionWrite): readonly string[] {
 /**
  * The lesson a learner's memory or skill write carries, under the same layer and summary the reflection controller
  * counts it by (`describeReflectionWrite`). Undefined when the shared parser rejects the entry (applyWrites
- * reports it) or when the kind needs the current memory to validate (`okf_organize`), which this path does not have.
+ * reports it).
  */
 export function lessonCandidateOfWrite(raw: unknown): LessonCandidate | undefined {
 	const [write] = parseReflectionWrites([raw], "");
 	if (!write) return undefined;
 	return {
 		...describeReflectionWrite(write),
-		evidenceIds: evidenceRefsOf(write),
+		evidenceIds: [],
 		quotes: quotesOf(write),
 	};
 }

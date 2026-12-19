@@ -5,8 +5,8 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { peerSessionFile, pendingPeerReviewFile } from "../agent-paths.ts";
 import { withSessionBundleAdmission, withSessionBundleMaintenance } from "../orchestration/session-bundle-lifecycle.ts";
+import { peerSessionFile, pendingPeerReviewFile } from "../storage/agent-paths.ts";
 import { isFileLockContentionError, withFileLock, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 

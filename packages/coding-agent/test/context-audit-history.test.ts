@@ -7,8 +7,8 @@ import { expect, it } from "vitest";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
 import { planPromptPolicy } from "../src/core/context/context-prompt-policy.ts";
-import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import { createSqlitePathAliasStore, openPathAliasStoreReadOnly } from "../src/core/context/sqlite-runtime-index.ts";
+import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { estimateStringTokens, estimateTokens } from "../src/kernel/compaction/compaction.ts";
 import {
 	charsWithinEstimatedTokens,

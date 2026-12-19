@@ -2,8 +2,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { decisionLedgerFile } from "../src/core/agent-paths.ts";
-import { openSqliteDatabase, withSqliteTransaction } from "../src/core/context/sqlite-database.ts";
 import { pruneDecisionLedger } from "../src/core/operator-projection/decision-ledger-retention.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import {
@@ -11,6 +9,8 @@ import {
 	writeSemanticDoubtDecisions,
 } from "../src/core/operator-projection/semantic-doubt-store.ts";
 import { SessionSemanticPlaneController } from "../src/core/session-semantic-plane-controller.ts";
+import { decisionLedgerFile } from "../src/core/storage/agent-paths.ts";
+import { openSqliteDatabase, withSqliteTransaction } from "../src/core/storage/sqlite-database.ts";
 import type { SemanticDoubtDecision } from "../src/core/system-one/semantic-doubts.ts";
 
 function decision(

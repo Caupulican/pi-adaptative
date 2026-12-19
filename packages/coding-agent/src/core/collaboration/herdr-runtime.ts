@@ -5,7 +5,7 @@ import { killTree } from "../../kernel/reliability/process-tree.ts";
 import { runBoundedCommand, spawnProcess, waitForChildProcess } from "../../utils/child-process.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { getToolPath } from "../../utils/tools-manager.ts";
-import { collaborationDir } from "../agent-paths.ts";
+import { collaborationDir } from "../storage/agent-paths.ts";
 import { reportTerminalFailure } from "../terminal-warnings.ts";
 import { writeFileAtomic } from "../util/atomic-file.ts";
 import { CollaborationBackendError } from "./backend.ts";

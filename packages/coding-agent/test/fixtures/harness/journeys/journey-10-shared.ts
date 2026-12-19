@@ -1,12 +1,12 @@
 import "../builtin-install.ts";
 import { join } from "node:path";
-import { hostTransitionsFile } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { LaneRecord } from "../../../../src/core/autonomy/lane-tracker.ts";
 import type { FleetMachine } from "../../../../src/core/remote/fleet-machines.ts";
 import { JobStore, outDir, type PlacerJobRecord } from "../../../../src/core/remote/job-store.ts";
 import type { RemoteJobs } from "../../../../src/core/remote/remote-jobs.ts";
 import { DirectoryWatch } from "../../../../src/core/remote/store-watch.ts";
+import { hostTransitionsFile } from "../../../../src/core/storage/agent-paths.ts";
 import { withHostFileWrite } from "../../../../src/utils/host-write-transition.ts";
 import type { ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

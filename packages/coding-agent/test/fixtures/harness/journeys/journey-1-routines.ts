@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { expect } from "vitest";
-import { botTeamStoreFile, configFile, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
+import { BOT_DAEMON_COMMAND } from "../../../../src/core/bots/bot-daemon-command.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { GH_CREDENTIAL_NAMES, parseDaemonGhCredentials } from "../../../../src/core/daemon-environment.ts";
-import { BOT_DAEMON_COMMAND } from "../../../../src/core/delegation/bot-daemon-command.ts";
 import { PersistentBotTeamStore } from "../../../../src/core/delegation/persistent-bot-team-store.ts";
 import {
 	appendWorkerClaimSnapshot,
@@ -43,6 +42,7 @@ import { ROUTINE_INTAKE_SUBMISSION_TOOL_NAME } from "../../../../src/core/routin
 import { intakeTimingSchema } from "../../../../src/core/routines/routine-intake-timing.ts";
 import { ROUTINE_RESULT_WAKES_HOLD } from "../../../../src/core/routines/routine-parent-input.ts";
 import type { RoutineToolSummary } from "../../../../src/core/routines/routine-tool.ts";
+import { botTeamStoreFile, configFile, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { type AwayCiCredentials, createCiAwayEventSources } from "../../../../src/host/ci/ci-away-event-sources.ts";
 import { createCiHostRuntime } from "../../../../src/host/ci/ci-host-event-source.ts";
 import type { CiProvider, CiRepository } from "../../../../src/host/ci/ci-provider.ts";

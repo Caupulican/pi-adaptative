@@ -71,6 +71,13 @@ import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import { writeJsonLinesSync } from "./session-jsonl-writer.ts";
 import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "./session-snapshot.ts";
 import type { SpawnedUsageOptions } from "./spawned-usage.ts";
+import { stateFile } from "./storage/agent-paths.ts";
+import {
+	openSqliteStore,
+	SESSION_USAGE_LEDGER_SCHEMA_VERSION,
+	SessionUsageLedger,
+	type SqliteStoreHandle,
+} from "./storage/sqlite-store.ts";
 import type { ToolArgumentValidationStats } from "./tool-recovery-stats.ts";
 import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
 
@@ -188,14 +195,19 @@ export class SessionAnalytics {
 
 	private readonly deps: SessionAnalyticsDeps;
 	private readonly accountingHistory: SessionAccountingHistory;
+	private usageLedgerHandle: SqliteStoreHandle | undefined;
+	private usageLedger: SessionUsageLedger | undefined;
+	private usageLedgerInitFailed = false;
 	/** The metered part of each background share `getSpawnedMeteredUsd` read, fixed at its first reading, per session. */
 	private _fixedBackgroundMetered: { readonly sessionId: string; readonly byShare: Map<string, number> } | undefined;
 
 	constructor(deps: SessionAnalyticsDeps) {
 		this.deps = deps;
+		const usageLedger = this.ensureUsageLedger();
 		this.accountingHistory = new SessionAccountingHistory({
 			getSession: () => deps.getSessionManager(),
 			isDisposed: () => deps.isDisposed?.() ?? false,
+			...(usageLedger ? { usageLedger } : {}),
 			onUpdated: () => {
 				this._currentSessionCostCache = undefined;
 				this._costSummaryCache = undefined;
@@ -211,6 +223,26 @@ export class SessionAnalytics {
 		});
 	}
 
+	private ensureUsageLedger(): SessionUsageLedger | undefined {
+		if (this.usageLedger) return this.usageLedger;
+		if (this.usageLedgerInitFailed || this.deps.isDisposed?.()) return undefined;
+		try {
+			const agentDir = this.deps.getAgentDir();
+			if (!agentDir) return undefined;
+			const handle = openSqliteStore({
+				databasePath: stateFile(agentDir, "session-usage-ledger.sqlite"),
+				schemaVersion: SESSION_USAGE_LEDGER_SCHEMA_VERSION,
+			});
+			this.usageLedgerHandle = handle;
+			this.usageLedger = new SessionUsageLedger(handle.database);
+			return this.usageLedger;
+		} catch {
+			// Read-only or unavailable state directory: fall back to JSONL scans seamlessly.
+			this.usageLedgerInitFailed = true;
+			return undefined;
+		}
+	}
+
 	private getAccountingEntries(): readonly SessionEntry[] {
 		this.getAccountingSession();
 		return this.accountingHistory.entries();
@@ -218,7 +250,11 @@ export class SessionAnalytics {
 
 	/** Resolves once the accounting history's load in flight, if any, has finished and released the session file. */
 	dispose(): Promise<void> {
-		return this.accountingHistory.close();
+		return this.accountingHistory.close().finally(() => {
+			this.usageLedgerHandle?.close();
+			this.usageLedgerHandle = undefined;
+			this.usageLedger = undefined;
+		});
 	}
 
 	getSessionStats(): SessionStats {
@@ -711,6 +747,8 @@ export class SessionAnalytics {
 				sessionManager.usesDefaultSessionDir(),
 				window,
 				liveSession,
+				undefined,
+				this.ensureUsageLedger(),
 			)
 				.then((refreshed) => {
 					if (!refreshIsCurrent()) return;
@@ -761,6 +799,7 @@ export class SessionAnalytics {
 			window,
 			{ filePath: sessionFile, entries },
 			pending,
+			this.ensureUsageLedger(),
 		);
 	}
 

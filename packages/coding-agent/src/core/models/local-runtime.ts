@@ -23,9 +23,9 @@ import {
 	spawnProcess,
 	waitForChildProcessWithTermination,
 } from "../../utils/child-process.ts";
-import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../agent-paths.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
+import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../storage/agent-paths.ts";
 import {
 	deriveHostLocalInferenceProfile,
 	type LocalInferenceProfile,

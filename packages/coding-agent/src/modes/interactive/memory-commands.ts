@@ -1,9 +1,5 @@
 /**
- * `/memory` — the operator's authority over the managed memory files.
- *
- * The file store refuses to mutate a file that no longer matches its managed revision (drift). The
- * model cannot resolve that and must not; the operator can: adopt the on-disk content, or restore
- * the managed content. `drift` shows where each file stands.
+ * `/memory` — operator commands for ICM knowledge, history and memory system selection.
  */
 import {
 	formatKnowledgeCollectionLine,
@@ -18,7 +14,6 @@ import {
 	formatContinuousChatAccountingDetail,
 } from "../../core/memory/continuous-chat-accounting-health.ts";
 import type { KnowledgeCollectionStatus } from "../../core/memory/knowledge-collector.ts";
-import type { ManagedMemoryDriftEntry, ManagedMemoryTarget } from "../../core/memory/providers/file-store.ts";
 
 import type { MemorySystem } from "../../core/settings/settings-schema.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
@@ -26,9 +21,6 @@ import { plainLabel } from "../../presentation/plain-text.ts";
 export interface MemoryCommandHost {
 	getTranscriptHistoryStatus(): TranscriptHistoryStatus;
 	getKnowledgeCollectionStatus(): KnowledgeCollectionStatus;
-	memoryDriftReport(): Promise<ManagedMemoryDriftEntry[]>;
-	memoryAcceptDrift(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }>;
-	memoryRestoreManaged(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }>;
 	forgetHistorySession(sessionId: string): Promise<{ ok: boolean; message: string }>;
 	repairHistoryForgetState(): Promise<{ ok: boolean; message: string }>;
 	getContinuousChatAccountingDiagnostic?(): ContinuousChatAccountingHoldDiagnostic | undefined;
@@ -41,23 +33,7 @@ export interface MemoryCommandHost {
 }
 
 export const MEMORY_COMMAND_USAGE =
-	"/memory drift · /memory knowledge · /memory history · /memory history forget <session> <session> · /memory history repair-forget I-accept-lost-forgets · /memory history repair-accounting I-accept-unmeasured-summary-cost · /memory accept <memory|project|user> · /memory restore <memory|project|user> · /memory system [okf|icm]";
-
-const TARGETS = new Set<ManagedMemoryTarget>(["memory", "project", "user"]);
-
-function describe(entry: ManagedMemoryDriftEntry): string {
-	const words = interfaceText().knowledgeCommands.memory;
-	const state =
-		entry.stateStatus !== "valid"
-			? words.managedState(entry.stateStatus)
-			: entry.drift
-				? entry.emptyOnDisk
-					? words.empty
-					: words.driftedOne
-				: words.inSyncOne;
-	const managed = entry.managedChars !== undefined ? words.managedChars(entry.managedChars) : words.managedMissing;
-	return words.entryLine(entry.target, entry.label, state, entry.currentChars, managed, entry.path);
-}
+	"/memory knowledge · /memory history · /memory history forget <session> <session> · /memory history repair-forget I-accept-lost-forgets · /memory history repair-accounting I-accept-unmeasured-summary-cost · /memory system [okf|icm]";
 
 /**
  * Past-session history recall as the operator sees it: the safe diagnostic lines plus the real failure
@@ -121,24 +97,7 @@ function describeHistory(
 
 export async function handleMemoryCommand(host: MemoryCommandHost, text: string): Promise<void> {
 	const args = text.replace(/^\/memory\b/, "").trim();
-	const [action = "drift", target, ...rest] = args.split(/\s+/).filter(Boolean);
-	if (action === "drift" || action === "") {
-		const entries = await host.memoryDriftReport();
-		if (entries.length === 0) {
-			host.showStatus(interfaceText().knowledgeCommands.memory.unavailable);
-			return;
-		}
-		const drifted = entries.filter((entry) => entry.drift).length;
-		host.showText(
-			[
-				drifted
-					? interfaceText().knowledgeCommands.memory.drifted(drifted)
-					: interfaceText().knowledgeCommands.memory.inSync,
-				...entries.map(describe),
-			].join("\n"),
-		);
-		return;
-	}
+	const [action = "knowledge", target, ...rest] = args.split(/\s+/).filter(Boolean);
 	if (action === "knowledge") {
 		if (target !== undefined) {
 			host.showError(MEMORY_COMMAND_USAGE);
@@ -186,19 +145,6 @@ export async function handleMemoryCommand(host: MemoryCommandHost, text: string)
 			return;
 		}
 		const result = await host.forgetHistorySession(sessionId);
-		if (result.ok) host.showStatus(result.message);
-		else host.showError(result.message);
-		return;
-	}
-	if (action === "accept" || action === "restore") {
-		if (!target || !TARGETS.has(target as ManagedMemoryTarget)) {
-			host.showError(MEMORY_COMMAND_USAGE);
-			return;
-		}
-		const result =
-			action === "accept"
-				? await host.memoryAcceptDrift(target as ManagedMemoryTarget)
-				: await host.memoryRestoreManaged(target as ManagedMemoryTarget);
 		if (result.ok) host.showStatus(result.message);
 		else host.showError(result.message);
 		return;

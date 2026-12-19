@@ -8,7 +8,7 @@ import "../builtin-install.ts";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { expect } from "vitest";
-import { ownerOrchestrationHome, typeSafeEvidenceDir } from "../../../../src/core/agent-paths.ts";
+import { ownerOrchestrationHome, typeSafeEvidenceDir } from "../../../../src/core/storage/agent-paths.ts";
 import { getManagedToolBinaryPath } from "../../../../src/utils/tools-manager.ts";
 import { calls, createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";

@@ -20,9 +20,9 @@ import {
 	ownProcessOwner,
 	type ProcessOwner,
 } from "../../kernel/reliability/owner-identity.ts";
-import { botRootHostsDir } from "../agent-paths.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { botRootHostsDir } from "../storage/agent-paths.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { errorText } from "./bot-error-text.ts";

@@ -2,7 +2,6 @@ import { unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AssistantMessage, TextContent, Usage, UserMessage } from "@caupulican/pi-ai";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
-import { type OrchestrationHome, workerContextForkFile, workerContextForksDir } from "../agent-paths.ts";
 import {
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
@@ -22,6 +21,8 @@ import {
 	WORKER_CONTEXT_FORK_REFERENCE_SCHEMA_VERSION as SCHEMA_VERSION,
 	type WorkerContextForkReference,
 } from "../orchestration/worker-context-fork-reference.ts";
+import { DEFAULT_WORKER_FLEET_LIMITS } from "../orchestration/worker-fleet-limits.ts";
+import { type OrchestrationHome, workerContextForkFile, workerContextForksDir } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";
@@ -31,7 +32,6 @@ import {
 	type SanitizedContextForkMessage,
 	type SanitizedContextForkMode,
 } from "./sanitized-context-fork.ts";
-import { DEFAULT_WORKER_FLEET_LIMITS } from "./worker-fleet-limits.ts";
 
 const MAX_PATH_CHARS = 4096;
 const MAX_FILE_BYTES = MAX_WORKER_BIRTH_SNAPSHOT_BYTES + 16 * 1024;

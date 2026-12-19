@@ -19,7 +19,6 @@ import {
 	scheduleTransformCacheRetention,
 } from "../src/core/agent-disk-retention.ts";
 import { createWorkerRunEnvironment } from "../src/core/autonomy/worker-run-environment.ts";
-import { constructSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import { CONTINUOUS_CHAT_SCHEMA_VERSION } from "../src/core/memory/continuous-chat-contracts.ts";
 import { pruneOrphanedChatImagesLocked } from "../src/core/memory/continuous-chat-image-retention.ts";
 import {
@@ -32,6 +31,7 @@ import {
 	SESSION_BUNDLE_MAX_REMOVALS_PER_RUN,
 	SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS,
 } from "../src/core/session-bundle-retention.ts";
+import { constructSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import {
 	MAX_TOOL_PERFORMANCE_HOSTS,
 	pruneToolPerformanceHosts,

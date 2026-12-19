@@ -2,10 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
-import { storedOutcomeFromValue } from "../src/core/delegation/worker-outcome-codec.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
+import { storedOutcomeFromValue } from "../src/core/orchestration/worker-outcome-codec.ts";
 import { decideCodeJoin, settleVote } from "../src/core/plan/joins.ts";
 import { PlanExecutor, type PlanExecutorDeps } from "../src/core/plan/plan-executor.ts";
 import {
@@ -15,6 +14,7 @@ import {
 	planTopologicalOrder,
 } from "../src/core/plan/plan-graph.ts";
 import { MergeLandings } from "../src/core/plan/plan-merge.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 const at = "2026-11-20T00:00:00.000Z";
 const eventTurn = () => new Promise<void>((resolve) => setImmediate(resolve));

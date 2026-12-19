@@ -2,6 +2,7 @@ import * as os from "node:os";
 import { relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getCapabilities, getImageDimensions, hyperlink, imageFallback, Text } from "@caupulican/pi-tui";
+import type { LsToolDetails } from "../../kernel/tool-contracts/ls.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { sanitizeBinaryOutput } from "../../kernel/utils/shell-output.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../../kernel/utils/truncate.ts";
@@ -11,10 +12,8 @@ import { stripAnsi } from "../../utils/ansi.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { ToolRenderResultOptions } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
-
 import type { FindToolDetails } from "./schemas/find.ts";
 import type { GrepToolDetails } from "./schemas/grep.ts";
-import type { LsToolDetails } from "./schemas/ls.ts";
 
 function looksLikeWindowsAbsolutePath(path: string): boolean {
 	return /^[a-zA-Z]:[\\/]/.test(path);

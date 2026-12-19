@@ -8,9 +8,7 @@ import type { SessionEntriesPersistedEvent } from "../kernel/session/session-man
 import { HOST_REQUEST_ONLY_DETAILS } from "../kernel/transient-records.ts";
 import { causeHeadline } from "../kernel/utils/error-text.ts";
 import { sha256Json } from "../kernel/utils/sha256.ts";
-import { configFile, okfMemoryDir, projectMemoryDir, stateFile } from "./agent-paths.ts";
 import { collectCurrentWorkMemory } from "./context/current-work-memory.ts";
-import { createFileStoreMemoryProvider } from "./context/file-store-memory-provider.ts";
 import { providerTransient } from "./context/host-transient.ts";
 import { createLocalGraphMemoryProvider } from "./context/local-graph-memory-provider.ts";
 import { shouldQueryLongTermMemory } from "./context/long-term-memory-trigger.ts";
@@ -50,7 +48,6 @@ import {
 	type MemoryTierCandidate,
 	wrapMemoryBlock,
 } from "./context/memory-tier-composer.ts";
-import { createOkfMemoryProvider, loadOkfMemoryBundle } from "./context/okf-memory-provider.ts";
 import type { PromptHeadroom } from "./context/prompt-headroom.ts";
 import {
 	createTranscriptMemoryProvider,
@@ -127,7 +124,6 @@ import {
 	LANE_RECORD_SEPARATOR,
 	LANE_SOURCE_OVER_ROOM_TEXT,
 	LANE_STANDING_BUDGET_SHARE,
-	LANE_STANDING_NOTE,
 	LANE_SUMMARY_SOURCE_LABEL,
 	type LaneMemoryCandidate,
 	laneCandidate,
@@ -160,19 +156,7 @@ import {
 	reportingKnowledgeDigest,
 } from "./memory/owner-reporting-admission.ts";
 import { MEMORY_EVIDENCE_CUSTOM_TYPE, ProviderContextVisibility } from "./memory/provider-context-visibility.ts";
-import {
-	FILE_STORE_MEMORY_SYSTEM_NOTE,
-	FileStoreProvider,
-	type FileStoreReadSnapshot,
-	type ManagedMemoryDriftEntry,
-	type ManagedMemoryTarget,
-	type StructuredReflectionApplyResult,
-	type StructuredReflectionRollback,
-	type StructuredReflectionWrite,
-} from "./memory/providers/file-store.ts";
 import { IcmProvider } from "./memory/providers/icm.ts";
-import { TranscriptRecallProvider } from "./memory/providers/transcript-recall.ts";
-import { TRANSCRIPT_RECALL_MAX_ERROR_CHARS } from "./memory/providers/transcript-recall-worker-protocol.ts";
 import {
 	ReportingRequirementExposure,
 	safelyProjectReportingRequirements,
@@ -184,10 +168,10 @@ import {
 	parseTranscriptNodeHandle,
 	parseTranscriptSourceHandle,
 	TRANSCRIPT_FOREGROUND_READ_MS,
+	TRANSCRIPT_RECALL_MAX_ERROR_CHARS,
 	TRANSCRIPT_RECALL_RESULT_MARKER,
 	type TranscriptSourceReader,
 } from "./memory/transcript-memory-contracts.ts";
-
 import {
 	expandTranscriptNode,
 	openTranscriptSource,
@@ -196,7 +180,6 @@ import {
 	type TranscriptNodeExpander,
 	type TranscriptSummaryLookup,
 } from "./memory/transcript-source-tools.ts";
-import { userPersonaRecords } from "./memory/user-persona-context.ts";
 import type {
 	UserPreferenceAdmissionRequest,
 	UserPreferenceAdmissionResult,
@@ -211,7 +194,6 @@ import type {
 import type { OrdinaryReportingRequirements } from "./ordinary-work-policy.ts";
 import type { ProviderRequestRuntimeController } from "./provider-request-runtime-controller.ts";
 import { hasMaskableSecretText } from "./security/secret-text.ts";
-import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { getDirectoryResourceProfileInfo, isValidMemorySystem } from "./settings/settings-rules.ts";
 import type {
 	MemorySystem,
@@ -220,6 +202,7 @@ import type {
 	SettingsError,
 	SettingsScope,
 } from "./settings/settings-schema.ts";
+import { stateFile } from "./storage/agent-paths.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
 import { boundedTextPreview } from "./text-preview.ts";
 import { runAsyncReleaseSteps } from "./util/resource-release.ts";
@@ -325,7 +308,6 @@ function externalMemoryPolicy(allowed: boolean) {
 }
 
 const MAX_PRE_COMPRESS_MEMORY_CHARS = 4_000;
-const MAX_REFLECTION_OKF_CHARS = 12_000;
 /**
  * History reads, zooms and summary lookups under disabled memory retrieval: a typed policy refusal, never an
  * empty success, and the history backend is never touched (no demand start, no read, no egress).
@@ -454,7 +436,6 @@ export interface MemoryControllerDeps {
 export interface MemoryControllerReloadSnapshot {
 	pendingMemoryProviders: MemoryProvider[];
 	pendingContextMemoryProviders: ContextMemoryProvider[];
-	memoryOkfProvider: ContextMemoryProvider | undefined;
 }
 
 /** One immutable, source-versioned delegated-memory view shared by concurrent equivalent reads. */
@@ -471,10 +452,8 @@ export interface LaneMemoryReadSnapshot {
 
 interface LaneMemorySourceRead {
 	readonly lifecycleRecall: string;
-	readonly okfReport: MemoryRetrievalReport | undefined;
 	readonly historyReport: MemoryRetrievalReport;
 	readonly summaries: { candidates: LaneMemoryCandidate[]; status: string };
-	readonly standing: FileStoreReadSnapshot | undefined;
 }
 
 /** A memory mutation or lifecycle transition invalidated a delegated read before it could be used. */
@@ -487,15 +466,12 @@ export class LaneMemorySnapshotStaleError extends Error {
 	}
 }
 
-/** The operator's `/memory` and `/knowledge` authority: managed files, history forgetting and owner knowledge. */
+/** The operator's `/memory` and `/knowledge` authority: history forgetting and owner knowledge. */
 export type MemoryOperatorPort = Pick<
 	MemoryController,
 	| "getKnowledgeCollectionStatus"
 	| "knowledgeCollectionSettled"
 	| "getKnowledgeOwnerControls"
-	| "memoryDriftReport"
-	| "memoryAcceptDrift"
-	| "memoryRestoreManaged"
 	| "repairHistoryForgetState"
 	| "forgetHistorySession"
 	| "getContinuousChatAccountingDiagnostic"
@@ -505,7 +481,6 @@ export type MemoryOperatorPort = Pick<
 export class MemoryController {
 	private readonly _icmProviderContextVisibility = new ProviderContextVisibility(true);
 	private readonly _inlineProviderContextVisibility = new ProviderContextVisibility(false);
-	private _memoryOkfProvider: ContextMemoryProvider | undefined = undefined;
 	private _localGraphProvider: ContextMemoryProvider | undefined = undefined;
 	private _localGraphResolved = false;
 	private _latestMemoryRetrievalReport: MemoryRetrievalReport | undefined = undefined;
@@ -523,11 +498,6 @@ export class MemoryController {
 	private _latestTranscriptAdmittedCount = 0;
 	/** Plug-and-play memory subsystem. Recreated on each (re)initialize so reload is safe. */
 	private _memoryManager: MemoryManager = new MemoryManager();
-	/** Active generation's single durable file/OKF writer, also used by parent-owned reflection. */
-	private _fileStoreWriter: FileStoreProvider | undefined;
-	/** Active generation's transcript recall provider: the one backend for history search and source reads. */
-	private _transcriptRecall: TranscriptRecallProvider | undefined;
-	private _unsubscribeEntriesPersisted: (() => void) | undefined;
 	/** ICM's project chat for the active generation; undefined unless ICM is active in a root session. */
 	private _continuousChat: ContinuousChatHost | undefined;
 	/** The ICM projection installed on the provider wire; written only by `_setContinuousChatWire`. */
@@ -551,8 +521,6 @@ export class MemoryController {
 	private _pendingContextMemoryProviders: ContextMemoryProvider[] = [];
 	/** Serializes provider write hooks without delaying the foreground turn. */
 	private _lifecycleTail: Promise<void> = Promise.resolve();
-	/** The on-disk revision last reported per managed target and notice kind (bounded: one entry per key). */
-	private readonly _reportedManagedNotices = new Map<string, string>();
 	private _shutdownPromise: Promise<void> | undefined;
 	private _activeMemorySystem: MemorySystem | undefined;
 	private _memoryGeneration = 0;
@@ -812,11 +780,6 @@ export class MemoryController {
 		return this._memoryManager;
 	}
 
-	/** The bundled file-store writer, for operator recovery commands; undefined in child sessions or before init. */
-	getFileStoreWriter(): FileStoreProvider | undefined {
-		return !this._legacyMemoryEnabled() || !this.deps.standing.ownsMemoryWrites ? undefined : this._fileStoreWriter;
-	}
-
 	/** Queue one completed turn for provider-owned durable synchronization. Raw tool output is excluded by the caller. */
 	scheduleTurnSync(userText: string, assistantText: string): void {
 		if (!this._legacyMemoryEnabled() || (!userText.trim() && !assistantText.trim())) return;
@@ -846,8 +809,6 @@ export class MemoryController {
 		readsStopped: Promise<void>,
 		mode: "shutdown" | "reload" | "keep-chat",
 	): () => Promise<void> {
-		this._fileStoreWriter = undefined;
-		const recallStopped = this._transcriptRecall?.shutdown();
 		const continuousChatStopped = mode === "keep-chat" ? undefined : this._releaseContinuousChat(readsStopped);
 		const knowledgeStopped = this._stopKnowledgeCollector();
 		if (mode === "shutdown") {
@@ -855,11 +816,9 @@ export class MemoryController {
 			this._unsubscribeSettingsChanges = undefined;
 			this._unsubscribeSettingsRecovery?.();
 			this._unsubscribeSettingsRecovery = undefined;
-			this._releaseTranscriptRecall();
 		}
 		const draining = Promise.allSettled([
 			readsStopped,
-			recallStopped,
 			continuousChatStopped,
 			knowledgeStopped,
 			mode === "shutdown" ? this._lifecycleTail : undefined,
@@ -896,31 +855,6 @@ export class MemoryController {
 		return this._shutdownPromise;
 	}
 
-	/** The same project and document root scope retrieval and reflection. */
-	private _okfSource() {
-		const agentDir = this.deps.getAgentDir();
-		const project = getDirectoryResourceProfileInfo(this.deps.getCwd(), agentDir);
-		return { rootDir: okfMemoryDir(agentDir), projectId: project.hash, projectRoot: project.root };
-	}
-
-	/** Only resolve the local document root on the first enabled retrieval of this generation. */
-	private _getMemoryOkfProvider(): ContextMemoryProvider {
-		this._memoryOkfProvider ??= createOkfMemoryProvider(this._okfSource());
-		return this._memoryOkfProvider;
-	}
-
-	private _getFileStoreMemoryProvider(budget: MemoryPromptBudget): ContextMemoryProvider {
-		const projectId = this._projectId();
-		const frozenLines = this._fileStoreWriter?.getFrozenPromptLines();
-		return createFileStoreMemoryProvider({
-			memoryFilePath: configFile(this.deps.getAgentDir(), "MEMORY.md"),
-			userFilePath: configFile(this.deps.getAgentDir(), "USER.md"),
-			projectMemoryFilePath: join(projectMemoryDir(this.deps.getAgentDir(), projectId), "MEMORY.md"),
-			frozenPromptLines: frozenLines,
-			compact: budget.compact,
-		});
-	}
-
 	private _getLocalGraphProvider(): ContextMemoryProvider | undefined {
 		if (!this._localGraphResolved) {
 			this._localGraphProvider = createLocalGraphMemoryProvider({
@@ -954,18 +888,6 @@ export class MemoryController {
 		});
 	}
 
-	private _shouldQueryFileStoreFallback(budget: MemoryPromptBudget): boolean {
-		if (!budget.enabled) return false;
-		// Compact windows: only query if the frozen static block is empty (omitted).
-		if (budget.compact) {
-			const frozenLines = this._fileStoreWriter?.getFrozenPromptLines();
-			return frozenLines === undefined || frozenLines.size === 0;
-		}
-		// Normal windows: the static block is installed but may omit lines beyond the
-		// budget. Query the file-store for omitted general/project facts only.
-		return true;
-	}
-
 	/** Bounded local retrieval and one-time confirmed-preference subtype admission; failures leave the owner request usable. */
 	async runMemoryRetrieval(messages: AgentMessage[]): Promise<MemoryRetrievalReport> {
 		const context = this._captureKnowledgeReadContext();
@@ -975,10 +897,7 @@ export class MemoryController {
 			classify: this.deps.standing.readsOwnerMemory ? this.deps.getReportingRequirementClassifier?.() : undefined,
 			store: this.deps.getOwnerPreferenceAttestations?.(),
 			knowledge: this._knowledgeStore,
-			user: () =>
-				this.getFileStoreWriter()?.userPreferenceExposure(
-					this._userPreferenceBudget(context.settings.maxResults, this.deps.getPromptHeadroom?.(messages)),
-				),
+			user: () => undefined,
 			budget: () => this._memoryBudget(context.settings.maxResults, this.deps.getPromptHeadroom?.(messages)),
 			withheld: () => this.deps.isThirdPartyRun?.() === true,
 			migrate: this.deps.migrateOwnerPreferenceProofs,
@@ -1026,16 +945,12 @@ export class MemoryController {
 				budget,
 			});
 			queriedLongTerm = carried ? carried.queriedLongTerm : longTermDecision.shouldQuery && userTurn;
-			// Past-session history keeps its own recall gate (substantial turn, adaptive to how useful
-			// recall has been) alongside the long-term trigger: either one asks the history provider.
 			queriedTranscript = carried
 				? carried.queriedTranscript
 				: userTurn && this._historyAvailable(generation) && (queriedLongTerm || this.shouldAttemptRecall(query));
-			const queryFileStore = this._shouldQueryFileStoreFallback(budget);
-			const providers = queryFileStore ? [this._getFileStoreMemoryProvider(budget)] : [];
+			const providers: ContextMemoryProvider[] = [];
 			if (queriedLongTerm) {
 				providers.push(
-					this._getMemoryOkfProvider(),
 					...this._pendingContextMemoryProviders.filter((provider) => provider.capabilities.localOnly),
 				);
 				if (longTermDecision.shouldQueryExternal !== false) {
@@ -1058,7 +973,7 @@ export class MemoryController {
 					defaultExternalPolicy: externalMemoryPolicy(settings.allowExternalEgress),
 				},
 			);
-			return finish(report, userTurn || carried ? turnKey : "", queryFileStore && report.contextItems.length > 0);
+			return finish(report, userTurn || carried ? turnKey : "", false);
 		} catch {
 			return finish(emptyMemoryRetrievalReport(0));
 		}
@@ -1286,17 +1201,10 @@ export class MemoryController {
 			generation === this._memoryGeneration &&
 			isDeepStrictEqual(settings, this.deps.getSettingsManager().getMemoryRetrievalSettings()) &&
 			(this.deps.isThirdPartyRun?.() === true) === withheld;
-		const userReporting = (headroom?: PromptHeadroom) =>
-			safelyProjectReportingRequirements(exposed, () => {
-				const view = this.getFileStoreWriter()?.userPreferenceExposure(
-					this._userPreferenceBudget(settings.maxResults, headroom),
-				);
-				return userReportingRequirements(
-					view,
-					this.deps.getOwnerPreferenceAttestations?.(),
-					view?.projectKey ?? this._projectId(),
-				);
-			});
+		const userReporting = () =>
+			safelyProjectReportingRequirements(exposed, () =>
+				userReportingRequirements(undefined, this.deps.getOwnerPreferenceAttestations?.(), this._projectId()),
+			);
 		if (!this._legacyMemoryEnabled()) {
 			const reporting = userReporting();
 			const isCurrent = () => policyCurrent() && !usesKnowledge() && !this._legacyMemoryEnabled();
@@ -1313,10 +1221,10 @@ export class MemoryController {
 		const hasInclusionReport = this._latestMemoryPromptInclusionReport !== undefined;
 		const compose = () => ({
 			evidence: this._composeMemoryEvidence(report, headroom, queryPass, hasInclusionReport, NO_FRONTIER_RESERVE),
-			persona: this._userPersonaRecords(headroom),
+			persona: [] as AgentMessage[],
 		});
 		const composed = compose();
-		const reporting = userReporting(headroom);
+		const reporting = userReporting();
 		const requestCurrent = () =>
 			policyCurrent() &&
 			(!source || source.generation === generation) &&
@@ -1643,31 +1551,6 @@ export class MemoryController {
 		collector.start();
 	}
 
-	/** Managed memory files against their managed revisions (operator recovery view). */
-	async memoryDriftReport(): Promise<ManagedMemoryDriftEntry[]> {
-		return (await this.getFileStoreWriter()?.driftReport()) ?? [];
-	}
-
-	/** Operator authority: adopt the on-disk memory file as the managed revision. */
-	async memoryAcceptDrift(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }> {
-		const writer = this.getFileStoreWriter();
-		if (!writer) return { ok: false, message: "Managed memory is not available in this session." };
-		return writer.acceptDrift(target);
-	}
-
-	/** Operator authority: restore the last managed content of a memory file. */
-	async memoryRestoreManaged(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }> {
-		const writer = this.getFileStoreWriter();
-		if (!writer) return { ok: false, message: "Managed memory is not available in this session." };
-		return writer.restoreManaged(target);
-	}
-
-	/**
-	 * The live branch as a frontier fence: per source entry, whether the live context still shows it after the
-	 * latest compaction on the ACTIVE ancestry (a kept tail, `original-user` retention and carried records all
-	 * stay visible), or the reason there is no compaction. The frontier describes only history compacted away
-	 * on this branch.
-	 */
 	/** Summary hierarchy retired; expansion always returns undefined. */
 	private _currentHistoryExpander(_generation: number): TranscriptNodeExpander | undefined {
 		return undefined;
@@ -1683,29 +1566,10 @@ export class MemoryController {
 		return this._reportingExposure.current();
 	}
 
-	private _userPreferenceBudget(
-		maxResults: number,
-		headroom: PromptHeadroom | undefined,
-	): MemoryPromptBudget | undefined {
-		const budget = this._memoryBudget(maxResults, headroom);
-		return budget.enabled || budget.reason !== "missing_context_window" ? budget : undefined;
-	}
-
-	private _userPersonaRecords(headroom: PromptHeadroom | undefined): AgentMessage[] {
-		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-		return userPersonaRecords({
-			writer: this.getFileStoreWriter(),
-			withheld: this.deps.isThirdPartyRun?.() === true,
-			enabled: memoryInPrompt(settings),
-			budget: this._userPreferenceBudget(settings.maxResults, headroom),
-		});
-	}
-
 	/**
-	 * Combines the already-stored, no-arg latest reports (never re-queries the provider or
-	 * touches the OKF directory) into the safe, allow-list-projected shape context_audit
-	 * exposes. See context/memory-diagnostics.ts for why this projection is allow-list
-	 * based rather than a spread-then-delete of the raw report.
+	 * Combines the already-stored, no-arg latest reports (never re-queries the provider) into the
+	 * safe, allow-list-projected shape context_audit exposes. See context/memory-diagnostics.ts for
+	 * why this projection is allow-list based rather than a spread-then-delete of the raw report.
 	 */
 	getMemoryAuditDiagnostics(): {
 		retrieval: MemoryRetrievalDiagnostics;
@@ -1729,31 +1593,16 @@ export class MemoryController {
 	 */
 	getTranscriptHistoryStatus(): TranscriptHistoryStatus {
 		const enabled = this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled;
-		const recall = this._historyAvailable(this._memoryGeneration) ? this._transcriptRecall : undefined;
-		const health = recall?.health();
-		const availability: TranscriptHistoryStatus["availability"] = !enabled
-			? "disabled"
-			: health === undefined || health.state === "failed"
-				? "unavailable"
-				: health.state === "idle"
-					? "on_demand"
-					: health.state === "loading"
-						? "loading"
-						: "active";
-		const coverage = availability === "active" ? recall?.coverage() : undefined;
-		// No backend serves this generation: say why, so "unavailable" is never a bare word.
-		const unavailableReason =
-			health?.state === "failed"
-				? health.reason
-				: !enabled || health !== undefined
-					? undefined
-					: !this.deps.standing.ownsHistory
-						? "this session does not hold the owner's history: it keeps no history index of its own"
-						: this._initializationFailed
-							? "the memory system failed to initialize"
-							: this._shutdownPromise !== undefined
-								? "memory has shut down for this session"
-								: "the memory system is starting or switching";
+		const availability: TranscriptHistoryStatus["availability"] = !enabled ? "disabled" : "unavailable";
+		const unavailableReason = !enabled
+			? undefined
+			: !this.deps.standing.ownsHistory
+				? "this session does not hold the owner's history: it keeps no history index of its own"
+				: this._initializationFailed
+					? "the memory system failed to initialize"
+					: this._shutdownPromise !== undefined
+						? "memory has shut down for this session"
+						: "transcript recall has been retired";
 		const report = this._latestMemoryRetrievalReport;
 		const providerReport = report?.providerReports.find(
 			(entry) => entry.providerId === TRANSCRIPT_MEMORY_PROVIDER_ID,
@@ -1761,15 +1610,6 @@ export class MemoryController {
 		return {
 			availability,
 			...(unavailableReason !== undefined ? { unavailableReason } : {}),
-			...(coverage ? { coverage } : {}),
-			...(health && (health.stoppedAt !== undefined || health.readTimeouts !== undefined)
-				? {
-						transport: {
-							...(health.stoppedAt !== undefined ? { stoppedAt: health.stoppedAt } : {}),
-							...(health.readTimeouts !== undefined ? { readTimeouts: health.readTimeouts } : {}),
-						},
-					}
-				: {}),
 			...(report && providerReport
 				? {
 						latestRetrieval: {
@@ -1819,42 +1659,12 @@ export class MemoryController {
 		return this._legacyMemoryEnabled() && generation === this._memoryGeneration ? result : "";
 	}
 
-	/** Fresh bounded OKF snapshot for reflection's confront-before-write pass. */
-	getFreshOkfMemoryForReflection(): string {
-		if (!this._legacyMemoryEnabled()) return "";
-		try {
-			const entries = loadOkfMemoryBundle({ ...this._okfSource(), maxDocuments: 64 }).entries;
-			const candidates = entries.flatMap(({ path, parsed }, index): MemoryTierCandidate[] => {
-				const item = parsed.item;
-				if (item === undefined) return [];
-				const heading = `[OKF ${path}] ${item.title ?? "Untitled"}: ${item.summary}`;
-				return [
-					{
-						id: String(index).padStart(4, "0"),
-						tier: "long_term",
-						sourceLabel: "memory:okf",
-						summary: `${heading}\n${item.content ?? ""}`,
-						pointerSummary: `${heading} (full document omitted: over the snapshot bound)`,
-					},
-				];
-			});
-			const snapshot = composeCharBoundedMemoryRecords(candidates, MAX_REFLECTION_OKF_CHARS).text;
-			return snapshot.length > 0 ? wrapUntrustedText(snapshot, "memory:reflection-okf") : "";
-		} catch {
-			return "";
-		}
-	}
-
 	/**
-	 * Applicable owner working preferences for a handoff (in-process worker or external team),
-	 * headed by the persona projection rule; undefined when memory is off or excluded from the
-	 * prompt, in a child session, or when nothing applies here. Behavioral guidance only: never a
-	 * grant, never MEMORY.md, OKF or recall.
+	 * Applicable owner working preferences for a handoff (in-process worker or external team).
+	 * Retired along with the legacy file-store provider; returns undefined.
 	 */
 	getHandoffPersonaGuidance(): string | undefined {
-		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-		if (!memoryInPrompt(settings)) return undefined;
-		return this.getFileStoreWriter()?.getHandoffPersonaGuidance();
+		return undefined;
 	}
 
 	/**
@@ -2366,14 +2176,7 @@ export class MemoryController {
 	private _currentTranscriptReader(generation: number): TranscriptSourceReader | undefined {
 		if (!this._historyAvailable(generation)) return undefined;
 		if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) return POLICY_BLOCKED_HISTORY_READER;
-		return this._transcriptRecall;
-	}
-
-	/** Drop the active generation's recall backend and its persistence subscription. */
-	private _releaseTranscriptRecall(): void {
-		this._unsubscribeEntriesPersisted?.();
-		this._unsubscribeEntriesPersisted = undefined;
-		this._transcriptRecall = undefined;
+		return undefined;
 	}
 
 	/** The settled ICM generation's project chat; undefined in every other state, so no turn binds a stale one. */
@@ -2605,13 +2408,6 @@ export class MemoryController {
 		};
 		const tasks = await Promise.allSettled([
 			readsOkf && input.admission !== "native-only" ? this.prefetchRecall(input.query) : Promise.resolve(""),
-			readsOkf
-				? retrieveMemoryForContext(
-						[this._getMemoryOkfProvider()],
-						{ query: input.query, maxResults: input.maxResults },
-						retrievalOptions,
-					)
-				: Promise.resolve(undefined),
 			this.deps.standing.ownsHistory
 				? retrieveMemoryForContext(
 						[this._getTranscriptMemoryProvider(input.generation, !input.legacy)],
@@ -2619,17 +2415,12 @@ export class MemoryController {
 						retrievalOptions,
 					)
 				: Promise.resolve(emptyMemoryRetrievalReport(input.maxResults)),
-			readsOkf && input.admission === "native-only"
-				? this._fileStoreWriter?.readSystemPromptSnapshot(readContext)
-				: Promise.resolve(undefined),
 		] as const);
 		// Retain physical source ownership until all already-dispatched reads have settled.
 		assertMemoryReadActive(readContext);
-		const [recall, okf, history, standing] = tasks;
+		const [recall, history] = tasks;
 		if (recall.status === "rejected") throw recall.reason;
-		if (okf.status === "rejected") throw okf.reason;
 		if (history.status === "rejected") throw history.reason;
-		if (standing.status === "rejected") throw standing.reason;
 		const summaries = input.legacy
 			? { candidates: [], status: "" }
 			: await this._laneSummaryReferences(input.generation, history.value, input.maxResults, readContext);
@@ -2639,19 +2430,12 @@ export class MemoryController {
 			// Opaque extension callbacks retain their ordinary behavior but cannot certify native read provenance.
 			readContext.observe?.(INCOMPLETE_MEMORY_READ);
 		}
-		if (
-			[...(okf.value?.providerReports ?? []), ...history.value.providerReports].some(
-				(report) => report.status !== "queried",
-			) ||
-			summaries.status
-		)
+		if (history.value.providerReports.some((report) => report.status !== "queried") || summaries.status)
 			readContext.observe?.(INCOMPLETE_MEMORY_READ);
 		return {
 			lifecycleRecall: recall.value,
-			okfReport: okf.value,
 			historyReport: history.value,
 			summaries,
-			standing: standing.value,
 		};
 	}
 
@@ -2706,7 +2490,7 @@ export class MemoryController {
 			lifecycleTail: input.lifecycleTail,
 		};
 		const {
-			value: { lifecycleRecall, okfReport, historyReport, summaries, standing },
+			value: { lifecycleRecall, historyReport, summaries },
 			evidence: sourceEvidence,
 		} = await this._readLaneMemorySource(key, (read) => this._loadLaneMemorySources(source, read), context);
 		assertMemoryReadActive(context);
@@ -2714,7 +2498,6 @@ export class MemoryController {
 		const evidence = [...sourceEvidence];
 		const readsOkf = this._laneReadsOkf(input.legacy);
 		const candidates: LaneMemoryCandidate[] = [
-			...(okfReport?.results ?? []).map((result) => laneCandidate(result, "long_term")),
 			...historyReport.results.map((result) => laneCandidate(result, "evidence_pointer")),
 			...summaries.candidates,
 		];
@@ -2783,14 +2566,10 @@ export class MemoryController {
 		// Standing memory takes at most half of the allowance, and only as the whole block the provider fitted.
 		const standingBudget = shareOfMemoryPromptBudget(remaining, LANE_STANDING_BUDGET_SHARE);
 		const renderBudget = standingBudget.enabled ? standingBudget : remaining;
-		const standingRaw = readsOkf
-			? (input.options.admission === "native-only"
-					? (standing?.render(renderBudget) ?? "")
-					: this._memoryManager.buildSystemPromptBlockFresh(renderBudget)
-				)
-					.replace(FILE_STORE_MEMORY_SYSTEM_NOTE, LANE_STANDING_NOTE)
-					.trim()
-			: "";
+		const standingRaw =
+			readsOkf && input.options.admission !== "native-only"
+				? this._memoryManager.buildSystemPromptBlockFresh(renderBudget).trim()
+				: "";
 		const standingText = memoryTextFitsBudget(standingRaw, standingBudget) ? standingRaw : "";
 		if (standingRaw.length > 0 && standingText.length === 0) omitted.push("standing memory");
 		if (standingText.length > 0) remaining = reserveMemoryPromptBudget(remaining, laneRecordReserve(standingText));
@@ -2913,24 +2692,6 @@ export class MemoryController {
 		});
 	}
 
-	/** Parent reflection's only structured-memory mutation port. Workers never receive this capability. */
-	async applyStructuredReflectionWrite(
-		write: StructuredReflectionWrite,
-		signal?: AbortSignal,
-	): Promise<StructuredReflectionApplyResult> {
-		const writer = this.getFileStoreWriter();
-		if (!writer) return { applied: false, created: false, error: "Structured memory writes are unavailable." };
-		return writer.applyStructuredReflectionWrite(write, signal);
-	}
-
-	/** Parent-owned inverse for an audited structured reflection write. */
-	async rollbackStructuredReflectionWrite(
-		rollback: StructuredReflectionRollback,
-		signal?: AbortSignal,
-	): Promise<boolean> {
-		return this.getFileStoreWriter()?.rollbackStructuredReflectionWrite(rollback, signal) ?? false;
-	}
-
 	/** R4: score whether the agent actually used an injected recall page, so the recall gate can adapt. */
 	recordRecallOutcome(recallText: string, queryText: string, responseText: string): void {
 		this._effectivenessTracker.recordRecallOutcome(recallText, queryText, responseText);
@@ -2943,7 +2704,6 @@ export class MemoryController {
 	 * reach `onActivation`, so a host observes an activation it did not await (a recovery).
 	 */
 	initialize(cause: MemoryActivationCause = "load"): Promise<void> {
-		const previousSystem = this._activeMemorySystem;
 		this._activeMemorySystem = undefined;
 		this._transitioning = true;
 		const previousActivation = this._activationAbort;
@@ -2986,10 +2746,11 @@ export class MemoryController {
 		// The manager's failure lines are session warnings, never stderr writes from a host that owns the terminal. The required provider's
 		// availability and initialization failures are reported by the initialization below (with the same cause), so only those lines are
 		// not repeated; every later lifecycle or callback failure of that provider is a warning of its own.
-		const requiredProvider = system === "icm" ? "icm" : "file-store";
+		const requiredProvider = system === "icm" ? "icm" : undefined;
 		const manager = new MemoryManager({
 			report: (line, diagnostic) => {
 				if (
+					requiredProvider !== undefined &&
 					diagnostic?.provider === requiredProvider &&
 					(diagnostic.operation === "isAvailable" || diagnostic.operation === "initialize")
 				) {
@@ -3006,10 +2767,8 @@ export class MemoryController {
 		if (system === "icm" && keptChat === undefined && this.deps.standing.ownsHistory) {
 			this._setContinuousChatWire({ kind: "blocked", reason: "its activation is in progress" });
 		}
-		this._releaseTranscriptRecall();
 		this._initializationFailed = false;
 		this._shutdownPromise = undefined;
-		this._memoryOkfProvider = undefined;
 		this._localGraphProvider = undefined;
 		this._localGraphResolved = false;
 		this._latestMemoryRetrievalReport = undefined;
@@ -3017,12 +2776,6 @@ export class MemoryController {
 		this._admittedRecall = undefined;
 		this._turnRetrieval = undefined;
 		this._latestTranscriptAdmittedCount = 0;
-		// Managed notices are deduped per target and kind by the on-disk revision they describe and must
-		// SURVIVE a reload: re-initializing the same memory system re-reads the same files, so clearing
-		// here re-announced a drift the operator had already been told about (see _reportManagedNotices).
-		// Only a real storage switch starts a new reporting history, because the previous system's
-		// revisions say nothing about the files the new one manages.
-		if (previousSystem !== undefined && previousSystem !== system) this._reportedManagedNotices.clear();
 		// Reuse the write-side lifecycle queue: a switch drains prior writes before releasing providers.
 		this._lifecycleTail = this._lifecycleTail
 			.then(async () => {
@@ -3031,17 +2784,6 @@ export class MemoryController {
 					await runAsyncReleaseSteps([drain, () => previous.shutdownAll()], RETIREMENT_FAILURE);
 					await this._releaseKnowledge();
 					if (generation !== this._memoryGeneration) return;
-					let writer: FileStoreProvider | undefined;
-					// One history backend per generation in either system, for a root session only: OKF keeps its
-					// eager start while retrieval is enabled; otherwise (ICM, or retrieval disabled) the backend is
-					// bound and the first admitted history request starts it, so a disabled policy never scans.
-					const eager = system !== "icm" && this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled;
-					const transcriptRecall = !this.deps.standing.ownsHistory
-						? undefined
-						: new TranscriptRecallProvider({
-								...(eager ? { start: "eager" as const } : {}),
-								activeSessionFile: () => this.deps.getSessionFile?.(),
-							});
 					const history = {
 						transcriptReader: () => this._currentTranscriptReader(generation),
 						projectId: () => this._projectId(),
@@ -3058,33 +2800,6 @@ export class MemoryController {
 							),
 						);
 					} else {
-						const admitUserPreference = this.deps.admitUserPreference;
-						const userPreferenceLearning = this.deps.getUserPreferenceLearning?.();
-						writer = new FileStoreProvider({
-							onManagedNotice: () => {
-								if (generation === this._memoryGeneration && writer && writer === this._fileStoreWriter)
-									this._reportManagedNotices(writer);
-							},
-							onDurableMemoryChanged: () => {
-								if (generation !== this._memoryGeneration) return;
-								this._memoryContentRevision++;
-								this._memoryOkfProvider = undefined;
-							},
-							...(admitUserPreference ? { admitUserPreference: (request) => admitUserPreference(request) } : {}),
-							...(userPreferenceLearning ? { userPreferenceLearning } : {}),
-							...history,
-						});
-						manager.registerProvider(writer);
-					}
-					if (transcriptRecall) {
-						manager.registerProvider(transcriptRecall);
-						// Subscribed before initialization so no committed batch falls between the provider's
-						// start scan and the first event; a stale generation's batches never reach it.
-						this._unsubscribeEntriesPersisted = this.deps.subscribeEntriesPersisted?.((event) => {
-							if (generation === this._memoryGeneration) transcriptRecall.notifyEntriesPersisted(event);
-						});
-					}
-					if (system !== "icm") {
 						for (const provider of this._pendingMemoryProviders) {
 							try {
 								manager.registerProvider(provider);
@@ -3098,10 +2813,11 @@ export class MemoryController {
 						cwd: this.deps.getCwd(),
 						...this.deps.standing,
 					});
-					const required = system === "icm" ? "icm" : "file-store";
-					if (!manager.isProviderActive(required)) {
-						const diagnostic = manager.getLifecycleDiagnostics().find((entry) => entry.provider === required);
-						throw new Error(diagnostic?.message ?? `${required} provider did not activate`);
+					if (requiredProvider !== undefined && !manager.isProviderActive(requiredProvider)) {
+						const diagnostic = manager
+							.getLifecycleDiagnostics()
+							.find((entry) => entry.provider === requiredProvider);
+						throw new Error(diagnostic?.message ?? `${requiredProvider} provider did not activate`);
 					}
 					if (generation !== this._memoryGeneration) {
 						await manager.shutdownAll();
@@ -3118,14 +2834,11 @@ export class MemoryController {
 						);
 						this._knowledgeReader = new KnowledgeProjectionReader(this._knowledgeStore);
 					}
-					this._fileStoreWriter = writer;
-					this._transcriptRecall = transcriptRecall;
 					if (system === "icm" && this.deps.standing.ownsHistory) {
 						if (keptChat !== undefined && this._continuousChat === keptChat) this._keepContinuousChat(keptChat);
 						else await this._openContinuousChat(generation, activation.signal);
 					}
 					if (generation !== this._memoryGeneration) return;
-					if (writer) this._reportManagedNotices(writer);
 					// Last: the refresh installs the chat block; the import and dispatch run after it.
 					if (system === "icm") await this._activateContinuousChat(generation);
 				} catch (error) {
@@ -3144,9 +2857,7 @@ export class MemoryController {
 							if (generation === this._memoryGeneration) {
 								this._memoryManager = new MemoryManager();
 								this._activeMemorySystem = undefined;
-								this._fileStoreWriter = undefined;
 								this._initializationFailed = true;
-								this._releaseTranscriptRecall();
 								if (system === "icm") this._setContinuousChatWire({ kind: "blocked", reason });
 							}
 						}
@@ -3198,17 +2909,6 @@ export class MemoryController {
 	 * the file changed again). The map holds one entry per target and kind, never a history. Child
 	 * sessions render no memory and report nothing.
 	 */
-	private _reportManagedNotices(writer: FileStoreProvider): void {
-		const notices = writer.drainManagedNotices();
-		if (!this.deps.standing.ownsMemoryWrites) return;
-		for (const notice of notices) {
-			const key = `${notice.target}:${notice.kind}`;
-			if (this._reportedManagedNotices.get(key) === notice.revision) continue;
-			this._reportedManagedNotices.set(key, notice.revision);
-			this.deps.emitWarning(notice.message);
-		}
-	}
-
 	/** Register a memory provider contributed by an extension; applied on the next memory (re)init. */
 	registerMemoryProvider(provider: MemoryProvider): void {
 		if (!this._pendingMemoryProviders.some((p) => p.name === provider.name)) {
@@ -3227,20 +2927,17 @@ export class MemoryController {
 		return {
 			pendingMemoryProviders: [...this._pendingMemoryProviders],
 			pendingContextMemoryProviders: [...this._pendingContextMemoryProviders],
-			memoryOkfProvider: this._memoryOkfProvider,
 		};
 	}
 
 	restoreReloadSnapshot(snapshot: MemoryControllerReloadSnapshot): void {
 		this._pendingMemoryProviders = [...snapshot.pendingMemoryProviders];
 		this._pendingContextMemoryProviders = [...snapshot.pendingContextMemoryProviders];
-		this._memoryOkfProvider = snapshot.memoryOkfProvider;
 	}
 
 	/** Reload starts memory providers fresh; loaded extensions re-register before the next `initialize()`. */
 	clearPendingProviders(): void {
 		this._pendingMemoryProviders = [];
 		this._pendingContextMemoryProviders = [];
-		this._memoryOkfProvider = undefined;
 	}
 }

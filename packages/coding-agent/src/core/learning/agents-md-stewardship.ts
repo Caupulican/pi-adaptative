@@ -12,7 +12,6 @@
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import nodePath from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { stateFile } from "../agent-paths.ts";
 import { loadRepoTiersManifest, type RepoTier } from "../autonomy/repo-tier-policy.ts";
 import { isLocalTestOnDemandActive } from "../autonomy/test-execution-guard.ts";
 import {
@@ -29,6 +28,7 @@ import {
 	DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS,
 } from "../settings/settings-rules.ts";
 import type { ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
+import { stateFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

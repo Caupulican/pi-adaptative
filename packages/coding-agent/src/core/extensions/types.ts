@@ -56,6 +56,8 @@ import type {
 	SessionEntry,
 	SessionManager,
 } from "../../kernel/node.ts";
+import type { LsToolDetails, LsToolInput } from "../../kernel/tool-contracts/ls.ts";
+import type { WriteToolInput } from "../../kernel/tool-contracts/write.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { WorkRetentionOptions, WorkRunLease } from "../../utils/work-directory.ts";
 import type { MemoryPromptBudget } from "../context/memory-prompt-budget.ts";
@@ -78,10 +80,8 @@ import type { BashOperations, BashResult, BashToolDetails, BashToolInput } from 
 import type { EditToolDetails, EditToolInput } from "../tools/schemas/edit.ts";
 import type { FindToolDetails, FindToolInput } from "../tools/schemas/find.ts";
 import type { GrepToolDetails, GrepToolInput } from "../tools/schemas/grep.ts";
-import type { LsToolDetails, LsToolInput } from "../tools/schemas/ls.ts";
 import type { PythonToolDetails, PythonToolInput } from "../tools/schemas/python.ts";
 import type { ReadToolDetails, ReadToolInput } from "../tools/schemas/read.ts";
-import type { WriteToolInput } from "../tools/schemas/write.ts";
 import type { ManagedLaneEvent } from "./managed-lane-records.ts";
 
 export type { ExecOptions, ExecResult } from "../exec.ts";

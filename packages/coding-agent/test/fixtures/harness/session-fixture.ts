@@ -5,8 +5,12 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { PassThrough, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { createEmptyUsage } from "@caupulican/pi-ai";
-import { configFile } from "../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../src/core/agent-session.ts";
+import { configFile } from "../../../src/core/storage/agent-paths.ts";
+import { createToolCatalog } from "../../../src/core/tools/surface-builder.ts";
+
+registerDefaultToolCatalog(createToolCatalog());
+
 import {
 	countUniquePaidRows,
 	createAgentSessionRuntime,
@@ -14,6 +18,8 @@ import {
 	prepareAgentSessionRuntime,
 } from "../../../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../../../src/core/auth-storage.ts";
+import { registerDefaultToolCatalog } from "../../../src/core/autonomy/lane-tool-surface.ts";
+import { BOT_DAEMON_COMMAND } from "../../../src/core/bots/bot-daemon-command.ts";
 import type { AwayChannelProviderFactory } from "../../../src/core/channels/away-channel-host.ts";
 import {
 	collectToolCallResultPairs,
@@ -31,7 +37,6 @@ import { createSessionManagerLedgerPort } from "../../../src/core/cost/session-l
 import { classifyCustomEntryPersisted } from "../../../src/core/cost/spawned-usage-receipt.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, semanticUsageReportOf } from "../../../src/core/cost/usage-records.ts";
 import { type BotDaemonRun, startBotDaemon } from "../../../src/core/delegation/bot-daemon.ts";
-import { BOT_DAEMON_COMMAND } from "../../../src/core/delegation/bot-daemon-command.ts";
 import { OWN_DAEMON_BUILD } from "../../../src/core/delegation/bot-team-routine-helpers.ts";
 import type { WorkerWriteReservationLease } from "../../../src/core/delegation/worker-write-reservation.ts";
 import type { ExecResult } from "../../../src/core/exec.ts";
@@ -3717,8 +3722,8 @@ export class HarnessWorld {
 			// The owner's model favorites: the router pool that delegation admits workers from is built from them.
 			this.baseSettings = {
 				modelFavorites: SCRIPTED_TRACKS.map((modelId) => ({ provider: HARNESS_PROVIDER, modelId })),
-				// These journeys exercise legacy memory and reflection; production defaults to ICM.
-				memorySystem: "okf",
+				// Default harness world to ICM (B1/B3 legacy memory retired).
+				memorySystem: "icm",
 				// The journeys drive the root's own tool calls; the delegation gate (root orchestrates, workers execute) is off here.
 				orchestrator: { delegationGate: false },
 				...options.settings,

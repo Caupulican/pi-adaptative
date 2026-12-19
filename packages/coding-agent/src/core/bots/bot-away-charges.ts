@@ -20,7 +20,6 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type { Usage } from "@caupulican/pi-ai";
-import { botAwayChargesFile } from "../agent-paths.ts";
 import { isUsage } from "../cost/session-usage.ts";
 import { usageReach } from "../cost/usage-delta.ts";
 import type { InterfaceText } from "../language/interface-text.ts";
@@ -29,6 +28,7 @@ import {
 	ROUTINE_AWAY_SPEND_WINDOW_MS,
 	type RoutineAwayCharge,
 } from "../routines/routine-away-spend.ts";
+import { botAwayChargesFile } from "../storage/agent-paths.ts";
 import {
 	isMissingFileError,
 	readDirectoryNamesIfPresentSync,

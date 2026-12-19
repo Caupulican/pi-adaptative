@@ -1,7 +1,6 @@
 import { basename, dirname, join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
-import { configFile, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { outwardDraftStates } from "../../../../src/core/agent-session-edge.ts";
 import { createBuiltInChannelProvider } from "../../../../src/core/channels/built-in-providers.ts";
@@ -17,6 +16,7 @@ import {
 	SessionHostedError,
 } from "../../../../src/core/orchestration/session-bundle-lifecycle.ts";
 import { hostedSessionRefusal } from "../../../../src/core/session-switch-failures.ts";
+import { configFile, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { orchestrationSessionDeletionFile } from "../../../../src/kernel/session/session-bundle-paths.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import {

@@ -3,8 +3,8 @@ import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { PassThrough, type Readable, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { getAgentDir, getBundledResourcesDir } from "../../../src/config.ts";
-import { cacheFile, runtimesDir } from "../../../src/core/agent-paths.ts";
 import { withoutHarnessLaunchEnv } from "../../../src/core/harness-environment.ts";
+import { cacheFile, runtimesDir } from "../../../src/core/storage/agent-paths.ts";
 import { isRecordObject } from "../../../src/core/util/value-guards.ts";
 import {
 	POWERSHELL_ARGS,

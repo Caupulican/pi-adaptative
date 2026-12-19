@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
-import { claimDueRoutineOccurrences } from "../src/core/delegation/routine-claim-admission.ts";
+import { claimDueRoutineOccurrences } from "../src/core/routines/routine-claim-admission.ts";
 import {
 	assertRoutineStatePersistable,
 	type RoutineStoreState,
-} from "../src/core/delegation/routine-occurrence-journal.ts";
+} from "../src/core/routines/routine-occurrence-journal.ts";
 import { routineStoreFormatVersion } from "../src/core/routines/routine-store-format.ts";
 
 const START = Date.parse("2026-12-15T00:00:00.000Z");

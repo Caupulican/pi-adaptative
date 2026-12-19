@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
-import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import {
 	initializeVerificationCalibrationSchema,
 	VerificationCalibrationStore,
 } from "../src/core/operator-projection/verification-calibration-store.ts";
+import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { calibrateVerificationSideQuestions } from "../src/core/system-one/side-questions-calibration.ts";
 import {
 	createVerificationCalibrationLoop,

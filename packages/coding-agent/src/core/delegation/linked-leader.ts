@@ -2,12 +2,13 @@
  * A linked goal's next move comes from its durable updates, resumes and placed turns. The hub never
  * infers a command from report text. A repeated pass finds the same turn, including after restart.
  */
+
+import { MAX_BOTS_PER_LEADER } from "../bots/bot-creation.ts";
 import { MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH } from "../orchestration/contracts.ts";
 import { linkedTurnRole } from "../orchestration/linked-placement.ts";
 import { type AttemptRuntimeState, NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "../orchestration/task-runtime-state.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
-import { MAX_BOTS_PER_LEADER } from "./bot-creation.ts";
 import { LEAD_LIMITS, type LeadRequest } from "./leader-delegation.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";
 

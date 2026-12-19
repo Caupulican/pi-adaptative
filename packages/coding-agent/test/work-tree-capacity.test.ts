@@ -3,7 +3,6 @@ import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import type { AttemptStatus } from "../src/core/orchestration/contracts.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { OrchestrationConcurrencyError } from "../src/core/orchestration/event-store-errors.ts";
@@ -16,6 +15,7 @@ import {
 	workTreeHeadroom,
 } from "../src/core/orchestration/work-tree-capacity.ts";
 import { retainWorkerReceiptAdmission } from "../src/core/orchestration/worker-receipt-origin.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 
 function projection(statuses: readonly AttemptStatus[]) {
 	const attempts: Record<string, AttemptRuntimeState> = {};

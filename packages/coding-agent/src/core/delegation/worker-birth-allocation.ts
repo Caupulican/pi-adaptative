@@ -2,6 +2,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { sameTaskBrief } from "../comms/comms-records.ts";
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
+import { DEFAULT_WORKER_FLEET_LIMITS } from "../orchestration/worker-fleet-limits.ts";
 import {
 	type CaptureAndPrepareWorkerContextForkResult,
 	type CaptureWorkerContextForkRequest,
@@ -10,7 +11,6 @@ import {
 } from "./worker-context-fork-store.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import type { FreshWorkerAdmission } from "./worker-fit-route.ts";
-import { DEFAULT_WORKER_FLEET_LIMITS } from "./worker-fleet-limits.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 
 export function allocateWorkerBirth<T>(

@@ -1,7 +1,7 @@
 /** Serial leader reconciliation, coalesced requests and bounded effect retries share one timer and lifetime. */
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { BotUnreachableError } from "../bots/bot-unreachable.ts";
 import { RetryBackoff } from "../retry-backoff.ts";
-import { BotUnreachableError } from "./bot-unreachable.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;

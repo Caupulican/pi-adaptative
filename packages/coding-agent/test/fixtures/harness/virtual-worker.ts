@@ -1,8 +1,6 @@
 import { EventEmitter } from "node:events";
 import { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TranscriptRecallProcessor } from "../../../src/core/memory/providers/transcript-recall-processor.ts";
-import { isTranscriptRecallWorkerResponse } from "../../../src/core/memory/providers/transcript-recall-worker-protocol.ts";
 import { ToolRecoveryLogProcessor } from "../../../src/core/tool-recovery-log-processor.ts";
 
 /** The worker side of a hosted processor's port: what each production `parentPort` adapter provides. */
@@ -33,7 +31,6 @@ function hostedEntry(entry: string, create: HostedProcessorFactory): Array<[stri
  * fixture runs that same processor; every other entry is refused.
  */
 const HOSTED_WORKERS: ReadonlyMap<string, HostedProcessorFactory> = new Map([
-	...hostedEntry("memory/providers/transcript-recall-worker", (port) => new TranscriptRecallProcessor(port)),
 	...hostedEntry("tool-recovery-log-worker", (port) => new ToolRecoveryLogProcessor(port)),
 ]);
 
@@ -427,10 +424,6 @@ export class VirtualWorkerThreads {
 		if (replacement === undefined) return message;
 		// Same request, type and generation: only the answer changes.
 		const substitute = { ...(message as Record<string, unknown>), result: structuredClone(replacement.result) };
-		if (!isTranscriptRecallWorkerResponse(substitute)) {
-			this.hookFailures.push(`worker replacement ${replacement.name} is not a protocol response`);
-			return message;
-		}
 		replacement.reach(substitute);
 		return substitute;
 	}

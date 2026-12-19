@@ -1,5 +1,5 @@
 /** Source coverage checkpoints, sharing the collection claim and canonical knowledge transaction. */
-import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+
 import type { OwnerEvidenceRecord } from "../learning/owner-evidence-ledger.ts";
 import {
 	nextOwnerEvidenceWindow,
@@ -7,6 +7,7 @@ import {
 	ownerEvidenceWindow,
 	splitOwnerEvidenceWindow,
 } from "../learning/owner-evidence-window.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import type { KnowledgeCollectionClaim } from "./knowledge-collection-journal.ts";
 import { retireKnowledgeExtraction } from "./knowledge-work-journal.ts";
 

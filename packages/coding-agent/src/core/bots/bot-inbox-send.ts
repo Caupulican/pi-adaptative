@@ -7,17 +7,17 @@
  * is told why, by the sender when it shows the result's `waitsFor` (`showsWaits`), else by the host (`waitsForOpen`).
  */
 
-import type {
-	BotDeliveryOptions,
-	BotDeliveryOrigin,
-	BotOperatorMessageDispatchResult,
-	BotOperatorMessageOptions,
-} from "../delegation/bot-operator-message-options.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { OWNER_STOP_CLOCK } from "../util/timer-port.ts";
 import { readRemoteBotHost } from "./bot-host-state.ts";
 import { botInboxStopWaiting, enqueueBotInbox, takeBotInboxMessage } from "./bot-inbox.ts";
+import type {
+	BotDeliveryOptions,
+	BotDeliveryOrigin,
+	BotOperatorMessageDispatchResult,
+	BotOperatorMessageOptions,
+} from "./bot-operator-message-options.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
 import { type BotSender, inboxSender } from "./bot-session-host-ports.ts";
 import type { BotOwedWork } from "./bot-session-owed-work.ts";
