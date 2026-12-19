@@ -1,0 +1,49 @@
+{
+	"schemaVersion": 2,
+	"profileId": "solo-fast",
+	"name": "Solo Fast",
+	"description": "Single fast implementer lane with ordered cross-provider fallback and zero handoff overhead.",
+	"entryAgent": "implementer",
+	"maxHandoffs": 0,
+	"maxTurnsPerAgent": 16,
+	"warmSpecialistLimit": 2,
+	"modelRouter": {
+		"enabled": true,
+		"selectionMode": "hybrid",
+		"poolPreference": "subscription-first",
+		"cheapModel": "google-antigravity/gemini-3-flash",
+		"mediumModel": "xai/grok-4.7",
+		"expensiveModel": "openai-codex/gpt-6.3-astra",
+		"cheapThinking": "low",
+		"mediumThinking": "medium",
+		"expensiveThinking": "high",
+		"hmoePreset": "speed",
+		"hmoeTeamStrategy": "single",
+		"hmoeIndependence": "none"
+	},
+	"advisor": {
+		"enabled": false
+	},
+	"agents": {
+		"implementer": {
+			"role": "implementer",
+			"description": "Direct single-agent implementer optimized for fast turnaround.",
+			"instructions": "Solve the task directly with minimal churn. Inspect first, edit cleanly, and summarize exact changes.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-flash", "thinkingLevel": "medium" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "medium" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "medium" }
+				]
+			},
+			"allowedHandoffs": [],
+			"capabilities": ["filesystem.read", "filesystem.write", "repo.read", "process.exec", "tests.execute"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "edit", "write", "bash"],
+			"budget": { "maxTokens": 120000, "maxWallClockMs": 300000, "maxToolCalls": 60 },
+			"maxConcurrent": 2,
+			"leaseTtlMs": 360000,
+			"maxTurns": 16
+		}
+	}
+}

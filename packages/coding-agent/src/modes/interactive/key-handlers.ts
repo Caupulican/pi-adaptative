@@ -10,6 +10,9 @@
 
 import type { EditorComponent, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
+import { interfaceText } from "../../core/language/interface-text.ts";
+import { isForegroundTurnLive } from "../../core/slash-commands.ts";
+import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { CustomEditor } from "./components/custom-editor.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -34,8 +37,10 @@ export interface KeyHandlersHost {
 		| "isBashRunning"
 		| "abortBash"
 		| "backgroundRunningToolCalls"
-	>;
+	> &
+		Partial<Pick<AgentSession, "getForegroundActivity">>;
 	readonly settingsManager: Pick<KeyHandlersSettingsSource, "getDoubleEscapeAction">;
+	showWarning?(message: string): void;
 	isBashMode: boolean;
 	lastEscapeTime: number;
 	isRootChatActive(): boolean;
@@ -72,6 +77,13 @@ export function setupKeyHandlers(host: KeyHandlersHost): void {
 		host.isBashMode = false;
 		host.updateEditorBorderColor();
 	};
+	const runWhenIdle = (command: string, action: () => void) => {
+		if (isForegroundTurnLive(host.session)) {
+			host.showWarning?.(interfaceText().interactive.foregroundBusy(command, keyText("app.interrupt")));
+			return;
+		}
+		action();
+	};
 	// Set up handlers on defaultEditor - they use host.editor for text access
 	// so they work correctly regardless of which editor is active
 	host.defaultEditor.onEscape = () => {
@@ -104,7 +116,7 @@ export function setupKeyHandlers(host: KeyHandlersHost): void {
 					if (action === "tree") {
 						host.showTreeSelector();
 					} else {
-						host.showUserMessageSelector();
+						runWhenIdle("fork", () => host.showUserMessageSelector());
 					}
 					host.lastEscapeTime = 0;
 				} else {
@@ -144,10 +156,10 @@ export function setupKeyHandlers(host: KeyHandlersHost): void {
 	// before history navigation. Many terminals (e.g. Windows Terminal) swallow
 	// the alt-chord bindings, so the queue must be reachable without them.
 	host.defaultEditor.onRecallQueued = () => host.isRootChatActive() && host.restoreQueuedMessagesToEditor() > 0;
-	host.defaultEditor.onAction("app.session.new", () => host.handleClearCommand());
+	host.defaultEditor.onAction("app.session.new", () => runWhenIdle("new", () => void host.handleClearCommand()));
 	host.defaultEditor.onAction("app.session.tree", () => host.showTreeSelector());
-	host.defaultEditor.onAction("app.session.fork", () => host.showUserMessageSelector());
-	host.defaultEditor.onAction("app.session.resume", () => host.showSessionSelector());
+	host.defaultEditor.onAction("app.session.fork", () => runWhenIdle("fork", () => host.showUserMessageSelector()));
+	host.defaultEditor.onAction("app.session.resume", () => runWhenIdle("resume", () => host.showSessionSelector()));
 
 	host.defaultEditor.onChangeSummary = ({ firstNonWhitespace }) => {
 		const wasBashMode = host.isBashMode;

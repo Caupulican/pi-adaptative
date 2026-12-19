@@ -2,8 +2,8 @@ import { spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CI_STATUS_COMMAND } from "../../cli/fast-command-ids.ts";
 import { getStableSelfLaunchTarget } from "../../core/process-matrix/self-launch-target.ts";
+import { CI_STATUS_COMMAND } from "../../kernel/cli-command-ids.ts";
 import { CI_WORKFLOW } from "./ci-provider.ts";
 import { CiSourceStore, ciSourceRunHistory } from "./ci-source-store.ts";
 import {

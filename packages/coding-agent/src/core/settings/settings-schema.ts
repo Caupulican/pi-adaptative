@@ -1,4 +1,5 @@
 import type { ModelThinkingLevel, Transport } from "@caupulican/pi-ai";
+import type { CoworkSettings } from "../../kernel/cowork-contracts.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
 import type { ContextGcSettings } from "../context-gc.ts";
@@ -932,6 +933,9 @@ export interface Settings {
 	bedrock?: BedrockScopeSettings; // User-level verified profile/region/model scope for Amazon Bedrock
 	toolkit?: ToolkitSettings; // User's blessed daily-ops script registry for run_toolkit_script
 	modelRouter?: ModelRouterSettings; // Opt-in deterministic cheap/expensive model routing foundation
+	orchestratorProfile?: string; // Active declarative Swarm OrchestratorProfileV2 id
+	cowork?: CoworkSettings; // Managed lazygit live cowork review window settings
+	systemOneFlags?: { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean }; // Opt-in flags for quarantined prior Jev judges
 	localRuntimes?: LocalRuntimesSettings; // Operator controls to enable/disable local runtimes (ollama, llamacpp, transformers)
 	toolRepair?: ToolRepairSettings; // Tool-recovery logging plus teach and text-protocol switches
 	failover?: FailoverSettings; // Provider quota behavior; metered quota always halts for explicit user choice

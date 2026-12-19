@@ -52,6 +52,10 @@ export const COMMANDS = {
 	fast: "Toggle the model's Fast (priority) tier (/fast [on|off|priority|ultrafast|status])",
 	ultrafast: "Toggle the model's Ultrafast tier (/ultrafast [on|off|status])",
 	profiles: "Select a runtime profile for this session",
+	orchestrator:
+		"Inspect or switch declarative Swarm orchestrator profiles (/orchestrator [status|list|use <id>|clear])",
+	cowork:
+		"Manage live lazygit review window & verdicts (/cowork [open|close|auto|manual|off|status|accept|clear-blocks])",
 	"scoped-models": "Enable/disable models for Ctrl+P cycling",
 	export: "Export session (HTML default, or specify path: .html/.jsonl)",
 	import: "Import and resume a session from a JSONL file",

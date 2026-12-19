@@ -146,6 +146,7 @@ Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packa
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
 before publishing the migration marker. After validation, persist the listing cutoff and any
 timestamp ties before writing a note. Recovery keeps later arrivals as messages across a restart.
+The legacy transcript summary hierarchy has been retired in favor of ICM continuous chat, so `packages/coding-agent/test/transcript-summary-backups.test.ts` is removed from `contracts.json`.
 Enforced by: packages/coding-agent/test/continuous-chat-handoff-authority.test.ts
 
 **Continuous-chat extensions preserve delivered skill records and prior arrivals.** A discovered

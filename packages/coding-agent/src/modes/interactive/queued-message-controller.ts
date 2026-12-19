@@ -453,7 +453,10 @@ export class QueuedMessageController {
 
 	async submitLiveMessage(
 		text: string,
-		options: Omit<clipboardInput.UserInputSubmission, "text"> & { streamingBehavior: "steer" | "followUp" },
+		options: Omit<clipboardInput.UserInputSubmission, "text" | "processSlashCommands"> & {
+			streamingBehavior: "steer" | "followUp";
+			processSlashCommands?: boolean;
+		},
 		history: OwnerWords = { text, pasted: options.pasted },
 		draft: "clear" | "preserve" = "clear",
 	): Promise<void> {

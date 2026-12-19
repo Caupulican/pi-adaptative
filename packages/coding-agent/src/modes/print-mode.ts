@@ -14,9 +14,9 @@ import { disposeHttpDispatcher } from "../core/http-dispatcher.ts";
 import { setInterfaceLanguage } from "../core/language/interface-text.ts";
 import { flushRawStdout, writeRawStdout } from "../core/output-guard.ts";
 import { describeCause, neutralizeControls } from "../core/terminal-warnings.ts";
-import { projectSessionEventForJson } from "./json-event-projection.ts";
 import { decidePrintOutcome, selectReplyMessage } from "./print-outcome.ts";
-import { registerTerminationSignalHandlers } from "./termination-signals.ts";
+import { projectSessionEventForJson } from "./shared/json-event-projection.ts";
+import { registerTerminationSignalHandlers } from "./shared/termination-signals.ts";
 
 /**
  * Sentinel prefix for the cumulative-usage line emitted to stderr in text print mode under

@@ -1,7 +1,8 @@
 import type { SystemOneReceipt } from "../../review/system-one-review-port.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../../steering/canonical.ts";
+import { strictCanonicalDigest } from "../../steering/canonical.ts";
 import type { JevAdapter } from "../../system-one/adapter.ts";
 import { SYSTEM_ONE_PINNED_MODEL } from "../../system-one/catalog.ts";
+import { type PreparedJevRequest, prepareJevState, type SystemOneRequestTier } from "../../system-one/config.ts";
 import type { DecisionEngineCapabilities } from "../capabilities.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../engine.ts";
 import { createDecisionEvaluation, type DecisionEvaluation, type DecisionResult } from "../evaluation.ts";
@@ -47,7 +48,14 @@ export class TypeSafeSystemOneDecisionEngine implements SemanticDecisionEngine {
 		};
 	}
 
-	async evaluate(program: DecisionProgram, state: unknown, options?: DecisionOptions): Promise<DecisionEvaluation> {
+	async evaluate(
+		program: DecisionProgram,
+		state: unknown,
+		options?: DecisionOptions & {
+			readonly preparedState?: PreparedJevRequest;
+			readonly tier?: SystemOneRequestTier;
+		},
+	): Promise<DecisionEvaluation> {
 		if (options?.budget && !this.adapter.requestBudget)
 			throw new RequestSpendRefusal("The selected semantic adapter cannot enforce a request budget.");
 		const questions: Record<string, unknown> = {};
@@ -103,12 +111,14 @@ export class TypeSafeSystemOneDecisionEngine implements SemanticDecisionEngine {
 
 		// Digested before the paid call, so a state the digest cannot read fails before anything is spent.
 		const programDigest = strictCanonicalDigest(questions);
-		const stateDigest = strictCanonicalDigest(withoutUndefinedMembers(state));
+		const preparedState = options?.preparedState ?? prepareJevState(state);
+		const stateDigest = preparedState.stateHash;
+		const prepared: PreparedJevRequest = { ...preparedState, programHash: programDigest };
 		const startTime = Date.now();
 		const response = await this.adapter.evaluate(
 			{
 				model: this.model,
-				state,
+				state: prepared.redactedState,
 				questions,
 			},
 			{
@@ -117,6 +127,8 @@ export class TypeSafeSystemOneDecisionEngine implements SemanticDecisionEngine {
 				budget: options?.budget,
 				origin: options?.origin,
 				onRequestAdmitted: options?.onRequestAdmitted,
+				prepared,
+				...(options?.tier !== undefined ? { tier: options.tier } : {}),
 			},
 		);
 		const latencyMs = Date.now() - startTime;

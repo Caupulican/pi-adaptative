@@ -40,7 +40,6 @@ import type { MachineFacts } from "../../../src/core/fleet/capacity/machine-room
 import { isGoalExecutionActive } from "../../../src/core/goals/goal-state.ts";
 import { getResumableHumanInputSnapshot } from "../../../src/core/human-input.ts";
 import { type MemoryLifecycleDiagnostic, MemoryManager } from "../../../src/core/memory/memory-manager.ts";
-import { resolveTranscriptSummarizer } from "../../../src/core/memory/transcript-summarizer.ts";
 import { ModelRegistry } from "../../../src/core/model-registry.ts";
 import type { OrchestrationProfile } from "../../../src/core/orchestration/contracts.ts";
 import { ownerSessionStorageRoots } from "../../../src/core/orchestration/session-bundle-lifecycle.ts";
@@ -66,7 +65,7 @@ import { ownProcessOwner } from "../../../src/kernel/reliability/owner-identity.
 import { CURRENT_SESSION_VERSION, SessionManager } from "../../../src/kernel/session/session-manager.ts";
 import { SignalLifecycle } from "../../../src/modes/interactive/signal-lifecycle.ts";
 import { type RpcModeIo, runRpcMode } from "../../../src/modes/rpc/rpc-mode.ts";
-import type { TerminationSignalHandler } from "../../../src/modes/termination-signals.ts";
+import type { TerminationSignalHandler } from "../../../src/modes/shared/termination-signals.ts";
 import { initTheme } from "../../../src/presentation/theme/theme.ts";
 import {
 	acquireWorkRun,
@@ -7352,12 +7351,30 @@ async function historyUsageBoundsWitness(
 	if (delivery.snapshot().retained !== 512)
 		throw new Error("session usage owner did not adopt the history-share bound");
 	const baseline = owner.session.getCumulativeUsage().totalTokens;
-	const resolution = resolveTranscriptSummarizer(`${HARNESS_PROVIDER}/root`, {
-		resolveModel: () => world.provider.model("root"),
-		runIsolatedCompletion: (options) => owner.session.runIsolatedCompletion(options),
-		recordHistoryUsage: (usage, call) => delivery.recordHistoryUsage(usage, call),
-	});
-	if (!resolution.ok) throw new Error(resolution.reason);
+	const model = world.provider.model("root");
+	let summaryCall = 0;
+	const resolution = {
+		ok: true as const,
+		summarizer: {
+			async summarize(req: { system: string; prompt: string; maxOutputBytes: number }, signal: AbortSignal) {
+				const result = await owner.session.runIsolatedCompletion({
+					systemPrompt: req.system,
+					messages: [{ role: "user", content: [{ type: "text", text: req.prompt }], timestamp: Date.now() }],
+					model,
+					maxTokens: req.maxOutputBytes,
+					cacheRetention: "none",
+					signal,
+				});
+				delivery.recordHistoryUsage(result.usage, {
+					reportId: `memory-history-summary:stub-${++summaryCall}`,
+					provider: model.provider,
+					model: model.id,
+					attempt: 1,
+				});
+				return result.text;
+			},
+		},
+	};
 	const summarySignal = new AbortController().signal;
 	const paid = createEmptyUsage();
 	paid.input = 11;

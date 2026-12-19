@@ -10,7 +10,6 @@ import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import type { MemorySystem } from "../settings/settings-schema.ts";
 import { DEFAULT_CONTINUOUS_CHAT_COMPACTION_MAX_USD_PER_DAY } from "./continuous-chat-spend.ts";
 import { CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS } from "./continuous-chat-work-queue.ts";
-import type { TranscriptSummarizerDeps } from "./transcript-summarizer.ts";
 
 export interface ContinuousChatViewBudget {
 	readonly lowBytes: number;
@@ -80,7 +79,8 @@ export type ContinuousChatSummaryModelResolution =
  */
 export function validateContinuousChatSummaryModel(
 	settings: Pick<ContinuousChatSettings, "summaryModel" | "thinkingLevel" | "allowExternalSummaryEgress">,
-	deps: Pick<TranscriptSummarizerDeps, "resolveModel"> & {
+	deps: {
+		resolveModel(reference: string): Model<Api> | undefined;
 		/** Whether spend on a model is metered (`isMeteredSpend`); absent: every model's is. */
 		isMeteredSpend?(model: Model<Api>): boolean;
 	},

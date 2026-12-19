@@ -1,16 +1,23 @@
-import type { Api, CacheRetention, Context, ImageContent, Message, Model, StopReason, Usage } from "@caupulican/pi-ai";
+import type { Api, ImageContent, Model } from "@caupulican/pi-ai";
 import type {
 	Agent,
 	AgentEvent,
-	AgentLoopConfig,
 	AgentMessage,
-	AgentMessageOrigin,
 	AgentRunawayStopInfo,
 	AgentTool,
-	ProviderRequestPrefixState,
 	StreamIdleOptions,
 	ThinkingLevel,
 } from "../kernel/index.ts";
+import {
+	type IsolatedCompletionOptions,
+	type IsolatedCompletionResult,
+	isInterruptedAssistantStopReason,
+} from "../kernel/isolated-completion.ts";
+
+export { type IsolatedCompletionOptions, type IsolatedCompletionResult, isInterruptedAssistantStopReason };
+
+import type { CoworkSettings, SessionCoworkFactory, SessionCoworkPort } from "../kernel/cowork-contracts.ts";
+import { harnessLog } from "../kernel/harness-log.ts";
 import type { CompactionResult, SessionManager } from "../kernel/node.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
@@ -54,7 +61,6 @@ import type { SessionBundleLease } from "./orchestration/session-bundle-lifecycl
 import type { OwnerInputEnd } from "./owner-input-ledger.ts";
 import type { PendingInputHandle } from "./pending-input-queue-controller.ts";
 import type { ProviderAdmissionWaitEvent } from "./provider-admission/gate.ts";
-import type { ProviderAdmissionRefusal } from "./provider-admission/refusal.ts";
 import type { SubscriptionAllowancePort } from "./provider-admission/subscription-allowance.ts";
 import type { ResearchRunResult } from "./research/research-runner.ts";
 import type { collectWorkspaceSources } from "./research/workspace-collector.ts";
@@ -160,6 +166,10 @@ export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
 export interface AgentSessionConfig {
 	/** The daemon serves this phone session and owns unattended work for its project. */
 	hostedChannels?: "daemon";
+	/** Optional live cowork binding factory supplied by Layer 6 composition root (`sdk.ts`). */
+	createCowork?: SessionCoworkFactory;
+	/** Optional extra tool definitions (e.g. `visualize`) injected by Layer 6 composition root (`sdk.ts`). */
+	extraTools?: readonly ToolDefinition[];
 	agent: Agent;
 	/**
 	 * Receives the warnings this session still holds when `disposeAndWait()` closes it. Defaults to stderr, one line per
@@ -487,107 +497,6 @@ export interface ToolValidationEscalationRecord {
 	at: string;
 }
 
-export interface IsolatedCompletionOptions {
-	systemPrompt: string;
-	/** New child-owned prompt messages for this call; foreground session history is never inherited. */
-	messages: Message[];
-	/** Previously persisted child history, including typed host records for request reconciliation. */
-	history?: AgentMessage[];
-	model?: Model<Api>;
-	thinkingLevel?: ThinkingLevel;
-	maxTokens?: number;
-	/** Fresh child-owned tool instances. Omission preserves one-shot behavior. */
-	tools?: AgentTool[];
-	toolExecution?: AgentLoopConfig["toolExecution"];
-	/** Explicit child-loop turn cap. */
-	maxTurns?: number;
-	/** Optional tool-free finalization prompt after the bounded tool loop. */
-	finalTextPrompt?: string;
-	/** Child-only capability/path gate. */
-	beforeToolCall?: AgentLoopConfig["beforeToolCall"];
-	/** Child-only result observer. */
-	afterToolCall?: AgentLoopConfig["afterToolCall"];
-	/**
-	 * Durable child transcript sink. Message-end ordering means an assistant tool request is recorded
-	 * before execution starts and each tool result is recorded before the next provider request.
-	 * Throwing aborts the child loop; continuing without durable history would make replay unsafe.
-	 */
-	onMessage?: (message: Message, origin?: AgentMessageOrigin) => Promise<void> | void;
-	/** Durable mid-run steering inbox owned by the child conversation. */
-	getSteeringMessages?: AgentLoopConfig["getSteeringMessages"];
-	/** Durable post-turn follow-up inbox owned by the child conversation. */
-	getFollowUpMessages?: AgentLoopConfig["getFollowUpMessages"];
-	/** Host halt request for the child loop: one tool-free report turn, then the run ends. */
-	getHaltRequest?: AgentLoopConfig["getHaltRequest"];
-	/** Child-owned provider projection, invoked before every request without mutating raw history. */
-	transformContext?: AgentLoopConfig["transformContext"];
-	/**
-	 * Child-owned replay-safe request plan (retention, then context GC), invoked before every request
-	 * with the child's own sent-prefix mark. Takes precedence over `transformContext`, as in the loop.
-	 */
-	planContext?: AgentLoopConfig["planContext"];
-	/** Request-local budget/authority check, invoked immediately before every child provider transport. */
-	mapProviderMessages?: (messages: Message[]) => Message[];
-	requestPreflight?: AgentLoopConfig["requestPreflight"];
-	/** Final synchronous policy check after harness admission/auth waits, before provider handoff. */
-	requestGuard?: AgentLoopConfig["requestGuard"];
-	/** Physical provider completion observer; survives cancellation of the logical loop. */
-	providerResponseObserver?: AgentLoopConfig["providerResponseObserver"];
-	/** Provider-internal retry allowance; bounded callers account for each dispatch themselves. */
-	maxRetries?: number;
-	/**
-	 * Durable per-request boundary, invoked once per accepted child provider request with the exact
-	 * materialization sent. A child conversation that owns a transcript records its own
-	 * `request_snapshot` here, the same way the foreground lifecycle boundary does for the owner.
-	 */
-	onProviderRequestSnapshot?: AgentLoopConfig["onProviderRequestSnapshot"];
-	borrowProviderSnapshotSource?: AgentLoopConfig["borrowProviderSnapshotSource"];
-	signal?: AbortSignal;
-	/** Required cache policy; isolated calls never inherit a provider default implicitly. */
-	cacheRetention: CacheRetention;
-	/** Provider cache routing shared by matching prefixes, independent of the provider session. */
-	promptCacheKey?: string;
-	/** Stable namespace used to derive provider cache affinity. */
-	laneKind?: string;
-	/**
-	 * An exact provider request to send once, as is: a summarizer extending the lane's sent context (its
-	 * system prompt, tools and messages exactly as last sent, plus one instruction) so the provider serves
-	 * the prefix from cache. It bypasses request planning, which could rewrite the sent messages; the
-	 * lane's budget preflight still runs. Omit `tools` to use this request in place of `messages`. Providing
-	 * `tools`, even an empty list, selects the child loop and its own request planning.
-	 */
-	requestContext?: Context;
-	/**
-	 * The caller's conversation-owned sent-prefix marks, carried across its runs the way root's agent
-	 * carries its own: a run that starts at zero lets the sanitizer and context GC rewrite what the
-	 * provider already has. The child loop writes through it in place.
-	 */
-	prefixState?: ProviderRequestPrefixState;
-	/** Worker-owned history folds, refreshed against its canonical replay on each run. */
-	historyState?: Pick<AgentLoopConfig, "workingHistory" | "toolFailureRecoveryHistory" | "verificationHistory">;
-	/** Prefer exact new-message evidence for a transcript owner that already holds the input history. */
-	returnMessageSuffix?: boolean;
-	/**
-	 * The caller's conversation identity for per-conversation host policy (the reasoning pin, the lane's
-	 * observed cache lifetime). A worker passes the id its cache observations are recorded under.
-	 */
-	conversationId?: string;
-}
-
-export interface IsolatedCompletionResult {
-	text: string;
-	usage: Usage;
-	stopReason: StopReason;
-	/** Provider diagnostic for an error stop; lane owners classify it without parsing transcript history. */
-	errorMessage?: string;
-	/** Present when the error stop is a request refused at provider admission: when admission can next succeed. */
-	providerRefusal?: ProviderAdmissionRefusal;
-	/** Complete child-owned conversation; isolated calls never expose foreground history. */
-	messages?: Message[];
-	/** Exact messages emitted by this run when the caller already owns the input history. */
-	messageSuffix?: Message[];
-}
-
 export interface ResearchLaneRunOutcome {
 	started: boolean;
 	skipReason?: string;
@@ -634,11 +543,6 @@ export interface GoalContinuationTurnOutcome {
 	endedEmpty?: boolean;
 }
 
-/** Provider aborts and terminal errors must never drive another autonomous continuation request. */
-export function isInterruptedAssistantStopReason(stopReason: StopReason | undefined): boolean {
-	return stopReason === "aborted" || stopReason === "error";
-}
-
 export type GoalContinuationLoopStopReason =
 	| "continuation_not_allowed"
 	| "max_turns_reached"
@@ -671,6 +575,33 @@ let streamIdleOptionsOverride: Partial<StreamIdleOptions> | undefined;
 /** Test hook: override stream-idle bounds. Pass undefined to restore user-locked defaults. */
 export function setStreamIdleOptionsForTests(opts: Partial<StreamIdleOptions> | undefined): void {
 	streamIdleOptionsOverride = opts;
+}
+
+/** Instantiate an L6-injected root cowork port without cluttering `AgentSession`'s constructor. */
+export function initSessionCowork(
+	factory: SessionCoworkFactory | undefined,
+	ownsProcessSingletons: boolean,
+	args: {
+		sessionManager: Pick<SessionManager, "getSessionId" | "getCwd">;
+		agentDir: string;
+		settingsManager: { getGlobalSettings?(): unknown };
+		onOwnerSteer: (text: string) => void;
+		onOwnerFollowUp: (text: string) => void;
+	},
+): SessionCoworkPort | undefined {
+	if (!ownsProcessSingletons || !factory) return undefined;
+	return factory({
+		sessionId: args.sessionManager.getSessionId(),
+		agentDir: args.agentDir,
+		getCwd: () => args.sessionManager.getCwd(),
+		getSettings: () =>
+			(args.settingsManager.getGlobalSettings?.() as { cowork?: CoworkSettings } | undefined)?.cowork ?? {
+				autoMode: "auto",
+			},
+		onOwnerSteer: (text) => args.onOwnerSteer(text),
+		onOwnerFollowUp: (text) => args.onOwnerFollowUp(text),
+		onWarning: (msg) => harnessLog.warn("cowork", msg),
+	});
 }
 
 export function getStreamIdleOptionsOverride(): Partial<StreamIdleOptions> | undefined {

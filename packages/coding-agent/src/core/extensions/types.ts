@@ -1232,14 +1232,12 @@ export interface MarkdownTransformerContext {
 
 export type MarkdownTransformer = (markdown: string, context: MarkdownTransformerContext) => string;
 
-// ============================================================================
 // Command Registration
-// ============================================================================
-
 export interface RegisteredCommand {
 	name: string;
 	sourceInfo: SourceInfo;
 	description?: string;
+	concurrency?: "always" | "idle_only";
 	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }

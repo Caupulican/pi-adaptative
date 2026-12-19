@@ -11,7 +11,9 @@
  * nothing else is allowed to invent its own cutoff.
  */
 
-import { YES_NO_BANDS, type YesNoFamily } from "./thresholds.ts";
+import { ADVISORY_NOUL_BAND_THRESHOLDS, YES_NO_BANDS, type YesNoFamily } from "./thresholds.ts";
+
+export { ADVISORY_NOUL_BAND_THRESHOLDS };
 
 export type NoulDirection = "required_true" | "required_false";
 
@@ -34,7 +36,11 @@ export interface NoulBandThresholds {
 	};
 }
 
-/** The gating family: the bands every reader uses when it names no family. */
+/**
+ * The gating family (0.93 / 0.07): safe default when a reader names no family.
+ * Reserved strictly for high-stakes gating and claim-delivery checks; advisory/supervision
+ * callers should pass {@link ADVISORY_NOUL_BAND_THRESHOLDS} (0.75 / 0.25) or a named family.
+ */
 export const DEFAULT_NOUL_BAND_THRESHOLDS: NoulBandThresholds = YES_NO_BANDS.gating;
 
 /** A probability outside [0, 1], or not a number at all, is not an answer. */

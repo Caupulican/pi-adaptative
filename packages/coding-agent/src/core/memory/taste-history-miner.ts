@@ -8,7 +8,7 @@
  */
 import type { Api, Model } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
 import type { RequestSpendBudget } from "../cost/request-spend-budget.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";

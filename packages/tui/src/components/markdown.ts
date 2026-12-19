@@ -1,5 +1,6 @@
 import { Marked, type Token, Tokenizer, type Tokens } from "marked";
 import { type AlertKind, libraryText } from "../library-text.ts";
+import { renderMermaidBox } from "../mermaid-box.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { TerminalRows } from "../terminal-rows.ts";
 import type { Component } from "../tui.ts";
@@ -388,10 +389,22 @@ export class Markdown extends CachedTextComponent implements Component {
 				if (language) rows.push(indent + (label ?? this.theme.codeBlockBorder)(language));
 				else if (surface) rows.push("");
 				const sourceLines = token.text.split("\n");
-				const highlighted = this.theme.highlightCode?.(token.text, language);
-				for (const [lineIndex, sourceLine] of sourceLines.entries()) {
-					rowSurfaces[rows.length] = this.theme.codeLineSurface?.(sourceLine, language);
-					rows.push(`${indent}${highlighted ? (highlighted[lineIndex] ?? "") : this.theme.codeBlock(sourceLine)}`);
+				const renderedDiagram =
+					language === "mermaid"
+						? renderMermaidBox(token.text, Math.max(20, width - visibleWidth(indent)))
+						: undefined;
+				if (renderedDiagram !== undefined) {
+					for (const diagramLine of renderedDiagram.split("\n")) {
+						rows.push(`${indent}${this.theme.codeBlock(diagramLine)}`);
+					}
+				} else {
+					const highlighted = this.theme.highlightCode?.(token.text, language);
+					for (const [lineIndex, sourceLine] of sourceLines.entries()) {
+						rowSurfaces[rows.length] = this.theme.codeLineSurface?.(sourceLine, language);
+						rows.push(
+							`${indent}${highlighted ? (highlighted[lineIndex] ?? "") : this.theme.codeBlock(sourceLine)}`,
+						);
+					}
 				}
 				if (surface) {
 					rows.push("");

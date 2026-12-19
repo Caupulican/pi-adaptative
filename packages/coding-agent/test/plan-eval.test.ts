@@ -3,15 +3,15 @@ import {
 	PLAN_GRAPH_HELDOUT_CASES,
 	PLAN_RESULTS_HELDOUT_CASES,
 	PLAN_RUBRIC_HELDOUT_CASES,
-} from "../src/core/system-one/evals/plan-eval-heldout-cases.ts";
-import { planGraphEvalPasses, runPlanGraphEval } from "../src/core/system-one/evals/plan-graph-eval.ts";
-import { parsePlanEvalArguments, planEvalSource } from "../src/core/system-one/evals/plan-graph-eval-cli.ts";
+} from "../evals/system-one/plan-eval-heldout-cases.ts";
+import { planGraphEvalPasses, runPlanGraphEval } from "../evals/system-one/plan-graph-eval.ts";
+import { parsePlanEvalArguments, planEvalSource } from "../evals/system-one/plan-graph-eval-cli.ts";
 import {
 	measurePlanResults,
 	PLAN_RESULTS_QUESTIONS,
 	planResultsEvalPasses,
-} from "../src/core/system-one/evals/plan-results-eval.ts";
-import { measurePlanRubric, planRubricEvalPasses } from "../src/core/system-one/evals/plan-rubric-eval-cases.ts";
+} from "../evals/system-one/plan-results-eval.ts";
+import { measurePlanRubric, planRubricEvalPasses } from "../evals/system-one/plan-rubric-eval-cases.ts";
 import type { OperationEffectEngine } from "../src/core/system-one/operation-classifier.ts";
 import { PLAN_GRAPH_REVIEW_LIMITS } from "../src/core/system-one/plan-graph-review.ts";
 

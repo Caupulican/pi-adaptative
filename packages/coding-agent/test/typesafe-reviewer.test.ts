@@ -41,7 +41,7 @@ it("owns review evidence once and keeps expected verdicts out of the evaluation"
 
 it.each([
 	["status", 10_000],
-	["evaluate", 50_000],
+	["evaluate", 12_000],
 ] as const)("keeps the %s deadline and its failure contract", async (call, ms) => {
 	vi.useFakeTimers();
 	const entered = Promise.withResolvers<AbortSignal>();

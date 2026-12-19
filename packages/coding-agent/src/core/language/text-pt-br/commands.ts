@@ -58,6 +58,9 @@ export const COMMANDS = {
 	fast: "Ligar ou desligar o nível Fast (prioritário) do modelo (/fast [on|off|priority|ultrafast|status])",
 	ultrafast: "Ligar ou desligar o nível Ultrafast do modelo (/ultrafast [on|off|status])",
 	profiles: "Selecionar um perfil de runtime para esta sessão",
+	orchestrator: "Inspecionar ou trocar perfis declarativos de Swarm (/orchestrator [status|list|use <id>|clear])",
+	cowork:
+		"Gerenciar a janela viva de revisão do lazygit (/cowork [open|close|auto|manual|off|status|accept|clear-blocks])",
 	"scoped-models": "Ativar ou desativar modelos no ciclo do Ctrl+P",
 	export: "Exportar a sessão (HTML por padrão, ou informe o caminho: .html/.jsonl)",
 	import: "Importar e retomar uma sessão a partir de um arquivo JSONL",

@@ -570,7 +570,6 @@
     "packages/coding-agent/src/core/system-one/completion-evidence-gaps.ts",
     "packages/coding-agent/src/core/system-one/completion-proof.ts",
     "packages/coding-agent/src/core/system-one/controller.ts",
-    "packages/coding-agent/src/core/system-one/evals/autonomy-benchmark.ts",
     "packages/coding-agent/src/core/system-one/execution-state.ts",
     "packages/coding-agent/src/core/system-one/index.ts",
     "packages/coding-agent/src/core/system-one/model-evaluation-batches.ts",
@@ -838,6 +837,6 @@
     "packages/coding-agent/src/modes/interactive/usage-commands.ts",
     "packages/coding-agent/src/modes/interactive/workbench-controller.ts",
     "packages/coding-agent/src/modes/interactive/workbench-workspace.ts",
-    "packages/coding-agent/src/modes/termination-signals.ts"
+    "packages/coding-agent/src/modes/shared/termination-signals.ts"
   ]
 }

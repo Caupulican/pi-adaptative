@@ -1,5 +1,4 @@
 import chalk from "chalk";
-import { selectConfig } from "./cli/config-selector.ts";
 import {
 	APP_NAME,
 	detectInstallMethod,
@@ -13,6 +12,7 @@ import {
 import { DefaultPackageManager } from "./core/package-manager.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts";
+import { selectConfig } from "./modes/interactive/standalone/config-selector.ts";
 import { spawnProcess, waitForChildProcess, waitForChildProcessWithTermination } from "./utils/child-process.ts";
 
 export type PackageCommand = "install" | "remove" | "update" | "list";

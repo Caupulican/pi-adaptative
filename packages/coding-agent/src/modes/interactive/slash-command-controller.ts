@@ -24,13 +24,15 @@ import type { ManagedMemoryTarget } from "../../core/memory/providers/file-store
 import { recordLessonCandidate } from "../../core/proof/lesson-candidates.ts";
 import { getSharedAccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { MemorySystem } from "../../core/settings/settings-schema.ts";
+import { isForegroundTurnLive } from "../../core/slash-commands.ts";
 import type { SessionManager } from "../../kernel/node.ts";
-import { primaryKeyText } from "../../presentation/keybinding-hints.ts";
+import { keyText, primaryKeyText } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import type { BashExecutionComponent } from "./components/bash-execution.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import type { FooterComponent } from "./components/footer.ts";
+import { showInspectionOverlay } from "./components/inspection-overlay.ts";
 import { type ShortcutSection, ShortcutsWindow } from "./components/shortcuts-window.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import * as configBackup from "./config-backup.ts";
@@ -486,6 +488,32 @@ export class SlashCommandController {
 	}
 
 	handleSessionCommand(): void {
+		if (isForegroundTurnLive(this.host.session)) {
+			const innerWidth = Math.max(36, Math.min(96, Math.max(40, this.host.ui.terminal.columns - 8)) - 4);
+			const parts: string[] = [];
+			sessionFlows.handleSessionCommand({
+				session: this.host.session,
+				sessionManager: this.host.sessionManager,
+				chatContainer: {
+					addChild: (component) => {
+						if (component instanceof Text) {
+							parts.push(
+								component
+									.render(innerWidth)
+									.map((line) => line.replace(/ +$/, ""))
+									.join("\n"),
+							);
+						}
+					},
+				},
+				ui: {
+					requestRender: () => {
+						if (parts.length) showInspectionOverlay(this.host.ui, "/session", parts.join("\n"));
+					},
+				},
+			});
+			return;
+		}
 		sessionFlows.handleSessionCommand({
 			session: this.host.session,
 			sessionManager: this.host.sessionManager,
@@ -673,4 +701,27 @@ export class SlashCommandController {
 	handleCompactCommand(customInstructions?: string): Promise<void> {
 		return resourceShellCommands.handleCompactCommand(this.host, customInstructions);
 	}
+}
+
+/** Allow read-only `/tree` browsing while a foreground turn is live, but block branch mutations. */
+export function withLiveTreeGuard(host: sessionFlows.SessionFlowHost): sessionFlows.SessionFlowHost {
+	const session = host.session;
+	const guardedNavigateTree: typeof session.navigateTree = (targetId, options) => {
+		if (isForegroundTurnLive(session)) {
+			const warning = interfaceText().interactive.foregroundBusy("tree", keyText("app.interrupt"));
+			const warn = (host as { showWarning?: (message: string) => void }).showWarning;
+			if (warn) warn(warning);
+			else host.showError(warning);
+			return Promise.resolve({ cancelled: true });
+		}
+		return session.navigateTree(targetId, options);
+	};
+	const guardedSession = new Proxy(session, {
+		get(target, prop) {
+			if (prop === "navigateTree") return guardedNavigateTree;
+			const value = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { ...host, session: guardedSession };
 }

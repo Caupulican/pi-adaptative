@@ -6,6 +6,7 @@ import { streamSimple } from "@caupulican/pi-ai/stream";
 import { VERSION, VERSION_SOURCE_AVAILABLE } from "../config.ts";
 import type { Agent } from "../kernel/agent.ts";
 import type { CompactionResult, CompactionSettings } from "../kernel/compaction/compaction.ts";
+import type { SessionCoworkPort } from "../kernel/cowork-contracts.ts";
 import { messageRevision } from "../kernel/message-revision.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -184,7 +185,6 @@ import { appendLearningDecisionSnapshot, getLearningDecisionSnapshots } from "./
 import { type CurationProposals, SkillCurator } from "./learning/skill-curator.ts";
 import { LocalPrefixWarmController } from "./local-prefix-warm-controller.ts";
 import { LocalRuntimeController } from "./local-runtime-controller.ts";
-import { ActiveBranchProbe } from "./memory/active-branch-probe.ts";
 import { ContinuousChatPrefixSource, continuousChatPrefixOf } from "./memory/continuous-chat-compaction-adapter.ts";
 import {
 	type ContinuousChatWire,
@@ -363,6 +363,7 @@ import {
 	getStreamIdleOptionsOverride,
 	type IsolatedCompletionOptions,
 	type IsolatedCompletionResult,
+	initSessionCowork,
 	isInterruptedAssistantStopReason,
 	type ModelCycleResult,
 	type PromptOptions,
@@ -695,6 +696,8 @@ export class AgentSession {
 	/** Admitted outward-facing tool calls still running; DELIVER ends when the last one ends. */
 	private readonly _deliveryToolCalls = new Set<string>();
 	private _operatorBlocker?: string;
+	/** Root-session live cowork binding (managed lazygit review window & verdicts). */
+	readonly cowork: SessionCoworkPort | undefined;
 	private _unsubscribeIdleOccupancy?: () => void;
 
 	constructor(config: AgentSessionConfig) {
@@ -709,6 +712,13 @@ export class AgentSession {
 		);
 		this.agent = config.agent;
 		this.settingsManager = config.settingsManager;
+		this.cowork = initSessionCowork(config.createCowork, this._caps.ownsProcessSingletons, {
+			sessionManager: config.sessionManager,
+			agentDir,
+			settingsManager: this.settingsManager,
+			onOwnerSteer: (t) => void this.steer(t),
+			onOwnerFollowUp: (t) => void this.followUp(t),
+		});
 		this.capabilityEnvelope = config.capabilityEnvelope;
 		this._modelAccess.pinned = config.pinnedModel === true;
 		this._onClosingWarnings = config.onClosingWarnings ?? writeTerminalWarnings;
@@ -1493,28 +1503,6 @@ export class AgentSession {
 				// The signal `runIsolatedCompletion` admits every compaction under; dispose aborts it before the chat stops.
 				closing: this._reflectionAbort.signal,
 			},
-			hierarchy: {
-				// The configured summary model resolves through the one lane-model boundary: configured and
-				// authenticated models only, no second router and no credential client.
-				summarizer: {
-					captureUsageOrigin: () => this._semanticUsage.captureOrigin(),
-					resolveModel: (reference) => historyModels.resolveModel(reference),
-					runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
-					recordHistoryUsage: (usage, call) => this._semanticUsage.recordHistoryUsage(usage, call),
-				},
-				activeBranch: new ActiveBranchProbe(this.sessionManager),
-				// The judge that admits model summaries is the session's one recording System One engine, so its
-				// usage reaches the session ledger and its judgments the Jev ledger like every other evaluation.
-				getAdmissionEngine: () => this._semanticPlane.recordingSemanticEngine(),
-				recordUsage: (receipt) => {
-					// Admission keeps its receipt until this confirms the identical row; a pending one stays owed.
-					const outcome = this._semanticUsage.confirm(receipt);
-					if (outcome.kind !== "physically_recorded") throw new Error(outcome.cause);
-				},
-				time: config.timers.port("history"),
-				isForegroundBusy: () => this._foregroundRecovery.isBusy,
-				subscribeForegroundActivity: (listener) => this._foregroundRecovery.subscribeActivity(listener),
-			},
 		});
 		this._compactionSupport = new CompactionSupport({
 			getModel,
@@ -2093,7 +2081,11 @@ export class AgentSession {
 							() => this._edgeIntent.canWriteSettings(),
 						)
 					: undefined,
-			getBackgroundLaneTools: () => this._backgroundLanes.createBackgroundLaneTools(),
+			getBackgroundLaneTools: () => [
+				...this._backgroundLanes.createBackgroundLaneTools(),
+				...(config.extraTools ?? []),
+				...(this.cowork ? [this.cowork.createToolDefinition() as ToolDefinition] : []),
+			],
 			getBaseToolsOverride: () => this._baseToolsOverride,
 			getShellOperations: () => this._shellOperations,
 			getRequestedActiveToolNames: () => this._requestedActiveToolNames,
@@ -2465,6 +2457,7 @@ export class AgentSession {
 			noteOwnedWrites: (paths, cwd) => {
 				const objectiveId = this.objectiveMutationId();
 				for (const filePath of paths) this._mutationLedger.recordOwnedWrite(objectiveId, cwd, filePath);
+				this.cowork?.notifyCodeModified(cwd);
 			},
 			noteShellMutation: () => this._mutationLedger.markShellUnsafe(this.objectiveMutationId()),
 			repositoryObserver: this._repositoryObserver,
@@ -3505,6 +3498,8 @@ export class AgentSession {
 		];
 		for (const ended of processesEnded) trackRequired(() => ended);
 		track(() => this._backgroundLanes.channels.stop());
+		const cowork = this.cowork;
+		if (cowork) track(() => cowork.dispose());
 		safely(() => this._localRuntimeController.dispose());
 		safely(() => this._reflection.dispose());
 		const lanesEnded = Promise.resolve().then(() => this._backgroundLanes.abortInFlightLanes());

@@ -1,7 +1,7 @@
 /** The session model as a judge for knowledge and routine intake: one isolated, bounded and accounted structured submission. */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import {
 	countsAgainstDollars,
 	RequestSpendBudget,

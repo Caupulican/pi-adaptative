@@ -258,7 +258,7 @@ async function createSessionManager(
 		if (!hasHumanUI) {
 			refuseInvocation("Error: --resume requires --session-mode user; use --session <id> for workers.");
 		}
-		const { selectSession } = await import("./cli/session-picker.ts");
+		const { selectSession } = await import("./modes/interactive/standalone/session-picker.ts");
 		const selectedPath = await selectSession(settingsManager, cwd, sessionDir);
 		if (!selectedPath) cancelSessionSelection("No session selected");
 		return openSession(selectedPath, sessionDir);
@@ -453,7 +453,7 @@ async function promptForMissingSessionCwd(
 ): Promise<string | undefined> {
 	const [{ ExtensionSelectorComponent }, { runStandaloneScreen }] = await Promise.all([
 		import("./modes/interactive/components/extension-selector.ts"),
-		import("./cli/standalone-screen.ts"),
+		import("./modes/interactive/standalone/standalone-screen.ts"),
 	]);
 	return runStandaloneScreen<string | undefined>(settingsManager, (ui, finish) => {
 		const component = new ExtensionSelectorComponent(

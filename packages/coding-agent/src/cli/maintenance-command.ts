@@ -5,7 +5,7 @@
  */
 
 import { APP_NAME } from "../config.ts";
-import { DECISIONS_COMMAND } from "./fast-command-ids.ts";
+import { DECISIONS_COMMAND } from "../kernel/cli-command-ids.ts";
 
 export const ACCOUNTING_RECONCILE_HELP =
 	"accounting-reconcile [--cwd <path> | --session <file> | --all]  Recover historical accounting without starting a model";

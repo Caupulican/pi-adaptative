@@ -1,13 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ProviderAdmissionRefusal } from "./refusal.ts";
+import type { ProviderAdmissionRefusal, ProviderRequestLane } from "../../kernel/isolated-completion.ts";
 
-/**
- * Which kind of work a provider request serves. The owner's own turn is `foreground`; a delegated
- * worker's requests (its provider turns and its compactions) are `worker`; every other isolated
- * completion (reflection, research, curation, judges) is `background`. Admission treats the lanes
- * differently: the foreground is never made to wait for a shared account, the other two yield.
- */
-export type ProviderRequestLane = "foreground" | "worker" | "background";
+export type { ProviderRequestLane };
 
 /**
  * The lane one piece of work runs in, and the admission refusal its requests met. A completion loop turns a refused

@@ -1,0 +1,140 @@
+{
+	"schemaVersion": 2,
+	"profileId": "balanced-swarm",
+	"name": "Balanced Swarm",
+	"description": "Coordinated planner, explorer, implementer, and cross-provider verifier swarm with direct handoffs.",
+	"entryAgent": "orchestrator",
+	"maxHandoffs": 10,
+	"maxTurnsPerAgent": 12,
+	"warmSpecialistLimit": 4,
+	"modelRouter": {
+		"enabled": true,
+		"selectionMode": "hybrid",
+		"poolPreference": "subscription-first",
+		"cheapModel": "google-antigravity/gemini-3-flash",
+		"mediumModel": "xai/grok-4.7",
+		"expensiveModel": "openai-codex/gpt-6.3-astra",
+		"cheapThinking": "low",
+		"mediumThinking": "medium",
+		"expensiveThinking": "high",
+		"hmoePreset": "balanced",
+		"hmoeTeamStrategy": "independent_verifier",
+		"hmoeIndependence": "distinct_provider"
+	},
+	"advisor": {
+		"enabled": true,
+		"model": "google-antigravity/gemini-3-pro",
+		"thinkingLevel": "medium",
+		"planThinkingLevel": "high",
+		"timeoutMs": 90000
+	},
+	"agents": {
+		"orchestrator": {
+			"role": "orchestrator",
+			"description": "Routes work directly across planning, exploration, implementation, and verification.",
+			"instructions": "Triage the task and hand off directly to the best specialist. Do not redo specialist work inline.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "medium" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "medium" },
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "medium" }
+				]
+			},
+			"allowedHandoffs": ["planner", "explorer", "implementer", "verifier"],
+			"capabilities": ["filesystem.read", "repo.read", "workflow.plan", "workflow.delegate"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "delegate"],
+			"readOnly": true,
+			"requireIndependentVerification": true,
+			"verificationAgentId": "verifier",
+			"budget": { "maxTokens": 120000, "maxWallClockMs": 600000, "maxToolCalls": 40 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 660000,
+			"maxTurns": 10
+		},
+		"planner": {
+			"role": "planner",
+			"description": "Decomposes ambiguous work into concrete steps and hands off to explorer or implementer.",
+			"instructions": "Produce a minimal, dependency-ordered plan in shared context and transfer control to explorer or implementer.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "high" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "medium" }
+				]
+			},
+			"allowedHandoffs": ["explorer", "implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read", "workflow.plan"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read"],
+			"readOnly": true,
+			"budget": { "maxTokens": 100000, "maxWallClockMs": 300000, "maxToolCalls": 30 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 360000,
+			"maxTurns": 8
+		},
+		"explorer": {
+			"role": "explorer",
+			"description": "Fast read-only repository mapper that records exact findings in shared context.",
+			"instructions": "Locate exact files, symbols, and constraints quickly without editing files, then hand off with findings.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-flash", "thinkingLevel": "low" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "low" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "low" }
+				]
+			},
+			"allowedHandoffs": ["planner", "implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read"],
+			"readOnly": true,
+			"budget": { "maxTokens": 80000, "maxWallClockMs": 180000, "maxToolCalls": 40 },
+			"maxConcurrent": 3,
+			"leaseTtlMs": 240000,
+			"maxTurns": 10
+		},
+		"implementer": {
+			"role": "implementer",
+			"description": "Surgical code editor that hands completed diffs to the independent verifier.",
+			"instructions": "Make the smallest complete change matching existing conventions, patch changed files into context, and hand off to verifier.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "high" },
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "high" }
+				]
+			},
+			"allowedHandoffs": ["verifier", "explorer", "orchestrator"],
+			"capabilities": ["filesystem.read", "filesystem.write", "repo.read", "process.exec", "tests.execute"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "edit", "write", "bash"],
+			"budget": { "maxTokens": 200000, "maxWallClockMs": 600000, "maxToolCalls": 80 },
+			"maxConcurrent": 2,
+			"leaseTtlMs": 660000,
+			"maxTurns": 14
+		},
+		"verifier": {
+			"role": "verifier",
+			"description": "Independent cross-provider reviewer validating diffs, contracts, and edge cases.",
+			"instructions": "Review the changed surface independently against requirements. Hand back to implementer on concrete defects or finish with findings.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "high" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "high" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" }
+				]
+			},
+			"allowedHandoffs": ["implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read", "tests.execute"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "bash"],
+			"readOnly": true,
+			"requireIndependentProviderFrom": ["implementer"],
+			"budget": { "maxTokens": 120000, "maxWallClockMs": 360000, "maxToolCalls": 40 },
+			"maxConcurrent": 2,
+			"leaseTtlMs": 420000,
+			"maxTurns": 10
+		}
+	}
+}

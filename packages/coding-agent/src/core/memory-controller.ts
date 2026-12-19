@@ -1,6 +1,5 @@
 /** Owns memory and knowledge projections; provider-request context admits and commits each versioned plan. */
 
-import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../kernel/harness-log.ts";
@@ -9,7 +8,7 @@ import type { SessionEntriesPersistedEvent } from "../kernel/session/session-man
 import { HOST_REQUEST_ONLY_DETAILS } from "../kernel/transient-records.ts";
 import { causeHeadline } from "../kernel/utils/error-text.ts";
 import { sha256Json } from "../kernel/utils/sha256.ts";
-import { configFile, okfMemoryDir, projectMemoryDir } from "./agent-paths.ts";
+import { configFile, okfMemoryDir, projectMemoryDir, stateFile } from "./agent-paths.ts";
 import { collectCurrentWorkMemory } from "./context/current-work-memory.ts";
 import { createFileStoreMemoryProvider } from "./context/file-store-memory-provider.ts";
 import { providerTransient } from "./context/host-transient.ts";
@@ -21,7 +20,6 @@ import {
 	type MemoryRetrievalDiagnostics,
 	sanitizeMemoryRetrievalReportForDiagnostics,
 	sanitizeTranscriptHistoryForDiagnostics,
-	type TranscriptHierarchyStatus,
 	type TranscriptHistoryStatus,
 	type TranscriptMemoryDiagnostics,
 } from "./context/memory-diagnostics.ts";
@@ -64,14 +62,16 @@ import { bindExtensionContextProjection } from "./extensions/extension-context-p
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { MemoryProvider } from "./extensions/types.ts";
 import type { GoalState } from "./goals/goal-state.ts";
-import type { ActiveBranchView } from "./memory/active-branch-probe.ts";
 import {
 	type ContinuousChatAccountingHoldDiagnostic,
 	repairContinuousChatAccountingHold,
 } from "./memory/continuous-chat-accounting-health.ts";
 import type { ContinuousChatCompactionAdapterPort } from "./memory/continuous-chat-compaction-adapter.ts";
 import { ContinuousChatHost, type ContinuousChatHostPorts } from "./memory/continuous-chat-host.ts";
-import { createContinuousChatLegacySource } from "./memory/continuous-chat-migration.ts";
+import {
+	createContinuousChatLegacySource,
+	createPriorForgottenSessionSource,
+} from "./memory/continuous-chat-migration.ts";
 import {
 	CONTINUOUS_CHAT_LANE_IMAGE_MAX_BYTES,
 	CONTINUOUS_CHAT_LANE_PAGE_BYTES,
@@ -118,8 +118,6 @@ import { type LaneKnowledgeSelection, projectLaneKnowledge } from "./memory/lane
 import {
 	LANE_CHAT_OVER_ROOM_TEXT,
 	LANE_EXPANSION_OVER_ROOM_TEXT,
-	LANE_FRONTIER_BUDGET_SHARE,
-	LANE_FRONTIER_HEADING,
 	LANE_HANDLE_HINT,
 	LANE_HISTORY_NOT_HELD_TEXT,
 	LANE_MEMORY_UNAVAILABLE_TEXT,
@@ -181,22 +179,15 @@ import {
 	userReportingRequirements,
 } from "./memory/reporting-requirement-exposure.ts";
 import {
-	type FrontierBranchFence,
-	type TranscriptFrontierState,
-	TranscriptHierarchyHost,
-	type TranscriptHierarchyHostDeps,
-	type TranscriptHistorySettings,
-} from "./memory/transcript-hierarchy-host.ts";
-import {
 	formatTranscriptSourceHandle,
 	MEMORY_RETRIEVAL_DISABLED_REASON,
 	parseTranscriptNodeHandle,
 	parseTranscriptSourceHandle,
 	TRANSCRIPT_FOREGROUND_READ_MS,
-	TRANSCRIPT_FRONTIER_CUSTOM_TYPE,
 	TRANSCRIPT_RECALL_RESULT_MARKER,
 	type TranscriptSourceReader,
 } from "./memory/transcript-memory-contracts.ts";
+
 import {
 	expandTranscriptNode,
 	openTranscriptSource,
@@ -205,7 +196,6 @@ import {
 	type TranscriptNodeExpander,
 	type TranscriptSummaryLookup,
 } from "./memory/transcript-source-tools.ts";
-import { TranscriptSummaryStore } from "./memory/transcript-summary-store.ts";
 import { userPersonaRecords } from "./memory/user-persona-context.ts";
 import type {
 	UserPreferenceAdmissionRequest,
@@ -244,25 +234,27 @@ export interface MemoryControllerSettingsSource {
 	getLearningPolicySettings(): ResolvedLearningPolicySettings;
 	setMemorySystem(system: MemorySystem, scope?: SettingsScope): void;
 	/** Opt-in summary hierarchy settings. Absent in narrow hosts: the hierarchy is then off. */
-	getMemoryHistorySettings?(): TranscriptHistorySettings;
+	getMemoryHistorySettings?(): {
+		hierarchy: boolean;
+		summaryModel: string | undefined;
+		allowExternalSummaryEgress: boolean;
+		allowExternalAdmissionEgress: boolean;
+		maxConcurrentSummaries: number;
+		frontierMaxBytes: number;
+		retentionDays: number | undefined;
+	};
 	/** Effective-settings change event; the hierarchy restarts when a setting that shapes it changed. */
 	subscribeChanges?(listener: () => void): () => void;
 }
 
 const RETIREMENT_FAILURE = "Memory activation could not retire prior work";
-const HISTORY_FRONTIER_CLEARED_TEXT =
-	"HISTORY FRONTIER: none. Earlier history frontier records are stale (the summary hierarchy is off, has nothing for this session yet, does not fit this model's budget, or the conversation has not been compacted); search memory history when earlier conversation matters.";
 function wrapperReserve(source: string) {
 	const reserve = memoryTextReserve(wrapMemoryBlock("", source));
 	reserve.lines--; // The content fills the empty middle line.
 	return reserve;
 }
-const HISTORY_FRONTIER_WRAPPER = wrapperReserve("memory:history-frontier");
 const EVIDENCE_WRAPPER = wrapperReserve("memory:tiered");
 const LANE_WRAPPER = wrapperReserve("worker-memory");
-const LANE_FRONTIER_FRAME = laneRecordReserve(LANE_FRONTIER_HEADING);
-/** Share of the one memory allowance the root frontier may take (bytes, tokens and lines). */
-const HISTORY_FRONTIER_BUDGET_SHARE = 0.5;
 
 export { MEMORY_EVIDENCE_CUSTOM_TYPE };
 
@@ -343,12 +335,6 @@ const POLICY_BLOCKED_HISTORY_READER: TranscriptSourceReader = {
 	readSource: async () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
 	coverage: () => undefined,
 	observationCurrent: () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
-};
-const POLICY_BLOCKED_HISTORY_EXPANDER: TranscriptNodeExpander = {
-	expand: async () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
-};
-const POLICY_BLOCKED_SUMMARY_LOOKUP: TranscriptSummaryLookup = {
-	summariesFor: async () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
 };
 
 /** The pre-compression handoff: each provider's insight is a whole record; one that does not fit is left out and counted. */
@@ -462,17 +448,6 @@ export interface MemoryControllerDeps {
 	continuousChat?: ContinuousChatHostPorts;
 	/** The provider request runtime the chat projects each turn onto. ICM cannot start without it. */
 	providerRequest?: Pick<ProviderRequestRuntimeController, "setPlanProjection">;
-	/**
-	 * What the summary hierarchy needs from the session: the model registry, the isolated-completion
-	 * boundary, the usage ledger and the foreground activity signal. Absent in narrow hosts: no hierarchy.
-	 */
-	hierarchy?: Pick<
-		TranscriptHierarchyHostDeps,
-		"summarizer" | "isForegroundBusy" | "subscribeForegroundActivity" | "getAdmissionEngine" | "recordUsage" | "time"
-	> & {
-		/** The live branch position, so the frontier only ever describes the active ancestry. */
-		activeBranch: ActiveBranchView;
-	};
 }
 
 /** Extension-contributed memory state staged across an atomic runtime reload. */
@@ -530,8 +505,6 @@ export type MemoryOperatorPort = Pick<
 export class MemoryController {
 	private readonly _icmProviderContextVisibility = new ProviderContextVisibility(true);
 	private readonly _inlineProviderContextVisibility = new ProviderContextVisibility(false);
-	/** Stable for this controller generation so an appended frontier preserves the provider-visible prompt prefix. */
-	private readonly _historyFrontierBoundaryNonce = randomBytes(16).toString("hex");
 	private _memoryOkfProvider: ContextMemoryProvider | undefined = undefined;
 	private _localGraphProvider: ContextMemoryProvider | undefined = undefined;
 	private _localGraphResolved = false;
@@ -567,9 +540,6 @@ export class MemoryController {
 	private _knowledgeReadFailure: string | undefined;
 	private readonly _reportingAdmission = new OwnerReportingAdmission();
 	private readonly _reportingExposure = new ReportingRequirementExposure();
-	/** Summary hierarchy host, attached to the root history backend in either memory system; absent in narrow hosts. */
-	private readonly _hierarchy: TranscriptHierarchyHost | undefined;
-	private readonly _activeBranch: ActiveBranchView | undefined;
 	private _unsubscribeSettingsChanges: (() => void) | undefined;
 	private _unsubscribeSettingsRecovery: (() => void) | undefined;
 	private _summarySettingsFailure: string | undefined;
@@ -592,8 +562,6 @@ export class MemoryController {
 	private _memoryContentRevision = 0;
 	/** Active equivalent reads only. Completed snapshots are not cached across possible external file changes. */
 	private readonly _laneMemoryReads = new MemoryReadFlights(TRANSCRIPT_FOREGROUND_READ_MS);
-	/** Whether the latest request's history frontier was confirmed against the store (see `runMemoryRetrieval`). */
-	private _frontierConfirmed = false;
 	private _transitioning = false;
 	private _initializationFailed = false;
 
@@ -601,29 +569,13 @@ export class MemoryController {
 
 	constructor(deps: MemoryControllerDeps) {
 		this.deps = deps;
-		const hierarchy = deps.hierarchy;
-		this._activeBranch = hierarchy?.activeBranch;
-		if (hierarchy) {
-			const { activeBranch: _activeBranch, ...hostDeps } = hierarchy;
-			this._hierarchy = new TranscriptHierarchyHost({
-				...hostDeps,
-				getAgentDir: () => deps.getAgentDir(),
-				getSessionId: () => deps.getSessionId(),
-				projectId: () => this._projectId(),
-				ownsHistory: () => deps.standing.ownsHistory,
-				getHistorySettings: () => this._historySettings(),
-				isRetrievalEnabled: () => deps.getSettingsManager().getMemoryRetrievalSettings().enabled,
-				emitWarning: (message) => deps.emitWarning(message),
-			});
-		}
-		// Settings that shape the coordinator or ICM continuous chat are applied on the change event, never by polling.
+		// Settings that shape ICM continuous chat are applied on the change event, never by polling.
 		this._unsubscribeSettingsChanges = deps.getSettingsManager().subscribeChanges?.(() => {
 			this._settingsChanged();
 		});
 	}
 
 	private _settingsChanged(): void {
-		void this._hierarchy?.settingsChanged();
 		// A raised daily limit lifts the summaries' hold now, not at the next arrival.
 		this._continuousChat?.runtime.holdMayHaveLifted();
 		this._reconcileContinuousChat();
@@ -721,25 +673,12 @@ export class MemoryController {
 		void this.initialize("recovery").finally(release);
 	}
 
-	private _historySettings(): TranscriptHistorySettings {
-		const settings: TranscriptHistorySettings = this.deps.getSettingsManager().getMemoryHistorySettings?.() ?? {
-			hierarchy: false,
-			summaryModel: undefined,
-			allowExternalSummaryEgress: false,
-			allowExternalAdmissionEgress: false,
-			maxConcurrentSummaries: 1,
-			frontierMaxBytes: 0,
-			retentionDays: undefined,
-		};
-		// ICM's continuous chat is the one summary tree of an ICM root: the transcript hierarchy never runs beside it.
-		return this.deps.getSettingsManager().getMemorySystem() === "icm" ? { ...settings, hierarchy: false } : settings;
-	}
-
-	/** Repair an unknown permanent forget state on the operator's explicit, loss-acknowledging command. */
+	/** Retired summary hierarchy forget-state repair; returns explicit unavailable notice. */
 	async repairHistoryForgetState(): Promise<{ ok: boolean; message: string }> {
-		if (!this._hierarchy)
-			return { ok: false, message: "The summary hierarchy is not available in this session; nothing was repaired." };
-		return this._hierarchy.repairForgetState();
+		return {
+			ok: false,
+			message: "The summary hierarchy has been retired; ICM continuous chat is the active memory system.",
+		};
 	}
 
 	/** Read-only inspection of any owner-actionable unresolved continuous-chat summary accounting hold. */
@@ -759,24 +698,12 @@ export class MemoryController {
 		});
 	}
 
-	/** Forget one session's derived history summaries; the canonical session is untouched. */
-	async forgetHistorySession(sessionId: string): Promise<{ ok: boolean; message: string }> {
-		if (!this._hierarchy)
-			return {
-				ok: false,
-				message: "The summary hierarchy is not available in this session; nothing was forgotten.",
-			};
-		const outcome = await this._hierarchy.forgetSession(sessionId);
-		return outcome.status === "forgotten"
-			? {
-					ok: true,
-					message: `Forgot the derived history summaries of session ${sessionId}; its transcript is untouched and it will not be summarized again.`,
-				}
-			: // The refusal's own reason, unchanged: it may say nothing was forgotten, or that a later step was refused.
-				{
-					ok: false,
-					message: `Forgetting session ${sessionId} did not complete: ${reasonSentence(outcome.reason)}`,
-				};
+	/** Retired summary hierarchy forget command; returns explicit unavailable notice. */
+	async forgetHistorySession(_sessionId: string): Promise<{ ok: boolean; message: string }> {
+		return {
+			ok: false,
+			message: "The summary hierarchy has been retired; nothing was forgotten.",
+		};
 	}
 
 	getActiveMemorySystem(): MemorySystem | undefined {
@@ -920,7 +847,6 @@ export class MemoryController {
 		mode: "shutdown" | "reload" | "keep-chat",
 	): () => Promise<void> {
 		this._fileStoreWriter = undefined;
-		const hierarchyStopped = this._hierarchy?.detach();
 		const recallStopped = this._transcriptRecall?.shutdown();
 		const continuousChatStopped = mode === "keep-chat" ? undefined : this._releaseContinuousChat(readsStopped);
 		const knowledgeStopped = this._stopKnowledgeCollector();
@@ -934,7 +860,6 @@ export class MemoryController {
 		const draining = Promise.allSettled([
 			readsStopped,
 			recallStopped,
-			hierarchyStopped,
 			continuousChatStopped,
 			knowledgeStopped,
 			mode === "shutdown" ? this._lifecycleTail : undefined,
@@ -1059,11 +984,6 @@ export class MemoryController {
 			migrate: this.deps.migrateOwnerPreferenceProofs,
 		});
 		if (!this._legacyMemoryEnabled()) return emptyMemoryRetrievalReport(0);
-		// The frontier composed synchronously after this call stands only if its mirror still reflects the store: confirmed
-		// here, at the planner's awaited boundary, once per request, and consumed by {@link _composeHistoryFrontier}.
-		this._frontierConfirmed = this._hierarchy
-			? await this._hierarchy.confirmFrontier(Date.now() + TRANSCRIPT_FOREGROUND_READ_MS)
-			: true;
 		const generation = this._memoryGeneration;
 		let queriedLongTerm = false;
 		let queriedTranscript = false;
@@ -1391,27 +1311,18 @@ export class MemoryController {
 		const headroom = this.deps.getPromptHeadroom?.(messages);
 		const queryPass = source?.queriedLongTerm === true || source?.queriedTranscript === true;
 		const hasInclusionReport = this._latestMemoryPromptInclusionReport !== undefined;
-		// The live branch's retention at preview: a plan captured before a branch switch or a new compaction is replanned.
-		const branch = this._activeBranch?.snapshot();
-		const compose = () => {
-			// One allowance: the frontier takes its share first (it is the stable record), the evidence block
-			// composes within the rest, so the two can never add up past the headroom-derived budget.
-			const frontier = this._composeHistoryFrontier(headroom);
-			return {
-				frontier,
-				evidence: this._composeMemoryEvidence(report, headroom, queryPass, hasInclusionReport, frontier.reserved),
-				persona: this._userPersonaRecords(headroom),
-			};
-		};
+		const compose = () => ({
+			evidence: this._composeMemoryEvidence(report, headroom, queryPass, hasInclusionReport, NO_FRONTIER_RESERVE),
+			persona: this._userPersonaRecords(headroom),
+		});
 		const composed = compose();
 		const reporting = userReporting(headroom);
 		const requestCurrent = () =>
 			policyCurrent() &&
 			(!source || source.generation === generation) &&
 			revision === this._memoryContentRevision &&
-			this._legacyMemoryEnabled() &&
-			this._activeBranch?.snapshot().retentionRevision === branch?.retentionRevision;
-		const records = [...composed.frontier.records, ...composed.evidence.records, ...composed.persona];
+			this._legacyMemoryEnabled();
+		const records = [...composed.evidence.records, ...composed.persona];
 		return dispatchCurrentMemoryPlan({
 			messages: [...messages, ...records],
 			isCurrent: () => {
@@ -1419,15 +1330,11 @@ export class MemoryController {
 				// A report retrieved under another policy (egress, result cap, contributed providers) is stale.
 				if (source?.policy !== undefined && source.policy !== this._retrievalPolicyKey()) return false;
 				const current = compose();
-				return sameHostRecords(
-					[...current.frontier.records, ...current.evidence.records, ...current.persona],
-					records,
-				);
+				return sameHostRecords([...current.evidence.records, ...current.persona], records);
 			},
 			commit: () => {
 				this._reportingExposure.publish(reporting, requestCurrent);
 				this._publishMemoryEvidence(composed.evidence);
-				this._hierarchy?.noteFrontierState(composed.frontier.state);
 			},
 		});
 	}
@@ -1761,86 +1668,14 @@ export class MemoryController {
 	 * stay visible), or the reason there is no compaction. The frontier describes only history compacted away
 	 * on this branch.
 	 */
-	private _frontierFence(): { fence: FrontierBranchFence } | { state: TranscriptFrontierState } {
-		const retention = this._activeBranch?.retention();
-		if (retention === undefined) return { state: "not_compacted" };
-		return { fence: { standing: (entryId) => retention.standing(entryId) } };
+	/** Summary hierarchy retired; expansion always returns undefined. */
+	private _currentHistoryExpander(_generation: number): TranscriptNodeExpander | undefined {
+		return undefined;
 	}
 
-	/**
-	 * The current session's history frontier as one `transcript_frontier` host record, drawn from the same
-	 * headroom-derived allowance as the evidence block: at most half of it in bytes, in estimated tokens AND in
-	 * lines (any one ceiling alone would let it spend the others and starve the evidence block), further capped by
-	 * `frontierMaxBytes`, wrapper bytes charged. It describes only history compacted away on the live branch:
-	 * what the live context still shows verbatim after the latest compaction (a kept tail, `original-user`
-	 * retention, carried records) is not re-sent, and a mixed node keeps its compacted-away evidence reachable
-	 * by pointer. A frontier whose entries are off the live branch (after a branch switch) is reported as
-	 * `lineage_mismatch` and never shown. It never rewrites a sent record: the
-	 * planner appends a new record only when the content changes and clears the old one in place. When
-	 * there is nothing to show the record is the cleared form, which the planner appends only over an
-	 * earlier frontier record. A frontier that changes after preview makes the plan not current, so the
-	 * change enters the next plan only.
-	 */
-	private _composeHistoryFrontier(headroom: PromptHeadroom | undefined): {
-		records: AgentMessage[];
-		reserved: FrontierReserve;
-		state: TranscriptFrontierState;
-	} {
-		const host = this._hierarchy;
-		if (host === undefined) return { records: [], reserved: NO_FRONTIER_RESERVE, state: "not_running" };
-		const cleared = (state: TranscriptFrontierState) => ({
-			records: [
-				providerTransient(
-					TRANSCRIPT_FRONTIER_CUSTOM_TYPE,
-					HISTORY_FRONTIER_CLEARED_TEXT,
-					HOST_TRANSIENT_CLEARED_DETAILS,
-				),
-			],
-			reserved: NO_FRONTIER_RESERVE,
-			state,
-		});
-		try {
-			const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-			if (!memoryInPrompt(settings)) return cleared("not_running");
-			const fenced = this._frontierFence();
-			if ("state" in fenced) return cleared(fenced.state);
-			if (!this._frontierConfirmed) return cleared("unconfirmed");
-			const budget = this._memoryBudget(settings.maxResults, headroom);
-			const share = shareOfMemoryPromptBudget(budget, HISTORY_FRONTIER_BUDGET_SHARE);
-			const allowance = memoryAllowanceBytes(share) - HISTORY_FRONTIER_WRAPPER.bytes;
-			const allowanceLines = share.maxLines - HISTORY_FRONTIER_WRAPPER.lines;
-			if (allowance <= 0 || allowanceLines <= 0) return cleared("no_room");
-			const preview = host.previewFrontier(allowance, allowanceLines, fenced.fence);
-			if (preview.state !== "shown") return cleared(preview.state);
-			const wrapped = wrapUntrustedText(preview.text, "memory:history-frontier", {
-				nonce: this._historyFrontierBoundaryNonce,
-			});
-			if (!memoryTextFitsBudget(wrapped, share)) return cleared("no_room");
-			return {
-				records: [providerTransient(TRANSCRIPT_FRONTIER_CUSTOM_TYPE, wrapped)],
-				reserved: memoryTextReserve(wrapped),
-				state: "shown",
-			};
-		} catch (error) {
-			// A frontier failure never clears or replaces what is on record, and never fails the request; its cause is
-			// recorded on the coordinator's diagnostics, not lost.
-			host.noteFrontierFault(error);
-			return { records: [], reserved: NO_FRONTIER_RESERVE, state: "not_running" };
-		}
-	}
-
-	/** The summary-hierarchy zoom for one memory generation; disabled retrieval answers with a policy refusal. */
-	private _currentHistoryExpander(generation: number): TranscriptNodeExpander | undefined {
-		if (!this._historyAvailable(generation) || !this._hierarchy) return undefined;
-		if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) return POLICY_BLOCKED_HISTORY_EXPANDER;
-		return this._hierarchy.expander();
-	}
-
-	/** Approved summaries covering history hits, for one memory generation; policy as for the zoom. */
-	private _currentSummaryLookup(generation: number): TranscriptSummaryLookup | undefined {
-		if (!this._historyAvailable(generation) || !this._hierarchy) return undefined;
-		if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) return POLICY_BLOCKED_SUMMARY_LOOKUP;
-		return this._hierarchy.summaryLookup();
+	/** Summary hierarchy retired; summary lookup always returns undefined. */
+	private _currentSummaryLookup(_generation: number): TranscriptSummaryLookup | undefined {
+		return undefined;
 	}
 
 	/** Last admitted provider exposure, never a new read of editable notes or a write made for display. */
@@ -1894,7 +1729,6 @@ export class MemoryController {
 	 */
 	getTranscriptHistoryStatus(): TranscriptHistoryStatus {
 		const enabled = this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled;
-		const hierarchy: TranscriptHierarchyStatus | undefined = this._hierarchy?.status();
 		const recall = this._historyAvailable(this._memoryGeneration) ? this._transcriptRecall : undefined;
 		const health = recall?.health();
 		const availability: TranscriptHistoryStatus["availability"] = !enabled
@@ -1949,7 +1783,6 @@ export class MemoryController {
 					}
 				: {}),
 			admittedInPromptCount: this._latestTranscriptAdmittedCount,
-			...(hierarchy ? { hierarchy } : {}),
 		};
 	}
 
@@ -2620,7 +2453,10 @@ export class MemoryController {
 				sessionFile: this.deps.getSessionFile?.(),
 				legacy: createContinuousChatLegacySource(
 					{ cwd: this.deps.getCwd(), agentDir: this.deps.getAgentDir() },
-					() => new TranscriptSummaryStore({ agentDir: this.deps.getAgentDir(), projectId: this._projectId() }),
+					() =>
+						createPriorForgottenSessionSource(
+							join(stateFile(this.deps.getAgentDir(), "transcript-memory"), this._projectId()),
+						),
 				),
 				subscribeEntriesPersisted: subscribe,
 				warn: (message, hold) => {
@@ -2959,40 +2795,8 @@ export class MemoryController {
 		if (standingRaw.length > 0 && standingText.length === 0) omitted.push("standing memory");
 		if (standingText.length > 0) remaining = reserveMemoryPromptBudget(remaining, laneRecordReserve(standingText));
 
-		// The frontier takes at most half of what is left, in whole node records (bytes, tokens and lines, as at the root).
-		let frontierText = "";
-		let frontierHandles: readonly string[] = [];
-		const fenced = this._frontierFence();
-		const hierarchy = this._hierarchy;
-		// A worker lane's frontier is confirmed against the store like the root's, at this read's awaited boundary.
-		const frontierConfirmed =
-			input.legacy && hierarchy && "fence" in fenced && remaining.enabled
-				? (
-						await this._readLaneMemorySource(
-							JSON.stringify(["frontier", input.generation, input.revision, input.policy]),
-							(read) => hierarchy.confirmFrontier(read.deadlineAt!, read),
-							context,
-						)
-					).value
-				: false;
-		assertMemoryReadActive(context);
-		if (!readCurrent()) throw new LaneMemorySnapshotStaleError();
-		if (frontierConfirmed && hierarchy && "fence" in fenced && remaining.enabled) {
-			const share = shareOfMemoryPromptBudget(remaining, LANE_FRONTIER_BUDGET_SHARE);
-			const allowance = memoryAllowanceBytes(share) - LANE_FRONTIER_FRAME.bytes - 1; // newline after heading
-			const allowanceLines = share.maxLines - LANE_FRONTIER_FRAME.lines;
-			if (allowance > 0 && allowanceLines > 0) {
-				const preview = hierarchy.previewFrontier(allowance, allowanceLines, fenced.fence, "lane");
-				if (preview.state === "shown") {
-					frontierText = [LANE_FRONTIER_HEADING, preview.text].join("\n");
-					frontierHandles = preview.sourceHandles;
-					evidence.push(preview.evidence);
-				}
-			}
-			if (frontierText.length > 0) {
-				remaining = reserveMemoryPromptBudget(remaining, laneRecordReserve(frontierText));
-			}
-		}
+		const frontierText = "";
+		const frontierHandles: readonly string[] = [];
 
 		const block = composeTieredMemoryPromptBlock(candidates, remaining);
 		assertMemoryReadActive(context);
@@ -3321,11 +3125,6 @@ export class MemoryController {
 						else await this._openContinuousChat(generation, activation.signal);
 					}
 					if (generation !== this._memoryGeneration) return;
-					if (transcriptRecall) {
-						// Started in the background: the store load must not hold up memory initialization. It is
-						// current only while this generation serves history, whatever transitions happen later.
-						void this._hierarchy?.attach(transcriptRecall, () => this._historyAvailable(generation));
-					}
 					if (writer) this._reportManagedNotices(writer);
 					// Last: the refresh installs the chat block; the import and dispatch run after it.
 					if (system === "icm") await this._activateContinuousChat(generation);

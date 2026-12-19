@@ -102,46 +102,36 @@ export class SpecialistSynthesisController {
 		}
 
 		const evidenceRevision = input.evidenceRevision ?? 1;
-
-		// 1. JEV-031: Specialist need certificate
-		await this.steering.requireCertificate(
-			"JEV-031",
-			{
-				need: input.need,
-				currentSpecialists: this.catalog.compactSummary(),
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
-		);
-
-		// 2. Check catalog for existing fit
 		const allSpecialties = input.need.specialties ?? [input.need.specialty];
 		const candidates = this.catalog.searchBySpecialties(allSpecialties);
+		const certScope = {
+			objectiveId: input.objectiveId,
+			taskId: input.taskId,
+			evidenceRevision,
+			signal: input.signal,
+		};
 
+		// 1-2. When catalog candidates exist, batch JEV-031 (need) and JEV-032 (candidate fit) in one pass.
 		let existingEntry: SpecialistCatalogEntry | undefined;
 		if (candidates.length > 0) {
-			const fitCert = await this.steering.requireCertificate(
-				"JEV-032",
-				{
-					need: input.need,
-					candidates: candidates.map((c) => ({
-						id: c.specialistId,
-						role: c.authorityRole,
-						specialties: c.specialties,
-						outcomes: c.verifiedOutcomeCount,
-					})),
-				},
-				{
-					objectiveId: input.objectiveId,
-					taskId: input.taskId,
-					evidenceRevision,
-					signal: input.signal,
-				},
+			const sharedState = {
+				need: input.need,
+				currentSpecialists: this.catalog.compactSummary(),
+				candidates: candidates.map((c) => ({
+					id: c.specialistId,
+					role: c.authorityRole,
+					specialties: c.specialties,
+					outcomes: c.verifiedOutcomeCount,
+				})),
+			};
+			const [needOutcome, fitOutcome] = await this.steering.requireCertificates(
+				["JEV-031", "JEV-032"],
+				sharedState,
+				certScope,
 			);
+			if (needOutcome.status === "rejected") throw needOutcome.reason;
+			if (fitOutcome.status === "rejected") throw fitOutcome.reason;
+			const fitCert = fitOutcome.value;
 
 			// The pick is acted on at the reversible floor on P(chosen option), and the picked candidate's own
 			// absolute fit must settle a yes (advisory pass, 0.7), as the capability rerank requires.
@@ -160,6 +150,15 @@ export class SpecialistSynthesisController {
 			if (fitChoice && fitChoice !== "none" && fits && noNewSpecialist) {
 				existingEntry = this.catalog.get(fitChoice);
 			}
+		} else {
+			await this.steering.requireCertificate(
+				"JEV-031",
+				{
+					need: input.need,
+					currentSpecialists: this.catalog.compactSummary(),
+				},
+				certScope,
+			);
 		}
 
 		let spec: SpecialistSpec;

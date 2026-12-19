@@ -104,6 +104,7 @@ function objectiveOf(words: OwnerWords): string | undefined {
 
 export class OwnerGoalIntent {
 	private readonly ports: OwnerGoalIntentPorts;
+	private readonly enablePriorJudges?: boolean;
 	private outageReported = false;
 	private latestOwnerEntryId: string | undefined;
 	/**
@@ -115,8 +116,9 @@ export class OwnerGoalIntent {
 	/** Cancels every judgment in flight, wherever it is: before dispatch it never sends, in flight its request is aborted. */
 	private readonly closing = new AbortController();
 
-	constructor(ports: OwnerGoalIntentPorts) {
+	constructor(ports: OwnerGoalIntentPorts, options?: { readonly enablePriorJudges?: boolean }) {
 		this.ports = ports;
+		this.enablePriorJudges = options?.enablePriorJudges;
 	}
 
 	/**
@@ -133,6 +135,7 @@ export class OwnerGoalIntent {
 		if (request === undefined || objective === undefined || statesGoalExplicitly(ownerTypedText(words))) return;
 		// Read at each message: the tool access a goal needs can change while the session lives (a tool profile switch).
 		if (!this.ports.holdsGoalTools() || this.hasUnfinishedGoal()) return;
+		if (!(this.enablePriorJudges ?? process.env.PI_ENABLE_PRIOR_JUDGES === "1")) return;
 		const engine = this.ports.getSemanticDecisionEngine();
 		if (!engine || this.closing.signal.aborted) return;
 		const judgment = this.judgeAndStart(

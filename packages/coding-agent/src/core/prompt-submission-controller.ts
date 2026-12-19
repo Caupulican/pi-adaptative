@@ -734,11 +734,10 @@ export class PromptSubmissionController {
 				if (submissionSignal?.aborted || ("cancelled" in classified && classified.cancelled)) return;
 				this.noteJudged(lifecycle);
 			}
-			// Handle extension commands first. Programmatic extension messages may opt into command handling; while the
-			// agent streams, the command is queued for the end of the run instead of being sent to the model.
 			const command = processSlashCommands && this.deps.pendingQueue.resolveExtensionCommand(text);
 			if (command) {
-				if (this.deps.isStreaming() && options?.source === "extension" && options?.streamingBehavior) {
+				const always = "concurrency" in command && command.concurrency === "always";
+				if (this.deps.isStreaming() && !always && (options?.streamingBehavior || options?.source === "extension")) {
 					this.deps.pendingQueue.queueExtensionCommand(text);
 					this.deps.emitQueueUpdate();
 					lifecycle.handled = "queued as an extension command";

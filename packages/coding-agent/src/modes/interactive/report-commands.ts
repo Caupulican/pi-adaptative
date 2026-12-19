@@ -24,6 +24,7 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../../core/learning/auto-learn-settings.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
+import { isForegroundTurnLive } from "../../core/slash-commands.ts";
 import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
@@ -35,6 +36,7 @@ import { ArminComponent } from "./components/armin.ts";
 import { DaxnutsComponent } from "./components/daxnuts.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
+import { canShowInspectionOverlay, showInspectionOverlay } from "./components/inspection-overlay.ts";
 import { selfCompactionGauge } from "./components/self-compaction-gauge.ts";
 import type { ShortcutRow, ShortcutSection } from "./components/shortcuts-window.ts";
 
@@ -169,7 +171,12 @@ export function formatSelfCompactionInfo(session: Pick<AgentSession, "getSelfCom
 }
 
 export function handleSelfCompactInfoCommand(host: SelfCompactionReportHost): void {
-	appendReport(host, formatSelfCompactionInfo(host.session));
+	const info = formatSelfCompactionInfo(host.session);
+	if (isForegroundTurnLive(host.session) && canShowInspectionOverlay(host.ui)) {
+		showInspectionOverlay(host.ui as TUI, "/self-compact-info", info);
+		return;
+	}
+	appendReport(host, info);
 }
 
 export function handleUsageCommand(host: UsageReportHost): void {
@@ -327,6 +334,10 @@ export function handleUsageCommand(host: UsageReportHost): void {
 	info += `${theme.fg("dim", "/auto-learn status|run")}: ${text.manualAutoLearn}\n`;
 	info += `${theme.fg("dim", "/context")}: ${text.manualContext}\n`;
 
+	if (isForegroundTurnLive(host.session) && canShowInspectionOverlay(host.ui)) {
+		showInspectionOverlay(host.ui as TUI, "/cost", info);
+		return;
+	}
 	appendReport(host, info);
 }
 

@@ -25,6 +25,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `packages/coding-agent/src/kernel/utils/` | (no index.ts) |
 | `packages/coding-agent/src/modes/interactive/` | (no index.ts) |
 | `packages/coding-agent/src/modes/rpc/` | (no index.ts) |
+| `packages/coding-agent/src/modes/shared/` | (no index.ts) |
 | `packages/ai/src/providers/` | (no index.ts) |
 | `packages/ai/src/utils/` | (no index.ts) |
 | `packages/tui/src/components/` | (no index.ts) |
@@ -36,6 +37,8 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/agent-loop.ts` | Agent loop that works with AgentMessage throughout. |
 | `kernel/agent.ts` | (no header comment) |
 | `kernel/assistant-answer.ts` | Assistant answer text for terminal results, including legacy responses without phase metadata. |
+| `kernel/cache-lane.ts` | Pure Layer 0 cache-lane identity helper: two models share a provider cache lane when they are the same deployment behind the same API and endpoint. |
+| `kernel/cli-command-ids.ts` | Dependency-free subcommand literals dispatched directly by the CLI shim before loading the session program. |
 | `kernel/closing-request.ts` | Selects the input that owns a request, builds tool-free contexts, and deduplicates closing instructions. |
 | `kernel/committed-tool-receipt.ts` | Literal evidence the host published for one tool-free completion report. |
 | `kernel/compaction/branch-summarization.ts` | Branch summarization for tree navigation. |
@@ -48,12 +51,14 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/compaction/token-budget.ts` | Plan by character count until measured provider usage can calibrate the live context window. |
 | `kernel/compaction/utils.ts` | Shared utilities for compaction and branch summarization. |
 | `kernel/compaction/verification.ts` | (no header comment) |
+| `kernel/cowork-contracts.ts` | Pure Layer 0 contracts for live cowork review state, verdict events, settings, and managed window handles. |
 | `kernel/degenerate-assistant-text.ts` | (no header comment) |
 | `kernel/execution-context.ts` | (no header comment) |
 | `kernel/execution-paths.ts` | (no header comment) |
 | `kernel/harness-log.ts` | The harness's own log: what it decided and why, so the harness can be improved from evidence. |
 | `kernel/host-event-stamp.ts` | (no header comment) |
 | `kernel/index.ts` | (no header comment) |
+| `kernel/isolated-completion.ts` | Pure Layer 0 contracts for isolated child completions, provider admission refusals, and interrupted stop-reason checks. |
 | `kernel/legacy-path-alias-legend.ts` | Sanitizes retained legacy (pre-`excludesLocalShell`) `path_alias_legend` records across every model-facing transcript reader so alias entries backed solely by excluded local-only `!!` shell rows (`excludeFromContext: true`) or bare assistant alias echoes never leak onto the wire. |
 | `kernel/loop-config.ts` | (no header comment) |
 | `kernel/loop-failure.ts` | Creates local failure messages and closes a started turn when no provider reply can close it. |
@@ -148,6 +153,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/storage/positioned-file.ts` | Reads and writes exact byte ranges of a file handle at a position, never treating a short transfer as complete and honoring abort signals and deadlines. |
 | `kernel/storage/realpath.ts` | Resolve local paths through the last existing ancestor, including dangling links. |
 | `kernel/storage/win32-transient-fs.ts` | (no header comment) |
+| `kernel/swarm-contracts.ts` | Pure Layer 0 contracts for Swarm agent handoffs, bounded shared context variables, structured handoff stream events, and declarative orchestrator profiles (v2). |
 | `kernel/tagged-view.ts` | Value primitives of the tagged model views the host renders from its records (the tool-failure ledger, the host injections in `core/comms/host-injection-records.ts`). |
 | `kernel/timer-port.ts` | Session alarms and bounded waits run on the same timer port as provider requests. |
 | `kernel/tool-call-arguments.ts` | The arguments a tool call runs with. |
@@ -191,7 +197,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-157 kernel modules, 100 with a header comment.
+162 kernel modules, 105 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

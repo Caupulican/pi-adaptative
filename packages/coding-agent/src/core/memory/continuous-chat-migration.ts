@@ -35,7 +35,68 @@ import {
 	type PendingChatImport,
 } from "./continuous-chat-legacy-import.ts";
 import { openLegacySessionEntries, streamLegacySessionEntries } from "./continuous-chat-legacy-source.ts";
-import type { TranscriptSummaryStore } from "./transcript-summary-store.ts";
+
+/** Read-only view of the prior transcript-summary store's permanent forget file. */
+export interface PriorForgottenSessionSource {
+	readonly root: string;
+	readForgottenSessions(options?: {
+		deadlineAt?: number;
+	}): Promise<
+		| { status: "ok"; revision: number; sessions: ReadonlySet<string> }
+		| { status: "unknown" | "unavailable"; reason: string }
+	>;
+}
+
+/**
+ * Reads `forgotten-sessions.json` read-only from `<agentDir>/state/transcript-memory/<projectId>`
+ * after retirement of the transcript summary hierarchy writer. Missing directory or file means
+ * no sessions were permanently forgotten; unreadable or malformed state fails closed.
+ */
+export function createPriorForgottenSessionSource(root: string): PriorForgottenSessionSource {
+	return {
+		root,
+		async readForgottenSessions(options = {}) {
+			if (options.deadlineAt !== undefined && Date.now() > options.deadlineAt) {
+				return { status: "unavailable", reason: "deadline exceeded reading forgotten-sessions.json" };
+			}
+			const filePath = join(root, "forgotten-sessions.json");
+			let raw: string;
+			try {
+				raw = await readFile(filePath, "utf8");
+			} catch (error) {
+				if (isMissingFileError(error)) return { status: "ok", revision: 0, sessions: new Set<string>() };
+				return { status: "unavailable", reason: causeHeadline(error) };
+			}
+			try {
+				const parsed: unknown = JSON.parse(raw);
+				if (!isPlainRecord(parsed)) {
+					return { status: "unknown", reason: "forgotten-sessions.json is not an object" };
+				}
+				const revision = isNonNegativeSafeInteger(parsed.revision) ? parsed.revision : 0;
+				const entries = parsed.sessions;
+				if (!Array.isArray(entries) && !isPlainRecord(entries)) {
+					return { status: "unknown", reason: "forgotten-sessions.json has invalid sessions field" };
+				}
+				const sessions = new Set<string>();
+				if (Array.isArray(entries)) {
+					for (const item of entries) {
+						if (typeof item === "string" && item.length > 0) sessions.add(item);
+						else if (isPlainRecord(item) && typeof item.sessionId === "string" && item.sessionId.length > 0) {
+							sessions.add(item.sessionId);
+						}
+					}
+				} else {
+					for (const key of Object.keys(entries)) {
+						if (key.length > 0) sessions.add(key);
+					}
+				}
+				return { status: "ok", revision, sessions };
+			} catch (error) {
+				return { status: "unknown", reason: causeHeadline(error) };
+			}
+		},
+	};
+}
 
 export const CONTINUOUS_CHAT_MIGRATION_SCHEMA_VERSION = 1;
 export const CONTINUOUS_CHAT_MIGRATION_FILE = "migration.json";
@@ -102,7 +163,7 @@ async function directoryExists(path: string, signal?: AbortSignal): Promise<bool
  * their integrity scans are not prerequisites for deciding which sessions may be imported.
  */
 async function readLegacyForgets(
-	legacy: Pick<TranscriptSummaryStore, "root" | "readForgottenSessions">,
+	legacy: PriorForgottenSessionSource,
 	deadlineAt?: number,
 	signal?: AbortSignal,
 ): Promise<ContinuousChatLegacyForgets> {
@@ -122,7 +183,7 @@ async function readLegacyForgets(
  * @deprecated Part of the one-time import of earlier continuous-chat session files; replaced by the continuous-chat store. Remove with importContinuousChatLegacyHistory once no host can hold a session file in an earlier layout.
  */
 export async function createContinuousChatLegacyForgetPredicate(
-	legacy: Pick<TranscriptSummaryStore, "root" | "readForgottenSessions">,
+	legacy: PriorForgottenSessionSource,
 	deadlineAt?: number,
 	signal?: AbortSignal,
 ): Promise<(sessionId: string, signal?: AbortSignal) => Promise<boolean>> {
@@ -607,7 +668,7 @@ export async function listContinuousChatLegacySessions(
  */
 export function createContinuousChatLegacySource(
 	scope: ContinuousChatLegacySessionScope,
-	openSummaryStore: () => Pick<TranscriptSummaryStore, "root" | "readForgottenSessions">,
+	openSummaryStore: () => PriorForgottenSessionSource,
 ): ContinuousChatLegacySource {
 	let forgets: Promise<(sessionId: string, signal?: AbortSignal) => Promise<boolean>> | undefined;
 	return {

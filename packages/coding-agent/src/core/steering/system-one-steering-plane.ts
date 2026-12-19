@@ -18,7 +18,12 @@ import { CONSEQUENCE_MIN_CONFIDENCE, choiceProbability, STEERING_CUTS } from "..
 import { readDisposition } from "../dedup/types.ts";
 import type { JevAdapter } from "../system-one/adapter.ts";
 import { authorityForCheckpoint, decideByAuthority } from "../system-one/authority-line.ts";
-import type { SystemOneThresholds } from "../system-one/config.ts";
+import {
+	type PreparedJevRequest,
+	prepareJevState,
+	type SystemOneRequestTier,
+	type SystemOneThresholds,
+} from "../system-one/config.ts";
 import { completionPackFailures, isAdverseAnswer, noulBandThresholds } from "../system-one/policy.ts";
 import {
 	type SemanticDecisionTrace,
@@ -29,8 +34,8 @@ import {
 	traceJudgmentsFromEvaluation,
 	verdictFromCertificate,
 } from "../system-one/semantic-evaluation-ledger.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "./canonical.ts";
-import { SteeringCertificateStore } from "./certificate-store.ts";
+import { strictCanonicalDigest } from "./canonical.ts";
+import { SteeringCertificateStore, SteeringL1Cache } from "./certificate-store.ts";
 import {
 	computePolicyDigest,
 	DEFAULT_STEERING_POLICY,
@@ -110,15 +115,13 @@ export class SystemOneSteeringPlane {
 	readonly router?: DecisionEngineRouter;
 	private readonly bands: NoulBandThresholds;
 	private readonly captureOrigin?: () => AccountingOrigin;
-	/**
-	 * Predicates whose band came back ambiguous during the current `evaluateSemanticOutcome` call.
-	 * Scoped to that one synchronous call, which resets it on entry and drains it before returning;
-	 * it is never read across calls.
-	 */
+	/** Predicates ambiguous during the active `evaluateSemanticOutcome` call; reset on entry and drained on return. */
 	private openDoubts: string[] = [];
 	/** Evidence passes requested for the same scope, checkpoint, revision and confidence floor. */
 	private readonly gatherCounts = new Map<string, number>();
-	/** The trace each recent certificate's evaluation carries, so the decision's owner can add its own gates. */
+	/** Bounded in-memory L1 LRU cache (256 entries, 10m TTL) ahead of SteeringCertificateStore. */
+	private readonly l1Cache = new SteeringL1Cache();
+	/** Traces for recent certificates so consumers can attach downstream gates. */
 	private readonly certificateTraces = new Map<string, { evaluationId: string; trace: SemanticDecisionTrace }>();
 
 	constructor(deps: SystemOneSteeringPlaneDeps = {}) {
@@ -382,12 +385,19 @@ export class SystemOneSteeringPlane {
 		const failed: string[] = [];
 		this.openDoubts = [];
 		let outcome: SteeringSemanticOutcome = "pass";
+		const requireTrue = (id: string, threshold?: number) => {
+			if (!this.isTruthy(answers[id], threshold, id)) failed.push(id);
+		};
+		const requireIfAsked = (id: string) => {
+			if (answers[id] !== undefined) requireTrue(id);
+		};
+		const requireAll = (...ids: string[]) => {
+			for (const id of ids) requireTrue(id);
+		};
 
 		switch (checkpointId) {
 			case "JEV-001": {
-				if (!this.isTruthy(answers.objective_coherent, undefined, "objective_coherent")) {
-					failed.push("objective_coherent");
-				}
+				requireTrue("objective_coherent");
 				// Most of the belief on "different readings lead to different work" or worse.
 				if (
 					(this.scoreMass(answers.ambiguity_severity, (level) => level >= 2) ?? 0) >=
@@ -406,36 +416,21 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-002": {
-				if (!this.isTruthy(answers.acceptance_complete, undefined, "acceptance_complete")) {
-					failed.push("acceptance_complete");
-					outcome = "gather_more";
-				}
+				requireTrue("acceptance_complete");
+				if (failed.length > 0) outcome = "gather_more";
 				break;
 			}
 
 			case "JEV-003": {
-				if (
-					answers.grounding_sufficient !== undefined &&
-					!this.isTruthy(answers.grounding_sufficient, undefined, "grounding_sufficient")
-				) {
-					failed.push("grounding_sufficient");
-					outcome = "gather_more";
-				}
+				requireIfAsked("grounding_sufficient");
+				if (failed.length > 0) outcome = "gather_more";
 				break;
 			}
 
 			case "JEV-004": {
 				if (directive.action === "completion_candidate") {
-					if (
-						!this.isTruthy(
-							answers.completion_plausible,
-							STEERING_CUTS.outcomeCompletionPlausible,
-							"completion_plausible",
-						)
-					) {
-						failed.push("completion_plausible");
-						outcome = "fail";
-					}
+					requireTrue("completion_plausible", STEERING_CUTS.outcomeCompletionPlausible);
+					if (failed.length > 0) outcome = "fail";
 				}
 				break;
 			}
@@ -449,107 +444,64 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-009": {
-				if (!this.isTruthy(answers.gap_confirmed, undefined, "gap_confirmed")) {
-					failed.push("gap_confirmed");
-				}
-				if (!this.isTruthy(answers.adaptation_needed, undefined, "adaptation_needed")) {
-					failed.push("adaptation_needed");
-				}
+				requireAll("gap_confirmed", "adaptation_needed");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-010": {
 				if (directive.action !== "synthesize_capability") failed.push("adaptation_class");
-				if (!this.isTruthy(answers.risk_acceptable, undefined, "risk_acceptable")) failed.push("risk_acceptable");
+				requireTrue("risk_acceptable");
 				if (failed.length) outcome = "block";
 				break;
 			}
 
 			case "JEV-011": {
-				if (!this.isTruthy(answers.spec_complete, undefined, "spec_complete")) failed.push("spec_complete");
-				if (!this.isTruthy(answers.interface_sound, undefined, "interface_sound")) failed.push("interface_sound");
-				if (!this.isTruthy(answers.side_effects_bounded, undefined, "side_effects_bounded"))
-					failed.push("side_effects_bounded");
-				if (!this.isTruthy(answers.test_strategy_viable, undefined, "test_strategy_viable"))
-					failed.push("test_strategy_viable");
+				requireAll("spec_complete", "interface_sound", "side_effects_bounded", "test_strategy_viable");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
 
 			case "JEV-012": {
-				if (!this.isTruthy(answers.plan_viable, undefined, "plan_viable")) failed.push("plan_viable");
-				if (!this.isTruthy(answers.architecture_fit, undefined, "architecture_fit"))
-					failed.push("architecture_fit");
-				if (!this.isTruthy(answers.builder_profile_sound, undefined, "builder_profile_sound"))
-					failed.push("builder_profile_sound");
+				requireAll("plan_viable", "architecture_fit", "builder_profile_sound");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
 
 			case "JEV-013": {
-				if (!this.isTruthy(answers.spec_fulfilled, STEERING_CUTS.specFulfilled, "spec_fulfilled"))
-					failed.push("spec_fulfilled");
+				requireTrue("spec_fulfilled", STEERING_CUTS.specFulfilled);
 				// Not asked when code already verified the candidate (see `unlessSettledByCode`).
-				if (answers.tests_valid !== undefined && !this.isTruthy(answers.tests_valid, undefined, "tests_valid"))
-					failed.push("tests_valid");
-				if (!this.isTruthy(answers.safety_satisfied, undefined, "safety_satisfied"))
-					failed.push("safety_satisfied");
+				requireIfAsked("tests_valid");
+				requireTrue("safety_satisfied");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
 
 			case "JEV-014": {
-				if (!this.isTruthy(answers.scope_bounded, undefined, "scope_bounded")) failed.push("scope_bounded");
-				if (!this.isTruthy(answers.rollback_safe, undefined, "rollback_safe")) failed.push("rollback_safe");
-				if (!this.isTruthy(answers.invariants_preserved, undefined, "invariants_preserved"))
-					failed.push("invariants_preserved");
+				requireAll("scope_bounded", "rollback_safe", "invariants_preserved");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
 
 			case "JEV-015": {
 				// The activation and the smoke check are not asked when code already established them.
-				if (
-					answers.activation_succeeded !== undefined &&
-					!this.isTruthy(answers.activation_succeeded, undefined, "activation_succeeded")
-				)
-					failed.push("activation_succeeded");
-				if (
-					answers.runtime_healthy !== undefined &&
-					!this.isTruthy(answers.runtime_healthy, undefined, "runtime_healthy")
-				)
-					failed.push("runtime_healthy");
-				if (!this.isTruthy(answers.capability_available, undefined, "capability_available"))
-					failed.push("capability_available");
+				requireIfAsked("activation_succeeded");
+				requireIfAsked("runtime_healthy");
+				requireTrue("capability_available");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-016": {
-				if (
-					answers.task_proof_passed !== undefined &&
-					!this.isTruthy(answers.task_proof_passed, undefined, "task_proof_passed")
-				)
-					failed.push("task_proof_passed");
-				if (!this.isTruthy(answers.regression_absent, undefined, "regression_absent"))
-					failed.push("regression_absent");
-				if (!this.isTruthy(answers.commit_approved, undefined, "commit_approved")) failed.push("commit_approved");
+				requireIfAsked("task_proof_passed");
+				requireAll("regression_absent", "commit_approved");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-024": {
-				if (
-					!this.isTruthy(
-						answers.completion_plausible,
-						STEERING_CUTS.outcomeCompletionPlausible,
-						"completion_plausible",
-					)
-				) {
-					failed.push("completion_plausible");
-					outcome = "fail";
-				}
+				requireTrue("completion_plausible", STEERING_CUTS.outcomeCompletionPlausible);
+				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
@@ -562,73 +514,50 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-027": {
-				if (!this.isTruthy(answers.delivery_bundle_truthful, undefined, "delivery_bundle_truthful"))
-					failed.push("delivery_bundle_truthful");
-				if (!this.isTruthy(answers.artifacts_verified, undefined, "artifacts_verified"))
-					failed.push("artifacts_verified");
-				if (!this.isTruthy(answers.limitations_disclosed, undefined, "limitations_disclosed"))
-					failed.push("limitations_disclosed");
+				requireAll("delivery_bundle_truthful", "artifacts_verified", "limitations_disclosed");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-028": {
-				if (!this.isTruthy(answers.release_ready, undefined, "release_ready")) failed.push("release_ready");
-				if (!this.isTruthy(answers.package_healthy, undefined, "package_healthy")) failed.push("package_healthy");
-				if (!this.isTruthy(answers.deploy_safe, undefined, "deploy_safe")) failed.push("deploy_safe");
+				requireAll("release_ready", "package_healthy", "deploy_safe");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
 
 			case "JEV-031": {
-				if (!this.isTruthy(answers.specialist_needed, undefined, "specialist_needed"))
-					failed.push("specialist_needed");
+				requireTrue("specialist_needed");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-033": {
-				if (!this.isTruthy(answers.spec_complete, undefined, "spec_complete")) failed.push("spec_complete");
-				if (!this.isTruthy(answers.role_bounded, undefined, "role_bounded")) failed.push("role_bounded");
-				if (!this.isTruthy(answers.tools_skills_sufficient, undefined, "tools_skills_sufficient"))
-					failed.push("tools_skills_sufficient");
+				requireAll("spec_complete", "role_bounded", "tools_skills_sufficient");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
 
 			case "JEV-034": {
-				if (
-					answers.dependencies_resolved !== undefined &&
-					!this.isTruthy(answers.dependencies_resolved, undefined, "dependencies_resolved")
-				)
-					failed.push("dependencies_resolved");
-				if (!this.isTruthy(answers.capabilities_ready, undefined, "capabilities_ready"))
-					failed.push("capabilities_ready");
-				if (!this.isTruthy(answers.tools_available, undefined, "tools_available")) failed.push("tools_available");
+				requireIfAsked("dependencies_resolved");
+				requireAll("capabilities_ready", "tools_available");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
 
 			case "JEV-035": {
-				if (!this.isTruthy(answers.contract_sound, undefined, "contract_sound")) failed.push("contract_sound");
-				if (!this.isTruthy(answers.authority_bounded, undefined, "authority_bounded"))
-					failed.push("authority_bounded");
-				if (!this.isTruthy(answers.within_charter, undefined, "within_charter")) failed.push("within_charter");
+				requireAll("contract_sound", "authority_bounded", "within_charter");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
 
 			case "JEV-036": {
-				if (!this.isTruthy(answers.mission_fulfilled, undefined, "mission_fulfilled"))
-					failed.push("mission_fulfilled");
-				if (!this.isTruthy(answers.proof_satisfied, undefined, "proof_satisfied")) failed.push("proof_satisfied");
+				requireAll("mission_fulfilled", "proof_satisfied");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-041": {
-				if (!this.isTruthy(answers.unique_responsibility, undefined, "unique_responsibility"))
-					failed.push("unique_responsibility");
+				requireTrue("unique_responsibility");
 				if (this.isTruthy(answers.competing_existing_detected, undefined, "competing_existing_detected"))
 					failed.push("no_competing_existing_detected");
 				if (failed.length > 0) outcome = "fail";
@@ -645,18 +574,8 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-043": {
-				if (
-					answers.mutations_conform_to_disposition !== undefined &&
-					!this.isTruthy(answers.mutations_conform_to_disposition, undefined, "mutations_conform_to_disposition")
-				) {
-					failed.push("mutations_conform_to_disposition");
-				}
-				if (
-					answers.no_unauthorized_duplication !== undefined &&
-					!this.isTruthy(answers.no_unauthorized_duplication, undefined, "no_unauthorized_duplication")
-				) {
-					failed.push("no_unauthorized_duplication");
-				}
+				requireIfAsked("mutations_conform_to_disposition");
+				requireIfAsked("no_unauthorized_duplication");
 				if (
 					this.isTruthy(
 						answers.duplicate_responsibility_introduced,
@@ -671,18 +590,13 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-044": {
-				if (!this.isTruthy(answers.no_hidden_duplicates, undefined, "no_hidden_duplicates"))
-					failed.push("no_hidden_duplicates");
-				if (!this.isTruthy(answers.single_semantic_owner, undefined, "single_semantic_owner"))
-					failed.push("single_semantic_owner");
+				requireAll("no_hidden_duplicates", "single_semantic_owner");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 
 			case "JEV-045": {
-				if (!this.isTruthy(answers.waiver_valid, undefined, "waiver_valid")) failed.push("waiver_valid");
-				if (!this.isTruthy(answers.architectural_rationale_sound, undefined, "architectural_rationale_sound"))
-					failed.push("architectural_rationale_sound");
+				requireAll("waiver_valid", "architectural_rationale_sound");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
@@ -693,10 +607,8 @@ export class SystemOneSteeringPlane {
 			}
 
 			default: {
-				if (answers.approved !== undefined && !this.isTruthy(answers.approved, undefined, "approved")) {
-					failed.push("approved");
-					outcome = "fail";
-				}
+				requireIfAsked("approved");
+				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 		}
@@ -739,9 +651,14 @@ export class SystemOneSteeringPlane {
 
 		const evaluationId = this.startObserved(bound);
 		try {
-			const evaluation = await this.runEngine(request.checkpointId, bound.program, request, bound.consequence, [
-				evaluationId,
-			]);
+			const evaluation = await this.runEngine(
+				request.checkpointId,
+				bound.program,
+				request,
+				bound.consequence,
+				[evaluationId],
+				bound.preparedState,
+			);
 			return await this.certify(bound, evaluation, evaluationId);
 		} catch (error) {
 			this.settleObservedFailure(evaluationId, request, error);
@@ -782,7 +699,14 @@ export class SystemOneSteeringPlane {
 		const evaluationIds = fresh.map((index) => this.startObserved(bounds[index]));
 		let evaluation: DecisionEvaluation;
 		try {
-			evaluation = await this.runEngine(label, program, first.request, first.consequence, evaluationIds);
+			evaluation = await this.runEngine(
+				label,
+				program,
+				first.request,
+				first.consequence,
+				evaluationIds,
+				first.preparedState,
+			);
 		} catch (error) {
 			for (const [position, index] of fresh.entries()) {
 				this.settleObservedFailure(evaluationIds[position], bounds[index].request, error);
@@ -812,10 +736,12 @@ export class SystemOneSteeringPlane {
 	/** The checkpoint's program and every key its certificate is cached under. */
 	private bindCheckpoint(request: SteeringCheckpointRequest): BoundCheckpoint {
 		const program = compileDecisionProgramForCheckpoint(request.checkpointId, request.state);
+		const preparedState = prepareJevState(request.state);
 		return {
 			request,
 			program,
-			stateDigest: strictCanonicalDigest(withoutUndefinedMembers(request.state)),
+			preparedState,
+			stateDigest: preparedState.stateHash,
 			programDigest: strictCanonicalDigest(program),
 			policyDigest: computePolicyDigest(this.policy),
 			model: this.policy.model.id || PINNED_JEV_MODEL,
@@ -828,7 +754,11 @@ export class SystemOneSteeringPlane {
 
 	/** A certificate already issued under the full key binding, with its directive recomposed. */
 	private cachedResult(bound: BoundCheckpoint): SteeringResult | undefined {
-		const existing = this.certificates.findCurrent(bound);
+		let existing = this.l1Cache.get(bound);
+		if (!existing) {
+			existing = this.certificates.findCurrent(bound);
+			if (existing) this.l1Cache.set(bound.request.checkpointId, bound.programDigest, bound.stateDigest, existing);
+		}
 		if (!existing) return undefined;
 		return {
 			certificate: existing,
@@ -879,31 +809,33 @@ export class SystemOneSteeringPlane {
 		request: SteeringCheckpointRequest,
 		consequence: Consequence,
 		evaluationIds: readonly (string | undefined)[],
+		preparedState?: PreparedJevRequest,
 	): Promise<DecisionEvaluation> {
 		const noteResponse = (response: SemanticResponseEvidence) => {
-			for (const id of evaluationIds) {
-				if (id !== undefined) this.evaluationObserver?.noteResponse?.(id, response);
-			}
+			for (const id of evaluationIds) if (id !== undefined) this.evaluationObserver?.noteResponse?.(id, response);
 		};
 		const required = this.policy.mode === "system_one_required";
+		const tier: SystemOneRequestTier =
+			request.checkpointId === "JEV-WORKER-SUPERVISION" || request.occupancy === "background"
+				? "advisory"
+				: "gating";
 		let evaluation: DecisionEvaluation;
-		// Taken as the checkpoint asks: the adapter resolves its access, and may retry, before its reviewer would take it.
-		const origin = this.captureOrigin?.();
-
 		const options = {
 			consequence,
 			occupancy: request.occupancy,
 			signal: request.signal,
-			origin,
+			origin: this.captureOrigin?.(),
 			evaluationScope:
 				request.objectiveId && request.taskId
 					? semanticWorkerTaskScope(request.objectiveId, request.taskId)
 					: undefined,
+			...(preparedState ? { preparedState } : {}),
+			tier,
 		};
+		const stateInput = preparedState ? preparedState.redactedState : request.state;
 		try {
-			if (this.router)
-				evaluation = await this.router.evaluateOrFallback(program, request.state, options, noteResponse);
-			else if (this.decisionEngine) evaluation = await this.decisionEngine.evaluate(program, request.state, options);
+			if (this.router) evaluation = await this.router.evaluateOrFallback(program, stateInput, options, noteResponse);
+			else if (this.decisionEngine) evaluation = await this.decisionEngine.evaluate(program, stateInput, options);
 			else
 				throw new SystemOneSteeringUnavailableError(
 					required
@@ -1077,6 +1009,7 @@ export class SystemOneSteeringPlane {
 
 		// PH-021, PH-022: Atomic fail-closed persistence
 		await this.certificates.persist(certificate);
+		this.l1Cache.set(request.checkpointId, programDigest, stateDigest, certificate);
 
 		if (evaluationId !== undefined) {
 			const { verdict, reasons, questionStates } = verdictFromCertificate(certificate);
@@ -1244,6 +1177,7 @@ interface RequireCertificateOptions extends CheckpointOptions {
 
 interface BoundCheckpoint extends CertificateLookupQuery {
 	readonly program: DecisionProgram;
+	readonly preparedState: PreparedJevRequest;
 }
 
 function certificateRequest(

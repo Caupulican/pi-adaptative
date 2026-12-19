@@ -3,6 +3,7 @@
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { hostFindingBlockerLine } from "../autonomy/host-findings.ts";
 import type { GoalState } from "../goals/goal-state.ts";
+import { formatModelBinding } from "../models/model-identity.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { latestAgentAttemptsByDurableOrder, selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
@@ -22,6 +23,29 @@ import { sameOutcomeAttempt } from "./worker-outcome-words.ts";
 import { recentSpecialistFirst } from "./worker-specialization-match.ts";
 
 const WARM_SPECIALISTS = 3;
+const MAX_TOTAL_WARM_SPECIALISTS = 12;
+
+/** Warm specialist slot key derived from profile, role, and model ref for KV-cache-friendly Swarm handoffs. */
+export interface WarmSpecialistKey {
+	readonly profileId?: string;
+	readonly roleId?: string;
+	readonly modelRef?: string;
+}
+
+/** Build a stable `(profileId, roleId, modelRef)` key; omitted fields fall back to empty segments. */
+export function formatWarmSpecialistKey(key: WarmSpecialistKey): string {
+	return `${key.profileId ?? ""}\0${key.roleId ?? ""}\0${key.modelRef ?? ""}`;
+}
+
+/** Extract `(profileId, roleId, modelRef)` from an attempt's dispatch contract, falling back gracefully when omitted. */
+export function warmSpecialistKeyForAttempt(attempt: Pick<AttemptRuntimeState, "dispatch">): string {
+	const worker = attempt.dispatch.executionContract?.worker;
+	const profileId = worker?.profile.profileId ?? attempt.dispatch.profileId;
+	const roleId = worker?.profile.role;
+	const binding = worker?.modelBinding;
+	const modelRef = binding ? formatModelBinding(binding) : undefined;
+	return formatWarmSpecialistKey({ profileId, roleId, modelRef });
+}
 
 /** The last hold can clear after physical release. Agent retirement itself never requests a sweep. */
 export function onSpecialistSettlement(store: Pick<OrchestrationEventStore, "subscribe">, signal: () => void) {
@@ -89,6 +113,7 @@ interface Pool {
 	settled(id: string): boolean;
 	retire(agent: AgentBindingContract, stillEligible: () => boolean): void;
 	warn(message: string): void;
+	warmSpecialistLimit?: number;
 }
 
 function hasUnsettledFindings(claim: WorkerClaim, abandoned = false): boolean {
@@ -198,7 +223,10 @@ function coldSpecialists(pool: Pool) {
 	const held = agentsWithRetainedWork(snapshot);
 	const latest = latestAgentAttemptsByDurableOrder(snapshot);
 	const goal = pool.goal();
-	let retained = 0;
+	const retainedByKey = new Map<string, number>();
+	let totalRetained = 0;
+	const perKeyLimit = Math.max(0, pool.warmSpecialistLimit ?? WARM_SPECIALISTS);
+	const totalLimit = Math.max(MAX_TOTAL_WARM_SPECIALISTS, perKeyLimit);
 	for (const agent of agents.sort(recentSpecialistFirst)) {
 		const id = agent.agentId;
 		const attempt = latest.get(id);
@@ -249,7 +277,14 @@ function coldSpecialists(pool: Pool) {
 			laneId: taskId,
 			attemptId,
 		});
-		if (advice.disposition !== "retire" || ++retained <= WARM_SPECIALISTS) continue;
+		if (advice.disposition !== "retire") continue;
+		const key = warmSpecialistKeyForAttempt(attempt);
+		const keyRetained = retainedByKey.get(key) ?? 0;
+		if (keyRetained < perKeyLimit && totalRetained < totalLimit) {
+			retainedByKey.set(key, keyRetained + 1);
+			totalRetained += 1;
+			continue;
+		}
 		cold.push({ agent, attemptId });
 	}
 	return cold;

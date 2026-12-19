@@ -3,8 +3,60 @@
  * cuts; this module only shapes them for the System One layer.
  */
 
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { strictCanonicalJson, withoutUndefinedMembers } from "../../kernel/utils/strict-canonical-json.ts";
 import { CHOICE_ACT, COMPLETION_THRESHOLDS, YES_NO_BANDS } from "../decision/thresholds.ts";
 import { OpenRouterSystemOneDriver, TypeSafeSystemOneDriver } from "./provider-driver.ts";
+
+/** Tiered System One request deadlines in milliseconds. */
+export const SYSTEM_ONE_ADVISORY_TIMEOUT_MS = 4_000;
+export const SYSTEM_ONE_GATING_TIMEOUT_MS = 12_000;
+
+export type SystemOneRequestTier = "advisory" | "gating";
+
+/** Single-pass prepared Jev state threaded across steering, engine, adapter, and reviewer. */
+export interface PreparedJevRequest {
+	readonly canonicalStateJson: string;
+	readonly stateHash: string;
+	readonly redactedState: unknown;
+	readonly programHash?: string;
+}
+
+/** Optional transport metadata passed outside `EvaluationInput` so strict contract validation stays intact. */
+export interface SystemOneEvaluationMeta {
+	readonly prepared?: PreparedJevRequest;
+	readonly tier?: SystemOneRequestTier;
+	readonly timeoutMs?: number;
+}
+
+/** Compute canonical state JSON, SHA-256 digest, and undefined-stripped state value in one pass. */
+export function prepareJevState(state: unknown): PreparedJevRequest {
+	const redactedState = withoutUndefinedMembers(state);
+	const canonicalStateJson = strictCanonicalJson(redactedState);
+	return {
+		canonicalStateJson,
+		stateHash: sha256Hex(canonicalStateJson),
+		redactedState,
+	};
+}
+
+function readTimeoutEnv(name: string): number | undefined {
+	const raw = process.env[name];
+	if (!raw) return undefined;
+	const parsed = Number(raw.trim());
+	return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
+}
+
+/** Resolve the request deadline for advisory/supervision vs explicit gating System One calls. */
+export function resolveSystemOneDeadlineMs(tier: SystemOneRequestTier = "gating", overrideMs?: number): number {
+	if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
+		return Math.floor(overrideMs);
+	}
+	if (tier === "advisory") {
+		return readTimeoutEnv("PI_SYSTEM_ONE_ADVISORY_TIMEOUT_MS") ?? SYSTEM_ONE_ADVISORY_TIMEOUT_MS;
+	}
+	return readTimeoutEnv("PI_SYSTEM_ONE_GATING_TIMEOUT_MS") ?? SYSTEM_ONE_GATING_TIMEOUT_MS;
+}
 
 export interface SystemOneStateBudget {
 	readonly target_tokens: number;

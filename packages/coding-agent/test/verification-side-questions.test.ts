@@ -5,7 +5,7 @@ import {
 	initializeVerificationCalibrationSchema,
 	VerificationCalibrationStore,
 } from "../src/core/operator-projection/verification-calibration-store.ts";
-import { calibrateVerificationSideQuestions } from "../src/core/system-one/evals/side-questions-calibration.ts";
+import { calibrateVerificationSideQuestions } from "../src/core/system-one/side-questions-calibration.ts";
 import {
 	createVerificationCalibrationLoop,
 	type GroundedVerificationObservation,
@@ -70,10 +70,7 @@ it("snapshots optional weights and only uses a decisive fitted rejection", () =>
 
 it("fits offline deterministically and keeps held-out examples out of training", () => {
 	const fixture = JSON.parse(
-		readFileSync(
-			new URL("../src/core/system-one/evals/corpus/verification-side-questions.json", import.meta.url),
-			"utf8",
-		),
+		readFileSync(new URL("../evals/system-one/corpus/verification-side-questions.json", import.meta.url), "utf8"),
 	) as { rows: Array<{ split: string; expectedAllow: boolean }> };
 	const result = calibrateVerificationSideQuestions(fixture.rows);
 	expect(calibrateVerificationSideQuestions([...fixture.rows].reverse())).toEqual(result);

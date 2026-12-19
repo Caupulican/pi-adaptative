@@ -1,0 +1,115 @@
+{
+	"schemaVersion": 2,
+	"profileId": "budget-fleet",
+	"name": "Budget Fleet",
+	"description": "Cost-efficient swarm favoring fast low-cost models first with escalation fallback only when needed.",
+	"entryAgent": "orchestrator",
+	"maxHandoffs": 6,
+	"maxTurnsPerAgent": 10,
+	"warmSpecialistLimit": 3,
+	"modelRouter": {
+		"enabled": true,
+		"selectionMode": "auto",
+		"poolPreference": "subscription-first",
+		"cheapModel": "google-antigravity/gemini-3-flash",
+		"mediumModel": "xai/grok-4.7",
+		"expensiveModel": "google-antigravity/gemini-3-pro",
+		"cheapThinking": "low",
+		"mediumThinking": "medium",
+		"expensiveThinking": "medium",
+		"hmoePreset": "cost",
+		"hmoeTeamStrategy": "primary_critic",
+		"hmoeIndependence": "distinct_model"
+	},
+	"advisor": {
+		"enabled": true,
+		"model": "google-antigravity/gemini-3-flash",
+		"thinkingLevel": "low",
+		"timeoutMs": 60000
+	},
+	"agents": {
+		"orchestrator": {
+			"role": "orchestrator",
+			"description": "Lightweight dispatcher keeping work on economical lanes.",
+			"instructions": "Route exploration to explorer and edits to implementer with minimal turns and concise context patches.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-flash", "thinkingLevel": "low" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "low" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "low" }
+				]
+			},
+			"allowedHandoffs": ["explorer", "implementer", "verifier"],
+			"capabilities": ["filesystem.read", "repo.read", "workflow.plan", "workflow.delegate"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "delegate"],
+			"readOnly": true,
+			"budget": { "maxTokens": 60000, "maxWallClockMs": 180000, "maxToolCalls": 20 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 240000,
+			"maxTurns": 6
+		},
+		"explorer": {
+			"role": "explorer",
+			"description": "Ultra-cheap read-only file finder.",
+			"instructions": "Gather only the minimum file and line pointers needed, save them to context, and hand off to implementer.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-flash", "thinkingLevel": "minimal" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "low" }
+				]
+			},
+			"allowedHandoffs": ["implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read"],
+			"readOnly": true,
+			"budget": { "maxTokens": 40000, "maxWallClockMs": 120000, "maxToolCalls": 25 },
+			"maxConcurrent": 4,
+			"leaseTtlMs": 180000,
+			"maxTurns": 6
+		},
+		"implementer": {
+			"role": "implementer",
+			"description": "Economical implementer escalating to stronger models only on fallback.",
+			"instructions": "Apply the smallest direct edit that satisfies the request and transfer to verifier for a quick check.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-flash", "thinkingLevel": "medium" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "medium" },
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "medium" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "medium" }
+				]
+			},
+			"allowedHandoffs": ["verifier", "explorer", "orchestrator"],
+			"capabilities": ["filesystem.read", "filesystem.write", "repo.read", "process.exec"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "edit", "write", "bash"],
+			"budget": { "maxTokens": 100000, "maxWallClockMs": 300000, "maxToolCalls": 50 },
+			"maxConcurrent": 2,
+			"leaseTtlMs": 360000,
+			"maxTurns": 10
+		},
+		"verifier": {
+			"role": "verifier",
+			"description": "Fast read-only sanity checker.",
+			"instructions": "Check modified files for obvious regressions and missing requirements; hand back only for real bugs.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-flash", "thinkingLevel": "low" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "medium" },
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "medium" }
+				]
+			},
+			"allowedHandoffs": ["implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read"],
+			"readOnly": true,
+			"budget": { "maxTokens": 50000, "maxWallClockMs": 120000, "maxToolCalls": 20 },
+			"maxConcurrent": 2,
+			"leaseTtlMs": 180000,
+			"maxTurns": 6
+		}
+	}
+}

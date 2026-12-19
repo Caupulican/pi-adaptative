@@ -65,9 +65,11 @@ export function prefixAutocompleteDescription(
 export function createBaseAutocompleteProvider(host: AutocompleteProviderHost): AutocompleteProvider {
 	// Define commands for autocomplete
 	const commands = interfaceText().commands;
-	const slashCommands: SlashCommand[] = BUILTIN_SLASH_COMMANDS.map((command) => ({
+	const slashCommands: SlashCommand[] = BUILTIN_SLASH_COMMANDS.filter(
+		(command) => !("hidden" in command && command.hidden),
+	).map((command) => ({
 		name: command.name,
-		description: commands[command.name],
+		description: commands[command.name as keyof typeof commands],
 	}));
 
 	const modelCommand = slashCommands.find((command) => command.name === "model");

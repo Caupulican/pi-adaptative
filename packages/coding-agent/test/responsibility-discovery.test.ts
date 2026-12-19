@@ -43,13 +43,33 @@ function fixture(providers: Omit<CandidateDiscoveryDeps, "registry"> = {}, choic
 			answers: { recommended_disposition: { choice }, duplicate_responsibility_introduced: false },
 		}),
 	);
+	const askCerts = vi.spyOn(steering, "requireCertificates").mockImplementation(
+		async (checkpoints): Promise<PromiseSettledResult<SteeringCertificate>[]> =>
+			checkpoints.map((id) => ({
+				status: "fulfilled" as const,
+				value: {
+					schema_version: "1.0",
+					certificate_id: id,
+					objective_id: scope.objectiveId,
+					checkpoint_id: id,
+					state_digest: "fixture",
+					evidence_revision: 1,
+					policy: ref,
+					question_pack: ref,
+					engine: { provider: "fixture", model: "fixture" },
+					directive: "continue",
+					created_at: new Date(0).toISOString(),
+					answers: { recommended_disposition: { choice }, duplicate_responsibility_introduced: false },
+				},
+			})),
+	);
 	const controller = new SemanticResponsibilityController({
 		registry,
 		discovery,
 		steering,
 		waivers: new WaiverStore(),
 	});
-	return { controller, registry, discovery, ask };
+	return { controller, registry, discovery, ask, askCerts };
 }
 
 it("preserves provider order, compact keys, bounded symbols and partial hits under the candidate cap", async () => {
@@ -118,15 +138,16 @@ it("keeps installed search methods separate from attempts when no symbols qualif
 });
 
 it("reports registry-only coverage on each judgment and looks up the actual mutated file", async () => {
-	const { controller, registry, ask } = fixture();
+	const { controller, registry, ask, askCerts } = fixture();
 	registry.register(existing);
 	expect(controller.discoveryMethods).toEqual(["responsibility_registry"]);
 	const verdict = await controller.postMutation({ ...scope, responsibility: proposed, mutatedFile: "actual.ts" });
 	expect(verdict.reason).toContain("limited discovery coverage");
 	expect(verdict.duplicateResponsibilityId).toBe(existing.responsibility_id);
 	await controller.preImplementation({ ...scope, proposed });
-	expect(ask.mock.calls.map(([checkpoint]) => checkpoint)).toEqual(["JEV-043", "JEV-041", "JEV-042"]);
-	for (const [, state] of ask.mock.calls)
+	expect(ask.mock.calls.map(([checkpoint]) => checkpoint)).toEqual(["JEV-043"]);
+	expect(askCerts.mock.calls.map(([checkpoints]) => checkpoints)).toEqual([["JEV-041", "JEV-042"]]);
+	for (const [, state] of [...ask.mock.calls, ...askCerts.mock.calls])
 		expect(state).toMatchObject({
 			coverage: { coverageClass: "degraded", succeededMethods: ["responsibility_registry"] },
 		});
@@ -135,7 +156,7 @@ it("reports registry-only coverage on each judgment and looks up the actual muta
 		mutatedFile: "actual.ts",
 		coverage: { candidateCount: 1 },
 	});
-	expect(ask.mock.calls[1]?.[1]).toMatchObject({ candidates: [], coverage: { candidateCount: 0 } });
+	expect(askCerts.mock.calls[0]?.[1]).toMatchObject({ candidates: [], coverage: { candidateCount: 0 } });
 });
 
 it("refuses both checks before requesting a certificate if every discovery source failed", async () => {

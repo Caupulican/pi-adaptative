@@ -14,22 +14,164 @@
 import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { KnowledgeCollectionInactiveReason, KnowledgeCollectionStatus } from "../memory/knowledge-collector.ts";
-import { MEMORY_RETRIEVAL_DISABLED_REASON, type TranscriptCoverage } from "../memory/transcript-memory-contracts.ts";
-import type {
-	TranscriptMemoryAdmissionStatus,
-	TranscriptMemoryFailureRecord,
-	TranscriptMemoryFrontierStatus,
-	TranscriptMemoryInternalCause,
-	TranscriptMemoryModelWorkBlock,
-	TranscriptMemoryRetentionStatus,
-	TranscriptMemoryRevocationRecord,
-	TranscriptMemoryStatus,
-} from "../memory/transcript-memory-status.ts";
-import type {
-	TranscriptSummaryHeldByKind,
-	TranscriptSummaryHoldKind,
-	TranscriptSummaryTerminalRecord,
-} from "../memory/transcript-summary-store.ts";
+import {
+	MEMORY_RETRIEVAL_DISABLED_REASON,
+	type TranscriptCoverage,
+	type TranscriptSummaryJobState,
+} from "../memory/transcript-memory-contracts.ts";
+
+/** Hold kinds retained for diagnostic projection compatibility after hierarchy retirement. */
+export type TranscriptSummaryHoldKind =
+	| "model_work"
+	| "children"
+	| "proof"
+	| "persistence"
+	| "reconciliation"
+	| "usage_receipt";
+export type TranscriptSummaryHeldByKind = Partial<Record<TranscriptSummaryHoldKind, number>>;
+
+export interface TranscriptSummaryTerminalCause {
+	jobId: string;
+	level: number;
+	sessionId: string;
+	reason: string;
+	message: string;
+}
+
+export interface TranscriptSummaryTerminalRecord {
+	batchId: number;
+	outcome: "completed" | "stopped";
+	succeeded: number;
+	failed: number;
+	cancelled: number;
+	stale: number;
+	interrupted: number;
+	startedAt: number;
+	endedAt: number;
+	causes: TranscriptSummaryTerminalCause[];
+	held?: number;
+	heldKind?: TranscriptSummaryHoldKind;
+	heldReason?: string;
+	heldByKind?: TranscriptSummaryHeldByKind;
+	stopReason?: string;
+}
+
+export interface TranscriptMemoryFailureRecord extends TranscriptSummaryTerminalCause {
+	at: number;
+}
+
+export interface TranscriptMemoryFrontierStatus {
+	lineageKey: string;
+	revision: number;
+	bytes: number;
+	nodeCount: number;
+	omittedBeforeIndex: number;
+	coveredThroughIndex: number;
+}
+
+export interface TranscriptMemoryRetentionStatus {
+	scope: "derived_summaries_only";
+	days?: number;
+	nextDeadlineAt?: number;
+	eventTimeUnknownSources: number;
+	sessionTimestampSources: number;
+	heldForAnchor: number;
+}
+
+export interface TranscriptMemoryRevocationRecord {
+	at: number;
+	reason: "invalidated" | "retention" | "forgotten" | "admission_rejected" | "admission_uncertain";
+	revokedNodes: number;
+	droppedReadyJobs: number;
+	readmittedParents: number;
+}
+
+export interface TranscriptMemoryModelWorkBlock {
+	kind:
+		| "no_summarizer"
+		| "summary_egress_not_allowed"
+		| "no_admission_evaluator"
+		| "admission_egress_not_allowed"
+		| "admission_not_bound"
+		| "admission_not_calibrated";
+	reason: string;
+}
+
+export type TranscriptReadmissionWait =
+	| "not_yet_judged"
+	| "judged_rejected"
+	| "judged_uncertain"
+	| "evaluator_unavailable"
+	| "child_not_approved"
+	| "source_coverage_changed"
+	| "source_unreadable"
+	| "source_read_refused"
+	| "judgment_discarded"
+	| "store_refused"
+	| "store_unavailable"
+	| "admission_mismatch"
+	| "readmission_failed";
+
+export interface TranscriptSummaryWorkCounts {
+	semanticRequests: number;
+	transportAttempts: number;
+	receiptsRecorded: number;
+	verdictsReused: number;
+	logicalAttempts: number;
+	receiptsPending: number;
+	receiptsLost: number;
+}
+
+export interface TranscriptMemoryAdmissionStatus {
+	contractVersion: number;
+	blocked?: TranscriptMemoryModelWorkBlock;
+	heldJobs: number;
+	heldKind?: TranscriptSummaryHoldKind;
+	heldReason?: string;
+	heldByKind?: TranscriptSummaryHeldByKind;
+	judgments: { accepted: number; rejected: number; uncertain: number; unavailable: number };
+	reused: number;
+	unapprovedNodes: number;
+	work: TranscriptSummaryWorkCounts;
+	readmission: {
+		admitted: number;
+		rejected: number;
+		uncertain: number;
+		unavailable: number;
+		waitingFor: Partial<Record<TranscriptReadmissionWait, number>>;
+	};
+}
+
+export interface TranscriptMemoryInternalCause {
+	at: string;
+	cause: string;
+}
+
+export interface TranscriptMemoryStatus {
+	phase: "off" | "starting" | "running" | "stopped";
+	disabledReason?: string;
+	counts: Record<TranscriptSummaryJobState, number>;
+	oldestBacklogAgeMs?: number;
+	recentFailures: TranscriptMemoryFailureRecord[];
+	recoveryIssues: string[];
+	acceptedNodes: number;
+	catalogBytes: number;
+	admission: TranscriptMemoryAdmissionStatus;
+	retention: TranscriptMemoryRetentionStatus;
+	pendingParentRederivations: number;
+	spentAttempts: {
+		recorded: number;
+		reserved: number;
+		bound: number;
+		hold?: { cause: "capacity" | "possibly_lost_proof"; since: string };
+	};
+	lastRevocation?: TranscriptMemoryRevocationRecord;
+	frontiers: TranscriptMemoryFrontierStatus[];
+	recentBatches: TranscriptSummaryTerminalRecord[];
+	lastInternalError?: TranscriptMemoryInternalCause;
+	activeCause?: TranscriptMemoryInternalCause;
+}
+
 import type { MemoryPolicyRejectionReason } from "./memory-provider-contract.ts";
 import type { MemoryProviderRetrievalStatus, MemoryRetrievalReport } from "./memory-retrieval.ts";
 

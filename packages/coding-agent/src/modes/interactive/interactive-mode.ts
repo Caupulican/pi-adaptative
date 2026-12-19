@@ -78,6 +78,7 @@ import * as autocompleteProvider from "./autocomplete-provider.ts";
 import * as autonomyCommands from "./autonomy-commands.ts";
 import { bindBotChatEscape } from "./bot-chat-escape.ts";
 import { BotTeamChatController, captureEditorDraft, restoreEditorDraft } from "./bot-team-chat-controller.ts";
+import { commandExtraHandlers } from "./command-extras.ts";
 import type * as compactionQueue from "./compaction-queue.ts";
 import { ActionTranscriptComponent } from "./components/action-transcript.ts";
 import { ActiveToolCallRegistry } from "./components/active-tool-call-registry.ts";
@@ -142,7 +143,7 @@ import * as sessionFlows from "./session-flow-commands.ts";
 import { handleNonFatalSessionReplacementError, replaceSession } from "./session-replacement-errors.ts";
 import * as settingsSelectorFlow from "./settings-selector-flow.ts";
 import * as signalLifecycle from "./signal-lifecycle.ts";
-import { SlashCommandController } from "./slash-command-controller.ts";
+import { SlashCommandController, withLiveTreeGuard } from "./slash-command-controller.ts";
 import * as startupChecks from "./startup-checks.ts";
 import { createConfiguredTui } from "./terminal-capability-settings.ts";
 import { WorkbenchHistoryPager } from "./workbench-history-pager.ts";
@@ -1419,6 +1420,7 @@ export class InteractiveMode {
 			handleDequeue: () => this.queuedMessages.handleDequeue(),
 			handleClearCommand: (name) => this.slashCommands.handleClearCommand(name),
 			showSessionSelector: () => this.showSessionSelector(),
+			showWarning: (message) => this.showWarning(message),
 			handleClipboardImagePaste: () => this.handleClipboardImagePaste(),
 			handleCopyCommand: () => this.slashCommands.handleCopyCommand(),
 		};
@@ -1566,6 +1568,7 @@ export class InteractiveMode {
 			handleAutonomyCommand: (text) => autonomyCommands.handleAutonomyCommand(this.autonomyHost(), text),
 			handleAutoLearnCommand: (text) => autonomyCommands.handleAutoLearnCommand(this.autonomyHost(), text),
 			handleModelsCommand: (argsText) => this.handleModelsCommand(argsText),
+			...commandExtraHandlers(self.sessionFlowHost(), (m) => self.showStatus(m)),
 			showFitnessModelSelector: () => this.showFitnessModelSelector(),
 			showSettingsSelector: (initialItemId) => this.showSettingsSelector(initialItemId),
 			showUserMessageSelector: (newSessionName) => this.showUserMessageSelector(newSessionName),
@@ -2147,10 +2150,10 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const { text, pasted } = trimOwnerWords(editorWords(this.editor));
 		if (!text) return;
-		// Live follow-ups bypass the editor's onSubmit callback.
+		if (this.submitRouter.isAlwaysConcurrentCommand(text)) return this.submitRouter.route(text, pasted);
+		// Live follow-ups bypass editor onSubmit; compaction runs extension commands immediately.
 		if (this.session.isCompacting || this.session.isStreaming) {
 			this.draftGeneration++;
-			// During compaction only extension commands run immediately. Streaming prompts process them normally.
 			if (this.session.isCompacting && this.queuedMessages.isExtensionCommand(text)) {
 				this.editor.addToHistory?.(text, pasted);
 				this.editor.setText("");
@@ -2167,13 +2170,10 @@ export class InteractiveMode {
 				pasted,
 			});
 		}
-		// If not streaming, Alt+Enter acts like regular Enter (trigger onSubmit). While the session is
-		// busy without a live stream (an answer under evaluation, a retry backoff, an armed
-		// continuation) Enter would queue the text as steering; the follow-up intent is kept through the
-		// editor's own chord-free ">>" form. Commands are never prefixed: they run as commands.
+		// When idle or busy without a live stream, keep follow-up intent via ">>" except for commands.
 		if (this.editor.onSubmit) {
-			const isCommandText = text.startsWith("/") || text.startsWith("!");
-			const keepFollowUp = this.session.getSessionWorkState().foregroundBusy && !isCommandText;
+			const keepFollowUp =
+				this.session.getSessionWorkState().foregroundBusy && !text.startsWith("/") && !text.startsWith("!");
 			this.editor.setText("");
 			await this.editor.onSubmit(
 				keepFollowUp ? `>>${text}` : text,
@@ -2609,7 +2609,7 @@ export class InteractiveMode {
 	}
 
 	private showTreeSelector(initialSelectedId?: string): void {
-		sessionFlows.showTreeSelector(this.sessionFlowHost(), initialSelectedId);
+		sessionFlows.showTreeSelector(withLiveTreeGuard(this.sessionFlowHost()), initialSelectedId);
 	}
 
 	private showSessionSelector(): void {

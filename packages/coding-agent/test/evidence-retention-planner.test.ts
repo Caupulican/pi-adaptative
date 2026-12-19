@@ -53,7 +53,12 @@ it("caps concurrent retention requests at 4, sets selfSettledMiddleBand, keeps s
 	// 6 batches of 12 pairs = 72 small (<256B) eligible pairs.
 	const pairs = Array.from({ length: 72 }, (_, i) => makePair(`c${i}`, `tiny-${i}`));
 	const planner = new EvidenceRetentionPlanner();
-	const result = await planner.plan({ toolPairs: pairs, decisionEngine: engine, preserveRecentCount: 0 });
+	const result = await planner.plan({
+		toolPairs: pairs,
+		decisionEngine: engine,
+		preserveRecentCount: 0,
+		enableRetentionEvalV2: true,
+	});
 	expect(result.stats.eligiblePairs).toBe(72);
 	expect(result.stats.systemOneRequestCount).toBe(6);
 	expect(maxInFlight).toBeLessThanOrEqual(4);

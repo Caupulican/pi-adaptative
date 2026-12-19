@@ -44,6 +44,7 @@ import { recoverBedrockSsoAuthentication } from "./bedrock-sso-login.ts";
 import { PromptPrefixMonitor } from "./cache-trace.ts";
 import { captureSessionAccountingOrigin } from "./cost/accounting-origin.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
+import { SessionCoworkBinding } from "./cowork/session-binding.ts";
 import { daybreakProgramForRequest } from "./daybreak.ts";
 import { resolveEffectiveCompletionProfile } from "./decision/completion-profile.ts";
 import { DEFAULT_ACTIVE_TOOL_NAMES } from "./default-tool-surface.ts";
@@ -104,6 +105,7 @@ import { VERIFICATION_OBLIGATIONS_CUSTOM_TYPE } from "./system-one/verification-
 import { readWorkRepositoryRoot } from "./system-one/work-diff.ts";
 import { time } from "./timings.ts";
 import type { BashOperations } from "./tools/schemas/bash.ts";
+import { createVisualizeToolDefinition } from "./tools/visualize.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
 /** What a session is created with; its host's own decisions are `SessionHostOptions`. */
@@ -735,6 +737,8 @@ export async function openAgentSession(
 			const session = new AgentSession({
 				agent,
 				...sessionHostOptions(options),
+				createCowork: (hooks) => new SessionCoworkBinding(hooks),
+				extraTools: [createVisualizeToolDefinition() as unknown as import("./extensions/index.ts").ToolDefinition],
 				sessionManager,
 				bundleLease,
 				settingsManager,

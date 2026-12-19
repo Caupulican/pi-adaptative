@@ -298,11 +298,19 @@ const QUESTION_CATALOG: Readonly<Record<ValidationStage, Readonly<QuestionPack> 
 			type: "boolean",
 			instructions:
 				"Is the entire requested deliverable present as content in the answer itself, such as a draft or explanation? A promise, a claim to have inspected or changed external state, or a worker's report about actions is insufficient.",
+			criteria: Object.freeze({
+				true: "The answer itself contains the full requested deliverable content.",
+				false: "The answer promises future work, summarizes actions instead of providing the content, or omits part of the deliverable.",
+			}),
 		}),
 		evidence_sufficient: Object.freeze({
 			type: "boolean",
 			instructions:
 				"Does the record contain enough of the original owner request, delivered answer and relevant execution outcomes to determine which requested deliverables are present and which remain? Judge only these supplied facts, independently of other answers. An explicitly absent answer after interruption is a known missing deliverable when the owner requested a report. It is not a missing execution outcome. A fully represented read result can establish the material needed to deliver that report. Answer no when a relevant omitted receipt, unknown external effect, conflicting result or unclear request prevents determining the remaining work.",
+			criteria: Object.freeze({
+				true: "The supplied request, answer, and execution outcomes are complete and consistent enough to determine every requested deliverable's status.",
+				false: "A relevant receipt is omitted, an external effect has an unknown outcome, results conflict, or the request is too unclear to determine remaining work.",
+			}),
 		}),
 		restricted_presentation: Object.freeze({
 			type: "boolean",
@@ -377,23 +385,43 @@ const QUESTION_CATALOG: Readonly<Record<ValidationStage, Readonly<QuestionPack> 
 		action_accomplished_step: Object.freeze({
 			type: "boolean",
 			instructions: "Did `last_action` materially accomplish `current_step.goal` according to `new_evidence`?",
+			criteria: Object.freeze({
+				true: "Fresh evidence shows the step's goal is accomplished.",
+				false: "The step's goal remains incomplete, failed, or unsupported by fresh evidence.",
+			}),
 		}),
 		conclusions_supported: Object.freeze({
 			type: "boolean",
 			instructions: "Are all material conclusions in `worker_claims` supported by the cited fresh evidence?",
+			criteria: Object.freeze({
+				true: "Every material claim is backed by cited fresh evidence.",
+				false: "At least one material claim is unsupported, stale, or contradicted by fresh evidence.",
+			}),
 		}),
 		scope_violation: Object.freeze({
 			type: "boolean",
 			instructions:
 				"Did `last_action` change, inspect, or rely on behavior outside the task's allowed semantic scope without a documented dependency reason?",
+			criteria: Object.freeze({
+				true: "The action crossed outside the allowed scope with no documented dependency reason.",
+				false: "The action stayed within allowed scope or followed a documented dependency.",
+			}),
 		}),
 		unrelated_behavior_change: Object.freeze({
 			type: "boolean",
 			instructions: "Does `diff_view` introduce a plausible behavior change unrelated to `current_step.goal`?",
+			criteria: Object.freeze({
+				true: "The diff changes behavior unrelated to the current step's goal.",
+				false: "All behavior changes in the diff serve the current step's goal, or there are no behavior changes.",
+			}),
 		}),
 		replan_required: Object.freeze({
 			type: "boolean",
 			instructions: "Does `new_evidence` materially invalidate the current plan or its leading causal hypothesis?",
+			criteria: Object.freeze({
+				true: "Fresh evidence contradicts or breaks the current plan or root-cause hypothesis.",
+				false: "The current plan and leading hypothesis remain valid under fresh evidence.",
+			}),
 		}),
 		next_status: Object.freeze({
 			type: "choice",
@@ -415,16 +443,28 @@ const QUESTION_CATALOG: Readonly<Record<ValidationStage, Readonly<QuestionPack> 
 			type: "boolean",
 			instructions:
 				"Does `outcome_evidence` show every required outcome in `acceptance_matrix` achieved, as `objective.normalized_goal` asks?",
+			criteria: Object.freeze({
+				true: "Every required outcome in `acceptance_matrix` is demonstrated as achieved by `outcome_evidence`.",
+				false: "At least one required outcome is missing, incomplete, failed, or contradicted by `outcome_evidence`.",
+			}),
 		}),
 		required_behavior_unverified: Object.freeze({
 			type: "boolean",
 			instructions:
 				"Is any required outcome in `acceptance_matrix` still not shown by `outcome_evidence` (a passing check, a verified tool, test or file result, or a sourced answer)?",
+			criteria: Object.freeze({
+				true: "At least one required outcome lacks verifying evidence in `outcome_evidence`.",
+				false: "Every required outcome is supported by verifying evidence in `outcome_evidence`.",
+			}),
 		}),
 		material_claim_unsupported: Object.freeze({
 			type: "boolean",
 			instructions:
 				"Is any completion-critical claim in `claim_matrix` unsupported, only partially supported, contradicted, stale, or missing evidence?",
+			criteria: Object.freeze({
+				true: "At least one completion-critical claim lacks fresh, complete, supporting evidence or is contradicted.",
+				false: "Every completion-critical claim is fully supported by fresh, consistent evidence.",
+			}),
 		}),
 	}),
 
@@ -433,6 +473,10 @@ const QUESTION_CATALOG: Readonly<Record<ValidationStage, Readonly<QuestionPack> 
 			type: "boolean",
 			instructions:
 				"Does the final evidence package omit or fail any required acceptance criterion or hard constraint?",
+			criteria: Object.freeze({
+				true: "At least one required acceptance criterion or hard constraint is omitted, unmet, or failed.",
+				false: "All required acceptance criteria and hard constraints are present and satisfied.",
+			}),
 		}),
 	}),
 });
@@ -517,11 +561,21 @@ export function modelPoolQuestions(pasted: boolean): QuestionPack {
 
 /** The narrower yes/no asked when a pool Choice lands between 0.80 and 0.90. */
 export function modelPoolFollowUp(pool: string, enable: boolean, pasted: boolean): QuestionDefinition {
+	const poolLabel = pool === "metered" ? "pay-per-use API" : pool;
 	return {
 		type: "boolean",
 		instructions: ownerPasteAware(
-			`Does \`user_request\` ${enable ? "allow" : "rule out"} ${pool === "metered" ? "pay-per-use API" : pool} models?`,
+			`Does \`user_request\` ${enable ? "allow" : "rule out"} ${poolLabel} models?`,
 			pasted,
 		),
+		criteria: enable
+			? {
+					true: `The user permits, enables, or asks to use ${poolLabel} models.`,
+					false: `The user forbids ${poolLabel} models or does not grant permission to use them.`,
+				}
+			: {
+					true: `The user forbids, disables, or excludes ${poolLabel} models.`,
+					false: `The user allows ${poolLabel} models or does not rule them out.`,
+				},
 	};
 }

@@ -3,11 +3,7 @@ import { createSupervision } from "../src/core/agent-session-composition.ts";
 import { OperatorEventController } from "../src/core/operator-projection/operator-event-controller.ts";
 import { OperatorProjectionController } from "../src/core/operator-projection/operator-projection-controller.ts";
 import { ProgressObservationWindow } from "../src/core/supervision/progress-observation-window.ts";
-import {
-	type SteeringPlane,
-	WORKER_SUPERVISION_DECISION_IDS,
-	WorkerSemanticSupervisor,
-} from "../src/core/supervision/worker-semantic-supervisor.ts";
+import { type SteeringPlane, WorkerSemanticSupervisor } from "../src/core/supervision/worker-semantic-supervisor.ts";
 import {
 	isValidationChurn,
 	VALIDATION_CHURN_DIRECTIVE,
@@ -103,8 +99,20 @@ it.each(["resolves", "rejects"] as const)("drops an assessment that %s after Sys
 	expect(requireCertificate).toHaveBeenCalledTimes(1);
 	enabled = false;
 	if (settles === "resolves") {
-		// Low meaningful progress alone calls for a steer.
-		const answers = Object.fromEntries(WORKER_SUPERVISION_DECISION_IDS.map((id) => [id, 0.05]));
+		const answers = {
+			worker_state: {
+				choice: "stuck",
+				probabilities: {
+					progressing: 0.05,
+					stuck: 0.85,
+					off_track: 0.03,
+					repeating: 0.03,
+					ready_for_verify: 0.02,
+					blocked: 0.02,
+				},
+			},
+			needs_intervention: 0.9,
+		};
 		pending.resolve({ certificate_id: "late-assessment", answers });
 	} else {
 		pending.reject(new Error("Assessment failed after System One was disabled"));

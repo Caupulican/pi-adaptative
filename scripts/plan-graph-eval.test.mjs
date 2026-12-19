@@ -4,7 +4,7 @@ import { test } from "node:test";
 import {
 	PLAN_GRAPH_EVAL_CASES,
 	runPlanGraphEval,
-} from "../packages/coding-agent/src/core/system-one/evals/plan-graph-eval.ts";
+} from "../packages/coding-agent/evals/system-one/plan-graph-eval.ts";
 
 const cases = PLAN_GRAPH_EVAL_CASES.filter(({ id }) => id === "en-independent" || id === "en-self-brief");
 
@@ -25,7 +25,7 @@ for (const [name, evaluate] of Object.entries({
 
 test("each independent vote judgment receives the criteria alongside the candidate", async () => {
 	const { PLAN_RUBRIC_EVAL_CASES, measurePlanRubric } = await import(
-		"../packages/coding-agent/src/core/system-one/evals/plan-rubric-eval-cases.ts"
+		"../packages/coding-agent/evals/system-one/plan-rubric-eval-cases.ts"
 	);
 	const fixture = PLAN_RUBRIC_EVAL_CASES[0];
 	let observed;

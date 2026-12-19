@@ -1,8 +1,8 @@
 /** Idle original-owner learning, with durable claims and one extraction/admission spending allowance. */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import {
 	countsAgainstDollars,
 	isRequestSpendRefusal,

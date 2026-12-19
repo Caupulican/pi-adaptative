@@ -42,97 +42,139 @@ export function parseSlashCommand(text: string): { name: string; args: string } 
 	return space < 0 ? { name: text.slice(1), args: "" } : { name: text.slice(1, space), args: text.slice(space + 1) };
 }
 
+export type SlashCommandConcurrency = "always" | "idle_only" | "steer";
+
 export interface BuiltinSlashCommand {
 	name: string;
 	/** With arguments the same name can refer to an extension. */
 	exact?: true;
-	/** Safe to execute locally while a foreground submission holds the session. Others require idle. */
+	/** Hidden from public command catalogues and autocomplete. */
+	hidden?: true;
+	/** Whether the command can run while a foreground turn is live, requires idle, or steers. */
+	concurrency: SlashCommandConcurrency | ((args: string) => SlashCommandConcurrency);
+	/** Derived/kept for callers that still read `duringWork === "local"`. */
 	duringWork?: "local";
 }
+
+export interface ForegroundTurnSessionLike {
+	readonly isStreaming: boolean;
+	readonly isCompacting: boolean;
+	readonly isRetrying: boolean;
+	getForegroundActivity?(): { epoch?: number };
+}
+
+/** Shared busy predicate for slash-command concurrency, floating overlays, and session-switching hotkeys. */
+export function isForegroundTurnLive(session: ForegroundTurnSessionLike): boolean {
+	return (
+		session.isStreaming ||
+		session.isCompacting ||
+		session.isRetrying ||
+		session.getForegroundActivity?.().epoch !== undefined
+	);
+}
+
+/** Resolve a built-in command's effective concurrency policy for the given raw argument string. */
+export function resolveSlashCommandConcurrency(cmd: BuiltinSlashCommand, args: string): SlashCommandConcurrency {
+	if (typeof cmd.concurrency === "function") return cmd.concurrency(args);
+	return cmd.concurrency;
+}
+
+const alwaysForArgs =
+	(...allowed: string[]) =>
+	(args: string): SlashCommandConcurrency => {
+		const trimmed = args.trim();
+		if (!trimmed) return allowed.includes("") ? "always" : "idle_only";
+		return allowed.includes(trimmed) && !/\s/.test(trimmed) ? "always" : "idle_only";
+	};
 
 /**
  * Every built-in command, as a literal tuple so the command names survive as a union type: the interface text catalogue
  * is keyed by that union, which makes a command without owner-facing text a compile error.
  */
 export const BUILTIN_SLASH_COMMANDS = [
-	{ name: "settings", exact: true },
-	{ name: "secrets", exact: true },
-	{ name: "autonomy" },
-	{ name: "status", exact: true, duringWork: "local" },
-	{ name: "plan", duringWork: "local" },
-	{ name: "quiz", duringWork: "local" },
-	{ name: "proactivity" },
-	{ name: "verify", duringWork: "local" },
-	{ name: "memory", duringWork: "local" },
-	{ name: "knowledge", duringWork: "local" },
-	{ name: "taste", duringWork: "local" },
-	{ name: "edge", duringWork: "local" },
-	{ name: "load", duringWork: "local" },
-	{ name: "estop", duringWork: "local" },
-	{ name: "models" },
-	{ name: "fitness" },
-	{ name: "context", exact: true, duringWork: "local" },
-	{ name: "sysprompt" },
-	{ name: "soul" },
-	{ name: "toolhealth", exact: true, duringWork: "local" },
-	{ name: "toolprobe" },
-	{ name: "toolrule-remove" },
-	{ name: "toolprotocol-reset" },
-	{ name: "auto-learn" },
-	{ name: "learn" },
-	{ name: "goal" },
-	{ name: "goal-continue" },
-	{ name: "task" },
-	{ name: "steps" },
-	{ name: "chat", duringWork: "local" },
-	{ name: "bot", duringWork: "local" },
-	{ name: "lead", duringWork: "local" },
-	{ name: "remote", duringWork: "local" },
-	{ name: "bots", duringWork: "local" },
-	{ name: "team", duringWork: "local" },
-	{ name: "teams", duringWork: "local" },
-	{ name: "verification", duringWork: "local" },
-	{ name: "model" },
-	{ name: "thinking" },
-	{ name: "peer", duringWork: "local" },
-	{ name: "advisor", duringWork: "local" },
-	{ name: "daybreak" },
-	{ name: "fast" },
-	{ name: "ultrafast" },
-	{ name: "profiles" },
-	{ name: "scoped-models", exact: true },
-	{ name: "export" },
-	{ name: "import" },
-	{ name: "share", exact: true },
-	{ name: "copy", exact: true, duringWork: "local" },
-	{ name: "name" },
-	{ name: "session", exact: true, duringWork: "local" },
-	{ name: "cost", exact: true, duringWork: "local" },
-	{ name: "usage", duringWork: "local" },
-	{ name: "changelog", exact: true, duringWork: "local" },
-	{ name: "hotkeys", exact: true, duringWork: "local" },
-	{ name: "fork" },
-	{ name: "clone" },
-	{ name: "tree", exact: true },
-	{ name: "trust", exact: true },
-	{ name: "login" },
-	{ name: "logout" },
-	{ name: "new" },
-	{ name: "compact" },
-	{ name: "self-compact-info", exact: true, duringWork: "local" },
-	{ name: "self-compact-now", exact: true },
-	{ name: "curate" },
-	{ name: "resume", exact: true },
-	{ name: "reload", exact: true },
-	{ name: "exit", exact: true, duringWork: "local" },
-	{ name: "install-resources" },
-	{ name: "config-backup" },
-	{ name: "config-restore" },
-	{ name: "quit", exact: true, duringWork: "local" },
+	{ name: "settings", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "secrets", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "autonomy", concurrency: alwaysForArgs("", "status", "diagnostics") },
+	{ name: "status", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "plan", concurrency: "always", duringWork: "local" },
+	{ name: "quiz", concurrency: "always", duringWork: "local" },
+	{ name: "proactivity", concurrency: alwaysForArgs("", "status") },
+	{ name: "verify", concurrency: "always", duringWork: "local" },
+	{ name: "memory", concurrency: "always", duringWork: "local" },
+	{ name: "knowledge", concurrency: "always", duringWork: "local" },
+	{ name: "taste", concurrency: "always", duringWork: "local" },
+	{ name: "edge", concurrency: "always", duringWork: "local" },
+	{ name: "load", concurrency: "always", duringWork: "local" },
+	{ name: "estop", concurrency: "always", duringWork: "local" },
+	{ name: "models", concurrency: "always", duringWork: "local" },
+	{ name: "fitness", concurrency: "always", duringWork: "local" },
+	{ name: "context", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "sysprompt", concurrency: alwaysForArgs("") },
+	{ name: "soul", concurrency: alwaysForArgs("", "show", "history") },
+	{ name: "toolhealth", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "toolprobe", concurrency: "idle_only" },
+	{ name: "toolrule-remove", concurrency: "idle_only" },
+	{ name: "toolprotocol-reset", concurrency: "idle_only" },
+	{ name: "auto-learn", concurrency: alwaysForArgs("", "status") },
+	{ name: "learn", concurrency: alwaysForArgs("", "status") },
+	{ name: "goal", concurrency: "idle_only" },
+	{ name: "goal-continue", concurrency: "idle_only" },
+	{ name: "task", concurrency: alwaysForArgs("") },
+	{ name: "steps", concurrency: alwaysForArgs("") },
+	{ name: "chat", concurrency: "always", duringWork: "local" },
+	{ name: "bot", concurrency: "always", duringWork: "local" },
+	{ name: "lead", concurrency: "always", duringWork: "local" },
+	{ name: "remote", concurrency: "always", duringWork: "local" },
+	{ name: "bots", concurrency: "always", duringWork: "local" },
+	{ name: "team", concurrency: "always", duringWork: "local" },
+	{ name: "teams", concurrency: "always", duringWork: "local" },
+	{ name: "verification", concurrency: "always", duringWork: "local" },
+	{ name: "model", concurrency: "always", duringWork: "local" },
+	{ name: "thinking", concurrency: "always", duringWork: "local" },
+	{ name: "peer", concurrency: "always", duringWork: "local" },
+	{ name: "advisor", concurrency: "always", duringWork: "local" },
+	{ name: "daybreak", concurrency: alwaysForArgs("status") },
+	{ name: "fast", concurrency: alwaysForArgs("status") },
+	{ name: "ultrafast", concurrency: alwaysForArgs("status") },
+	{ name: "profiles", concurrency: "always", duringWork: "local" },
+	{ name: "scoped-models", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "export", concurrency: "always", duringWork: "local" },
+	{ name: "import", concurrency: "idle_only" },
+	{ name: "share", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "copy", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "name", concurrency: "always", duringWork: "local" },
+	{ name: "session", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "cost", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "usage", concurrency: "always", duringWork: "local" },
+	{ name: "changelog", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "hotkeys", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "fork", concurrency: "idle_only" },
+	{ name: "clone", concurrency: "idle_only" },
+	{ name: "tree", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "trust", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "login", concurrency: "idle_only" },
+	{ name: "logout", concurrency: "idle_only" },
+	{ name: "new", concurrency: "idle_only" },
+	{ name: "compact", concurrency: "idle_only" },
+	{ name: "self-compact-info", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "self-compact-now", exact: true, concurrency: "idle_only" },
+	{ name: "curate", concurrency: alwaysForArgs("") },
+	{ name: "resume", exact: true, concurrency: "idle_only" },
+	{ name: "reload", exact: true, concurrency: "idle_only" },
+	{ name: "exit", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "install-resources", concurrency: "idle_only" },
+	{ name: "config-backup", concurrency: "always", duringWork: "local" },
+	{ name: "config-restore", concurrency: "idle_only" },
+	{ name: "quit", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "orchestrator", concurrency: "always", duringWork: "local" },
+	{ name: "cowork", concurrency: "always", duringWork: "local" },
+	{ name: "debug", hidden: true, concurrency: "always", duringWork: "local" },
+	{ name: "arminsayshi", hidden: true, concurrency: "always", duringWork: "local" },
+	{ name: "dementedelves", hidden: true, concurrency: "always", duringWork: "local" },
 ] as const satisfies ReadonlyArray<BuiltinSlashCommand>;
 
-/** The name of every built-in command. */
-export type BuiltinCommandName = (typeof BUILTIN_SLASH_COMMANDS)[number]["name"];
+/** The name of every public built-in command. */
+export type BuiltinCommandName = Exclude<(typeof BUILTIN_SLASH_COMMANDS)[number], { hidden: true }>["name"];
 
 /** Admission, completion and conflict diagnostics all use the same public command names. */
 export const BUILTIN_SLASH_COMMANDS_BY_NAME: ReadonlyMap<string, BuiltinSlashCommand> = new Map(

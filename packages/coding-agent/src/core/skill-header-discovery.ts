@@ -189,45 +189,70 @@ function compileCatalog(skills: readonly Skill[]): SkillCatalog {
 }
 
 /** Verbs that ask for an artifact to be produced; a format word beside none of them names a topic, not a demand. */
-const OUTPUT_VERBS = "(?:make|build|create|generate|produce|write|draw|render|design|show|give|visuali[sz]e|present)";
+const OUTPUT_VERBS =
+	"(?:make|build|create|generate|produce|write|draw|render|design|show|give|visuali[sz]e|present|plot|mostre|mostrar|crie|criar|gere|gerar|fa[cç]a|fazer|desenhe|desenhar)";
 /** Words that make a format word the name of a subject (an html parsing bug, a video player) instead of an artifact. */
 const SUBJECT_FOLLOWER =
 	"(?!\\s+(?:parsing|parser|player|codec|decoder|encoder|driver|stream|streaming|call|buffer|element|tag|api|playback|bug|renderer|rendering|library|loader|loading|handler|error|crash|syntax))";
 
 /** A demand for the artifact `noun` names: a producing verb, then at most four words, then the noun. */
 function makeDemand(noun: string): RegExp {
-	return new RegExp(`\\b${OUTPUT_VERBS}\\b(?:\\s+[\\w'-]+){0,4}?\\s+${noun}\\b${SUBJECT_FOLLOWER}`, "i");
+	return new RegExp(
+		`(?<![\\p{L}\\p{N}])${OUTPUT_VERBS}(?![\\p{L}\\p{N}])(?:\\s+[\\p{L}\\p{N}'-]+){0,4}?\\s+${noun}(?![\\p{L}\\p{N}])${SUBJECT_FOLLOWER}`,
+		"iu",
+	);
 }
 
 /** A demand that names the format as the output ("as an html page", "in html", "into mermaid"). */
 function formatDemand(noun: string): RegExp {
-	return new RegExp(`\\b(?:as|in|into)\\s+(?:an?\\s+|the\\s+)?${noun}\\b${SUBJECT_FOLLOWER}`, "i");
+	return new RegExp(
+		`(?<![\\p{L}\\p{N}])(?:as|in|into|como|em)(?![\\p{L}\\p{N}])\\s+(?:(?:an?|the|uma?|o|a)\\s+)?${noun}(?![\\p{L}\\p{N}])${SUBJECT_FOLLOWER}`,
+		"iu",
+	);
 }
 
-const DIAGRAM_NOUN = "(?:diagrams?|flow ?charts?|mermaid|svg|sequence charts?|concept maps?)";
-const HTML_ARTIFACT_NOUN = "(?:html\\s+(?:pages?|files?|documents?|explainers?|reports?|slides?)|web ?pages?)";
-const HTML_FORMAT_NOUN = "(?:html(?:\\s+(?:pages?|files?|documents?))?|web ?pages?)";
-const VIDEO_NOUN = "(?:videos?|screencasts?)";
+const FLOW_NOUN =
+	"(?:flow\\s*films?|living\\s+diagrams?|animated\\s+(?:diagrams?|flow\\s*charts?|process(?:\\s+diagrams?)?)|fluxogramas?\\s+animados?)";
+const DIAGRAM_NOUN =
+	"(?:diagrams?|diagramas?|flow\\s*charts?|fluxogramas?|mermaid|svg|sequence\\s+charts?|concept\\s+maps?|architecture|arquitetura|graphs?|grafos?)";
+const HTML_ARTIFACT_NOUN =
+	"(?:html\\s+(?:pages?|files?|documents?|explainers?|reports?|slides?)|web\\s*pages?|charts?|bar\\s+charts?|line\\s+charts?|plots?|heatmaps?|sankey|timelines?|dashboards?|visual(?:ization)?s?|gr[aá]ficos?|visualiza[cç][aã]o)";
+const HTML_FORMAT_NOUN =
+	"(?:html(?:\\s+(?:pages?|files?|documents?))?|web\\s*pages?|dashboards?|heatmaps?|sankey|visual(?:ization)?s?|visualiza[cç][aã]o)";
+const VIDEO_NOUN = "(?:videos?|screencasts?|v[ií]deos?)";
 
 /**
- * The output formats an owner can demand and the bundled skill that produces each. The skills are found by
- * their own descriptions and `skill search`; this table is what lets the search answer a format query with that
- * skill first, whatever other skills mention the same words.
- * A demand is an output verb or phrase ("make a diagram", "explain it in HTML", "explainer video", "draw
- * the flow"), never the bare format word: "html parsing bug" asks for no page.
+ * Output formats an owner can demand and the bundled skill that produces each, ordered by
+ * deterministic priority (`explain-flow > explain-html > explain-diagram > explain-video`).
+ * A demand requires an explicit output verb or format phrase so bare topic mentions do not trigger.
  */
 const OUTPUT_FORMAT_SKILL_ROUTES: ReadonlyArray<{ readonly skill: string; readonly demands: readonly RegExp[] }> = [
+	{
+		skill: "explain-flow",
+		demands: [
+			makeDemand(FLOW_NOUN),
+			formatDemand(FLOW_NOUN),
+			/(?<![\p{L}\p{N}])(?:flow\s*film|living\s+diagram|animated\s+flow\s*chart|fluxograma\s+animado)(?![\p{L}\p{N}])/iu,
+		],
+	},
+	{
+		skill: "explain-html",
+		demands: [
+			makeDemand(HTML_ARTIFACT_NOUN),
+			formatDemand(HTML_FORMAT_NOUN),
+			new RegExp(
+				`(?<![\\p{L}\\p{N}])(?:bar\\s+chart|line\\s+chart|heatmap|sankey|dashboard|mostre\\s+visualmente|gr[aá]fico\\s+interativo)(?![\\p{L}\\p{N}])${SUBJECT_FOLLOWER}`,
+				"iu",
+			),
+		],
+	},
 	{
 		skill: "explain-diagram",
 		demands: [
 			makeDemand(DIAGRAM_NOUN),
 			formatDemand(DIAGRAM_NOUN),
-			/\bdraw\s+(?:me\s+|up\s+|out\s+)?(?:an?|the|how|what|this|that|it)\b/i,
+			/(?<![\p{L}\p{N}])(?:draw|desenhe)\s+(?:me\s+|up\s+|out\s+)?(?:an?|the|how|what|this|that|it|uma?|o|a|como|isso)(?![\p{L}\p{N}])/iu,
 		],
-	},
-	{
-		skill: "explain-html",
-		demands: [makeDemand(HTML_ARTIFACT_NOUN), formatDemand(HTML_FORMAT_NOUN)],
 	},
 	{
 		skill: "explain-video",
@@ -243,14 +268,11 @@ const OUTPUT_FORMAT_SKILL_ROUTES: ReadonlyArray<{ readonly skill: string; readon
 ];
 
 /**
- * The one format skill a query demands. A query that names several formats has no single answer, so it
- * returns nothing so semantic discovery can judge the query.
+ * Highest-priority format skill demanded by a query (`explain-flow > explain-html > explain-diagram > explain-video`).
  */
 function demandedFormatSkill(query: string): string | undefined {
-	const matches = OUTPUT_FORMAT_SKILL_ROUTES.filter((route) =>
-		route.demands.some((demand) => positiveMatch(query, demand)),
-	);
-	return matches.length === 1 ? matches[0]?.skill : undefined;
+	return OUTPUT_FORMAT_SKILL_ROUTES.find((route) => route.demands.some((demand) => positiveMatch(query, demand)))
+		?.skill;
 }
 
 const TEAM_DESIGN_SKILL = "design-bot-team";

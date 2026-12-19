@@ -60,7 +60,7 @@ export type PiAiExtensionSubpath = keyof typeof PI_AI_EXTENSION_SUBPATHS;
  * The host program's own module instances, by the specifiers extensions import them under. Extensions
  * bind to these live modules instead of loading a private copy of the program: one instance of every
  * module-level singleton, and no re-evaluation of the host on each extension load. Registered once, by
- * `host-extension-modules.ts`, which the process entries import.
+ * `entry/host-extension-modules.ts`, which the process entries import.
  */
 let hostExtensionModules: Readonly<Record<string, unknown>> | undefined;
 

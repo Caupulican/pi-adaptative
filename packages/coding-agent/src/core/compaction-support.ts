@@ -10,6 +10,10 @@
 import type { Api, Context, Model, SimpleStreamOptions, ToolActivationEvidence } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
+import { type CacheLaneModel, sameCacheLane } from "../kernel/cache-lane.ts";
+
+export { type CacheLaneModel, sameCacheLane };
+
 import {
 	assessCompactionNeed,
 	type CompactionSettings,
@@ -110,13 +114,6 @@ function tierAwareCompactionTriggerPercent(
 function usesXaiSubscriptionSessionReplacement(model: Model<Api>): boolean {
 	if (model.provider !== "xai" || model.api !== "openai-responses") return false;
 	return model.compat !== undefined && "requestFormat" in model.compat && model.compat.requestFormat === "xai-cli";
-}
-
-export type CacheLaneModel = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl">;
-
-/** Two models share a provider cache lane: the same deployment behind the same API and endpoint. */
-export function sameCacheLane(a: CacheLaneModel, b: CacheLaneModel): boolean {
-	return modelsAreEqual(a, b) && a.api === b.api && a.baseUrl === b.baseUrl;
 }
 
 /** The session lane's last sent provider request: its model, the context as sent, and the history it was planned from. */

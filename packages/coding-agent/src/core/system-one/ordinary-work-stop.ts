@@ -163,10 +163,16 @@ interface OrdinaryStopJudgePorts {
 	): Promise<{ answers: Readonly<Record<string, unknown>>; seal(result: string): void }>;
 }
 
+function priorJudgesEnabled(override?: boolean): boolean {
+	return override ?? process.env.PI_ENABLE_PRIOR_JUDGES === "1";
+}
+
 export class OrdinaryWorkStopJudge {
 	private readonly ports: OrdinaryStopJudgePorts;
-	constructor(ports: OrdinaryStopJudgePorts) {
+	private readonly enablePriorJudges?: boolean;
+	constructor(ports: OrdinaryStopJudgePorts, options?: { readonly enablePriorJudges?: boolean }) {
 		this.ports = ports;
+		this.enablePriorJudges = options?.enablePriorJudges;
 	}
 
 	async classify(text: string, signal?: AbortSignal): Promise<boolean | undefined> {
@@ -175,6 +181,7 @@ export class OrdinaryWorkStopJudge {
 	}
 
 	async assessReportingRequirement(text: string, signal?: AbortSignal): Promise<ReportingRequirementClassification> {
+		if (!priorJudgesEnabled(this.enablePriorJudges)) return "unavailable";
 		if (signal?.aborted || !text.trim() || text.length > OWNER_REQUEST_CHARACTERS || this.ports.redact(text) !== text)
 			return "unavailable";
 		const { answers, seal } = await this.ports.evaluate("reporting_requirement", { preference: text }, [], signal);
@@ -186,6 +193,16 @@ export class OrdinaryWorkStopJudge {
 	async assess(evidence: OrdinaryWorkStopEvidence, signal?: AbortSignal) {
 		const state = ordinaryStopState(evidence, this.ports.redact);
 		if (!state) return { judgment: "unverified" as const, state };
+		if (!priorJudgesEnabled(this.enablePriorJudges)) {
+			return {
+				judgment: "unverified" as const,
+				provisionalReportingReview: false,
+				reportingRequest: undefined,
+				presentationRestriction: undefined,
+				state,
+				reporting: undefined,
+			};
+		}
 		const { receiptCalls: _receiptCalls, ...judgeState } = state;
 		const checkRestriction = Boolean(
 			evidence.reporting?.complete && evidence.reporting.requirements.length && evidence.answer.trim(),

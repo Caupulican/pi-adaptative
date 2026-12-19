@@ -39,8 +39,8 @@ import { runSettlesWithin, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isRecordObject } from "../../kernel/utils/value-guards.ts";
 import { type Theme, theme } from "../../presentation/theme-model.ts";
-import { projectSessionEventForJson } from "../json-event-projection.ts";
-import { registerTerminationSignalHandlers, type TerminationSignalHandler } from "../termination-signals.ts";
+import { projectSessionEventForJson } from "../shared/json-event-projection.ts";
+import { registerTerminationSignalHandlers, type TerminationSignalHandler } from "../shared/termination-signals.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
 	RpcCommand,

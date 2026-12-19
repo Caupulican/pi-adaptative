@@ -1,24 +1,11 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { ProviderRequestLane } from "./lane-context.ts";
+import type {
+	ProviderAdmissionRefusal,
+	ProviderRefusalReason,
+	ProviderRequestLane,
+} from "../../kernel/isolated-completion.ts";
 
-export type ProviderRefusalReason = "model_quota" | "provider_limit" | "emergency_stop";
-
-/**
- * Why a request was refused at admission and when admission can next succeed, readable without parsing the message.
- *
- * `retryAt` is epoch milliseconds, the domain provider reset times are stated in, so a caller compares it with the `now()`
- * of whatever timer port it already waits on. It is the recorded reset (`recorded_reset`) when the refusal rests on one;
- * a refusal that rests on no stated reset (a model out of quota with none recorded, the emergency stop) is re-evaluated
- * after the lane's wait budget (`wait_budget`), the interval the gate itself would have waited. A request sent before
- * `retryAt` is refused again, so a caller that retries earlier only repeats the refusal.
- */
-export interface ProviderAdmissionRefusal {
-	readonly provider: string;
-	readonly lane: ProviderRequestLane;
-	readonly reason: ProviderRefusalReason;
-	readonly retryAt: number;
-	readonly retryAtBasis: "recorded_reset" | "wait_budget";
-}
+export type { ProviderAdmissionRefusal, ProviderRefusalReason };
 
 /**
  * A request refused at admission before anything was sent. Every refusal the gate throws is one of these (or a subclass),

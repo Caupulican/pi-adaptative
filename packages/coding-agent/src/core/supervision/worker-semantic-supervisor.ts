@@ -1,18 +1,24 @@
 import { randomUUID } from "node:crypto";
-import type { NoulDirection } from "../decision/noul.ts";
-import { compileDecisionProgramForCheckpoint } from "../steering/programs.ts";
-import { type BandedNoulAnswer, bandedNoulAnswer, isAdverseAnswer } from "../system-one/policy.ts";
+import { readNoul } from "../decision/noul.ts";
+import {
+	ADVISORY_NOUL_BAND_THRESHOLDS,
+	choiceProbability,
+	choiceRunnerUp,
+	SUPERVISION_CHOICE_MIN_MARGIN,
+	SUPERVISION_CHOICE_MIN_PROB,
+} from "../decision/thresholds.ts";
+import {
+	compileDecisionProgramForCheckpoint,
+	WORKER_SUPERVISION_STATES,
+	type WorkerSupervisionState,
+} from "../steering/programs.ts";
+import { isAdverseAnswer } from "../system-one/policy.ts";
 import {
 	type SemanticEvaluationOccupancy,
 	type SemanticEvaluationScope,
 	semanticWorkerTaskScope,
 } from "../system-one/semantic-evaluation-ledger.ts";
-import type {
-	LiveWorkerAttempt,
-	SupervisionObservationState,
-	WorkerSupervisionAction,
-	WorkerSupervisionSignal,
-} from "./types.ts";
+import type { LiveWorkerAttempt, WorkerSupervisionAction, WorkerSupervisionSignal } from "./types.ts";
 
 export interface SteeringPlane {
 	requireCertificate(
@@ -71,41 +77,57 @@ export const HEALTHY_ASSESSMENT_DEBOUNCE_MS = 15_000;
 /** Tool calls a worker needs before the semantic judgment reads it: the smallest count it was measured on. */
 export const MIN_ASSESSED_TOOL_CALLS = 5;
 
-export const WORKER_SUPERVISION_DECISION_IDS = [
-	"meaningful_progress",
-	"worker_stuck",
-	"work_off_track",
-	"strategy_repetition",
-	"needs_independent_verification",
-	"specialist_gap_present",
-	"capability_gap_present",
-	"external_block_present",
-] as const;
+export const WORKER_SUPERVISION_DECISION_IDS = ["worker_state", "needs_intervention"] as const;
 
-/** The end each supervision question requires, as the program declares it: the one place polarity lives. */
-function supervisionDirections(state: unknown): Record<string, NoulDirection> {
-	const program = compileDecisionProgramForCheckpoint("JEV-WORKER-SUPERVISION", state);
-	const directions: Record<string, NoulDirection> = {};
-	for (const decision of program.decisions) {
-		if (decision.kind === "boolean" && decision.direction) directions[decision.id] = decision.direction;
-	}
-	return directions;
+type IdleBand = "fresh" | "slow" | "stalled";
+
+const WORKER_STATE_SET: ReadonlySet<string> = new Set(WORKER_SUPERVISION_STATES);
+
+/** Coarse timing bucket kept in the cached state instead of volatile `elapsedMs` / monotonic counters. */
+function projectIdleBand(attempt: LiveWorkerAttempt): IdleBand {
+	if (attempt.isStalled) return "stalled";
+	if (attempt.elapsedMs >= 120_000 || (attempt.callsSinceLastChangeOrSteer ?? 0) >= 6) return "stalled";
+	if (attempt.elapsedMs >= 30_000 || (attempt.callsSinceLastChangeOrSteer ?? 0) >= 3) return "slow";
+	return "fresh";
 }
 
-/** Every question's answer, banded against the direction its decision declares. */
-function requireSupervisionAnswers(
-	raw: Record<string, unknown>,
-	directions: Readonly<Record<string, NoulDirection>>,
-): Record<string, BandedNoulAnswer> {
-	const answers: Record<string, BandedNoulAnswer> = {};
-	for (const id of WORKER_SUPERVISION_DECISION_IDS) {
-		const direction = directions[id];
-		if (!direction) throw new Error(`Supervision decision '${id}' declares no direction`);
-		const answer = bandedNoulAnswer(raw[id], direction);
-		if (answer === undefined) throw new Error(`Missing answer for boolean decision '${id}'`);
-		answers[id] = answer;
+interface ParsedSupervisionAnswers {
+	readonly workerState?: WorkerSupervisionState;
+	readonly rawWorkerState?: WorkerSupervisionState;
+	readonly interventionReading: ReturnType<typeof readNoul>;
+	readonly interventionAdverse: boolean;
+}
+
+/** Validate and band the collapsed Choice (`worker_state`) + companion Noul (`needs_intervention`) pair. */
+function requireSupervisionAnswers(raw: Record<string, unknown>): ParsedSupervisionAnswers {
+	const rawChoice = raw.worker_state;
+	const chosen =
+		typeof rawChoice === "string"
+			? rawChoice
+			: rawChoice && typeof rawChoice === "object"
+				? ((rawChoice as { choice?: unknown; selected?: unknown }).choice ??
+					(rawChoice as { selected?: unknown }).selected)
+				: undefined;
+	if (typeof chosen !== "string" || !WORKER_STATE_SET.has(chosen)) {
+		throw new Error("Missing or invalid answer for choice decision 'worker_state'");
 	}
-	return answers;
+	const rawWorkerState = chosen as WorkerSupervisionState;
+	const prob = choiceProbability(rawChoice, rawWorkerState);
+	const runnerUp = choiceRunnerUp(rawChoice, rawWorkerState);
+	const clearsThreshold =
+		prob !== undefined
+			? prob >= SUPERVISION_CHOICE_MIN_PROB && (!runnerUp || prob - runnerUp.p >= SUPERVISION_CHOICE_MIN_MARGIN)
+			: typeof rawChoice === "string";
+	const interventionReading = readNoul(raw.needs_intervention, "required_false", ADVISORY_NOUL_BAND_THRESHOLDS);
+	if (interventionReading === "unasked") {
+		throw new Error("Missing answer for boolean decision 'needs_intervention'");
+	}
+	return {
+		workerState: clearsThreshold ? rawWorkerState : undefined,
+		rawWorkerState,
+		interventionReading,
+		interventionAdverse: isAdverseAnswer(raw.needs_intervention) || interventionReading === "hard_fail",
+	};
 }
 
 /** Semantic supervision stopped for one attempt after repeated evaluation failures; the worker continues. */
@@ -264,43 +286,41 @@ export class WorkerSemanticSupervisor {
 		].join(":");
 		if (this.lastAssessmentHash.get(attempt.attemptId) === assessmentHash) return undefined;
 
-		const state: SupervisionObservationState = {
+		// Cache-stable state: exclude volatile `attemptId`, `elapsedMs`, `toolCalls`, and `evidenceRevision`.
+		const state = {
 			objectiveId: attempt.objectiveId,
 			taskId: attempt.taskId,
-			attemptId: attempt.attemptId,
 			role: attempt.role,
 			mission: attempt.mission,
-			elapsedMs: attempt.elapsedMs,
-			toolCalls: attempt.toolCalls,
+			idleBand: projectIdleBand(attempt),
 			recentToolNames: attempt.recentToolNames ? [...attempt.recentToolNames] : [],
 			outputTail: tail,
 			changedFiles: attempt.changedFiles ? [...attempt.changedFiles] : [],
 			recentFailures: attempt.recentFailures ? [...attempt.recentFailures] : [],
-			evidenceRevision: attempt.evidenceRevision ?? 1,
 			priorSteeringCount,
 			isStalled: Boolean(attempt.isStalled),
 			isRepeating: Boolean(attempt.isRepeating),
 		};
+		const evidenceRevision = attempt.evidenceRevision ?? 1;
 
 		this.inFlightAssessments.add(attempt.attemptId);
 		this.lastAssessmentAt.set(attempt.attemptId, Date.now());
 
 		try {
 			let certId = `cert-supervision-${Date.now()}`;
-			let answers: Record<string, BandedNoulAnswer>;
-			const directions = supervisionDirections(state);
+			let parsed: ParsedSupervisionAnswers;
 
 			try {
 				if (this.steering) {
 					const cert = await this.steering.requireCertificate("JEV-WORKER-SUPERVISION", state, {
 						objectiveId: attempt.objectiveId,
 						taskId: attempt.taskId,
-						evidenceRevision: state.evidenceRevision,
+						evidenceRevision,
 						signal,
 						occupancy: "background",
 					});
 					certId = cert.certificate_id;
-					answers = requireSupervisionAnswers((cert.answers ?? {}) as Record<string, unknown>, directions);
+					parsed = requireSupervisionAnswers((cert.answers ?? {}) as Record<string, unknown>);
 				} else if (this.decisionEngine) {
 					// The same canonical program the steering plane compiles; never an inline copy.
 					const evalRes = await this.decisionEngine.evaluate(
@@ -313,28 +333,27 @@ export class WorkerSemanticSupervisor {
 							evaluationScope: semanticWorkerTaskScope(attempt.objectiveId, attempt.taskId),
 						},
 					);
-					// Per decision: the normalized result when present, else the raw answer. An empty
-					// `results` object must not hide populated answers.
 					const merged: Record<string, unknown> = {};
 					for (const id of WORKER_SUPERVISION_DECISION_IDS) {
 						merged[id] = evalRes.results?.[id] ?? evalRes.answers?.[id];
 					}
-					answers = requireSupervisionAnswers(merged, directions);
+					parsed = requireSupervisionAnswers(merged);
 				} else {
 					// Unbound supervisor (no plane): local stall/repeat heuristics, never empty answers.
-					answers = requireSupervisionAnswers(
-						{
-							meaningful_progress: attempt.isStalled ? 0.1 : 0.9,
-							worker_stuck: attempt.isStalled ? 0.9 : 0.1,
-							strategy_repetition: attempt.isRepeating ? 0.9 : 0.1,
-							work_off_track: 0.1,
-							needs_independent_verification: 0.1,
-							specialist_gap_present: 0.1,
-							capability_gap_present: 0.1,
-							external_block_present: 0.1,
+					const localState: WorkerSupervisionState = attempt.isStalled
+						? "stuck"
+						: attempt.isRepeating
+							? "repeating"
+							: "progressing";
+					parsed = requireSupervisionAnswers({
+						worker_state: {
+							choice: localState,
+							probabilities: Object.fromEntries(
+								WORKER_SUPERVISION_STATES.map((option) => [option, option === localState ? 0.9 : 0.02]),
+							),
 						},
-						directions,
-					);
+						needs_intervention: attempt.isStalled || attempt.isRepeating ? 0.9 : 0.1,
+					});
 				}
 				this.consecutiveFailures.delete(attempt.attemptId);
 			} catch (err) {
@@ -349,61 +368,50 @@ export class WorkerSemanticSupervisor {
 				throw err;
 			}
 
-			// FR-064: Deterministic Intervention Policy
+			// FR-064: Deterministic Intervention Policy over `worker_state` + `needs_intervention`.
 			// FR-068: Continuing is silent unless a branch supplies an intervention.
 			let action: WorkerSupervisionAction = "continue";
 			let summaryEvent: string | undefined;
 			const reasonCodes: string[] = [];
+			const interventionAdverse = parsed.interventionAdverse;
+			const interventionClear = parsed.interventionReading === "hard_pass";
+			const workerState = parsed.workerState;
 
-			// Adverse is read from the band the decision's declared direction gave the answer: only a decisive
-			// answer moves a worker, and intervening on a coin flip would reroute healthy work.
-			const adverse = (id: (typeof WORKER_SUPERVISION_DECISION_IDS)[number]): boolean =>
-				isAdverseAnswer(answers[id]);
-
-			if (adverse("specialist_gap_present")) {
-				action = "request_specialist";
-				summaryEvent = "Specialist requested · worker mission requires specialist domain";
-				reasonCodes.push("specialist_gap_detected");
-			} else if (adverse("external_block_present")) {
+			if (workerState === "blocked" && !interventionClear) {
 				action = "mark_external_block";
 				summaryEvent = "External block detected · worker is waiting on external dependencies";
 				reasonCodes.push("external_block_detected");
-			} else if (adverse("capability_gap_present")) {
-				action = "request_capability";
-				summaryEvent = "Capability requested · worker mission requires synthesized capability";
-				reasonCodes.push("capability_gap_detected");
-			} else if (adverse("needs_independent_verification")) {
+			} else if (workerState === "ready_for_verify" && !interventionClear) {
 				action = "request_verifier";
 				summaryEvent = "Verification requested · implementation complete, independent proof missing";
 				reasonCodes.push("independent_verification_needed");
-			} else if (
-				adverse("worker_stuck") ||
-				adverse("strategy_repetition") ||
-				adverse("work_off_track") ||
-				adverse("meaningful_progress")
-			) {
-				if (adverse("meaningful_progress")) {
-					reasonCodes.push("meaningful_progress_insufficient");
-				}
-				// FR-065: Anti-oscillation (one steer + grace period, then stop and reroute). Off-track
-				// work is redirected now, not at the worker's next turn; a stall waits for that turn.
-				if (priorSteeringCount === 0 && adverse("work_off_track")) {
+			} else if (workerState === "off_track" && !interventionClear) {
+				if (priorSteeringCount === 0) {
 					action = "steer_now";
 					summaryEvent = "Worker redirected now · work off the mission";
 					reasonCodes.push("worker_off_track_steer_now");
-				} else if (priorSteeringCount === 0) {
+				} else if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
+					reasonCodes.push("steer_grace_pending");
+				} else {
+					action = "stop_and_reroute";
+					summaryEvent = "Worker rerouted · progress stalled after steering";
+					reasonCodes.push("worker_stalled_repeated_reroute");
+				}
+			} else if (
+				((workerState === "stuck" || workerState === "repeating") && !interventionClear) ||
+				(interventionAdverse && workerState !== "progressing")
+			) {
+				// FR-065: Anti-oscillation (one steer + grace period, then stop and reroute).
+				if (priorSteeringCount === 0) {
 					action = "steer_once";
 					summaryEvent =
-						answers.meaningful_progress.noul < 0.3
-							? "Worker steering initiated · insufficient meaningful progress"
-							: "Worker steering initiated · progress stalled or strategy repeating";
-					if (!adverse("meaningful_progress")) reasonCodes.push("worker_stuck_steer_once");
+						workerState === "repeating"
+							? "Worker steering initiated · strategy repeating"
+							: "Worker steering initiated · progress stalled or insufficient";
+					reasonCodes.push("worker_stuck_steer_once");
 				} else if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
-					// The worker has not yet had a window to act on the steer it was sent.
 					reasonCodes.push("steer_grace_pending");
-				} else if (!adverse("work_off_track") && !attempt.isStalled && !attempt.isRepeating) {
-					// A semantic low-progress score alone cannot cancel a worker that is still making
-					// distinct calls. The observation window owns the consecutive-failure stall signal.
+				} else if (!attempt.isStalled && !attempt.isRepeating) {
 					reasonCodes.push("reroute_without_observed_stall");
 				} else {
 					action = "stop_and_reroute";
@@ -412,9 +420,7 @@ export class WorkerSemanticSupervisor {
 				}
 			} else {
 				reasonCodes.push("worker_progressing_normally");
-				// A steer applies to the episode that prompted it. Distinct successful work and a
-				// favorable progress assessment after its grace window close that episode.
-				if (!(attempt.callsSinceLastChangeOrSteer ?? 0) && answers.meaningful_progress.band !== "ambiguous") {
+				if (!(attempt.callsSinceLastChangeOrSteer ?? 0) && workerState === "progressing" && interventionClear) {
 					this.clearRecoveredSteering(attempt, priorSteeringCount);
 				}
 			}

@@ -123,29 +123,28 @@ export class SemanticResponsibilityController {
 		const { candidates, evidence } = await this.discover(input.proposed, "JEV-041");
 		const sourceRevision = input.sourceRevision ?? this.registry.getRevision();
 
-		// 2. JEV-041: Pre-implementation semantic uniqueness
-		const preCert = await this.steering.requireCertificate(
-			"JEV-041",
+		// 2-3. Batch JEV-041 (semantic uniqueness) and JEV-042 (disposition) over the same state in one pass.
+		const [preOutcome, dispOutcome] = await this.steering.requireCertificates(
+			["JEV-041", "JEV-042"],
 			{ proposed: input.proposed, ...evidence, sourceRevision },
 			{ ...scope, requirePass: false },
 		);
+		if (preOutcome.status === "rejected") throw preOutcome.reason;
+		const preCert = preOutcome.value;
 
 		if (preCert.directive === "retrieve_more") {
 			throw new ResponsibilityEvidenceInsufficientError();
 		}
 
-		// 3. JEV-042: Responsibility disposition
-		const dispCert = await this.steering.requireCertificate(
-			"JEV-042",
-			{ proposed: input.proposed, ...evidence, preflightResult: preCert.answers },
-			scope,
-		);
+		if (dispOutcome.status === "rejected") throw dispOutcome.reason;
+		const dispCert = dispOutcome.value;
 
 		// PH-140: Missing disposition fails (never default to unique)
 		const outcome = readDisposition(dispCert.answers.recommended_disposition);
 		if (!outcome)
 			throw new SteeringProtocolError("Invalid recommended_disposition in JEV-042 certificate (PH-140)", "JEV-042");
-		if (outcome === "insufficient_evidence") throw new ResponsibilityEvidenceInsufficientError();
+		if (outcome === "insufficient_evidence" || dispCert.semantic_outcome === "gather_more")
+			throw new ResponsibilityEvidenceInsufficientError();
 
 		// Check waiver if separate_required or duplicate
 		let waiverId: string | null = null;

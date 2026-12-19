@@ -8,7 +8,9 @@ import { latestProofSheet } from "../../core/proof/review-gauge.ts";
 import {
 	BUILTIN_SLASH_COMMANDS_BY_NAME,
 	type BuiltinCommandName,
+	isForegroundTurnLive,
 	parseSlashCommand,
+	resolveSlashCommandConcurrency,
 } from "../../core/slash-commands.ts";
 import {
 	buildUserInputSubmission,
@@ -19,6 +21,7 @@ import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import type { BotTeamChatController, ChatEditorDraft } from "./bot-team-chat-controller.ts";
 import { expandedEditorText } from "./components/custom-editor.ts";
+import { showInspectionOverlay } from "./components/inspection-overlay.ts";
 import { handleEdgeCommand } from "./edge-commands.ts";
 import { handleFastModeCommand } from "./fast-mode-command.ts";
 import { handleKnowledgeCommand } from "./knowledge-commands.ts";
@@ -47,6 +50,8 @@ export interface EditorSubmitHost extends SlashCommandHost, QueuedMessageHost {
 	handleAutonomyCommand(text: string): void;
 	handleAutoLearnCommand(text: string): void;
 	handleModelsCommand(argsText: string): Promise<void>;
+	handleOrchestratorCommand?(args: string): void | Promise<void>;
+	handleCoworkCommand?(args: string): void | Promise<void>;
 	showFitnessModelSelector(): void;
 	showSettingsSelector(initialItemId?: string): void;
 	showUserMessageSelector(newSessionName?: string): void;
@@ -73,6 +78,20 @@ export class EditorSubmitRouter {
 		this.queue = queue;
 	}
 
+	/** True when `text` is a slash command that executes immediately (or shows a local arg notice) even while busy. */
+	isAlwaysConcurrentCommand(text: string): boolean {
+		const slash = parseSlashCommand(text.trim());
+		if (!slash) return false;
+		const candidate = BUILTIN_SLASH_COMMANDS_BY_NAME.get(slash.name);
+		const extensionCmd = this.host.extensionRunner?.getCommand(slash.name);
+		const hasArgs = slash.args.trim().length > 0;
+		if (candidate?.exact && hasArgs) {
+			return !extensionCmd || extensionCmd.concurrency === "always";
+		}
+		if (candidate) return resolveSlashCommandConcurrency(candidate, slash.args) === "always";
+		return extensionCmd?.concurrency === "always";
+	}
+
 	/** Routes one submitted editor text; the first matching branch below decides. */
 	async route(text: string, pasted?: readonly OwnerTextRange[]): Promise<void> {
 		// `pasted` follows `text` through every transform below: the owner evidence records which words were pasted.
@@ -92,9 +111,18 @@ export class EditorSubmitRouter {
 		const slash = parseSlashCommand(text);
 		const bash = text.startsWith("!");
 		const candidate = slash && BUILTIN_SLASH_COMMANDS_BY_NAME.get(slash.name);
-		const builtin = candidate?.exact && slash?.args ? undefined : candidate;
-		const action = slash && (!slash.args || builtin) ? this.commands.get(slash.name) : undefined;
-		if (slash && action && builtin?.duringWork === "local") return action(text, slash.args, pasted);
+		const extensionCmd = slash ? this.host.extensionRunner?.getCommand(slash.name) : undefined;
+		const hasArgs = slash ? slash.args.trim().length > 0 : false;
+		if (candidate?.exact && hasArgs && !extensionCmd) {
+			this.host.editor.addToHistory?.(original.text, original.pasted);
+			this.host.editor.setText("");
+			this.host.showWarning(`/${candidate.name} does not accept arguments.`);
+			return;
+		}
+		const builtin = candidate?.exact && hasArgs ? undefined : candidate;
+		const builtinConcurrency = builtin && slash ? resolveSlashCommandConcurrency(builtin, slash.args) : undefined;
+		const action = slash && (!hasArgs || builtin) ? this.commands.get(slash.name) : undefined;
+		if (slash && action && builtinConcurrency === "always") return action(text, slash.args, pasted);
 		if (
 			slash?.name === "goal" &&
 			(await sessionFlows.tryHandleGoalEditorSubmit(text, {
@@ -182,15 +210,37 @@ export class EditorSubmitRouter {
 			!slash && text.startsWith("/")
 				? ({ processSlashCommands: false, expandPromptTemplates: false } as const)
 				: undefined;
-		const foregroundTurnLive =
-			this.host.session.isStreaming ||
-			this.host.session.isCompacting ||
-			this.host.session.isRetrying ||
-			this.host.session.getForegroundActivity().epoch !== undefined;
-		if (builtin && foregroundTurnLive && builtin.duringWork !== "local") {
+		const foregroundTurnLive = isForegroundTurnLive(this.host.session);
+		if (builtin && foregroundTurnLive && builtinConcurrency === "idle_only") {
 			this.host.editor.setText(text, pasted);
 			this.host.showWarning(interfaceText().interactive.foregroundBusy(builtin.name, keyText("app.interrupt")));
 			return;
+		}
+		if (!builtin && slash && extensionCmd) {
+			if (extensionCmd.concurrency === "always") {
+				this.host.editor.addToHistory?.(original.text, original.pasted);
+				this.host.editor.setText("");
+				try {
+					await this.host.session.prompt(text, { processSlashCommands: true, expandPromptTemplates: false });
+				} finally {
+					this.host.refreshAutonomyFooterStatus();
+				}
+				return;
+			}
+			if (foregroundTurnLive) {
+				return this.queue.submitLiveMessage(
+					text,
+					{
+						streamingBehavior: queueAsFollowUp ? "followUp" : "steer",
+						images: this.host.takeClipboardImagesForText(text),
+						pasted,
+						processSlashCommands: true,
+						expandPromptTemplates: false,
+					},
+					original,
+					claimRoot ? "preserve" : undefined,
+				);
+			}
 		}
 		if (!builtin && workState.foregroundBusy && (!isCommandText || foregroundTurnLive)) {
 			const submission = claimRoot
@@ -315,7 +365,11 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		settings: after(() => host.showSettingsSelector()),
 		secrets: before(() => commands.handleSecretsCommand()),
 		autonomy: after((text) => host.handleAutonomyCommand(text)),
-		status: before(async () => showStatus(formatSessionAutonomyStatus(await host.session.autonomyStatus()))),
+		status: before(async () => {
+			const report = formatSessionAutonomyStatus(await host.session.autonomyStatus());
+			if (isForegroundTurnLive(host.session)) showInspectionOverlay(host.ui, "/status", report);
+			else showStatus(report);
+		}),
 		plan: before((text) => {
 			const ledger = host.session.backgroundLanes.getTaskRuntimeSnapshot();
 			handlePlanCommand(
@@ -372,7 +426,11 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 			if (args) host.handleAutonomyCommand(`/autonomy fitness ${args}`);
 			else host.showFitnessModelSelector();
 		}),
-		context: after(() => showStatus(host.session.formatContextCompositionDashboard())),
+		context: after(() => {
+			const report = host.session.formatContextCompositionDashboard();
+			if (isForegroundTurnLive(host.session)) showInspectionOverlay(host.ui, "/context", report);
+			else showStatus(report);
+		}),
 		sysprompt: before((text) => commands.handleSystemPromptCommand(text)),
 		soul: before((text) => commands.handleSoulCommand(text)),
 		toolhealth: after(() => showStatus(host.session.formatToolRepairHealthReport())),
@@ -480,6 +538,16 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		"install-resources": before((_, args) => commands.handleInstallResourcesCommand(args)),
 		"config-backup": before((_, args) => commands.handleConfigBackupCommand(args || undefined)),
 		"config-restore": before((_, args) => commands.handleConfigRestoreCommand(args)),
+		orchestrator: before((_, args) =>
+			host.handleOrchestratorCommand
+				? host.handleOrchestratorCommand(args)
+				: showStatus("/orchestrator is not wired in this build yet."),
+		),
+		cowork: before((_, args) =>
+			host.handleCoworkCommand
+				? host.handleCoworkCommand(args)
+				: showStatus("/cowork is not wired in this build yet."),
+		),
 		debug: after(() => commands.handleDebugCommand()),
 		arminsayshi: after(() => commands.handleArminSaysHi()),
 		dementedelves: after(() => commands.handleDementedDelves()),

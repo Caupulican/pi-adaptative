@@ -24,6 +24,7 @@ import {
 	type UsageOverview,
 	type UsageOverviewRegistry,
 } from "../../core/provider-admission/usage-overview.ts";
+import { isForegroundTurnLive } from "../../core/slash-commands.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
@@ -45,6 +46,10 @@ export interface UsageCommandHost {
 	readonly modelRegistry: UsageSessionModelRegistry;
 	readonly session: {
 		readonly sessionId?: string;
+		readonly isStreaming?: boolean;
+		readonly isCompacting?: boolean;
+		readonly isRetrying?: boolean;
+		getForegroundActivity?(): { epoch?: number };
 		subscribe?(listener: (event: AgentSessionEvent) => void): () => void;
 		readonly model: Model<Api> | undefined;
 		/** A redeemed reset: the provider's recorded limits no longer hold, so it is routed to again. */
@@ -168,6 +173,54 @@ function clearPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOpt
 	pendingResetRedemptions.get(host)?.delete(key);
 }
 
+function isUsageForegroundLive(host: UsageCommandHost): boolean {
+	return isForegroundTurnLive({
+		isStreaming: host.session.isStreaming === true,
+		isCompacting: host.session.isCompacting === true,
+		isRetrying: host.session.isRetrying === true,
+		getForegroundActivity: host.session.getForegroundActivity
+			? () => host.session.getForegroundActivity!()
+			: undefined,
+	});
+}
+
+function mountUsageOverlay(
+	host: UsageCommandHost,
+	create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
+): void {
+	if (!host.ui || !isUsageForegroundLive(host)) {
+		host.showSelector(create);
+		return;
+	}
+	const ui = host.ui;
+	let handle: ReturnType<TUI["showOverlay"]> | undefined;
+	let settled = false;
+	let onSuperseded: (() => void) | undefined;
+	const done = () => {
+		if (settled) return;
+		settled = true;
+		handle?.hide();
+	};
+	const mounted = create(done);
+	onSuperseded = mounted.onSuperseded;
+	handle = ui.showOverlay(mounted.component, {
+		anchor: "center",
+		width: Math.min(96, Math.max(40, ui.terminal.columns - 8)),
+		minWidth: 40,
+		maxHeight: "85%",
+		onRemove: () => {
+			const superseded = !settled;
+			settled = true;
+			try {
+				(mounted.component as Component & { dispose?: () => void }).dispose?.();
+			} catch {
+				// A cleanup failure cannot prevent settlement.
+			}
+			if (superseded) onSuperseded?.();
+		},
+	});
+}
+
 async function runWithResetLoader<T>(
 	host: UsageCommandHost,
 	message: string,
@@ -186,7 +239,7 @@ async function runWithResetLoader<T>(
 	let dismissed = false;
 	let superseded = false;
 	const lookupAbort = abortOnDismiss ? new AbortController() : undefined;
-	host.showSelector((done) => {
+	mountUsageOverlay(host, (done) => {
 		const loader = new BorderedLoader(ui, theme, message, { cancellable: true });
 		signal = lookupAbort ? AbortSignal.any([loader.signal, lookupAbort.signal]) : undefined;
 		closeLoader = () => {
@@ -321,7 +374,7 @@ function buildOverview(host: UsageCommandHost, accounts: readonly AuthenticatedA
 function openUsageDashboard(host: UsageCommandHost, client: OpenAICodexUsageResetClient): void {
 	const registry = host.modelRegistry;
 	const currentAccountKey = (provider: string) => effectiveAccountKey(registry.authStorage, provider, registry);
-	host.showSelector((done) => {
+	mountUsageOverlay(host, (done) => {
 		let open = true;
 		const session = host.session;
 		const sessionId = session.sessionId;
@@ -434,7 +487,7 @@ function mountResetActionSelector(
 		onSelect: (value: string) => void;
 	},
 ): void {
-	host.showSelector((done) => {
+	mountUsageOverlay(host, (done) => {
 		let current = true;
 		const close = () => {
 			if (!current) return false;

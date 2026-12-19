@@ -1,5 +1,3 @@
-import { abortableSleep } from "@caupulican/pi-ai/abort-signals";
-import { classifyFailure } from "../../kernel/reliability/index.ts";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
 import { isRequestSpendRefusal, type RequestSpendBudget, RequestSpendRefusal } from "../cost/request-spend-budget.ts";
 import {
@@ -15,7 +13,13 @@ import {
 import { TypeSafeEvidenceError, TypeSafeInputError } from "../review/typesafe-contract.ts";
 import { type SystemOneAccessResolver, SystemOneDisabledError } from "./access.ts";
 import { SYSTEM_ONE_PINNED_MODEL } from "./catalog.ts";
-import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig } from "./config.ts";
+import {
+	DEFAULT_SYSTEM_ONE_CONFIG,
+	type PreparedJevRequest,
+	type SystemOneConfig,
+	type SystemOneEvaluationMeta,
+	type SystemOneRequestTier,
+} from "./config.ts";
 import { containsCredential } from "./projector.ts";
 import { getSystemOneProviderDriver, type SystemOneProviderDriver } from "./provider-driver.ts";
 import type { ToolImpact } from "./types.ts";
@@ -47,6 +51,8 @@ export interface JevAdapterEvaluateOptions {
 	signal?: AbortSignal;
 	impact?: ToolImpact;
 	timeoutMs?: number;
+	tier?: SystemOneRequestTier;
+	prepared?: PreparedJevRequest;
 }
 
 import type { ConfidenceProvenance } from "../decision/confidence.ts";
@@ -68,6 +74,7 @@ export interface SystemOneReviewerLike {
 		origin?: AccountingOrigin,
 		budget?: RequestSpendBudget,
 		onRequestAdmitted?: (requestId: string) => void,
+		meta?: SystemOneEvaluationMeta,
 	): Promise<{
 		request: { model: string };
 		response: {
@@ -179,7 +186,6 @@ export class SystemOneJevAdapter implements JevAdapter {
 	private readonly reviewer: SystemOneReviewerLike;
 	private readonly config: SystemOneConfig;
 	private readonly pinnedModel: string;
-	private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 	private readonly deps: SystemOneJevAdapterDeps;
 	private readonly driver: SystemOneProviderDriver;
 
@@ -193,7 +199,6 @@ export class SystemOneJevAdapter implements JevAdapter {
 		this.pinnedModel = config.model.production || SYSTEM_ONE_PINNED_MODEL;
 		this.deps = deps;
 		this.driver = deps.driver ?? getSystemOneProviderDriver(config.provider);
-		this.sleep = deps.sleep ?? abortableSleep;
 	}
 
 	async evaluate(input: JevEvaluationRequest, options?: JevAdapterEvaluateOptions): Promise<JevEvaluationResponse> {
@@ -236,7 +241,10 @@ export class SystemOneJevAdapter implements JevAdapter {
 			}
 		}
 
-		const serializedPayload = JSON.stringify({ state: input.state, questions: input.questions });
+		const prepared = options?.prepared;
+		const serializedPayload = prepared
+			? `{"state":${prepared.canonicalStateJson},"questions":${JSON.stringify(input.questions)}}`
+			: JSON.stringify({ state: input.state, questions: input.questions });
 		for (const key of userKeys) {
 			if (
 				key.length >= 6 &&
@@ -259,17 +267,12 @@ export class SystemOneJevAdapter implements JevAdapter {
 			);
 		}
 
-		let attempts = 0;
-		const maxAttempts = 3;
-		let lastError: unknown;
-		// Every paid response any attempt received: a failure that ends the evaluation still owes their receipts.
+		// Single bounded retry layer lives inside the reviewer; the adapter executes one call per evaluation.
 		let owedReceipts: readonly SystemOneReceipt[] = [];
-		// One deadline bounds the whole evaluation, retries and backoff included.
 		const timeoutMs = options?.timeoutMs;
 		const deadline = timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
 		const signal =
 			deadline && options?.signal ? AbortSignal.any([options.signal, deadline]) : (deadline ?? options?.signal);
-		// A timeout that follows a paid response still owes that response's receipts.
 		const timedOut = () =>
 			new JevAdapterFailure(
 				"timeout",
@@ -278,8 +281,6 @@ export class SystemOneJevAdapter implements JevAdapter {
 				undefined,
 				owedReceipts.length > 0 ? owedReceipts : undefined,
 			);
-
-		// A caller abort after a paid response keeps that response's receipts: the abort error alone would drop them.
 		const abortedWithReceipts = (error: unknown) =>
 			owedReceipts.length > 0
 				? new JevAdapterFailure(
@@ -291,135 +292,100 @@ export class SystemOneJevAdapter implements JevAdapter {
 					)
 				: error;
 
-		while (attempts < maxAttempts) {
-			if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
-			try {
-				options?.signal?.throwIfAborted();
-			} catch (aborted) {
-				throw abortedWithReceipts(aborted);
-			}
-			attempts++;
+		if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
+		try {
+			options?.signal?.throwIfAborted();
+		} catch (aborted) {
+			throw abortedWithReceipts(aborted);
+		}
 
-			try {
-				const result = await this.reviewer.evaluate(
-					{
-						model: targetModel,
-						state: input.state,
-						questions: input.questions,
-					},
-					signal,
+		try {
+			const meta: SystemOneEvaluationMeta | undefined =
+				prepared || options?.tier !== undefined || timeoutMs !== undefined
+					? {
+							...(prepared ? { prepared } : {}),
+							...(options?.tier !== undefined ? { tier: options.tier } : {}),
+							...(timeoutMs !== undefined ? { timeoutMs } : {}),
+						}
+					: undefined;
+			const result = await this.reviewer.evaluate(
+				{
+					model: targetModel,
+					state: prepared ? prepared.redactedState : input.state,
+					questions: input.questions,
+				},
+				signal,
+				undefined,
+				options?.origin,
+				options?.budget,
+				options?.onRequestAdmitted,
+				meta,
+			);
+
+			const receipts = result.receipts ?? [];
+			const returnedModel = result.response.model;
+			const latency_ms = result.elapsedMs ?? Date.now() - started;
+
+			// R-007: Log the concrete model version returned and reject unexpected model drift
+			const modelsMatch = driver.matchesModel(targetModel, returnedModel);
+			if (this.config.model.pin_required && !modelsMatch) {
+				throw new JevAdapterFailure(
+					"model_drift",
+					`Model drift detected: requested pinned model '${targetModel}', but the System One endpoint returned '${returnedModel}' (R-007)`,
+					impact,
 					undefined,
-					options?.origin,
-					options?.budget,
-					options?.onRequestAdmitted,
+					receipts,
 				);
+			}
 
-				const receipts = owedReceipts.length
-					? [...owedReceipts, ...(result.receipts ?? [])]
-					: (result.receipts ?? []);
-				const returnedModel = result.response.model;
-				const latency_ms = result.elapsedMs ?? Date.now() - started;
-
-				// R-007: Log the concrete model version returned and reject unexpected model drift
-				const modelsMatch = driver.matchesModel(targetModel, returnedModel);
-				if (this.config.model.pin_required && !modelsMatch) {
+			const questionIds = Object.keys(input.questions ?? {});
+			const answers = result.response.answers;
+			if (questionIds.length > 0) {
+				const missing = questionIds.filter((id) => answers?.[id] === undefined);
+				if (missing.length > 0) {
 					throw new JevAdapterFailure(
-						"model_drift",
-						`Model drift detected: requested pinned model '${targetModel}', but the System One endpoint returned '${returnedModel}' (R-007)`,
+						"invalid_response",
+						`Incomplete System One answers: missing '${missing[0]}'`,
 						impact,
 						undefined,
 						receipts,
 					);
 				}
-
-				const questionIds = Object.keys(input.questions ?? {});
-				const answers = result.response.answers;
-				if (questionIds.length > 0) {
-					const missing = questionIds.filter((id) => answers?.[id] === undefined);
-					if (missing.length > 0) {
-						throw new JevAdapterFailure(
-							"invalid_response",
-							`Incomplete System One answers: missing '${missing[0]}'`,
-							impact,
-							undefined,
-							receipts,
-						);
-					}
-				}
-
-				return {
-					model: returnedModel,
-					provider: driver.id,
-					answers,
-					usage: result.response.usage,
-					latency_ms,
-					receipts,
-				};
-			} catch (error) {
-				lastError = error;
-				if (isRequestSpendRefusal(error)) {
-					if (owedReceipts.length > 0)
-						throw new SystemOneObserverError("System One spending suspended", error, [
-							...owedReceipts,
-							...semanticFailureReceipts(error),
-						]);
-					throw error;
-				}
-				// A usage lease refused before payment is not an outage: nothing was sent, so it is neither classified nor retried.
-				if (error instanceof SystemOneUsageRefusal || error instanceof SystemOneDisabledError) {
-					if (owedReceipts.length) throw new SystemOneObserverError(error.message, error, owedReceipts);
-					throw new SystemOnePreSendError(error.message);
-				}
-				if (error instanceof SystemOneReviewError || error instanceof SystemOneObserverError) {
-					owedReceipts = [...owedReceipts, ...error.receipts];
-				}
-				if (error instanceof JevAdapterFailure) {
-					throw error;
-				}
-				if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
-				if (options?.signal?.aborted) throw abortedWithReceipts(error);
-				// The reviewer already exhausted its provider retry budget. Never multiply it here.
-				if (
-					error instanceof SystemOneReviewError ||
-					error instanceof TypeSafeEvidenceError ||
-					error instanceof TypeSafeInputError
-				) {
-					throw new JevAdapterFailure(
-						classifyJevFailure(error, false),
-						error.message,
-						impact,
-						error,
-						// The earlier attempts' paid receipts (collected above, this error's included) stay with the failure.
-						owedReceipts.length > 0 ? owedReceipts : undefined,
-					);
-				}
-				const classified = classifyFailure({ message: error instanceof Error ? error.message : String(error) });
-				if (!classified.retryable) break;
-
-				// R-067: Bounded backoff for transient or rate limit errors
-				if (attempts < maxAttempts) {
-					const backoffMs = Math.min(1000 * 2 ** (attempts - 1) + Math.random() * 200, 5000);
-					try {
-						await this.sleep(backoffMs, signal);
-					} catch (sleepError) {
-						// The deadline ending the backoff is the evaluation's timeout, with the receipts it owes.
-						if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
-						throw options?.signal?.aborted ? abortedWithReceipts(sleepError) : sleepError;
-					}
-				}
 			}
-		}
 
-		const original = lastError instanceof Error ? lastError.message : String(lastError);
-		const kind = classifyJevFailure(lastError, Boolean(options?.signal?.aborted));
-		// Never turn an invalid/incomplete typed response into empty successful answers.
-		// Advisory callers catch JevAdapterFailure and continue without a fake evaluation.
-		throw new JevAdapterFailure(
-			kind,
-			original,
-			impact,
-			lastError,
-			owedReceipts.length > 0 ? owedReceipts : undefined,
-		);
+			return {
+				model: returnedModel,
+				provider: driver.id,
+				answers,
+				usage: result.response.usage,
+				latency_ms,
+				receipts,
+			};
+		} catch (error) {
+			if (isRequestSpendRefusal(error)) {
+				if (owedReceipts.length > 0)
+					throw new SystemOneObserverError("System One spending suspended", error, [
+						...owedReceipts,
+						...semanticFailureReceipts(error),
+					]);
+				throw error;
+			}
+			// A usage lease refused before payment is not an outage: nothing was sent, so it is neither classified nor retried.
+			if (error instanceof SystemOneUsageRefusal || error instanceof SystemOneDisabledError) {
+				if (owedReceipts.length) throw new SystemOneObserverError(error.message, error, owedReceipts);
+				throw new SystemOnePreSendError(error.message);
+			}
+			if (error instanceof SystemOneReviewError || error instanceof SystemOneObserverError) {
+				owedReceipts = [...owedReceipts, ...error.receipts];
+			}
+			if (error instanceof JevAdapterFailure) {
+				throw error;
+			}
+			if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
+			if (options?.signal?.aborted) throw abortedWithReceipts(error);
+			const original = error instanceof Error ? error.message : String(error);
+			const kind = classifyJevFailure(error, false);
+			throw new JevAdapterFailure(kind, original, impact, error, owedReceipts.length > 0 ? owedReceipts : undefined);
+		}
 	}
 }

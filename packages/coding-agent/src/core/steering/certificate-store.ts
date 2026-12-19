@@ -43,7 +43,73 @@ export function isValidCertificateRecord(item: unknown): item is SteeringCertifi
 export const MAX_RETAINED_CERTIFICATES = 512;
 export const EPHEMERAL_STEERING_CHECKPOINTS: ReadonlySet<string> = new Set(["JEV-WORKER-SUPERVISION"]);
 export const MAX_EPHEMERAL_CERTIFICATES = 64;
+/** Bounded in-memory L1 LRU cache sitting ahead of the durable steering certificate store. */
+export const STEERING_L1_CACHE_MAX_ENTRIES = 256;
+export const STEERING_L1_CACHE_TTL_MS = 10 * 60 * 1000;
 const CERTIFICATE_WRITE_DELAY_MS = 20;
+
+interface L1CacheEntry {
+	readonly certificate: SteeringCertificate;
+	readonly insertedAtMs: number;
+}
+
+function l1CacheKey(checkpointId: string, programDigest: string, stateDigest: string): string {
+	return `${checkpointId}\0${programDigest}\0${stateDigest}`;
+}
+
+/**
+ * Bounded LRU cache (default 256 entries, 10-minute TTL) keyed by `(checkpointId, programDigest, stateDigest)`.
+ * Still validates the full `CertificateLookupQuery` binding before returning a hit so scope never leaks.
+ */
+export class SteeringL1Cache {
+	private readonly entries = new Map<string, L1CacheEntry>();
+	private readonly maxEntries: number;
+	private readonly ttlMs: number;
+	private readonly now: () => number;
+
+	constructor(
+		maxEntries: number = STEERING_L1_CACHE_MAX_ENTRIES,
+		ttlMs: number = STEERING_L1_CACHE_TTL_MS,
+		now: () => number = Date.now,
+	) {
+		this.maxEntries = maxEntries;
+		this.ttlMs = ttlMs;
+		this.now = now;
+	}
+
+	get(query: CertificateLookupQuery): SteeringCertificate | undefined {
+		const key = l1CacheKey(query.request.checkpointId, query.programDigest, query.stateDigest);
+		const entry = this.entries.get(key);
+		if (!entry) return undefined;
+		if (this.now() - entry.insertedAtMs >= this.ttlMs) {
+			this.entries.delete(key);
+			return undefined;
+		}
+		if (!matchesCertificateQuery(entry.certificate, query)) return undefined;
+		this.entries.delete(key);
+		this.entries.set(key, entry);
+		return entry.certificate;
+	}
+
+	set(checkpointId: string, programDigest: string, stateDigest: string, certificate: SteeringCertificate): void {
+		const key = l1CacheKey(checkpointId, programDigest, stateDigest);
+		this.entries.delete(key);
+		this.entries.set(key, { certificate, insertedAtMs: this.now() });
+		while (this.entries.size > this.maxEntries) {
+			const oldest = this.entries.keys().next().value;
+			if (oldest === undefined) break;
+			this.entries.delete(oldest);
+		}
+	}
+
+	get size(): number {
+		return this.entries.size;
+	}
+
+	clear(): void {
+		this.entries.clear();
+	}
+}
 
 function isEphemeralCheckpoint(checkpointId: string): boolean {
 	return EPHEMERAL_STEERING_CHECKPOINTS.has(checkpointId);

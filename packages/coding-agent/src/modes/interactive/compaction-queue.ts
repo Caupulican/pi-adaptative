@@ -13,7 +13,8 @@ import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { PendingInputHandle } from "../../core/pending-input-queue-controller.ts";
 import type { UserInputSubmission } from "../../presentation/clipboard-input.ts";
 
-export type CompactionQueuedMessage = UserInputSubmission & {
+export type CompactionQueuedMessage = Omit<UserInputSubmission, "processSlashCommands"> & {
+	processSlashCommands?: boolean;
 	mode: "steer" | "followUp";
 	/** The session's kept input for this message, replaced when the message is kept again. */
 	input: PendingInputHandle;

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { combineAbortSignals } from "@caupulican/pi-ai/abort-signals";
 import { type ProviderRetryOptions, retryProviderRequest } from "@caupulican/pi-ai/provider-retry";
+import type * as Undici from "undici";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { readBoundedResponse } from "../bounded-response.ts";
@@ -11,6 +12,7 @@ import type { CredentialExposureBoundary } from "../secrets/credential-exposure-
 import { redactCredentialContent } from "../secrets/credential-model-content.ts";
 import { redactTypeSafeKeys, TYPESAFE_API_CREDENTIAL } from "../security/secret-text.ts";
 import { type SystemOneAccessResolver, SystemOneDisabledError } from "../system-one/access.ts";
+import { resolveSystemOneDeadlineMs, type SystemOneEvaluationMeta } from "../system-one/config.ts";
 import { getSystemOneProviderDriver, type SystemOneProviderDriver } from "../system-one/provider-driver.ts";
 import {
 	SYSTEM_ONE_RESPONSES_PER_EVALUATION,
@@ -19,7 +21,6 @@ import {
 	SystemOneObserverError,
 	type SystemOneReceipt,
 	SystemOneReviewError,
-	type SystemOneReviewPort,
 	type SystemOneReviewRecord,
 	type SystemOneReviewResponseObserver,
 	type SystemOneTransportAttempt,
@@ -40,10 +41,13 @@ import {
 	validateTypeSafeInput,
 } from "./typesafe-contract.ts";
 import { encodeSystemOneImageRequest } from "./typesafe-image-transport.ts";
+import { coalesceTypeSafeRequest, getTypeSafeDispatcher } from "./typesafe-pool.ts";
 import { priceTypeSafeUsage, projectTypeSafeRequestCost } from "./typesafe-usage.ts";
 
 export type { SystemOneReceipt, TypeSafeUsageReceipt } from "./system-one-review-port.ts";
 export type { ReviewInput } from "./typesafe-contract.ts";
+
+type PooledRequestInit = RequestInit & { dispatcher?: Undici.Dispatcher };
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -254,13 +258,19 @@ export class SystemOneReviewer {
 		}
 		if (!this.isVerified(driver.id, key)) {
 			const combined = requestDeadline(10_000, signal);
+			const modelsEndpoint = this.deps.modelsEndpoint ?? driver.modelsEndpoint;
 			try {
-				const response = await (this.deps.fetch ?? fetch)(this.deps.modelsEndpoint ?? driver.modelsEndpoint, {
+				const init: PooledRequestInit = {
 					method: "GET",
 					headers: { Authorization: `Bearer ${key}` },
 					redirect: "error",
 					signal: combined.signal,
-				});
+				};
+				if (!this.deps.fetch) {
+					const dispatcher = getTypeSafeDispatcher(modelsEndpoint);
+					if (dispatcher) init.dispatcher = dispatcher;
+				}
+				const response = await (this.deps.fetch ?? fetch)(modelsEndpoint, init);
 				if (response.ok) {
 					this.verified = { provider: driver.id, key };
 				} else if (this.authenticationRejected(response.status, driver.id, key)) {
@@ -332,8 +342,36 @@ export class SystemOneReviewer {
 		return { ...result, threshold, expected, accepted: failures.length === 0, failures };
 	}
 
-	async evaluate(...[input, signal, ...options]: Parameters<SystemOneReviewPort["evaluate"]>) {
-		return this.evaluateSnapshot(snapshotInput("evaluation", input, signal), signal, ...options);
+	async evaluate(
+		input: EvaluationInput,
+		signal?: AbortSignal,
+		onResponse?: SystemOneReviewResponseObserver,
+		origin?: AccountingOrigin,
+		budget?: RequestSpendBudget,
+		onRequestAdmitted?: (requestId: string) => void,
+		meta?: SystemOneEvaluationMeta,
+	) {
+		const prepared = meta?.prepared;
+		if (prepared && input.assets === undefined) {
+			signal?.throwIfAborted();
+			const snapshot: EvaluationInput = {
+				...(input.model !== undefined ? { model: input.model } : {}),
+				state: prepared.redactedState as EvaluationInput["state"],
+				questions: input.questions,
+			};
+			validateTypeSafeInput("evaluation", snapshot);
+			return this.evaluateSnapshot(snapshot, signal, onResponse, origin, budget, onRequestAdmitted, meta, true);
+		}
+		return this.evaluateSnapshot(
+			snapshotInput("evaluation", input, signal),
+			signal,
+			onResponse,
+			origin,
+			budget,
+			onRequestAdmitted,
+			meta,
+			true,
+		);
 	}
 
 	private async evaluateSnapshot(
@@ -343,6 +381,8 @@ export class SystemOneReviewer {
 		origin?: AccountingOrigin,
 		budget?: RequestSpendBudget,
 		onRequestAdmitted?: (requestId: string) => void,
+		meta?: SystemOneEvaluationMeta,
+		snapshotValidated = false,
 	): Promise<SystemOneEvaluationRecord> {
 		const evaluationId = randomUUID();
 		const initiatingOrigin = origin ?? this.captureUsageOrigin();
@@ -371,7 +411,10 @@ export class SystemOneReviewer {
 			throw new Error(`System One runs ${model}; ${snapshot.model} was requested`);
 		const request =
 			this.deps.access || vision ? { ...snapshot, model } : { model: snapshot.model ?? model, ...snapshot };
-		const rawBody = JSON.stringify(request);
+		const prepared = !vision ? meta?.prepared : undefined;
+		const rawBody = prepared
+			? `{"model":${JSON.stringify(request.model)},"state":${prepared.canonicalStateJson},"questions":${JSON.stringify(request.questions)}}`
+			: JSON.stringify(request);
 		const serializedKey = key ? JSON.stringify(key).slice(1, -1) : undefined;
 		if (key && (rawBody.includes(key) || rawBody.includes(serializedKey!)))
 			throw new Error(`${providerName} evidence contains the selected API credential`);
@@ -395,8 +438,9 @@ export class SystemOneReviewer {
 			throw new TypeSafeInputError(
 				"System One image/question identities must not contain credentials; choose nonsensitive IDs",
 			);
-		validateTypeSafeInput("evaluation", safeRequest);
-		const body = JSON.stringify(safeRequest);
+		const wasRedacted = safeRequest !== request;
+		if (wasRedacted || !snapshotValidated) validateTypeSafeInput("evaluation", safeRequest);
+		const body = wasRedacted ? JSON.stringify(safeRequest) : rawBody;
 		if (!vision && Buffer.byteLength(body) > MAX_REQUEST_BYTES)
 			throw new Error(
 				`${providerName} request exceeds 2 MiB; partition with explicit coverage, never truncate evidence`,
@@ -406,224 +450,247 @@ export class SystemOneReviewer {
 		const imageRequest = vision ? await encodeSystemOneImageRequest(safeRequest) : undefined;
 		signal?.throwIfAborted();
 		const requestSha256 = sha256Hex(body);
-		const receipts: SystemOneReceipt[] = [];
-		// A receipt the sink does not record stays unrecorded for its owner to retry; the answer it priced is still returned.
-		const recordReceipt = (lease: SystemOneUsageLease, payload: TypeSafeUsageReceipt): SystemOneReceipt => {
-			let outcome: SystemOneUsageOutcome;
-			try {
-				outcome = lease.record(payload);
-			} catch (error) {
-				outcome = { kind: "unretained", cause: error instanceof Error ? error.message : String(error) };
-			}
-			if (outcome.kind === "physically_recorded") {
-				return { status: "recorded", reportId: payload.receiptId, attempt: payload.attempt, payload };
-			}
-			return {
-				status: "unrecorded",
-				reportId: payload.receiptId,
-				attempt: payload.attempt,
-				cause: redact(outcome.cause).slice(0, 200) || "usage was not recorded",
-				payload,
+		const execute = async (): Promise<SystemOneEvaluationRecord> => {
+			const receipts: SystemOneReceipt[] = [];
+			// A receipt the sink does not record stays unrecorded for its owner to retry; the answer it priced is still returned.
+			const recordReceipt = (lease: SystemOneUsageLease, payload: TypeSafeUsageReceipt): SystemOneReceipt => {
+				let outcome: SystemOneUsageOutcome;
+				try {
+					outcome = lease.record(payload);
+				} catch (error) {
+					outcome = { kind: "unretained", cause: error instanceof Error ? error.message : String(error) };
+				}
+				if (outcome.kind === "physically_recorded") {
+					return { status: "recorded", reportId: payload.receiptId, attempt: payload.attempt, payload };
+				}
+				return {
+					status: "unrecorded",
+					reportId: payload.receiptId,
+					attempt: payload.attempt,
+					cause: redact(outcome.cause).slice(0, 200) || "usage was not recorded",
+					payload,
+				};
 			};
-		};
-		const combined = requestDeadline(50_000, signal);
-		const started = Date.now();
-		let attempts = 0;
-		const transportAttempts: SystemOneTransportAttempt[] = [];
-		let raw: unknown;
-		const invalidResponse = (message: string) =>
-			new SystemOneInvalidResponseError(message, requestSha256, safeRequest, raw, transportAttempts, receipts);
-		let lease: SystemOneUsageLease | undefined;
-		let unmeasuredAttempt = false;
-		let unresolvedRequestId: string | undefined;
-		try {
-			// Before any provider call: a refused lease is a typed evaluation failure with nothing paid.
-			lease = this.deps.usage?.begin(undefined, capturedOrigin);
-			if (
-				(budget || onRequestAdmitted) &&
-				(!lease?.beginRequest || !lease.cancelUndispatchedRequest || !capturedOrigin)
-			)
-				throw new SystemOneUsageRefusal("Budgeted semantic requests require durable request accounting");
-			raw = await retryProviderRequest(
-				async () => {
-					combined.signal?.throwIfAborted();
-					this.deps.access?.assertEnabled();
-					// This callback runs for every retry, using all charges from earlier attempts.
-					if (unmeasuredAttempt) budget?.fail("A previous semantic attempt has no valid priced usage.");
-					budget?.assertAffordable(projectTypeSafeRequestCost(driver.id, request.model, body));
-					const receiptId = `${evaluationId}:${attempts + 1}`;
-					if ((budget || onRequestAdmitted) && lease?.beginRequest && capturedOrigin) {
-						lease.beginRequest({
-							requestId: receiptId,
-							provider: driver.id,
-							model: request.model,
-							origin: capturedOrigin,
-							startedAt: new Date().toISOString(),
-						});
-						unresolvedRequestId = receiptId;
-					}
-					try {
-						budget?.beginRequest(receiptId);
-						onRequestAdmitted?.(receiptId);
-					} catch {
-						// No fetch has been invoked: retire the reservation, never fabricate a zero-cost response.
-						try {
-							if (unresolvedRequestId === receiptId) {
-								lease!.cancelUndispatchedRequest!(receiptId);
-								unresolvedRequestId = undefined;
-							}
-						} finally {
-							budget?.endRequest(receiptId);
-						}
-						throw new SystemOneUsageRefusal("Semantic request checkpoint failed before dispatch");
-					}
-					attempts++;
-					unmeasuredAttempt = true;
-					raw = undefined;
-					const attempt: SystemOneTransportAttempt = { attempt: attempts };
-					transportAttempts.push(attempt);
-					let response: Response;
-					try {
-						response = await (this.deps.fetch ?? fetch)(endpoint, {
-							method: "POST",
-							headers: {
-								Authorization: `Bearer ${key}`,
-								"Content-Type": imageRequest?.contentType ?? "application/json",
-								...(vision ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
-							},
-							body: imageRequest?.body ?? body,
-							redirect: "error",
-							signal: combined.signal,
-						});
-					} catch (error) {
-						const failure = classifyFailure({
-							message: error instanceof Error ? error.message : String(error),
-							aborted: combined.signal?.aborted,
-							provider: driver.id,
-						});
-						if (!failure.retryable || failure.reason !== "network") throw error;
-						// Native fetch errors lack SDK status/header fields. Normalize only classified
-						// network failures into the existing provider retry owner; never replay a
-						// malformed response, credential error, or local persistence failure.
-						throw Object.assign(new Error(`${providerName} network error`, { cause: error }), {
-							status: undefined,
-							headers: undefined,
-						});
-					}
-					attempt.status = response.status;
-					if (!response.body) throw new Error(`Empty ${providerName} response`);
-					const responseBytes = await readBoundedResponse(
-						response,
-						MAX_RESPONSE_BYTES,
-						() => new Error(`${providerName} response exceeds 256 KiB`),
-					);
-					const decoded = decodeReviewResponse(responseBytes.toString("utf8"), key, redact);
-					raw = decoded.raw;
-					attempt.response = raw;
-					// Valid usage is priced and recorded even for a rejected body: the provider charged for it.
-					const reportedUsage = getEvaluationUsage(raw);
-					if (reportedUsage) {
-						const priced = priceTypeSafeUsage(driver.id, request.model, reportedUsage);
-						if (priced.costStatus === "catalog_priced") {
-							unmeasuredAttempt = false;
-							budget?.record(receiptId, priced.usage.cost.total, priced.usage.totalTokens);
-						}
-						if (lease) {
-							const receipt = recordReceipt(lease, {
-								...priced,
-								receiptId,
+			const deadlineMs = resolveSystemOneDeadlineMs(meta?.tier ?? "gating", meta?.timeoutMs);
+			const combined = requestDeadline(deadlineMs, signal);
+			const started = Date.now();
+			let attempts = 0;
+			const transportAttempts: SystemOneTransportAttempt[] = [];
+			let raw: unknown;
+			const invalidResponse = (message: string) =>
+				new SystemOneInvalidResponseError(message, requestSha256, safeRequest, raw, transportAttempts, receipts);
+			let lease: SystemOneUsageLease | undefined;
+			let unmeasuredAttempt = false;
+			let unresolvedRequestId: string | undefined;
+			try {
+				// Before any provider call: a refused lease is a typed evaluation failure with nothing paid.
+				lease = this.deps.usage?.begin(undefined, capturedOrigin);
+				if (
+					(budget || onRequestAdmitted) &&
+					(!lease?.beginRequest || !lease.cancelUndispatchedRequest || !capturedOrigin)
+				)
+					throw new SystemOneUsageRefusal("Budgeted semantic requests require durable request accounting");
+				raw = await retryProviderRequest(
+					async () => {
+						combined.signal?.throwIfAborted();
+						this.deps.access?.assertEnabled();
+						// This callback runs for every retry, using all charges from earlier attempts.
+						if (unmeasuredAttempt) budget?.fail("A previous semantic attempt has no valid priced usage.");
+						budget?.assertAffordable(projectTypeSafeRequestCost(driver.id, request.model, body));
+						const receiptId = `${evaluationId}:${attempts + 1}`;
+						if ((budget || onRequestAdmitted) && lease?.beginRequest && capturedOrigin) {
+							lease.beginRequest({
+								requestId: receiptId,
 								provider: driver.id,
 								model: request.model,
-								attempt: attempts,
-								...(capturedOrigin ? { origin: capturedOrigin } : {}),
+								origin: capturedOrigin,
+								startedAt: new Date().toISOString(),
 							});
-							receipts.push(receipt);
-							if (receipt.status === "unrecorded") budget?.fail("Semantic usage persistence is not confirmed.");
+							unresolvedRequestId = receiptId;
 						}
-					}
-					if (unmeasuredAttempt) budget?.fail("A semantic response has no valid priced usage.");
-					budget?.endRequest(receiptId);
-					try {
-						onResponse?.(transportAttempts, { provider: driver.id, model: request.model });
-					} catch (error) {
-						throw new SystemOneObserverError(`${providerName} response observer failed`, error, receipts);
-					}
-					// A received answer is kept even if its measured charge failed the budget. The failed budget refuses the
-					// next attempt (`assertAffordable`), so a received response is never thrown away and bought again.
-					if (decoded.duplicateKeys)
-						throw invalidResponse(`Invalid ${providerName} response: duplicate JSON member`);
-					if (!response.ok) {
-						this.authenticationRejected(response.status, driver.id, key);
-						const error = Object.assign(new Error(`${providerName} HTTP ${response.status}`), {
-							status: response.status,
-							headers: response.headers,
-						});
-						throw error;
-					}
-					return raw;
-				},
-				{
-					maxRetries: vision ? 0 : SYSTEM_ONE_RESPONSES_PER_EVALUATION - 1,
-					maxRetryDelayMs: 15_000,
-					sleep: this.deps.retrySleep,
-					signal: combined.signal,
-				},
-			);
-			combined.signal?.throwIfAborted();
-			try {
-				validateEvaluationResponse(raw, safeRequest);
-				if (vision && !driver.matchesModel(request.model, raw.model))
-					throw new Error("Invalid TypeSafe response: image model drift");
-			} catch (error) {
-				throw invalidResponse(error instanceof Error ? error.message : String(error));
+						try {
+							budget?.beginRequest(receiptId);
+							onRequestAdmitted?.(receiptId);
+						} catch {
+							// No fetch has been invoked: retire the reservation, never fabricate a zero-cost response.
+							try {
+								if (unresolvedRequestId === receiptId) {
+									lease!.cancelUndispatchedRequest!(receiptId);
+									unresolvedRequestId = undefined;
+								}
+							} finally {
+								budget?.endRequest(receiptId);
+							}
+							throw new SystemOneUsageRefusal("Semantic request checkpoint failed before dispatch");
+						}
+						attempts++;
+						unmeasuredAttempt = true;
+						raw = undefined;
+						const attempt: SystemOneTransportAttempt = { attempt: attempts };
+						transportAttempts.push(attempt);
+						let response: Response;
+						try {
+							const init: PooledRequestInit = {
+								method: "POST",
+								headers: {
+									Authorization: `Bearer ${key}`,
+									"Content-Type": imageRequest?.contentType ?? "application/json",
+									...(vision ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
+								},
+								body: imageRequest?.body ?? body,
+								redirect: "error",
+								signal: combined.signal,
+							};
+							if (!this.deps.fetch) {
+								const dispatcher = getTypeSafeDispatcher(endpoint);
+								if (dispatcher) init.dispatcher = dispatcher;
+							}
+							response = await (this.deps.fetch ?? fetch)(endpoint, init);
+						} catch (error) {
+							const failure = classifyFailure({
+								message: error instanceof Error ? error.message : String(error),
+								aborted: combined.signal?.aborted,
+								provider: driver.id,
+							});
+							if (!failure.retryable || failure.reason !== "network") throw error;
+							// Native fetch errors lack SDK status/header fields. Normalize only classified
+							// network failures into the existing provider retry owner; never replay a
+							// malformed response, credential error, or local persistence failure.
+							throw Object.assign(new Error(`${providerName} network error`, { cause: error }), {
+								status: undefined,
+								headers: undefined,
+							});
+						}
+						attempt.status = response.status;
+						if (!response.body) throw new Error(`Empty ${providerName} response`);
+						const responseBytes = await readBoundedResponse(
+							response,
+							MAX_RESPONSE_BYTES,
+							() => new Error(`${providerName} response exceeds 256 KiB`),
+						);
+						const decoded = decodeReviewResponse(responseBytes.toString("utf8"), key, redact);
+						raw = decoded.raw;
+						attempt.response = raw;
+						// Valid usage is priced and recorded even for a rejected body: the provider charged for it.
+						const reportedUsage = getEvaluationUsage(raw);
+						if (reportedUsage) {
+							const priced = priceTypeSafeUsage(driver.id, request.model, reportedUsage);
+							if (priced.costStatus === "catalog_priced") {
+								unmeasuredAttempt = false;
+								budget?.record(receiptId, priced.usage.cost.total, priced.usage.totalTokens);
+							}
+							if (lease) {
+								const receipt = recordReceipt(lease, {
+									...priced,
+									receiptId,
+									provider: driver.id,
+									model: request.model,
+									attempt: attempts,
+									...(capturedOrigin ? { origin: capturedOrigin } : {}),
+								});
+								receipts.push(receipt);
+								if (receipt.status === "unrecorded")
+									budget?.fail("Semantic usage persistence is not confirmed.");
+							}
+						}
+						if (unmeasuredAttempt) budget?.fail("A semantic response has no valid priced usage.");
+						budget?.endRequest(receiptId);
+						try {
+							onResponse?.(transportAttempts, { provider: driver.id, model: request.model });
+						} catch (error) {
+							throw new SystemOneObserverError(`${providerName} response observer failed`, error, receipts);
+						}
+						// A received answer is kept even if its measured charge failed the budget. The failed budget refuses the
+						// next attempt (`assertAffordable`), so a received response is never thrown away and bought again.
+						if (decoded.duplicateKeys)
+							throw invalidResponse(`Invalid ${providerName} response: duplicate JSON member`);
+						if (!response.ok) {
+							this.authenticationRejected(response.status, driver.id, key);
+							const error = Object.assign(new Error(`${providerName} HTTP ${response.status}`), {
+								status: response.status,
+								headers: response.headers,
+							});
+							throw error;
+						}
+						return raw;
+					},
+					{
+						maxRetries: vision ? 0 : SYSTEM_ONE_RESPONSES_PER_EVALUATION - 1,
+						maxRetryDelayMs: 15_000,
+						sleep: this.deps.retrySleep,
+						signal: combined.signal,
+					},
+				);
+				combined.signal?.throwIfAborted();
+				try {
+					validateEvaluationResponse(raw, safeRequest);
+					if (vision && !driver.matchesModel(request.model, raw.model))
+						throw new Error("Invalid TypeSafe response: image model drift");
+				} catch (error) {
+					throw invalidResponse(error instanceof Error ? error.message : String(error));
+				}
+				this.verified = { provider: driver.id, key };
+				return {
+					request: safeRequest,
+					requestSha256,
+					response: raw,
+					attempts,
+					transportAttempts,
+					elapsedMs: Date.now() - started,
+					receipts,
+				};
+			} catch (caught) {
+				let error = caught;
+				if (unmeasuredAttempt) budget?.fail("A dispatched semantic request has no valid priced usage.");
+				try {
+					budget?.assertHealthy();
+				} catch (refusal) {
+					error = refusal;
+				}
+				if (isRequestSpendRefusal(error)) {
+					if (receipts.length > 0)
+						throw new SystemOneObserverError("Semantic request spending suspended", error, receipts);
+					throw error;
+				}
+				// Typed contract failures and observer failures keep their class; their receipts are already attached.
+				if (error instanceof SystemOneInvalidResponseError || error instanceof SystemOneObserverError) throw error;
+				// A refused lease is a typed pre-payment failure: it passes through unwrapped so the adapter can classify it as not sent.
+				if (error instanceof SystemOneUsageRefusal) throw error;
+				if (error instanceof SystemOneDisabledError && receipts.length === 0) throw error;
+				// Keep arbitrary transport messages out; sanitize the accepted diagnostic with the request snapshot.
+				const errorRegex =
+					/^(Invalid (?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) response|(?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) HTTP|(?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) network error|(?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) response exceeds|Empty (?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) response|Server requested)/;
+				const message =
+					error instanceof SystemOneDisabledError
+						? error.message
+						: combined.signal?.aborted
+							? `${providerName} review cancelled or timed out`
+							: error instanceof Error && errorRegex.test(error.message)
+								? error.message
+								: `${providerName} request failed`;
+				throw new SystemOneReviewError(
+					redact(message),
+					requestSha256,
+					safeRequest,
+					raw,
+					transportAttempts,
+					receipts,
+				);
+			} finally {
+				if (unresolvedRequestId) {
+					budget?.endRequest(unresolvedRequestId);
+					this.deps.usage?.reportUnresolvedRequest?.(unresolvedRequestId);
+				}
+				combined.cleanup();
+				lease?.release();
 			}
-			this.verified = { provider: driver.id, key };
-			return {
-				request: safeRequest,
-				requestSha256,
-				response: raw,
-				attempts,
-				transportAttempts,
-				elapsedMs: Date.now() - started,
-				receipts,
-			};
-		} catch (caught) {
-			let error = caught;
-			if (unmeasuredAttempt) budget?.fail("A dispatched semantic request has no valid priced usage.");
-			try {
-				budget?.assertHealthy();
-			} catch (refusal) {
-				error = refusal;
-			}
-			if (isRequestSpendRefusal(error)) {
-				if (receipts.length > 0)
-					throw new SystemOneObserverError("Semantic request spending suspended", error, receipts);
-				throw error;
-			}
-			// Typed contract failures and observer failures keep their class; their receipts are already attached.
-			if (error instanceof SystemOneInvalidResponseError || error instanceof SystemOneObserverError) throw error;
-			// A refused lease is a typed pre-payment failure: it passes through unwrapped so the adapter can classify it as not sent.
-			if (error instanceof SystemOneUsageRefusal) throw error;
-			if (error instanceof SystemOneDisabledError && receipts.length === 0) throw error;
-			// Keep arbitrary transport messages out; sanitize the accepted diagnostic with the request snapshot.
-			const errorRegex =
-				/^(Invalid (?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) response|(?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) HTTP|(?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) network error|(?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) response exceeds|Empty (?:TypeSafe|OpenRouter|SystemOne|[A-Za-z0-9_-]+) response|Server requested)/;
-			const message =
-				error instanceof SystemOneDisabledError
-					? error.message
-					: combined.signal?.aborted
-						? `${providerName} review cancelled or timed out`
-						: error instanceof Error && errorRegex.test(error.message)
-							? error.message
-							: `${providerName} request failed`;
-			throw new SystemOneReviewError(redact(message), requestSha256, safeRequest, raw, transportAttempts, receipts);
-		} finally {
-			if (unresolvedRequestId) {
-				budget?.endRequest(unresolvedRequestId);
-				this.deps.usage?.reportUnresolvedRequest?.(unresolvedRequestId);
-			}
-			combined.cleanup();
-			lease?.release();
+		};
+		if (!vision && !budget && !onRequestAdmitted && !onResponse && !signal) {
+			const coalesceKey = prepared?.programHash
+				? `${endpoint}\0${prepared.programHash}\0${prepared.stateHash}`
+				: `${endpoint}\0${requestSha256}`;
+			return coalesceTypeSafeRequest(coalesceKey, execute);
 		}
+		return execute();
 	}
 }

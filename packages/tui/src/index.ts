@@ -91,6 +91,7 @@ export {
 	listNavigationIndex,
 	listPositionText,
 } from "./list-window.ts";
+export { renderMermaidBox } from "./mermaid-box.ts";
 // Mouse input handling
 export {
 	isMouseSequence,

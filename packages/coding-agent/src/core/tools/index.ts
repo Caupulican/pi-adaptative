@@ -214,9 +214,22 @@ import {
 import { createWriteTool } from "./write.ts";
 
 export * from "./codemode.ts";
+export {
+	COWORK_WINDOW_TOOL_NAME,
+	type CoworkWindowToolPort,
+	createCoworkWindowToolDefinition,
+} from "./cowork-window.ts";
 export { createImageGenerateTool, createImageGenerateToolDefinition } from "./image-generate.ts";
 export { createToolSchemaSearchDefinition, type ToolSchemaSearchInput } from "./tool_search.ts";
 export { allToolNames, type ToolDef, type ToolName } from "./tool-definition-factory.ts";
+export {
+	createVisualizeToolDefinition,
+	sanitizeVisualSlug,
+	type VisualizeArtifact,
+	type VisualizeInput,
+	type VisualizeToolDetails,
+	type VisualizeToolOptions,
+} from "./visualize.ts";
 export { createWebSearchTool, createWebSearchToolDefinition, type WebSearchOptions } from "./web-search.ts";
 export {
 	createWebFetchTool,

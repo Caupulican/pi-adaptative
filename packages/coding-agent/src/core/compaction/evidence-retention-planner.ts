@@ -109,6 +109,8 @@ export interface RetentionPlanningInput {
 	readonly artifactStore?: ArtifactStore;
 	readonly maxInlineResultBytes?: number;
 	readonly signal?: AbortSignal;
+	/** Opt-in gate for the `retention_eval_v2` judge; defaults to `process.env.PI_ENABLE_RETENTION_EVAL_V2 === "1"`. */
+	readonly enableRetentionEvalV2?: boolean;
 }
 
 export interface RetentionPlanningResult {
@@ -338,8 +340,18 @@ export class EvidenceRetentionPlanner {
 			reason: "deterministically_pinned",
 		}));
 
-		// If no eligible pairs to prune or no decision engine, keep all exact (FR-028, FR-029)
-		if (eligiblePairsList.length === 0 || !input.decisionEngine) {
+		const judgeEnabled = input.enableRetentionEvalV2 ?? process.env.PI_ENABLE_RETENTION_EVAL_V2 === "1";
+
+		// If no eligible pairs to prune, judge quarantined (opt-in only), or no decision engine, keep all exact (FR-028, FR-029)
+		if (eligiblePairsList.length === 0 || !judgeEnabled || !input.decisionEngine) {
+			const eligibleKeepDecisions: EvidenceRetentionDecision[] =
+				!judgeEnabled && eligiblePairsList.length > 0
+					? eligiblePairsList.map((pair) => ({
+							callId: pair.callId,
+							disposition: "keep_exact",
+							reason: "retention_eval_v2_disabled",
+						}))
+					: [];
 			const stats: CompactionAuditStats = {
 				eligiblePairs: 0,
 				pinnedPairs: pinnedPairsList.length,
@@ -351,7 +363,7 @@ export class EvidenceRetentionPlanner {
 			};
 			this.lastStats = stats;
 			return {
-				decisions: [...pinnedDecisions],
+				decisions: [...pinnedDecisions, ...eligibleKeepDecisions],
 				stats,
 				summaryEvent: `Context optimized · ${totalPairs} tool results → ${totalPairs} retained · proof preserved`,
 			};

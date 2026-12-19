@@ -159,6 +159,19 @@ export const CHOICE_ACT = Object.freeze({
 	destructive: Object.freeze({ minProbability: 0.9, confirm: true as const }),
 }) satisfies Readonly<Record<ChoiceRisk, ChoiceActThreshold>>;
 
+/**
+ * Calibrated advisory and worker-supervision bands (0.75 / 0.25).
+ * Reserves `YES_NO_BANDS.gating` (0.93 / 0.07) strictly for high-stakes gating and claim-delivery checks.
+ */
+export const ADVISORY_NOUL_BAND_THRESHOLDS: NoulBandThresholds = Object.freeze({
+	requiredTrue: Object.freeze({ hardPass: 0.75, softPass: 0.75, hardFail: 0.25 }),
+	requiredFalse: Object.freeze({ hardPassMax: 0.25, softPassMax: 0.25, hardFailMin: 0.75 }),
+});
+
+/** Choice probability floor and runner-up margin for `JEV-WORKER-SUPERVISION` (`worker_state`). */
+export const SUPERVISION_CHOICE_MIN_PROB = 0.75;
+export const SUPERVISION_CHOICE_MIN_MARGIN = 0.15;
+
 /** Runner-up margin, only where a close second changes what code does; unmeasured. */
 export const CHOICE_RUNNER_UP_MARGIN = 0.15;
 

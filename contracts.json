@@ -188,7 +188,6 @@
 		"packages/coding-agent/test/tool-selection-observation.test.ts",
 		"packages/coding-agent/test/transcript-pager.test.ts",
 		"packages/coding-agent/test/tree-config-viewport.test.ts",
-		"packages/coding-agent/test/transcript-summary-backups.test.ts",
 		"packages/coding-agent/test/tui-transcript-retention.test.ts",
 		"packages/coding-agent/test/unsettled-ladder-budget.test.ts",
 		"packages/coding-agent/test/usage-reset-commands.test.ts",

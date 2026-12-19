@@ -1,0 +1,120 @@
+{
+	"schemaVersion": 2,
+	"profileId": "cross-provider-verify",
+	"name": "Cross-Provider Verify",
+	"description": "High-assurance pipeline enforcing distinct provider verification on every implementation pass.",
+	"entryAgent": "orchestrator",
+	"maxHandoffs": 8,
+	"maxTurnsPerAgent": 12,
+	"warmSpecialistLimit": 4,
+	"modelRouter": {
+		"enabled": true,
+		"selectionMode": "hybrid",
+		"poolPreference": "balanced",
+		"cheapModel": "google-antigravity/gemini-3-flash",
+		"mediumModel": "xai/grok-4.7",
+		"expensiveModel": "openai-codex/gpt-6.3-astra",
+		"cheapThinking": "medium",
+		"mediumThinking": "high",
+		"expensiveThinking": "high",
+		"hmoePreset": "quality",
+		"hmoeTeamStrategy": "independent_verifier",
+		"hmoeIndependence": "distinct_provider"
+	},
+	"advisor": {
+		"enabled": true,
+		"model": "xai/grok-4.7",
+		"thinkingLevel": "high",
+		"planThinkingLevel": "high",
+		"timeoutMs": 120000
+	},
+	"agents": {
+		"orchestrator": {
+			"role": "orchestrator",
+			"description": "Coordinates high-assurance implementation and mandatory cross-provider verification.",
+			"instructions": "Ensure every change passes through the independent verifier on a separate provider before completion.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" },
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "high" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "high" }
+				]
+			},
+			"allowedHandoffs": ["planner", "implementer", "verifier"],
+			"capabilities": ["filesystem.read", "repo.read", "workflow.plan", "workflow.delegate"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "delegate"],
+			"readOnly": true,
+			"requireIndependentVerification": true,
+			"verificationAgentId": "verifier",
+			"budget": { "maxTokens": 120000, "maxWallClockMs": 600000, "maxToolCalls": 30 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 660000,
+			"maxTurns": 8
+		},
+		"planner": {
+			"role": "planner",
+			"description": "Defines acceptance criteria and failure-mode checks prior to implementation.",
+			"instructions": "Write explicit acceptance criteria and risk checks into shared context, then hand off to implementer.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "high" },
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "high" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" }
+				]
+			},
+			"allowedHandoffs": ["implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read", "workflow.plan"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read"],
+			"readOnly": true,
+			"budget": { "maxTokens": 120000, "maxWallClockMs": 360000, "maxToolCalls": 30 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 420000,
+			"maxTurns": 8
+		},
+		"implementer": {
+			"role": "implementer",
+			"description": "Implements changes and routes every candidate patch to the independent verifier.",
+			"instructions": "Apply surgical edits satisfying all acceptance criteria, record summary in context, and transfer to verifier.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "high" }
+				]
+			},
+			"allowedHandoffs": ["verifier", "orchestrator"],
+			"capabilities": ["filesystem.read", "filesystem.write", "repo.read", "process.exec", "tests.execute"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "edit", "write", "bash"],
+			"requireIndependentVerification": true,
+			"verificationAgentId": "verifier",
+			"budget": { "maxTokens": 240000, "maxWallClockMs": 600000, "maxToolCalls": 90 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 660000,
+			"maxTurns": 16
+		},
+		"verifier": {
+			"role": "verifier",
+			"description": "Mandatory independent verifier restricted to a distinct provider from implementer.",
+			"instructions": "Adversarially verify correctness, edge cases, and static boundaries. Return to implementer if any defect remains.",
+			"modelPolicy": {
+				"mode": "ordered-fallback",
+				"candidates": [
+					{ "provider": "google-antigravity", "modelId": "gemini-3-pro", "thinkingLevel": "high" },
+					{ "provider": "xai", "modelId": "grok-4.7", "thinkingLevel": "high" },
+					{ "provider": "openai-codex", "modelId": "gpt-6.3-astra", "thinkingLevel": "high" }
+				]
+			},
+			"allowedHandoffs": ["implementer", "orchestrator"],
+			"capabilities": ["filesystem.read", "repo.read", "tests.execute"],
+			"toolNames": ["read", "grep", "find", "ls", "repo_read", "bash"],
+			"readOnly": true,
+			"requireIndependentProviderFrom": ["implementer"],
+			"budget": { "maxTokens": 160000, "maxWallClockMs": 420000, "maxToolCalls": 50 },
+			"maxConcurrent": 1,
+			"leaseTtlMs": 480000,
+			"maxTurns": 12
+		}
+	}
+}

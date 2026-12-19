@@ -6,8 +6,8 @@
  * Test with: npx tsx src/cli-new.ts [args...]
  */
 import type { Args } from "./cli/args.ts";
-import { BOT_DAEMON_COMMAND, CI_STATUS_COMMAND, DECISIONS_COMMAND } from "./cli/fast-command-ids.ts";
 import { APP_NAME, VERSION } from "./config.ts";
+import { BOT_DAEMON_COMMAND, CI_STATUS_COMMAND, DECISIONS_COMMAND } from "./kernel/cli-command-ids.ts";
 
 process.title = APP_NAME;
 process.env.PI_CODING_AGENT = "true";
@@ -62,7 +62,7 @@ if (firstArg === BOT_DAEMON_COMMAND) {
 // too, before the session program loads: the parent only supervises, the child runs the session.
 let launchArgs: Args | undefined;
 let interactiveLaunch = false;
-if (!commandArguments.has(firstArg ?? "")) {
+if (!commandArguments.has(firstArg ?? "") && firstArg !== "--cowork-verdict") {
 	const [{ parseArgs, resolveAppMode }, { holdStartupTypeahead }] = await Promise.all([
 		import("./cli/args.ts"),
 		import("./cli/startup-typeahead.ts"),
@@ -74,6 +74,12 @@ if (!commandArguments.has(firstArg ?? "")) {
 		launchArgs.listModels === undefined &&
 		!launchArgs.export;
 	if (interactiveLaunch) holdStartupTypeahead();
+}
+
+// Fast path for live cowork verdicts from managed lazygit panes/preview bars; avoids loading main.ts.
+if (firstArg === "--cowork-verdict") {
+	const { runCoworkVerdictCommand } = await import("./core/cowork/bridge.ts");
+	process.exit(await runCoworkVerdictCommand(cliArgs.slice(1)));
 }
 
 // Installers use the activated release's sole Herdr provisioner, without loading sessions/settings.
@@ -110,7 +116,7 @@ if (!supervised) {
 	try {
 		await configureDefaultHttpDispatcher();
 		// Extensions this process loads bind to its live modules; see host-extension-modules.ts.
-		await import("./core/extensions/host-extension-modules.ts");
+		await import("./entry/host-extension-modules.ts");
 		// The built-in model providers are registered once, here, by the process root.
 		const { registerBuiltInApiProviders } = await import("@caupulican/pi-ai/register-builtins");
 		registerBuiltInApiProviders();
