@@ -1013,7 +1013,7 @@ const rows: readonly FaultMatrixRow[] = [
 	},
 	{
 		id: "R50",
-		// Legacy B3 core/memory/providers/transcript-recall.ts was retired; read-flight cancellation is owned here (docs/doctrine.md).
+		// Legacy B3 core/memory/providers/transcript-recall-worker.ts was retired into ICM; read-flight cancellation is owned here (docs/doctrine.md).
 		owner: "core/memory/memory-read-flight.ts",
 		journey: 1,
 		// The memory gate owner runs System One off in its own binding, so both world modes run the witness and the control.
@@ -1023,8 +1023,14 @@ const rows: readonly FaultMatrixRow[] = [
 			"the held read times out at its 1000 ms bound with the worker still active and the late answer settles nothing; the undeliverable answer stops the worker and its read settles once with that cause",
 		control: "the normal turn's unheld history read is answered and reported as queried",
 		estSeconds: 1.5,
-		status: "covered",
-		modes: BOTH,
+		status: "open",
+		needs: [
+			{
+				kind: "witness",
+				detail:
+					"the legacy B3 transcript-recall-worker thread was retired into ICM; read-flight timeout and transport-loss faults need a dedicated witness against the replacement read-flight owner",
+			},
+		],
 	},
 	{
 		id: "R50l",

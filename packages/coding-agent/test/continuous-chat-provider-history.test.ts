@@ -66,7 +66,11 @@ import { PROACTIVE_ANGLE_CUSTOM_TYPE, parentInputMessage } from "../src/kernel/s
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { transientRecordDigest } from "../src/kernel/transient-record-decision.ts";
-import { HOST_REQUEST_ONLY_DETAILS, TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../src/kernel/transient-records.ts";
+import {
+	HOST_REQUEST_ONLY_DETAILS,
+	TRANSIENT_RECORD_SUPERSEDING_NOTE,
+	transientRecordPackedDetails,
+} from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 const model: Model<Api> = {
@@ -1191,8 +1195,8 @@ it("a frame limit cannot authorize a different request surface or a changed mess
 });
 
 describe("active_skill_context:* prefix retention and refusal codes", () => {
-	function activeSkillRecord(name: string, section: string, recordId = name) {
-		const content = `${section}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`;
+	function activeSkillRecord(name: string, section: string, recordId = name, raw = false) {
+		const content = raw ? section : `${section}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`;
 		return createCustomMessage(
 			`${ACTIVE_SKILL_RECORD_KIND_PREFIX}${recordId}`,
 			content,
@@ -1206,11 +1210,11 @@ describe("active_skill_context:* prefix retention and refusal codes", () => {
 		);
 	}
 
-	function activeSkillClear(name: string, recordId = name) {
+	function activeSkillClear(name: string, recordId = name, raw = false) {
 		const section = activeSkillClearedText(recordId);
 		return createCustomMessage(
 			`${ACTIVE_SKILL_RECORD_KIND_PREFIX}${recordId}`,
-			`${section}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`,
+			raw ? section : `${section}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`,
 			false,
 			{ superseding: true, digest: transientRecordDigest(section) },
 			new Date(200 + name.length).toISOString(),
@@ -1231,7 +1235,7 @@ describe("active_skill_context:* prefix retention and refusal codes", () => {
 		expect(
 			replayableActiveSkill({
 				...valid,
-				details: { ...(valid.details as Record<string, unknown>), packed: true },
+				details: transientRecordPackedDetails(valid.details, "context_gc"),
 			}),
 		).toBeUndefined();
 		expect(
@@ -1246,14 +1250,14 @@ describe("active_skill_context:* prefix retention and refusal codes", () => {
 		const f = fixture(true);
 		const rebuilds: string[] = [];
 		f.controls.onTurnFrameRebuilt = (reason) => rebuilds.push(reason);
-		const skill = activeSkillRecord("deploy", "ACTIVE SKILL deploy\nUse blue/green.");
+		const skill = activeSkillRecord("deploy", "ACTIVE SKILL deploy\nUse blue/green.", "deploy", true);
 
 		await f.begin("Start deploy planning.");
 		await f.send([{ type: "toolCall", name: "skill", id: "load", arguments: { name: "deploy" } }]);
 		f.transient.push(skill);
 		await f.send();
 		const midTurnWire = f.wires.at(-1)!.messages;
-		expect(providerMessagePrefix(midTurnWire)?.count).toBe(f.wires[0]!.messages.length);
+		expect(midTurnWire.slice(0, f.wires[0]!.messages.length)).toEqual(f.wires[0]!.messages);
 		expect(JSON.stringify(midTurnWire)).toContain("Use blue/green.");
 
 		// Unchanged carry across turns appends no duplicate skill record.
@@ -1265,7 +1269,7 @@ describe("active_skill_context:* prefix retention and refusal codes", () => {
 		expect(occurrences).toHaveLength(1);
 
 		// Unload with valid clear record keeps prefix intact and appends the clear.
-		f.transient[0] = activeSkillClear("deploy");
+		f.transient[0] = activeSkillClear("deploy", "deploy", true);
 		await f.begin("Wrap up.");
 		await f.send();
 		const clearWire = f.wires.at(-1)!.messages;

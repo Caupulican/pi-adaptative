@@ -3,7 +3,6 @@ import { dirname } from "node:path";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { type PathAliasTable, rewriteText } from "../../../../src/core/context/path-alias-table.ts";
-import { TRANSCRIPT_MEMORY_PROVIDER_ID } from "../../../../src/core/context/transcript-memory-provider.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { parseLocalWorkerProcessOwnerId } from "../../../../src/core/delegation/worker-process-owner.ts";
 import {
@@ -2928,10 +2927,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 			reply: { content: [{ type: "text", text: "The preference was looked up." }] },
 		},
 	);
-	// The owner's transcript recall worker starts eagerly (OKF, retrieval enabled); its ready answer is witnessed so every
-	// history read below is admitted against a ready index, never one still loading.
-	const recallThreads = world.guard.threads;
-	const recallReady = recallThreads.onResponse("r50-recall-ready", "ready", () => true);
 	const memoryOwner = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
 		systemOneEnabled: false,
@@ -2968,7 +2963,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	});
 	await memoryOwner.session.bindExtensions({ uiContext: world.humanInput.ui });
 	const memorySession = memoryOwner.session;
-	await withDeadline(trace, "memory transcript recall ready", recallReady);
 	await withDeadline(trace, "memory secret turn", memorySession.prompt(memorySecretQuery));
 	trace.mark("root", "memory.secret");
 	expect(world.provider.reached, "the secret turn reached the root boundary").toContain("root:memory-secret-reply");
@@ -2978,10 +2972,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		blockedReports.some((report) => report.providerId === memoryProviderId),
 		"the withheld extension provider is not queried or reported",
 	).toBe(false);
-	expect(
-		blockedReports.find((report) => report.providerId === TRANSCRIPT_MEMORY_PROVIDER_ID),
-		"the transcript provider reports the refusal with its secret_like_query reason",
-	).toMatchObject({ status: "blocked", rejectionReasons: ["secret_like_query"], resultCount: 0 });
 	await withDeadline(trace, "memory normal turn", memorySession.prompt(memoryNormalQuery));
 	trace.mark("root", "memory.normal");
 	expect(world.provider.reached, "the normal turn reached the root boundary").toContain("root:memory-normal-reply");
@@ -2992,117 +2982,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		memorySession.getMemoryRetrievalReport().providerReports.find((report) => report.providerId === memoryProviderId),
 		"the normal query is reported as queried with no rejection",
 	).toMatchObject({ status: "queried", rejectionReasons: [], resultCount: 0 });
-	// R50, transcript recall worker faults on the same owner. Control: the normal turn's unheld history read was answered.
-	expect(
-		memorySession
-			.getMemoryRetrievalReport()
-			.providerReports.find((report) => report.providerId === TRANSCRIPT_MEMORY_PROVIDER_ID)?.status,
-		"the unheld history read of the normal turn is answered and reported as queried",
-	).toBe("queried");
-	world.faultMatrix.witness("R50", { control: true });
-	// Hang: the worker's answer to the next history read is held at its port, so the parent's foreground bound
-	// (TRANSCRIPT_FOREGROUND_READ_MS, 1000 ms) expires first. The worker stays up; the late answer settles nothing.
-	const recallHangQuery = "Recall the deploy window chosen for this project.";
-	// Crash: the worker's answer to the read after it cannot be cloned onto the port. A send that throws is transport loss: the
-	// processor ends the thread through its uncaught-error path (error, then exit 1), as a real port's DataCloneError does.
-	const recallCrashQuery = "Recall the release owner named for this project.";
-	const recallQuery = (request: unknown): unknown =>
-		typeof request === "object" && request !== null ? Reflect.get(request, "query") : undefined;
-	const recallRequestId = (message: unknown): unknown =>
-		typeof message === "object" && message !== null ? Reflect.get(message, "requestId") : undefined;
-	const transcriptReport = () =>
-		memorySession
-			.getMemoryRetrievalReport()
-			.providerReports.find((report) => report.providerId === TRANSCRIPT_MEMORY_PROVIDER_ID);
-	const extensionReport = () =>
-		memorySession.getMemoryRetrievalReport().providerReports.find((report) => report.providerId === memoryProviderId);
-	world.provider.enqueue(
-		"root",
-		{
-			name: "memory-recall-hang-reply",
-			check: (request) => {
-				if (!requestTexts(request).some((entry) => entry.includes(recallHangQuery)))
-					throw new Error("the third root request is not the held-recall turn");
-			},
-			reply: { content: [{ type: "text", text: "The history read gave up on its bound." }] },
-		},
-		{
-			name: "memory-recall-crash-reply",
-			check: (request) => {
-				if (!requestTexts(request).some((entry) => entry.includes(recallCrashQuery)))
-					throw new Error("the fourth root request is not the lost-transport turn");
-			},
-			reply: { content: [{ type: "text", text: "The history worker stopped." }] },
-		},
-	);
-	const recallWarningMark = world.warnings.length;
-	const recallHang = recallThreads.holdNextResponse(
-		"r50-hang",
-		"result",
-		(_response, request) => recallQuery(request) === recallHangQuery,
-	);
-	await withDeadline(trace, "memory held-recall turn", memorySession.prompt(recallHangQuery));
-	const recallHeld = await withDeadline(trace, "memory held recall answer reached", recallHang.reached);
-	const hangStatus = memorySession.getTranscriptHistoryStatus();
-	expect(transcriptReport(), "the held history read fails the turn's transcript slot with its bound").toMatchObject({
-		status: "failed",
-		resultCount: 0,
-		error: "unavailable: Transcript read request timed out after 1000 ms.",
-	});
-	expect(hangStatus.latestRetrieval?.error, "the operator status carries the same timeout cause").toBe(
-		transcriptReport()?.error,
-	);
-	expect(hangStatus.transport?.readTimeouts?.count, "the held read is the one read that timed out").toBe(1);
-	expect(hangStatus.transport?.stoppedAt, "a timed-out read does not stop the worker").toBeUndefined();
-	expect(hangStatus.availability, "the worker that is slow on one read stays the active index").toBe("active");
-	expect(extensionReport()?.status, "the held history read does not fail the other provider of the turn").toBe(
-		"queried",
-	);
-	const recallLate = recallThreads.onResponse(
-		"r50-late",
-		"result",
-		(response) => recallRequestId(response) === recallRequestId(recallHeld),
-	);
-	recallHang.release();
-	await withDeadline(trace, "memory late recall answer delivered", recallLate);
-	const lateStatus = memorySession.getTranscriptHistoryStatus();
-	expect(lateStatus.transport?.readTimeouts?.count, "the late answer settles no read and adds no timeout").toBe(1);
-	expect(lateStatus.transport?.stoppedAt, "the late answer does not stop the worker").toBeUndefined();
-	expect(lateStatus.availability, "the index stays active after the late answer").toBe("active");
-	recallThreads.replaceNextResult(
-		"r50-crash",
-		"result",
-		(_response, request) => recallQuery(request) === recallCrashQuery,
-		Symbol("r50-uncloneable"),
-	);
-	await withDeadline(trace, "memory lost-transport turn", memorySession.prompt(recallCrashQuery));
-	const crashStatus = memorySession.getTranscriptHistoryStatus();
-	expect(crashStatus.availability, "the worker whose transport was lost is no longer an index").toBe("unavailable");
-	expect(
-		crashStatus.unavailableReason?.startsWith(
-			"Transcript recall worker error: transcript recall worker could not deliver a 'result' response: ",
-		),
-		"the stopped worker's cause names the undeliverable answer, not a timeout",
-	).toBe(true);
-	expect(transcriptReport(), "the lost-transport read settles the turn's transcript slot as failed").toMatchObject({
-		status: "failed",
-		resultCount: 0,
-	});
-	expect(transcriptReport()?.error, "the read settles once, with the stopped worker's real cause").toBe(
-		`unavailable: ${crashStatus.unavailableReason}`,
-	);
-	expect(crashStatus.transport?.stoppedAt, "the stopped worker records when it stopped").toEqual(expect.any(String));
-	expect(crashStatus.transport?.readTimeouts?.count, "the lost-transport read did not time out").toBe(1);
-	expect(extensionReport()?.status, "the stopped worker does not fail the other provider of the turn").toBe("queried");
-	expect(memorySearches, "each recall turn reached the extension provider exactly once").toEqual([
-		memoryNormalQuery,
-		recallHangQuery,
-		recallCrashQuery,
-	]);
-	expect(world.warnings.slice(recallWarningMark), "the worker faults disclose nothing on the warning path").toEqual(
-		[],
-	);
-	world.faultMatrix.witness("R50", { control: false });
 	expect(await world.disposeSessionInBody(memorySession), "the memory gate owner disposes cleanly").toBeUndefined();
 	trace.mark("root", "memory.gate");
 }

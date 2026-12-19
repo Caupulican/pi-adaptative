@@ -135,7 +135,7 @@ export class OwnerGoalIntent {
 		if (request === undefined || objective === undefined || statesGoalExplicitly(ownerTypedText(words))) return;
 		// Read at each message: the tool access a goal needs can change while the session lives (a tool profile switch).
 		if (!this.ports.holdsGoalTools() || this.hasUnfinishedGoal()) return;
-		if (!(this.enablePriorJudges ?? process.env.PI_ENABLE_PRIOR_JUDGES === "1")) return;
+		if (!(this.enablePriorJudges ?? process.env.PI_DISABLE_PRIOR_JUDGES !== "1")) return;
 		const engine = this.ports.getSemanticDecisionEngine();
 		if (!engine || this.closing.signal.aborted) return;
 		const judgment = this.judgeAndStart(

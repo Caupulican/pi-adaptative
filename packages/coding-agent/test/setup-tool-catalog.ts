@@ -1,7 +1,12 @@
-/** Registers the default Layer 5 ToolCatalogPort and L0 runtime ports for all Vitest tests. */
+/** Registers L0/L3/L5 runtime ports and the default ToolCatalogPort after per-file vi.mock() hoisting. */
 
-import "../src/entry/register-runtime-ports.ts";
-import { registerDefaultToolCatalog } from "../src/core/execution/lane-tool-surface.ts";
-import { createToolCatalog } from "../src/core/tools/surface-builder.ts";
+import { beforeAll } from "vitest";
 
-registerDefaultToolCatalog(createToolCatalog());
+beforeAll(async () => {
+	await import("../src/entry/register-runtime-ports.ts");
+	const [{ registerDefaultToolCatalog }, { createToolCatalog }] = await Promise.all([
+		import("../src/core/execution/lane-tool-surface.ts"),
+		import("../src/core/tools/surface-builder.ts"),
+	]);
+	registerDefaultToolCatalog(createToolCatalog());
+});

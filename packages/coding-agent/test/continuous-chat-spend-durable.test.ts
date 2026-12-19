@@ -504,27 +504,32 @@ describe("durable continuous-chat accounting", () => {
 		const pendingKey = "3".repeat(64);
 		const liveKey = "4".repeat(64);
 		const token = "11111111-1111-1111-1111-111111111111";
+		const unexpiredToken = "22222222-2222-2222-2222-222222222222";
+		const pendingToken = "33333333-3333-3333-3333-333333333333";
 		const expiredUntil = Date.UTC(2026, 0, 1, 23, 0, 0);
 		const unexpiredUntil = Date.UTC(2026, 0, 2, 1, 0, 0);
 		writeFileSync(
 			h.file,
 			JSON.stringify({
-				schemaVersion: 2,
+				schemaVersion: 3,
 				day: "2026-01-01",
 				usd: 2,
 				archivedMeasuredUsd: 1,
 				circuits: {
 					[expiredKey]: { status: "held", token, until: expiredUntil },
-					[unexpiredKey]: { status: "held", token, until: unexpiredUntil },
+					[unexpiredKey]: { status: "held", token: unexpiredToken, until: unexpiredUntil },
 					[pendingKey]: {
 						status: "held",
-						token,
+						token: pendingToken,
 						until: expiredUntil,
 						pendingCancel: h.identity,
 					},
 				},
 			}),
 		);
+		h.journal.cancelUndispatched = () => {
+			throw new Error("cancel unavailable");
+		};
 		h.advance(120_000); // 2026-01-02T00:01:00Z
 		const meter = h.meter();
 		const liveToken = meter.claim(liveKey, h.identity);

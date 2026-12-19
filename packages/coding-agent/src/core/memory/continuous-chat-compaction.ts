@@ -30,7 +30,7 @@ import {
 } from "./continuous-chat-tree.ts";
 
 /** Model replies allowed for one node, including the first. */
-export const CONTINUOUS_CHAT_COMPACTION_MAX_REPLIES = 5;
+export const CONTINUOUS_CHAT_COMPACTION_MAX_REPLIES = 3;
 
 /** The cache-stable prefix of a compaction call: the turns' system prompt and tools, then the chat view. */
 export interface ContinuousChatCompactionPrefix {
@@ -192,7 +192,7 @@ export type ContinuousChatCompactionOutcome =
  * children, or the model. Every model request carries the node's frozen view and task, plus only the latest overlength
  * note after a reply that was too long; a request never replays an earlier reply or note, so it is independent of the
  * run's history and a restarted node simply starts again. A reply up to the node maximum is published at once. After
- * five replies that all ran over, code cuts the shortest to the maximum at a word boundary and marks the cut, so
+ * three replies that all ran over, code cuts the shortest to the maximum at a word boundary and marks the cut, so
  * only an empty reply or a port error leaves a node unbuilt.
  */
 export class ContinuousChatCompactionCoordinator {

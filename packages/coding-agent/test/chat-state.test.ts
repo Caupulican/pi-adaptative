@@ -37,7 +37,10 @@ vi.mock("../src/core/util/windows-user-acl.ts", () => ({
 	assertWindowsCurrentUserOnly: assertPrivate,
 	restrictWindowsToCurrentUser: restrictPrivate,
 }));
-vi.mock("../src/core/session-role.ts", () => ({ isWorkerSession: worker }));
+vi.mock("../src/kernel/boundary-ports.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../src/kernel/boundary-ports.ts")>()),
+	isWorkerSession: worker,
+}));
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 let root: string;

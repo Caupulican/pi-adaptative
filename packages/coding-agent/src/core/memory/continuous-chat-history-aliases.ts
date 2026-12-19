@@ -50,6 +50,25 @@ export function replayableAliasLegend(
 	return message.content === expected ? record.entries : undefined;
 }
 
+const RETAINED_HOST_CONTEXT_TYPES = new Set([
+	"active_goal_context",
+	"task_steps_context",
+	"task_automation_context",
+	"owner_return_brief",
+	"self_compaction_guidance",
+	"context_visibility_projection",
+	"routine-completion",
+]);
+
+function isRetainedHostContext(message: Extract<AgentMessage, { role: "custom" }>): boolean {
+	if (!RETAINED_HOST_CONTEXT_TYPES.has(message.customType)) return false;
+	const d = message.details;
+	return !(
+		isPlainRecord(d) &&
+		(d.thirdParty === true || (isPlainRecord(d.originalDetails) && d.originalDetails.thirdParty === true))
+	);
+}
+
 /** Current activity cues and ordinary one-shot transients start a fresh window. */
 export function replayableBodyAliases(
 	messages: readonly AgentMessage[],
@@ -59,7 +78,12 @@ export function replayableBodyAliases(
 	const entries: PathAliasLegendEntry[] = [];
 	for (const message of messages) {
 		if (message.role === "custom") {
-			if (isSettledControl(message) || replayableSkillRecord(message) !== undefined) continue;
+			if (
+				isSettledControl(message) ||
+				replayableSkillRecord(message) !== undefined ||
+				isRetainedHostContext(message)
+			)
+				continue;
 			const aliases = replayableAliasLegend(message, false);
 			if (aliases) {
 				for (const alias of aliases) entries.push(alias);

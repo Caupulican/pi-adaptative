@@ -46,14 +46,7 @@ const schema = Type.Object(
 			"consult",
 		]),
 		...peerConsultationSchema.properties,
-		waitMs: Type.Optional(
-			Type.Integer({
-				minimum: 0,
-				maximum: 600_000,
-				description:
-					"Optional foreground wait cap in ms. If exceeded, returns status pending while the peer run continues in the background.",
-			}),
-		),
+		waitMs: Type.Optional(Type.Integer({ description: "Max foreground wait ms." })),
 		review: Type.Optional(peerReviewRequestSchema),
 		resolution: Type.Optional(resolutionSchema),
 		attempt: Type.Optional(
@@ -194,6 +187,13 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 				};
 			}
 			const { action: _action, waitMs, ...consultation } = input;
+			if (waitMs !== undefined && (waitMs < 0 || waitMs > 600_000)) {
+				return {
+					content: [{ type: "text", text: "waitMs must be between 0 and 600000" }],
+					details: { status: "unavailable" as const, reason: "waitMs must be between 0 and 600000" },
+					isError: true,
+				};
+			}
 			const result =
 				input.action === "consult"
 					? await controller.consult(consultation, signal, waitMs)

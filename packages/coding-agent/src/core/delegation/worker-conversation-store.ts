@@ -1643,7 +1643,7 @@ export class WorkerConversation {
 	} {
 		let snapshot: SessionRequestSnapshotInput | undefined;
 		const entryId = this.appendSessionEntry((sessionManager) => {
-			snapshot = buildRequestSnapshotInput(context, sessionManager);
+			snapshot = buildRequestSnapshotInput(context, sessionManager, { includeMessageEntryIds: false });
 			return sessionManager.appendRequestSnapshot(snapshot);
 		});
 		if (!snapshot) throw new Error("Worker request snapshot was appended without being built.");

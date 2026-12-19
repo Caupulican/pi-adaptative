@@ -70,6 +70,15 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	toolChoice?: ResponseCreateParamsStreaming["tool_choice"];
 }
 
+function resolvePromptCacheKey(
+	cacheRetention: CacheRetention,
+	options: OpenAIResponsesOptions | undefined,
+): string | undefined {
+	return cacheRetention === "none"
+		? undefined
+		: clampOpenAIPromptCacheKey(options?.promptCacheKey ?? options?.sessionId);
+}
+
 /**
  * Generate function for OpenAI Responses API
  */
@@ -117,15 +126,15 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 			// Create OpenAI client
 			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
+			const promptCacheKey = resolvePromptCacheKey(cacheRetention, options);
 			const compat = getCompat(model);
 			const makeClient = (key: string) =>
 				createOpenAIClient(model, key, {
 					baseUrl: resolveOpenAIResponsesBaseUrl(model),
 					context,
 					callerHeaders: options?.headers,
-					session: cacheSessionId
-						? { id: cacheSessionId, format: compat.sessionAffinityFormat, includeLegacyAffinity: false }
+					session: promptCacheKey
+						? { id: promptCacheKey, format: compat.sessionAffinityFormat, includeLegacyAffinity: false }
 						: undefined,
 					fetch: wrapProviderWireFetch(options),
 				});
@@ -215,10 +224,7 @@ function buildParams(
 	const params: ResponseCreateParamsStreaming = {
 		model: model.id,
 		...prompt,
-		prompt_cache_key:
-			cacheRetention === "none"
-				? undefined
-				: clampOpenAIPromptCacheKey(options?.promptCacheKey ?? options?.sessionId),
+		prompt_cache_key: resolvePromptCacheKey(cacheRetention, options),
 		...(isGpt56
 			? {
 					prompt_cache_options:
@@ -232,10 +238,8 @@ function buildParams(
 		...limits,
 		...(options?.serviceTier !== undefined && model.provider !== "fugu" ? { service_tier: options.serviceTier } : {}),
 		...(tools ? { tools } : {}),
+		...(options?.toolChoice !== undefined ? { tool_choice: options.toolChoice } : {}),
 	};
-	if (options?.toolChoice !== undefined) {
-		params.tool_choice = options.toolChoice;
-	}
 
 	if (model.reasoning && compat.supportsReasoningEffort) {
 		if (

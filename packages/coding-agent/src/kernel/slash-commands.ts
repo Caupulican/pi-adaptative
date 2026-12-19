@@ -165,7 +165,7 @@ export const BUILTIN_SLASH_COMMANDS = [
 	{ name: "quit", exact: true, concurrency: "always", duringWork: "local" },
 	{ name: "orchestrator", concurrency: "always", duringWork: "local" },
 	{ name: "cowork", concurrency: "always", duringWork: "local" },
-	{ name: "debug", hidden: true, concurrency: "always", duringWork: "local" },
+	{ name: "debug", exact: true, hidden: true, concurrency: "always", duringWork: "local" },
 	{ name: "arminsayshi", hidden: true, concurrency: "always", duringWork: "local" },
 	{ name: "dementedelves", hidden: true, concurrency: "always", duringWork: "local" },
 ] as const satisfies ReadonlyArray<BuiltinSlashCommand>;

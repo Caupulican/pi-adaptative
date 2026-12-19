@@ -151,8 +151,8 @@ function operationTargets(
 	const scopeMatches = matchObligationsByPaths([checkout], active);
 	const relevantObligations = pathMatches.length ? [...new Set([...pathMatches, ...scopeMatches])] : scopeMatches;
 	const targetScope = pathMatches[0]?.scope ?? checkout;
-	// Reviews and routing do not create fresh receiving-lane check evidence or a reroll budget.
-	const excluded = ["peer", SYSTEM_ONE_TOOL_NAME, "delegate", "tool_task", "goal"].includes(input.tool);
+	// Reviews, routing, and non-evidence tools do not create fresh receiving-lane check evidence or a reroll budget.
+	const excluded = RECEIPT_EXCLUDED_TOOLS.has(input.tool);
 	const evidence = !paths.length ? active : pathMatches.length ? pathMatches : scopeMatches;
 	const scopes = new Set(excluded ? [] : evidence.map((item) => item.scope));
 	const receiptScopes = !paths.length && scopes.size > 1 && input.cwd ? new Set([checkout, ...scopes]) : scopes;
@@ -238,58 +238,62 @@ const NON_PROGRESSING_TOOLS: ReadonlySet<string> = new Set([
 	"task_steps",
 	"runtime_update",
 ]);
+const RECEIPT_EXCLUDED_TOOLS = new Set([
+	"peer",
+	SYSTEM_ONE_TOOL_NAME,
+	"delegate",
+	"tool_task",
+	"goal",
+	"skill",
+	"task_directory",
+	"memory",
+	"history",
+	...NON_PROGRESSING_TOOLS,
+]);
+const PEER_RECOVERY_ACTIONS = new Set([
+	"obligations",
+	"resolve",
+	"status",
+	"dispose_attempt",
+	"acknowledge",
+	"options",
+	"recover_result",
+	"review",
+	"consult",
+]);
+const GOAL_RECOVERY_ACTIONS = new Set([
+	"start",
+	"get",
+	"status",
+	"add_evidence",
+	"satisfy_requirement",
+	"reopen_requirement",
+	"progress",
+	"no_progress",
+	"block_goal",
+]);
+const toolAction = (args: unknown) => (args && typeof args === "object" && "action" in args ? args.action : undefined);
 
 function isVerificationRecoveryOperation(input: VerificationOperation, boundedRead: boolean): boolean {
 	if (NON_PROGRESSING_TOOLS.has(input.tool)) return true;
 	if (input.tool === "bash" || input.tool === "shell" || input.tool === "powershell") return boundedRead;
 	if ((GOAL_LIFECYCLE_TOOL_NAMES as readonly string[]).includes(input.tool)) {
-		if (input.tool === GOAL_LIFECYCLE_TOOL_NAMES[2] && input.args && typeof input.args === "object") {
-			const status = "status" in input.args ? input.args.status : undefined;
-			if (status === "complete") return false;
-		}
-		return true;
-	}
-	if (input.tool === "peer" && input.args && typeof input.args === "object") {
-		const action = "action" in input.args ? input.args.action : undefined;
-		return (
-			action === "obligations" ||
-			action === "resolve" ||
-			action === "status" ||
-			action === "dispose_attempt" ||
-			action === "acknowledge" ||
-			action === "options" ||
-			action === "recover_result" ||
-			action === "review" ||
-			action === "consult"
+		return !(
+			input.tool === GOAL_LIFECYCLE_TOOL_NAMES[2] &&
+			input.args &&
+			typeof input.args === "object" &&
+			"status" in input.args &&
+			input.args.status === "complete"
 		);
 	}
-	if (input.tool === "task_directory" && input.args && typeof input.args === "object") {
-		const action = "action" in input.args ? input.args.action : undefined;
+	const action = toolAction(input.args);
+	if (input.tool === "peer") return PEER_RECOVERY_ACTIONS.has(String(action));
+	if (input.tool === "task_directory")
 		return action === "status" || action === "register" || action === "reattach" || action === "select";
-	}
-	if (input.tool === "skill" && input.args && typeof input.args === "object") {
-		const action = "action" in input.args ? input.args.action : undefined;
-		if (action === "search" || action === "read" || action === "load" || action === "status") return true;
-	}
-	if (input.tool === "goal" && input.args && typeof input.args === "object") {
-		const action = "action" in input.args ? input.args.action : undefined;
-		// These actions start, inspect, collect/reopen proof, or enter the goal's own requirement proof gate.
-		// Other goal mutations remain classified like ordinary affected progress.
-		if (
-			[
-				"start",
-				"get",
-				"status",
-				"add_evidence",
-				"satisfy_requirement",
-				"reopen_requirement",
-				"progress",
-				"no_progress",
-				"block_goal",
-			].includes(String(action))
-		)
-			return true;
-	}
+	if (input.tool === "skill")
+		return action === "search" || action === "read" || action === "load" || action === "status";
+	// These actions start, inspect, collect/reopen proof, or enter the goal's own requirement proof gate.
+	if (input.tool === "goal") return GOAL_RECOVERY_ACTIONS.has(String(action));
 	// Local candidate edits and bounded worker delegations are how open findings are repaired and rechecked;
 	// outward git publication remains gated by toolCallPushesGitAtCwd + assertResolved().
 	if (input.tool === "edit" || input.tool === "write" || input.tool === "delegate") return true;
@@ -394,67 +398,50 @@ function verificationResolutionQuestions(
 	return questions;
 }
 
+const RESOLUTION_CHECKS: Record<string, { role: string; choice: string }> = {
+	evidence_closes_gap: { role: "reproduction", choice: "closes_gap" },
+	reproduction_addresses_finding: { role: "reproduction", choice: "addresses" },
+	reproduction_refutes_finding: { role: "reproduction", choice: "refutes" },
+	repair_addresses_cause: { role: "repair", choice: "addresses_cause" },
+	recheck_covers_required_behavior: { role: "recheck", choice: "covers_required_behavior" },
+};
+
 function missingResolutionProof(
 	answers: Record<string, unknown>,
 	obligation: { reason: string; source?: string },
 	receipts: readonly { id: string; role: string; tool: string }[],
 	disposition: VerificationResolutionRequest["disposition"],
-): readonly {
-	condition: string;
-	receiptId: string;
-	tool: string;
-	finding: string;
-	judgment: string;
-	confidence?: number;
-}[] {
+) {
 	const evidenceGap = obligation.source === PEER_REVIEW_EVIDENCE_SOURCE && disposition === "rejected";
 	const conditions = evidenceGap
 		? ["evidence_closes_gap"]
 		: disposition === "rejected"
 			? ["reproduction_addresses_finding", "reproduction_refutes_finding"]
 			: ["reproduction_addresses_finding", "repair_addresses_cause", "recheck_covers_required_behavior"];
-	const expectedRoles: Record<string, string> = {
-		evidence_closes_gap: "reproduction",
-		reproduction_addresses_finding: "reproduction",
-		reproduction_refutes_finding: "reproduction",
-		repair_addresses_cause: "repair",
-		recheck_covers_required_behavior: "recheck",
-	};
-	const expectedChoices: Record<string, readonly string[]> = {
-		evidence_closes_gap: ["closes_gap"],
-		reproduction_addresses_finding: ["addresses"],
-		reproduction_refutes_finding: ["refutes"],
-		repair_addresses_cause: ["addresses_cause"],
-		recheck_covers_required_behavior: ["covers_required_behavior"],
-	};
 	return conditions.flatMap((condition) => {
-		const receiptMatches = receipts.filter((receipt) => receipt.role === expectedRoles[condition]);
+		const check = RESOLUTION_CHECKS[condition]!;
 		const answer = answers[condition] as { choice?: unknown } | undefined;
 		// Read on P(the chosen option); a Choice's `confidence` is only a transform of its top probability.
 		const confidence = choiceProbability(answer);
-		const validConfidence = confidence !== undefined;
-		const satisfied =
-			typeof answer?.choice === "string" &&
-			expectedChoices[condition]?.includes(answer.choice) === true &&
-			confidence !== undefined &&
-			confidence >= MIN_RESOLUTION_CONFIDENCE;
-		if (satisfied) return [];
-		const judgment =
-			typeof answer?.choice !== "string"
-				? "not_returned"
-				: !validConfidence
-					? "invalid_confidence"
-					: confidence !== undefined && confidence < MIN_RESOLUTION_CONFIDENCE
-						? "uncertain"
-						: answer.choice;
-		return receiptMatches.map((receipt) => ({
-			condition,
-			receiptId: receipt.id,
-			tool: receipt.tool,
-			finding: obligation.reason,
-			judgment,
-			...(confidence !== undefined ? { confidence } : {}),
-		}));
+		const choice = typeof answer?.choice === "string" ? answer.choice : undefined;
+		if (choice === check.choice && confidence !== undefined && confidence >= MIN_RESOLUTION_CONFIDENCE) return [];
+		const judgment = !choice
+			? "not_returned"
+			: confidence === undefined
+				? "invalid_confidence"
+				: confidence < MIN_RESOLUTION_CONFIDENCE
+					? "uncertain"
+					: choice;
+		return receipts
+			.filter((receipt) => receipt.role === check.role)
+			.map((receipt) => ({
+				condition,
+				receiptId: receipt.id,
+				tool: receipt.tool,
+				finding: obligation.reason,
+				judgment,
+				...(confidence !== undefined ? { confidence } : {}),
+			}));
 	});
 }
 

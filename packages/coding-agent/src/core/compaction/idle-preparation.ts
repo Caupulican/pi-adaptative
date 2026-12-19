@@ -117,9 +117,11 @@ export class IdlePreparation {
 					try {
 						prepared =
 							!abort.signal.aborted &&
-							(await prepare(abort.signal, (check) => {
-								job.isStillValid = check;
-							}));
+							(await (prepare.length > 1
+								? prepare(abort.signal, (check) => {
+										job.isStillValid = check;
+									})
+								: prepare(abort.signal)));
 						return prepared && !abort.signal.aborted;
 					} finally {
 						reader.release();

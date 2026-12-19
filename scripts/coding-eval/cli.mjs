@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "no
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { isPathWithinScope, realPathIdentity } from "../../packages/coding-agent/src/core/autonomy/path-scope.ts";
+import { isPathWithinScope, realPathIdentity } from "../../packages/coding-agent/src/kernel/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVELS } from "../../packages/coding-agent/src/core/orchestration/contracts.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES, validateSkillName } from "../../packages/coding-agent/src/core/context/skills.ts";
 import { getDirectoryResourceProfileInfo } from "../../packages/coding-agent/src/core/settings/settings-rules.ts";

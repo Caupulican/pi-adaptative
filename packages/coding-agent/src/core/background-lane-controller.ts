@@ -935,19 +935,22 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	/** Abort in-flight research and delegate worker disposal to its single owning controller. This synchronous body is the LAST provably-safe write window for canceled/in-flight work. `dispose()` (agent-session.ts) has already set the session's own disposed flag but has not yet returned — no successor session (e.g. a `/reload` adoption) can exist yet, so an append here cannot interleave with one; a post-await continuation resuming AFTER this method returns must not append (see the disposed branch in `runWorkerDelegationOnce`). Persist FIRST, then complete-in-memory, so a throw from one lane's persist cannot skip another's; each persist gets its own try/catch — dispose must never throw. */
 	abortInFlightLanes(): Promise<void> {
-		let workerShutdown = Promise.resolve();
+		const shutdowns: Promise<unknown>[] = [];
+		const stopAsync = (label: string, fn: () => Promise<unknown> | undefined) =>
+			this._runTeardownStep(label, () => {
+				const pending = fn();
+				if (pending) shutdowns.push(pending);
+			});
 		this._runTeardownStep("dispose goal auto-continue", () => this._goalAutoContinue.dispose());
 		this._runTeardownStep("abort research lanes", () => this._research.abort());
 		this._runTeardownStep("stop retention", () => this._retention?.clearTimer());
 		this._runTeardownStep("abort proactive review", () => this._proactivity.abort());
 		this._runTeardownStep("abort model-fitness lanes", () => this._fitness.abort());
 		cancelTrackedLanes(this._laneTracker, this.deps, this._warn);
-		this._runTeardownStep("close the remote hub", () => void this._remoteHub?.stop());
+		stopAsync("close the remote hub", () => this._remoteHub?.stop());
 		this._runTeardownStep("release managed lanes", () => this._managedLanes?.release());
 		this._runTeardownStep("settle running-attempt waits", () => this._attemptWaits.settleAll());
-		this._runTeardownStep("abort worker delegation", () => {
-			workerShutdown = this._workers?.abort() ?? Promise.resolve();
-		});
+		stopAsync("abort worker delegation", () => this._workers?.abort());
 		this._runTeardownStep("dispose worker usage delivery", () => this._workerUsage?.dispose());
 		this._runTeardownStep("dispose worker receipt delivery", () => this._workerReceipts?.dispose());
 		this._runTeardownStep("dispose worker notifications", () => this._workerNotifications?.dispose());
@@ -961,22 +964,17 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			this._leaderRouteOff = undefined;
 			this._leaders?.dispose();
 		});
-		let routineShutdown = Promise.resolve();
-		this._runTeardownStep("stop routine runtime", () => {
-			routineShutdown = this._routines.stop();
-		});
-		let actAheadShutdown = Promise.resolve();
-		this._runTeardownStep("stop acting ahead", () => {
-			actAheadShutdown = this._actAhead?.close() ?? Promise.resolve();
-		});
+		stopAsync("stop routine runtime", () => this._routines.stop());
+		stopAsync("stop acting ahead", () => this._actAhead?.close());
 		this._runTeardownStep("stop reading the bots' replies", () => this._rootBots.replies.close());
 		let botSessionsShutdown = Promise.resolve();
 		this._runTeardownStep("leave the bot sessions' host", () => {
 			botSessionsShutdown = this._botHost.detach();
+			shutdowns.push(botSessionsShutdown);
 		});
 		// The last bot handoff can start an opted-in always-on install; close its manager only after that handoff.
 		const closeAwayService = () => this._awayService?.closeAfterHandoff() ?? Promise.resolve();
-		const awayServiceShutdown = botSessionsShutdown.then(closeAwayService, closeAwayService);
+		shutdowns.push(botSessionsShutdown.then(closeAwayService, closeAwayService));
 		const unsubscribeAwayChannelSettings = this._unsubscribeAwayChannelSettings;
 		this._unsubscribeAwayChannelSettings = undefined;
 		this._runTeardownStep("unsubscribe away channel settings", () => unsubscribeAwayChannelSettings?.());
@@ -991,9 +989,6 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			unsubscribeHostEventState?.();
 			this._hostEventStateListeners.clear();
 		});
-		// Disposal completes only after the routine and intake passes and their deliveries joined, not merely after they
-		// were told to stop: intake awaits every notice it starts, and stopping aborts a notice still waiting to be saved.
-		const shutdowns = [workerShutdown, routineShutdown, actAheadShutdown, awayServiceShutdown, botSessionsShutdown];
 		return joinShutdownOperations(Promise.allSettled(shutdowns), () => this._workerLifecycle?.closeSession());
 	}
 

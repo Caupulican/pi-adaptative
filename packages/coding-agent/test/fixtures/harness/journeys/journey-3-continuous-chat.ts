@@ -1,7 +1,11 @@
 import "../builtin-install.ts";
+import { join } from "node:path";
 import { expect } from "vitest";
 import { CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES } from "../../../../src/core/memory/continuous-chat-index.ts";
-import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
+import { getDirectoryResourceProfileInfo } from "../../../../src/core/settings/settings-rules.ts";
+import { stateFile } from "../../../../src/core/storage/agent-paths.ts";
+import { createHarnessOkfMemoryProvider } from "../okf-test-memory-provider.ts";
+import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { runJourney3UnprovenCompletionPhase } from "./journey-3-worktree-and-gates.ts";
 
 import {
@@ -60,15 +64,15 @@ export async function runJourney3ContinuousChatPhase(world: HarnessWorld): Promi
 	);
 	expect(await world.disposeSessionInBody(mLegacyForgotten.session)).toBeUndefined();
 
-	// Record the forgotten session via an OKF root so forgotten-sessions.json carries its valid digest and revision.
-	const mForgetMarker = await world.createRootSession("root", {
-		agentDir: mAgentDir,
-		sessionManager: world.createSessionManager(mAgentDir),
-		settings: { memorySystem: "okf" },
-	});
-	const mForgetOutcome = await mForgetMarker.session.memoryOperator.forgetHistorySession(mLegacyForgottenId);
-	expect(mForgetOutcome.ok, `forgetting ${mLegacyForgottenId} succeeds: ${mForgetOutcome.message}`).toBe(true);
-	expect(await world.disposeSessionInBody(mForgetMarker.session)).toBeUndefined();
+	// Record the forgotten session directly in the retired transcript-memory layout so migration skips it.
+	const forgottenRoot = join(
+		stateFile(mAgentDir, "transcript-memory"),
+		getDirectoryResourceProfileInfo(HARNESS_PROJECT_CWD, mAgentDir).hash.toLowerCase(),
+	);
+	world.io.seed(
+		join(forgottenRoot, "forgotten-sessions.json"),
+		JSON.stringify({ revision: 1, sessions: [mLegacyForgottenId] }),
+	);
 
 	// Open ICM root while mHeadlessFile cannot be read (a persistent scripted EIO): a transient read failure is the one source
 	// fault that still blocks the import. Migration blocks without writing migration.json, and provider requests fail closed.
@@ -194,6 +198,7 @@ export async function runJourney3ContinuousChatPhase(world: HarnessWorld): Promi
 	// M2 (mode switching ICM -> OKF -> ICM):
 	// Switching to OKF releases runtime.lease.json and restores the memory tool; switching back to ICM re-acquires the lease
 	// and does not re-import legacy sessions because migration.json is already present.
+	mRoot.session.registerMemoryProvider(createHarnessOkfMemoryProvider(mRoot.session));
 	const mToOkf = await mRoot.session.setMemorySystem("okf");
 	expect(mToOkf.ok, mToOkf.message).toBe(true);
 	expect(world.io.existsSync(mStore.leaseFile), "switching to OKF releases the continuous-chat lease").toBe(false);

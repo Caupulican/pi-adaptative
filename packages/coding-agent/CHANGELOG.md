@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Added
+
+- Built-in diagram rendering and a `visualize` tool for turning architecture notes, workflows, and graphs into terminal-friendly diagrams directly in conversation.
+- Managed live cowork review with `lazygit` (`/cowork`), allowing changes to be reviewed and accepted or blocked with decisions returned directly to the active session.
+- Named orchestrator profiles and multi-agent swarm handoffs (`/orchestrator`) for routing coordinated work across models and specialized roles.
+
+### Changed
+
+- Read-only status and inspection commands (`/usage`, `/status`, `/changelog`, `/model-fitness`, and related overlays) now open in non-blocking views while a turn is actively running.
+- Streamlined session storage, usage accounting, policy evaluation, and context management into clearer shared layers for faster hot paths and lower memory overhead.
+- Automated verification receipts now exclude non-evidence tools, and per-turn background summary retries are capped lower to reduce unnecessary overhead.
+
+### Fixed
+
+- Preserved prompt cache prefixes more consistently across turns by stabilizing background knowledge updates and active skill context handling.
+- Scoped request snapshot message metadata to the current turn tail and omitted it for worker transcripts to prevent multi-megabyte session bloat.
+- Awaited remote hub shutdown cleanly during background lane abort so sockets do not linger after close.
+- Improved interactive slash-command routing, keyboard navigation (`Home`, `End`, `g`, `G`) in scrollable cards, and theme method binding across terminal views.
+- Routed internal isolated completions consistently through the session boundary.
+
 ## [0.105.40] - 2026-12-18
 
 ### Changed

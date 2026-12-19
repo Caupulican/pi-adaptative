@@ -59,10 +59,7 @@ export interface OmittedKnowledgeGrant extends KnowledgeGrantReference {
 	readonly reason: MemoryCandidateDropReason;
 }
 
-/**
- * Granted knowledge rendered once into the task text of a lane that has no per-request view (an externally
- * managed worker). Same renderer, matcher and parser as delegated lanes; never stored as owner evidence.
- */
+/** Granted knowledge rendered once for an externally managed lane; never stored as owner evidence. */
 export interface KnowledgeHandoffProjection {
 	/** Bounded, source-labeled block wrapped as untrusted data; empty when no granted record is included. */
 	readonly text: string;
@@ -72,10 +69,7 @@ export interface KnowledgeHandoffProjection {
 	readonly unavailable: readonly KnowledgeGrantReference[];
 	/** Current granted versions the composer left out (secret-like, over the bound alone, or no budget left). */
 	readonly omitted: readonly OmittedKnowledgeGrant[];
-	/**
-	 * Why no granted record may be projected at all, when that is a policy or availability fact. A managed lane's
-	 * worker policy that would not let a delegated worker read memory is `worker_knowledge_capability_required`.
-	 */
+	/** Policy or availability reason no granted record may be projected. */
 	readonly blocked?:
 		| "memory_retrieval_disabled"
 		| "memory_prompt_excluded"
@@ -114,6 +108,33 @@ interface RenderOptions {
 
 type KnowledgeReader = Pick<KnowledgeStorePort, "revision" | "snapshot" | "get">;
 
+/** True when `next` can reuse `prev`'s warm projection (no explicit change, no removal/expiry). */
+function isWarmCompatibleSnapshot(
+	prev: KnowledgeRecordSnapshot,
+	next: KnowledgeRecordSnapshot,
+	behaviorOnly: boolean,
+): boolean {
+	const keep = (r: KnowledgeRecord) => !behaviorOnly || isStandingKnowledgeKind(r.kind);
+	const byId = new Map(next.records.filter(keep).map((r) => [r.id, r]));
+	const seen = new Set<string>();
+	for (const p of prev.records.filter(keep)) {
+		seen.add(p.id);
+		const n = byId.get(p.id);
+		if (!n) return false;
+		if (
+			(p.basis === "explicit" || n.basis === "explicit") &&
+			(p.revision !== n.revision ||
+				p.text !== n.text ||
+				p.basis !== n.basis ||
+				p.validFrom !== n.validFrom ||
+				p.validUntil !== n.validUntil)
+		)
+			return false;
+	}
+	for (const [id, n] of byId) if (!seen.has(id) && n.basis === "explicit") return false;
+	return true;
+}
+
 /** The only rendering of accepted knowledge; the caller owns scope authorization and lifetime. */
 export class KnowledgeProjectionReader {
 	private readonly store: KnowledgeReader;
@@ -121,13 +142,39 @@ export class KnowledgeProjectionReader {
 	private rendered: { snapshot: KnowledgeRecordSnapshot; key: string; value: KnowledgeProjection } | undefined;
 	private selected: { key: string; at: string; snapshot: KnowledgeRecordSnapshot; omitted: number } | undefined;
 
+	private warm: { key: string; at: string; snapshot: KnowledgeRecordSnapshot; value: KnowledgeProjection } | undefined;
+
 	constructor(store: KnowledgeReader) {
 		this.store = store;
 	}
 
-	preview(scope: KnowledgeScope, budget: MemoryPromptBudget, behaviorOnly = false): KnowledgeProjection {
+	clearWarm(): void {
+		this.warm = undefined;
+	}
+
+	preview(scope: KnowledgeScope, budget: MemoryPromptBudget, behaviorOnly = false, warm = false): KnowledgeProjection {
 		const cached = this.currentSnapshot(scope);
-		return this.render(cached.snapshot, cached.at, budget, { behaviorOnly });
+		const key = JSON.stringify([scope, budget, behaviorOnly]);
+		const frozen = this.warm;
+		const matches = (live: { at: string; snapshot: KnowledgeRecordSnapshot }) =>
+			frozen!.snapshot === live.snapshot ||
+			(live.at >= frozen!.at && isWarmCompatibleSnapshot(frozen!.snapshot, live.snapshot, behaviorOnly));
+		if (warm && frozen && frozen.key === key && matches(cached)) {
+			if (frozen.snapshot === cached.snapshot) return frozen.value;
+			return {
+				...frozen.value,
+				isCurrent: () => {
+					try {
+						return matches(this.currentSnapshot(scope));
+					} catch {
+						return false;
+					}
+				},
+			};
+		}
+		const value = this.render(cached.snapshot, cached.at, budget, { behaviorOnly });
+		if (!behaviorOnly) this.warm = { key, at: cached.at, snapshot: cached.snapshot, value };
+		return value;
 	}
 
 	private currentSnapshot(scope: KnowledgeScope): { at: string; snapshot: KnowledgeRecordSnapshot } {
@@ -157,12 +204,7 @@ export class KnowledgeProjectionReader {
 		return this.render(selected.snapshot, selected.at, budget, { unavailable: selected.omitted });
 	}
 
-	/**
-	 * What a native worker sees: the records selected for its task, then the owner's current taste in scope. Taste
-	 * is read fresh with every call and never becomes a reference; with selected records it may take half of the
-	 * allowance, without them all of it. Without taste the view is the selected records alone, and without either
-	 * there is no view.
-	 */
+	/** Selected records plus fresh owner taste (capped at half budget when records are selected; never a reference). */
 	previewSelectedWithTaste(
 		scope: KnowledgeScope,
 		input: readonly KnowledgeGrantReference[],
@@ -278,7 +320,6 @@ export class KnowledgeProjectionReader {
 			`${header}\n${wrapMemoryBlock(body, "memory:knowledge")}\n${omission(count, tasteCount)}`;
 		const framing = frame("", records.length, tasteRecords.length);
 		const available = reserveMemoryPromptBudget(budget, memoryTextReserve(framing));
-		// Taste yields to the selected records: it may take half of the allowance, all of it when nothing is selected.
 		const tasteBudget =
 			selected.length > 0 ? shareOfMemoryPromptBudget(available, TASTE_SHARE_WITH_SELECTION) : available;
 		// The composer admits tiers in order; the lowest one makes every selected record come before any taste.

@@ -19,7 +19,7 @@ import { appendOwnerFollowUp, ownerFollowUpPath } from "../src/core/system-one/o
 import type { OwnerInputDelivery, OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 
-vi.mock("../src/core/exec.ts", () => ({
+vi.mock("../src/core/util/exec.ts", () => ({
 	execCommand: async () => ({ code: 1 }),
 	withoutInheritedGitLocation: () => ({}),
 }));

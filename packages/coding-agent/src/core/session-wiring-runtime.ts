@@ -242,7 +242,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getArtifactStore: () => this._getToolArtifactStore(),
 			...createWorkerSkillAccess(this._skillVault),
 			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
-			runIsolatedCompletion: (opts) => this._reflection.runIsolatedCompletion(opts),
+			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
 			continueGoalLoop: (options) => this._goals.continueLoop(options),
 			isForegroundBusy: () => this._foregroundRecovery.isForegroundOccupied,
 			waitForForegroundIdle: () => this._foregroundRecovery.waitForForegroundOccupancy(),
@@ -351,7 +351,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 					accountModels: this._accountModels,
 					historyModels,
 					getUsage: () => this._semanticUsage,
-					complete: (options) => this._reflection.runIsolatedCompletion(options),
+					complete: (options) => this.runIsolatedCompletion(options),
 					prefixHead: () => this._continuousChatPrefixHead(),
 					observeNotice: (kind, read) => this._harnessNotices.observe(kind, read),
 				}),
@@ -415,7 +415,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			isDisposed,
 			getMemoryManager: () => this._memory.getMemoryManager(),
 			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
-			runIsolatedCompletion: (opts) => this._reflection.runIsolatedCompletion(opts),
+			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
 		});
 		this._backgroundToolTasks = createSessionBackgroundToolTasks({
 			timers: config.timers.port("background-tool-task"),
@@ -806,7 +806,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			buildSystemPromptForToolNames: (tools) => this._systemPromptBuilder.buildSystemPromptForToolNames(tools),
 			noteRoutedToolOmissions: (withheld) => this._runtimeBuilder.noteRoutedCapabilityOmissions(withheld),
 			refreshCurrentModelFromRegistry: () => this._refreshCurrentModelFromRegistry(),
-			runIsolatedCompletion: (opts) => this._reflection.runIsolatedCompletion(opts),
+			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
 			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
 			emit,
 			emitAutonomyTelemetry: (event) => this._autonomyTelemetry.emitTelemetry(event),
@@ -1067,7 +1067,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				this._backgroundLanes.runModelFitness(args),
 			resolveCurationModelIfFit: () => this._pipeline.resolveCurationModelIfFit(),
 			runIsolatedCompletion: (opts: Parameters<typeof this._reflection.runIsolatedCompletion>[0]) =>
-				this._reflection.runIsolatedCompletion(opts),
+				this.runIsolatedCompletion(opts),
 			addSpawnedUsage: (
 				usage: Parameters<typeof this._analytics.addSpawnedUsage>[0],
 				opts?: Parameters<typeof this._analytics.addSpawnedUsage>[1],

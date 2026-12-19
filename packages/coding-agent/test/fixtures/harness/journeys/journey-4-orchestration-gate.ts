@@ -203,9 +203,10 @@ export async function runJourney4OrchestrationGatePhase(world: HarnessWorld): Pr
 				reply: { content: [{ type: "text", text: "I will delegate the build." }] },
 			},
 		);
+		const { states_files_changed: _j4NoFc, ...j4ClaimsNoFc } = NO_DELIVERY_CLAIMS;
 		world.systemOne.enterPhase("j4-shell-refused", {
 			...INTAKE_JUDGMENTS,
-			...NO_DELIVERY_CLAIMS,
+			...j4ClaimsNoFc,
 			performs_task_work: { kind: "noul", probability: 0.97 },
 			command_evidence_sufficient: { kind: "noul", probability: 0.97 },
 		});

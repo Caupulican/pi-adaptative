@@ -1,8 +1,10 @@
 import type { ResponseOutputMessage, ResponseStreamEvent } from "openai/resources/responses/responses.js";
 import { Type } from "typebox";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix, responsesInputPrefix } from "../src/history-work.ts";
 import { getModel } from "../src/models.ts";
+import { buildOpenAIClientHeaders } from "../src/providers/openai-client.ts";
+import { streamOpenAIResponses } from "../src/providers/openai-responses.ts";
 import {
 	buildResponsesInput,
 	convertResponsesMessages,
@@ -291,4 +293,52 @@ it("clamps xai/grok-4.7 reasoning 'off' to 'low' instead of falling back to 'hig
 		grok!.defaultThinkingLevel,
 	);
 	expect(clampedReasoning).toBe("low");
+});
+
+it("aligns xai x-grok-conv-id and prompt_cache_key to the clamped promptCacheKey and respects overrides", async () => {
+	const xaiModel: Model<"openai-responses"> = {
+		...model,
+		provider: "xai",
+		id: "grok-4.7",
+		baseUrl: "https://api.x.ai/v1",
+	};
+	const overridden = buildOpenAIClientHeaders(xaiModel, "k", {
+		session: { id: "derived-key", format: "openai", includeLegacyAffinity: false },
+		callerHeaders: { "x-grok-conv-id": "caller-override" },
+	});
+	expect(overridden["x-grok-conv-id"]).toBe("caller-override");
+
+	let capturedHeaders: Headers | undefined;
+	let capturedBody: Record<string, unknown> | undefined;
+	vi.stubGlobal(
+		"fetch",
+		vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+			capturedHeaders = new Headers(init?.headers);
+			capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			const sse = `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [] } })}\n\n`;
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		}),
+	);
+	try {
+		const rawKey = `grok-cache-${"x".repeat(80)}`;
+		const result = await streamOpenAIResponses(
+			xaiModel,
+			{ messages: [user("hello")] },
+			{ apiKey: "k", sessionId: "session-1", promptCacheKey: rawKey, maxRetries: 0 },
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(typeof capturedBody?.prompt_cache_key).toBe("string");
+		expect(capturedHeaders?.get("x-grok-conv-id")).toBe(capturedBody?.prompt_cache_key);
+		expect(capturedHeaders?.get("session_id")).toBe(capturedBody?.prompt_cache_key);
+
+		await streamOpenAIResponses(
+			xaiModel,
+			{ messages: [user("hello")] },
+			{ apiKey: "k", sessionId: "session-1", promptCacheKey: rawKey, cacheRetention: "none", maxRetries: 0 },
+		).result();
+		expect(capturedBody?.prompt_cache_key).toBeUndefined();
+		expect(capturedHeaders?.get("x-grok-conv-id")).toBeNull();
+	} finally {
+		vi.unstubAllGlobals();
+	}
 });

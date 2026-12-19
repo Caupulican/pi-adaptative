@@ -9,7 +9,7 @@ vi.mock("../src/core/delegation/worker-control-mailbox-admission.ts", () => ({
 	goalWorkerContinuationAllowed: vi.fn(),
 	canUseUnscopedWorkerTranscript: vi.fn(),
 }));
-vi.mock("../src/core/runtime-generation-admission.ts", () => ({
+vi.mock("../src/core/util/runtime-generation-admission.ts", () => ({
 	runtimeGenerationAdmission: () => ({ tryAdmitWork: () => ({ assertCurrent() {}, release() {} }) }),
 }));
 

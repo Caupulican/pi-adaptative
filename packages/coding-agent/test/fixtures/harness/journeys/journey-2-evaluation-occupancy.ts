@@ -150,8 +150,9 @@ export async function verifyEvaluationOccupancy(world: HarnessWorld): Promise<vo
 				gate: supervisionMayAnswer.promise,
 				expect: (request) => {
 					expect(request.state, `${label}: supervision sees five calls past the minimum age`).toMatchObject({
-						toolCalls: 5,
-						elapsedMs: 3_100,
+						idleBand: "fresh",
+						isRepeating: false,
+						isStalled: false,
 					});
 				},
 				onAdmit: () => supervisionReached.release(),

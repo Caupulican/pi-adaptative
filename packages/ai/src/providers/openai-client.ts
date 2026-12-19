@@ -45,6 +45,7 @@ export function buildOpenAIClientHeaders<TApi extends Api>(
 			headers["x-client-request-id"] = session.id;
 			if (session.includeLegacyAffinity) headers["x-session-affinity"] = session.id;
 		}
+		if (model.provider === "xai") headers["x-grok-conv-id"] = session.id;
 	}
 
 	if (options.callerHeaders) Object.assign(headers, options.callerHeaders);

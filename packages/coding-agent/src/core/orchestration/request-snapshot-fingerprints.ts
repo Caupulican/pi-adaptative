@@ -576,7 +576,11 @@ export function messageEntryIds(sessionManager: SessionManager): string[] {
 	let entry = sessionManager.getLeafEntry();
 	let steps = 0;
 	while (entry && ids.length < MAX_MESSAGE_ENTRY_IDS && steps < MAX_LIFECYCLE_ANCESTRY_STEPS) {
-		if (entry.type === "message") ids.push(entry.id);
+		if (entry.type === "compaction" || entry.type === "custom_message") break;
+		if (entry.type === "message") {
+			ids.push(entry.id);
+			if (entry.message.role === "user" && entry.origin !== "local") break;
+		}
 		entry = entry.parentId === null ? undefined : sessionManager.getEntry(entry.parentId);
 		steps += 1;
 	}
@@ -622,6 +626,7 @@ export function requestSnapshotReason(
 export function buildRequestSnapshotInput(
 	context: ProviderRequestSnapshotContext,
 	sessionManager: SessionManager,
+	options?: { includeMessageEntryIds?: boolean },
 ): SessionRequestSnapshotInput {
 	const model = context.model as Model<Api>;
 	const ref = modelRef(model);
@@ -672,7 +677,7 @@ export function buildRequestSnapshotInput(
 		systemFingerprint,
 		toolsFingerprint: tools,
 		historyFingerprint: prefix.history,
-		messageEntryIds: messageEntryIds(sessionManager),
+		messageEntryIds: options?.includeMessageEntryIds === false ? [] : messageEntryIds(sessionManager),
 		...(typeof context.reasoning === "string" ? { reasoning: context.reasoning } : {}),
 		...prefix.divergence,
 		messageCount: context.context.messages.length,

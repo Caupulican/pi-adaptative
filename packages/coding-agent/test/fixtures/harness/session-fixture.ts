@@ -6,11 +6,6 @@ import { PassThrough, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import type { AgentSession } from "../../../src/core/agent-session.ts";
-import { stateFile } from "../../../src/core/storage/agent-paths.ts";
-import { createToolCatalog } from "../../../src/core/tools/surface-builder.ts";
-
-registerDefaultToolCatalog(createToolCatalog());
-
 import {
 	countUniquePaidRows,
 	createAgentSessionRuntime,
@@ -37,7 +32,7 @@ import { SEMANTIC_USAGE_CUSTOM_TYPE, semanticUsageReportOf } from "../../../src/
 import { type BotDaemonRun, startBotDaemon } from "../../../src/core/delegation/bot-daemon.ts";
 import { OWN_DAEMON_BUILD } from "../../../src/core/delegation/bot-team-routine-helpers.ts";
 import type { WorkerWriteReservationLease } from "../../../src/core/delegation/worker-write-reservation.ts";
-import { registerDefaultToolCatalog } from "../../../src/core/execution/lane-tool-surface.ts";
+import { registerAgentSessionFactory } from "../../../src/core/execution/runtime-ports.ts";
 import type { ExtensionFactory } from "../../../src/core/extensions/types.ts";
 import type { MachineFacts } from "../../../src/core/fleet/capacity/machine-room.ts";
 import { isGoalExecutionActive } from "../../../src/core/goals/goal-state.ts";
@@ -54,10 +49,12 @@ import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
+	openAgentSession,
 } from "../../../src/core/sdk.ts";
 import { SettingsManager } from "../../../src/core/settings/settings-manager.ts";
 import { getDirectoryResourceProfileInfo } from "../../../src/core/settings/settings-rules.ts";
 import type { Settings } from "../../../src/core/settings/settings-schema.ts";
+import { stateFile } from "../../../src/core/storage/agent-paths.ts";
 import { AuthStorage } from "../../../src/core/storage/auth-storage.ts";
 import { OPTIONAL_TOOL_INTENT_CUSTOM_TYPE } from "../../../src/core/tool-applicability-gate.ts";
 import type { ToolDef } from "../../../src/core/tools/index.ts";
@@ -85,6 +82,7 @@ import {
 } from "../../../src/utils/work-directory.ts";
 import { type FaultMatrixJourney, FaultMatrixMarks } from "./fault-matrix.ts";
 import { answerManagedToolVersionProbe } from "./managed-tool-version-probe.ts";
+import { createHarnessOkfMemoryProvider } from "./okf-test-memory-provider.ts";
 import { unrelatedOrdinaryStopDefaults } from "./ordinary-work-stop-script.ts";
 import { ScriptedHumanInput } from "./scripted-human-input.ts";
 import {
@@ -3269,6 +3267,38 @@ export async function runHarnessWorld(
 	const hostIdentity = HOST_IDENTITY_ENV.map((name) => [name, process.env[name]] as const);
 	for (const name of HOST_IDENTITY_ENV) delete process.env[name];
 	resetRepoIdentityCache();
+	const attachOkf = async <T extends { session: unknown }>(res: T, startBg: boolean): Promise<T> => {
+		const session = res.session as AgentSession;
+		if (session.getMemorySystem?.() === "okf") {
+			const provider = createHarnessOkfMemoryProvider(session);
+			session.registerMemoryProvider(provider);
+			await session.initializeMemory();
+			if (startBg) session.startBackgroundInputs();
+		}
+		return res;
+	};
+	registerAgentSessionFactory({
+		createAgentSession: async (opts) => {
+			const rawOpts = opts as Parameters<typeof createAgentSession>[0];
+			const hostBg = rawOpts?.backgroundInputStartup === "host";
+			const res = await createAgentSession(hostBg ? rawOpts : { ...rawOpts, backgroundInputStartup: "host" });
+			const session = res.session as AgentSession;
+			const isOkf = session.getMemorySystem?.() === "okf";
+			if (isOkf) return attachOkf(res, !hostBg);
+			if (!hostBg) session.startBackgroundInputs();
+			return res;
+		},
+		openAgentSession: async (opts, mode) => {
+			const rawOpts = opts as Parameters<typeof openAgentSession>[0];
+			const hostBg = rawOpts?.backgroundInputStartup === "host";
+			const res = await openAgentSession(hostBg ? rawOpts : { ...rawOpts, backgroundInputStartup: "host" }, mode);
+			const session = res.session as AgentSession;
+			const isOkf = session.getMemorySystem?.() === "okf";
+			if (isOkf) return attachOkf(res, !hostBg);
+			if (!hostBg) session.startBackgroundInputs();
+			return res;
+		},
+	});
 	try {
 		// What a session draws (the operator bar's styled segments) reads the theme the interactive mode loads before it draws:
 		// every world loads the same one first, so no leg depends on whether an earlier one loaded it.
@@ -3282,6 +3312,7 @@ export async function runHarnessWorld(
 		}
 		await world.close(bodyFailure);
 	} finally {
+		registerAgentSessionFactory({ createAgentSession, openAgentSession });
 		resetRepoIdentityCache();
 		for (const [name, value] of hostIdentity) if (value !== undefined) process.env[name] = value;
 	}
@@ -3723,8 +3754,10 @@ export class HarnessWorld {
 			// The owner's model favorites: the router pool that delegation admits workers from is built from them.
 			this.baseSettings = {
 				modelFavorites: SCRIPTED_TRACKS.map((modelId) => ({ provider: HARNESS_PROVIDER, modelId })),
-				// Default harness world to ICM (B1/B3 legacy memory retired).
-				memorySystem: "icm",
+				// These journeys exercise legacy memory and reflection; production defaults to ICM.
+				memorySystem: "okf",
+				// Headless virtual journeys have no terminal/window manager for auto-opened cowork panes.
+				cowork: { autoMode: "off" },
 				// The journeys drive the root's own tool calls; the delegation gate (root orchestrates, workers execute) is off here.
 				orchestrator: { delegationGate: false },
 				...options.settings,
@@ -3916,13 +3949,25 @@ export class HarnessWorld {
 		}
 		// A supplied loader is not reloaded by createAgentSession, and only reload() runs the extension factories: load them here,
 		// as the SDK does for the loader it builds itself. The session still has to be bound (bindExtensions) to emit session_start.
+		const isOkf = settingsManager.getMemorySystem() === "okf";
+		let sessionRef: AgentSession | undefined;
+		const okfFactory: ExtensionFactory | undefined =
+			isOkf && options.resourceLoader === undefined
+				? (pi) => {
+						pi.on("session_start", () => {
+							if (sessionRef && settingsManager.getMemorySystem() === "okf") {
+								pi.registerMemoryProvider(createHarnessOkfMemoryProvider(sessionRef));
+							}
+						});
+					}
+				: undefined;
 		let extensionLoader: DefaultResourceLoader | undefined;
 		if (options.extensionFactories !== undefined || options.extensionReadFailure !== undefined) {
 			extensionLoader = new DefaultResourceLoader({
 				cwd,
 				agentDir,
 				settingsManager,
-				extensionFactories: [...(options.extensionFactories ?? [])],
+				extensionFactories: [...(options.extensionFactories ?? []), ...(okfFactory ? [okfFactory] : [])],
 			});
 			await extensionLoader.reload();
 		}
@@ -3943,6 +3988,7 @@ export class HarnessWorld {
 			cwd,
 			hostedChannels: options.hostedChannels,
 			agentDir,
+			...(isOkf ? { backgroundInputStartup: "host" as const } : {}),
 			// Closing warnings (a session's terminal disclosures) reach the world's warnings, not the process's stderr, unless the creation
 			// supplies its own sink (`null`: none).
 			onClosingWarnings:
@@ -4034,6 +4080,27 @@ export class HarnessWorld {
 		this.sessions.push(session);
 		if ((session.systemOneController !== undefined) !== systemOneEnabled) {
 			throw new Error(`System One ${systemOneEnabled ? "on" : "off"} session binding mismatch`);
+		}
+		if (isOkf) {
+			sessionRef = session;
+			const okfProvider = createHarnessOkfMemoryProvider(session);
+			session.registerMemoryProvider(okfProvider);
+			await session.initializeMemory();
+			const memoryController = (
+				session as unknown as {
+					_memory?: { clearPendingProviders: () => void; registerMemoryProvider: (provider: unknown) => void };
+				}
+			)._memory;
+			if (memoryController) {
+				const originalClearPendingProviders = memoryController.clearPendingProviders.bind(memoryController);
+				memoryController.clearPendingProviders = () => {
+					originalClearPendingProviders();
+					if (settingsManager.getMemorySystem() === "okf") {
+						memoryController.registerMemoryProvider(okfProvider);
+					}
+				};
+			}
+			session.startBackgroundInputs();
 		}
 		return { session, sessionManager, settingsManager, getExtensionRunner, extensionsResult };
 	}
@@ -4517,176 +4584,188 @@ export interface CompactionBehindHeldRunWitness {
  * resumes the compaction into the closed owner, which rejects it. The control releases nothing and commits once.
  */
 export async function runCompactionBehindHeldRun(world: HarnessWorld): Promise<CompactionBehindHeldRunWitness> {
-	const { trace } = world;
-	const replyText = "The late reply";
-	const hold = createBarrier();
-	const reached = createBarrier();
-	const held = await world.createRootSession("root", {
-		sessionManager: seedCompactionRetentionHistory(world, "held"),
-		settings: { autoLearn: { enabled: false } },
-		extensionFactories: [holdAssistantMessageEnd(hold, reached, replyText)],
-	});
-	const heldSession = held.session;
-	let quitSettled = false;
-	let subscriptionsAfterQuit = 0;
-	const subscribeHeld = heldSession.agent.subscribe.bind(heldSession.agent);
-	heldSession.agent.subscribe = (...args: Parameters<typeof heldSession.agent.subscribe>) => {
-		if (quitSettled) subscriptionsAfterQuit++;
-		return subscribeHeld(...args);
-	};
-	await heldSession.bindExtensions({ uiContext: world.humanInput.ui });
-	const heldFile = held.sessionManager.getSessionFile();
-	if (heldFile === undefined) throw new Error("the held compaction owner has no file");
-	const retentionEligiblePairs =
-		collectToolCallResultPairs(held.sessionManager.getBranch()).length - resolvePreserveRecentPairs();
-	if (retentionEligiblePairs !== 1)
-		throw new Error("held compaction history did not reach one unpinned retention candidate");
-	// Compaction needs history, so the owner first completes one plain turn; only the second reply is held.
-	world.provider.enqueue(
-		"root",
-		{ name: "pre-start-seed", reply: { content: [{ type: "text", text: "Seeded before the held run." }] } },
-		{ name: "pre-start-held", reply: { content: [{ type: "text", text: replyText }] } },
-	);
-	await withDeadline(
-		trace,
-		"pre-start: the seed turn completes",
-		heldSession.prompt("Seed the pre-start compaction."),
-	);
-	// The second submission settles the owner words the seed turn left (a turn that used no tool): the carries_0 screen and the full owner-policy classification that follows it, scripted here.
-	if (world.systemOne.enabled) {
-		world.systemOne.enterPhase("pre-start-backlog", {
-			carries_0: { kind: "noul", probability: 0.02 },
-			changes_model_pools: { kind: "noul", probability: 0.02 },
-			capabilities_authorized: { kind: "noul", probability: 0.02 },
-			local_commits_only: { kind: "noul", probability: 0.02 },
-			lifts_delivery_block: { kind: "noul", probability: 0.02 },
-			full_handoff: { kind: "noul", probability: 0.02 },
-			optional_tool_0: { kind: "choice", choice: "unchanged", confidence: 0.97 },
-		});
-	}
-	const heldRun = heldSession
-		.prompt("Start a reply that its extension holds at message end.")
-		.catch((error: unknown) => error);
-	await withDeadline(trace, "pre-start: the extension holds the reply", reached.promise);
-	const compaction = heldSession.compact("Compact the held history.").catch((error: unknown) => error);
-	const inFlightAtStart = heldSession.isCompacting;
-	const mark = world.warnings.length;
-	let fileAtQuit = "";
-	let requestsAtQuit = 0;
-	let quitWarnings: string[] = [];
-	let planningMarkAtQuit = 0;
-	let heldOutcome: unknown = "unsettled";
-	let heldRunOutcome: unknown = "unsettled";
+	const prevRetentionEvalV2 = process.env.PI_ENABLE_RETENTION_EVAL_V2;
+	process.env.PI_ENABLE_RETENTION_EVAL_V2 = "1";
 	try {
+		const { trace } = world;
+		const replyText = "The late reply";
+		const hold = createBarrier();
+		const reached = createBarrier();
+		const held = await world.createRootSession("root", {
+			sessionManager: seedCompactionRetentionHistory(world, "held"),
+			settings: { autoLearn: { enabled: false } },
+			extensionFactories: [holdAssistantMessageEnd(hold, reached, replyText)],
+		});
+		const heldSession = held.session;
+		let quitSettled = false;
+		let subscriptionsAfterQuit = 0;
+		const subscribeHeld = heldSession.agent.subscribe.bind(heldSession.agent);
+		heldSession.agent.subscribe = (...args: Parameters<typeof heldSession.agent.subscribe>) => {
+			if (quitSettled) subscriptionsAfterQuit++;
+			return subscribeHeld(...args);
+		};
+		await heldSession.bindExtensions({ uiContext: world.humanInput.ui });
+		const heldFile = held.sessionManager.getSessionFile();
+		if (heldFile === undefined) throw new Error("the held compaction owner has no file");
+		const retentionEligiblePairs =
+			collectToolCallResultPairs(held.sessionManager.getBranch()).length - resolvePreserveRecentPairs();
+		if (retentionEligiblePairs !== 1)
+			throw new Error("held compaction history did not reach one unpinned retention candidate");
+		// Compaction needs history, so the owner first completes one plain turn; only the second reply is held.
+		world.provider.enqueue(
+			"root",
+			{ name: "pre-start-seed", reply: { content: [{ type: "text", text: "Seeded before the held run." }] } },
+			{ name: "pre-start-held", reply: { content: [{ type: "text", text: replyText }] } },
+		);
 		await withDeadline(
 			trace,
-			"pre-start: the owner disposes while the reply is held",
-			disposeThroughClosingGrace(world, heldSession),
+			"pre-start: the seed turn completes",
+			heldSession.prompt("Seed the pre-start compaction."),
 		);
-		fileAtQuit = world.io.peekFile(heldFile) ?? "";
-		quitSettled = true;
-		planningMarkAtQuit = world.systemOne.decoded.length;
-		requestsAtQuit = world.provider.requests.length;
-		quitWarnings = world.warnings.slice(mark).filter((message) => message !== CLOSING_VERIFICATION_NOTICE);
-	} finally {
-		hold.release();
-		heldOutcome = await withDeadline(trace, "pre-start: the held compaction resumes", compaction);
-		heldRunOutcome = await withDeadline(trace, "pre-start: the held run ends", heldRun);
-	}
-	const fileAfterRelease = world.io.peekFile(heldFile) ?? "";
-	const requestsAfterRelease = world.provider.requests.length;
-	const warningsAfterRelease = world.warnings.slice(mark).filter((message) => message !== CLOSING_VERIFICATION_NOTICE);
-	const planningRequestsAfterQuit = world.systemOne.decoded
-		.slice(planningMarkAtQuit)
-		.filter((request) =>
-			Object.keys(request.questions).some((id) => id.startsWith("keep_call::") || id.startsWith("keep_result::")),
-		).length;
-	if (planningRequestsAfterQuit !== 0) throw new Error("closed compaction started paid evidence retention planning");
-
-	// Normal order: the run completes, then the compaction commits through the same handler and the owner disposes with nothing in flight.
-	const released = createBarrier();
-	released.release();
-	const control = await world.createRootSession("root", {
-		sessionManager: seedCompactionRetentionHistory(world, "control"),
-		settings: { autoLearn: { enabled: false } },
-		extensionFactories: [holdCompactionSummary(released, createBarrier())],
-	});
-	const controlSession = control.session;
-	await controlSession.bindExtensions({ uiContext: world.humanInput.ui });
-	const controlFile = control.sessionManager.getSessionFile();
-	if (controlFile === undefined) throw new Error("the normal-order control owner has no file");
-	world.provider.enqueue("root", {
-		name: "pre-start-control-seed",
-		reply: { content: [{ type: "text", text: "Seeded before the control compaction." }] },
-	});
-	await withDeadline(
-		trace,
-		"pre-start control: the run completes first",
-		controlSession.prompt("Seed the control compaction."),
-	);
-	const controlMark = world.warnings.length;
-	const controlPlanningMark = world.systemOne.decoded.length;
-	let reconnectSubscriptions = 0;
-	const subscribeControl = controlSession.agent.subscribe.bind(controlSession.agent);
-	controlSession.agent.subscribe = (...args: Parameters<typeof controlSession.agent.subscribe>) => {
-		reconnectSubscriptions++;
-		return subscribeControl(...args);
-	};
-	const committed = await world.systemOne.withQuestionFamilies(
-		{ "keep_call::": { kind: "noul", probability: 0.97 }, "keep_result::": { kind: "noul", probability: 0.97 } },
-		() =>
-			withDeadline(
+		// The second submission settles the owner words the seed turn left (a turn that used no tool): the carries_0 screen and the full owner-policy classification that follows it, scripted here.
+		if (world.systemOne.enabled) {
+			world.systemOne.enterPhase("pre-start-backlog", {
+				carries_0: { kind: "noul", probability: 0.02 },
+				changes_model_pools: { kind: "noul", probability: 0.02 },
+				capabilities_authorized: { kind: "noul", probability: 0.02 },
+				local_commits_only: { kind: "noul", probability: 0.02 },
+				lifts_delivery_block: { kind: "noul", probability: 0.02 },
+				full_handoff: { kind: "noul", probability: 0.02 },
+				optional_tool_0: { kind: "choice", choice: "unchanged", confidence: 0.97 },
+			});
+		}
+		const heldRun = heldSession
+			.prompt("Start a reply that its extension holds at message end.")
+			.catch((error: unknown) => error);
+		await withDeadline(trace, "pre-start: the extension holds the reply", reached.promise);
+		const compaction = heldSession.compact("Compact the held history.").catch((error: unknown) => error);
+		const inFlightAtStart = heldSession.isCompacting;
+		const mark = world.warnings.length;
+		let fileAtQuit = "";
+		let requestsAtQuit = 0;
+		let quitWarnings: string[] = [];
+		let planningMarkAtQuit = 0;
+		let heldOutcome: unknown = "unsettled";
+		let heldRunOutcome: unknown = "unsettled";
+		try {
+			await withDeadline(
 				trace,
-				"pre-start control: the compaction commits",
-				controlSession.compact("Compact the control history."),
-			),
-	);
-	const retentionPlanningReached = world.systemOne.decoded
-		.slice(controlPlanningMark)
-		.some(
-			(request) =>
-				"keep_call::pre-start-control-0" in request.questions &&
-				"keep_result::pre-start-control-0" in request.questions,
+				"pre-start: the owner disposes while the reply is held",
+				disposeThroughClosingGrace(world, heldSession),
+			);
+			fileAtQuit = world.io.peekFile(heldFile) ?? "";
+			quitSettled = true;
+			planningMarkAtQuit = world.systemOne.decoded.length;
+			requestsAtQuit = world.provider.requests.length;
+			quitWarnings = world.warnings.slice(mark).filter((message) => message !== CLOSING_VERIFICATION_NOTICE);
+		} finally {
+			hold.release();
+			heldOutcome = await withDeadline(trace, "pre-start: the held compaction resumes", compaction);
+			heldRunOutcome = await withDeadline(trace, "pre-start: the held run ends", heldRun);
+		}
+		const fileAfterRelease = world.io.peekFile(heldFile) ?? "";
+		const requestsAfterRelease = world.provider.requests.length;
+		const warningsAfterRelease = world.warnings
+			.slice(mark)
+			.filter((message) => message !== CLOSING_VERIFICATION_NOTICE);
+		const planningRequestsAfterQuit = world.systemOne.decoded
+			.slice(planningMarkAtQuit)
+			.filter((request) =>
+				Object.keys(request.questions).some((id) => id.startsWith("keep_call::") || id.startsWith("keep_result::")),
+			).length;
+		if (planningRequestsAfterQuit !== 0)
+			throw new Error("closed compaction started paid evidence retention planning");
+
+		// Normal order: the run completes, then the compaction commits through the same handler and the owner disposes with nothing in flight.
+		const released = createBarrier();
+		released.release();
+		const control = await world.createRootSession("root", {
+			sessionManager: seedCompactionRetentionHistory(world, "control"),
+			settings: { autoLearn: { enabled: false } },
+			extensionFactories: [holdCompactionSummary(released, createBarrier())],
+		});
+		const controlSession = control.session;
+		await controlSession.bindExtensions({ uiContext: world.humanInput.ui });
+		const controlFile = control.sessionManager.getSessionFile();
+		if (controlFile === undefined) throw new Error("the normal-order control owner has no file");
+		world.provider.enqueue("root", {
+			name: "pre-start-control-seed",
+			reply: { content: [{ type: "text", text: "Seeded before the control compaction." }] },
+		});
+		await withDeadline(
+			trace,
+			"pre-start control: the run completes first",
+			controlSession.prompt("Seed the control compaction."),
 		);
-	if (world.systemOne.enabled && !retentionPlanningReached)
-		throw new Error("live compaction control never reached eligible retention planning");
-	if (subscriptionsAfterQuit !== 0 || reconnectSubscriptions !== 1) {
-		throw new Error(
-			`compaction consumer subscription boundary disagrees: after quit ${subscriptionsAfterQuit}, live control ${reconnectSubscriptions}`,
+		const controlMark = world.warnings.length;
+		const controlPlanningMark = world.systemOne.decoded.length;
+		let reconnectSubscriptions = 0;
+		const subscribeControl = controlSession.agent.subscribe.bind(controlSession.agent);
+		controlSession.agent.subscribe = (...args: Parameters<typeof controlSession.agent.subscribe>) => {
+			reconnectSubscriptions++;
+			return subscribeControl(...args);
+		};
+		const committed = await world.systemOne.withQuestionFamilies(
+			{ "keep_call::": { kind: "noul", probability: 0.97 }, "keep_result::": { kind: "noul", probability: 0.97 } },
+			() =>
+				withDeadline(
+					trace,
+					"pre-start control: the compaction commits",
+					controlSession.compact("Compact the control history."),
+				),
 		);
+		const retentionPlanningReached = world.systemOne.decoded
+			.slice(controlPlanningMark)
+			.some(
+				(request) =>
+					"keep_call::pre-start-control-0" in request.questions &&
+					"keep_result::pre-start-control-0" in request.questions,
+			);
+		if (world.systemOne.enabled && !retentionPlanningReached)
+			throw new Error("live compaction control never reached eligible retention planning");
+		if (subscriptionsAfterQuit !== 0 || reconnectSubscriptions !== 1) {
+			throw new Error(
+				`compaction consumer subscription boundary disagrees: after quit ${subscriptionsAfterQuit}, live control ${reconnectSubscriptions}`,
+			);
+		}
+		heldSession.agent.subscribe = subscribeHeld;
+		controlSession.agent.subscribe = subscribeControl;
+		const disposal = await world.disposeSessionInBody(controlSession);
+		const controlText = world.io.peekFile(controlFile) ?? "";
+		const witness = {
+			subscriptionsAfterQuit,
+			retentionEligiblePairs,
+			planningRequestsAfterQuit,
+			inFlightAtStart,
+			quitWarnings,
+			warningsAfterRelease,
+			heldOutcome,
+			heldRunOutcome,
+			fileAtQuit,
+			fileAfterRelease,
+			lifecycleAfterRelease: compactionLifecycle(fileAfterRelease),
+			requestsAtQuit,
+			requestsAfterRelease,
+			control: {
+				reconnectSubscriptions,
+				retentionPlanningReached,
+				disposal,
+				summary: committed.summary,
+				lifecycle: compactionLifecycle(controlText),
+				compactionEntries: sessionFileEntries(controlText).filter((entry) => entry.type === "compaction").length,
+				quitWarnings: world.warnings
+					.slice(controlMark)
+					.filter((message) => message !== CLOSING_VERIFICATION_NOTICE),
+			},
+		};
+		// Every witness read is taken and the held run and compaction have settled: the held owner, already quit, leaves the world's ownership
+		// through the steps the world's close would run on it, so no later witness counts it as a live owner.
+		const heldDisposal = await world.disposeSessionInBody(heldSession);
+		return { ...witness, heldDisposal };
+	} finally {
+		if (prevRetentionEvalV2 === undefined) delete process.env.PI_ENABLE_RETENTION_EVAL_V2;
+		else process.env.PI_ENABLE_RETENTION_EVAL_V2 = prevRetentionEvalV2;
 	}
-	heldSession.agent.subscribe = subscribeHeld;
-	controlSession.agent.subscribe = subscribeControl;
-	const disposal = await world.disposeSessionInBody(controlSession);
-	const controlText = world.io.peekFile(controlFile) ?? "";
-	const witness = {
-		subscriptionsAfterQuit,
-		retentionEligiblePairs,
-		planningRequestsAfterQuit,
-		inFlightAtStart,
-		quitWarnings,
-		warningsAfterRelease,
-		heldOutcome,
-		heldRunOutcome,
-		fileAtQuit,
-		fileAfterRelease,
-		lifecycleAfterRelease: compactionLifecycle(fileAfterRelease),
-		requestsAtQuit,
-		requestsAfterRelease,
-		control: {
-			reconnectSubscriptions,
-			retentionPlanningReached,
-			disposal,
-			summary: committed.summary,
-			lifecycle: compactionLifecycle(controlText),
-			compactionEntries: sessionFileEntries(controlText).filter((entry) => entry.type === "compaction").length,
-			quitWarnings: world.warnings.slice(controlMark).filter((message) => message !== CLOSING_VERIFICATION_NOTICE),
-		},
-	};
-	// Every witness read is taken and the held run and compaction have settled: the held owner, already quit, leaves the world's ownership
-	// through the steps the world's close would run on it, so no later witness counts it as a live owner.
-	const heldDisposal = await world.disposeSessionInBody(heldSession);
-	return { ...witness, heldDisposal };
 }
 
 /** Canonical archived tool history: thirteen successful unpinned pairs exceed the unchanged twelve-pair recency floor. */
@@ -5819,6 +5898,7 @@ async function failedSdkCreation(
 	const outcome = await world
 		.createRootSession("root", {
 			systemOneEnabled: false,
+			settings: { memorySystem: "icm" },
 			closingSink:
 				closing === "none"
 					? null
@@ -5854,6 +5934,7 @@ async function controlSdkCreation(world: HarnessWorld): Promise<SdkConstructionF
 	// The fixture-built loader (no factories) is the failing creations' loader without the extension read failure.
 	const created = await world.createRootSession("root", {
 		systemOneEnabled: false,
+		settings: { memorySystem: "icm" },
 		extensionFactories: [],
 		closingSink: (warnings) => {
 			sinkCalls.push([...warnings]);
@@ -5943,6 +6024,7 @@ async function disposalSdkCreation(
 		.createRootSession("root", {
 			sessionManager,
 			systemOneEnabled: false,
+			settings: { memorySystem: "icm" },
 			closingSink: null,
 			extensionReadFailure: { afterFault: memoryFaultName, message: SDK_EXTENSION_READ_FAILURE, probe },
 		})

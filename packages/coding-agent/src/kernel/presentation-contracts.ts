@@ -102,7 +102,8 @@ export const theme: ThemeContract = new Proxy({} as ThemeContract, {
 	get(_target, prop) {
 		const t = (globalThis as Record<symbol, ThemeContract>)[THEME_KEY];
 		if (!t) throw new Error("Theme not initialized. Call initTheme() first.");
-		return (t as unknown as Record<string | symbol, unknown>)[prop];
+		const value = (t as unknown as Record<string | symbol, unknown>)[prop];
+		return typeof value === "function" ? value.bind(t) : value;
 	},
 });
 

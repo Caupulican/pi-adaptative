@@ -2114,7 +2114,7 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const { text, pasted } = trimOwnerWords(editorWords(this.editor));
 		if (!text) return;
-		if (this.submitRouter.isAlwaysConcurrentCommand(text)) return this.submitRouter.route(text, pasted);
+		if (this.submitRouter?.isAlwaysConcurrentCommand(text)) return this.submitRouter.route(text, pasted);
 		// Live follow-ups bypass editor onSubmit; compaction runs extension commands immediately.
 		if (this.session.isCompacting || this.session.isStreaming) {
 			this.draftGeneration++;

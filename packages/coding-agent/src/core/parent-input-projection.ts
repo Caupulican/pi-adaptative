@@ -17,9 +17,7 @@ import {
 } from "../kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 
-/**
- * A note body appears once. Hide its saved copy while held or projected beside this submission’s owner.
- */
+/** A note body appears once; hide its saved copy while held or projected beside this submission’s owner. */
 function savedInputId(message: AgentMessage): string | false {
 	return message.role === "custom" ? (parentInputMetadataOfMessage(message)?.deliveryId ?? false) : false;
 }
@@ -121,6 +119,15 @@ export function projectParentInputs(
 		const entry = manager.getEntry?.(entryId);
 		return entry?.type === "custom_message" && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE;
 	};
+	const isTailWakeInput = (entryId: string): boolean => {
+		const entry = manager.getEntry?.(entryId);
+		if (entry?.type !== "custom_message") return false;
+		if (entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) return true;
+		if (entry.customType !== "routine-completion") return false;
+		const d = entry.details as Record<string, unknown> | undefined;
+		const o = d && typeof d === "object" ? (d.originalDetails as Record<string, unknown> | undefined) : undefined;
+		return d?.thirdParty !== true && o?.thirdParty !== true;
+	};
 	const createFilter = (hiddenIds: ReadonlySet<string>, skipped: ReadonlySet<string>) =>
 		new VersionedMessageFilter((message) => hiddenParentInput(message, hiddenIds, skipped, isAngleInput));
 	let inputFilter = createFilter(hidden, skippedIds);
@@ -138,8 +145,7 @@ export function projectParentInputs(
 			!window || parentEntryAdmitted(window, manager.getMessageEntryId(sourceOf(message)));
 		const ownerOf = (message: AgentMessage) =>
 			message.role === "user" ? manager.getParentNoteOwnerId(sourceOf(message)) : undefined;
-		// A settled batch keeps its place in the sent prefix only while it has an admitted owner
-		// in this request. Pending and skipped bodies have their own visibility rules.
+		// Settled batches stay in the sent prefix only while their owner is admitted; pending/skipped have their own rules.
 		const retained = manager.getBoundParentNotes(epoch).filter((note) => {
 			if (note.inputs.some(({ deliveryId }) => pending.has(deliveryId) || skipped.has(deliveryId))) return false;
 			const matches = (message: AgentMessage) => ownerOf(message) === note.ownerInputId && admitted(message);
@@ -190,7 +196,7 @@ export function projectParentInputs(
 		const selection = manager.captureParentNotes(messages, epoch);
 		const activeAngleWake = Boolean(wake?.inputs.some((item) => isAngleInput(item.entryId)));
 		const tailWake =
-			activeAngleWake &&
+			Boolean(wake?.inputs.some((item) => isTailWakeInput(item.entryId))) &&
 			wake?.inputs.length === 1 &&
 			window &&
 			!windowNarrowsHistory &&

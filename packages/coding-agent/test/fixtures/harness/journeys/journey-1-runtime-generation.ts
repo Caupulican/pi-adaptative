@@ -116,12 +116,13 @@ export async function runRuntimeGenerationReloadInteraction(world: HarnessWorld)
 			)
 				candidateDisposition.release();
 		});
+		const { states_files_changed: _h2NoFc, ...h2DeliveryClaims } = NO_DELIVERY_CLAIMS;
 		world.systemOne.enterPhase(label, {
 			...ICM_INTAKE_JUDGMENTS,
 			// The second owner prompt settles the first text-only turn's delivered words.
 			carries_0: { kind: "noul", probability: 0.02 },
 			// The runtime-disposition label reaches claim screening; it claims no git or verification result.
-			...(outcome === "committed" ? NO_DELIVERY_CLAIMS : {}),
+			...(outcome === "committed" ? h2DeliveryClaims : {}),
 		});
 		world.provider.enqueue("root", {
 			name: `${label}-baseline`,

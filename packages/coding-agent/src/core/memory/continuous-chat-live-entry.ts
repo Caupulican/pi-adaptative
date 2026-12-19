@@ -8,8 +8,18 @@ import {
 } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
 
 type ReadLiveEntry = (message: AgentMessage) => SessionEntry | undefined;
+
+export const isLiveTailWakeType = (customType: string, details: unknown): boolean =>
+	customType === PROACTIVE_ANGLE_CUSTOM_TYPE ||
+	(customType === "routine-completion" &&
+		!(
+			isPlainRecord(details) &&
+			(details.thirdParty === true ||
+				(isPlainRecord(details.originalDetails) && details.originalDetails.thirdParty === true))
+		));
 
 /** Only an unchanged branch message can vouch for a delivered custom row. */
 export function readLiveCustomEntry(message: Extract<AgentMessage, { role: "custom" }>, readEntry?: ReadLiveEntry) {
@@ -31,7 +41,7 @@ export function readLiveProactiveWake(
 ): ParentInputWake | undefined {
 	if (
 		opening?.role !== "custom" ||
-		opening.customType !== PROACTIVE_ANGLE_CUSTOM_TYPE ||
+		!isLiveTailWakeType(opening.customType, opening.details) ||
 		manifest?.role !== "custom" ||
 		manifest.customType !== PARENT_INPUT_WAKE_CUSTOM_TYPE
 	)

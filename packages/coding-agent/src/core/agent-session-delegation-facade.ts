@@ -18,8 +18,6 @@ import type {
 	GoalContinuationLoopResult,
 	GoalContinuationOnceOptions,
 	GoalContinuationOnceResult,
-	IsolatedCompletionOptions,
-	IsolatedCompletionResult,
 	SessionStats,
 	WorkerDelegationRunOutcome,
 } from "./agent-session-contracts.ts";
@@ -708,10 +706,6 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 	/** Public entry point for both autosteer and manual continuation. */
 	async continueGoalLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
 		return this._backgroundLanes.continueGoalLoopExclusive(options);
-	}
-	/** Run one explicit isolated completion for bounded host-owned consumers. */
-	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
-		return this._reflection.runIsolatedCompletion(opts);
 	}
 	/** Explicit compatibility/application reflection pass. */
 	async runReflectionPass(input: Parameters<ReflectionController["runReflectionPass"]>[0]) {

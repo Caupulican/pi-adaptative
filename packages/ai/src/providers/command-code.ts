@@ -9,6 +9,7 @@
 
 import { calculateCost } from "../models.ts";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, StreamFunction, StreamOptions } from "../types.ts";
+import { combineAbortSignals } from "../utils/abort-signals.ts";
 import { appendAssistantMessageDiagnostic, singleLinePreview } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { parseStreamingJsonState } from "../utils/json-parse.ts";
@@ -33,6 +34,7 @@ import {
 	completeAssistantStream,
 	createAssistantMessage,
 	createProviderRetryOptions,
+	executeWithAuthRecovery,
 	markProviderTransportPreWire,
 	prepareProviderWireSend,
 	propagateProviderTransportGuard,
@@ -80,10 +82,10 @@ type ServiceEvent = Record<string, unknown> & { type: string };
 
 /** A refused or failed request, in the shape the shared retry policy reads. */
 class CommandCodeError extends Error {
-	readonly status: number | undefined;
-	readonly headers: Headers | undefined;
+	readonly status?: number;
+	readonly headers?: Headers;
 	/** The service's own word on trying again, when it gave one, and how many seconds it said to wait. */
-	readonly error: { availability: { retryable: boolean; retry_after?: number } } | undefined;
+	readonly error?: { availability: { retryable: boolean; retry_after?: number } };
 
 	constructor(
 		message: string,
@@ -99,15 +101,10 @@ class CommandCodeError extends Error {
 		this.name = "CommandCodeError";
 		this.status = detail.status;
 		this.headers = detail.headers;
-		this.error =
-			detail.retryable === undefined
-				? undefined
-				: {
-						availability: {
-							retryable: detail.retryable,
-							...(detail.retryAfterSeconds === undefined ? {} : { retry_after: detail.retryAfterSeconds }),
-						},
-					};
+		const { retryable, retryAfterSeconds: retry_after } = detail;
+		if (retryable !== undefined) {
+			this.error = { availability: { retryable, ...(retry_after === undefined ? {} : { retry_after }) } };
+		}
 	}
 }
 
@@ -174,12 +171,8 @@ async function httpFailure(response: Response): Promise<CommandCodeError> {
 /** The failure an `error` event reports, before or in the middle of an answer. */
 function streamFailure(event: ServiceEvent): CommandCodeError {
 	const reported = asRecord(event.error);
-	const text =
-		typeof event.error === "string" && event.error
-			? event.error
-			: typeof reported?.message === "string" && reported.message
-				? reported.message
-				: "Stream error";
+	const rawText = typeof event.error === "string" && event.error ? event.error : reported?.message;
+	const text = typeof rawText === "string" && rawText ? rawText : "Stream error";
 	const { message, body, status: embeddedStatus } = errorDetail(text);
 	const status = embeddedStatus ?? (typeof reported?.statusCode === "number" ? reported.statusCode : undefined);
 	// A used-up usage window is final whatever else the event says: no flag of the event makes another try succeed.
@@ -205,37 +198,47 @@ async function postGenerate(
 	headers: Headers,
 	body: string,
 	signal: AbortSignal | undefined,
+	timeoutMs?: number,
 ): Promise<Response> {
 	signal?.throwIfAborted();
-	let response: Response;
+	const timeoutController = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
+	const combined = timeoutController ? combineAbortSignals([signal, timeoutController.signal]) : undefined;
+	const timeoutError = () => new CommandCodeError(`Command Code timed out after ${timeoutMs}ms`, { retryable: true });
+	const timer = timeoutController ? setTimeout(() => timeoutController.abort(timeoutError()), timeoutMs) : undefined;
 	try {
-		response = await fetch(`${model.baseUrl.replace(/\/+$/, "")}${COMMAND_CODE_GENERATE_ROUTE}`, {
-			method: "POST",
+		let response: Response;
+		try {
+			const url = `${model.baseUrl.replace(/\/+$/, "")}${COMMAND_CODE_GENERATE_ROUTE}`;
 			// The key goes to the service's own host only.
-			redirect: "error",
-			headers,
-			body,
-			signal,
-		});
-	} catch (error) {
-		signal?.throwIfAborted();
-		throw new CommandCodeError("Command Code could not be reached", { retryable: true, cause: error });
+			response = await fetch(url, {
+				method: "POST",
+				redirect: "error",
+				headers,
+				body,
+				signal: combined?.signal ?? signal,
+			});
+		} catch (error) {
+			signal?.throwIfAborted();
+			if (timeoutController?.signal.aborted) throw timeoutController.signal.reason;
+			throw new CommandCodeError("Command Code could not be reached", { retryable: true, cause: error });
+		}
+		if (!response.ok) throw await httpFailure(response);
+		if (!response.body) {
+			const { status, headers: resHeaders } = response;
+			throw new CommandCodeError("Command Code answered with no stream", {
+				retryable: true,
+				status,
+				headers: resHeaders,
+			});
+		}
+		return response;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		combined?.cleanup();
 	}
-	if (!response.ok) throw await httpFailure(response);
-	if (!response.body) {
-		throw new CommandCodeError("Command Code answered with no stream", {
-			retryable: true,
-			status: response.status,
-			headers: response.headers,
-		});
-	}
-	return response;
 }
 
-/**
- * A line that is not a JSON event object is passed over, as the service's client passes it over. An event object
- * that names no usable kind keeps its place in the turn's report, under one fixed key.
- */
+/** One event line: skipped if non-JSON/non-object; untyped event objects report under one fixed key. */
 function parseEventLine(line: string): ServiceEvent | undefined {
 	const text = line.trim();
 	if (!text) return undefined;
@@ -270,14 +273,12 @@ interface ToolInput {
 	errorMessage?: string;
 }
 
+const SHAPE_NAMES: Partial<Record<string, string>> = { string: "text", number: "a number", boolean: "a boolean" };
 /** A few words naming the shape of a value, never its content. */
 function describeShape(value: unknown): string {
 	if (value === null) return "null";
 	if (Array.isArray(value)) return `a list of ${value.length} ${value.length === 1 ? "item" : "items"}`;
-	if (typeof value === "string") return "text";
-	if (typeof value === "number") return "a number";
-	if (typeof value === "boolean") return "a boolean";
-	return typeof value;
+	return SHAPE_NAMES[typeof value] ?? typeof value;
 }
 
 /** An object, or the object alone in a list: the two shapes that hold arguments. */
@@ -287,21 +288,13 @@ function argumentsOf(value: unknown): Record<string, unknown> | undefined {
 	return undefined;
 }
 
-/**
- * Reads a tool input the way the service's own client does: an object, a list of one object, JSON text of either,
- * or nothing. Any other shape yields no arguments and a message that names it, for the model to correct.
- */
+/** Reads a tool input as an object, a 1-item object list, JSON of either, or nothing. */
 function readToolInput(raw: unknown): ToolInput {
 	if (raw === undefined || raw === null) return { arguments: {} };
 	let value = raw;
 	if (typeof raw === "string") {
 		const parsed = parseStreamingJsonState<object>(raw);
-		if (!parsed.complete) {
-			return {
-				arguments: {},
-				errorMessage: TRUNCATED_TOOL_INPUT_MESSAGE,
-			};
-		}
+		if (!parsed.complete) return { arguments: {}, errorMessage: TRUNCATED_TOOL_INPUT_MESSAGE };
 		value = parsed.value;
 	}
 	const found = argumentsOf(value);
@@ -347,15 +340,13 @@ interface PendingToolInput {
 
 function toolInputEventId(event: ServiceEvent): string | undefined {
 	if (typeof event.id === "string" && event.id) return event.id;
-	if (typeof event.toolCallId === "string" && event.toolCallId) return event.toolCallId;
-	return undefined;
+	return typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : undefined;
 }
 
 function isLengthFinish(finish: ServiceEvent): boolean {
 	for (const candidate of [finish.finishReason, finish.rawFinishReason]) {
 		if (typeof candidate !== "string") continue;
-		const normalized = candidate.trim().toLowerCase();
-		if (normalized === "length" || normalized === "max_tokens" || normalized === "max_output_tokens") return true;
+		if (["length", "max_tokens", "max_output_tokens"].includes(candidate.trim().toLowerCase())) return true;
 	}
 	return false;
 }
@@ -420,14 +411,9 @@ class CommandCodeTurn {
 				case "tool-input-delta": {
 					const id = toolInputEventId(event);
 					const pending = id ? pendingToolInputs.get(id) : undefined;
-					const delta =
-						typeof event.delta === "string"
-							? event.delta
-							: typeof event.inputTextDelta === "string"
-								? event.inputTextDelta
-								: undefined;
-					if (pending && delta && pending.chars < MAX_EVENT_CHARS) {
-						const slice = delta.slice(0, MAX_EVENT_CHARS - pending.chars);
+					const rawDelta = typeof event.delta === "string" ? event.delta : event.inputTextDelta;
+					if (pending && typeof rawDelta === "string" && rawDelta && pending.chars < MAX_EVENT_CHARS) {
+						const slice = rawDelta.slice(0, MAX_EVENT_CHARS - pending.chars);
 						pending.chunks.push(slice);
 						pending.chars += slice.length;
 					}
@@ -479,11 +465,8 @@ class CommandCodeTurn {
 				const input = raw.trim()
 					? readToolInput(raw)
 					: { arguments: {}, errorMessage: TRUNCATED_TOOL_INPUT_MESSAGE };
-				this.emitToolCall(
-					pending.id,
-					pending.toolName,
-					input.errorMessage ? input : { arguments: {}, errorMessage: TRUNCATED_TOOL_INPUT_MESSAGE },
-				);
+				const out = input.errorMessage ? input : { arguments: {}, errorMessage: TRUNCATED_TOOL_INPUT_MESSAGE };
+				this.emitToolCall(pending.id, pending.toolName, out);
 			}
 		}
 		return this.finishLeg(finish, cacheWriteSeen);
@@ -590,33 +573,46 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 			if (payload?.threadId !== threadId)
 				throw new Error("Command Code payload hook changed the conversation thread");
 			const body = JSON.stringify(payload);
-			const headers = commandCodeHeaders(apiKey, sessionId, {
-				...model.headers,
-				...options?.headers,
-			});
-			turn = new CommandCodeTurn(
-				model,
-				output,
-				stream,
-				toolNameMap,
-				new Map((context.tools ?? []).map((tool) => [toolNameMap.toProviderName(tool.name), tool.parameters])),
-			);
+			const retryOptions = createProviderRetryOptions(options);
+			const buildHeaders = (key: string) =>
+				commandCodeHeaders(key, sessionId, { ...model.headers, ...options?.headers });
+			let headers = buildHeaders(apiKey);
+			const schemas = new Map((context.tools ?? []).map((t) => [toolNameMap.toProviderName(t.name), t.parameters]));
+			turn = new CommandCodeTurn(model, output, stream, toolNameMap, schemas);
+			let started = false;
 			for (let post = 0; ; post++) {
-				const response = await retryProviderRequest(() => {
-					prepareProviderWireSend(options);
-					return postGenerate(model, headers, body, options?.signal);
-				}, createProviderRetryOptions(options));
-				if (post === 0) await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
-				const finishReason = await turn.readLeg(response, options?.signal);
-				if (finishReason !== "pause_turn" || post >= MAX_PAUSE_CONTINUATIONS) break;
+				const noStreamRetry = () =>
+					post > 0 || output.content.length > 0 || output.usage.totalTokens > 0 || options?.signal?.aborted;
+				const result = await executeWithAuthRecovery("command-code", options, async (replacementKey) => {
+					if (replacementKey) headers = buildHeaders(replacementKey);
+					let unretryable: { error: unknown } | undefined;
+					const finishReason = await retryProviderRequest(async () => {
+						prepareProviderWireSend(options);
+						const response = await postGenerate(model, headers, body, options?.signal, options?.timeoutMs);
+						if (!started) {
+							started = true;
+							await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
+						}
+						try {
+							return await turn!.readLeg(response, options?.signal);
+						} catch (error) {
+							if (noStreamRetry()) {
+								unretryable = { error };
+								return undefined;
+							}
+							throw error;
+						}
+					}, retryOptions);
+					return { finishReason, unretryable };
+				});
+				if (result.unretryable) throw result.unretryable.error;
+				if (result.finishReason !== "pause_turn" || post >= MAX_PAUSE_CONTINUATIONS) break;
 			}
 			turn.reportUnreadEventKinds();
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
 			turn?.reportUnreadEventKinds();
-			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
-				requestOptions: options,
-			});
+			terminateAssistantStreamWithError(stream, output, options?.signal, error, { requestOptions: options });
 		}
 	})();
 
@@ -634,13 +630,12 @@ export const streamSimpleCommandCode: StreamFunction<"command-code-generate", Si
 		model.reasoning && clampedReasoning
 			? (model.thinkingLevelMap?.[clampedReasoning] ?? clampedReasoning)
 			: undefined;
-	const reasoning = reasoningEffort !== undefined && reasoningEffort !== "off";
 	return streamCommandCode(
 		model,
 		context,
 		propagateProviderTransportGuard(options, {
 			...base,
-			maxTokens: base.maxTokens ?? (reasoning ? model.maxTokens : undefined),
+			maxTokens: base.maxTokens ?? (reasoningEffort && reasoningEffort !== "off" ? model.maxTokens : undefined),
 			reasoningEffort,
 		} satisfies CommandCodeOptions),
 	);

@@ -873,10 +873,11 @@ it("skips semantic fallback on bare conversational acks, throttles refreshes, an
 		const evaluate = vi.fn<SemanticDecisionEngine["evaluate"]>(async () => {
 			throw new Error("outage");
 		});
+		const engine = fakeEngine(evaluate);
 		const discovery = new SkillDiscovery({
 			getEligibleSkills: () => skills,
 			refreshSkills,
-			getSemanticEngine: () => fakeEngine(evaluate),
+			getSemanticEngine: () => engine,
 			matchesWorkPaths: () => false,
 			workPathsRevision: () => 0,
 			now: () => nowMs,

@@ -8,7 +8,10 @@ import type { SettingsManager } from "../src/core/settings/settings-manager.ts";
 
 vi.mock("../src/core/delegation/bot-daemon-launch.ts", () => ({ launchDetachedBotDaemon: vi.fn() }));
 vi.mock("../src/core/remote/registry.ts", () => ({ readHubConfig: () => undefined }));
-vi.mock("../src/core/session-role.ts", () => ({ getSessionRole: () => "main" }));
+vi.mock("../src/kernel/boundary-ports.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../src/kernel/boundary-ports.ts")>()),
+	getSessionRole: () => "main",
+}));
 
 afterEach(() => {
 	vi.useRealTimers();

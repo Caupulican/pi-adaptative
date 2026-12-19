@@ -2023,7 +2023,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		...NO_DELIVERY_CLAIMS,
 	} as const;
 	// A new session's first prompt asks the task questions as well, so the cleanup turns carry the full set.
-	const cleanupJudgments = {
+	const { states_files_changed: _cleanupNoFc, ...cleanupJudgments } = {
 		...backgroundJudgments,
 		capabilities_authorized: { kind: "noul", probability: 0.02 },
 		changes_model_pools: { kind: "noul", probability: 0.02 },

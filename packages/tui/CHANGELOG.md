@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- Added box-drawing diagram rendering for Mermaid fenced code blocks inside Markdown output.
+
 ## [0.105.40] - 2026-12-18
 
 ## [0.105.39] - 2026-12-17

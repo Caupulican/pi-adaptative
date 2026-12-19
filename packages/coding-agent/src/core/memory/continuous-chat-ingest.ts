@@ -1,9 +1,4 @@
-/**
- * Canonical ingestion: committed session entries, imported legacy entries and worker terminal reports become chat
- * records. The mapping is pure and shared with the worker log and the legacy import. The ingestor owns order,
- * idempotence and the "everything announced so far is logged" barrier, and it is the only path that appends session
- * content to the chat.
- */
+/** Canonical, idempotent ingestion from session entries, legacy imports, and worker reports into chat records. */
 
 import type { ImageContent, TextContent } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../../kernel/index.ts";
@@ -11,7 +6,6 @@ import { resolveParentInputConsumption } from "../../kernel/session/parent-input
 import {
 	type ParentInputConsumptionSource,
 	type ParentWakeSettlement,
-	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	parentInputOf,
 	parentWakeSettlementOf,
 } from "../../kernel/session/parent-input-ledger.ts";
@@ -30,11 +24,16 @@ import type {
 } from "./continuous-chat-contracts.ts";
 import { replayableBodyAliases } from "./continuous-chat-history-aliases.ts";
 import type { ContinuousChatLegacyEntrySource } from "./continuous-chat-legacy-import.ts";
-import { readLiveProactiveWake } from "./continuous-chat-live-entry.ts";
+import { isLiveTailWakeType, readLiveProactiveWake } from "./continuous-chat-live-entry.ts";
 import { parseContinuousChatNavigationCommand } from "./continuous-chat-navigation.ts";
 import type { ContinuousChatRuntime } from "./continuous-chat-runtime.ts";
 import { CONTINUOUS_CHAT_MAX_BULK_INPUTS } from "./continuous-chat-store.ts";
 import { continuousChatToolOutputFromResult } from "./continuous-chat-tool-output.ts";
+
+const isLiveTailWakeEntry = (entry: SessionEntry | undefined): boolean =>
+	entry?.type === "custom_message" && isLiveTailWakeType(entry.customType, entry.details);
+const isLiveTailWakeMessage = (message: AgentMessage | undefined): boolean =>
+	message?.role === "custom" && isLiveTailWakeType(message.customType, message.details);
 
 /** One loggable piece of a session message. `part` is the raw content-block index, stable across thinking blocks. */
 export interface ContinuousChatMessagePart {
@@ -127,12 +126,7 @@ function wholeMessagePart(
 	return [{ part: 0, kind, text, ...(images.length > 0 ? { images } : {}) }];
 }
 
-/**
- * The chat parts of one message: user text, assistant text (one part per text block), tool calls (name, newline,
- * JSON input) and tool results. Thinking, custom and summary messages are not conversation turns and are not logged.
- * Every tool result is an echo, history reads included: each session entry is logged once under its own source key,
- * so no entry reaches the chat twice.
- */
+/** Chat parts for one message (user, assistant text/toolCalls, toolResult echoes); custom/thinking are skipped. */
 export function continuousChatMessageParts(message: AgentMessage): ContinuousChatMessagePart[] {
 	switch (message.role) {
 		case "user":
@@ -159,10 +153,7 @@ export function continuousChatMessageParts(message: AgentMessage): ContinuousCha
 	}
 }
 
-/**
- * The chat parts of a session entry. Only the harness's own synthetic failure messages (origin `local`, written by the
- * agent loop and the agent) contribute only bounded failure facts; their synthetic content remains excluded.
- */
+/** Chat parts for a session entry; synthetic local failures contribute bounded facts only. */
 export function continuousChatEntryParts(entry: SessionEntry): ContinuousChatMessagePart[] {
 	if (entry.type === "custom_message") {
 		// Validate reserved metadata, but defer every version's work history until proven consumption.
@@ -407,7 +398,7 @@ export class ContinuousChatIngestor {
 						arrival = { sessionId: task.sessionId, entryId: task.entryId };
 				} else if (settled) {
 					const input = this.deps.readEntry(piece.sourceEntryId);
-					if (input?.type === "custom_message" && input.customType === PROACTIVE_ANGLE_CUSTOM_TYPE)
+					if (isLiveTailWakeEntry(input))
 						arrival = {
 							sessionId: task.sessionId,
 							entryId: piece.sourceEntryId,
@@ -501,7 +492,7 @@ export class ContinuousChatIngestor {
 		if (reports.length > 0 && reportEntries.size !== attempts.size) return undefined;
 		const opening = history[0];
 		let angleCurrent: (() => boolean) | undefined;
-		if (angle || (opening?.role === "custom" && opening.customType === PROACTIVE_ANGLE_CUSTOM_TYPE)) {
+		if (angle || isLiveTailWakeMessage(opening)) {
 			if (!angle?.settlement || !readLiveBranchMessageEntry) return undefined;
 			// A delivered nudge can carry its own tool loop and replayable controls, never a second instruction.
 			const body = history.slice(2);
@@ -544,11 +535,7 @@ export class ContinuousChatIngestor {
 		};
 	}
 
-	/**
-	 * Streams an earlier session in bounded bulk calls: the chat never holds more than one batch of the session at a
-	 * time. Legacy sessions wrap conversational parts as `note` records while preserving canonical `work` reports;
-	 * recovered ICM sessions keep all canonical message kinds. Every unit is deduplicated by its own source key.
-	 */
+	/** Streams an earlier session in bounded deduplicated batches (legacy wraps conversational parts as `note`). */
 	private async logSessionEntries(
 		sessionId: string,
 		source: ContinuousChatLegacyEntrySource,

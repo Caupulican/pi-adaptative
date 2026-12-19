@@ -15,6 +15,7 @@ import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import { capabilityTierPolicy, resolveCapabilityTier } from "../kernel/capability-tier.ts";
 import type { SessionCoworkPort } from "../kernel/cowork-contracts.ts";
 import type { Agent } from "../kernel/index.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../kernel/isolated-completion.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -550,7 +551,7 @@ export abstract class SessionWiringCore {
 			getMessages: () => this.agent.state.messages,
 			getSystemOneController,
 			resolveExpensiveModel: () => this._modelRouter.resolveExpensiveModel(),
-			runIsolatedCompletion: (opts) => this._reflection.runIsolatedCompletion(opts),
+			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
 			settleLatestOwnerPolicy: (signal) => this._edgeIntent.settleOwnerPolicy("latest", signal),
 			getGoalStateSnapshot,
 			getLaneRecords: () => this._backgroundLanes.getLaneRecords(),
@@ -1023,6 +1024,10 @@ export abstract class SessionWiringCore {
 			selectedAdvisorRef,
 			isRuntimeDisabled: (r) => !this.settingsManager.isLocalRuntimeEnabled(r),
 		});
+	}
+	/** Run one explicit isolated completion for bounded host-owned consumers. */
+	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
+		return this._reflection.runIsolatedCompletion(opts);
 	}
 	protected _getSystemOneWorkerControl(): SystemOneWorkerControl {
 		this._workerControl ??= createSessionWorkerControl({

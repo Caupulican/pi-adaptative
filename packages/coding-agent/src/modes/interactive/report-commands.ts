@@ -1,12 +1,4 @@
-/**
- * Read-only report and easter-egg commands extracted from interactive-mode.
- *
- * These build informational output (usage/cost summary, changelog, hotkeys
- * table, render debug dump) or render an easter-egg component, appending to the
- * chat container and requesting a render. None mutate agent/session state, so
- * they operate through narrow `host` seams (chat container, TUI, and a few
- * read accessors) while interactive-mode keeps thin delegating wrappers.
- */
+/** Read-only report and easter-egg commands extracted from interactive-mode behind narrow `host` seams. */
 
 import type { Component, Container, Keybinding, MarkdownTheme, TUI } from "@caupulican/pi-tui";
 import { Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
@@ -25,7 +17,7 @@ import type { SettingsManager } from "../../core/settings/settings-manager.ts";
 import { getDebugLogPath } from "../../core/storage/runtime-config.ts";
 import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import type { KeybindingsManager } from "../../core/util/keybindings.ts";
-import { isForegroundTurnLive } from "../../kernel/slash-commands.ts";
+import { type ForegroundTurnSessionLike, isForegroundTurnLive } from "../../kernel/slash-commands.ts";
 import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
@@ -59,6 +51,7 @@ export interface UsageReportHost extends ReportRenderHost {
 }
 
 export interface ChangelogReportHost extends ReportRenderHost {
+	readonly session?: ForegroundTurnSessionLike;
 	getMarkdownThemeWithSettings(): MarkdownTheme;
 }
 
@@ -354,6 +347,10 @@ export function handleChangelogCommand(host: ChangelogReportHost): void {
 					.join("\n\n")
 			: text.empty;
 
+	if (host.session && isForegroundTurnLive(host.session) && canShowInspectionOverlay(host.ui)) {
+		showInspectionOverlay(host.ui as TUI, "/changelog", changelogMarkdown);
+		return;
+	}
 	appendReport(
 		host,
 		new DynamicBorder(),
@@ -444,7 +441,6 @@ export function handleHotkeysCommand(host: HotkeysReportHost): void {
 		section(names.profiles, ...group("app.profiles.")),
 	].filter((entry) => entry.rows.length);
 
-	// Add extension-registered shortcuts
 	const shortcuts = host.extensionRunner.getShortcuts(config);
 	if (shortcuts.size > 0) {
 		sections.push({

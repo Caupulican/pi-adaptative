@@ -719,8 +719,7 @@ export class MemoryController {
 	scheduleTurnSync(userText: string, assistantText: string): void {
 		if (!this._legacyMemoryEnabled() || (!userText.trim() && !assistantText.trim())) return;
 		const manager = this._memoryManager;
-		// Admit the revision before queuing the write: an older read must fail even while this hook waits
-		// behind prior lifecycle work, and a newer read will wait for the exact captured tail below.
+		// Bump revision before queuing so older reads fail while this waits and newer reads await the captured tail.
 		if (manager.hasActiveTurnSyncProvider()) this._memoryContentRevision++;
 		this._lifecycleTail = this._lifecycleTail
 			.then(() => manager.syncTurn(userText, assistantText))
@@ -863,10 +862,7 @@ export class MemoryController {
 			policy = this._retrievalPolicyKey(settings);
 			if (!settings.enabled) return finish(emptyMemoryRetrievalReport(settings.maxResults), "", true);
 			const { query, userTurn, turnKey } = memoryRetrievalTurn(messages);
-			// Later requests of a turn (tool loops) are not user-turn requests, so they query no
-			// long-term or history provider. They present the turn's own evidence instead: reused as is
-			// while memory and the retrieval policy are unchanged, retrieved again with the turn's decisions
-			// when either changed. A new user turn decides and queries afresh.
+			// Tool loops reuse the turn's evidence while memory and policy match; new user turns query afresh.
 			const turn = this._turnRetrieval;
 			const carried =
 				!userTurn && turnKey !== "" && turn?.turnKey === turnKey && turn.generation === generation
@@ -914,7 +910,6 @@ export class MemoryController {
 		}
 	}
 
-	/** Read-only inspection of the latest memory-retrieval report, for tests/debugging. */
 	getMemoryRetrievalReport(): MemoryRetrievalReport {
 		return this._latestMemoryRetrievalReport ?? emptyMemoryRetrievalReport(0);
 	}
@@ -940,11 +935,7 @@ export class MemoryController {
 			ref?.providerId === "pi-file-store" && ref.kind === "user_preference"
 				? "rule:user"
 				: `memory:${ref?.providerId ?? item.source}`;
-		// Past conversations are untrusted episodic evidence: they take only the budget curated memory
-		// leaves, whatever their word overlap with the query. Tradeoff, chosen deliberately: a block
-		// already full of curated lines admits no history, so recall of old conversation yields to
-		// current standing, work and long-term memory; `context_audit` shows when that happens (history
-		// retrieved, none admitted into the prompt block).
+		// History yields to curated memory (`evidence_pointer`); `context_audit` reports when history was omitted.
 		const tier =
 			ref?.kind === "user_preference"
 				? "standing"
@@ -973,31 +964,7 @@ export class MemoryController {
 		];
 	}
 
-	/**
-	 * Bounded prompt-surfacing for local memory evidence (see context/memory-tier-composer.ts):
-	 * default-on, but gated on TWO settings (`enabled` AND `includeInPrompt`) plus at least one
-	 * current-work, standing, or retrieved memory candidate. Reuses the `report` this pass's
-	 * `runMemoryRetrieval` call already computed -- never re-queries a provider here.
-	 *
-	 * Composes exactly one `custom`/"memory_evidence" record wrapped by `wrapUntrustedText` (the same
-	 * fenced boundary + always-on system-prompt rule used for other untrusted content). It is a host
-	 * transient in the transient-record sense (kernel transient-records.ts): string content keyed by its
-	 * customType, so the request planner records it durably once and again only when the recall changes,
-	 * never displayed; its boundary id and timestamp derive from the block's content so identical recall
-	 * is byte-identical. Superseded records are packed by context GC.
-	 *
-	 * When the block is disabled, excluded from the prompt, found nothing on a pass that queried, or fits
-	 * no candidate into the budget, the record is the cleared form (`HOST_TRANSIENT_CLEARED_DETAILS`): the
-	 * planner appends it once, only over an earlier evidence record, so a stale block is never left
-	 * looking current. A pass that queried nothing and has no candidates says nothing: the earlier block
-	 * remains the latest evidence there is.
-	 *
-	 * Composing is pure: it reads memory state and returns the records plus the diagnostics to publish.
-	 * `appendPromptMemory` publishes them only when the surrounding provider plan commits.
-	 *
-	 * @param queryPass whether the pass that produced `report` queried long-term or history providers
-	 * @param hasInclusionReport whether an earlier inclusion decision exists to leave standing
-	 */
+	/** Purely composes one fenced `memory_evidence` (or cleared) transient record from `report` without re-querying. */
 	private _composeMemoryEvidence(
 		report: MemoryRetrievalReport,
 		headroom: PromptHeadroom | undefined,
@@ -1056,8 +1023,7 @@ export class MemoryController {
 				...(admitted.recall ? { admittedRecall: admitted.recall } : {}),
 			};
 		} catch {
-			// Settings access or the report itself threw before the counts existed: safe fixed defaults,
-			// and no record, so a failure never clears or replaces evidence already on record.
+			// Settings/report threw before counts existed: fixed defaults, no record, never clears prior evidence.
 			return {
 				records: [],
 				inclusion: {
@@ -1086,7 +1052,6 @@ export class MemoryController {
 		return bodies.length > 0 ? { count: bodies.length, recall: { text: bodies.join("\n"), query } } : { count: 0 };
 	}
 
-	/** Publish a committed plan's diagnostics and admitted-recall record. */
 	private _publishMemoryEvidence(composed: ComposedMemoryEvidence): void {
 		if (composed.inclusion) this._latestMemoryPromptInclusionReport = composed.inclusion;
 		if (composed.transcriptAdmittedCount !== undefined) {
@@ -1107,7 +1072,6 @@ export class MemoryController {
 		return admitted;
 	}
 
-	/** Read-only inspection of the latest memory-prompt-inclusion decision, for tests/debugging and context_audit. */
 	getMemoryPromptInclusionReport(): MemoryPromptInclusionReport {
 		return this._latestMemoryPromptInclusionReport ?? defaultMemoryPromptInclusionReport();
 	}
@@ -1181,12 +1145,12 @@ export class MemoryController {
 		const visible = [...wireMessages, ...messages];
 		const budget = this._memoryBudget(settings.maxResults, this.deps.getPromptHeadroom?.(visible));
 		let projection: KnowledgeProjection | undefined;
-		// A run that carries a third party's words never holds the owner's records; its request reads the cleared form.
+		// A third-party run reads the cleared form, never the owner's records.
 		const withheld = this.deps.isThirdPartyRun?.() === true;
 		const exposed = memoryInPrompt(settings) && !withheld;
 		if (reader && exposed) {
 			try {
-				projection = reader.preview(scope, budget);
+				projection = reader.preview(scope, budget, false, wireMessages.length > 0);
 				this._knowledgeReadFailure = undefined;
 			} catch (error) {
 				const reason = causeHeadline(error);
@@ -1194,7 +1158,7 @@ export class MemoryController {
 					this.deps.emitWarning(`Current knowledge is unavailable: ${reason}`);
 				this._knowledgeReadFailure = reason;
 			}
-		}
+		} else reader?.clearWarm();
 		const content = projection?.text || KNOWLEDGE_CONTEXT_CLEARED;
 		const reporting = this._reportingExposure.projectKnowledge(exposed, projection, this._knowledgeStore, scope, () =>
 			this.deps.getOwnerPreferenceAttestations?.(),
@@ -1552,9 +1516,7 @@ export class MemoryController {
 		const t = text.trim();
 		if (t.length < 12 || t.startsWith("/")) return false;
 		const words = t.split(/\s+/).filter((w) => w.length >= 3);
-		// R4 adaptive gate: if recall has rarely been used lately (enough samples to trust the signal),
-		// raise the bar so we only recall on clearly substantial turns — and relax it again once recall
-		// starts paying off. Never fully disabled, so the loop can recover.
+		// Adaptive gate: raise word threshold when recall has rarely been used lately, relaxing once it pays off.
 		const recallRarelyUseful =
 			this._effectivenessTracker.sampleCount >= 5 && this._effectivenessTracker.usefulLately() < 0.15;
 		return words.length >= (recallRarelyUseful ? 6 : 3);
@@ -1748,8 +1710,7 @@ export class MemoryController {
 			(kind === "search"
 				? this._laneMemoryServed(admission.generation)
 				: this._historyAvailable(admission.generation)) && admission.policy === this._retrievalPolicyKey();
-		// A source page or an expansion is delivered only as a whole record inside the receiving lane's allowance,
-		// resolved by the same budget owner as the snapshot; what cannot fit is a stated constraint, never cut text.
+		// Deliver pages/expansions whole inside the lane's allowance; oversized items become a stated constraint.
 		const checkDelivery = (
 			admission: Admission,
 			context: MemoryReadContext,
@@ -1877,8 +1838,7 @@ export class MemoryController {
 					checkDelivery(deliveryAdmission, context, budgetCurrent);
 					if (!current(nodeAdmission)) throw new LaneMemorySnapshotStaleError();
 					if (!expanded.ok) {
-						// A summary that cannot be shown names its exact sources instead; the lane is shown those
-						// pointers in this refusal, so it may open them, as it may any source a read of it named.
+						// Refusal names the exact source pointers so the lane can open them directly.
 						return deliver(laneSourceRefusal(expanded.status, expanded.reason), evidence, expanded.sourceHandles);
 					}
 					// Not shown, so nothing it names is admitted either.
@@ -1916,8 +1876,7 @@ export class MemoryController {
 				}
 				if (!current(admission)) throw new LaneMemorySnapshotStaleError();
 				if (!budget.enabled) return deliver({ ok: true, text: laneConstraintText(budget.reason, capacityKnown) });
-				// The page shrinks until the whole rendered page (header, wrapper, continuation) fits; its continuation
-				// metadata always names where the rest starts.
+				// Shrink page until header, wrapper, and continuation all fit.
 				for (
 					let maxBytes = Math.min(TRANSCRIPT_SOURCE_PAGE_BYTES, memoryAllowanceBytes(budget));
 					maxBytes >= LANE_MIN_SOURCE_PAGE_BYTES;
@@ -1937,8 +1896,7 @@ export class MemoryController {
 					checkDelivery(deliveryAdmission, context, budgetCurrent);
 					if (!current(admission)) throw new LaneMemorySnapshotStaleError();
 					if (!outcome.ok) {
-						// A stale source names, as a typed field, the current source at its position; the lane is shown it
-						// in this refusal, so it may open it, as it may any source a read of it named.
+						// Stale-source refusal names the current source handle at that position.
 						return deliver(
 							laneSourceRefusal(outcome.status, outcome.reason),
 							evidence,
@@ -1991,8 +1949,7 @@ export class MemoryController {
 					observe("navigation", constraint, [], admission, options, "unavailable");
 					return { content: [{ type: "text", text: constraint }], details: laneDetails };
 				}
-				// The chat's view, messages and images, read with the lane's fixed page and image bounds. No agent logs: a
-				// worker's private log is the root's to read, so a name is refused as worker-log-unavailable.
+				// Chat view/messages/images with lane bounds; worker-private agent logs are refused.
 				const { value: result, evidence } = await this._readLaneMemorySource(
 					JSON.stringify(["navigation", admission, tool, args, imageBytes, options.admission]),
 					(read) =>
@@ -2010,8 +1967,7 @@ export class MemoryController {
 						),
 					context,
 				);
-				// A policy withdrawal is a precise refusal, even when it arrives during the source read.
-				// Check it before the generic stale-snapshot fence so callers can explain the withdrawal.
+				// Check policy withdrawal before generic staleness so callers get the exact refusal.
 				assertMemoryReadActive(context);
 				const latest = this.deps.getSettingsManager().getMemoryRetrievalSettings();
 				if (!latest.enabled)
@@ -2206,8 +2162,7 @@ export class MemoryController {
 		this._continuousChat = undefined;
 		// The refusal de-dup belongs to the chat it was observed on; the next chat warns afresh.
 		this._summarySettingsFailure = undefined;
-		// The projection goes first: a request planned from here on must never read a chat that is stopping,
-		// and switching away from a failed ICM generation clears the fail-closed wrapper even when no host opened.
+		// Clear projection first so later plans never read a stopping chat or stale fail-closed wrapper.
 		this._setContinuousChatWire(undefined);
 		if (host === undefined) return;
 		await readsStopped;
@@ -2594,9 +2549,7 @@ export class MemoryController {
 		};
 		let failure: string | undefined;
 		const previous = this._memoryManager;
-		// The manager's failure lines are session warnings, never stderr writes from a host that owns the terminal. The required provider's
-		// availability and initialization failures are reported by the initialization below (with the same cause), so only those lines are
-		// not repeated; every later lifecycle or callback failure of that provider is a warning of its own.
+		// Warnings go to the session (not stderr); suppress duplicate init/availability errors for requiredProvider.
 		const requiredProvider = system === "icm" ? "icm" : undefined;
 		const manager = new MemoryManager({
 			report: (line, diagnostic) => {
@@ -2713,8 +2666,6 @@ export class MemoryController {
 							}
 						}
 					}
-					// A session warning (live to a listener, else held for the first subscriber or the closing drain), never a stderr write
-					// from construction: the creating host may be running a terminal UI.
 					this.deps.emitWarning(`Memory subsystem init failed: ${reason}`);
 				} finally {
 					if (generation === this._memoryGeneration) {
@@ -2744,7 +2695,6 @@ export class MemoryController {
 						}
 					}
 				}
-				// Same route as an init failure: a session warning, never a stderr write from construction.
 				const reason = causeHeadline(error);
 				this.deps.emitWarning(`Memory registry refresh failed: ${reason}`);
 				end(failure ?? reason);
@@ -2752,15 +2702,12 @@ export class MemoryController {
 		return this._lifecycleTail;
 	}
 
-	/** Managed-file notices (a healed empty file, a drifted file whose writes are now refused) go to the operator through the session warning path once per active revision: a reload re-initializes the provider and would otherwise repeat the same fact, while a different on-disk revision of the same file is a new fact, including a return to an earlier revision (A, B, A reports A twice: the file changed again). The map holds one entry per target and kind, never a history. Child sessions render no memory and report nothing. */
-	/** Register a memory provider contributed by an extension; applied on the next memory (re)init. */
 	registerMemoryProvider(provider: MemoryProvider): void {
 		if (!this._pendingMemoryProviders.some((p) => p.name === provider.name)) {
 			this._pendingMemoryProviders.push(provider);
 		}
 	}
 
-	/** Register a retrieval-style context memory provider contributed by an extension. */
 	registerContextMemoryProvider(provider: ContextMemoryProvider): void {
 		if (!this._pendingContextMemoryProviders.some((p) => p.id === provider.id)) {
 			this._pendingContextMemoryProviders.push(provider);
@@ -2779,7 +2726,6 @@ export class MemoryController {
 		this._pendingContextMemoryProviders = [...snapshot.pendingContextMemoryProviders];
 	}
 
-	/** Reload starts memory providers fresh; loaded extensions re-register before the next `initialize()`. */
 	clearPendingProviders(): void {
 		this._pendingMemoryProviders = [];
 		this._pendingContextMemoryProviders = [];

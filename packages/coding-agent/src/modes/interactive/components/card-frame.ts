@@ -1,4 +1,4 @@
-import { getKeybindings, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { getKeybindings, Key, matchesKey, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { theme } from "../../../presentation/theme-model.ts";
 
 /** The scroll step a key asks for, or undefined when the key does not scroll. `vim` also accepts j and k. */
@@ -30,6 +30,16 @@ export class CardFrame {
 	private rowKeys?: readonly object[];
 
 	scroll(data: string, vim: boolean): boolean {
+		const jump =
+			matchesKey(data, Key.home) || (vim && data === "g")
+				? 0
+				: matchesKey(data, Key.end) || (vim && data === "G")
+					? this.maxOffset
+					: undefined;
+		if (jump !== undefined) {
+			this.offset = jump;
+			return true;
+		}
 		const delta = scrollDelta(data, this.bodyRows, vim);
 		if (delta === undefined) return false;
 		this.offset = Math.max(0, Math.min(this.maxOffset, this.offset + delta));

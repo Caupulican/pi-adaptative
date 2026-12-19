@@ -164,7 +164,7 @@ interface OrdinaryStopJudgePorts {
 }
 
 function priorJudgesEnabled(override?: boolean): boolean {
-	return override ?? process.env.PI_ENABLE_PRIOR_JUDGES === "1";
+	return override ?? process.env.PI_DISABLE_PRIOR_JUDGES !== "1";
 }
 
 export class OrdinaryWorkStopJudge {

@@ -1,17 +1,4 @@
-/**
- * Observed health of the session's semantic plane, and the ledger of what it evaluated.
- *
- * Health is what actually happened to the last evaluation, not a constant. A session with no plane
- * reports `unbound`, or `no-engine` when System One is configured for it but no decision engine was
- * supplied (a configuration fault, not off); a bound plane that has never been asked reports `unknown`; a plane with an
- * evaluation in flight reports `evaluating`; a plane whose last evaluation threw reports `degraded`.
- * Nothing here renders a state the runtime did not earn.
- *
- * The recorder is the ONE observer every evaluation path reports to (the session's recording
- * wrapper, the steering plane, System One's stage controller). It keeps the in-flight evaluations
- * with their labels and clocks, a bounded ring of recent records, and forwards every start and
- * settlement to the durable decision ledger when one is bound.
- */
+/** Observed health and bounded evaluation ledger for the session's semantic plane (forwards to durable ledger). */
 
 import { randomUUID } from "node:crypto";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
@@ -43,11 +30,7 @@ import {
 	semanticQuestionNamespace,
 } from "./semantic-evaluation-ledger.ts";
 
-/**
- * The `no-engine` configuration fault in words: System One is on and the session was given a controller or a
- * steering plane, but no decision engine is bound (`SessionSemanticPlaneController.configured` without
- * `recordingSemanticEngine`).
- */
+/** Fault text when System One is configured without a bound decision engine. */
 export const SYSTEM_ONE_NO_ENGINE_CAUSE =
 	"System One is configured for this session but no decision engine was supplied";
 
@@ -216,12 +199,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		this.push(start, "failed", undefined, reasons);
 	}
 
-	/**
-	 * The evaluation was cancelled — the operator aborted the turn, or its caller went away. The
-	 * plane did not fail: nothing was observed, so the last real outcome stands and the state
-	 * returns to whatever it was before the evaluation started. The record is still kept, so the
-	 * pane can show that System One was interrupted.
-	 */
+	/** Aborted/cancelled evaluation: leaves last real outcome intact while recording the interruption. */
 	settleCancelled(evaluationId: string, error?: unknown): void {
 		this.noteFailureReceipts(evaluationId, error);
 		const start = this.take(evaluationId);
@@ -253,11 +231,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		);
 	}
 
-	/**
-	 * Patch a settled record (recent or retained as a doubt), re-observe it for doubts (idempotent for an
-	 * unchanged verdict), write it through to the durable ledger, notify. False when no settled record is
-	 * held in memory any more.
-	 */
+	/** Patch a settled record, re-observe doubts, persist, and notify; false when not in memory. */
 	private updateSettled(
 		evaluationId: string,
 		patch: (original: SemanticEvaluationRecord) => SemanticEvaluationRecord,
@@ -275,12 +249,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		return true;
 	}
 
-	/**
-	 * The decision trace for an evaluation, bounded and redacted here whatever the caller passed. An
-	 * open evaluation carries it into its settled record; a settled one is updated in place, and one no
-	 * longer held in memory (bounded out, or another session's) still reaches its durable row, which
-	 * the ledger finds by evaluation id. Either way the durable ledger gets it at once.
-	 */
+	/** Record a bounded/redacted decision trace on an open, settled, or durable-only evaluation. */
 	noteTrace(evaluationId: string, trace: SemanticDecisionTrace): void {
 		this.refreshSession();
 		const bounded = boundedTrace(trace);
@@ -310,10 +279,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		return this.listeners.subscribe(listener);
 	}
 
-	/**
-	 * `bound` is whether a semantic plane exists at all for this session; `configured`, whether System One is configured
-	 * for it, so an unbound plane of a configured session is the `no-engine` fault rather than `unbound`.
-	 */
+	/** `bound` = plane exists; `configured` = System One enabled (so unbound + configured = `no-engine`). */
 	getHealth(bound: boolean, configured = false): SemanticPlaneHealth {
 		this.refreshSession();
 		return { ...this.healthSnapshot(bound, configured), unresolvedDoubts: this.doubts.snapshot() };
@@ -400,12 +366,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		);
 	}
 
-	/**
-	 * Generic advisory doubts are saved as conservative decisions before leaving the unresolved snapshot,
-	 * whether they arrive on a live settlement, a late verdict/trace, or hydrated older history. A failed
-	 * write keeps the question unresolved for a later retry; explicit worker_task_fit questions stay open
-	 * for the exact adequate/inadequate outcome, and foreign session scopes are never touched.
-	 */
+	/** Persist conservative decisions for own-session non-worker_task_fit doubts; failures stay open for retry. */
 	private settleAutomaticDoubts(sink: SemanticEvaluationDurableSink | undefined): void {
 		if (this.settlingAutomatic || !sink?.recordDoubtDecision || (sink.sessionId && sink.sessionId !== this.sessionId))
 			return;
@@ -621,10 +582,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 /** The short name the operator bar shows System One under. */
 export const SYSTEM_ONE_BAR_LABEL = "S1";
 
-/**
- * The state word for a health state, without the System One label. Every state has a word an operator can act on;
- * there is deliberately no "?" state.
- */
+/** Actionable health label for the status bar (deliberately no "?" state). */
 export function semanticPlaneHealthValue(health: SemanticPlaneHealth): string {
 	const words = interfaceText().status.semanticPlane;
 	let value: string;

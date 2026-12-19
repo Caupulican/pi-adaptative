@@ -2247,7 +2247,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			lifts_delivery_block: { kind: "noul", probability: 0.02 },
 			full_handoff: { kind: "noul", probability: 0.02 },
 			optional_tool_0: { kind: "choice", choice: "unchanged", confidence: 0.97 },
-			...FILES_CHANGED_CLAIMS,
 			step_relevant: { kind: "noul", probability: 0.97 },
 			evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
 			unsupported_assumption_present: { kind: "noul", probability: 0.02 },

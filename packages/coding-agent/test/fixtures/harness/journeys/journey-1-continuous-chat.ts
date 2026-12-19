@@ -931,10 +931,11 @@ async function verifyFrameCacheLayout(world: HarnessWorld): Promise<void> {
 		},
 	});
 
-	// Turn A mints Y and quotes its alias: the view of turn B carries that reply, so B's legend grows by Y.
+	// Turn A switches native models so it opens a fresh frame over turn 0's durable chat and alias table.
+	await root.session.setModel(world.provider.model("worker-b"), { persistSettings: false });
 	world.systemOne.enterPhase("frame-a", ICM_INTAKE_JUDGMENTS);
 	world.provider.enqueue(
-		"root",
+		"worker-b",
 		{
 			...calls("frame-a-read", [{ id: "frame-read-y", name: "read", arguments: { path: pathY } }]),
 			check: capture("a1"),

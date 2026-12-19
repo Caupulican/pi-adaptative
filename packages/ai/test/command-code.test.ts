@@ -342,6 +342,123 @@ describe("Command Code provider regressions", () => {
 		);
 	});
 
+	describe("hardening: timeoutMs, 401 auth recovery, and zero-output mid-stream retry", () => {
+		it("aborts stalled fetches when timeoutMs elapses and surfaces a retryable timeout error", async () => {
+			vi.useFakeTimers();
+			vi.stubGlobal(
+				"fetch",
+				vi.fn<typeof fetch>().mockImplementation(
+					(_url, init) =>
+						new Promise((_resolve, reject) => {
+							init?.signal?.addEventListener(
+								"abort",
+								() => reject(init.signal?.reason ?? new Error("aborted")),
+								{
+									once: true,
+								},
+							);
+						}),
+				),
+			);
+			const resultPromise = streamCommandCode(makeModel(), makeContext(), {
+				apiKey: "cc-test-key",
+				timeoutMs: 250,
+				maxRetries: 0,
+			}).result();
+			await vi.advanceTimersByTimeAsync(250);
+			const output = await resultPromise;
+			expect(output.stopReason).toBe("error");
+			expect(output.errorMessage).toContain("Command Code timed out after 250ms");
+		});
+
+		it("recovers from HTTP 401 via onAuthRejection and keeps the refreshed key on pause_turn continuations", async () => {
+			const seenAuth: Array<string | null> = [];
+			let call = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+					call++;
+					seenAuth.push(new Headers(init?.headers).get("authorization"));
+					if (call === 1) {
+						return new Response(JSON.stringify({ error: { message: "expired token" } }), { status: 401 });
+					}
+					if (call === 2) {
+						return ndjsonResponse([
+							{ type: "text-delta", text: "Part 1. " },
+							{ type: "finish", finishReason: "pause_turn", rawFinishReason: "pause_turn" },
+						]);
+					}
+					return ndjsonResponse([
+						{ type: "text-delta", text: "Part 2." },
+						{ type: "finish", finishReason: "stop" },
+					]);
+				}),
+			);
+			const onAuthRejection = vi.fn().mockResolvedValue("cc-refreshed-key");
+			const output = await streamCommandCode(makeModel(), makeContext(), {
+				apiKey: "cc-stale-key",
+				onAuthRejection,
+				maxRetries: 0,
+			}).result();
+			expect(onAuthRejection).toHaveBeenCalledWith({ providerId: "command-code", status: 401, attempt: 1 });
+			expect(seenAuth).toEqual(["Bearer cc-stale-key", "Bearer cc-refreshed-key", "Bearer cc-refreshed-key"]);
+			expect(output.stopReason).toBe("stop");
+			expect(output.content).toEqual([
+				{ type: "text", text: "Part 1. " },
+				{ type: "text", text: "Part 2." },
+			]);
+		});
+
+		it("retries a mid-stream drop before output without duplicating start, and stops retrying after output", async () => {
+			let attempt = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn<typeof fetch>().mockImplementation(async () => {
+					attempt++;
+					if (attempt === 1) {
+						// Ends without a finish event and with zero emitted content/usage.
+						return ndjsonResponse([]);
+					}
+					return ndjsonResponse([
+						{ type: "text-delta", text: "Recovered." },
+						{ type: "finish", finishReason: "stop", totalUsage: { inputTokens: 10, outputTokens: 4 } },
+					]);
+				}),
+			);
+			const stream = streamCommandCode(makeModel(), makeContext(), {
+				apiKey: "cc-test-key",
+				maxRetries: 1,
+				maxRetryDelayMs: 1,
+			});
+			let startCount = 0;
+			for await (const event of stream) {
+				if (event.type === "start") startCount++;
+			}
+			const recovered = await stream.result();
+			expect(attempt).toBe(2);
+			expect(startCount).toBe(1);
+			expect(recovered.stopReason).toBe("stop");
+			expect(recovered.content).toEqual([{ type: "text", text: "Recovered." }]);
+
+			let partialAttempt = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn<typeof fetch>().mockImplementation(async () => {
+					partialAttempt++;
+					return ndjsonResponse([{ type: "text-delta", text: "Partial" }]);
+				}),
+			);
+			const partial = await streamCommandCode(makeModel(), makeContext(), {
+				apiKey: "cc-test-key",
+				maxRetries: 2,
+				maxRetryDelayMs: 1,
+			}).result();
+			expect(partialAttempt).toBe(1);
+			expect(partial.stopReason).toBe("error");
+			expect(partial.errorMessage).toContain("stream ended before the answer finished");
+		});
+	});
+
 	describe("resolveCommandCodeDate UTC midnight pinning and cold-moment advancement", () => {
 		it("pins config.date per sessionId across UTC midnight and advances when sessionDate is supplied", () => {
 			vi.useFakeTimers();

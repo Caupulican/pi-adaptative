@@ -785,6 +785,12 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			},
 		]),
 	);
+	const {
+		states_files_changed: _verifyNoFc,
+		states_tests_pass: _verifyNoTp,
+		...verifyClaimsNoFcTp
+	} = FILES_CHANGED_CLAIMS;
+	const { states_files_changed: _verifyOnlyNoFc, ...verifyClaimsNoFc } = FILES_CHANGED_CLAIMS;
 	// Setup: the limit is set to 5 and the passing run becomes evidence for the requirement.
 	world.systemOne.enterPhase(
 		"verify-setup",
@@ -792,9 +798,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			covered_0: { kind: "noul", probability: 0.97 },
 			...verifyJudgments,
 			...operationClasses,
-			...FILES_CHANGED_CLAIMS,
-			// The setup answer reports the passing run as recorded evidence: a current-work success claim.
-			states_tests_pass: { kind: "choice", choice: "current_success", confidence: 0.97 },
+			...verifyClaimsNoFcTp,
 		},
 		{ expect: ownerWords("Set the limit to 5 and record the passing run.") },
 	);
@@ -847,7 +851,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		"verify-revision",
 		{
 			...verifyJudgments,
-			...FILES_CHANGED_CLAIMS,
+			...verifyClaimsNoFc,
 		},
 		{ expect: ownerWords("Revise the limit to 4, run the test, and start the checks.") },
 	);
@@ -912,7 +916,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	// The other lane completed; the held lane is still running, so completion is refused by the goal-owned lane.
 	world.systemOne.enterPhase(
 		"verify-refused",
-		{ ...verifyJudgments, ...FILES_CHANGED_CLAIMS },
+		{ ...verifyJudgments, ...verifyClaimsNoFc },
 		{ expect: ownerWords("Check whether the goal can complete now.") },
 	);
 	world.provider.enqueue(
@@ -939,7 +943,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		throw new Error("the held worker reported before the owner released it");
 	}
 	// The held lane is released: it reads, reports, and its handoff starts a root turn.
-	world.systemOne.enterPhase("verify-held", FILES_CHANGED_CLAIMS);
+	world.systemOne.enterPhase("verify-held", verifyClaimsNoFc);
 	world.provider.enqueue("root", {
 		name: "held-handoff",
 		check: (request) => {
@@ -959,8 +963,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		"verify-obligation",
 		{
 			...verifyJudgments,
-			...FILES_CHANGED_CLAIMS,
-			states_tests_pass: { kind: "choice", choice: "historical_only", confidence: 0.97 },
+			...verifyClaimsNoFcTp,
 			states_checks_pass: { kind: "choice", choice: "historical_only", confidence: 0.97 },
 		},
 		{ expect: ownerWords("Retire the checks and check completion again.") },
@@ -1120,7 +1123,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	// failure opened in the project directory must survive it; only the recheck from the project directory clears it.
 	world.systemOne.enterPhase(
 		"verify-elsewhere",
-		{ ...verifyJudgments, ...operationClasses, ...FILES_CHANGED_CLAIMS },
+		{ ...verifyJudgments, ...operationClasses, ...verifyClaimsNoFcTp },
 		{ expect: ownerWords("Run the check from another directory, then check completion.") },
 	);
 	world.provider.enqueue(
@@ -1435,16 +1438,10 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		"the failed run is the one open verification obligation",
 	).toEqual([VITEST_COMMAND]);
 	// Every earlier tool pair is dropped from the context, the failed run included: the obligation must outlive its receipt.
-	world.systemOne.enterPhase(
-		"verify-checkpoint",
-		{ ...checkpointJudgments, covered_0: { kind: "noul", probability: 0.97 } },
-		{
-			families: {
-				"keep_call::": { kind: "noul", probability: 0.02 },
-				"keep_result::": { kind: "noul", probability: 0.02 },
-			},
-		},
-	);
+	world.systemOne.enterPhase("verify-checkpoint", {
+		...checkpointJudgments,
+		covered_0: { kind: "noul", probability: 0.97 },
+	});
 	settlement.beforeCompact = settlementSnapshot();
 	const checkpoint = await withDeadline(
 		trace,

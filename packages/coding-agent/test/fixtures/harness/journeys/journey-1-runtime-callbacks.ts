@@ -141,7 +141,8 @@ export async function runRuntimeCallbackLifetimeInteraction(world: HarnessWorld)
 			)
 				customSettled.release();
 		});
-		world.systemOne.enterPhase(`${label}-baseline`, outcome === "committed" ? NO_DELIVERY_CLAIMS : {});
+		const { states_files_changed: _h2cbNoFc, ...h2cbDeliveryClaims } = NO_DELIVERY_CLAIMS;
+		world.systemOne.enterPhase(`${label}-baseline`, outcome === "committed" ? h2cbDeliveryClaims : {});
 		world.provider.enqueue("root", {
 			name: `${label}-baseline`,
 			reply: { content: [{ type: "text", text: `The ${label} baseline is ready.` }] },
@@ -223,7 +224,7 @@ export async function runRuntimeCallbackLifetimeInteraction(world: HarnessWorld)
 			outcome === "rolled-back"
 				? {}
 				: {
-						...(outcome === "committed" ? NO_DELIVERY_CLAIMS : {}),
+						...(outcome === "committed" ? h2cbDeliveryClaims : {}),
 						// The prior text-only owner greeting is screened aside at this turn's backlog boundary.
 						carries_0: { kind: "noul", probability: 0.97 },
 						// Extension input is not the owner's: it asks no owner-policy question (one asked here is unscripted and
@@ -329,7 +330,7 @@ export async function runRuntimeCallbackLifetimeInteraction(world: HarnessWorld)
 			const ownerResponse = `${label}: the waiting owner received a response.`;
 			const readBeforeSecondReload = owner.session.getToolDefinition("read");
 			const requestsBeforeSecondReload = world.provider.reached.length;
-			world.systemOne.enterPhase(`${label}-second-reload`, NO_DELIVERY_CLAIMS);
+			world.systemOne.enterPhase(`${label}-second-reload`, h2cbDeliveryClaims);
 			world.provider.enqueue("root", {
 				name: `${label}-second-reload-answer`,
 				check: (request) => {

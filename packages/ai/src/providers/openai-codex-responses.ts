@@ -476,14 +476,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			if (websocketDisabledForSession) recordWebSocketSseFallback(cacheSessionId);
 
 			if (transport !== "sse" && !websocketDisabledForSession) {
-				let websocketStarted = false;
 				let websocketConnectionLimitRetries = 0;
 				let missingContinuationRetries = 0;
 				let transientRejectionRetries = 0;
 				try {
 					while (true) {
 						assertProviderTransportAuthorized(options);
-						websocketStarted = false;
 						try {
 							await processWebSocketStream(
 								resolveCodexWebSocketUrl(model.baseUrl),
@@ -495,7 +493,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								stream,
 								model,
 								() => {
-									websocketStarted = true;
 									if (!startEmitted) {
 										startEmitted = true;
 										stream.push({ type: "start", partial: output });
@@ -516,18 +513,18 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 									continue;
 								}
 							}
+							const noOutputYet = output.content.length === 0 && output.usage.totalTokens === 0;
 							const missingContinuationCanReplay =
 								!options?.signal?.aborted &&
 								missingContinuationRetries < PREVIOUS_RESPONSE_NOT_FOUND_RETRIES &&
 								isPreviousResponseNotFoundError(error) &&
-								output.content.length === 0 &&
-								output.usage.totalTokens === 0;
+								noOutputYet;
 							if (missingContinuationCanReplay) {
 								missingContinuationRetries++;
 								continue;
 							}
 							if (
-								!websocketStarted &&
+								noOutputYet &&
 								!options?.signal?.aborted &&
 								websocketConnectionLimitRetries < WEBSOCKET_CONNECTION_LIMIT_RETRIES &&
 								isWebSocketConnectionLimitError(error)
@@ -540,8 +537,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								!options?.signal?.aborted &&
 								transientRejectionRetries < (options?.maxRetries ?? DEFAULT_MAX_RETRIES) &&
 								isTransientCodexRejection(error) &&
-								output.content.length === 0 &&
-								output.usage.totalTokens === 0
+								noOutputYet
 							) {
 								transientRejectionRetries++;
 								await abortableSleep(
@@ -573,19 +569,20 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						isProviderRequestGuardError(error)
 					)
 						throw error;
+					const emittedOutput = output.content.length > 0 || output.usage.totalTokens > 0;
 					appendAssistantMessageDiagnostic(
 						output,
 						createAssistantMessageDiagnostic("provider_transport_failure", error, {
 							configuredTransport: transport,
-							fallbackTransport: websocketStarted ? undefined : "sse",
-							eventsEmitted: websocketStarted,
-							phase: websocketStarted ? "after_message_stream_start" : "before_message_stream_start",
+							fallbackTransport: emittedOutput ? undefined : "sse",
+							eventsEmitted: emittedOutput,
+							phase: emittedOutput ? "after_message_stream_start" : "before_message_stream_start",
 							requestBytes: new TextEncoder().encode(serializeBody()).byteLength,
 						}),
 					);
 					recordWebSocketFailure(cacheSessionId, error);
 					markCodexRouteRetrySse(cacheSessionId);
-					if (websocketStarted) throw error;
+					if (emittedOutput) throw error;
 					recordWebSocketSseFallback(cacheSessionId);
 				}
 			}

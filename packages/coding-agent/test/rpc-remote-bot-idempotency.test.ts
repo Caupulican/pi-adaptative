@@ -19,7 +19,7 @@ import { TerminalWarnings } from "../src/kernel/terminal-warnings.ts";
 import { BOT_MAIL_TOOL_NAME } from "../src/kernel/tool-contracts/bot-mail-tool-name.ts";
 import { type RpcCommand, type RpcResponse, type RpcRuntimeHost, runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 
-vi.mock("../src/core/http-dispatcher.ts", async (importOriginal) => ({
+vi.mock("../src/core/util/http-dispatcher.ts", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../src/core/util/http-dispatcher.ts")>()),
 	disposeHttpDispatcher: async () => {},
 }));

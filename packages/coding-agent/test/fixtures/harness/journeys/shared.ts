@@ -1466,14 +1466,8 @@ export const ICM_CREDENTIAL_KEY = ["AIza", "0123456789abcdefghijklmnopqrstuvwxy"
 
 /** Advisory supervision sees the worker making progress on its assigned task. */
 export const ON_TRACK_WORKER_JUDGMENTS = {
-	meaningful_progress: { kind: "noul", probability: 0.97 },
-	worker_stuck: { kind: "noul", probability: 0.02 },
-	work_off_track: { kind: "noul", probability: 0.02 },
-	strategy_repetition: { kind: "noul", probability: 0.02 },
-	needs_independent_verification: { kind: "noul", probability: 0.02 },
-	specialist_gap_present: { kind: "noul", probability: 0.02 },
-	capability_gap_present: { kind: "noul", probability: 0.02 },
-	external_block_present: { kind: "noul", probability: 0.02 },
+	worker_state: { kind: "choice", choice: "progressing", confidence: 0.97 },
+	needs_intervention: { kind: "noul", probability: 0.02 },
 } as const;
 
 /**

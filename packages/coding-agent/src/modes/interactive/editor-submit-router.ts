@@ -78,16 +78,14 @@ export class EditorSubmitRouter {
 		this.queue = queue;
 	}
 
-	/** True when `text` is a slash command that executes immediately (or shows a local arg notice) even while busy. */
+	/** True when `text` is a slash command that executes immediately even while busy. */
 	isAlwaysConcurrentCommand(text: string): boolean {
 		const slash = parseSlashCommand(text.trim());
 		if (!slash) return false;
 		const candidate = BUILTIN_SLASH_COMMANDS_BY_NAME.get(slash.name);
 		const extensionCmd = this.host.extensionRunner?.getCommand(slash.name);
 		const hasArgs = slash.args.trim().length > 0;
-		if (candidate?.exact && hasArgs) {
-			return !extensionCmd || extensionCmd.concurrency === "always";
-		}
+		if (candidate?.exact && hasArgs) return extensionCmd?.concurrency === "always";
 		if (candidate) return resolveSlashCommandConcurrency(candidate, slash.args) === "always";
 		return extensionCmd?.concurrency === "always";
 	}
@@ -113,12 +111,6 @@ export class EditorSubmitRouter {
 		const candidate = slash && BUILTIN_SLASH_COMMANDS_BY_NAME.get(slash.name);
 		const extensionCmd = slash ? this.host.extensionRunner?.getCommand(slash.name) : undefined;
 		const hasArgs = slash ? slash.args.trim().length > 0 : false;
-		if (candidate?.exact && hasArgs && !extensionCmd) {
-			this.host.editor.addToHistory?.(original.text, original.pasted);
-			this.host.editor.setText("");
-			this.host.showWarning(`/${candidate.name} does not accept arguments.`);
-			return;
-		}
 		const builtin = candidate?.exact && hasArgs ? undefined : candidate;
 		const builtinConcurrency = builtin && slash ? resolveSlashCommandConcurrency(builtin, slash.args) : undefined;
 		const action = slash && (!hasArgs || builtin) ? this.commands.get(slash.name) : undefined;

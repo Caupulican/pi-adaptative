@@ -3094,11 +3094,12 @@ async function verifyAccountPreflightAbort(world: HarnessWorld, agentDir: string
 		const claimPhase = `mode-account-preflight-${closeFirst ? "closed" : "control"}`;
 		const claimRequestMark = world.systemOne.decoded.length;
 		const controlPrompt = "Run the account preflight control.";
-		world.systemOne.enterPhase(claimPhase, closeFirst ? {} : NO_DELIVERY_CLAIMS, {
+		const { states_files_changed: _omittedOnZeroTools, ...expectedPreflightClaims } = NO_DELIVERY_CLAIMS;
+		world.systemOne.enterPhase(claimPhase, closeFirst ? {} : expectedPreflightClaims, {
 			expect: ({ state, questions }) => {
 				expect(closeFirst, "the closed preflight publishes no answer to judge").toBe(false);
 				expect(Object.keys(questions).sort(), "the live preflight reaches the real claim question pack").toEqual(
-					Object.keys(NO_DELIVERY_CLAIMS).sort(),
+					Object.keys(expectedPreflightClaims).sort(),
 				);
 				const ownerEntries = created.sessionManager
 					.getBranch()

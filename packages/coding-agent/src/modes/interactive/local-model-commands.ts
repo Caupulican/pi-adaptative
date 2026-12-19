@@ -109,7 +109,8 @@ export interface AssignRoleHost {
 
 /** Seam for the fitness probe + role-selector flow — matches the fitness-probe-gate test. */
 export interface RunFitnessHost {
-	readonly session: Pick<AgentSession, "probeToolCalling" | "runModelFitness">;
+	readonly session: Pick<AgentSession, "probeToolCalling" | "runModelFitness"> &
+		Partial<Pick<AgentSession, "isStreaming" | "isCompacting" | "isRetrying" | "getForegroundActivity">>;
 	readonly modelRegistry?: LocalModelCommandsModelSource;
 	readonly settingsManager: LocalModelCommandsSettingsSource;
 	readonly chatContainer: Container;

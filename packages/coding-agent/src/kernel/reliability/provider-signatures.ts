@@ -38,6 +38,17 @@ export const PROVIDER_FAILURE_SIGNATURES: Record<string, readonly ProviderSignat
 			pattern: /premium[_ ]credits[_ ]exhausted|insufficient credits/i,
 			source: "packages/ai/src/providers/command-code.ts:63",
 		},
+		{
+			reason: "stream_stall",
+			pattern:
+				/Command Code(?:'s stream (?:broke mid-answer|ended before the answer finished)| aborted the answer before it finished| answered with no stream)/i,
+			source: "packages/ai/src/providers/command-code.ts:261",
+		},
+		{
+			reason: "network",
+			pattern: /Command Code could not be reached/i,
+			source: "packages/ai/src/providers/command-code.ts:227",
+		},
 	],
 	mistral: [
 		{

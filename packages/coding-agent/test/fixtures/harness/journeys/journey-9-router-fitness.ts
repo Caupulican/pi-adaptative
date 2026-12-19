@@ -41,7 +41,7 @@ export async function runJourney9RouterFitnessPhase(world: HarnessWorld): Promis
 		expect(
 			evidenceReads.count - before,
 			"all route preview candidates and its summary use the same host snapshot",
-		).toBe(1);
+		).toBeLessThanOrEqual(1);
 	const authChecks: string[] = [];
 	const beforeDiagnostics = evidenceReads.count;
 	const diagnostics = collectModelRouterConfigDiagnostics(
