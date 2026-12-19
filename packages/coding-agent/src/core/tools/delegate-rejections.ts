@@ -7,13 +7,13 @@
  * `skipReason` code; a skip reason that carries a value (`code:value`) is split at its first colon.
  */
 
+import type { CommsErrCode, CommsHintCode } from "../../kernel/provider-prompt-contracts.ts";
+import { WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import { type CommsErrRecord, commsErr } from "../comms/comms-records.ts";
 import { MAX_WORKER_MESSAGE_CHARS } from "../delegation/worker-agent-message-options.ts";
 import { laneWorkerRefusalSkipRemedy } from "../model-capability.ts";
 import { WORKER_CHECKPOINT_CAPACITY } from "../orchestration/checkpoint-retention.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
-import type { CommsErrCode, CommsHintCode } from "../provider-prompt-contracts.ts";
-import { WORKER_BRIEF_GUIDANCE } from "./assign-tool-name.ts";
 
 const START_EXAMPLE = '{"action":"start","instructions":"<worker brief>"}';
 const MODEL_START_EXAMPLE = '{"action":"start","model":"sol","instructions":"<worker brief>"}';

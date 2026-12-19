@@ -2,8 +2,8 @@ import { type Static, type TSchema, Type } from "typebox";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageBroker } from "../delegation/bot-message-contract.ts";
 import { leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { operationJsonResult } from "../util/operation-result.ts";
 import { LEAD_PROPERTIES } from "./bot.ts";
-import { operationJsonResult } from "./operation-result.ts";
 
 const PEER_ACTIONS = [Type.Literal("list"), Type.Literal("send"), Type.Literal("reply")];
 const LEADER_ACTIONS = [...PEER_ACTIONS, Type.Literal("ask_root")];

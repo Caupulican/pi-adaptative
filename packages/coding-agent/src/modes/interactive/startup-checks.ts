@@ -11,7 +11,6 @@
 
 import type { Container, MarkdownTheme, TUI } from "@caupulican/pi-tui";
 import { getCapabilities, hyperlink, Markdown, Spacer, Text } from "@caupulican/pi-tui";
-import { APP_NAME, getAgentDir, isRunningManagedStandaloneRelease, VERSION } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
@@ -22,6 +21,12 @@ import type {
 	ResourceProfileSettings,
 	Settings,
 } from "../../core/settings/settings-schema.ts";
+import {
+	APP_NAME,
+	getAgentDir,
+	isRunningManagedStandaloneRelease,
+	VERSION,
+} from "../../core/storage/runtime-config.ts";
 import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
 import { hasProjectTrustInputs } from "../../core/trust-manager.ts";
 import type { SessionManager } from "../../kernel/node.ts";

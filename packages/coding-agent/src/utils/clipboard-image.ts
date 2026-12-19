@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { readFileSync, unlinkSync } from "fs";
 import { join } from "path";
 
-import { getAgentDir } from "../config.ts";
+import { getAgentDir } from "../core/storage/runtime-config.ts";
 import { clipboard } from "./clipboard-native.ts";
 import { baseMimeType, IMAGE_MIME_TYPES, imageExtension } from "./mime.ts";
 import { loadPhoton } from "./photon.ts";

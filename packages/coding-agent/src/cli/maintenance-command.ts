@@ -4,7 +4,7 @@
  * ledger's database). And a command refuses a request it cannot serve in one line, never as a crash.
  */
 
-import { APP_NAME } from "../config.ts";
+import { APP_NAME } from "../core/storage/runtime-config.ts";
 import { DECISIONS_COMMAND } from "../kernel/cli-command-ids.ts";
 
 export const ACCOUNTING_RECONCILE_HELP =

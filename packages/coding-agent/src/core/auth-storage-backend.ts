@@ -6,9 +6,9 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
-import { getAgentDir } from "../config.ts";
 import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { normalizePath } from "../utils/paths.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import {
 	acquireFileLockSync,
 	LOW_LATENCY_FILE_LOCK_OPTIONS,

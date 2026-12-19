@@ -17,8 +17,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { judgeOwner } from "../../kernel/reliability/owner-identity.ts";
-import { type ExecResult, execCommand, withoutInheritedGitLocation } from "../exec.ts";
 import { withFileLock } from "../util/atomic-file.ts";
+import { type ExecResult, execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 import {
 	type AbortSyncResult,
 	type BindLaneWorkerResult,

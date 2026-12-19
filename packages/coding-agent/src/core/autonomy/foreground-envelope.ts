@@ -1,4 +1,4 @@
-import type { HarnessCapability } from "../capability-contract.ts";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import { requiredEnvelopeCapabilities } from "../tool-capability-policy.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 

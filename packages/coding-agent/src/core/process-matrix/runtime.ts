@@ -28,6 +28,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { getParentPid, getParentSessionId, getProcessTaskRef } from "../../kernel/process-identity.ts";
 import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { judgeOwner, ownProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { isPositiveSafePid, type ProcessObservation } from "../../kernel/reliability/process-tree.ts";
@@ -35,7 +36,6 @@ import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isAgentIdentity } from "../orchestration/agent-resume.ts";
 import type { AgentIdentityContract } from "../orchestration/contracts.ts";
-import { getParentPid, getParentSessionId, getProcessTaskRef } from "../process-identity.ts";
 import type { ResolvedProcessMatrixSettings } from "../settings/settings-schema.ts";
 import { type RepeatingAlarm, repeatEvery, SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isPositiveSafeInteger } from "../util/value-guards.ts";
@@ -83,7 +83,7 @@ export {
 	PI_PARENT_PID_ENV,
 	PI_PARENT_SESSION_ENV,
 	PI_TASK_REF_ENV,
-} from "../process-identity.ts";
+} from "../../kernel/process-identity.ts";
 
 /** Storage boundary for the process-matrix coordinator. Runtime state transitions depend on this
  * port, while the filesystem adapter remains the single production implementation. */

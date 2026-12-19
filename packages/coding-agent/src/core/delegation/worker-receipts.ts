@@ -4,11 +4,11 @@
  * report says about a command against what the receipt holds (exit code, error state).
  */
 
+import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import { isCheckCommand, proofCommandEdge, pythonCodeFacts, scriptStakesFromDetail } from "../proof/proof-stakes.ts";
 import { containsCredential } from "../system-one/projector.ts";
-import { shellWord } from "../tools/shell-command-parser.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {

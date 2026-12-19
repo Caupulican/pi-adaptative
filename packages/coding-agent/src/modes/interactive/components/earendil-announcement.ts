@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { Container, Image, Spacer, Text } from "@caupulican/pi-tui";
-import { getBundledInteractiveAssetPath } from "../../../config.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { getBundledInteractiveAssetPath } from "../../../core/storage/runtime-config.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 

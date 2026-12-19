@@ -4,7 +4,7 @@
  * against the command names is a type fact, so a missing or leftover entry does not compile.
  */
 
-import { APP_NAME } from "../../../config.ts";
+import { APP_NAME } from "../../storage/runtime-config.ts";
 import type { InterfaceText } from "../interface-text.ts";
 
 export const COMMANDS = {

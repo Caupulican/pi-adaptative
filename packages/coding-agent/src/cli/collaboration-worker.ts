@@ -1,7 +1,6 @@
 import { isAbsolute, join, resolve } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { getAgentDir } from "../config.ts";
 import type { CollaborationBackend } from "../core/collaboration/backend.ts";
 import { resolveCollaborationBackend } from "../core/collaboration/backend-resolver.ts";
 import { stopCollaborationAgent } from "../core/collaboration/coordinator.ts";
@@ -10,6 +9,7 @@ import { requestTurnKnowledge, turnExpectsKnowledge } from "../core/collaboratio
 import { memberPeerInvocation } from "../core/collaboration/peer-credential-store.ts";
 import { COLLABORATION_WORK_RUN } from "../core/collaboration/state-directory.ts";
 import { executeCollaborationTurn } from "../core/collaboration/turn-runner.ts";
+import { getAgentDir } from "../core/storage/runtime-config.ts";
 import { readOwnProcessStartTime } from "../kernel/reliability/process-tree.ts";
 import { watchPath } from "../utils/fs-watch.ts";
 import { acquireWorkRun } from "../utils/work-directory.ts";

@@ -23,7 +23,6 @@ import { existsSync, readFileSync } from "fs";
 import { dirname, join } from "path";
 import { Compile } from "typebox/compile";
 import { isDeepStrictEqual } from "util";
-import { getAgentDir } from "../config.ts";
 import { warnDeprecation } from "../utils/deprecation.ts";
 import { stripJsonComments } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
@@ -68,6 +67,7 @@ import {
 	resolveConfigValueUncached,
 } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 
 // Schema for custom model definition
 const DEFAULT_MODEL_CONTEXT_WINDOW = 128000;

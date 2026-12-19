@@ -1,9 +1,9 @@
 /** Bounded proposal extraction; the collection coordinator owns admission and persistence. */
 import type { Api, Model } from "@caupulican/pi-ai";
 import { Type } from "typebox";
+import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { AgentTool } from "../../kernel/types.ts";
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
 import type { RequestSpendBudget } from "../cost/request-spend-budget.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
 import { isCompleteOwnerSource, type OwnerEvidenceRecord } from "../learning/owner-evidence-ledger.ts";

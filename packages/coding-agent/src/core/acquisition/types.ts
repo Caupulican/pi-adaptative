@@ -1,4 +1,4 @@
-import type { ShellCommandDialect } from "../tools/shell-command-parser.ts";
+import type { ShellCommandDialect } from "../../kernel/tool-contracts/shell-command-parser.ts";
 
 export type AcquisitionDisposition = "allow" | "rewrite_safe_route" | "deny";
 

@@ -18,7 +18,6 @@ import {
 	setKeybindings,
 	Text,
 } from "@caupulican/pi-tui";
-import { APP_NAME, APP_TITLE, VERSION } from "../../config.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { shouldDisplayCustomMessageInChat } from "../../core/bots/bot-notice-routing.ts";
@@ -50,6 +49,7 @@ import { formatMissingSessionCwdPrompt, type MissingSessionCwdError } from "../.
 import { SessionImageStore } from "../../core/session-image-store.ts";
 import { getSessionRole } from "../../core/session-role.ts";
 import type { SelfModificationSettings } from "../../core/settings/settings-schema.ts";
+import { APP_NAME, APP_TITLE, VERSION } from "../../core/storage/runtime-config.ts";
 import { collectSelfModificationSourceCandidates } from "../../core/system-prompt-builder.ts";
 import { observeTaskStepsContract } from "../../core/tasks/task-contract-monitor.ts";
 import { describeCause, type TerminalWarnings } from "../../core/terminal-warnings.ts";

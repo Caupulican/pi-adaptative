@@ -22,7 +22,6 @@ import { promptConfirm } from "./cli/prompt-confirm.ts";
 import { initializeRuntimeChildChannel } from "./cli/runtime-channel.ts";
 import { applyRuntimeRestartArgs, bindInteractiveRuntimeRestart } from "./cli/runtime-restart.ts";
 import { superviseInteractiveRuntime } from "./cli/runtime-supervision.ts";
-import { ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./config.ts";
 import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "./core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
@@ -57,12 +56,12 @@ import { SessionHostedError } from "./core/orchestration/session-bundle-lifecycl
 import { retryOnSessionHomeChange } from "./core/orchestration-homes.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { exitProcess, type ProcessEndReason, thrownDetail } from "./core/process-end-recorder.ts";
-import { getOrchestrationAgentId } from "./core/process-identity.ts";
 import type { ResumablePayload } from "./core/process-matrix/codes.ts";
 import { launchResumablePiAgent } from "./core/process-matrix/resume-launcher.ts";
 import type { ResumeWorkerLaunchOutcome } from "./core/process-matrix/runtime.ts";
 import { getSelfLaunchTarget } from "./core/process-matrix/self-launch-target.ts";
 import { applyResourceProfileOptions } from "./core/resource-profile-blocks.ts";
+import { closeTypeSafePool } from "./core/review/typesafe-pool.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
 import { sweepSessionBundles } from "./core/session-bundle-retention.ts";
 import {
@@ -85,11 +84,13 @@ import { SessionSupervisionRuntime } from "./core/session-supervision-runtime.ts
 import { hostedSessionRefusal, hostedSessionRefusalOf } from "./core/session-switch-failures.ts";
 import { readGlobalProjectTrustDefault } from "./core/settings/settings-storage.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
 import { describeCause, neutralizeControls, TerminalWarnings } from "./core/terminal-warnings.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts";
 import { getBoundWorktreeLaneKey } from "./core/worktree-sync/lane-binding.ts";
 import { CiSessionResource } from "./host/ci/ci-session-resource.ts";
+import { getOrchestrationAgentId } from "./kernel/process-identity.ts";
 import { probeProcessLiveness } from "./kernel/reliability/process-tree.ts";
 import { assertValidSessionId, type SessionInfo, type SessionManager } from "./kernel/session/session-manager.ts";
 import { isTruthyEnvFlag } from "./kernel/utils/environment-flags.ts";
@@ -151,7 +152,7 @@ export async function disposeRuntimeAndExit(
 	detail = "",
 ): Promise<never> {
 	const failures: unknown[] = [];
-	for (const dispose of [() => runtime.dispose(), () => disposeHttpDispatcher()]) {
+	for (const dispose of [() => runtime.dispose(), () => disposeHttpDispatcher(), () => closeTypeSafePool()]) {
 		try {
 			await dispose();
 		} catch (error) {

@@ -13,7 +13,7 @@ import {
 	type OwnerInputId,
 	type OwnerInputLedger,
 } from "../owner-input-ledger.ts";
-import { captureActiveSessionBranch, isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
+import { captureActiveSessionBranch, isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import { type LiveRunOrigin, turnOriginOf } from "../turn-origin.ts";
 import { isPathWithinScope, realPathIdentity } from "./path-scope.ts";
 

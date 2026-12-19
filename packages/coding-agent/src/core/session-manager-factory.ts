@@ -1,5 +1,4 @@
 import { dirname, resolve } from "node:path";
-import { getAgentDir, getSessionsDir } from "../config.ts";
 import {
 	ownerOrchestrationHome,
 	ownerSessionStorageRoots,
@@ -15,6 +14,7 @@ import {
 import { botHomeAt } from "./bots/bot-home.ts";
 import { continueBotSession } from "./bots/bot-session-open.ts";
 import { sessionStorageRootsOfDir, sessionStorageRootsOfFile } from "./orchestration-homes.ts";
+import { getAgentDir, getSessionsDir } from "./storage/runtime-config.ts";
 
 /**
  * Host-layer defaulting for SessionManager.

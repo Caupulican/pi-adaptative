@@ -1,8 +1,6 @@
 // Core session management
 
 export { type Args, parseArgs } from "./cli/args.ts";
-// Config paths
-export { getAgentDir, VERSION } from "./config.ts";
 export {
 	AgentSession,
 	type AgentSessionConfig,
@@ -369,7 +367,6 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
-export { PI_ORCHESTRATION_AGENT_ID_ENV } from "./core/process-identity.ts";
 export {
 	ACTIVE_TURN_TTL_MS,
 	AUTO_RELOAD_COORDINATOR_TTL_MS,
@@ -495,6 +492,8 @@ export {
 	type SkillFrontmatter,
 } from "./core/skills.ts";
 export { createSyntheticSourceInfo, type PathMetadata } from "./core/source-info.ts";
+// Config paths
+export { getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
 export {
 	type HookExecutionOptions,
 	IntegrityHookCoordinator,
@@ -660,6 +659,7 @@ export {
 	shouldCompact,
 	type ThinkingLevelChangeEntry,
 } from "./kernel/node.ts";
+export { PI_ORCHESTRATION_AGENT_ID_ENV } from "./kernel/process-identity.ts";
 export { SessionMutationBusyError } from "./kernel/session/session-append-order.ts";
 // Main entry point
 export { type MainOptions, main } from "./main.ts";

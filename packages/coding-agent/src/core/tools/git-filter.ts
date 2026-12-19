@@ -2,28 +2,32 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, rmSync, type WriteStream } from "node:fs";
 import { join, resolve } from "node:path";
-import { getAgentDir } from "../../config.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
-import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
-import { createSafeWriteStream, endWriteStream } from "../../utils/safe-write-stream.ts";
-import { trackDetachedChild, untrackDetachedChild } from "../../utils/shell.ts";
-import { getProcessWorkRun } from "../../utils/work-directory.ts";
-import {
-	createScopedPersistedOutputMask,
-	getScopedToolStreamsDirectory,
-	MaskedOutputStream,
-} from "./persisted-output-mask.ts";
 import {
 	hasShellOnlySyntax,
 	isChangeDirectoryInvocation,
 	parseShellCommandSequence,
 	shellWord,
-} from "./shell-command-parser.ts";
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
+import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
+import { createSafeWriteStream, endWriteStream } from "../../utils/safe-write-stream.ts";
+import { trackDetachedChild, untrackDetachedChild } from "../../utils/shell.ts";
+import { getProcessWorkRun } from "../../utils/work-directory.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
+import {
+	createScopedPersistedOutputMask,
+	getScopedToolStreamsDirectory,
+	MaskedOutputStream,
+} from "./persisted-output-mask.ts";
 import { acquireShellSessionLanes } from "./shell-lane-pool.ts";
 import { createShellOutputDecoder } from "./shell-output-decoder.ts";
 import { getOrCreateWindowsShellState, resolveEffectiveCwd } from "./windows-shell-state.ts";
 
-export { isComplexShellCommand, parseCommandPrefixes, tokenizeCommand } from "./shell-command-parser.ts";
+export {
+	isComplexShellCommand,
+	parseCommandPrefixes,
+	tokenizeCommand,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 
 /**
  * Retention budget for git output held in memory while filtering. Output beyond

@@ -1,7 +1,7 @@
 /** English command descriptions, checked against the built-in names and shared by command surfaces. */
 
-import { APP_NAME } from "../../../config.ts";
 import type { BuiltinCommandName } from "../../slash-commands.ts";
+import { APP_NAME } from "../../storage/runtime-config.ts";
 
 export const COMMANDS = {
 	settings: "Open settings menu",

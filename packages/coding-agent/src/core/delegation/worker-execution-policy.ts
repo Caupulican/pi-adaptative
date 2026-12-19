@@ -1,8 +1,9 @@
 import { join } from "node:path";
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
+import { HARNESS_CAPABILITIES } from "../../kernel/capability-contract.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { privateMemoryPaths } from "../autonomy/lane-private-paths.ts";
 import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
-import { HARNESS_CAPABILITIES } from "../capability-contract.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import {
@@ -31,7 +32,6 @@ import {
 	requiredEnvelopeCapabilities,
 	toolSurvivesReadOnly,
 } from "../tool-capability-policy.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { isWorkerProcessToolAllowed } from "../worker-tool-ceiling.ts";
 import { intersectPathScopes, resolveWorkerWorkspacePath, workerMachinePathRoots } from "./worker-machine-scope.ts";
 import {

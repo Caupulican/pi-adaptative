@@ -6,11 +6,11 @@ import {
 	fetchCommandCodeCatalog,
 	projectCommandCodeCatalog,
 } from "@caupulican/pi-ai/command-code-catalog";
-import { VERSION } from "../../config.ts";
 import { isTruthyEnvFlag } from "../../kernel/utils/environment-flags.ts";
 import { isOfflineModeEnabled } from "../../utils/managed-tool-policy.ts";
 import type { AuthStorage } from "../auth-storage.ts";
 import { cacheFile } from "../storage/agent-paths.ts";
+import { VERSION } from "../storage/runtime-config.ts";
 import { withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPositiveSafeInteger, isRecordObject } from "../util/value-guards.ts";

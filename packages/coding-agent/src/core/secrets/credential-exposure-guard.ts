@@ -8,6 +8,14 @@ import {
 	type ExecutionContext,
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
+import {
+	MAX_TRACKED_DIRECTORIES,
+	redirectTakesTarget,
+	type ShellCommandDialect,
+	type ShellToken,
+	tokenizeShellCommand,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { extractToolPathArguments } from "../autonomy/envelope-enforcement.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { type SourceDialect, sourceDialectOf } from "../security/source-scanner.ts";
@@ -17,14 +25,6 @@ import {
 	type ShellContentSearchTool,
 	type ShellSearchInvocationScope,
 } from "../tools/search-command-guard.ts";
-import {
-	MAX_TRACKED_DIRECTORIES,
-	redirectTakesTarget,
-	type ShellCommandDialect,
-	type ShellToken,
-	tokenizeShellCommand,
-} from "../tools/shell-command-parser.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { isPathProbeMiss } from "../util/filesystem-errors.ts";
 import { isRecordObject as isRecord } from "../util/value-guards.ts";
 import {

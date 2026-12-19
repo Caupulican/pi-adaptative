@@ -2,19 +2,12 @@
  * Defines the accounting evidence shapes (origin, source revision, observed usage component, evidence group) and the projection file path derived from a session file.
  */
 import type { Usage } from "@caupulican/pi-ai";
+import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
+
+export type { AccountingOrigin };
 
 export function accountingProjectionPath(sessionFile: string): string {
 	return `${sessionFile}.accounting.json`;
-}
-
-/** A captured origin identifies existing work; it never supplies execution authority. */
-export interface AccountingOrigin {
-	readonly sessionId: string;
-	readonly entryId?: string;
-	readonly goalId?: string;
-	readonly taskId?: string;
-	readonly toolCallId?: string;
-	readonly operationId?: string;
 }
 
 export interface AccountingSourceRevision {

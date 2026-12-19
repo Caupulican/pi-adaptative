@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CONFIG_DIR_NAME } from "../../config.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
+import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
 import type { OrchestrationProfile } from "./contracts.ts";

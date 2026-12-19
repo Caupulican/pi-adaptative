@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import { MAX_PROACTIVITY_PREFERENCES_CHARS } from "../settings/settings-rules.ts";
 import type { ProactivitySettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
-import { operationTextResult as result } from "../tools/operation-result.ts";
+import { operationTextResult as result } from "../util/operation-result.ts";
 import { withProactivityChange } from "./proactivity-settings.ts";
 
 export const PROACTIVITY_TOOL_NAME = "proactivity";

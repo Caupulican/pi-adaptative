@@ -20,7 +20,7 @@ import {
 } from "../orchestration/work-state-projection.ts";
 import { activeRootPlan, planLastActivityAt } from "../plan/plan-view.ts";
 import { getLatestEvidenceBundleSnapshot } from "../research/session-evidence-bundle.ts";
-import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
+import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
 import { getLatestTaskStepsStateSnapshot } from "../tasks/session-task-state.ts";
 import type { OpenTaskStepProjection } from "../tasks/task-projection.ts";
 import type { GoalAutoContinueState } from "./goal-auto-continue-state.ts";

@@ -48,6 +48,7 @@ import { sessionStorageRootsOfFile } from "../../core/orchestration-homes.ts";
 import { hostedSessionRefusal } from "../../core/session-switch-failures.ts";
 import type { TreeNavigationResult } from "../../core/session-tree-navigator.ts";
 import type { ModelFavorite, TreeFilterMode } from "../../core/settings/settings-schema.ts";
+import { isForegroundTurnLive } from "../../core/slash-commands.ts";
 import { sessionsDir } from "../../core/storage/agent-paths.ts";
 import { parseTaskCommand } from "../../core/tasks/task-command.ts";
 import {
@@ -383,6 +384,13 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 				if (entryId === realLeafId) {
 					done();
 					host.showStatus(words.alreadyHere);
+					return;
+				}
+				// Keep tree inspection non-blocking; block branch navigation/summarization while a turn is live.
+				if (isForegroundTurnLive(host.session)) {
+					host.showStatus(
+						`Wait for the active turn to finish or abort it (${keyText("app.interrupt")}) before navigating or summarizing to another branch.`,
+					);
 					return;
 				}
 

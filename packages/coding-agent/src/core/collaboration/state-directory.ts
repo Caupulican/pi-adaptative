@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { ENV_AGENT_DIR, getAgentDir } from "../../config.ts";
 import { getWorkRunDir } from "../../utils/work-directory.ts";
+import { ENV_AGENT_DIR, getAgentDir } from "../storage/runtime-config.ts";
 
 export function ensureCollaborationDirectory(directory: string, label: string): void {
 	mkdirSync(directory, { recursive: true, mode: 0o700 });

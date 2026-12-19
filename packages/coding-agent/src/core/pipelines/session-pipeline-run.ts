@@ -4,7 +4,7 @@ import {
 	decodeSessionSnapshotPayload,
 	getLatestSessionSnapshotOnBranch,
 	type SessionSnapshotCodec,
-} from "../session-snapshot.ts";
+} from "../storage/session-snapshot.ts";
 import { clonePipelineRun, isPipelineRun, PIPELINE_RUN_CUSTOM_TYPE, type PipelineRun } from "./types.ts";
 
 const PIPELINE_RUN_SNAPSHOT_CODEC: SessionSnapshotCodec<PipelineRun, "run"> = {

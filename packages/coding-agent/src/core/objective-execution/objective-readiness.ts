@@ -11,8 +11,8 @@
  */
 
 import { isAbsolute } from "node:path";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import { pathScopesOverlap, safeRealpathSync } from "../autonomy/path-scope.ts";
-import type { HarnessCapability } from "../capability-contract.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { discoverWorkRepository } from "../system-one/work-diff.ts";
 import { capabilityRepositoryEffect, strongestRepositoryEffect, toolRepositoryEffect } from "./repository-effect.ts";

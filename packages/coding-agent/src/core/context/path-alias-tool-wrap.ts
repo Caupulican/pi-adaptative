@@ -4,8 +4,8 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AgentTool } from "../../kernel/index.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { collectUnknownAliasTokensInPathParams, expandParams, type PathAliasTable } from "./path-alias-table.ts";
 
 const MAX_REPORTED_UNKNOWN_TOKENS = 3;

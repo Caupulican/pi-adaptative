@@ -13,11 +13,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Container, TUI } from "@caupulican/pi-tui";
-import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ExtensionRunner } from "../../core/extensions/index.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { SettingsScope } from "../../core/settings/settings-schema.ts";
+import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { confirmResourceChange, type InteractiveSelectionHost } from "./interactive-selection-prompts.ts";

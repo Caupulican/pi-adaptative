@@ -4,7 +4,7 @@ import { BOT_TOOL_NAME, type BotToolPort, botCreationRequestFrom } from "../bots
 import { BotUnreachableError } from "../bots/bot-unreachable.ts";
 import { leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { operationJsonResult } from "./operation-result.ts";
+import { operationJsonResult } from "../util/operation-result.ts";
 
 /** The `lead` fields of the bot tool; the bot_message tool's `lead` action takes the same fields. */
 // Both tools validate every lead through leadRequestFrom, including field sizes and numeric bounds.

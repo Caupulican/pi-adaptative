@@ -16,12 +16,6 @@ import {
 	type GoalState,
 } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot, getLatestGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
-import {
-	FOLLOW_THROUGH_RULE,
-	LOCAL_TEST_RULE,
-	TASK_OWNERSHIP_RULE,
-	WORKER_ESCALATION_RULE,
-} from "../../../../src/core/provider-prompt-contracts.ts";
 import { ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import {
@@ -29,6 +23,12 @@ import {
 	WIN32_TRANSIENT_RETRY_MIN_MS,
 } from "../../../../src/core/util/win32-transient-fs.ts";
 import { syncStorePaths } from "../../../../src/core/worktree-sync/store.ts";
+import {
+	FOLLOW_THROUGH_RULE,
+	LOCAL_TEST_RULE,
+	TASK_OWNERSHIP_RULE,
+	WORKER_ESCALATION_RULE,
+} from "../../../../src/kernel/provider-prompt-contracts.ts";
 import { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import type { ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
 import { calls, createBarrier, phasedReply, text } from "../scripted-provider.ts";

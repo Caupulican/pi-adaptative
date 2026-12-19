@@ -13,6 +13,8 @@ import type {
 	WorkerToolAdapterFactorySpec,
 	WorkerToolAdapterSourcesSpec,
 } from "../../kernel/tool-catalog-port.ts";
+import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import type { CodeModeSourceTool } from "../codemode/catalog.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
@@ -34,7 +36,6 @@ import { mutationScopeForWorktree } from "./file-mutation-queue.ts";
 import { createFindTool, type FindToolOptions } from "./find.ts";
 import { createGrepTool, type GrepToolOptions } from "./grep.ts";
 import { createLookupToolDefinition } from "./lookup.ts";
-import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "./lookup-tool-name.ts";
 import { createLsTool, type LsToolOptions } from "./ls.ts";
 import type { NestedCallHost } from "./nested-tool-call.ts";
 import { createPythonTool, type PythonToolOptions } from "./python.ts";
@@ -54,7 +55,6 @@ import {
 import { createSystemOneToolDefinition } from "./systemone.ts";
 import { createToolSchemaSearchDefinition } from "./tool_search.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { wrapToolExecution } from "./tool-execution-wrapper.ts";
 import { createWebSearchTool } from "./web-search.ts";
 import { createWebFetchTool } from "./webfetch.ts";
 import { createWriteTool } from "./write.ts";

@@ -1,11 +1,11 @@
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
-import { getAgentDir } from "../../config.ts";
 import { killTree } from "../../kernel/reliability/process-tree.ts";
 import { runBoundedCommand, spawnProcess, waitForChildProcess } from "../../utils/child-process.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { getToolPath } from "../../utils/tools-manager.ts";
 import { collaborationDir } from "../storage/agent-paths.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { reportTerminalFailure } from "../terminal-warnings.ts";
 import { writeFileAtomic } from "../util/atomic-file.ts";
 import { CollaborationBackendError } from "./backend.ts";

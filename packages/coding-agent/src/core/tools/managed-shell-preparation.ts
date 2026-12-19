@@ -1,7 +1,11 @@
 import { delimiter, dirname, isAbsolute } from "node:path";
+import {
+	parseShellInvocationPrefixes,
+	type ShellToken,
+	tokenizeShellCommand,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 import type { ManagedToolResolver } from "../../utils/tools-manager.ts";
 import { resolveManagedSearchTool } from "./managed-search-tool.ts";
-import { parseShellInvocationPrefixes, type ShellToken, tokenizeShellCommand } from "./shell-command-parser.ts";
 
 function executableName(value: string): string {
 	return (

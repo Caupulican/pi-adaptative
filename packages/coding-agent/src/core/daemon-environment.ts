@@ -28,14 +28,14 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter } from "node:path";
 import { findEnvKeys, getProviders } from "@caupulican/pi-ai";
-import { isPathWithinScope } from "./autonomy/path-scope.ts";
-import { HARNESS_LAUNCH_ENV_KEYS, RUNTIME_SUPERVISOR_ENV } from "./harness-environment.ts";
 import {
 	PI_ORCHESTRATION_AGENT_ID_ENV,
 	PI_PARENT_PID_ENV,
 	PI_PARENT_SESSION_ENV,
 	PI_TASK_REF_ENV,
-} from "./process-identity.ts";
+} from "../kernel/process-identity.ts";
+import { isPathWithinScope } from "./autonomy/path-scope.ts";
+import { HARNESS_LAUNCH_ENV_KEYS, RUNTIME_SUPERVISOR_ENV } from "./harness-environment.ts";
 import { getConfigValueEnvVarNames } from "./resolve-config-value.ts";
 import { PI_SESSION_ROLE_ENV } from "./session-role.ts";
 import { isRecordObject } from "./util/value-guards.ts";

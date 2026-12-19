@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
-import { getAgentDir } from "../config.ts";
 import { DEFAULT_COMPACTION_SETTINGS } from "../kernel/compaction/compaction.ts";
+import type { CoworkSettings } from "../kernel/cowork-contracts.ts";
 import { harnessLog, type LogLevel } from "../kernel/harness-log.ts";
+import { normalizeSteStrictness } from "../kernel/provider-prompt-contracts.ts";
 import { normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { type ChannelPolicyResolution, resolveChannelPolicies } from "./channels/channel-policy.ts";
@@ -17,7 +18,6 @@ import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { compileWorkerModelPinPolicy, type WorkerModelPinPolicy } from "./orchestration/worker-model-pins.ts";
 import { resolveActAheadSettings, resolveProactivityFeedbackSettings } from "./proactivity/proactivity-settings.ts";
 import { ProfileRegistry, readExternalProfiles } from "./profile-registry.ts";
-import { normalizeSteStrictness } from "./provider-prompt-contracts.ts";
 import { mergeResourceProfileMap, mergeResourceProfileSettings } from "./resource-profile-blocks.ts";
 import { isWorkerSession } from "./session-role.ts";
 import {
@@ -204,9 +204,10 @@ import {
 	type ResolvedWorkerOutcomeSettings,
 	resolveWorkerOutcomeSettings,
 } from "./settings/worker-outcome-settings.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import { isSystemOneEnabled, type SystemOneProviderChoice } from "./system-one/access.ts";
 import type { ToolkitScript } from "./toolkit/script-registry.ts";
-import type { FileEncodingRule } from "./tools/file-encoding-metadata.ts";
+import type { FileEncodingRule } from "./util/file-encoding-metadata.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /** The retired worker concurrency keys are reported once per process, however many settings layers or reloads carry them. */
@@ -294,9 +295,7 @@ export class SettingsManager {
 	private profileDiagnosticKeys = new Set<string>();
 	private reportProfileDiagnostic(scope: SettingsErrorScope, message: string): void {
 		const key = `${scope}:${message}`;
-		if (this.profileDiagnosticKeys.has(key)) {
-			return;
-		}
+		if (this.profileDiagnosticKeys.has(key)) return;
 		this.profileDiagnosticKeys.add(key);
 		this.errors.push({ scope, error: new Error(message) });
 	}
@@ -541,12 +540,8 @@ export class SettingsManager {
 	}
 
 	private configuredProfileNames(): string[] | undefined {
-		if (this.runtimeResourceProfiles !== undefined) {
-			return [...this.runtimeResourceProfiles];
-		}
-		if (hasExplicitEmptyActiveResourceProfileSelection(this.globalSettings)) {
-			return [];
-		}
+		if (this.runtimeResourceProfiles !== undefined) return [...this.runtimeResourceProfiles];
+		if (hasExplicitEmptyActiveResourceProfileSelection(this.globalSettings)) return [];
 		const names = normalizeActiveResourceProfiles(this.settings);
 		return names.length > 0 || hasExplicitActiveResourceProfileSelection(this.settings) ? names : undefined;
 	}
@@ -605,9 +600,7 @@ export class SettingsManager {
 	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
-		if (isResourceDisabledByTopLevelOverrides(this.settings, kind, resourcePath, baseDir)) {
-			return true;
-		}
+		if (isResourceDisabledByTopLevelOverrides(this.settings, kind, resourcePath, baseDir)) return true;
 
 		for (const profile of this.resolveActiveResourceProfiles()) {
 			const explicitBlocks = profile?.resources[kind]?.block ?? [];
@@ -673,9 +666,7 @@ export class SettingsManager {
 	}
 
 	setProjectTrusted(trusted: boolean): void {
-		if (this.projectTrusted === trusted) {
-			return;
-		}
+		if (this.projectTrusted === trusted) return;
 
 		this.projectTrusted = trusted;
 		this.modifiedProjectFields.clear();
@@ -864,9 +855,7 @@ export class SettingsManager {
 	getProfileFilePath(profileName: string): string {
 		const normalized = normalizeProfileName(profileName);
 		const profilesDir = this.storage.getProfilesDir?.();
-		if (!profilesDir) {
-			throw new Error("Profiles directory is not configured");
-		}
+		if (!profilesDir) throw new Error("Profiles directory is not configured");
 		return join(resolve(profilesDir), `${normalized}.json`);
 	}
 
@@ -927,9 +916,7 @@ export class SettingsManager {
 		}
 
 		const profilePath = this.getProfileFilePath(name);
-		if (!existsSync(profilePath)) {
-			throw new Error(`Profile not found: ${name}`);
-		}
+		if (!existsSync(profilePath)) throw new Error(`Profile not found: ${name}`);
 		this.mutateProfileFiles(() => rmSync(profilePath, { force: true }));
 		this.rewriteProfileSelections(scope, name);
 	}
@@ -937,15 +924,11 @@ export class SettingsManager {
 	renameProfile(profileName: string, newProfileName: string, scope: ProfilePersistenceScope): void {
 		const oldName = normalizeProfileName(profileName);
 		const newName = normalizeProfileName(newProfileName);
-		if (oldName === newName) {
-			return;
-		}
+		if (oldName === newName) return;
 
 		if (scope === "session") {
 			const profile = this.inlineResourceProfileDefinitions[oldName];
-			if (!profile) {
-				throw new Error(`Profile not found: ${oldName}`);
-			}
+			if (!profile) throw new Error(`Profile not found: ${oldName}`);
 			delete this.inlineResourceProfileDefinitions[oldName];
 			this.inlineResourceProfileDefinitions[newName] = profile;
 			this.rewriteProfileSelections(scope, oldName, newName);
@@ -961,12 +944,8 @@ export class SettingsManager {
 
 		const oldPath = this.getProfileFilePath(oldName);
 		const newPath = this.getProfileFilePath(newName);
-		if (!existsSync(oldPath)) {
-			throw new Error(`Profile not found: ${oldName}`);
-		}
-		if (existsSync(newPath)) {
-			throw new Error(`Profile already exists: ${newName}`);
-		}
+		if (!existsSync(oldPath)) throw new Error(`Profile not found: ${oldName}`);
+		if (existsSync(newPath)) throw new Error(`Profile already exists: ${newName}`);
 		const parsed = parseProfileFileDefinition(readFileSync(oldPath, "utf-8"), oldName);
 		parsed.name = newName;
 		this.mutateProfileFiles(() => {
@@ -1048,17 +1027,13 @@ export class SettingsManager {
 	private markModified(field: keyof Settings, nestedKey?: string): void {
 		this.modifiedFields.add(field);
 		if (nestedKey) {
-			if (!this.modifiedNestedFields.has(field)) {
-				this.modifiedNestedFields.set(field, new Set());
-			}
+			if (!this.modifiedNestedFields.has(field)) this.modifiedNestedFields.set(field, new Set());
 			this.modifiedNestedFields.get(field)!.add(nestedKey);
 		}
 	}
 
 	private assertProjectTrustedForWrite(): void {
-		if (!this.projectTrusted) {
-			throw new Error("Project is not trusted; refusing to write project settings");
-		}
+		if (!this.projectTrusted) throw new Error("Project is not trusted; refusing to write project settings");
 	}
 
 	private recordError(scope: SettingsErrorScope, error: unknown): void {
@@ -1094,9 +1069,7 @@ export class SettingsManager {
 		if (isWorkerSession()) return;
 		this.writeQueue = this.writeQueue
 			.then(() => {
-				if (scope === "project") {
-					this.assertProjectTrustedForWrite();
-				}
+				if (scope === "project") this.assertProjectTrustedForWrite();
 				task();
 				this.clearModifiedScope(scope);
 			})
@@ -1604,6 +1577,26 @@ export class SettingsManager {
 
 	setSystemOneSettings(settings: SystemOneSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "systemOne", () => ({ ...settings }));
+	}
+
+	getOrchestratorProfile(): string | undefined {
+		return this.settings.orchestratorProfile;
+	}
+
+	setOrchestratorProfile(profileId: string | undefined, scope: SettingsScope = "global"): void {
+		this.updateGlobalOrProjectSection(scope, "orchestratorProfile", () => profileId);
+	}
+
+	getCoworkSettings(): CoworkSettings | undefined {
+		return this.settings.cowork;
+	}
+
+	setCoworkSettings(settings: CoworkSettings, scope: SettingsScope = "global"): void {
+		this.updateGlobalOrProjectSection(scope, "cowork", () => ({ ...settings }));
+	}
+
+	getSystemOneFlags(): { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean } | undefined {
+		return this.settings.systemOneFlags;
 	}
 
 	getContextGcSettings() {

@@ -4,7 +4,7 @@ import {
 	appendSessionSnapshot,
 	getLatestSessionSnapshotOnBranch,
 	type SessionSnapshotCodec,
-} from "../session-snapshot.ts";
+} from "../storage/session-snapshot.ts";
 import { cloneTaskStepsState, formatTaskStepsContext, isTaskStepsState, type TaskStepsState } from "./task-state.ts";
 
 export const TASK_STEPS_STATE_CUSTOM_TYPE = "task_steps_state";

@@ -14,6 +14,7 @@ import { BillingFailoverController, ExhaustedProviderRegistry } from "./billing-
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
 import { ForegroundSubmission, type ForegroundSubmissionLease } from "./foreground-submission.ts";
 import { FOREGROUND_WAIT_OVERDUE_MS, watchForegroundWait } from "./foreground-wait.ts";
+import { HARNESS_NOTICE_CUSTOM_TYPE } from "./harness-notice.ts";
 import type { IcmTurnCoordinator } from "./memory/continuous-chat-turn-coordinator.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { ModelRouterFailoverStatus } from "./model-router/status.ts";
@@ -68,11 +69,7 @@ interface ChatTurnStart {
 	readonly alreadyLogged: boolean;
 }
 
-/**
- * The owner's admitted input as this owner hands it to runs (`PendingInputQueueController`). Admitted input goes to the
- * agent's queue only while a run consumes that queue (`hasLiveConsumer`); otherwise it waits here, and the next run that
- * consumes takes it, or this owner starts a delivery run for it once the foreground is idle (`serviceWaitingInput`).
- */
+/** Admitted input handed to the agent queue while a live consumer runs, or started as a delivery run when idle. */
 export interface ForegroundInputPort {
 	/** Whether admitted input waits to be handed: the next input of a kind, in submission order, is decided and not handed. */
 	hasHandableInput(): boolean;
@@ -128,6 +125,7 @@ export interface ForegroundRecoveryControllerDeps
 	isCompacting?: () => boolean;
 	isExtendedBusy?: () => boolean;
 	hasPendingIdleContinuation?: () => boolean;
+	readonly checkCompletionPolicy?: () => { readonly allowed: boolean; readonly summary?: string } | undefined;
 }
 
 /** Owns the complete logical foreground run plus retry/failover/compaction recovery ordering. */
@@ -289,14 +287,7 @@ export class ForegroundRecoveryController {
 		}
 	}
 
-	/**
-	 * Epoch of the currently held submission lease, or undefined when no submission is running.
-	 * Ownership identity for the terminal-handoff delivery boundary
-	 * (`foreground-terminal-handoff-controller.ts`): a delivery folds into the next provider request
-	 * only when its recorded owner epoch equals THIS value at flush time. An absent lease and an
-	 * absent owner epoch are different kinds of "unknown" and must never be compared to each other --
-	 * callers gate on the owner epoch being defined before reaching this getter at all.
-	 */
+	/** Current submission epoch (undefined when idle). Must be defined before comparing to an owner epoch. */
 	getCurrentSubmissionEpoch(): number | undefined {
 		return this.submission?.lease.epoch;
 	}
@@ -362,12 +353,7 @@ export class ForegroundRecoveryController {
 		return { kind: "unavailable", cause: error instanceof Error ? error.message : String(error) };
 	}
 
-	/**
-	 * One auto-retry backoff (`retry.backoff`) on the `foreground-retry` port: its one wake is the backoff's own alarm, which
-	 * holds the process open (a one-shot run waits behind it); the retry's abort ends it `aborted`. Its watchdog reports it
-	 * overdue, naming the attempt, once the delay plus `FOREGROUND_WAIT_OVERDUE_MS` passed with no alarm, and never ends it.
-	 * The owner steer never ends it either (`RETRY_BACKOFF_STEER_EXEMPTION`).
-	 */
+	/** Auto-retry backoff on `foreground-retry`; keepAlive alarm, exempt from owner steers, watchdog reports overdue only. */
 	private async waitRetryBackoff(delayMs: number, signal: AbortSignal): Promise<RetryBackoffEnd> {
 		const clock = (this.deps.timers ?? SYSTEM_TIMER_SOURCE).port("foreground-retry");
 		let elapsed = false;
@@ -548,12 +534,7 @@ export class ForegroundRecoveryController {
 		this.serviceWaitingInput();
 	}
 
-	/**
-	 * Whether a run is inside its delivery rounds, streaming or retrying. Only then does a message handed to the agent's
-	 * queue have a consumer. A held submission lease alone is not one: the submission may still end without a run (an
-	 * extension command, handled input, a failed preflight) or be past its last round (postflight, cleanup). Compaction,
-	 * an answer under evaluation and an armed continuation are busy without any consumer either.
-	 */
+	/** True while a run is in its delivery rounds, streaming, or retrying (a lease alone may have no consumer). */
 	get hasLiveConsumer(): boolean {
 		return this.submission?.consuming === true || this.deps.agent.state.isStreaming || this.isRetrying;
 	}
@@ -572,12 +553,7 @@ export class ForegroundRecoveryController {
 		this.serviceWaitingInput();
 	}
 
-	/**
-	 * The one owner of admitted input that no run holds yet, run on every foreground activity change and on every admission:
-	 * a run that consumes the agent's queue takes it now; with none, an idle foreground starts a delivery run for it, unless a
-	 * submission waits for the foreground (its run takes the input instead). A delivery run starts only for input it was
-	 * handed, so every run it starts ends that input delivered or held.
-	 */
+	/** Hands waiting input to a live consumer or starts an idle delivery run unless another submission is waiting. */
 	private serviceWaitingInput(): void {
 		const input = this.input;
 		if (input === undefined || this.shutdownReason || this.servicingInput || !input.hasHandableInput()) return;
@@ -626,15 +602,7 @@ export class ForegroundRecoveryController {
 		}
 	}
 
-	/**
-	 * A tree navigation takes the history it rewrites; the returned release (idempotent) gives it back. A navigation and a
-	 * run exclude each other at this one owner: while a run owns the history, from its preparation through its last
-	 * delivery round, or a submission prepares the turn of the input it carries (`beginTurnPreparation`), the navigation is
-	 * refused (the run's cleanup, which drains queued extension commands, owns it no longer, nor does a submission's own
-	 * extension command, which runs before its turn is taken); while a navigation holds it, every run waits before it
-	 * begins (`claimRunHistory`) and no submission is admitted. Several navigations may hold it at once: the newest
-	 * supersedes the older ones itself.
-	 */
+	/** Acquires exclusive history-rewrite ownership (idempotent release); mutually exclusive with runs and compaction. */
 	beginHistoryRewrite(): (() => void) & Disposable & { release(): void } {
 		if (this.deps.isCompacting?.() === true)
 			throw new Error(
@@ -1000,7 +968,29 @@ export class ForegroundRecoveryController {
 					available,
 					(message) => this.deps.emit({ type: "warning", message }),
 				);
-				return next ? { kind: "ordinary", message: next } : { kind: "stop" };
+				if (next) return { kind: "ordinary", message: next };
+				const policy = this.deps.checkCompletionPolicy?.();
+				if (policy && !policy.allowed) {
+					if (!atRoundCap() && available()) {
+						return {
+							kind: "ordinary",
+							message: {
+								role: "custom",
+								customType: HARNESS_NOTICE_CUSTOM_TYPE,
+								display: false,
+								content:
+									policy.summary ??
+									"Completion is blocked by an active live cowork review block. Address the blocked file(s) or wait for owner approval.",
+								timestamp: Date.now(),
+							},
+						};
+					}
+					this.deps.emit({
+						type: "warning",
+						message: policy.summary ?? "Completion blocked by live cowork review.",
+					});
+				}
+				return { kind: "stop" };
 			};
 			let stoppedReason: "runtime" | "usage" | undefined;
 			this.activeRunAuthorized = isAuthorized;

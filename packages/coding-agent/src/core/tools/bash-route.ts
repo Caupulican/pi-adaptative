@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import { tokenizeShellCommand } from "./shell-command-parser.ts";
+import { tokenizeShellCommand } from "../../kernel/tool-contracts/shell-command-parser.ts";
 
 /**
  * Where a bash command is served. The default tool surface has no `ls`, `find` or `grep` tool, so a

@@ -16,8 +16,8 @@ import { pipeline } from "node:stream/promises";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { sleep } from "../../utils/sleep.ts";
 import { extractZipFile } from "../../utils/zip-extractor.ts";
-import { createRollingOutputBuffer } from "../exec.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { createRollingOutputBuffer } from "../util/exec.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 
 export interface RuntimeCommandResult {

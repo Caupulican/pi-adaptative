@@ -4,7 +4,7 @@
  * (from its execution grant and tool surface), and so does a session that runs a bot made from a profile (from the
  * contract's authority), held there by the session's tool gate as its ceiling.
  */
-import type { HarnessCapability } from "../capability-contract.ts";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 
 export function laneCapabilityEnvelope(args: {

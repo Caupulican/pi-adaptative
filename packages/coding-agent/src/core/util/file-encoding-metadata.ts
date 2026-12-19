@@ -1,9 +1,11 @@
+/** File encoding detection, BOM handling, and line-ending metadata utilities. */
+
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { escapeRegExp } from "@caupulican/pi-ai";
 import { normalizeSlashes, pathContains, relativePathInside } from "../../kernel/utils/paths.ts";
 import { stripBom } from "../../utils/text.ts";
-import { isPathProbeMiss } from "../util/filesystem-errors.ts";
+import { isPathProbeMiss } from "./filesystem-errors.ts";
 
 /**
  * A source charset the project declares for itself. `.editorconfig` is the standard, authoritative

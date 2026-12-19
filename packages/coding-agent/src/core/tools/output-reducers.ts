@@ -3,7 +3,7 @@
  * reducers) wherever reduction must be live: the bash and python tools and the census replay all
  * see the same registry.
  */
-import { getAgentDir } from "../../config.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { diagnosticsOutputReducer } from "./diagnostics-output-reducer.ts";
 import { jsonOutputReducer } from "./json-output-reducer.ts";
 import {

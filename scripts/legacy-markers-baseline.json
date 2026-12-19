@@ -1,7 +1,7 @@
 {
 	"description": "Legacy-named or legacy-documented exports that do not yet carry @deprecated. Shrink-only: tag a symbol (name its replacement and removal condition) and remove its entry. Enforced by scripts/check-legacy-markers.mjs.",
 	"entries": [
-		"packages/coding-agent/src/config.ts#isLegacyPackageInstall",
+		"packages/coding-agent/src/core/storage/runtime-config.ts#isLegacyPackageInstall",
 		"packages/coding-agent/src/core/comms/comms-records.ts#TaskBrief",
 		"packages/coding-agent/src/core/context/context-prompt-policy.ts#correlateWithContextGc",
 		"packages/coding-agent/src/core/context/context-query-visibility.ts#selectContextVisibility",
@@ -40,7 +40,7 @@
 		"packages/coding-agent/src/core/stream-stall-budget.ts#resolveStreamStallBudget",
 		"packages/coding-agent/src/core/system-one/config.ts#SystemOneChoiceThresholds",
 		"packages/coding-agent/src/core/system-one/operation-gate.ts#OperationDecisionSource",
-		"packages/coding-agent/src/core/tools/file-encoding-metadata.ts#DeclaredEncoding",
+		"packages/coding-agent/src/core/util/file-encoding-metadata.ts#DeclaredEncoding",
 		"packages/coding-agent/src/core/tools/goal.ts#GoalToolInput",
 		"packages/coding-agent/src/core/tools/goal.ts#createGoalLifecycleToolDefinitions",
 		"packages/coding-agent/src/core/turn-origin.ts#ownerOriginKind",

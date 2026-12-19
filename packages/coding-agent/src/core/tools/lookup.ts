@@ -1,15 +1,15 @@
 import { singleLinePreview } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
-import type { Theme } from "../../presentation/theme-model.ts";
-import type { ToolDefinition } from "../extensions/types.ts";
 import {
 	LOOKUP_MAX_LABEL_CHARS,
 	LOOKUP_TOOL_NAME,
 	type LookupSubToolName,
 	MAX_LOOKUP_REQUESTS,
-} from "./lookup-tool-name.ts";
+} from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
+import type { Theme } from "../../presentation/theme-model.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
 import {
 	type NestedCallHost,
 	type NestedCallOutcome,
@@ -30,7 +30,7 @@ import { readSchema } from "./schemas/read.ts";
  * request's section; it is never skipped and never run unadmitted.
  */
 
-export { MAX_LOOKUP_REQUESTS } from "./lookup-tool-name.ts";
+export { MAX_LOOKUP_REQUESTS } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 
 /** The least a section is given, however many requests share the result. */
 const MIN_SECTION_BYTES = 1024;

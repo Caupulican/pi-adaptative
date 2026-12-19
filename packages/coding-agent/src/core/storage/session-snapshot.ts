@@ -1,6 +1,8 @@
-import type { SessionEntry, SessionManager } from "../kernel/node.ts";
-import { sessionEntryDescendsFrom } from "../kernel/session/session-tree.ts";
-import { isPlainRecord } from "./util/value-guards.ts";
+/** Read-only session snapshot helpers built on the kernel session tree. */
+
+import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
+import { sessionEntryDescendsFrom } from "../../kernel/session/session-tree.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
 
 export type SessionSnapshotPayload<ValueKey extends string, Value extends object> = {
 	version: 1;

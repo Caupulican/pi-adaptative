@@ -1,4 +1,4 @@
-import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../provider-prompt-contracts.ts";
+import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 
 export { SUBAGENT_CORE_SYSTEM_PROMPT };
 

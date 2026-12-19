@@ -17,7 +17,7 @@ import { waitForChildProcessWithTermination } from "../../utils/child-process.ts
 import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
 import { type ManagedSearchToolOptions, resolveManagedSearchTool } from "../tools/managed-search-tool.ts";
-import { resolveToCwd } from "../tools/path-utils.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
 import { LocateInputError } from "./locate-input.ts";
 
 /** Lines on each side of a hit that make one cluster when a file's best hit is chosen. */

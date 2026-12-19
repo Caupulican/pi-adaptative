@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "../config.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import { writeFileAtomicSync } from "./util/atomic-file.ts";
 
 /**

@@ -7,7 +7,7 @@ import {
 	type OwnerPreferenceAttestation,
 } from "../memory/owner-preference-attestations.ts";
 import { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
-import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../session-snapshot.ts";
+import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../storage/session-snapshot.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {
 	type DurableChangeLayer,

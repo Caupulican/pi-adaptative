@@ -16,7 +16,7 @@ import {
 } from "./human-input.ts";
 import { type HumanInputRequest, humanInputToolName } from "./human-input-request.ts";
 import type { SessionImageStore } from "./session-image-store.ts";
-import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "./session-snapshot.ts";
+import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "./storage/session-snapshot.ts";
 
 interface HumanInputControllerDeps {
 	getSessionManager(): SessionManager;

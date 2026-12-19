@@ -3,10 +3,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { StringEnum } from "@caupulican/pi-ai/typebox-helpers";
 import { Type } from "typebox";
-import { getAgentDir } from "../config.ts";
 import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { getProcessWorkRun, getWorkRoot, getWorkRunDir, getWorkTenantDir } from "../utils/work-directory.ts";
 import { defineTool, type ToolDefinition } from "./extensions/types.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 
 export type MetricDirection = "lower" | "higher";
 export type ImprovementDecision = "keep" | "discard" | "retry" | "blocked";

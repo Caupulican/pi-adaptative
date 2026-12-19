@@ -1,14 +1,14 @@
 import * as path from "node:path";
 import type { KeyId } from "@caupulican/pi-tui";
-import { getAgentDir } from "../../config.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { EventBus } from "../event-bus.ts";
-import type { ExecOptions } from "../exec.ts";
-import { execCommand } from "../exec.ts";
 import { createSyntheticSourceInfo, syntheticSourceName } from "../source-info.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { assertExtensionCustomType, assertExtensionToolName } from "../turn-origin.ts";
+import type { ExecOptions } from "../util/exec.ts";
+import { execCommand } from "../util/exec.ts";
 import { assertSessionIdentityDeclaration } from "./extension-session-scope.ts";
 import { disposeExtensionEventSubscriptions, isExtensionGenerationInactive } from "./lifecycle.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";

@@ -9,6 +9,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { UNTRUSTED_BOUNDARY_TAG } from "../../kernel/provider-prompt-contracts.ts";
 import type { WorkerSubmittedReport } from "../autonomy/contracts.ts";
 import {
 	OUTCOME_LIMITS,
@@ -19,7 +20,6 @@ import {
 } from "../delegation/worker-outcome-contract.ts";
 import { workerCommandOutcome } from "../delegation/worker-receipts.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
-import { UNTRUSTED_BOUNDARY_TAG } from "../provider-prompt-contracts.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { PlanNodeRuntime, PlanRuntimeState } from "./plan-graph.ts";

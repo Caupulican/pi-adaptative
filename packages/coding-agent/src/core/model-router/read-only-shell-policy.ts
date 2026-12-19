@@ -2,12 +2,6 @@ import { type Dirent, existsSync, readdirSync, statSync } from "node:fs";
 import * as nodePath from "node:path";
 import { globIterateSync } from "glob";
 import {
-	findRepositoryGitPaths,
-	isPathWithinScope,
-	physicalPathSync,
-	safeRealpathSync,
-} from "../autonomy/path-scope.ts";
-import {
 	afterWrapperOptions as afterOptions,
 	extractNestedExpansionScripts,
 	MAX_TRACKED_DIRECTORIES,
@@ -26,7 +20,13 @@ import {
 	WRAPPERS_WITH_SETTING_OPERAND,
 	XARGS_FLAGS,
 	XARGS_VALUE_OPTIONS,
-} from "../tools/shell-command-parser.ts";
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
+import {
+	findRepositoryGitPaths,
+	isPathWithinScope,
+	physicalPathSync,
+	safeRealpathSync,
+} from "../autonomy/path-scope.ts";
 import { gitSubcommandViolation, limitedShellCommand } from "./read-only-shell-commands.ts";
 
 /**

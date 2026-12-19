@@ -1,6 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
 import { resolvePath } from "../../kernel/utils/paths.ts";
-import { resolveReadPathAsync } from "../tools/path-utils.ts";
+import { resolveReadPathAsync } from "../util/path-utils.ts";
 
 export interface GoalFileEvidenceResolution {
 	verified: boolean;

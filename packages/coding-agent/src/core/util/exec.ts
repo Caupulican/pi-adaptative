@@ -4,7 +4,7 @@
 
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { waitForChildProcessWithTermination } from "../utils/child-process.ts";
+import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 
 /** Default per-stream retention for command output, in UTF-16 code units (~bytes for ASCII). */
 const DEFAULT_EXEC_MAX_BUFFER = 16 * 1024 * 1024;

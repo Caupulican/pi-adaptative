@@ -9,7 +9,6 @@ import {
 } from "@caupulican/pi-ai";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { registerBuiltInApiProviders } from "@caupulican/pi-ai/register-builtins";
-import { getAgentDir } from "../config.ts";
 import { Agent } from "../kernel/agent.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { AgentStreamOptions } from "../kernel/loop-config.ts";
@@ -93,6 +92,7 @@ import type { ResourceProfileFilterSettings } from "./settings/settings-schema.t
 import { SettingsManager } from "./settings-manager.ts";
 import { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { capabilityArtifactsDir, configFile, steeringCertificatesFile } from "./storage/agent-paths.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import { isSystemOneEnabled, type SystemOneProviderChoice, systemOneAccessFromSession } from "./system-one/access.ts";
 import { readGitHead } from "./system-one/candidate-snapshot.ts";
 import { projectCanonicalTruth } from "./system-one/canonical-truth.ts";

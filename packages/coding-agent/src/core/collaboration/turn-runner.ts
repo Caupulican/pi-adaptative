@@ -1,6 +1,6 @@
 import type { Usage } from "@caupulican/pi-ai";
+import { WORKER_EXECUTION_DISCIPLINE_RULE } from "../../kernel/provider-prompt-contracts.ts";
 import { INCONCLUSIVE_LINE_PREFIX, MAX_MANAGED_LANE_SUMMARY_BYTES } from "../extensions/managed-lane-records.ts";
-import { WORKER_EXECUTION_DISCIPLINE_RULE } from "../provider-prompt-contracts.ts";
 import { type CollaborationBackend, type CollaborationQuestionAnswer, samePaneOccupant } from "./backend.ts";
 import type { CollaborationTerminal } from "./job-record.ts";
 import { boundCollaborationEvidence } from "./job-store.ts";

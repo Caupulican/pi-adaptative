@@ -6,7 +6,7 @@
 
 import { DEFAULT_BACKGROUND_TOOL_CALL_AFTER_MS } from "../background-tool-task-controller.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
-import type { FileEncodingRule } from "../tools/file-encoding-metadata.ts";
+import type { FileEncodingRule } from "../util/file-encoding-metadata.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {
 	DEFAULT_TOOL_EXECUTION_CONCURRENCY,

@@ -1,4 +1,4 @@
-import { hasWindowsPathPrefix } from "./shell-command-parser.ts";
+import { hasWindowsPathPrefix } from "../../kernel/tool-contracts/shell-command-parser.ts";
 
 export type ShellContractRoute =
 	| { kind: "passthrough"; command: string }

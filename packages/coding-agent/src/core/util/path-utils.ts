@@ -1,8 +1,10 @@
+/** Filesystem path normalization, expansion, and workspace containment helpers. */
+
 import { accessSync, constants, type Dir, opendirSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname } from "node:path";
 import { normalizePath, type PathInputOptions, readPathSpellings, resolvePath } from "../../kernel/utils/paths.ts";
-import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
+import { isMissingPathError, pathErrorCode } from "./filesystem-errors.ts";
 
 export async function pathExists(filePath: string): Promise<boolean> {
 	try {

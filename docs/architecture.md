@@ -39,6 +39,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/agent.ts` | (no header comment) |
 | `kernel/assistant-answer.ts` | Assistant answer text for terminal results, including legacy responses without phase metadata. |
 | `kernel/cache-lane.ts` | Pure Layer 0 cache-lane identity helper: two models share a provider cache lane when they are the same deployment behind the same API and endpoint. |
+| `kernel/capability-contract.ts` | Canonical semantic authority vocabulary shared by every harness plane. |
 | `kernel/cli-command-ids.ts` | Dependency-free subcommand literals dispatched directly by the CLI shim before loading the session program. |
 | `kernel/closing-request.ts` | Selects the input that owns a request, builds tool-free contexts, and deduplicates closing instructions. |
 | `kernel/committed-tool-receipt.ts` | Literal evidence the host published for one tool-free completion report. |
@@ -52,6 +53,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/compaction/token-budget.ts` | Plan by character count until measured provider usage can calibrate the live context window. |
 | `kernel/compaction/utils.ts` | Shared utilities for compaction and branch summarization. |
 | `kernel/compaction/verification.ts` | (no header comment) |
+| `kernel/cost-contracts.ts` | Pure Layer 0 accounting and usage-ledger identity contracts shared between `core/memory/*` (L2A) and `core/cost/*` (L3). |
 | `kernel/cowork-contracts.ts` | Pure Layer 0 contracts for live cowork review state, verdict events, settings, and managed window handles. |
 | `kernel/degenerate-assistant-text.ts` | (no header comment) |
 | `kernel/execution-context.ts` | (no header comment) |
@@ -79,7 +81,9 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/owner-input-stamp.ts` | Stamps an agent message with the identity of the owner input it carries as a non-enumerable symbol property, and reads that identity back. |
 | `kernel/path-alias-legend.ts` | Portable path-alias syntax, model-facing deltas and cumulative frame rendering. |
 | `kernel/prefix-fold.ts` | Folds over conversation arrays that resume where they stopped. |
+| `kernel/process-identity.ts` | Cross-process identity carried by managed child sessions. |
 | `kernel/provider-message-projection.ts` | Retains accepted per-message provider conversion within a single request scope. |
+| `kernel/provider-prompt-contracts.ts` | Import-free owner for recurring provider contracts. |
 | `kernel/provider-request-estimator.ts` | (no header comment) |
 | `kernel/provider-request-image-budget.ts` | (no header comment) |
 | `kernel/provider-request-planner.ts` | (no header comment) |
@@ -161,9 +165,14 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/tool-call-arguments.ts` | The arguments a tool call runs with. |
 | `kernel/tool-call-batch.ts` | Carries the assistant batch on the invocation signal without changing arguments or requiring a Node runtime. |
 | `kernel/tool-catalog-port.ts` | Pure Layer 0 contracts for concrete tool surface materialization and worker tool adapters. |
+| `kernel/tool-contracts/assign-tool-name.ts` | The orchestrator's one-call way to hand work to a worker. |
 | `kernel/tool-contracts/bot-mail-tool-name.ts` | The name of the tool a bot's own session mails the other bots with (`bots/bot-mail.ts`). |
+| `kernel/tool-contracts/delegate-tool-name.ts` | The name of the tool a session directs its workers with, and the director tools a bot's session holds. |
+| `kernel/tool-contracts/lookup-tool-name.ts` | The read-only batch lookup tool: several independent reads, listings, git reads and searches in one call. |
 | `kernel/tool-contracts/ls.ts` | TypeBox schema and result types for the directory-listing `ls` tool. |
 | `kernel/tool-contracts/plan-tool-name.ts` | A directing session's one call that turns a goal into a running graph of steps. |
+| `kernel/tool-contracts/shell-command-parser.ts` | Pure POSIX/PowerShell command tokenizer and structural AST parser. |
+| `kernel/tool-contracts/tool-execution-wrapper.ts` | Pure tool execution decorator wrapping argument checks and result hooks. |
 | `kernel/tool-contracts/write.ts` | TypeBox schema for the file-writing `write` tool. |
 | `kernel/tool-failure-code.ts` | (no header comment) |
 | `kernel/tool-failure-ledger-record.ts` | (no header comment) |
@@ -204,7 +213,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-168 kernel modules, 111 with a header comment.
+177 kernel modules, 120 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 
@@ -214,6 +223,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `agent-session-background-tasks.ts` | no | Construction of the session's background tool-task controller, extracted from the session coordinator (decomposition ratchet: the coordinator only wires, its line ceiling only moves down). |
 | `agent-session-composition.ts` | no | Factory builders for the session coordinator's operator projection, worker supervision, project rules, adaptive-runtime attachment, context-composition dashboard report, and toolkit execution. |
 | `agent-session-contracts.ts` | no | (no header comment) |
+| `agent-session-delegation-facade.ts` | no | Thin query, snapshot, and delegation facade base class for {@link AgentSession}. |
 | `agent-session-edge.ts` | no | The edge, bound to one session: grants live on the branch, and permission checks settle from the authority available to the run. |
 | `agent-session-events.ts` | no | Agent-event routing for the session coordinator: the handler every agent event reaches (extension delivery, persistence, the routed-turn flush, reflection and goal hooks, and the end-of-run cleanups), the bridge that fires each event into the extension runner, and the warning emitter the coordinator's observers share. |
 | `agent-session-guards.ts` | no | Guard handlers the agent loop fires into the session: a runaway stop (a bounded harness guard ended a run) and a tool-validation escalation (repeated identical validation failures). |
@@ -263,5 +273,5 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `tool-gate-controller.ts` | no | Agent tool-call gate: model-router escalation, autonomy gating, extension tool hooks, and the untrusted-content output boundary. |
 | `tool-protocol-controller.ts` | no | (no header comment) |
 
-52 modules, 2 with a test file of the same name.
+53 modules, 2 with a test file of the same name.
 

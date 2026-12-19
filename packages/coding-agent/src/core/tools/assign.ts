@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { ASSIGN_TOOL_NAME, WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import type { AgentToolResult } from "../../kernel/types.ts";
 import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import {
@@ -12,7 +13,6 @@ import {
 import type { ToolDefinition } from "../extensions/types.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import { assignBatchContext } from "./assign-batch-context.ts";
-import { ASSIGN_TOOL_NAME, WORKER_BRIEF_GUIDANCE } from "./assign-tool-name.ts";
 import {
 	type DelegateErrRecord,
 	type DelegateRemedy,

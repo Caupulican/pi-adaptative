@@ -1,11 +1,11 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import type { ModelTier } from "../autonomy/contracts.ts";
 import type { ModelToolProbeVerdict } from "../models/adaptation-store.ts";
 import { HF_TRANSFORMERS_PROVIDER } from "../models/local-registration.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import { isPiManagedPrismLlamaCppModel } from "../models/prism-llamacpp-lifecycle.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { isEffectfulReadOnlyProgram, readOnlyShellPrograms } from "./read-only-shell-policy.ts";
 
 /** The capability gate includes the host-managed Transformers and Prism runtimes. */

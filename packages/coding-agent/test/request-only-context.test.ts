@@ -12,14 +12,6 @@ import {
 	deriveModelCapabilityProfile,
 	enforceModelCapabilitySystemPromptBudget,
 } from "../src/core/model-capability.ts";
-import {
-	buildVerifierRolePrompt,
-	FOLLOW_THROUGH_RULE,
-	LOCAL_TEST_RULE,
-	OWNER_AUTHORIZATION_RULE,
-	TASK_OWNERSHIP_RULE,
-	WORKER_ESCALATION_RULE,
-} from "../src/core/provider-prompt-contracts.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type {
@@ -29,6 +21,14 @@ import type {
 	ProviderRequestSnapshotContext,
 } from "../src/kernel/loop-config.ts";
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
+import {
+	buildVerifierRolePrompt,
+	FOLLOW_THROUGH_RULE,
+	LOCAL_TEST_RULE,
+	OWNER_AUTHORIZATION_RULE,
+	TASK_OWNERSHIP_RULE,
+	WORKER_ESCALATION_RULE,
+} from "../src/kernel/provider-prompt-contracts.ts";
 import { estimateProviderRequestTokens } from "../src/kernel/provider-request-estimator.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
 import { sealedPrefix } from "../src/kernel/sealed-directives.ts";

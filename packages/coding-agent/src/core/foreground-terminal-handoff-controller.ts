@@ -1,5 +1,6 @@
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { CustomMessage } from "../kernel/index.ts";
+import type { CommsStateCode } from "../kernel/provider-prompt-contracts.ts";
 import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
 import type { WorkerHostVerdict } from "./autonomy/contracts.ts";
 import type { LaneTerminalStatus } from "./autonomy/lane-tracker.ts";
@@ -58,7 +59,6 @@ import {
 	proofSheetUnavailableLine,
 } from "./proof/proof-sheet.ts";
 import { buildWorkerProofSheet } from "./proof/worker-proof-sheet.ts";
-import type { CommsStateCode } from "./provider-prompt-contracts.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "./util/bounded-line.ts";
 import { isPlainRecord, isRecordObject } from "./util/value-guards.ts";

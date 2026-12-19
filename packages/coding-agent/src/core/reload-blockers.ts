@@ -1,10 +1,10 @@
 /** Reads active-turn and coordinator registries for peer status and exposes in-process reload blockers. */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "../config.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
 import { isProcessAlive } from "./process-liveness.ts";
 import { describeInFlightWorkUnit, getInFlightWorkUnits } from "./runtime-generation-admission.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 export const ACTIVE_TURN_TTL_MS = 5 * 60_000;

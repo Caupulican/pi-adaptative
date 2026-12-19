@@ -14,7 +14,7 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import { getBundledResourcesDir } from "../../config.ts";
+import { tokenizeShellCommand } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { spawnProcess } from "../../utils/child-process.ts";
 import {
 	type GnuToolsDirSetting,
@@ -25,10 +25,10 @@ import {
 } from "../../utils/shell.ts";
 import { awaitPreflight } from "../preflight.ts";
 import { ensurePythonRuntime, type PythonRuntimeOutcome } from "../python-runtime.ts";
+import { getBundledResourcesDir } from "../storage/runtime-config.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { PersistentProcessCoordinator } from "./persistent-process-coordinator.ts";
 import type { BashOperations } from "./schemas/bash.ts";
-import { tokenizeShellCommand } from "./shell-command-parser.ts";
 import { ShellLanePool } from "./shell-lane-pool.ts";
 import { appendShellBytes, emitShellPrefix } from "./shell-output-decoder.ts";
 import {

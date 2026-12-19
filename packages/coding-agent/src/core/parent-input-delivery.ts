@@ -18,7 +18,7 @@ import { batchCarriesProactiveAngle } from "./proactivity/active-work-proactivit
 import { DeliveryRetry } from "./retry-backoff.ts";
 import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
-import { isSessionAppendAnchorCurrent, persistedSessionFile } from "./session-snapshot.ts";
+import { isSessionAppendAnchorCurrent, persistedSessionFile } from "./storage/session-snapshot.ts";
 import { isFileLockContentionError } from "./util/atomic-file.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 

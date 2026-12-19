@@ -1,10 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { isEnabledSwitch } from "../../kernel/utils/environment-flags.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
-import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
-import { noulProbability } from "../system-one/answer-acceptance.ts";
 import {
 	afterWrapperOptions,
 	collectShellCommandWords,
@@ -20,7 +15,12 @@ import {
 	WRAPPERS_WITH_SETTING_OPERAND,
 	XARGS_FLAGS,
 	XARGS_VALUE_OPTIONS,
-} from "../tools/shell-command-parser.ts";
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
+import { isEnabledSwitch } from "../../kernel/utils/environment-flags.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
+import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
+import { noulProbability } from "../system-one/answer-acceptance.ts";
 import type {
 	AcquisitionDecision,
 	AcquisitionDisposition,

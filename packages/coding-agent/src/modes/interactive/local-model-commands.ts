@@ -17,7 +17,6 @@ import { join } from "node:path";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai";
 import type { Api, Model } from "@caupulican/pi-ai/types";
 import type { Component, Container, TUI } from "@caupulican/pi-tui";
-import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
@@ -59,6 +58,7 @@ import type {
 	ScoutSettings,
 	SettingsScope,
 } from "../../core/settings/settings-schema.ts";
+import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import type { ToolProbeResult } from "../../core/tool-protocol-controller.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";

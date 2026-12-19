@@ -10,13 +10,13 @@
 
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BeforeToolCallResult, FollowUpState } from "../../kernel/loop-config.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
 import type { WorkerCommandReceipt, WorkerHostVerdict } from "../autonomy/contracts.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME } from "../codemode/receipt.ts";
 import { type InitiativeDecision, type InitiativeOpportunity, initiativeBrief } from "../models/initiative.ts";
 import { matchesIntroducedText } from "../models/initiative-proof.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { normalizeMutationPath } from "./worker-mutation-evidence.ts";
 import {

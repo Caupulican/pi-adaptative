@@ -1,10 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CONFIG_DIR_NAME } from "../config.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { stateFile } from "./storage/agent-paths.ts";
+import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 import { acquireFileLockSync, LOW_LATENCY_FILE_LOCK_OPTIONS, writeFileAtomicSync } from "./util/atomic-file.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 

@@ -1013,7 +1013,8 @@ const rows: readonly FaultMatrixRow[] = [
 	},
 	{
 		id: "R50",
-		owner: "core/memory/providers/transcript-recall.ts",
+		// Legacy B3 core/memory/providers/transcript-recall.ts was retired; read-flight cancellation is owned here (docs/doctrine.md).
+		owner: "core/memory/memory-read-flight.ts",
 		journey: 1,
 		// The memory gate owner runs System One off in its own binding, so both world modes run the witness and the control.
 		phase: "write-reservations memory gate",

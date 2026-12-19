@@ -20,9 +20,9 @@ import { arch, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import chalk from "chalk";
-import { getAgentDir, getBinDir, getPackageDependencyVersion } from "../config.ts";
 import { KeyedSingleFlight } from "../core/models/runtime-operation-coordinator.ts";
 import { hostTransitionsFile } from "../core/storage/agent-paths.ts";
+import { getAgentDir, getBinDir, getPackageDependencyVersion } from "../core/storage/runtime-config.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "./child-process.ts";
 import { publishHostFile, publishHostTree } from "./host-tree-publication.ts";
 import {

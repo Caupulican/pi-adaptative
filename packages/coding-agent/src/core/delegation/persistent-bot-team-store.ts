@@ -3,7 +3,6 @@
 import { randomUUID } from "node:crypto";
 import { type FSWatcher, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { getAgentDir } from "../../config.ts";
 import type { ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -69,6 +68,7 @@ import type { RoutineStorePort } from "../routines/routine-store-port.ts";
 import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "../routines/routine-watch-edge.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { botTeamStoreFile } from "../storage/agent-paths.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {

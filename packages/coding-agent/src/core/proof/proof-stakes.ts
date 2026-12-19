@@ -6,9 +6,13 @@
  * an exact token match the host can recompute; no model reads or scores anything here.
  */
 
+import {
+	parseShellCommandSequence,
+	type ShellCommandSequence,
+	shellWord,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { shellExecutions } from "../model-router/read-only-shell-policy.ts";
 import { lexShellCommand } from "../objective-execution/git-shell-lexer.ts";
-import { parseShellCommandSequence, type ShellCommandSequence, shellWord } from "../tools/shell-command-parser.ts";
 import { classifyShellVerificationCommand } from "../tools/shell-test-command.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { highestStakesLevel, type ProofStakesLevel } from "./stakes-levels.ts";

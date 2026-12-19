@@ -5,7 +5,7 @@
 import { access, open, readFile, stat } from "node:fs/promises";
 import type { ImageContent } from "@caupulican/pi-ai";
 import { resolve } from "path";
-import { resolveReadPath } from "../core/tools/path-utils.ts";
+import { resolveReadPath } from "../core/util/path-utils.ts";
 import { prepareInlineImage } from "../utils/image-resize.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
 import { refuseInvocation } from "./args.ts";

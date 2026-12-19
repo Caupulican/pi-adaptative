@@ -13,8 +13,8 @@ import {
 import type { AgentMessage, AgentToolResult } from "../kernel/index.ts";
 import { detectSupportedImageMimeType } from "../utils/mime.ts";
 import type { SessionImageStore } from "./session-image-store.ts";
-import { resolveToCwd } from "./tools/path-utils.ts";
 import { readFilePrefixSync } from "./util/bounded-file.ts";
+import { resolveToCwd } from "./util/path-utils.ts";
 
 const MAX_INLINE_IMAGE_BASE64_BYTES = 4 * 1024 * 1024;
 const AUTH_RESOLUTION_TIMEOUT_MS = 30_000;

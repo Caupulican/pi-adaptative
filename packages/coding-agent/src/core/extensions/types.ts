@@ -63,7 +63,6 @@ import type { WorkRetentionOptions, WorkRunLease } from "../../utils/work-direct
 import type { MemoryPromptBudget } from "../context/memory-prompt-budget.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "../context/memory-provider-contract.ts";
 import type { EventBus } from "../event-bus.ts";
-import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-contract.ts";
 import type { HumanInputPresentationRequest, HumanInputPresentationResult } from "../human-input.ts";
 import type { KeybindingsManager } from "../keybindings.ts";
@@ -82,10 +81,11 @@ import type { FindToolDetails, FindToolInput } from "../tools/schemas/find.ts";
 import type { GrepToolDetails, GrepToolInput } from "../tools/schemas/grep.ts";
 import type { PythonToolDetails, PythonToolInput } from "../tools/schemas/python.ts";
 import type { ReadToolDetails, ReadToolInput } from "../tools/schemas/read.ts";
+import type { ExecOptions, ExecResult } from "../util/exec.ts";
 import type { ManagedLaneEvent } from "./managed-lane-records.ts";
 
-export type { ExecOptions, ExecResult } from "../exec.ts";
 export type { AppKeybinding, KeybindingsManager } from "../keybindings.ts";
+export type { ExecOptions, ExecResult } from "../util/exec.ts";
 export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
 
 // ============================================================================
@@ -1877,7 +1877,7 @@ export interface BuildSystemPromptOptions {
 	 * writes reach the project's config directory) or a read-only one's. Set by the prompt builder only for the full class
 	 * of a directing session with `delegate` active and worker delegation on; a session that works alone directs no team.
 	 */
-	directorRole?: import("../provider-prompt-contracts.ts").DirectorRole;
+	directorRole?: import("../../kernel/provider-prompt-contracts.ts").DirectorRole;
 	/** The agent's name, read from the agent directory's soul.md; the full prompt opens by stating it. */
 	agentName?: string;
 	/** Extra principle bullets the session adds to PRINCIPLES (for example self-modification when it applies). */

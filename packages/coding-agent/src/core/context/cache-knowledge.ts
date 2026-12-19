@@ -1,7 +1,7 @@
 /**
  * Holds the session's learned view of provider caches from the decision ledger: lane survival curves, lineage lifetime and expected compaction outcomes.
  */
-import type { CacheObservationRow, DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
+import type { CacheKnowledgeLedgerPort, CacheObservationRecord } from "../../kernel/cache-lane.ts";
 import {
 	type CacheResponsePolicy,
 	cacheExpiryBounds,
@@ -53,12 +53,15 @@ export interface CompactionOutcomeEstimate {
  * new observation on its provider. Nothing here decides: the economics module prices with it.
  */
 export class CacheKnowledge {
-	private readonly getLedger: () => DecisionLedgerStore | undefined;
+	private readonly getLedger: () => CacheKnowledgeLedgerPort | undefined;
 	private readonly settings: SurvivalSettings;
-	private readonly providers = new Map<string, { rows: CacheObservationRow[]; curves: Map<string, SurvivalCurve> }>();
+	private readonly providers = new Map<
+		string,
+		{ rows: CacheObservationRecord[]; curves: Map<string, SurvivalCurve> }
+	>();
 
 	constructor(
-		getLedger: () => DecisionLedgerStore | undefined,
+		getLedger: () => CacheKnowledgeLedgerPort | undefined,
 		settings: SurvivalSettings = CACHE_SURVIVAL_CALIBRATION,
 	) {
 		this.getLedger = getLedger;
@@ -66,7 +69,7 @@ export class CacheKnowledge {
 	}
 
 	/** A cache observation the session just recorded in the ledger. */
-	noteObservation(row: CacheObservationRow): void {
+	noteObservation(row: CacheObservationRecord): void {
 		const provider = this.providers.get(laneParts(row.lane).provider);
 		if (!provider) return;
 		if (row.measuredCachePolicy) provider.rows.push(row);

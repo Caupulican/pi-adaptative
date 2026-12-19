@@ -17,11 +17,11 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@caupulican/pi-tui";
-import { CONFIG_DIR_NAME } from "../../../config.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { ResolvedPaths, ResolvedResource } from "../../../core/package-manager.ts";
 import type { PackageSource, Settings } from "../../../core/settings/settings-schema.ts";
 import type { PathMetadata } from "../../../core/source-info.ts";
+import { CONFIG_DIR_NAME } from "../../../core/storage/runtime-config.ts";
 import { primaryKeyText, rawKeyHint } from "../../../presentation/keybinding-hints.ts";
 import { getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";

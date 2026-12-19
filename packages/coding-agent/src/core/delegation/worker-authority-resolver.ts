@@ -2,7 +2,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getThinkingCapabilities, resolveModelThinkingLevel, stepThinkingLevel } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 import { sealSystemPrompt } from "../../kernel/sealed-directives.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { checkSoulText } from "../agent-identity.ts";
 import type { AuthStorage } from "../auth-storage.ts";
@@ -42,7 +44,6 @@ import {
 } from "../orchestration/model-binding.ts";
 import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "../orchestration/worker-fleet-limits.ts";
-import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../provider-prompt-contracts.ts";
 import { DEFAULT_WORKER_DELEGATION_ACCOUNT, DEFAULT_WORKER_DELEGATION_THINKING } from "../settings/settings-rules.ts";
 import type { WorkerAccountRouting, WorkerThinkingPolicy } from "../settings/settings-schema.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
@@ -52,7 +53,6 @@ import {
 	getToolCapabilityPolicy,
 	toolSurvivesReadOnly,
 } from "../tool-capability-policy.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { selectReviewerSubagentModel } from "./review-loop.ts";
 import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";

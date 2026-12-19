@@ -15,7 +15,6 @@ import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as nodeZlib from "node:zlib";
 import { StreamingLineDecoder } from "@caupulican/pi-ai/streaming-lines";
-import { getBundledResourcesDir } from "../../config.ts";
 import { isProcessAlive } from "../../kernel/reliability/process-tree.ts";
 import { fnv1aHash32 } from "../../kernel/transient-record-decision.ts";
 import {
@@ -26,6 +25,7 @@ import {
 import { interfaceText } from "../language/interface-text.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../storage/agent-paths.ts";
+import { getBundledResourcesDir } from "../storage/runtime-config.ts";
 import {
 	deriveHostLocalInferenceProfile,
 	type LocalInferenceProfile,

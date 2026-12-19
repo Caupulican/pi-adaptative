@@ -1,8 +1,8 @@
 import { basename, dirname, extname } from "node:path";
-import { getBundledExtensionsDir } from "../config.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { ResourceProfileKind } from "./settings/settings-schema.ts";
+import { getBundledExtensionsDir } from "./storage/runtime-config.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ExtensionImportAuthoritySettingsSource {

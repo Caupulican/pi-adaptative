@@ -1,12 +1,12 @@
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
+import { BOT_DIRECTOR_TOOL_NAMES } from "../../kernel/tool-contracts/delegate-tool-name.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { mapToolNamesForPlatform } from "../default-tool-surface.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "../delegation/bot-message-contract.ts";
 import { WORKER_MEMORY_BROKER_TOOL_NAMES } from "../memory/worker-memory-tools.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { getToolCapabilityPolicy, resolveProfileToolCapabilities } from "../tool-capability-policy.ts";
-import { BOT_DIRECTOR_TOOL_NAMES } from "../tools/delegate-tool-name.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import type { OrchestrationProfile, ToolCapabilityManifest } from "./contracts.ts";
 
 export const CLASSIFIED_LANE_TOOL_NAMES = [

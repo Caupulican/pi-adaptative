@@ -1,7 +1,7 @@
 /** The name of the tool a session directs its workers with, and the director tools a bot's session holds. */
 
-import { PLAN_TOOL_NAME } from "../../kernel/tool-contracts/plan-tool-name.ts";
 import { ASSIGN_TOOL_NAME } from "./assign-tool-name.ts";
+import { PLAN_TOOL_NAME } from "./plan-tool-name.ts";
 
 /** The tool a session that directs workers starts, steers and ends them with. */
 export const DELEGATE_TOOL_NAME = "delegate";

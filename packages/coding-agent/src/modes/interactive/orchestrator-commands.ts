@@ -31,6 +31,9 @@ export interface OrchestratorCommandHost {
 	readonly cwd: string;
 	readonly bundledDir?: string;
 	readonly configDirName?: string;
+	readonly settingsManager?: {
+		setOrchestratorProfile?(profileId: string | undefined, scope?: "global" | "project"): void;
+	};
 	isProjectTrusted(): boolean;
 	getActiveProfileId(): string | undefined;
 	setActiveProfile(compiled: CompiledOrchestratorProfile | undefined): void;
@@ -214,6 +217,7 @@ export function handleOrchestratorCommand(host: OrchestratorCommandHost, text: s
 		}
 		const compiled = compileOrchestratorProfile(profile);
 		host.setActiveProfile(compiled);
+		host.settingsManager?.setOrchestratorProfile?.(compiled.profileId, "global");
 		host.showStatus(`Active orchestrator set to '${compiled.profileId}' (entry: ${compiled.entryAgent}).`);
 		return;
 	}
@@ -224,6 +228,7 @@ export function handleOrchestratorCommand(host: OrchestratorCommandHost, text: s
 			return;
 		}
 		host.setActiveProfile(undefined);
+		host.settingsManager?.setOrchestratorProfile?.(undefined, "global");
 		host.showStatus("Cleared active orchestrator profile; reverted to default session routing.");
 		return;
 	}

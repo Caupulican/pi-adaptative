@@ -13,7 +13,6 @@
 import * as path from "node:path";
 import { getProviders, type Model, type OAuthProviderId, type OAuthSelectPrompt } from "@caupulican/pi-ai";
 import type { Component, TUI } from "@caupulican/pi-tui";
-import { getAuthPath, getDocsPath } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { CredentialPersistenceError } from "../../core/auth-storage.ts";
 import {
@@ -29,6 +28,7 @@ import { cliProviderAliases, resolveDefaultModelForProvider } from "../../core/m
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../core/provider-display-names.ts";
 import { TYPESAFE_PROVIDER } from "../../core/review/typesafe-contract.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
+import { getAuthPath, getDocsPath } from "../../core/storage/runtime-config.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";

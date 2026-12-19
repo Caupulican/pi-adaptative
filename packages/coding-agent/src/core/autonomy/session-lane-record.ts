@@ -1,5 +1,5 @@
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../session-snapshot.ts";
+import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../storage/session-snapshot.ts";
 import { cloneLaneRecordForStorage, isLaneRecord, type LaneRecord } from "./lane-tracker.ts";
 
 export const LANE_RECORD_CUSTOM_TYPE = "lane_record";

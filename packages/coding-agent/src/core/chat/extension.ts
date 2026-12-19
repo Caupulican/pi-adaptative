@@ -1,11 +1,11 @@
 import { join } from "node:path";
-import { getBundledResourcesDir } from "../../config.ts";
 import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
 import type { ExtensionAPI, ExtensionUIContext } from "../extensions/types.ts";
 import { expiredInboxKey, type InboxExpiredUnread } from "../messaging/inbox.ts";
 import { queuedRecordHoldsOriginRef } from "../queued-input-record.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { isWorkerSession } from "../session-role.ts";
+import { getBundledResourcesDir } from "../storage/runtime-config.ts";
 import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { registerChatCommand } from "./commands.ts";

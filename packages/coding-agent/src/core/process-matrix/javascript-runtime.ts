@@ -1,4 +1,4 @@
-import { isBunBinary } from "../../config.ts";
+import { isBunBinary } from "../storage/runtime-config.ts";
 
 /**
  * A JavaScript runtime this process can start for code that is not pi itself: a generated proof script, a

@@ -1,3 +1,4 @@
+import { RESEARCH_LANE_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import type { CapabilityEnvelope, EvidenceBundle, EvidenceRef, GateOutcome } from "../autonomy/contracts.ts";
 import {
@@ -6,7 +7,6 @@ import {
 	projectEvidenceFindings,
 } from "../autonomy/evidence-finding-projection.ts";
 import { parseModelOutputJsonObject } from "../model-output-json.ts";
-import { RESEARCH_LANE_SYSTEM_PROMPT } from "../provider-prompt-contracts.ts";
 import { createEvidenceBundle } from "./evidence-bundle.ts";
 import { evaluateResearchRequest } from "./research-gate.ts";
 

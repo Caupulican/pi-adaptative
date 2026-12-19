@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
-import { createRollingOutputBuffer } from "../exec.ts";
+import { createRollingOutputBuffer } from "../util/exec.ts";
 import type { PreparedPackageArtifact } from "./delivery-coordinator.ts";
 import { type PackagePublishIntent, readPackageIdentity } from "./delivery-intent.ts";
 import type { DeployProofObservation, PublishProofObservation } from "./delivery-proof.ts";

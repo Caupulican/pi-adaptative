@@ -16,7 +16,6 @@ import {
 	writeFileSync,
 } from "fs";
 import { dirname, join } from "path";
-import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./config.ts";
 import {
 	isRealDirectory,
 	migrateLegacyContextStores,
@@ -37,6 +36,7 @@ import {
 	stateFile,
 	steeringCertificatesFile,
 } from "./core/storage/agent-paths.ts";
+import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./core/storage/runtime-config.ts";
 import { readTrustFile, TRUST_FILE, writeTrustFile } from "./core/trust-manager.ts";
 import { withFileLockSync } from "./core/util/atomic-file.ts";
 import { legacySessionDirName } from "./kernel/session/session-default-dirs.ts";

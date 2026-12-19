@@ -1,6 +1,10 @@
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/node.ts";
-import { appendSessionSnapshot, decodeSessionSnapshotPayload, type SessionSnapshotCodec } from "../session-snapshot.ts";
+import {
+	appendSessionSnapshot,
+	decodeSessionSnapshotPayload,
+	type SessionSnapshotCodec,
+} from "../storage/session-snapshot.ts";
 import {
 	MAX_OUTPUT_EXCERPT_BYTES,
 	type TaskAutomationDefinition,

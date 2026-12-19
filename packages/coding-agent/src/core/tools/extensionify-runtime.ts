@@ -1,9 +1,9 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Static, Type } from "typebox";
-import { getAgentDir } from "../../config.ts";
 import { acquireWorkRun, type WorkRunLease } from "../../utils/work-directory.ts";
 import type { Extension, ToolDefinition } from "../extensions/types.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 
 const extensionifySchema = Type.Object({
 	name: Type.String({ description: "Extension name (lowercase, a-z 0-9 hyphens only)" }),

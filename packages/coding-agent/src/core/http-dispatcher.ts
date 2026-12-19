@@ -1,8 +1,8 @@
 import type * as Undici from "undici";
 import undiciDefault from "undici";
-import { isBunRuntime } from "../config.ts";
 import { DEFAULT_STREAM_IDLE, type StreamIdleOptions } from "../kernel/reliability/index.ts";
 import { runSettlesWithin } from "../kernel/timer-port.ts";
+import { isBunRuntime } from "./storage/runtime-config.ts";
 
 // Both npm's CommonJS module and Bun's compatibility module expose this object as default.
 // Undici's default declaration omits EnvHttpProxyAgent, which its named declaration includes.

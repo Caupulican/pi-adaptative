@@ -1,11 +1,11 @@
-import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
-import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import {
 	CURATION_COMPACTION_DIGEST_SYSTEM_PROMPT,
 	CURATION_DIGEST_SYSTEM_PROMPT,
 	CURATION_RELEVANCE_SYSTEM_PROMPT,
-} from "../provider-prompt-contracts.ts";
+} from "../../kernel/provider-prompt-contracts.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
+import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 
 export { CURATION_COMPACTION_DIGEST_SYSTEM_PROMPT, CURATION_DIGEST_SYSTEM_PROMPT, CURATION_RELEVANCE_SYSTEM_PROMPT };

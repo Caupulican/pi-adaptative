@@ -36,6 +36,8 @@
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import type { Agent, AgentContext, AgentMessage, AgentTool, ThinkingLevel } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/node.ts";
+import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
+import { wrapToolExecution } from "../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { getShellEnv } from "../utils/shell.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
@@ -81,7 +83,6 @@ import type { WorkerClaimSnapshotPayload } from "./delegation/session-worker-cla
 import type { WorkerAgentControlPort, WorkerGrantSummary } from "./delegation/worker-agent-control.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./delegation/worker-delegation-request.ts";
 import { captureWorkerReceiptAnchor } from "./delegation/worker-receipt-origin.ts";
-import { execCommand } from "./exec.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { createPeerReviewRuntime, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
@@ -220,7 +221,6 @@ import { createContextScoutToolDefinition } from "./tools/context-scout.ts";
 import { createDelegateToolDefinition, type DelegateToolDependencies } from "./tools/delegate.ts";
 import { bindDelegateModelResolver } from "./tools/delegate-model-reference.ts";
 import { delegateStatusPort } from "./tools/delegate-status-wiring.ts";
-import type { FileEncodingRule } from "./tools/file-encoding-metadata.ts";
 import { FileMutationIntentController } from "./tools/file-mutation-intent.ts";
 import { createFindTool } from "./tools/find.ts";
 import {
@@ -232,11 +232,9 @@ import {
 import { createGrepTool } from "./tools/grep.ts";
 import { createImageGenerateToolDefinition } from "./tools/image-generate.ts";
 import { createLookupToolDefinition } from "./tools/lookup.ts";
-import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import { createModelFitnessToolDefinition } from "./tools/model-fitness.ts";
 import type { NestedCallAdmitter } from "./tools/nested-tool-call.ts";
 import type { OutputReductionToolOptions } from "./tools/output-reduction.ts";
-import { resolveToCwd } from "./tools/path-utils.ts";
 import { createPeerReviewToolDefinition } from "./tools/peer-review.ts";
 import { createPipelineToolDefinition } from "./tools/pipeline.ts";
 import { bindTaskProfileWriter } from "./tools/profile-writer.ts";
@@ -257,9 +255,11 @@ import {
 	type ToolDefinitionOptions,
 } from "./tools/tool-definition-factory.ts";
 import { createToolDefinitionFromAgentTool, wrapToolDefinition } from "./tools/tool-definition-wrapper.ts";
-import { wrapToolExecution } from "./tools/tool-execution-wrapper.ts";
 import { createToolTaskToolDefinition, type ToolTaskDependencies } from "./tools/tool-task.ts";
 import { createWorktreeSyncToolDefinition } from "./tools/worktree-sync.ts";
+import { execCommand } from "./util/exec.ts";
+import type { FileEncodingRule } from "./util/file-encoding-metadata.ts";
+import { resolveToCwd } from "./util/path-utils.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 import { readWorkerExtensionToolGrants, registerWorkerExtensionToolPolicies } from "./worker-extension-grants.ts";

@@ -10,7 +10,8 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { CacheObservationRecord } from "../../kernel/cache-lane.ts";
+import type { CacheDecisionRecord, CacheObservationRecord, CompactionOutcomeRecord } from "../../kernel/cache-lane.ts";
+import { getParentPid } from "../../kernel/process-identity.ts";
 import { readCacheExpiryPolicy } from "../context/cache-observation-recorder.ts";
 import type { CacheExpiryPolicy, RecordedLineage } from "../context/cache-survival.ts";
 import {
@@ -20,7 +21,6 @@ import {
 import { OBJECTIVE_WAIT_ROUTES } from "../objective-execution/objective-route.ts";
 import type { ObjectiveRouteOrigin } from "../orchestration/dispatch-request-fields.ts";
 import { initializeOrdinaryWorkSchema, OrdinaryWorkStore } from "../ordinary-work-store.ts";
-import { getParentPid } from "../process-identity.ts";
 import { getSessionRole, type SessionRole } from "../session-role.ts";
 import { constructSqliteDatabase, type SqliteDatabase } from "../storage/sqlite-database.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
@@ -104,31 +104,13 @@ export type CacheObservationRow = CacheObservationRecord;
  * One priced decision to break (or keep) a provider cache: what was proposed (`kind`, e.g. `gc_pack`),
  * whether it was admitted, why, and the priced saving and cost. `detail` carries the kind's own facts.
  */
-export interface CacheDecisionRow {
-	readonly sessionId: string;
-	readonly cwd: string;
-	readonly kind: string;
-	readonly decidedAt: number;
-	readonly admit: boolean;
-	readonly reason: string;
-	readonly savingUsd?: number;
-	readonly costUsd?: number;
-	readonly detail?: Readonly<Record<string, number | string>>;
-}
+export type CacheDecisionRow = CacheDecisionRecord;
 
 /**
  * One applied compaction's measured effect on a lane: the context before and after, and the tokens the
  * summarizer generated. What a compaction on that lane is expected to leave and to cost is learned here.
  */
-export interface CompactionOutcomeRow {
-	readonly basis?: "compactable" | "icm_note";
-	readonly sessionId: string;
-	readonly lane: string;
-	readonly observedAt: number;
-	readonly tokensBefore: number;
-	readonly tokensAfter: number;
-	readonly outputTokens: number;
-}
+export type CompactionOutcomeRow = CompactionOutcomeRecord;
 
 /**
  * One shell-gate decision: where its answer came from (`jev` asked System One, `cache` reused an effect

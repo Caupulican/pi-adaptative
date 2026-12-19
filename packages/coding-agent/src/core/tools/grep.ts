@@ -5,6 +5,7 @@ import { DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, truncateHead, truncateLine } f
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { type BroadQueryTracker, packSearchOutput } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
 import { boundedGrep } from "./bounded-local-search.ts";
 import {
 	type FffGrepMatch,
@@ -16,7 +17,6 @@ import {
 	resolveRoutedFffFinder,
 } from "./fff-search-backend.ts";
 import { type ManagedSearchToolOptions, runManagedSearchTool } from "./managed-search-tool.ts";
-import { resolveToCwd } from "./path-utils.ts";
 import { traceToolCalls } from "./read.ts";
 import { renderSearchCall, renderSearchResult, toolTextResult } from "./render-utils.ts";
 import { type GrepOperations, type GrepToolDetails, grepSchema } from "./schemas/grep.ts";

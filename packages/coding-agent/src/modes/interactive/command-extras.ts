@@ -12,7 +12,11 @@ import { handleOrchestratorCommand } from "./orchestrator-commands.ts";
 
 export interface CommandExtrasHost {
 	readonly session: AgentSession;
-	readonly settingsManager: { getGlobalSettings?(): unknown; isProjectTrusted?(): boolean };
+	readonly settingsManager: {
+		getGlobalSettings?(): unknown;
+		isProjectTrusted?(): boolean;
+		setOrchestratorProfile?(profileId: string | undefined, scope?: "global" | "project"): void;
+	};
 	readonly ui: TUI;
 	readonly sessionManager: { getCwd(): string; getStorageRoots(): { agentDir: string } };
 }
@@ -43,6 +47,7 @@ export function runOrchestratorSlashCommand(
 		{
 			agentDir,
 			cwd,
+			settingsManager: host.settingsManager,
 			isProjectTrusted: () => host.settingsManager.isProjectTrusted?.() === true,
 			getActiveProfileId: () =>
 				sessionOrchestratorIds.get(host.session) ??

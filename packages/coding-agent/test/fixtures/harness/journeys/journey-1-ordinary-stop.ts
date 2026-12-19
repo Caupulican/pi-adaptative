@@ -5,7 +5,7 @@ import {
 	FOLLOW_THROUGH_RULE,
 	PERSISTENT_MODE_RULE,
 	TASK_OWNERSHIP_RULE,
-} from "../../../../src/core/provider-prompt-contracts.ts";
+} from "../../../../src/kernel/provider-prompt-contracts.ts";
 import { createBarrier, HARNESS_PROVIDER, phasedReply, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 

@@ -7,8 +7,8 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import { namedBotSessionRefusal } from "../bots/bot-execution-policy.ts";
-import type { HarnessCapability } from "../capability-contract.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
 import { isMeteredSpend, type ModelBilling } from "../orchestration/risk-budget.ts";

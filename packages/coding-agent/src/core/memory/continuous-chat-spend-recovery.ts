@@ -5,10 +5,10 @@
 import { closeSync, openSync, readSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { SemanticUsageLedgerIdentity } from "../../kernel/cost-contracts.ts";
 import { isProcessOwnerRecord, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { isSessionIdentity } from "../../kernel/session/session-identity.ts";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
-import type { SemanticUsageLedgerIdentity } from "../cost/session-ledger-port.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 import {
 	hasOnlyKeys,

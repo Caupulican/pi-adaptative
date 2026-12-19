@@ -187,8 +187,8 @@ import { RoutineRuntimeAssembly } from "./routines/routine-runtime-assembly.ts";
 import type { RoutineToolFields, RoutineToolView } from "./routines/routine-tool.ts";
 import { SessionRoutines } from "./routines/session-routines.ts";
 import { joinShutdownOperations } from "./session-shutdown.ts";
-import { getActiveSessionBranchEntries } from "./session-snapshot.ts";
 import { orchestrationEventStoreDir } from "./storage/agent-paths.ts";
+import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
 import { createPlanToolDefinition } from "./tools/plan.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 import { GithubWatchLink } from "./watches/github-watch-poller.ts";
@@ -551,8 +551,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				createBotMessageDirectory: (sender, id) => this._botLifecycle.createBotMessageDirectory(sender, id),
 				isGroupBotRuntime: (agentId) => this.botBindings.generationContext(agentId).teamId !== undefined,
 				assertCurrentGroupPeer: (agentId) => this._botLifecycle.assertCurrentGroupPeer(agentId),
-				// The worker's model decides the account the fleet's allowance term reads, not the foreground's.
 				fleetAllowance: subscriptionAllowancePort(() => this.deps.subscriptionAllowance),
+				getWarmSpecialistLimit: this.deps.getWarmSpecialistLimit,
 				taskWatches: this._routineAssembly.taskWatches(() => this._routines.current),
 				workerMail: this._rootBots.workerMail,
 			},
@@ -564,7 +564,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._workers;
 	};
 
-	/** Worktree lane deps for this session; `gated` applies the sync gate to the engine deps (the managed-lane lifecycle). */
+	/** Worktree lane deps; `gated` applies the sync gate to the engine deps. */
 	private _worktreeLaneHostDeps(gated = false) {
 		return {
 			engineDeps: (cwd?: string) => this._worktreeEngineDeps(cwd, gated),

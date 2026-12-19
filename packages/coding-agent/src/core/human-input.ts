@@ -12,7 +12,7 @@ import type {
 	HumanInputSource,
 } from "./human-input-request.ts";
 import { type SessionImageStore, sessionImageContent } from "./session-image-store.ts";
-import { getActiveSessionBranchEntries, type SessionBranchEntrySource } from "./session-snapshot.ts";
+import { getActiveSessionBranchEntries, type SessionBranchEntrySource } from "./storage/session-snapshot.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
 import { isPlainRecord, isStringArray } from "./util/value-guards.ts";
 

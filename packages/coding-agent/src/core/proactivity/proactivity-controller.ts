@@ -23,9 +23,9 @@ import { registerInFlightWork } from "../reload-blockers.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "../research/lane-model-resolver.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { runOrQueueCustomEntry } from "../session-mutation-queue.ts";
-import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { ResolvedProactivityFeedbackSettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
 import {
 	ActiveWorkProactivityController,
 	type ActiveWorkProactivityDeps,

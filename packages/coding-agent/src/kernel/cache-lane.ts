@@ -55,3 +55,68 @@ export interface CacheObservationRecord {
 	 */
 	readonly holder?: "owner" | "tool" | "host";
 }
+
+/**
+ * Pure Layer 0 priced decision record to break (or keep) a provider cache.
+ * Shared between context recording (L2A) and operator projection storage (L3).
+ */
+export interface CacheDecisionRecord {
+	readonly sessionId: string;
+	readonly cwd: string;
+	readonly kind: string;
+	readonly decidedAt: number;
+	readonly admit: boolean;
+	readonly reason: string;
+	readonly savingUsd?: number;
+	readonly costUsd?: number;
+	readonly detail?: Readonly<Record<string, number | string>>;
+}
+
+/**
+ * Pure Layer 0 applied compaction measurement record on a cache lane.
+ * Shared between context recording (L2A) and operator projection storage (L3).
+ */
+export interface CompactionOutcomeRecord {
+	readonly basis?: "compactable" | "icm_note";
+	readonly sessionId: string;
+	readonly lane: string;
+	readonly observedAt: number;
+	readonly tokensBefore: number;
+	readonly tokensAfter: number;
+	readonly outputTokens: number;
+}
+
+/** Pure Layer 0 summary of one recorded history lineage across sessions. */
+export interface RecordedLineageRecord {
+	readonly sessionId: string;
+	readonly lineage: string;
+	readonly requests: number;
+	readonly lastObservedAt: number;
+}
+
+/**
+ * Pure Layer 0 read port consumed by `core/context/cache-knowledge.ts` (L2A) and implemented
+ * structurally by `DecisionLedgerStore` (L3).
+ */
+export interface CacheKnowledgeLedgerPort {
+	returnGaps(holder: "owner" | "tool" | "host", sinceMs: number): number[];
+	latestCacheObservation(
+		sessionId: string,
+		lane: string,
+	): { observedAt: number; promptTokens: number; cachePolicy?: CacheExpiryPolicyRecord } | undefined;
+	medianWorkerPrefixTokens(sinceMs: number): number | undefined;
+	lineageEpisodes(): RecordedLineageRecord[];
+	compactionOutcomesSince(sinceMs: number): CompactionOutcomeRecord[];
+	measuredCacheObservationsForProvider(provider: string, sinceMs: number): CacheObservationRecord[];
+}
+
+/**
+ * Pure Layer 0 read/write port consumed by `core/context/cache-lane-guard.ts` (L2A) and
+ * implemented structurally by `DecisionLedgerStore` (L3).
+ */
+export interface CacheLaneLedgerPort extends CacheKnowledgeLedgerPort {
+	recordCacheObservation(row: CacheObservationRecord): void;
+	recordWorkerPrefix(row: { sessionId: string; lane: string; observedAt: number; prefixTokens: number }): void;
+	recordCompactionOutcome(row: CompactionOutcomeRecord): void;
+	recordCacheDecision(row: CacheDecisionRecord): void;
+}

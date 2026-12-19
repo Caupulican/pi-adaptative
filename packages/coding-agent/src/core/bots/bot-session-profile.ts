@@ -17,6 +17,8 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import { BOT_MAIL_TOOL_NAME } from "../../kernel/tool-contracts/bot-mail-tool-name.ts";
+import { BOT_DIRECTOR_TOOL_NAMES } from "../../kernel/tool-contracts/delegate-tool-name.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { checkSoulText } from "../agent-identity.ts";
 import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
 import { laneCapabilityEnvelope } from "../autonomy/lane-envelope.ts";
@@ -41,8 +43,6 @@ import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts"
 import { TASK_WATCH_TOOL_NAME } from "../routines/routine-tool-names.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { requiredEnvelopeCapabilities, toolSurvivesReadOnly } from "../tool-capability-policy.ts";
-import { BOT_DIRECTOR_TOOL_NAMES } from "../tools/delegate-tool-name.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { allToolNames } from "../tools/tool-definition-factory.ts";
 import { botProfileOf } from "./bot-home.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";

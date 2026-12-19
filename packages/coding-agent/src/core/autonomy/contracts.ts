@@ -3,7 +3,7 @@ import type { LeaderAction } from "../orchestration/leader-action.ts";
 
 export type { JsonObject, JsonPrimitive, JsonValue } from "../../kernel/utils/json-types.ts";
 
-import type { HarnessCapability } from "../capability-contract.ts";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import type { WorkerDeclarableBlocker } from "../delegation/worker-outcome-contract.ts";
 
 export type ModelTier = "cheap" | "medium" | "expensive" | "learning";

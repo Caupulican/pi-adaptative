@@ -1,5 +1,5 @@
 /** Shell builtin and verification command rules used by the read-only policy walk. */
-import type { ShellCommandDialect } from "../tools/shell-command-parser.ts";
+import type { ShellCommandDialect } from "../../kernel/tool-contracts/shell-command-parser.ts";
 
 const SAFE_SET_LONG_OPTIONS = new Set(["errexit", "nounset", "pipefail"]);
 const POSIX_TYPE_FLAGS_RE = /^-[afpPt]+$/u;

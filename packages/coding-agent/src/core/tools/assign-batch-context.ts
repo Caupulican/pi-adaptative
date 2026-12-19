@@ -1,9 +1,9 @@
 /** Correlates sibling assign calls within one host-owned assistant batch. */
 import { bindToolCallBatch, currentToolCallBatch } from "../../kernel/tool-call-batch.ts";
+import { ASSIGN_TOOL_NAME } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import { raceAbort } from "./abortable-queue-wait.ts";
-import { ASSIGN_TOOL_NAME } from "./assign-tool-name.ts";
 
 type Batch = NonNullable<ReturnType<typeof currentToolCallBatch>>;
 type Slot = {

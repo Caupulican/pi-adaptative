@@ -5,7 +5,6 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
 import { sessionStorageRootsOfDir } from "../orchestration-homes.ts";
-import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "../session-snapshot.ts";
 import { orchestrationEventStoreDir, typeSafeEvidenceDir } from "../storage/agent-paths.ts";
 import {
 	formatUtcDay,
@@ -13,6 +12,7 @@ import {
 	type SessionUsageLedger,
 	sessionProjectionBus,
 } from "../storage/index.ts";
+import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "../storage/session-snapshot.ts";
 import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { readAccountingProjection, reconcileSessionAccounting } from "./accounting-history.ts";
 import { type HistoricalAccountingProjection, projectHistoricalAccounting } from "./accounting-projection.ts";

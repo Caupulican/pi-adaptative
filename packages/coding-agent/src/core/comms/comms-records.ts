@@ -8,8 +8,8 @@
  */
 
 import { singleLinePreview } from "@caupulican/pi-ai";
+import type { CommsErrCode, CommsHintCode, CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { firstUnknownKey, isRecordObject } from "../../kernel/utils/value-guards.ts";
-import type { CommsErrCode, CommsHintCode, CommsStateCode } from "../provider-prompt-contracts.ts";
 
 /** Version of the machine records in `details` (`details.v`, `err.v`); a reader that meets a greater one rejects it. */
 export const COMMS_RECORD_VERSION = 1 as const;

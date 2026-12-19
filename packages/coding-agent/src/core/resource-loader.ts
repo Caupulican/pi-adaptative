@@ -1,11 +1,16 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import chalk from "chalk";
-import { CONFIG_DIR_NAME, getBundledExtensionsDir, getBundledPromptsDir, getBundledSkillsDir } from "../config.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { loadThemeFromPath } from "../presentation/theme/theme.ts";
 import type { Theme } from "../presentation/theme-model.ts";
 import { admitNamedResource, type ResourceDiagnostic } from "./diagnostics.ts";
+import {
+	CONFIG_DIR_NAME,
+	getBundledExtensionsDir,
+	getBundledPromptsDir,
+	getBundledSkillsDir,
+} from "./storage/runtime-config.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
@@ -124,10 +129,7 @@ export interface ResourceLoader {
 	loadIsolatedExtension?(path: string, cwd: string): Promise<{ extension: Extension | null; error: string | null }>;
 	extendResources(paths: ResourceExtensionPaths): void;
 	reload(options?: ResourceReloadOptions): Promise<void>;
-	/**
-	 * Re-scan skill files so a just-written or archived skill is selectable this session.
-	 * Full `/reload` is not required. Optional on custom loaders.
-	 */
+	/** Re-scan skill files so a just-written or archived skill is selectable without full `/reload`. */
 	refreshSkills?(onBlocked?: ReportBlockedSkillAlias): void;
 	commitReload?(): void | Promise<void>;
 	rollbackReload?(): void | Promise<void>;
@@ -239,17 +241,7 @@ function resolvePromptInput(
 	}
 }
 
-/**
- * Genuinely-dangerous invisible / bidi-control characters used to HIDE instructions or visually reorder
- * text (Trojan-Source): zero-width space (U+200B), bidi embeddings/overrides (U+202A\u2013U+202E), word-joiner
- * + invisible math operators (U+2060\u2013U+2064), bidi isolates + deprecated format controls (U+2066\u2013U+206F),
- * and BOM/zero-width-no-break (U+FEFF).
- *
- * DELIBERATELY EXCLUDES U+200C ZWNJ, U+200D ZWJ, U+200E LRM, U+200F RLM \u2014 these are LEGITIMATE and
- * load-bearing in Persian/Arabic/Hebrew/Hindi shaping (joiner control, directionality) and in emoji ZWJ
- * sequences; stripping them corrupts real text (bug #35). The Trojan-Source reorder attack relies on the
- * embeddings/overrides/isolates above, which are still stripped. (Hermes-parity #31/#35.)
- */
+/** Strip Trojan-Source invisible/bidi controls (U+200B, U+202A–E, U+2060–4, U+2066–F, U+FEFF); keep ZWNJ/ZWJ/LRM/RLM. */
 function sanitizeContextFileContent(filePath: string, content: string): string {
 	const profileFreeContent = stripResourceProfileBlocks(content);
 	// Strip-and-continue for hidden/bidi-control chars: don't reject a whole file for benign zero-width

@@ -1,3 +1,5 @@
+/** Pure POSIX/PowerShell command tokenizer and structural AST parser. */
+
 export type ShellTokenKind = "arg" | "operator" | "pipe" | "redirect";
 
 /** Text the shell runs or evaluates while it expands a word: `$(...)`, backticks, `<(...)`, `$((...))`, `${...}`. */

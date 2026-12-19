@@ -1,6 +1,5 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync, type Stats, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
-import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import type { ThinkingLevel } from "../kernel/index.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
@@ -11,6 +10,7 @@ import { isWorkerSession } from "./session-role.ts";
 import { discoverSkillFiles } from "./skill-discovery.ts";
 import { parseSkillTriggers } from "./skill-triggers.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
+import { CONFIG_DIR_NAME, getAgentDir } from "./storage/runtime-config.ts";
 import { isValidThinkingLevel } from "./thinking-level.ts";
 import { sameFileVersion } from "./util/bounded-file.ts";
 

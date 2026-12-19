@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import { type Static, Type } from "typebox";
-import { getAgentDir } from "../../config.ts";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
 import { MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, type Skill, validateSkillName } from "../skills.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { runSkillAudit, type SkillAuditReport } from "./skill-audit.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 

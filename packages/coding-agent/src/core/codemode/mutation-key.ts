@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
 import { normalizePath, resolvePath } from "../../kernel/utils/paths.ts";
-import { expandPath } from "../tools/path-utils.ts";
+import { expandPath } from "../util/path-utils.ts";
 
 declare const MutationKeyBrand: unique symbol;
 

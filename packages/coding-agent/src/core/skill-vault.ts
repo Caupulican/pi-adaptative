@@ -1,13 +1,13 @@
 import { lstatSync, type Stats } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { minimatch } from "minimatch";
+import { OWNER_PRECEDENCE_POLICY } from "../kernel/provider-prompt-contracts.ts";
 import { composeRequestSystemPrompt } from "../kernel/provider-request-planner.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import type { DeferredColdMutation } from "./context-engine/contracts.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
-import { OWNER_PRECEDENCE_POLICY } from "./provider-prompt-contracts.ts";
 import { stripResourceProfileBlocks } from "./resource-profile-blocks.ts";
 import {
 	appendSessionSkillExclusion,

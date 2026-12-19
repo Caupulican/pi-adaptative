@@ -3,7 +3,6 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { type Component, type Container, type EditorComponent, isMouseSequence, type TUI } from "@caupulican/pi-tui";
-import { APP_NAME } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { CacheClock } from "../../core/cache-clock.ts";
@@ -36,6 +35,7 @@ import { onPullRequestChange, peekPullRequestView, refreshPullRequestView } from
 import { SessionWatchCount } from "../../core/routines/routine-watch-arming.ts";
 import type { SessionWorkState } from "../../core/session-work-state.ts";
 import type { AdvisorSettings, WorkbenchSettings } from "../../core/settings/settings-schema.ts";
+import { APP_NAME } from "../../core/storage/runtime-config.ts";
 import type { TaskStepStatus } from "../../core/tasks/task-state.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";

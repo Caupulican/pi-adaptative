@@ -24,7 +24,7 @@ import type { AgentTool, AgentToolResult, BeforeToolCallResult } from "../../ker
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
-import { operationFailureReason, operationJsonResult, operationTextResult } from "../tools/operation-result.ts";
+import { operationFailureReason, operationJsonResult, operationTextResult } from "../util/operation-result.ts";
 import type { SessionWatchView } from "../watches/session-watch-service.ts";
 import type { WatchAutoArmPort } from "../watches/watch-auto-arm.ts";
 import type { SessionWatchPort } from "../watches/watch-tool.ts";

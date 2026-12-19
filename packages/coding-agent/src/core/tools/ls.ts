@@ -6,13 +6,13 @@ import { type LsOperations, type LsToolDetails, lsSchema } from "../../kernel/to
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { pathExists, resolveToCwd } from "../util/path-utils.ts";
 import {
 	FILE_EXISTS_RECOVERY_TARGET_KIND,
 	type FileFailureRecoveryAuthority,
 	selectFileFailureRecoveryAuthority,
 } from "./file-failure-recovery.ts";
 import { LocalReadSession } from "./local-read-io.ts";
-import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { traceToolCalls } from "./read.ts";
 import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
 import { renderSearchResult, renderTextComponent, renderToolPath, str, toolTextResult } from "./render-utils.ts";

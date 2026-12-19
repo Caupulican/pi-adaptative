@@ -19,14 +19,14 @@
  * A tool takes the strongest potential effect of its capabilities; typed path writes stay typed only
  * under path-scope enforcement alone, and a tool the catalogue does not know is opaque.
  */
-import type { HarnessCapability } from "../capability-contract.ts";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME } from "../codemode/receipt.ts";
 import {
 	getToolCapabilityPolicy,
 	type ToolCallFacts,
 	toolCapabilityRequirementClauses,
 } from "../tool-capability-policy.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 
 export type RepositoryEffect = "typed_owned_write" | "observe" | "none";
 export type HostRepositoryEffect = "none" | "observe" | "typed_paths";

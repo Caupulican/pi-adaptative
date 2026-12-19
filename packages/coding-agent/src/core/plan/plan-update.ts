@@ -7,6 +7,7 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { renderCommsStateLine, type TaskBrief } from "../comms/comms-records.ts";
 import type { Outcome } from "../delegation/worker-outcome-contract.ts";
@@ -22,7 +23,6 @@ import {
 	proofSheetUnavailableLine,
 } from "../proof/proof-sheet.ts";
 import type { ProofStakesLevel } from "../proof/stakes-levels.ts";
-import type { CommsStateCode } from "../provider-prompt-contracts.ts";
 import type { JoinResult } from "./joins.ts";
 import { joinReadsAsReport } from "./joins.ts";
 import {

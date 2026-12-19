@@ -4,10 +4,10 @@
 
 import type { ServiceTier } from "@caupulican/pi-ai";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
 import { exitProcess } from "../core/process-end-recorder.ts";
 import { isTerminalSessionMode, type TerminalSessionMode } from "../core/session-role.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../core/storage/runtime-config.ts";
 import { isValidThinkingLevel, VALID_THINKING_LEVELS } from "../core/thinking-level.ts";
 import type { ThinkingLevel } from "../kernel/index.ts";
 import { ACCOUNTING_RECONCILE_HELP, DECISIONS_HELP } from "./maintenance-command.ts";

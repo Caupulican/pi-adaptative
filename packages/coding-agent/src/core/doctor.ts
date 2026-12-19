@@ -1,5 +1,4 @@
 import chalk from "chalk";
-import { getAgentDir } from "../config.ts";
 import {
 	ensureFffNodePackage,
 	type FffInstallOutcome,
@@ -11,6 +10,7 @@ import { type AgentDirectoryLayoutReport, inspectAgentDirectoryLayout } from "./
 import { checkHerdrInstallation, provisionHerdr } from "./collaboration/herdr-provision.ts";
 import { OllamaRuntime } from "./models/local-runtime.ts";
 import { ensurePythonRuntime, type PythonRuntimeOutcome } from "./python-runtime.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 
 /**
  * Environment doctor: verifies required tooling and installs what it safely

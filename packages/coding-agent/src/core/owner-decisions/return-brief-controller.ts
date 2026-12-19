@@ -17,7 +17,6 @@ import {
 } from "../autonomy-status/autonomy-status.ts";
 import { readWorkerClaimSnapshotForAttempt } from "../delegation/session-worker-claim.ts";
 import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
-import { execCommand, withoutInheritedGitLocation } from "../exec.ts";
 import { getResumableHumanInputSnapshot } from "../human-input.ts";
 import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
@@ -27,10 +26,11 @@ import { isOwnerSpokenInputId, type OwnerInputDelivery, type OwnerInputLedger } 
 import { listPlanViews, type PlanView } from "../plan/plan-view.ts";
 import { actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { ownerTypedText } from "../security/owner-paste-boundary.ts";
-import type { SessionBranchEntrySource } from "../session-snapshot.ts";
 import { stateFile } from "../storage/agent-paths.ts";
+import type { SessionBranchEntrySource } from "../storage/session-snapshot.ts";
 import { ownerFollowUpPath, readOwnerFollowUps } from "../system-one/owner-question-routing.ts";
 import type { LiveRunOrigin } from "../turn-origin.ts";
+import { execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 import { messageContentText } from "../util/message-content-text.ts";
 import {
 	advanceOwnerDecisionSeen,

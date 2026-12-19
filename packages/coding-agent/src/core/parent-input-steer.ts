@@ -5,7 +5,7 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
 import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "./parent-input-delivery.ts";
-import { getActiveSessionBranchEntries } from "./session-snapshot.ts";
+import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
 
 /** The key of the delivery mark a steered input carries in its details: its identity for replay and for wake accounting. */
 const STEERED_DELIVERY_KEY = "steeredDelivery";

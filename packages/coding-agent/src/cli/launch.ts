@@ -5,9 +5,9 @@
  * whole program first.
  */
 
-import { PI_PARENT_PID_ENV, PI_PARENT_SESSION_ENV, PI_TASK_REF_ENV } from "../core/process-identity.ts";
 import { getSessionRole, setTerminalSessionMode } from "../core/session-role.ts";
 import { PI_WORKTREE_LANE_ENV } from "../core/worktree-sync/lane-binding.ts";
+import { PI_PARENT_PID_ENV, PI_PARENT_SESSION_ENV, PI_TASK_REF_ENV } from "../kernel/process-identity.ts";
 import { isTruthyEnvFlag } from "../kernel/utils/environment-flags.ts";
 import { type Args, resolveAppMode } from "./args.ts";
 

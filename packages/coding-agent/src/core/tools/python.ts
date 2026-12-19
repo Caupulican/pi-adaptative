@@ -1,6 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
 import { Text } from "@caupulican/pi-tui";
-import { getAgentDir } from "../../config.ts";
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
 import type { AgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import {
@@ -20,6 +19,7 @@ import { interfaceText } from "../language/interface-text.ts";
 import { awaitPreflight } from "../preflight.ts";
 import { MAX_SCRIPT_STAKES_FILE_BYTES, type ScriptStakes, scriptStakesOf } from "../proof/proof-stakes.ts";
 import { ensurePythonRuntime, type PythonRuntimeOutcome } from "../python-runtime.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { clampPositiveInteger } from "../util/bounded-value.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
 import {

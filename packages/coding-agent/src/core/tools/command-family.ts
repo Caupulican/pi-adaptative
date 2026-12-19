@@ -17,7 +17,7 @@ import {
 	type ShellCompoundNode,
 	stripShellInvocationPrefixes,
 	tokenizeShellCommand,
-} from "./shell-command-parser.ts";
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { isProjectableTestCommand } from "./shell-test-command.ts";
 
 export type CommandFamily =

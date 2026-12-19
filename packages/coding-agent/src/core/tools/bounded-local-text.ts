@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { detectSupportedImageMimeType, IMAGE_TYPE_SNIFF_BYTES } from "../../utils/mime.ts";
-import { type FileEncodingRule, resolveFileEncoding } from "./file-encoding-metadata.ts";
+import { type FileEncodingRule, resolveFileEncoding } from "../util/file-encoding-metadata.ts";
 import { decodeReadText } from "./file-text-decoder.ts";
 import type { LocalReadSession } from "./local-read-io.ts";
 

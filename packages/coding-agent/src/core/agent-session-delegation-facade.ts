@@ -1,0 +1,1082 @@
+/**
+ * Thin query, snapshot, and delegation facade base class for {@link AgentSession}.
+ * Houses pass-through getters and delegators (semantic plane, routing preview, curation,
+ * verification, edge policy, context diagnostics, analytics, snapshots, lanes, and persistent
+ * bots/teams) with zero L4→L5/L6 imports so `agent-session.ts` stays focused on lifecycle wiring.
+ */
+
+import type { Api, Model, Usage } from "@caupulican/pi-ai";
+import type { Agent, AgentMessage } from "../kernel/index.ts";
+import { messageRevision } from "../kernel/message-revision.ts";
+import type { CustomMessage } from "../kernel/messages.ts";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
+import {
+	VERIFICATION_DISMISSAL_CUSTOM_TYPE,
+	VerificationObligationTracker,
+	type VerificationObligationView,
+} from "../kernel/verification-obligations.ts";
+import type { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
+import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
+import type {
+	GoalContinuationLoopOptions,
+	GoalContinuationLoopResult,
+	GoalContinuationOnceOptions,
+	GoalContinuationOnceResult,
+	IsolatedCompletionOptions,
+	IsolatedCompletionResult,
+	SessionStats,
+	WorkerDelegationRunOutcome,
+} from "./agent-session-contracts.ts";
+import type { EdgeGrantDetails, SessionEdgeDeps } from "./agent-session-edge.ts";
+import type { AgentSessionModelAccess, MeteredMoveGate } from "./agent-session-model-access.ts";
+import type {
+	CapabilityEnvelope,
+	EvidenceBundle,
+	LearningDecision,
+	WorkerClaim,
+	WorkerRequest,
+} from "./autonomy/contracts.ts";
+import type { EdgeClass, EdgeGrantView } from "./autonomy/edge-policy.ts";
+import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
+import type { LaneRecord } from "./autonomy/lane-tracker.ts";
+import type { AutonomyDiagnosticSnapshot, AutonomyStatusSnapshot, GateOutcomeHistoryEntry } from "./autonomy/status.ts";
+import type { AutonomyTelemetry } from "./autonomy-telemetry.ts";
+import type { BackgroundLaneController, SessionChannelsView } from "./background-lane-controller.ts";
+import { type CapabilityTierPolicy, capabilityTierPolicy, resolveCapabilityTier } from "./capability-tier.ts";
+import { recordedCompactionUsd } from "./compaction/compaction-spend.ts";
+import type { createRetentionDecisionEngine } from "./compaction/retention-decision-engine.ts";
+import type {
+	SelfCompactionController,
+	SelfCompactionHandoff,
+	SelfCompactionInfo,
+	SelfCompactionNowOutcome,
+	SelfCompactionView,
+} from "./compaction/self-compaction-controller.ts";
+import type { CurationTelemetrySnapshot } from "./context/brain-curator.ts";
+import type { ArtifactStore } from "./context/context-artifacts.ts";
+import type { ContextAuditReport } from "./context/context-audit.ts";
+import type { ContextProjection } from "./context/context-projection.ts";
+import type { PromptEnforcementReport } from "./context/context-prompt-enforcement.ts";
+import type { PromptPolicyGcCorrelationReport, PromptPolicyShadowReport } from "./context/context-prompt-policy.ts";
+import type { MemoryPromptInclusionReport, TranscriptHistoryStatus } from "./context/memory-diagnostics.ts";
+import type { MemoryRetrievalReport } from "./context/memory-retrieval.ts";
+import type { PathAliasTable } from "./context/path-alias-table.ts";
+import type { ContextGcReport } from "./context-gc.ts";
+import type { ContextPipeline } from "./context-pipeline.ts";
+import type { SessionCostSummary, SessionTaskAndModelSummary } from "./cost/cost-summary.ts";
+import type { DailyUsageTotals } from "./cost/daily-usage.ts";
+import type { SessionSemanticUsageDelivery } from "./cost/semantic-usage-delivery.ts";
+import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
+import type { CostGuardDecision, CostGuardSettings } from "./cost-guard.ts";
+import type { CostGuardController } from "./cost-guard-controller.ts";
+import type { ManagedLaneView } from "./delegation/managed-lane-views.ts";
+import type {
+	PersistentBotRecord,
+	PersistentBotView,
+	PersistentTeamRecord,
+	UpsertPersistentBotInput,
+	UpsertPersistentTeamInput,
+} from "./delegation/persistent-bot-team-store.ts";
+import { appendWorkerClaimSnapshot, getWorkerClaimSnapshots } from "./delegation/session-worker-claim.ts";
+import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
+import type { ContextUsage } from "./extensions/index.ts";
+import type { ForegroundLifecycleAdapter } from "./foreground-lifecycle-adapter.ts";
+import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
+import type { ChannelProvider, JobSchedulerProvider } from "./gateways/channel-provider.ts";
+import type { GoalStateRevision } from "./goals/goal-lifecycle.ts";
+import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "./goals/goal-runtime-snapshot.ts";
+import type { GoalSessionController } from "./goals/goal-session-controller.ts";
+import type { GoalState } from "./goals/goal-state.ts";
+import type { HarnessNoticeController } from "./harness-notice.ts";
+import type { LearningAuditRecord } from "./learning/learning-audit.ts";
+import { appendLearningDecisionSnapshot, getLearningDecisionSnapshots } from "./learning/session-learning-decision.ts";
+import { type CurationProposals, SkillCurator } from "./learning/skill-curator.ts";
+import type { MemoryController, MemoryOperatorPort } from "./memory-controller.ts";
+import {
+	configuredModelCapabilityProfile,
+	evaluateLaneWorkerModelRefusal,
+	type LaneWorkerRefusal,
+	type ModelCapabilityProfile,
+} from "./model-capability.ts";
+import type { ModelRegistry } from "./model-registry.ts";
+import { resolveLaunchedChildModel } from "./model-resolver.ts";
+import {
+	type AdvisorPoolOptions,
+	type RouterCandidatePool,
+	resolveRouterCandidatePool,
+} from "./model-router/candidate-pool.ts";
+import type { ModelPoolPolicy } from "./model-router/owner-model-policy.ts";
+import type { LiveRoutePreview, RoutePreview } from "./model-router/route-preview.ts";
+import type { ForegroundRouteSnapshot, ModelRouterController } from "./model-router-controller.ts";
+import type { ModelAdaptationStore, ModelToolProbe } from "./models/adaptation-store.ts";
+import type { StoredFitnessReport } from "./models/fitness-store.ts";
+import { formatModelRef } from "./models/model-identity.ts";
+import type { SessionModelScope } from "./models/session-model-scope.ts";
+import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
+import type { TrustedDeployAdapter, TrustedDeployAdapterRegistry } from "./objective-execution/release-delivery.ts";
+import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
+import type { DecisionStageSink } from "./operator-projection/decision-stage-log.ts";
+import type { SessionOperatorProjection } from "./operator-projection/session-operator-projection.ts";
+import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
+import type { ReturnBriefController } from "./owner-decisions/return-brief-controller.ts";
+import { appendPipelineRunSnapshot, getLatestPipelineRunSnapshot, type PipelineRun } from "./pipelines/index.ts";
+import type { DurableOwnerRuleStore, OwnerRulePolicy } from "./project-rules/durable-owner-rules.ts";
+import type { SessionProjectRules } from "./project-rules/session-project-rules.ts";
+import type { RuleRepairWork } from "./project-rules/types.ts";
+import type { ReflectionController } from "./reflection-controller.ts";
+import type { ModelFitnessReport } from "./research/model-fitness.ts";
+import {
+	appendEvidenceBundleSnapshot,
+	getEvidenceBundleSnapshots,
+	getLatestEvidenceBundleSnapshot,
+} from "./research/session-evidence-bundle.ts";
+import type { ResourceLoader } from "./resource-loader.ts";
+import type { DurableUsageReading, SessionAnalytics, SpawnedUsageOptions } from "./session-analytics.ts";
+import type { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
+import { SessionImageStore } from "./session-image-store.ts";
+import type { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
+import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
+import type { SessionCapabilities } from "./session-standing.ts";
+import type { SettingsScope } from "./settings/settings-schema.ts";
+import type { SettingsManager } from "./settings-manager.ts";
+import type { SkillVaultController } from "./skill-vault.ts";
+import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
+import { resourceDir } from "./storage/agent-paths.ts";
+import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
+import type { WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
+import type { SystemOneController } from "./system-one/controller.ts";
+import type { SemanticUncertaintyPort } from "./system-one/semantic-doubts.ts";
+import type { SemanticEvaluationRecord } from "./system-one/semantic-evaluation-ledger.ts";
+import type { SemanticPlaneHealth } from "./system-one/semantic-plane-health.ts";
+import type { SemanticVerificationObligationView } from "./system-one/verification-obligations.ts";
+import { getLatestTaskStepsStateSnapshot } from "./tasks/session-task-state.ts";
+import type { TaskStepsState } from "./tasks/task-state.ts";
+import type { ToolProbeReport, ToolProtocolController } from "./tool-protocol-controller.ts";
+import type { ToolRecoveryLogger } from "./tool-recovery-logger.ts";
+import { formatToolSelectionReport, type ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
+
+/** Abstract delegation base carrying read/query/delegation surfaces for `AgentSession`. */
+export abstract class AgentSessionDelegationFacade {
+	protected abstract readonly agent: Agent;
+	protected abstract readonly sessionManager: SessionManager;
+	protected abstract readonly settingsManager: SettingsManager;
+	protected abstract readonly _caps: SessionCapabilities;
+	protected abstract readonly _modelAccess: AgentSessionModelAccess;
+	protected abstract readonly _modelScope: SessionModelScope;
+	protected abstract readonly _modelRegistry: ModelRegistry;
+	protected abstract readonly _semanticPlane: SessionSemanticPlaneController;
+	protected abstract readonly _ownerRules: DurableOwnerRuleStore;
+	protected abstract readonly _projectRules: SessionProjectRules;
+	protected abstract readonly _workerSupervision: WorkerSupervisionCoordinator;
+	protected abstract readonly _operatorProjection: SessionOperatorProjection;
+	protected abstract readonly _edgeIntent: SessionEdgeIntentController;
+	protected abstract readonly _skillVault: SkillVaultController;
+	protected abstract readonly _backgroundLanes: BackgroundLaneController;
+	protected abstract readonly _deployAdapters: TrustedDeployAdapterRegistry;
+	protected abstract readonly _costGuard: CostGuardController;
+	protected abstract readonly _memory: MemoryController;
+	protected abstract readonly _pipeline: ContextPipeline;
+	protected abstract readonly _toolProtocol: ToolProtocolController;
+	protected abstract readonly _toolRecoveryLogger: ToolRecoveryLogger;
+	protected abstract readonly _toolSelection: ToolSelectionController;
+	protected abstract readonly _resourceLoader: ResourceLoader;
+	protected abstract readonly _foregroundLifecycle: ForegroundLifecycleAdapter;
+	protected abstract readonly _foregroundRecovery: ForegroundRecoveryController;
+	protected abstract readonly _harnessNotices: HarnessNoticeController;
+	protected abstract readonly _analytics: SessionAnalytics;
+	protected abstract readonly _semanticUsage: SessionSemanticUsageDelivery;
+	protected abstract readonly _goals: GoalSessionController;
+	protected abstract readonly _reflection: ReflectionController;
+	protected abstract readonly _selfCompaction: SelfCompactionController;
+	protected abstract readonly _modelRouter: ModelRouterController;
+	protected abstract readonly _modelAdaptationStore: ModelAdaptationStore;
+	protected abstract readonly _autonomyTelemetry: AutonomyTelemetry;
+	protected abstract readonly _ownerReturnBrief: ReturnBriefController;
+	protected abstract readonly _runtimeAdmission: SessionRuntimeAdmissionController;
+	protected abstract readonly ordinaryWork: OrdinaryWorkController;
+	protected abstract _cwd: string;
+	protected abstract _agentDir: string;
+	protected abstract _currentForegroundEnvelope?: CapabilityEnvelope;
+	protected abstract _executionLoopMode?: ExecutionLoopMode;
+	protected abstract _objectiveExecutionController?: ObjectiveExecutionController;
+	protected abstract _adaptiveReadiness?: AdaptiveRuntimeReadiness;
+	protected abstract _executionCharter?: ExecutionCharter;
+	protected abstract _acquisitionGate?: ExternalCapabilityAcquisitionGate;
+	protected abstract _skillCuratorInstance?: SkillCurator;
+	protected abstract _refreshForegroundEnvelope(): void;
+	protected abstract _recordAcceptedWorkerEvidence(): void;
+	abstract get model(): Model<Api> | undefined;
+	abstract get systemPrompt(): string;
+	abstract get isStreaming(): boolean;
+	abstract get sessionId(): string;
+	abstract sendCustomMessage<T = unknown>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	): Promise<void>;
+
+	/** System One semantic control plane controller, if active for this session. */
+	get systemOneEnabled(): boolean {
+		return this._semanticPlane.enabled;
+	}
+
+	get systemOneController(): SystemOneController | undefined {
+		return this._semanticPlane.controller;
+	}
+
+	/** Execution loop mode for this session. */
+	get executionLoopMode(): ExecutionLoopMode | undefined {
+		return this._executionLoopMode;
+	}
+
+	/** Objective execution controller, if active for this session. */
+	get objectiveExecutionController(): ObjectiveExecutionController | undefined {
+		return this._objectiveExecutionController;
+	}
+
+	/** Operator or trusted plugin registration. Repository scripts are not adapters. */
+	registerTrustedDeployAdapter(adapter: TrustedDeployAdapter): void {
+		this._deployAdapters.register(adapter);
+	}
+
+	protected objectiveMutationId(): string {
+		return this._executionCharter?.objective_id ?? this.sessionId;
+	}
+
+	/** System One steering plane driving semantic validation and certification. */
+	get steeringPlane(): SystemOneSteeringPlane | undefined {
+		return this._semanticPlane.steeringPlane;
+	}
+
+	/** Diagnostic readiness gate for adaptive runtime components. */
+	get adaptiveReadiness(): AdaptiveRuntimeReadiness | undefined {
+		return this._adaptiveReadiness;
+	}
+
+	protected _semanticDecisionEngine(): ReturnType<typeof createRetentionDecisionEngine> | undefined {
+		return this._semanticPlane.semanticDecisionEngine();
+	}
+
+	/** Lazy ledger access and unavailable fallback are owned by the semantic plane. */
+	getDecisionLedger(): DecisionLedgerStore | undefined {
+		return this._semanticPlane.getDecisionLedger();
+	}
+
+	getDecisionLedgerFailure(): string | undefined {
+		return this._semanticPlane.getDecisionLedgerFailure();
+	}
+
+	protected _stageSinkForSession(): { readonly key: string; readonly sink: DecisionStageSink } | undefined {
+		return this._semanticPlane.stageSinkForSession();
+	}
+
+	/** Recent Jev evaluations: what was judged, when, and what it decided. */
+	getSemanticEvaluations(): readonly SemanticEvaluationRecord[] {
+		return this._semanticPlane.getSemanticEvaluations();
+	}
+
+	/** Subscribes to settled Jev evaluations (the Execution pane's Jev previews). */
+	onSemanticEvaluation(listener: (record: SemanticEvaluationRecord) => void): () => void {
+		return this._semanticPlane.onSemanticEvaluation(listener);
+	}
+
+	/** Observed health of this session's semantic plane. */
+	getSemanticPlaneHealth(): SemanticPlaneHealth {
+		return this._semanticPlane.getSemanticPlaneHealth();
+	}
+
+	/** Live semantic uncertainty decisions, scoped to this root session by the health recorder. */
+	getSemanticUncertainties(): SemanticUncertaintyPort {
+		return this._semanticPlane.getSemanticUncertainties();
+	}
+
+	/** Live foreground routing truth (root vs active model, route source) for the operator POV. */
+	getForegroundRouteSnapshot(): ForegroundRouteSnapshot {
+		return this._modelRouter.getForegroundRouteSnapshot();
+	}
+
+	/** The configured scope intersected with live router eligibility. */
+	getRouterCandidatePool(selectedAdvisorRef?: string, options?: AdvisorPoolOptions): RouterCandidatePool {
+		return resolveRouterCandidatePool(this._modelScope.router, this._modelRegistry, {
+			favorites: this.settingsManager.getModelFavorites(),
+			...options,
+			selectedAdvisorRef,
+			isRuntimeDisabled: (r) => !this.settingsManager.isLocalRuntimeEnabled(r),
+		});
+	}
+
+	/** The persisted `/toolprobe` record for a model, or undefined when never probed. */
+	getToolProbeRecord(model: Model<Api>): ModelToolProbe | undefined {
+		return this._toolProtocol.getToolProbe(model);
+	}
+
+	/** Deterministic route preview for an example task: no provider call, no session mutation. */
+	previewRoute(prompt: string): RoutePreview {
+		return this._modelRouter.previewRoute(prompt);
+	}
+
+	/** Live route preview (judge/H-MoE may run) on explicit operator request; no session mutation. */
+	previewRouteLive(prompt: string): Promise<LiveRoutePreview> {
+		return this._modelRouter.previewRouteLive(prompt);
+	}
+
+	/** The live operator projection owned by this session. */
+	get operatorProjection(): SessionOperatorProjection {
+		return this._operatorProjection;
+	}
+
+	/** The session's compiled ExecutionCharter, once the adaptive runtime bound one. */
+	get executionCharter(): ExecutionCharter | undefined {
+		return this._executionCharter;
+	}
+
+	/** External-acquisition gate bound to the real execution boundary. */
+	get acquisitionGate(): ExternalCapabilityAcquisitionGate | undefined {
+		return this._acquisitionGate;
+	}
+
+	/** Live worker supervision bound to the real worker lifecycle. */
+	get workerSupervision(): WorkerSupervisionCoordinator {
+		return this._workerSupervision;
+	}
+
+	/** Root semantic project rules: mutation acceptance, task postflight and completion. */
+	get projectRules(): SessionProjectRules {
+		return this._projectRules;
+	}
+
+	/** Durable RepairWork queued by a blocking project-rule violation. */
+	getQueuedRuleRepairWork(): readonly RuleRepairWork[] {
+		return this._projectRules.getQueuedRepairWork();
+	}
+
+	/** Durable owner development rules in force for this project. */
+	getOwnerRulePolicies(): readonly OwnerRulePolicy[] {
+		return this._ownerRules.list();
+	}
+
+	/** The owner rules block every worker, specialist and capability-builder mission carries. */
+	renderOwnerRulesForMission(): string {
+		return this._edgeIntent.renderOwnerRulesForMission();
+	}
+
+	/** Branch bound by a local-commit classification, or undefined when that rule is off. */
+	localCommitBranch(): string | undefined {
+		return this._edgeIntent.localCommitBranch();
+	}
+
+	/** Skill vault controller managing active and cached skills. */
+	get skillVault(): SkillVaultController {
+		return this._skillVault;
+	}
+
+	/** Background lane controller managing worker and research lanes. */
+	get backgroundLanes(): BackgroundLaneController {
+		return this._backgroundLanes;
+	}
+
+	/** Latest cost-guard decision (for the host footer/UI to surface a warning). Undefined if disabled. */
+	getLastCostGuardDecision(): CostGuardDecision | undefined {
+		return this._costGuard.getLastDecision();
+	}
+
+	/** Apply an explicit guard choice and invalidate all prior decision/envelope projections immediately. */
+	setCostGuardSettings(settings: CostGuardSettings, scope: SettingsScope = "global"): void {
+		this._runtimeAdmission.mutateResources("cost guard settings", () => {
+			this.settingsManager.setCostGuardSettings(settings, scope);
+			this._costGuard.invalidateDecision();
+			if (this._currentForegroundEnvelope) this._refreshForegroundEnvelope();
+		});
+	}
+
+	protected get _skillCurator(): SkillCurator {
+		if (!this._skillCuratorInstance) {
+			this._skillCuratorInstance = new SkillCurator(resourceDir("skills", this._agentDir));
+		}
+		return this._skillCuratorInstance;
+	}
+
+	/**
+	 * Skill curator (#32): PROPOSE (never auto-apply) archival of stale reflection-promoted skills and
+	 * consolidation of overlapping ones. The host surfaces these (e.g. a `/curate` command) for approval.
+	 */
+	proposeSkillCuration(options?: { staleDays?: number; overlapThreshold?: number }): CurationProposals {
+		return this._skillCurator.proposeCuration(Date.now(), options);
+	}
+
+	/**
+	 * Session-start auto-curation (#32, default ON): archive stale reflection-promoted skills in one locked batch and
+	 * return the names archived so the host can ANNOUNCE it (never silent). Only where the session curates the owner's
+	 * skills and `curator.autoArchive` is on; restorable via `/curate restore`.
+	 */
+	async runStartupSkillCuration(): Promise<string[]> {
+		if (!this._caps.curatesOwnerSkills) return [];
+		const settings = this.settingsManager.getCuratorSettings();
+		if (!settings.autoArchive) return [];
+		return this._skillCurator.autoArchiveStale(Date.now(), { staleDays: settings.staleDays });
+	}
+
+	/** Archive a promoted skill into `skills/.archive/` (restorable, non-destructive). Returns true if moved. */
+	archivePromotedSkill(name: string, expectedDigest?: string): boolean {
+		const archived = this._skillCurator.archiveSkill(name, expectedDigest);
+		if (archived) this._resourceLoader.refreshSkills?.();
+		return archived;
+	}
+
+	/** Restore a previously-archived promoted skill. Returns true if moved back. */
+	restorePromotedSkill(name: string): boolean {
+		const restored = this._skillCurator.restoreSkill(name);
+		if (restored) this._resourceLoader.refreshSkills?.();
+		return restored;
+	}
+
+	protected _verificationTracker(): VerificationObligationTracker {
+		return new VerificationObligationTracker(this.agent.state.messages);
+	}
+
+	getTranscriptHistoryStatus(): TranscriptHistoryStatus {
+		return this._memory.getTranscriptHistoryStatus();
+	}
+
+	/** The operator's `/memory` authority: managed-file drift, history forgetting and knowledge-collection status. */
+	get memoryOperator(): MemoryOperatorPort {
+		return this._memory;
+	}
+
+	private obligationProjection?: {
+		messages: readonly AgentMessage[];
+		revision: number;
+		values: VerificationObligationView[];
+	};
+
+	getVerificationObligations(): VerificationObligationView[] {
+		const messages = this.agent.state.messages;
+		const revision = messageRevision(messages);
+		const cached = this.obligationProjection;
+		if (revision !== undefined && cached?.messages === messages && cached.revision === revision)
+			return cached.values.map((value) => ({ ...value }));
+		const values = this._verificationTracker().getActiveObligations();
+		this.obligationProjection = revision === undefined ? undefined : { messages, revision, values };
+		return values.map((value) => ({ ...value }));
+	}
+
+	/** Mandatory System One findings for projections that display them separately from advisory doubts. */
+	getSemanticVerificationObligations(): readonly SemanticVerificationObligationView[] {
+		return this._semanticPlane.controller?.verification.status().obligations ?? [];
+	}
+
+	/**
+	 * The operator resolves obligations by their own authority (`/verify dismiss`). The record is a
+	 * user-plane custom message the tracker honours; it is never a passing test, so goal evidence
+	 * that needs a real receipt still needs one. Returns the ids submitted for dismissal.
+	 */
+	async dismissVerificationObligations(ids: readonly string[], note?: string): Promise<string[]> {
+		const details = this._verificationTracker().createDismissalDetails(ids, note);
+		if (!details) return [];
+		const { ids: dismissed, note: reason, overflowGeneration } = details.piVerificationDismissal;
+		const label =
+			overflowGeneration === undefined
+				? dismissed.join(", ")
+				: "overflow (lost check identities, no passing evidence)";
+		await this.sendCustomMessage(
+			{
+				customType: VERIFICATION_DISMISSAL_CUSTOM_TYPE,
+				content: `Operator requested dismissal of verification obligation${dismissed.length > 1 ? "s" : ""}: ${label}${reason ? ` — ${reason}` : ""}`,
+				display: true,
+				details,
+			},
+			{},
+		);
+		return [...dismissed];
+	}
+
+	protected _edgeDeps(): SessionEdgeDeps {
+		return this._edgeIntent.edgeDeps();
+	}
+
+	getEdgeGrants(): EdgeGrantView[] {
+		return this._edgeIntent.getEdgeGrants();
+	}
+
+	/** The open semantic verification findings, for the owner's `/verification` command. */
+	listVerificationFindings(): readonly SemanticVerificationObligationView[] {
+		return this._semanticPlane.listVerificationFindings();
+	}
+
+	/** The owner's decision to close findings (ids, or every one) without proof; no tool reaches it. */
+	waiveVerificationFindings(
+		ids: readonly string[] | "all",
+		note: string,
+	): readonly SemanticVerificationObligationView[] {
+		return this._semanticPlane.waiveVerificationFindings(ids, note);
+	}
+
+	/** The owner's current model pool policy. */
+	getModelPolicy(): ModelPoolPolicy {
+		return this._edgeIntent.getModelPolicy();
+	}
+
+	/** Whether the owner's model policy allows allocating this model. */
+	isModelAllowed(model: Model<Api>): boolean {
+		return this._edgeIntent.isModelAllowed(model);
+	}
+
+	/** Holds this session's moves to metered models to a host's gate (`MeteredMoveGate`) until the returned release. */
+	holdMeteredMoves(gate: MeteredMoveGate): () => void {
+		return this._modelAccess.holdMeteredMoves(gate);
+	}
+
+	grantEdge(edgeClass: EdgeClass, source: "operator" | "instructions", details: EdgeGrantDetails = {}): void {
+		this._edgeIntent.grantEdge(edgeClass, source, details);
+	}
+
+	revokeEdge(edgeClass: EdgeClass): boolean {
+		return this._edgeIntent.revokeEdge(edgeClass);
+	}
+
+	get automaticReflectionEnabled(): boolean {
+		return this._reflection.isAutomaticReflectionEnabled();
+	}
+
+	async probeToolCalling(target?: string): Promise<ToolProbeReport> {
+		return this._toolProtocol.probeToolCalling(target);
+	}
+
+	/** Tool-build call-site delegation to {@link ContextPipeline.getToolArtifactStore}. */
+	protected _getToolArtifactStore(): ArtifactStore {
+		return this._pipeline.getToolArtifactStore();
+	}
+
+	private _imageStoreCache: { key: string; store: SessionImageStore } | undefined;
+
+	/** The session's image store, built once per (session, cwd, directory) so queue changes do not rebuild it. */
+	protected _getSessionImageStore(): SessionImageStore | undefined {
+		const directory = this.settingsManager.getClipboardImageDirectory();
+		if (!this.sessionManager.isPersisted() && !directory) return undefined;
+		const key = JSON.stringify([this.sessionId, this._cwd, this._agentDir, directory ?? null]);
+		if (this._imageStoreCache?.key === key) return this._imageStoreCache.store;
+		const store = new SessionImageStore({
+			agentDir: this._agentDir,
+			cwd: this._cwd,
+			sessionId: this.sessionId,
+			directory,
+		});
+		this._imageStoreCache = { key, store };
+		return store;
+	}
+
+	/** Read-only inspection of the context audit (delegates to {@link ContextPipeline.getContextAuditReport}). */
+	getContextAuditReport(messages?: AgentMessage[]): ContextAuditReport {
+		return this._pipeline.getContextAuditReport(messages);
+	}
+
+	/** Read-only latest accepted provider-context projection, or a pure preview for explicit messages. */
+	getContextProjection(messages?: readonly AgentMessage[]): ContextProjection {
+		return this._pipeline.getContextProjection(messages);
+	}
+
+	/** Read-only inspection of the shadow policy plan (delegates to {@link ContextPipeline.getPromptPolicyReport}). */
+	getPromptPolicyReport(messages?: AgentMessage[]): PromptPolicyShadowReport {
+		return this._pipeline.getPromptPolicyReport(messages);
+	}
+
+	/** Read-only inspection of the latest shadow-plan/legacy-gc correlation, for tests/debugging. */
+	getPromptPolicyGcCorrelation(): PromptPolicyGcCorrelationReport {
+		return this._pipeline.getPromptPolicyGcCorrelation();
+	}
+
+	/**
+	 * Takes the warnings this session raised while no subscriber was attached, once. A discarded candidate has no subscriber,
+	 * so its host takes them to deliver on the session that survives.
+	 */
+	takeUndeliveredWarnings(): string[] {
+		return this._foregroundLifecycle.drainWarnings();
+	}
+
+	/**
+	 * Surface one bounded host warning to the session's subscribers (a UI shows it; it never changes the run).
+	 * One raised before anyone subscribes is kept for the first subscriber.
+	 */
+	emitHostWarning(message: string): void {
+		this._foregroundLifecycle.warn(message);
+	}
+
+	/**
+	 * The live path-alias table, for expanding aliases back to real paths on any surface a person
+	 * reads (see context/path-alias-display.ts). Aliases are a wire-format token optimization; the
+	 * operator always sees their own paths.
+	 */
+	peekPathAliasTable(): PathAliasTable {
+		return this._pipeline.peekDisplayPathAliasTable();
+	}
+
+	formatToolRepairHealthReport(): string {
+		return [
+			this._toolProtocol.formatRepairHealth(this._toolRecoveryLogger.getStats()),
+			formatToolSelectionReport(this._toolSelection.getReport()),
+			this._toolSelection.formatTimingReport(),
+		].join("\n\n");
+	}
+
+	async flushToolRecoveryLogsForTests(): Promise<void> {
+		await this._toolRecoveryLogger.drain();
+	}
+
+	removeToolRepairRule(model: string, mode: string): boolean {
+		return this._toolProtocol.removeRepairRule(model, mode);
+	}
+
+	resetToolProtocolCalibration(model: string): boolean {
+		return this._toolProtocol.resetProtocolCalibration(model);
+	}
+
+	/** Curation status for diagnostics/dashboard (delegates to {@link ContextPipeline.getContextCurationStatus}). */
+	getContextCurationStatus(): {
+		enabled: boolean;
+		model?: string;
+		telemetry: CurationTelemetrySnapshot;
+		lastSkipReason?: string;
+		lastPreDigestSkipReason?: string;
+	} {
+		return this._pipeline.getContextCurationStatus();
+	}
+
+	/** Read-only inspection of the latest prompt-enforcement report, for tests/debugging. */
+	getPromptEnforcementReport(): PromptEnforcementReport {
+		return this._pipeline.getPromptEnforcementReport();
+	}
+
+	/** Read-only inspection of the latest memory-retrieval report, for tests/debugging. */
+	getMemoryRetrievalReport(): MemoryRetrievalReport {
+		return this._memory.getMemoryRetrievalReport();
+	}
+
+	/** Read-only inspection of the latest memory-prompt-inclusion decision, for tests/debugging and context_audit. */
+	getMemoryPromptInclusionReport(): MemoryPromptInclusionReport {
+		return this._memory.getMemoryPromptInclusionReport();
+	}
+
+	/** Read-only inspection of the latest context-gc report (delegates to {@link ContextPipeline.getContextGcReport}). */
+	getContextGcReport(messages?: AgentMessage[]): ContextGcReport {
+		return this._pipeline.getContextGcReport(messages);
+	}
+
+	getSessionStats(): SessionStats {
+		return this._analytics.getSessionStats();
+	}
+
+	getCumulativeUsage(): Usage {
+		return this._analytics.getCumulativeUsage();
+	}
+
+	getDurableCumulativeUsage(...read: Parameters<SessionAnalytics["getDurableCumulativeUsage"]>): DurableUsageReading {
+		return this._analytics.getDurableCumulativeUsage(...read);
+	}
+
+	addSpawnedUsage(usage: Usage, opts?: SpawnedUsageOptions): string | undefined {
+		return this._analytics.addSpawnedUsage(usage, opts);
+	}
+
+	getSpawnedUsage(): SpawnedUsageTotals {
+		return this._analytics.getSpawnedUsage();
+	}
+
+	getDailyUsageTotals(now = new Date()): DailyUsageTotals {
+		return this._analytics.getDailyUsageTotals(now);
+	}
+
+	getCostSummary(now = new Date()): SessionCostSummary {
+		return this._analytics.getCostSummary(now);
+	}
+
+	getTaskAndModelMetrics(nowMs = Date.now()): SessionTaskAndModelSummary {
+		return this._analytics.getTaskAndModelMetrics({ nowMs });
+	}
+
+	getDailyUsageBreakdown(formatLabel?: (label: string) => string, now = new Date()): string {
+		return this._analytics.getDailyUsageBreakdown(formatLabel, now);
+	}
+
+	saveGoalStateSnapshot(state: GoalState, expected?: GoalStateRevision): string {
+		return this._goals.saveState(state, expected);
+	}
+
+	/** Persist a branch-scoped tombstone and stop goal-owned execution without resurrecting old state. */
+	clearGoalStateSnapshot(state: GoalState, now: string): string {
+		return this._goals.clearState(state, now);
+	}
+
+	getGoalStateSnapshot(): GoalState | undefined {
+		return this._goals.getState();
+	}
+
+	/** Persist one submitted continuation pass's turn and active-wall-clock telemetry. */
+	recordGoalContinuationPass(pass: { turns: number; wallClockMs: number }): void {
+		this._goals.recordContinuationTelemetry(pass);
+	}
+
+	/** Retrieve the latest valid native task-step state from the active session log. */
+	getTaskStepsStateSnapshot(): TaskStepsState | undefined {
+		return getLatestTaskStepsStateSnapshot(this.sessionManager);
+	}
+
+	/** Save the active ICM pipeline run pointer to the session log. */
+	savePipelineRunSnapshot(run: PipelineRun): string {
+		return appendPipelineRunSnapshot(this.sessionManager, run);
+	}
+
+	/** Latest valid pipeline run snapshot on the active branch. */
+	getPipelineRunSnapshot(): PipelineRun | undefined {
+		return getLatestPipelineRunSnapshot(this.sessionManager);
+	}
+
+	/** Save a snapshot of the evidence bundle to the session log. */
+	saveEvidenceBundleSnapshot(bundle: EvidenceBundle): string {
+		return appendEvidenceBundleSnapshot(this.sessionManager, bundle);
+	}
+
+	/** Retrieve the latest valid evidence bundle snapshot from the active branch. */
+	getEvidenceBundleSnapshot(): EvidenceBundle | undefined {
+		return getLatestEvidenceBundleSnapshot(getActiveSessionBranchEntries(this.sessionManager));
+	}
+
+	/** Retrieve all valid evidence bundle snapshots from the active branch. */
+	getEvidenceBundleSnapshots(): EvidenceBundle[] {
+		return getEvidenceBundleSnapshots(getActiveSessionBranchEntries(this.sessionManager));
+	}
+
+	/** Live lane records tracked by this process (running and terminal). */
+	getLaneRecords(): LaneRecord[] {
+		return this._backgroundLanes.getLaneRecords();
+	}
+
+	onLaneRecordsChanged(listener: (records: readonly LaneRecord[]) => void): () => void {
+		return this._backgroundLanes.subscribeLaneRecords(listener);
+	}
+
+	/** Copies of the bounded gate-outcome history, oldest first, latest last. */
+	getGateOutcomeHistory(): GateOutcomeHistoryEntry[] {
+		return this._autonomyTelemetry.getGateOutcomeHistory();
+	}
+
+	saveWorkerClaimSnapshot(
+		claim: WorkerClaim,
+		request?: WorkerRequest,
+		options?: { cwd?: string; parentWriteId?: string },
+	): string {
+		const entryId = appendWorkerClaimSnapshot(this.sessionManager, claim, request, options);
+		this._recordAcceptedWorkerEvidence();
+		return entryId;
+	}
+
+	getWorkerClaimSnapshots(): WorkerClaim[] {
+		return getWorkerClaimSnapshots(getActiveSessionBranchEntries(this.sessionManager));
+	}
+
+	saveLearningDecisionSnapshot(decision: LearningDecision): string {
+		return appendLearningDecisionSnapshot(this.sessionManager, decision);
+	}
+
+	getLearningDecisionSnapshots(): LearningDecision[] {
+		return getLearningDecisionSnapshots(getActiveSessionBranchEntries(this.sessionManager));
+	}
+
+	/** The single lane-aware goal-continuation snapshot: the goal loop and the idle scheduler both read live lane state here. */
+	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot {
+		return this._goals.getRuntimeSnapshot(settings);
+	}
+
+	/**
+	 * Capability profile derived from the CURRENT session model's own metadata (context window),
+	 * honoring the modelCapability.mode setting ("off" disables, a class name forces).
+	 */
+	getModelCapabilityProfile(): ModelCapabilityProfile {
+		return configuredModelCapabilityProfile(this.model, this.settingsManager);
+	}
+
+	/**
+	 * The evidence-driven tier inside the capability class (see capability-tier.ts): the class says
+	 * what a model can carry, the tier says which defaults it has earned. Read from the adaptation
+	 * store so a demotion recorded by an earlier session still applies.
+	 */
+	getCapabilityTierPolicy(): CapabilityTierPolicy {
+		const demotion = this.model
+			? this._modelAdaptationStore.get(formatModelRef(this.model)).capabilityTier
+			: undefined;
+		return capabilityTierPolicy(
+			resolveCapabilityTier({ capabilityClass: this.getModelCapabilityProfile().class, demotion }),
+		);
+	}
+
+	/**
+	 * Whether the CURRENT session model may drive a lane worker. This is the authoritative check a
+	 * launched worker runs on the model it actually resolved; see {@link laneWorkerRefusalFor}.
+	 */
+	getLaneWorkerRefusal(): LaneWorkerRefusal | undefined {
+		return this.laneWorkerRefusalFor(this.model);
+	}
+
+	/** Parent-side pre-launch check for child pi process. */
+	async getLaunchedWorkerLaneRefusal(
+		selection: { provider?: string; model?: string } = {},
+	): Promise<LaneWorkerRefusal | undefined> {
+		const child = await resolveLaunchedChildModel({
+			cliProvider: selection.provider,
+			cliModel: selection.model,
+			settings: this.settingsManager,
+			modelRegistry: this._modelRegistry,
+		});
+		return child ? this.laneWorkerRefusalFor(child) : { reason: "model_unresolved", capabilityClass: "chat" };
+	}
+
+	/** Lane-worker eligibility of model. */
+	private laneWorkerRefusalFor(model: Model<Api> | undefined): LaneWorkerRefusal | undefined {
+		if (!model) return { reason: "model_unresolved", capabilityClass: "chat" };
+		return evaluateLaneWorkerModelRefusal({
+			model,
+			capabilityMode: this.settingsManager.getModelCapabilitySettings().mode,
+			toolProtocol: this._toolProtocol.resolveModelToolProtocol(model),
+		});
+	}
+
+	/** Run one durable worker-agent turn. */
+	async runWorkerDelegationOnce(
+		request: WorkerDelegationRequest,
+		onStarted?: (record: LaneRecord) => void,
+	): Promise<WorkerDelegationRunOutcome> {
+		return this._backgroundLanes.runWorkerDelegationOnce(request, onStarted);
+	}
+
+	/** Probe a candidate model against the subagent contracts. */
+	async runModelFitness(args: {
+		model: string;
+		trials?: number;
+	}): Promise<{ started: true; model: string; report: ModelFitnessReport } | { started: false; skipReason: string }> {
+		return this._backgroundLanes.runModelFitness(args);
+	}
+
+	/** Fitness reports persisted for THIS host (measured evidence for architect/profile decisions). */
+	getStoredFitnessReports(): StoredFitnessReport[] {
+		return this._backgroundLanes.getStoredFitnessReports();
+	}
+
+	async continueGoalOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
+		return this._goals.continueOnce(options);
+	}
+
+	/** Public entry point for both autosteer and manual continuation. */
+	async continueGoalLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
+		return this._backgroundLanes.continueGoalLoopExclusive(options);
+	}
+
+	/** Run one explicit isolated completion for bounded host-owned consumers. */
+	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
+		return this._reflection.runIsolatedCompletion(opts);
+	}
+
+	/** Explicit compatibility/application reflection pass. */
+	async runReflectionPass(input: Parameters<ReflectionController["runReflectionPass"]>[0]) {
+		return this._reflection.runReflectionPass(input);
+	}
+
+	getLearningAuditRecords(): LearningAuditRecord[] {
+		return this._reflection.getLearningAuditRecords();
+	}
+
+	/** Roll back one applied durable learning change. Delegates to {@link ReflectionController}. */
+	async rollbackLearningWrite(auditId: string): Promise<{ ok: boolean; reason: string }> {
+		return this._reflection.rollbackLearningWrite(auditId);
+	}
+
+	getSelfCompactionView(): SelfCompactionView {
+		return this._selfCompaction.view();
+	}
+
+	/** What this session's compactions recorded so far, every summary call of each (`recordedCompactionUsd`). */
+	getRecordedCompactionUsd(): number {
+		return recordedCompactionUsd(this._semanticUsage);
+	}
+
+	/** The saved note's handoff as a headless session's turn boundary and bounds read and stop it. */
+	get selfCompactionHandoff(): SelfCompactionHandoff {
+		return this._selfCompaction.handoff;
+	}
+
+	resumeSelfCompaction(): boolean {
+		return this._selfCompaction.schedule();
+	}
+
+	waitForSelfCompactionHandoff(): Promise<void> {
+		return this._selfCompaction.whenSettled();
+	}
+
+	getSelfCompactionInfo(): SelfCompactionInfo {
+		return this._selfCompaction.info();
+	}
+
+	selfCompactNow(): Promise<SelfCompactionNowOutcome> {
+		return this._selfCompaction.compactNow();
+	}
+
+	getContextUsage(): ContextUsage | undefined {
+		return this._analytics.getContextUsage();
+	}
+
+	async exportToHtml(outputPath?: string): Promise<string> {
+		return this._analytics.exportToHtml(outputPath);
+	}
+
+	exportToJsonl(outputPath?: string): string {
+		return this._analytics.exportToJsonl(outputPath);
+	}
+
+	getLastAssistantText(): string | undefined {
+		return this._analytics.getLastAssistantText();
+	}
+
+	public getAutonomyStatusSnapshot(): AutonomyStatusSnapshot {
+		return this._autonomyTelemetry.getStatusSnapshot();
+	}
+
+	/** Read-only effectiveness/autonomy diagnostic snapshot. */
+	public getAutonomyDiagnosticSnapshot(options?: { maxEntriesPerFamily?: number }): AutonomyDiagnosticSnapshot {
+		return this._autonomyTelemetry.getDiagnosticSnapshot(options);
+	}
+
+	/** Registered channels: registration for a deployment wrapper and their read-only states; the session starts them. */
+	get channels(): SessionChannelsView {
+		return this._backgroundLanes.channels;
+	}
+
+	/** Register a deployment-supplied transport channel; it starts only under its `channels.<name>` policy. */
+	registerChannelProvider(provider: ChannelProvider): void {
+		this._backgroundLanes.channels.registerChannel(provider);
+	}
+
+	/** Register a deployment-supplied job scheduler (cron). */
+	registerJobScheduler(provider: JobSchedulerProvider): void {
+		this._backgroundLanes.channels.registerScheduler(provider);
+	}
+
+	get modelRegistry(): ModelRegistry {
+		return this._modelRegistry;
+	}
+
+	listPersistentBots(defaultModelRef?: string, teamId?: string): PersistentBotView[] {
+		return this._backgroundLanes.listPersistentBots(defaultModelRef, teamId);
+	}
+
+	listManagedLanes(): ManagedLaneView[] {
+		return this._backgroundLanes.listManagedLanes();
+	}
+
+	listPersistentTeams(): PersistentTeamRecord[] {
+		return this._backgroundLanes.listPersistentTeams();
+	}
+
+	getPersistentTeam(teamId: string): PersistentTeamRecord | undefined {
+		return this._backgroundLanes.getPersistentTeam(teamId);
+	}
+
+	createPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
+		return this._backgroundLanes.createPersistentBot(input);
+	}
+
+	upsertPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
+		return this._backgroundLanes.upsertPersistentBot(input);
+	}
+
+	retirePersistentBot(agentId: string): { retired: boolean; detail: string } {
+		return this._backgroundLanes.retirePersistentBot(agentId);
+	}
+
+	stopPersistentBot(agentId: string): { stopped: boolean; detail: string } {
+		return this._backgroundLanes.stopPersistentBot(agentId);
+	}
+
+	upsertPersistentTeam(input: UpsertPersistentTeamInput): PersistentTeamRecord {
+		return this._backgroundLanes.upsertPersistentTeam(input);
+	}
+
+	setPersistentTeamMembers(teamId: string, memberAgentIds: readonly string[]): PersistentTeamRecord {
+		return this._backgroundLanes.setPersistentTeamMembers(teamId, memberAgentIds);
+	}
+
+	deletePersistentTeam(teamId: string): boolean {
+		return this._backgroundLanes.deletePersistentTeam(teamId);
+	}
+
+	readBotChatMessages(agentId: string, teamId?: string): AgentMessage[] {
+		return this._backgroundLanes.readBotChatMessages(agentId, teamId);
+	}
+
+	readTeamChatMessages(teamId: string): AgentMessage[] {
+		return this._backgroundLanes.readTeamChatMessages(teamId);
+	}
+
+	subscribeOrchestrationStore(listener: () => void): () => void {
+		return this._backgroundLanes.subscribeOrchestrationStore(listener);
+	}
+
+	subscribeBotTeamUpdates(listener: Parameters<BackgroundLaneController["subscribeBotTeamUpdates"]>[0]): () => void {
+		return this._backgroundLanes.subscribeBotTeamUpdates(listener);
+	}
+
+	resolveModelSpec(rawModel?: string) {
+		return this._backgroundLanes.resolveModelSpec(rawModel);
+	}
+
+	getRootModelLabel(): string {
+		return this._backgroundLanes.getRootModelLabel();
+	}
+
+	getRootStatusLabel(): string {
+		return this.isStreaming ? "streaming" : "idle";
+	}
+
+	sendSessionRootWorkerAgentMessage(agentId: string, message: string) {
+		return this._backgroundLanes.sendSessionRootWorkerAgentMessage(agentId, message);
+	}
+
+	followUpSessionRootWorkerAgent(agentId: string, message: string) {
+		return this._backgroundLanes.followUpSessionRootWorkerAgent(agentId, message);
+	}
+
+	sendOperatorMessageToBot(
+		agentId: string,
+		message: string,
+		options?: Parameters<BackgroundLaneController["sendOperatorMessageToBot"]>[2],
+	) {
+		return this._backgroundLanes.sendOperatorMessageToBot(agentId, message, options);
+	}
+
+	sendOperatorMessageToTeam(teamId: string, message: string) {
+		return this._backgroundLanes.sendOperatorMessageToTeam(teamId, message);
+	}
+
+	getBotTeamStore() {
+		return this._backgroundLanes.getBotTeamStore();
+	}
+
+	tickPersistentRoutines(routineId?: string) {
+		return this._backgroundLanes.tickPersistentRoutines(routineId);
+	}
+
+	getPersistentBotDaemonStatus() {
+		return this._backgroundLanes.getPersistentBotDaemonStatus();
+	}
+
+	/** Read-only snapshot of the session's automatic work (`core/autonomy-status`): builds no owner, writes nothing. */
+	autonomyStatus() {
+		return this._backgroundLanes
+			.readAutonomyStatus(this._foregroundRecovery, this._harnessNotices, this._memory, this.ordinaryWork)
+			.then((status) => this._ownerReturnBrief.withOwnerDecisions(status));
+	}
+
+	startPersistentBotDaemon() {
+		return this._backgroundLanes.startPersistentBotDaemon();
+	}
+
+	stopPersistentBotDaemon() {
+		return this._backgroundLanes.stopPersistentBotDaemon();
+	}
+}

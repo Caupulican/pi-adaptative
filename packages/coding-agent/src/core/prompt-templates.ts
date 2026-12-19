@@ -1,12 +1,12 @@
 import { readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
-import { CONFIG_DIR_NAME } from "../config.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { stripResourceProfileBlocks } from "./resource-profile-blocks.ts";
 import { readResourceDirectory } from "./resource-traversal.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
+import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 
 /**
  * Represents a prompt template loaded from a markdown file

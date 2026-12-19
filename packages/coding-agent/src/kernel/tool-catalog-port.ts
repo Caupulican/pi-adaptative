@@ -16,6 +16,16 @@ export interface ToolMetadata {
 	readonly neverDefer?: boolean;
 }
 
+/** Pure Layer 0 shell spawn context passed to bash spawn hooks without importing `core/tools/bash.ts`. */
+export interface BashSpawnContext {
+	command: string;
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+}
+
+/** Pure Layer 0 hook transforming a shell spawn context before command execution. */
+export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
+
 /** Structural equivalent of a watch/nested-call purpose carried into admission checks. */
 export interface ToolNestedCallPurpose {
 	readonly kind: "watch_check";

@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import type { Api, Message, Model, Tool } from "@caupulican/pi-ai";
 import { getProviderResponseAccount, type ProviderResponseAccount } from "@caupulican/pi-ai/stream";
 import { type CacheLaneModel, sameCacheLane } from "../../kernel/cache-lane.ts";
+import type { SemanticUsageLedgerIdentity } from "../../kernel/cost-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { AgentContext } from "../../kernel/loop-config.ts";
@@ -29,7 +30,6 @@ import {
 import { countsAgainstDollars } from "../cost/request-spend-budget.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
 import { markUndispatchedSummarySpend } from "../cost/semantic-usage-journal.ts";
-import type { SemanticUsageLedgerIdentity } from "../cost/session-ledger-port.ts";
 import type { ModelBilling } from "../orchestration/risk-budget.ts";
 import {
 	isolatedCompletionError,

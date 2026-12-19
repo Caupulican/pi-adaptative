@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { APP_NAME, VERSION } from "../config.ts";
+import { APP_NAME, VERSION } from "../core/storage/runtime-config.ts";
 
 process.title = APP_NAME;
 process.emitWarning = (() => {}) as typeof process.emitWarning;

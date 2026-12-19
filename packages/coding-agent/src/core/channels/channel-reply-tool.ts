@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { operationTextResult as result } from "../tools/operation-result.ts";
+import { operationTextResult as result } from "../util/operation-result.ts";
 import { digest } from "./channel-journal.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channel-tool-names.ts";
 import type { ChannelDraftView } from "./channel-views.ts";

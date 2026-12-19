@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../kernel/index.ts";
-import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
+import { LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
 
 /**
  * Lookups that never depend on each other's results, so several can share one round. `lookup` is not one of them: it

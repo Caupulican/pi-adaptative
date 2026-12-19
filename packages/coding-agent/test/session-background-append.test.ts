@@ -15,7 +15,7 @@ import {
 	isSessionAppendAnchorCurrent,
 	isSessionBindingCurrent,
 	persistedSessionFile,
-} from "../src/core/session-snapshot.ts";
+} from "../src/core/storage/session-snapshot.ts";
 import { currentWorkUnit, WORK_UNIT_CUSTOM_TYPE, workUnitWindow } from "../src/core/work-units.ts";
 import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { SessionMutationBusyError } from "../src/kernel/session/session-append-order.ts";

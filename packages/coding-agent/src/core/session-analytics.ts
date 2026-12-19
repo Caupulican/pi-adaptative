@@ -69,9 +69,9 @@ import type { ContextUsage, ToolDefinition } from "./extensions/index.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import { writeJsonLinesSync } from "./session-jsonl-writer.ts";
-import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "./session-snapshot.ts";
 import type { SpawnedUsageOptions } from "./spawned-usage.ts";
 import { stateFile } from "./storage/agent-paths.ts";
+import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "./storage/session-snapshot.ts";
 import {
 	openSqliteStore,
 	SESSION_USAGE_LEDGER_SCHEMA_VERSION,

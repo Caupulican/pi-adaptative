@@ -7,10 +7,10 @@ import {
 	KeybindingsManager as TuiKeybindingsManager,
 } from "@caupulican/pi-tui";
 import { readFileSync } from "fs";
-import { getAgentDir } from "../config.ts";
 import { isWslEnvironment } from "../utils/platform.ts";
 import { stripBom } from "../utils/text.ts";
 import { configFile } from "./storage/agent-paths.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 export interface AppKeybindings {

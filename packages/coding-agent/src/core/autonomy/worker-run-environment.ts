@@ -18,11 +18,11 @@
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PI_PARENT_PID_ENV } from "../../kernel/process-identity.ts";
 import { killTreeNow } from "../../kernel/reliability/process-tree.ts";
-import { PI_PARENT_PID_ENV } from "../process-identity.ts";
+import type { BashSpawnHook } from "../../kernel/tool-catalog-port.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../process-scratch.ts";
 import { PI_SESSION_ROLE_ENV } from "../session-role.ts";
-import type { BashSpawnHook } from "../tools/bash.ts";
 import { boundedLine, boundedText, quotedSpan } from "../util/bounded-line.ts";
 import { sanitizeWorkerLabel, WORKER_LABEL_ENV, workerCommitterEnvironment } from "./worker-git-identity.ts";
 

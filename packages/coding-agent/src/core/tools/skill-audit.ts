@@ -1,8 +1,8 @@
 import { type Static, Type } from "typebox";
-import { getAgentDir } from "../../config.ts";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { loadSkills, type Skill } from "../skills.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const DUPLICATE_THRESHOLD = 0.55;

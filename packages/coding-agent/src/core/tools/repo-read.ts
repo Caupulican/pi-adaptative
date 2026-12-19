@@ -8,10 +8,10 @@ import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/ch
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
 import { executeBoundedRepoRead, LOCAL_REPO_GIT_ENV } from "./bounded-repo-read.ts";
 import { reduceToolOutput } from "./output-reduction.ts";
 import type { OutputReductionDetails } from "./output-reduction-types.ts";
-import { resolveToCwd } from "./path-utils.ts";
 import type { ReadOperationFactory } from "./read-operation-context.ts";
 import { renderCollapsedTextResult, renderTextComponent, str, toolTextResult } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";

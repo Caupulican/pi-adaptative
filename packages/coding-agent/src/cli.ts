@@ -6,7 +6,7 @@
  * Test with: npx tsx src/cli-new.ts [args...]
  */
 import type { Args } from "./cli/args.ts";
-import { APP_NAME, VERSION } from "./config.ts";
+import { APP_NAME, VERSION } from "./core/storage/runtime-config.ts";
 import { BOT_DAEMON_COMMAND, CI_STATUS_COMMAND, DECISIONS_COMMAND } from "./kernel/cli-command-ids.ts";
 
 process.title = APP_NAME;

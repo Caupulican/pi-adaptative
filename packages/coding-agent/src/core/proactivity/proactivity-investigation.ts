@@ -9,6 +9,7 @@ import {
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
 import type { TimerPort } from "../../kernel/timer-port.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { affordableOutputTokenLimit } from "../cost-guard.ts";
@@ -23,7 +24,6 @@ import {
 	type ReadOperationFactory,
 	type ReadSourceReceipt,
 } from "../tools/read-operation-context.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { type ProactivityInvestigationHost, ProactivityReadAuthority } from "./proactivity-read-authority.ts";
 import { type ProactiveNoteKind, RAISE_NOTE_TOOL_NAME } from "./proactivity-review.ts";
 

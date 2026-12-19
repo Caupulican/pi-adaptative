@@ -1,14 +1,14 @@
-import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
-import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
-import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
-import { runWorker } from "../delegation/worker-runner.ts";
-import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import {
 	CAPACITY_PROBE_SYSTEM_PROMPT,
 	CURATION_DIGEST_SYSTEM_PROMPT,
 	SEARCH_PROBE_SYSTEM_PROMPT,
 	TOOL_CALL_PROBE_SYSTEM_PROMPT,
-} from "../provider-prompt-contracts.ts";
+} from "../../kernel/provider-prompt-contracts.ts";
+import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
+import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
+import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
+import { runWorker } from "../delegation/worker-runner.ts";
+import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { isNonNullObject, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import { MAX_FITNESS_DIAGNOSTIC_CHARS, MAX_FITNESS_DIAGNOSTICS } from "./fitness-diagnostic-contract.ts";

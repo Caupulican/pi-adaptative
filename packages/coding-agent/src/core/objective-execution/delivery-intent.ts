@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnProcessSync } from "../../utils/child-process.ts";
-import { withoutInheritedGitLocation } from "../exec.ts";
+import { withoutInheritedGitLocation } from "../util/exec.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { npmExec } from "./npm-exec.ts";
 

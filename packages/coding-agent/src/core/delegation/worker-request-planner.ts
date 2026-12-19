@@ -6,10 +6,10 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import type { AgentContextPlan, AgentContextWire } from "../../kernel/index.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { EdgeClass, EdgeGrantView } from "../autonomy/edge-policy.ts";
-import type { HarnessCapability } from "../capability-contract.ts";
 import type { CacheLaneGuard } from "../context/cache-lane-guard.ts";
 import type { ContextPipeline } from "../context-pipeline.ts";
 import type { ExecutionGrant } from "../orchestration/contracts.ts";

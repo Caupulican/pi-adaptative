@@ -137,8 +137,8 @@ import { linkedTurnLiabilities } from "../remote/leader-liabilities.ts";
 import { TypeSafeEvidenceStore } from "../review/typesafe-evidence-store.ts";
 import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
-import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { ResolvedWorkerDelegationSettings } from "../settings/settings-schema.ts";
+import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
 import { isSystemOneEnabled } from "../system-one/access.ts";
 import { collectWorkerReportClaimReceipts, RevisionEvidence } from "../system-one/claim-delivery.ts";
 import { sessionSystemOneReviewerDeps } from "../system-one/session-source.ts";
@@ -362,6 +362,8 @@ export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
 	fleetQueueKey?: string;
 	/** The session's owner notices (once per episode); absent where no notice can be kept. */
 	observeHarnessNotice?(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): boolean;
+	/** Optional per-key warm specialist pool cap (e.g. from the active compiled OrchestratorProfileV2). */
+	getWarmSpecialistLimit?(): number | undefined;
 }
 
 interface PreparedWorkerAttempt {
@@ -1802,13 +1804,9 @@ export class WorkerDelegationController {
 		const modelPinPolicy = pinnedContract
 			? ({ status: "absent" } as const)
 			: this.deps.getSettingsManager().getWorkerModelPinPolicy();
-		if (modelPinPolicy.status === "invalid") {
-			return { ok: false, skipReason: "worker_model_pins_invalid" };
-		}
+		if (modelPinPolicy.status === "invalid") return { ok: false, skipReason: "worker_model_pins_invalid" };
 		const parentAgent = request.parentAgentId ? this.lifecycle.getAgent(request.parentAgentId) : undefined;
-		if (request.parentAgentId && !parentAgent) {
-			return { ok: false, skipReason: "orchestration_parent_agent_unknown" };
-		}
+		if (request.parentAgentId && !parentAgent) return { ok: false, skipReason: "orchestration_parent_agent_unknown" };
 		const parentContract = parentAgent
 			? this.lifecycle.getAgentTurnDispatch(parentAgent.agentId)?.executionContract
 			: undefined;
@@ -3976,6 +3974,7 @@ export class WorkerDelegationController {
 						this.agentControl.retireWorkerAgent(agent.agentId);
 				}),
 			warn: (message) => harnessLog.warn("workers", message),
+			warmSpecialistLimit: this.deps.getWarmSpecialistLimit?.(),
 		});
 	});
 

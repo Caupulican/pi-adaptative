@@ -2,9 +2,9 @@
 import type { Api, Message, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Static, TSchema } from "typebox";
+import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { AgentTool } from "../../kernel/types.ts";
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
 import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
 import type { RequestSpendBudget } from "../cost/request-spend-budget.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";

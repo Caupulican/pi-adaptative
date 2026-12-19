@@ -32,9 +32,9 @@ import { interfaceText } from "../language/interface-text.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { orchestrationHomeOfSession } from "../orchestration-homes.ts";
-import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
 import type { ResolvedRoutineAwaySettings } from "../settings/settings-schema.ts";
 import { awayMeteredRunsFile, configFile } from "../storage/agent-paths.ts";
+import { isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import { alarmAt, type TimerSource, type WallAlarm } from "../util/timer-port.ts";
 import { AwayEventFeed, AwayEventFeedUnavailable, type AwayEventSourceFactory } from "./away-event-feed.ts";
 import {

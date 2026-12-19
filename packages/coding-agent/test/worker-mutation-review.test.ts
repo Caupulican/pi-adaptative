@@ -45,8 +45,8 @@ import {
 } from "../src/core/delegation/worker-report.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
-import { getActiveSessionBranchEntries } from "../src/core/session-snapshot.ts";
 import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
+import { getActiveSessionBranchEntries } from "../src/core/storage/session-snapshot.ts";
 import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/agent-loop.ts";
 import type { AgentContext } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision } from "../src/kernel/message-revision.ts";

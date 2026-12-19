@@ -5,7 +5,7 @@ import {
 	getLatestSessionSnapshot,
 	getSessionSnapshots,
 	type SessionSnapshotCodec,
-} from "../session-snapshot.ts";
+} from "../storage/session-snapshot.ts";
 import { normalizeEvidenceBundleForStorage } from "./evidence-bundle.ts";
 
 export const EVIDENCE_BUNDLE_CUSTOM_TYPE = "evidence_bundle";

@@ -2,15 +2,7 @@
  * System prompt construction and project context loading
  */
 
-import { CONFIG_DIR_NAME } from "../config.ts";
 import { TOOL_FAILURE_RETRY_MODEL_RULE } from "../kernel/index.ts";
-import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
-import { localDayKey } from "../kernel/utils/local-day.ts";
-import { codeModePrompt } from "./codemode/wiring.ts";
-import { LEAD_REVIEW_RULE } from "./delegation/review-loop.ts";
-import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
-import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
-import { enforceModelCapabilitySystemPromptBudget, MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS } from "./model-capability.ts";
 import {
 	directorRolePrompt,
 	FOLLOW_THROUGH_RULE,
@@ -19,8 +11,16 @@ import {
 	OWNER_AUTHORIZATION_RULE,
 	renderExplanationStyleRule,
 	TASK_OWNERSHIP_RULE,
-} from "./provider-prompt-contracts.ts";
-import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
+} from "../kernel/provider-prompt-contracts.ts";
+import { LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
+import { PLAN_TOOL_NAME } from "../kernel/tool-contracts/plan-tool-name.ts";
+import { localDayKey } from "../kernel/utils/local-day.ts";
+import { codeModePrompt } from "./codemode/wiring.ts";
+import { LEAD_REVIEW_RULE } from "./delegation/review-loop.ts";
+import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
+import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
+import { enforceModelCapabilitySystemPromptBudget, MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS } from "./model-capability.ts";
+import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 import { workspaceSnapshotLine } from "./workspace-snapshot.ts";
 
 export { OWNER_AUTHORIZATION_RULE };

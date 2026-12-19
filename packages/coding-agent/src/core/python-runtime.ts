@@ -1,12 +1,12 @@
 import { accessSync, constants, mkdirSync, statSync } from "node:fs";
-import { getAgentDir } from "../config.ts";
 import { assertExecutionAbsolutePath } from "../kernel/utils/paths.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { ensureTool, getToolPath } from "../utils/tools-manager.ts";
-import { execCommand } from "./exec.ts";
 import { withoutHarnessLaunchEnv } from "./harness-environment.ts";
 import { installedPythonCandidates } from "./python-installed.ts";
 import { cacheFile, runtimesDir } from "./storage/agent-paths.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
+import { execCommand } from "./util/exec.ts";
 
 export const PYTHON_RUNTIME_REQUEST = ">=3.10";
 export const PYTHON_RUNTIME_INSTALL_REQUEST = "3.13";

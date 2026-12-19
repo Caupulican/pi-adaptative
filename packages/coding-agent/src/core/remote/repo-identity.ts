@@ -9,7 +9,7 @@
  */
 
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { execCommand, withoutInheritedGitLocation } from "../exec.ts";
+import { execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 
 export interface RepoIdentity {
 	readonly path: string;

@@ -2,7 +2,7 @@ import { createAgentIdentity } from "../../kernel/session/agent-identity.ts";
 
 export { createAgentIdentity, isAgentIdentity, sameAgentResumeIdentity } from "../../kernel/session/agent-identity.ts";
 
-import { PI_ORCHESTRATION_AGENT_ID_ENV } from "../process-identity.ts";
+import { PI_ORCHESTRATION_AGENT_ID_ENV } from "../../kernel/process-identity.ts";
 import { WORKER_PROCESS_ALLOWED_TOOLS } from "../worker-tool-ceiling.ts";
 import type { AgentIdentityContract } from "./contracts.ts";
 

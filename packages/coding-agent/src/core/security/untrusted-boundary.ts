@@ -9,7 +9,7 @@
 
 import { randomBytes } from "node:crypto";
 import { escapeAttribute as escapeAttr, type ImageContent, type TextContent } from "@caupulican/pi-ai";
-import { UNTRUSTED_BOUNDARY_TAG, UNTRUSTED_FENCE_POLICY } from "../provider-prompt-contracts.ts";
+import { UNTRUSTED_BOUNDARY_TAG, UNTRUSTED_FENCE_POLICY } from "../../kernel/provider-prompt-contracts.ts";
 
 export type ToolTrustLevel = "trusted" | "untrusted";
 

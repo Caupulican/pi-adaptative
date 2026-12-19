@@ -5,7 +5,7 @@ import {
 	MAX_COMPOUND_DEPTH,
 	parseShellCompound,
 	tokenizeShellCommand,
-} from "../src/core/tools/shell-command-parser.ts";
+} from "../src/kernel/tool-contracts/shell-command-parser.ts";
 
 describe("prop: output-reduction and shell-command-parser invariants", () => {
 	it("reduceToolOutput preserves byte reduction invariants, determinism, and valid notice formatting", () => {

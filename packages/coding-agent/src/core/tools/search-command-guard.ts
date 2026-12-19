@@ -1,10 +1,14 @@
 import { homedir } from "node:os";
 import { basename, relative, resolve } from "node:path";
 import { minimatch } from "minimatch";
+import {
+	redirectTakesTarget,
+	stripShellInvocationPrefixes,
+	tokenizeShellCommand,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { isRelativeContained } from "../../kernel/utils/paths.ts";
 import type { TruncationResult } from "../../kernel/utils/truncate.ts";
 import type { BashToolDetails } from "./schemas/bash.ts";
-import { redirectTakesTarget, stripShellInvocationPrefixes, tokenizeShellCommand } from "./shell-command-parser.ts";
 
 export const BROAD_SEARCH_OUTPUT_ROUTE = "route-to-file" as const;
 

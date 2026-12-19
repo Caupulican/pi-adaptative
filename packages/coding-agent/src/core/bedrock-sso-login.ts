@@ -1,7 +1,7 @@
 import type { InteractiveAuthRecoveryHandler } from "@caupulican/pi-ai";
 import { stripAnsi } from "../utils/ansi.ts";
-import { type ExecResult, execCommand } from "./exec.ts";
 import { isWorkerSession } from "./session-role.ts";
+import { type ExecResult, execCommand } from "./util/exec.ts";
 
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 const LOGIN_OUTPUT_LIMIT = 32 * 1024;

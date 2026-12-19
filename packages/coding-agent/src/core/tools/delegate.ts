@@ -1,6 +1,8 @@
 import { type Static, Type } from "typebox";
 import type { ExecutionContext } from "../../kernel/index.ts";
+import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { stringifySessionJson } from "../../kernel/session/session-json.ts";
+import { WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { formatWallClockCap } from "../autonomy/bounded-completion.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
@@ -80,10 +82,8 @@ import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
 import { MAX_TASK_DESCRIPTION_LENGTH, type TaskProfileWriterPort } from "../orchestration/task-profile-writer.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import { hasRolePins, type WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
-import type { CommsStateCode } from "../provider-prompt-contracts.ts";
 import { partitionToolsForReadOnly } from "../tool-capability-policy.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { WORKER_BRIEF_GUIDANCE } from "./assign-tool-name.ts";
 import {
 	createDelegateEventParameterSchemas,
 	DELEGATE_EVENT_ACTIONS,

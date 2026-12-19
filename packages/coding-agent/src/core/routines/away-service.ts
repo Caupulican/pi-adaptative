@@ -29,7 +29,6 @@
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { APP_NAME } from "../../config.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
@@ -42,13 +41,14 @@ import {
 	type PersistentBotDaemonStatus,
 } from "../delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
-import { type ExecResult, execCommand } from "../exec.ts";
 import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
 import type { RoutineAwayAutostart } from "../settings/settings-schema.ts";
 import { configFile, stateFile } from "../storage/agent-paths.ts";
+import { APP_NAME } from "../storage/runtime-config.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
+import { type ExecResult, execCommand } from "../util/exec.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

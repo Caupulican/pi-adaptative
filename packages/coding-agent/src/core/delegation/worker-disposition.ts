@@ -1,3 +1,4 @@
+import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import type { WorkerClaim, WorkerHostVerdict } from "../autonomy/contracts.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import {
@@ -5,7 +6,6 @@ import {
 	type TaskRuntimeProjection,
 	terminalTaskStatus,
 } from "../orchestration/task-runtime-state.ts";
-import type { CommsStateCode } from "../provider-prompt-contracts.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import type { BlockerCode, NextAction } from "./worker-outcome-contract.ts";
 import { blockerWords, sameOutcomeAttempt } from "./worker-outcome-words.ts";

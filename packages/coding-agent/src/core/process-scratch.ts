@@ -12,8 +12,8 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "../config.ts";
 import { acquireWorkRun, removeWorkRun, type WorkRunLease } from "../utils/work-directory.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 
 const SCRATCH_CATEGORY = "scratch";
 const SCRATCH_TENANT = "process";

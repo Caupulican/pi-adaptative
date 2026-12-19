@@ -1,7 +1,11 @@
 /** Capture tool-output fidelity once, for stable summary leaves and on-demand inspection in zoom. */
 
+import {
+	LOOKUP_MAX_LABEL_CHARS,
+	LOOKUP_TOOL_NAME,
+	MAX_LOOKUP_REQUESTS,
+} from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { getToolResultArtifactIds } from "../context/context-tool-result.ts";
-import { LOOKUP_MAX_LABEL_CHARS, LOOKUP_TOOL_NAME, MAX_LOOKUP_REQUESTS } from "../tools/lookup-tool-name.ts";
 import { formatStructuredOutputCounts } from "../tools/output-reduction-types.ts";
 import {
 	parseToolOutputFidelity,

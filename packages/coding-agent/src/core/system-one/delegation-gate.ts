@@ -14,7 +14,6 @@
  */
 
 import nodePath from "node:path";
-import { CONFIG_DIR_NAME } from "../../config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { getToolExecutionKey } from "../../kernel/tool-failure-memory.ts";
@@ -23,6 +22,7 @@ import { botHomeOf } from "../bots/bot-home.ts";
 import { instructionFilePlaces, type WorkerCeilingSource } from "../delegation/worker-parent-ceiling.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { SessionStanding } from "../session-standing.ts";
+import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { evidencedAnswer, noulProbability } from "./answer-acceptance.ts";
 import {
 	OPERATION_TOOLS,

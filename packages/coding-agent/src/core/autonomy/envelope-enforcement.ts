@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import * as os from "node:os";
 import type { ExecutionPathAuthority } from "../../kernel/index.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import {
 	type ExecutionPathFlavor,
@@ -14,7 +15,6 @@ import {
 	resolveToolCallPathAccess,
 	type ToolPathAccess,
 } from "../tool-capability-policy.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 import { isPathWithinScopeWithDialect, safeRealpathSync } from "./path-scope.ts";
 

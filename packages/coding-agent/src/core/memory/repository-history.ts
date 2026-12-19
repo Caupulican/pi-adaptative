@@ -9,8 +9,9 @@
  * The second function answers how many owner commits a later look would read after a commit id, which is what makes a
  * repeated look cheap: an origin reads only what is new since the head it recorded.
  */
-import { type ExecResult, execCommand, withoutInheritedGitLocation } from "../exec.ts";
+
 import { redactKnownSecrets } from "../security/secret-text.ts";
+import { type ExecResult, execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 
 /** The origin label a proposal mined from commits carries (`docs/memory.md`): where the fact was seen. */
 export const REPOSITORY_HISTORY_ORIGIN = "repository-history";

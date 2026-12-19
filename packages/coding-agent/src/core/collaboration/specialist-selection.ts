@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import { PI_ORCHESTRATION_AGENT_ID_ENV } from "../../kernel/process-identity.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
-import { PI_ORCHESTRATION_AGENT_ID_ENV } from "../process-identity.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { type CollaborationJob, collaborationLaneId, type NewCollaborationJob } from "./job-record.ts";
 import { buildLaunchProfileFlags } from "./launch-profile.ts";

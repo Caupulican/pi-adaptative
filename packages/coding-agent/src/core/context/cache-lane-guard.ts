@@ -6,6 +6,7 @@
  */
 
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
+import type { CacheDecisionRecord, CacheLaneLedgerPort, CompactionOutcomeRecord } from "../../kernel/cache-lane.ts";
 import { MessageTokenTotals } from "../../kernel/compaction/message-tokens.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
@@ -17,11 +18,6 @@ import {
 	priceCompaction,
 } from "../compaction/early-compaction-economics.ts";
 import type { WorkerResponseObservation } from "../delegation/worker-attempt-executor.ts";
-import type {
-	CacheDecisionRow,
-	CompactionOutcomeRow,
-	DecisionLedgerStore,
-} from "../operator-projection/decision-ledger-store.ts";
 import { CacheCustody, type CustodyRequestFacts } from "./cache-custody.ts";
 import { CacheKnowledge } from "./cache-knowledge.ts";
 import {
@@ -47,7 +43,7 @@ function rememberBoundedValue<T>(map: Map<string, T>, key: string, value: T, max
 export interface CacheLaneGuardDeps {
 	getSessionId(): string;
 	getCwd(): string;
-	getDecisionLedger(): DecisionLedgerStore | undefined;
+	getDecisionLedger(): CacheLaneLedgerPort | undefined;
 }
 
 /** The request a provider response answered, on the conversation it belongs to. */
@@ -324,7 +320,7 @@ export class CacheLaneGuard {
 	 * compaction replaced that worker's history, so its next request's break is sanctioned, as root's is.
 	 */
 	recordCompactionOutcome(
-		outcome: Pick<CompactionOutcomeRow, "tokensBefore" | "tokensAfter" | "outputTokens" | "basis"> & {
+		outcome: Pick<CompactionOutcomeRecord, "tokensBefore" | "tokensAfter" | "outputTokens" | "basis"> & {
 			readonly model: Model<Api>;
 		},
 		agentId?: string,
@@ -346,7 +342,7 @@ export class CacheLaneGuard {
 		}
 	}
 
-	recordDecision(decision: Omit<CacheDecisionRow, "sessionId" | "cwd">): void {
+	recordDecision(decision: Omit<CacheDecisionRecord, "sessionId" | "cwd">): void {
 		try {
 			this.deps.getDecisionLedger()?.recordCacheDecision({
 				...decision,

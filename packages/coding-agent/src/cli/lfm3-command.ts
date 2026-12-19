@@ -1,5 +1,5 @@
-import { getAgentDir } from "../config.ts";
 import { lfm3Status, setupLfm3 } from "../core/models/lfm3-setup.ts";
+import { getAgentDir } from "../core/storage/runtime-config.ts";
 import { runLfm3BlobImport } from "./lfm3-blob-command.ts";
 import { runLfm3MediaCli } from "./lfm3-media-command.ts";
 

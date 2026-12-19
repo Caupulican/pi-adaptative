@@ -25,13 +25,11 @@ function getEnv(): NodeJS.ProcessEnv {
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { globSync } from "glob";
-import { CONFIG_DIR_NAME } from "../config.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath } from "../utils/paths.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
-import { createRollingOutputBuffer } from "./exec.ts";
 import { isExtensionPathAllowedForImport } from "./extension-import-authority.ts";
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
 import { settleIndependentLifecycle } from "./lifecycle-settlement.ts";
@@ -54,6 +52,8 @@ import type {
 import { discoverSkillFiles } from "./skill-discovery.ts";
 import type { PathMetadata } from "./source-info.ts";
 import { gitDir, npmDir } from "./storage/agent-paths.ts";
+import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
+import { createRollingOutputBuffer } from "./util/exec.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface PackageManagerSettingsSource {

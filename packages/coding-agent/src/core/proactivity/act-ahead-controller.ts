@@ -31,8 +31,8 @@ import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.
 import type { RoutineHostEventFact, RoutineHostEventFeed } from "../routines/routine-contract.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { runOrQueueCustomEntry } from "../session-mutation-queue.ts";
-import { persistedSessionFile } from "../session-snapshot.ts";
 import type { ResolvedActAheadSettings } from "../settings/settings-schema.ts";
+import { persistedSessionFile } from "../storage/session-snapshot.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	createLane,

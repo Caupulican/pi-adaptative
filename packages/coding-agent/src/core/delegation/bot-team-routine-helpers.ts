@@ -1,5 +1,4 @@
 import { dirname, join } from "node:path";
-import { VERSION, VERSION_SOURCE_AVAILABLE } from "../../config.ts";
 import { sessionMessageEntryIdOf } from "../../kernel/message-revision.ts";
 import { judgeOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { isPositiveSafePid, probeProcessLiveness } from "../../kernel/reliability/process-tree.ts";
@@ -16,6 +15,7 @@ import {
 	routineOpensAt,
 } from "../routines/routine-contract.ts";
 import { routineRunsWorkers } from "../routines/routine-save-origin.ts";
+import { VERSION, VERSION_SOURCE_AVAILABLE } from "../storage/runtime-config.ts";
 import {
 	LOW_LATENCY_FILE_LOCK_OPTIONS,
 	readTextIfPresent,

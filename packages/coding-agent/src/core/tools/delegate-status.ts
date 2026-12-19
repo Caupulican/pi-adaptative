@@ -1,3 +1,4 @@
+import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { workerPanelIdentity } from "../../presentation/plain-text.ts";
 import type { Finding, WorkerClaim } from "../autonomy/contracts.ts";
 import { normalizeEvidenceFinding } from "../autonomy/evidence-finding-projection.ts";
@@ -19,7 +20,6 @@ import type { FanoutGroupReport } from "../delegation/worker-fanout.ts";
 import { aggregateWorkerFanout } from "../delegation/worker-fanout-aggregate.ts";
 import { workerTerminalOutputArtifact } from "../delegation/worker-terminal-output-artifact.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
-import type { CommsStateCode } from "../provider-prompt-contracts.ts";
 import {
 	MAX_EVIDENCE_FINDING_ID_CHARS,
 	MAX_EVIDENCE_FINDINGS,

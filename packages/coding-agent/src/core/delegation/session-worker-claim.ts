@@ -11,7 +11,7 @@ import {
 	type SessionBranchEntrySource,
 	type SessionSnapshotCodec,
 	type SessionSnapshotPayload,
-} from "../session-snapshot.ts";
+} from "../storage/session-snapshot.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { isParentReviewRequired, normalizeWorkerClaimForHost } from "./worker-claim.ts";
 

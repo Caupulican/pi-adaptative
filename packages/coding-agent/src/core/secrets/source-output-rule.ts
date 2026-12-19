@@ -6,7 +6,7 @@
  * prove is that one file whole from its first line answers undefined, and the caller keeps the data rule.
  */
 
-import { redirectTakesTarget, tokenizeShellCommand } from "../tools/shell-command-parser.ts";
+import { redirectTakesTarget, tokenizeShellCommand } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { isProgramSourcePath } from "./program-source-path.ts";
 
 /** The one file a call prints whole, whether its text numbers every line, and the directory a leading `cd` names. */

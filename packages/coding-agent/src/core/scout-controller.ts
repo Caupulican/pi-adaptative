@@ -1,9 +1,9 @@
 import type { Api, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
 import { Agent } from "../kernel/agent.ts";
 import type { ResolvedProviderRequestAuth, StreamFn } from "../kernel/index.ts";
+import { SCOUT_SYSTEM_PROMPT } from "../kernel/provider-prompt-contracts.ts";
 import type { AgentTool } from "../kernel/types.ts";
 import { type CitationDropReason, type CitedFile, verifyCitation } from "./context/citation-verifier.ts";
-import { SCOUT_SYSTEM_PROMPT } from "./provider-prompt-contracts.ts";
 import { registerInFlightWork } from "./reload-blockers.ts";
 
 export { SCOUT_SYSTEM_PROMPT };

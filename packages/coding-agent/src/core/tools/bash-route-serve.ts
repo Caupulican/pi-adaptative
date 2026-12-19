@@ -1,7 +1,7 @@
 import { stat as fsStat } from "node:fs/promises";
 import { join } from "node:path";
-import { getAgentDir } from "../../config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { type BashRoute, routeBashCommand } from "./bash-route.ts";
 import { classifyCommandFamily } from "./command-family.ts";
 import { withExclusiveMutationBarrier } from "./file-mutation-queue.ts";

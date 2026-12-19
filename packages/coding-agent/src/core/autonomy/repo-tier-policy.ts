@@ -16,7 +16,7 @@ import { normalizeSlashes } from "../../kernel/utils/paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { configFile, REPO_TIERS_FILE_NAME } from "../storage/agent-paths.ts";
 import { collectMutatedPaths } from "../tool-gate-controller.ts";
-import { expandPath } from "../tools/path-utils.ts";
+import { expandPath } from "../util/path-utils.ts";
 import {
 	commandBasename,
 	type EdgeGrantView,

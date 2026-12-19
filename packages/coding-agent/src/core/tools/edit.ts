@@ -7,6 +7,14 @@ import { renderDiff } from "../../presentation/diff.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { InitiativeEdits } from "../models/initiative-proof.ts";
+import {
+	describeFileEncodingSource,
+	type FileEncodingRule,
+	PYTHON_DETECTION_SOURCE,
+	recallDetectedFileEncoding,
+	rememberDetectedFileEncoding,
+	resolveFileEncoding,
+} from "../util/file-encoding-metadata.ts";
 import { isNonNullObject, isRecordObject } from "../util/value-guards.ts";
 import { decodeEditDocument } from "./edit-byte-codec.ts";
 import {
@@ -23,14 +31,6 @@ import {
 	normalizeToLF,
 	planEditsToNormalizedContent,
 } from "./edit-diff.ts";
-import {
-	describeFileEncodingSource,
-	type FileEncodingRule,
-	PYTHON_DETECTION_SOURCE,
-	recallDetectedFileEncoding,
-	rememberDetectedFileEncoding,
-	resolveFileEncoding,
-} from "./file-encoding-metadata.ts";
 import {
 	assertMutationActive,
 	bindFileMutation,

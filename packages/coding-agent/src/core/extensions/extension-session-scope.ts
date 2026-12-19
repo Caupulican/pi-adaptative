@@ -1,6 +1,6 @@
 import type { TSchema } from "typebox";
 import { isVacantArgument } from "../../kernel/index.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { isRecordObject as isRecord } from "../util/value-guards.ts";
 import type { ToolDefinition } from "./types.ts";
 

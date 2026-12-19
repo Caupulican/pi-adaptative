@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
-import { withoutInheritedGitLocation } from "../src/core/exec.ts";
 import { ObjectiveExecutionInterruptedError } from "../src/core/objective-execution/current-objective-execution.ts";
 import {
 	type DeliveryExecutionInput,
@@ -19,6 +18,7 @@ import {
 } from "../src/core/objective-execution/delivery-proof.ts";
 import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
 import { createRepoReleaseDelivery } from "../src/core/objective-execution/release-delivery.ts";
+import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
 
 const upstream = { remote: "origin", ref: "refs/heads/main" };
 

@@ -1,9 +1,9 @@
 import { dirname } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
-import { getReadmePath } from "../../config.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { RULE_IDS_DETAIL_KEY } from "../../kernel/session/message-retention.ts";
 import { type MemoryStanding, servesLaneMemoryFor } from "../memory/memory-provider.ts";
+import { getReadmePath } from "../storage/runtime-config.ts";
 import { isRecordObject, isStringArray } from "../util/value-guards.ts";
 import {
 	formatRuleHook,

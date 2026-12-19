@@ -1,6 +1,5 @@
 /** Interactive commands for autonomy, manual learning and review of learner proposals. */
 
-import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { formatAutonomyDiagnostics } from "../../core/autonomy/status.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
@@ -17,6 +16,7 @@ import type {
 	ResolvedEdgeSettings,
 	ResolvedLearningPolicySettings,
 } from "../../core/settings/settings-schema.ts";
+import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import type { AutoLearnController } from "./auto-learn-controller.ts";

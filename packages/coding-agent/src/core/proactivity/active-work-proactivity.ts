@@ -31,11 +31,11 @@ import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "..
 import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
 import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import { truncateWithEllipsis } from "../provider-tool-text.ts";
-import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import { resolveActiveWorkProactivitySettings } from "../settings/proactivity-lane-settings.ts";
 import type { ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 

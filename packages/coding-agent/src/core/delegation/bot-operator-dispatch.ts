@@ -35,8 +35,8 @@ import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orc
 import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
-import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
+import { captureActiveSessionBranch } from "../storage/session-snapshot.ts";
 import type { GroupPeerSend } from "./bot-message-contract.ts";
 import {
 	normalizeBotOrTeamId,

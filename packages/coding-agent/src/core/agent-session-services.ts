@@ -1,4 +1,3 @@
-import { getAgentDir } from "../config.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AuthStorage } from "./auth-storage.ts";
@@ -17,6 +16,7 @@ import {
 } from "./sdk.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { configFile } from "./storage/agent-paths.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 
 /**
  * Non-fatal issues collected while creating services or sessions.

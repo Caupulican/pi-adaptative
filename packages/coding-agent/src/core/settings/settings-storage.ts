@@ -6,11 +6,11 @@
 
 import { existsSync, rmdirSync, rmSync } from "fs";
 import { dirname, join } from "path";
-import { CONFIG_DIR_NAME, getProfilesDir } from "../../config.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { stripBom } from "../../utils/text.ts";
 import { configFile, hostTransitionsFile } from "../storage/agent-paths.ts";
+import { CONFIG_DIR_NAME, getProfilesDir } from "../storage/runtime-config.ts";
 import {
 	LOW_LATENCY_FILE_LOCK_OPTIONS,
 	readTextIfPresent,

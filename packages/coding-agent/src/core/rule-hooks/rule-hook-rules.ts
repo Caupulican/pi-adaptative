@@ -1,8 +1,8 @@
 import { asRecord } from "@caupulican/pi-ai/value-guards";
+import { ASSIGN_TOOL_NAME } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import { PLAN_TOOL_NAME } from "../../kernel/tool-contracts/plan-tool-name.ts";
 import { getCwdRelativePath, resolvePath } from "../../utils/paths.ts";
 import { PLAN_OFFERED_JOIN_KINDS } from "../plan/plan-graph.ts";
-import { ASSIGN_TOOL_NAME } from "../tools/assign-tool-name.ts";
 import type { RuleHookCall, RuleHookSource, RuleHookTrigger } from "./rule-hook-catalog.ts";
 
 /** The `action` of a tool call's arguments, when it names one. */

@@ -1,7 +1,6 @@
 import { readFileSync, statSync } from "fs";
 import { Minimatch } from "minimatch";
 import { basename, dirname, join, relative, resolve } from "path";
-import { getAgentDir } from "../../config.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
@@ -27,6 +26,7 @@ import { parseHttpIdleTimeoutMs } from "../http-dispatcher.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
 import { normalizeResourceProfileFilter } from "../resource-profile-blocks.ts";
 import { directoryProfilesDir } from "../storage/agent-paths.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
 import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../thinking-level.ts";
 import { isNonNullObject, isOneOf, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import type {

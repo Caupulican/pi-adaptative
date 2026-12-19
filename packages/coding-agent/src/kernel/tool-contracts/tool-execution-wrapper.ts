@@ -1,4 +1,6 @@
-import { captureExecutionContext, type ExecutionContext, type ExecutionPathAuthority } from "../../kernel/index.ts";
+/** Pure tool execution decorator wrapping argument checks and result hooks. */
+
+import { captureExecutionContext, type ExecutionContext, type ExecutionPathAuthority } from "../index.ts";
 
 interface ExecutableTool {
 	execute: (...args: never[]) => unknown;

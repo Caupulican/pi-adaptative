@@ -21,7 +21,7 @@ import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
 import { isIsolatedGroupBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { BotUnreachableError, requireLocalGroupBot } from "../bots/bot-unreachable.ts";
-import { captureActiveSessionBranch } from "../session-snapshot.ts";
+import { captureActiveSessionBranch } from "../storage/session-snapshot.ts";
 import type {
 	BotMessageBroker,
 	BotMessageDirectory,

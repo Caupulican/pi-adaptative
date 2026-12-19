@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { basename, join } from "path";
-import { APP_NAME, getAgentDir, getExportTemplateDir } from "../../config.ts";
 import type { AgentState } from "../../kernel/index.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
 import { getResolvedThemeColors, getThemeExportColors } from "../../presentation/theme/theme.ts";
@@ -11,6 +10,7 @@ import { loadPathAliasTableReadOnly } from "../context/path-alias-session.ts";
 import { emptyPathAliasTable, expandText, type PathAliasTable } from "../context/path-alias-table.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { openSession } from "../session-manager-factory.ts";
+import { APP_NAME, getAgentDir, getExportTemplateDir } from "../storage/runtime-config.ts";
 
 /**
  * Interface for rendering custom tools to HTML.

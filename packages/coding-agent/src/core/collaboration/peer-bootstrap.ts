@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { ENV_AGENT_DIR } from "../../config.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
+import { ENV_AGENT_DIR } from "../storage/runtime-config.ts";
 import { herdrCommand } from "./herdr-command.ts";
 import type { NewCollaborationJob } from "./job-record.ts";
 import type { CollaborationPeerCredential } from "./peer-credential-store.ts";

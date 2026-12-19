@@ -1,20 +1,14 @@
 import { randomUUID } from "node:crypto";
-import type { Api, AssistantMessage, ImageContent, Model, TextContent, Usage } from "@caupulican/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, TextContent } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { cleanupSessionResources } from "@caupulican/pi-ai/session-resources";
 import { streamSimple } from "@caupulican/pi-ai/stream";
-import type { Agent } from "../kernel/agent.ts";
 import type { CompactionResult, CompactionSettings } from "../kernel/compaction/compaction.ts";
 import type { SessionCoworkPort } from "../kernel/cowork-contracts.ts";
-import { messageRevision } from "../kernel/message-revision.ts";
+import type { Agent } from "../kernel/index.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentEvent, AgentMessage, AgentState, AgentTool, ThinkingLevel } from "../kernel/types.ts";
-import {
-	VERIFICATION_DISMISSAL_CUSTOM_TYPE,
-	VerificationObligationTracker,
-	type VerificationObligationView,
-} from "../kernel/verification-obligations.ts";
 import { screenAcquisition } from "./acquisition/acquisition-boundary.ts";
 import type { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
@@ -38,91 +32,43 @@ import {
 	type SessionAdaptiveRuntimeStack,
 	sessionHostLaneDeps,
 } from "./agent-session-composition.ts";
-import {
-	type EdgeGrantDetails,
-	enforceSessionEdge,
-	enforceSessionEdgeOperation,
-	type SessionEdgeDeps,
-} from "./agent-session-edge.ts";
+import { AgentSessionDelegationFacade } from "./agent-session-delegation-facade.ts";
+import { enforceSessionEdge, enforceSessionEdgeOperation } from "./agent-session-edge.ts";
 import { AgentSessionEvents } from "./agent-session-events.ts";
 import { handleRunawayStop, handleToolValidationEscalation, type SessionGuardDeps } from "./agent-session-guards.ts";
 import { AgentSessionMessageDelivery } from "./agent-session-message-delivery.ts";
-import { AgentSessionModelAccess, type MeteredMoveGate } from "./agent-session-model-access.ts";
+import { AgentSessionModelAccess } from "./agent-session-model-access.ts";
 import { AgentSessionToolActivation } from "./agent-session-tool-activation.ts";
 import { AgentSessionWorkState } from "./agent-session-work-state.ts";
-import type {
-	CapabilityEnvelope,
-	EvidenceBundle,
-	LearningDecision,
-	WorkerClaim,
-	WorkerRequest,
-} from "./autonomy/contracts.ts";
-import type { EdgeClass, EdgeGrantView } from "./autonomy/edge-policy.ts";
+import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
 import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
 import { buildForegroundEnvelope } from "./autonomy/foreground-envelope.ts";
 import { evaluateToolGate } from "./autonomy/gates.ts";
-import type { LaneRecord } from "./autonomy/lane-tracker.ts";
-import type { AutonomyDiagnosticSnapshot, AutonomyStatusSnapshot, GateOutcomeHistoryEntry } from "./autonomy/status.ts";
 import { AutonomyTelemetry } from "./autonomy-telemetry.ts";
-import { BackgroundLaneController, type SessionChannelsView } from "./background-lane-controller.ts";
+import { BackgroundLaneController } from "./background-lane-controller.ts";
 import type { BackgroundToolTaskController } from "./background-tool-task-controller.ts";
 import { BashExecutionController } from "./bash-execution-controller.ts";
-import { type CapabilityTierPolicy, capabilityTierPolicy, resolveCapabilityTier } from "./capability-tier.ts";
 import type { NativePiActivityPort } from "./collaboration/native-pi-activity.ts";
-import { recordedCompactionUsd } from "./compaction/compaction-spend.ts";
 import { RETENTION_AUDIT_CUSTOM_TYPE } from "./compaction/evidence-retention-projection.ts";
 import { compactionOwnerContext } from "./compaction/owner-context.ts";
-import type { createRetentionDecisionEngine } from "./compaction/retention-decision-engine.ts";
 import {
 	createSelfCompactToolDefinition,
 	latestCachedReadTokens,
 	SelfCompactionController,
-	type SelfCompactionHandoff,
-	type SelfCompactionInfo,
-	type SelfCompactionNowOutcome,
-	type SelfCompactionView,
 } from "./compaction/self-compaction-controller.ts";
 import { CompactionController, type IdlePreparationView } from "./compaction-controller.ts";
 import { CompactionSupport } from "./compaction-support.ts";
-import type { CurationTelemetrySnapshot } from "./context/brain-curator.ts";
 import { cacheLaneKey, historyLineage } from "./context/cache-observation-recorder.ts";
-import type { ArtifactStore } from "./context/context-artifacts.ts";
-import type { ContextAuditReport } from "./context/context-audit.ts";
 import { type ContextCompositionReport, formatContextCompositionDashboard } from "./context/context-composition.ts";
-import type { ContextProjection } from "./context/context-projection.ts";
-import type { PromptEnforcementReport } from "./context/context-prompt-enforcement.ts";
-import type { PromptPolicyGcCorrelationReport, PromptPolicyShadowReport } from "./context/context-prompt-policy.ts";
-import {
-	knowledgeCollectionNotice,
-	type MemoryPromptInclusionReport,
-	type TranscriptHistoryStatus,
-} from "./context/memory-diagnostics.ts";
+import { knowledgeCollectionNotice } from "./context/memory-diagnostics.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "./context/memory-provider-contract.ts";
-import type { MemoryRetrievalReport } from "./context/memory-retrieval.ts";
 import { latestAssistantMessage } from "./context/message-text.ts";
-import type { PathAliasTable } from "./context/path-alias-table.ts";
 import { estimatePromptHeadroom } from "./context/prompt-headroom.ts";
-import type { ContextGcReport } from "./context-gc.ts";
+import { ContextEngine } from "./context-engine/index.ts";
 import { ContextPipeline } from "./context-pipeline.ts";
-import type { SessionCostSummary, SessionTaskAndModelSummary } from "./cost/cost-summary.ts";
-import type { DailyUsageTotals } from "./cost/daily-usage.ts";
-import type { CostGuardDecision, CostGuardSettings } from "./cost-guard.ts";
 import { CostGuardController } from "./cost-guard-controller.ts";
 import { type DaybreakAction, sessionDaybreak } from "./daybreak.ts";
-import type { ManagedLaneView } from "./delegation/managed-lane-views.ts";
-import type {
-	PersistentBotRecord,
-	PersistentBotView,
-	PersistentTeamRecord,
-	UpsertPersistentBotInput,
-	UpsertPersistentTeamInput,
-} from "./delegation/persistent-bot-team-store.ts";
-import {
-	appendWorkerClaimSnapshot,
-	getWorkerClaimSnapshotForAttempt,
-	getWorkerClaimSnapshots,
-} from "./delegation/session-worker-claim.ts";
-import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
+import { getWorkerClaimSnapshotForAttempt } from "./delegation/session-worker-claim.ts";
 import { createWorkerEdgePolicy } from "./delegation/worker-edge-policy.ts";
 import { createWorkerMemoryAccess } from "./delegation/worker-memory-access.ts";
 import type { WorkerTerminalHandoffRecord } from "./delegation/worker-notification-coordinator.ts";
@@ -137,7 +83,6 @@ import { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type { ContinuousChatAudit } from "./extensions/builtin.ts";
 import type {
 	CompactOptions,
-	ContextUsage,
 	ExtensionCommandContextActions,
 	ExtensionContext,
 	ExtensionErrorListener,
@@ -155,12 +100,9 @@ import { FailureCorpusRecorder } from "./failure-corpus.ts";
 import { createForegroundAppendPort, ForegroundLifecycleAdapter } from "./foreground-lifecycle-adapter.ts";
 import { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
 import { ForegroundTerminalHandoffController } from "./foreground-terminal-handoff-controller.ts";
-import type { ChannelProvider, JobSchedulerProvider } from "./gateways/channel-provider.ts";
 import { reportGithubOriginPinForSession } from "./github-origin-pin.ts";
 import { isOwnIdleContinuationAdmission } from "./goals/goal-auto-continue-controller.ts";
 import { sessionClarificationWriter } from "./goals/goal-clarification-log.ts";
-import type { GoalStateRevision } from "./goals/goal-lifecycle.ts";
-import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "./goals/goal-runtime-snapshot.ts";
 import { goalRuntimeFactsOf } from "./goals/goal-runtime-snapshot.ts";
 import { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type GoalEvidenceRef, type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
@@ -177,9 +119,7 @@ import {
 	type AutoLearnProposalSet,
 	applyAutoLearnProposals as decideAutoLearnProposals,
 } from "./learning/auto-learn-proposals.ts";
-import type { LearningAuditRecord } from "./learning/learning-audit.ts";
-import { appendLearningDecisionSnapshot, getLearningDecisionSnapshots } from "./learning/session-learning-decision.ts";
-import { type CurationProposals, SkillCurator } from "./learning/skill-curator.ts";
+import type { SkillCurator } from "./learning/skill-curator.ts";
 import { LocalPrefixWarmController } from "./local-prefix-warm-controller.ts";
 import { LocalRuntimeController } from "./local-runtime-controller.ts";
 import { ContinuousChatPrefixSource, continuousChatPrefixOf } from "./memory/continuous-chat-compaction-adapter.ts";
@@ -190,44 +130,26 @@ import {
 } from "./memory/continuous-chat-projection.ts";
 import { releaseIcmSessionPayloads } from "./memory/continuous-chat-session-retention.ts";
 import { knowledgeSessionHooks } from "./memory/knowledge-announcement.ts";
-import { MemoryController, type MemoryOperatorPort } from "./memory-controller.ts";
-import {
-	configuredModelCapabilityProfile,
-	evaluateLaneWorkerModelRefusal,
-	type LaneWorkerRefusal,
-	type ModelCapabilityProfile,
-} from "./model-capability.ts";
+import { MemoryController } from "./memory-controller.ts";
 import type { ModelRegistry } from "./model-registry.ts";
-import { resolveLaunchedChildModel } from "./model-resolver.ts";
 import { type AccountModelCatalog, accountModelCatalogOf } from "./model-router/account-models.ts";
-import {
-	type AdvisorPoolOptions,
-	type RouterCandidatePool,
-	type RouterPoolState,
-	resolveRouterCandidatePool,
-	workerModelAllocator,
-} from "./model-router/candidate-pool.ts";
-import type { ModelPoolPolicy } from "./model-router/owner-model-policy.ts";
-import type { LiveRoutePreview, RoutePreview } from "./model-router/route-preview.ts";
+import { type RouterPoolState, workerModelAllocator } from "./model-router/candidate-pool.ts";
 import { isLocalOrManagedRouterModel } from "./model-router/tool-escalation.ts";
-import { type ForegroundRouteSnapshot, ModelRouterController } from "./model-router-controller.ts";
+import { ModelRouterController } from "./model-router-controller.ts";
 import { ModelSelectionController, type ModelSelectionOptions } from "./model-selection-controller.ts";
-import { ModelAdaptationStore, type ModelToolProbe } from "./models/adaptation-store.ts";
-import type { StoredFitnessReport } from "./models/fitness-store.ts";
+import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import type { PrismLlamaCppRuntime } from "./models/llamacpp-runtime.ts";
 import type { OllamaRuntime, TransformersRuntime } from "./models/local-runtime.ts";
 import { formatModelRef } from "./models/model-identity.ts";
 import { SessionModelScope } from "./models/session-model-scope.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import { ObjectiveMutationLedger } from "./objective-execution/objective-mutation-ledger.ts";
-import { type TrustedDeployAdapter, TrustedDeployAdapterRegistry } from "./objective-execution/release-delivery.ts";
+import { TrustedDeployAdapterRegistry } from "./objective-execution/release-delivery.ts";
 import {
 	RepositoryMutationObserver,
 	type RepositoryWorkEvidenceJournal,
 	type RepositoryWorkEvidenceScope,
 } from "./objective-execution/repository-mutation-observer.ts";
-import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
-import type { DecisionStageSink } from "./operator-projection/decision-stage-log.ts";
 import type { DeliveryState, SessionOperatorProjection } from "./operator-projection/session-operator-projection.ts";
 import type { AdaptationProjection } from "./operator-projection/types.ts";
 import { resolveConfiguredOrchestrationModel } from "./orchestration/model-binding.ts";
@@ -247,13 +169,12 @@ import {
 	PendingInputQueueController,
 	type QueuedInput,
 } from "./pending-input-queue-controller.ts";
-import { appendPipelineRunSnapshot, getLatestPipelineRunSnapshot, type PipelineRun } from "./pipelines/index.ts";
+import { DeterministicPolicyGate } from "./policy-engine/index.ts";
 import { createProactiveAngleExecutionPolicyState } from "./proactivity/active-work-proactivity.ts";
 import { createProactivityToolDefinition } from "./proactivity/proactivity-tool.ts";
 import { ProfileFilterController } from "./profile-filter-controller.ts";
-import { DurableOwnerRuleStore, type OwnerRulePolicy } from "./project-rules/durable-owner-rules.ts";
+import { DurableOwnerRuleStore } from "./project-rules/durable-owner-rules.ts";
 import type { SessionProjectRules } from "./project-rules/session-project-rules.ts";
-import type { RuleRepairWork } from "./project-rules/types.ts";
 import { PromptSubmissionController } from "./prompt-submission-controller.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { resolveProviderAccountKey } from "./provider-admission/account-key.ts";
@@ -272,12 +193,6 @@ import { QueuedInputPersistenceController } from "./queued-input-persistence-con
 import { ReflectionController } from "./reflection-controller.ts";
 import { ReflectionTurnLifecycle } from "./reflection-turn-lifecycle.ts";
 import { LaneModelResolver } from "./research/lane-model-resolver.ts";
-import type { ModelFitnessReport } from "./research/model-fitness.ts";
-import {
-	appendEvidenceBundleSnapshot,
-	getEvidenceBundleSnapshots,
-	getLatestEvidenceBundleSnapshot,
-} from "./research/session-evidence-bundle.ts";
 import { collectWorkspaceSources } from "./research/workspace-collector.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { RuleHookDelivery } from "./rule-hooks/rule-hook-delivery.ts";
@@ -289,54 +204,43 @@ import {
 } from "./runtime-generation-admission.ts";
 import { RuntimeUpdateController } from "./runtime-update-controller.ts";
 import type { CredentialManager } from "./secrets/credential-manager.ts";
-import { type DurableUsageReading, SessionAnalytics, type SpawnedUsageOptions } from "./session-analytics.ts";
+import { SessionAnalytics } from "./session-analytics.ts";
 import { SessionCacheController } from "./session-cache-controller.ts";
 import { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
-import { SessionImageStore } from "./session-image-store.ts";
 import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
 import { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 import { createSessionShutdownTracker, settleClosingSessionMemory } from "./session-shutdown.ts";
-import { getActiveSessionBranchEntries } from "./session-snapshot.ts";
 import { type SessionCapabilities, sessionCapabilities } from "./session-standing.ts";
 import { buildSessionStreamFn, isRawStreamSimpleFn } from "./session-stream-chain.ts";
 import { SessionSystemPromptController } from "./session-system-prompt-controller.ts";
 import { SessionTreeNavigator, type TreeNavigationResult } from "./session-tree-navigator.ts";
 import { SessionUnsettledLadderController } from "./session-unsettled-ladder-controller.ts";
 import type { SessionWorkerState } from "./session-work-state.ts";
-import type { MemorySystem, ResourceProfileFilterSettings, SettingsScope } from "./settings/settings-schema.ts";
+import type { MemorySystem, ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { resolveActiveSkillBodyByteLimit, SkillVaultController } from "./skill-vault.ts";
 import { skillsForSessionRole } from "./skills.ts";
 import { SoulController } from "./soul/soul-controller.ts";
-import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
-import { resourceDir, stateFile } from "./storage/agent-paths.ts";
+import { stateFile } from "./storage/agent-paths.ts";
+import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
 import type { WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
 import { formatClarificationQuestion } from "./system-one/clarification.ts";
-import type { SystemOneController } from "./system-one/controller.ts";
 import { sessionOwnerFollowUpWriter } from "./system-one/owner-question-routing.ts";
 import { changesPlan, reviewPlan } from "./system-one/plan-review.ts";
-import type { SemanticUncertaintyPort } from "./system-one/semantic-doubts.ts";
-import type { SemanticEvaluationRecord } from "./system-one/semantic-evaluation-ledger.ts";
-import type { SemanticPlaneHealth } from "./system-one/semantic-plane-health.ts";
-import type { SemanticVerificationObligationView } from "./system-one/verification-obligations.ts";
 import { createSessionWorkerControl, type SystemOneWorkerControl } from "./system-one/worker-control.ts";
 import { SystemPromptBuilder } from "./system-prompt-builder.ts";
-import { appendTaskStepsStateSnapshot, getLatestTaskStepsStateSnapshot } from "./tasks/session-task-state.ts";
+import { appendTaskStepsStateSnapshot } from "./tasks/session-task-state.ts";
 import { hasOpenWork, type TaskStepsState } from "./tasks/task-state.ts";
 import { writeTerminalWarnings } from "./terminal-warnings.ts";
 import { sessionToolApplicability } from "./tool-applicability-gate.ts";
 import { ToolGateController } from "./tool-gate-controller.ts";
-import { type ToolProbeReport, ToolProtocolController } from "./tool-protocol-controller.ts";
+import { ToolProtocolController } from "./tool-protocol-controller.ts";
 import { TOOL_RECOVERY_EVENT_LOG_FILE } from "./tool-recovery-log-records.ts";
 import { ToolRecoveryLogger } from "./tool-recovery-logger.ts";
 import { ToolPerformanceStore } from "./tool-selection/tool-performance-store.ts";
-import {
-	createWorkerToolSelection,
-	formatToolSelectionReport,
-	ToolSelectionController,
-} from "./tool-selection/tool-selection-controller.ts";
+import { createWorkerToolSelection, ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
 import { mutationScopeForWorktree } from "./tools/file-mutation-queue.ts";
 import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
 import { disposeShellExecutionSessionAndWait } from "./tools/shell-execution-session.ts";
@@ -354,41 +258,38 @@ import {
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
 	type ExtensionBindings,
-	type GoalContinuationLoopOptions,
-	type GoalContinuationLoopResult,
-	type GoalContinuationOnceOptions,
-	type GoalContinuationOnceResult,
 	getStreamIdleOptionsOverride,
-	type IsolatedCompletionOptions,
-	type IsolatedCompletionResult,
 	initSessionCowork,
 	isInterruptedAssistantStopReason,
 	type ModelCycleResult,
 	type PromptOptions,
-	type SessionStats,
-	type WorkerDelegationRunOutcome,
 } from "./agent-session-contracts.ts";
 import { type SessionSemanticUsageDelivery, sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
-import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
 
 export type { ToolProbeReport, ToolProbeResult, ToolProbeVerdict } from "./tool-protocol-controller.ts";
 
-export class AgentSession {
+function laneFingerprintForModel(model: Model<Api> | undefined): string {
+	return model ? cacheLaneKey(model.api, model.provider, model.id) : "unassigned";
+}
+
+export class AgentSession extends AgentSessionDelegationFacade {
 	private readonly setBaseSystemPrompt = (prompt: string): void => {
 		this._baseSystemPrompt = prompt;
 	};
 	readonly agent: Agent;
-	private readonly sessionManager: SessionManager;
-	private readonly settingsManager: SettingsManager;
+	protected readonly sessionManager: SessionManager;
+	protected readonly settingsManager: SettingsManager;
 	public capabilityEnvelope?: CapabilityEnvelope;
 	private readonly _cache: SessionCacheController;
-	private readonly _semanticPlane: SessionSemanticPlaneController;
+	protected readonly _semanticPlane: SessionSemanticPlaneController;
 	private readonly _unsettledLadder: SessionUnsettledLadderController;
 	private readonly _queuedInputPersistence: QueuedInputPersistenceController;
-	private readonly _edgeIntent: SessionEdgeIntentController;
+	protected readonly _edgeIntent: SessionEdgeIntentController;
 	private readonly _promptSubmission: PromptSubmissionController;
+	private readonly _contextEngine: ContextEngine;
+	private readonly _completionPolicyGate: DeterministicPolicyGate;
 
-	private readonly _modelScope: SessionModelScope;
+	protected readonly _modelScope: SessionModelScope;
 
 	private _unsubscribeAgent?: () => void;
 	private _unsubscribeSettingsChanges?: () => void;
@@ -399,7 +300,7 @@ export class AgentSession {
 	/** Steering/follow-up/extension queues (pending-input-queue-controller.ts); depends on `_skillVault` and `_goals`. */
 	private readonly _pendingQueue: PendingInputQueueController;
 	/** Owner-input identities (minted at acceptance) and the one Delivered point: the input's user entry persisted. */
-	private readonly _ownerReturnBrief: ReturnBriefController;
+	protected readonly _ownerReturnBrief: ReturnBriefController;
 	private readonly _ownerInputs = new OwnerInputLedger((message) => this._foregroundLifecycle.warn(message));
 	readonly ordinaryWork: OrdinaryWorkController;
 	/** Owner-channel delivery and held-draft control bridge. */
@@ -433,30 +334,30 @@ export class AgentSession {
 	});
 	private readonly _mutationLedger = new ObjectiveMutationLedger();
 	private readonly _repositoryObserver = new RepositoryMutationObserver(this._mutationLedger);
-	private readonly _deployAdapters = new TrustedDeployAdapterRegistry();
-	private readonly _toolSelection: ToolSelectionController;
-	private readonly _toolPerformanceStore: ToolPerformanceStore;
-	private readonly _modelAdaptationStore: ModelAdaptationStore;
+	protected readonly _deployAdapters = new TrustedDeployAdapterRegistry();
+	protected readonly _toolSelection: ToolSelectionController;
+	protected readonly _toolPerformanceStore: ToolPerformanceStore;
+	protected readonly _modelAdaptationStore: ModelAdaptationStore;
 
 	private _extensionRunner!: ExtensionRunner;
-	private _currentForegroundEnvelope?: CapabilityEnvelope;
+	protected _currentForegroundEnvelope?: CapabilityEnvelope;
 
-	private _resourceLoader: ResourceLoader;
+	protected _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
-	private _cwd: string;
+	protected _cwd: string;
 	private readonly _shellSessionKey = `agent:${randomUUID()}`;
 	private _mutationScopeKey: string | undefined;
 	private get mutationScope(): string {
 		this._mutationScopeKey ??= mutationScopeForWorktree(this._cwd);
 		return this._mutationScopeKey;
 	}
-	private _agentDir: string;
+	protected _agentDir: string;
 	private readonly _providerAdmissionLedger: ProviderAdmissionLedger;
 	private readonly _providerLimitStore: ProviderLimitStore;
 	private _collectWorkspaceSources: typeof collectWorkspaceSources;
 	private readonly _localRuntimeController: LocalRuntimeController;
 	private readonly _localPrefixWarm: LocalPrefixWarmController;
-	private readonly _toolProtocol: ToolProtocolController;
+	protected readonly _toolProtocol: ToolProtocolController;
 	/** System prompt builder (system-prompt-builder.ts); owns `_baseSystemPromptOptions`. */
 	private readonly _systemPromptBuilder: SystemPromptBuilder;
 	/** The owner's session-scoped system prompt override (`/sysprompt`). */
@@ -464,26 +365,26 @@ export class AgentSession {
 	/** The agent-soul file: the root agent's write gate, and the owner's edit, review and history. */
 	readonly soul: SoulController;
 	/** Autonomy telemetry sink and bounded gate-outcome history (autonomy-telemetry.ts). */
-	private readonly _autonomyTelemetry: AutonomyTelemetry;
+	protected readonly _autonomyTelemetry: AutonomyTelemetry;
 	/** Execution-plane coordinator for goal continuation, research, workers, and fitness (background-lane-controller.ts). */
-	private readonly _backgroundLanes: BackgroundLaneController;
+	protected readonly _backgroundLanes: BackgroundLaneController;
 	/** Session-local ownership of tool calls transferred after the foreground latency budget. */
 	private readonly _backgroundToolTasks: BackgroundToolTaskController;
 	private readonly _terminalHandoffs: ForegroundTerminalHandoffController;
 	private readonly _durableCustomMessageTurns: DurableCustomMessageTurnController;
-	private readonly _harnessNotices: HarnessNoticeController;
+	protected readonly _harnessNotices: HarnessNoticeController;
 	private readonly _humanInput: HumanInputController;
 	/** Memory subsystem (memory-controller.ts): OKF retrieval, recall tracking, and extension providers. */
-	private readonly _memory: MemoryController;
+	protected readonly _memory: MemoryController;
 	/** The foreground prefix ICM compactions repeat: the last accepted request's system prompt and tools. */
 	private readonly _continuousChatPrefix = new ContinuousChatPrefixSource();
 	private readonly _compactionSupport: CompactionSupport;
 	private readonly _compaction: CompactionController;
-	private readonly _selfCompaction: SelfCompactionController;
+	protected readonly _selfCompaction: SelfCompactionController;
 	/** Provider request hook generation, replay-safe planning, admission, and lifecycle commit. */
 	private readonly _providerRequestRuntime: ProviderRequestRuntimeController;
 	/** Per-turn context pipeline (context-pipeline.ts): audit/policy/gc reports, brain curation, and artifacts. */
-	private readonly _pipeline: ContextPipeline;
+	protected readonly _pipeline: ContextPipeline;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
 	private _initialActiveToolNames?: string[];
 	private _allowedToolNames?: Set<string>;
@@ -492,25 +393,25 @@ export class AgentSession {
 	private readonly _isExplicitModel: boolean;
 	private readonly _isExplicitThinking: boolean;
 	/** Cost/stats accounting, /context estimate, and export (session-analytics.ts). */
-	private readonly _analytics: SessionAnalytics;
+	protected readonly _analytics: SessionAnalytics;
 	readonly spawnedUsageReceipts: ReturnType<SessionAnalytics["createSpawnedUsageReceiptPort"]>;
 	/** The session manager's usage owner: pending paid usage, admission confirmations, and the reviewer's sink. */
-	private readonly _semanticUsage: SessionSemanticUsageDelivery;
+	protected readonly _semanticUsage: SessionSemanticUsageDelivery;
 	private readonly _treeNavigator: SessionTreeNavigator;
-	private readonly _costGuard: CostGuardController;
+	protected readonly _costGuard: CostGuardController;
 	/** Host-turn reasoning policy (host-turn-reasoning.ts): the latest decision and this session's lowered count. */
 	readonly hostTurnReasoning: HostTurnReasoningController;
 	/** Per-turn model-router subsystem (model-router-controller.ts); routed turns delegate back to runAgentPrompt. */
-	private readonly _modelRouter: ModelRouterController;
+	protected readonly _modelRouter: ModelRouterController;
 	private readonly _proactiveAngleWakePolicy = createProactiveAngleExecutionPolicyState();
-	private readonly _foregroundLifecycle: ForegroundLifecycleAdapter;
-	private readonly _foregroundRecovery: ForegroundRecoveryController;
+	protected readonly _foregroundLifecycle: ForegroundLifecycleAdapter;
+	protected readonly _foregroundRecovery: ForegroundRecoveryController;
 	private readonly _failureCorpus: FailureCorpusRecorder;
-	private readonly _toolRecoveryLogger: ToolRecoveryLogger;
-	private readonly _skillVault: SkillVaultController;
-	private _skillCuratorInstance?: SkillCurator;
+	protected readonly _toolRecoveryLogger: ToolRecoveryLogger;
+	protected readonly _skillVault: SkillVaultController;
+	protected _skillCuratorInstance?: SkillCurator;
 	private _disposed = false;
-	private readonly _runtimeAdmission: SessionRuntimeAdmissionController;
+	protected readonly _runtimeAdmission: SessionRuntimeAdmissionController;
 	private readonly _timers: TimerSource;
 	private _closingRuntimeWaitOnly = false;
 	/** Set when the closing sequence released the internal agent consumer; a handler that was already running must not continue past it. */
@@ -522,9 +423,9 @@ export class AgentSession {
 	/** Owns the lifetime of the one detached end-of-work reflection turn; see reflection-turn-lifecycle.ts. */
 	private readonly _reflectionTurnLifecycle: ReflectionTurnLifecycle;
 	/** Root current-turn reflection cue + explicit learning-apply/rollback compatibility path. */
-	private readonly _reflection: ReflectionController;
+	protected readonly _reflection: ReflectionController;
 	/** Durable goal lifecycle, accounting, and raw continuation loop. */
-	private readonly _goals: GoalSessionController;
+	protected readonly _goals: GoalSessionController;
 	/** The proof this session records on its goal from its workers: accepted claim evidence and the host's own checks. */
 	private readonly goalProof = createGoalProofWrites({
 		requirementCheckSession: () => this._runtimeBuilder,
@@ -574,7 +475,7 @@ export class AgentSession {
 		recordCacheObservation: (message) => this._cache.recordObservation(message),
 		autoWatches: () => this._backgroundLanes.ownWatches().auto(),
 	});
-	private readonly _modelAccess = new AgentSessionModelAccess({
+	protected readonly _modelAccess = new AgentSessionModelAccess({
 		foregroundRecovery: () => this._foregroundRecovery,
 		accountModels: () => this._accountModels,
 		modelRegistry: () => this._modelRegistry,
@@ -639,7 +540,7 @@ export class AgentSession {
 		goals: () => this._goals,
 		isDisposed: () => this._disposed,
 	});
-	private readonly _caps: SessionCapabilities;
+	protected readonly _caps: SessionCapabilities;
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private readonly _shellOperations?: BashOperations;
 	private _sessionStartEvent: SessionStartEvent;
@@ -649,7 +550,7 @@ export class AgentSession {
 	private _extensionShutdownHandler?: ShutdownHandler;
 	private _extensionErrorListener?: ExtensionErrorListener;
 
-	private _modelRegistry: ModelRegistry;
+	protected _modelRegistry: ModelRegistry;
 
 	/** Tool-registry assembly + the self-modification-safe extension reload (see runtime-builder.ts);
 	 * owns the base/wrapped tool definitions, the live tool registry, and the per-tool prompt
@@ -673,20 +574,20 @@ export class AgentSession {
 	}
 	/** A run its subscription's used-up usage stopped continues on its own at the usage reset. */
 	private readonly _usageReset: UsageResetResume;
-	private _executionLoopMode?: ExecutionLoopMode;
-	private _objectiveExecutionController?: ObjectiveExecutionController;
-	private _adaptiveReadiness?: AdaptiveRuntimeReadiness;
+	protected _executionLoopMode?: ExecutionLoopMode;
+	protected _objectiveExecutionController?: ObjectiveExecutionController;
+	protected _adaptiveReadiness?: AdaptiveRuntimeReadiness;
 	/** Durable owner development rules, restored from disk so they outlive compaction and restart. */
-	private readonly _ownerRules: DurableOwnerRuleStore;
+	protected readonly _ownerRules: DurableOwnerRuleStore;
 	/** Root semantic project rules, consulted at mutation acceptance, postflight and completion. */
-	private readonly _projectRules: SessionProjectRules;
+	protected readonly _projectRules: SessionProjectRules;
 	/** Live worker supervision, bound to the real worker lifecycle and root worker control. */
-	private readonly _workerSupervision: WorkerSupervisionCoordinator;
+	protected readonly _workerSupervision: WorkerSupervisionCoordinator;
 	/** The one live operator projection this session owns; the TUI reads it, never a literal. */
-	private readonly _operatorProjection: SessionOperatorProjection;
+	protected readonly _operatorProjection: SessionOperatorProjection;
 	/** External-acquisition gate; its authority is the session's own ExecutionCharter. */
-	private _acquisitionGate?: ExternalCapabilityAcquisitionGate;
-	private _executionCharter?: ExecutionCharter;
+	protected _acquisitionGate?: ExternalCapabilityAcquisitionGate;
+	protected _executionCharter?: ExecutionCharter;
 	private _adaptationProjection?: AdaptationProjection;
 	private _deliveryState: DeliveryState = "none";
 	private _workerControl?: SystemOneWorkerControl;
@@ -698,6 +599,7 @@ export class AgentSession {
 	private _unsubscribeIdleOccupancy?: () => void;
 
 	constructor(config: AgentSessionConfig) {
+		super();
 		this._caps = sessionCapabilities(config.standing);
 		// One source for the session's directories: its manager's storage roots.
 		const { agentDir, orchestrationHome } = config.sessionManager.getStorageRoots();
@@ -716,6 +618,17 @@ export class AgentSession {
 			onOwnerSteer: (t) => void this.steer(t),
 			onOwnerFollowUp: (t) => void this.followUp(t),
 		});
+		const cowork = this.cowork;
+		this._completionPolicyGate = new DeterministicPolicyGate(
+			cowork
+				? {
+						coworkGate: {
+							coworkState: { isCompletionBlocked: (repoRoot) => [...cowork.activeBlocks(repoRoot)] },
+							getCurrentDiffHash: () => undefined,
+						},
+					}
+				: undefined,
+		);
 		this.capabilityEnvelope = config.capabilityEnvelope;
 		this._modelAccess.pinned = config.pinnedModel === true;
 		this._onClosingWarnings = config.onClosingWarnings ?? writeTerminalWarnings;
@@ -737,12 +650,14 @@ export class AgentSession {
 		const sessionManagers = { getSessionManager, getSettingsManager };
 		const getModelRegistry = () => this._modelRegistry;
 		const getAgentDir = () => this._agentDir;
-		const getSystemOneController = () => this._semanticPlane.controller;
 		const getGoalStateSnapshot = () => this.getGoalStateSnapshot();
 		const isStreaming = () => this.isStreaming;
 		const getActiveToolNames = () => this.getActiveToolNames();
 		const getExtensionRunner = () => this._extensionRunner;
 		const getAgent = () => this.agent;
+		this._adaptiveReadiness = config.adaptiveReadiness;
+		const recordOwnerFollowUp = sessionOwnerFollowUpWriter(agentDir, () => this.sessionId);
+		const getSystemOneController = () => this._semanticPlane.controller;
 		this._semanticPlane = new SessionSemanticPlaneController({
 			agentDirForLedger: agentDir,
 			isDisposed,
@@ -800,7 +715,10 @@ export class AgentSession {
 			getContextUsage,
 			getDecisionLedger: () => this.getDecisionLedger(),
 			advancePromptDate: () => this._systemPromptBuilder.advancePromptDate(),
-			drainDeferredSkills: (reason) => this._skillVault.drainDeferredAtColdMoment(reason),
+			drainDeferredSkills: (reason) => {
+				this._contextEngine.drainColdMoment(reason);
+				this._skillVault.drainDeferredAtColdMoment(reason);
+			},
 			isLiveReloadBusy: () => this._disposed || this._foregroundRecovery.isForegroundOccupied,
 			isLiveReloadCompacting: () => this.isCompacting,
 			getLiveReloadGeneration: () => this._branchGeneration,
@@ -1014,11 +932,13 @@ export class AgentSession {
 				? { model: this.agent.state.model, thinkingLevel: this.agent.state.thinkingLevel }
 				: undefined,
 		);
+		this._contextEngine = new ContextEngine({
+			laneFingerprint: laneFingerprintForModel(this.agent.state.model),
+		});
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
 		this._cwd = config.cwd;
 		this._agentDir = agentDir;
-		const recordOwnerFollowUp = sessionOwnerFollowUpWriter(this._agentDir, () => this.sessionId);
 		this._runtimeAdmission = new SessionRuntimeAdmissionController(
 			runtimeGenerationAdmission(agentDir),
 			(event) => this._emit(event),
@@ -1026,6 +946,9 @@ export class AgentSession {
 			config.timers.port("session-release"),
 		);
 		this._timers = config.timers;
+		this._modelRegistry = config.modelRegistry;
+		this._subscriptionAllowance = openSubscriptionAllowance(config, () => this.model);
+		this._collectWorkspaceSources = config.collectWorkspaceSources ?? collectWorkspaceSources;
 		const pinHost = { isDisposed, warn: (message: string) => this.emitHostWarning(message) };
 		if (this._caps.answersForCheckout) void reportGithubOriginPinForSession(this._cwd, this.sessionManager, pinHost);
 		this._skillVault = new SkillVaultController({
@@ -1647,6 +1570,7 @@ export class AgentSession {
 			getLastSentRequest: () => this._cache.lastSentRequest,
 			getCacheEconomics: (model, now) => this._cache.compactionEconomics(model, now),
 			recordCacheDecision: (decision) => this._cache.recordDecision(decision),
+			getPrefixEpoch: () => this._contextEngine.epoch,
 			recordCompactionOutcome: (outcome) => this._cache.recordCompactionOutcome(outcome),
 		});
 		this._selfCompaction = new SelfCompactionController({
@@ -1778,6 +1702,23 @@ export class AgentSession {
 				(this._semanticPlane.controller?.isEvaluating ?? false) ||
 				this._semanticPlane.health.hasForegroundEvaluations(),
 			hasPendingIdleContinuation: () => this._hasPendingIdleContinuation(isOwnIdleContinuationAdmission()),
+			checkCompletionPolicy: () => {
+				const decision = this._completionPolicyGate.check({
+					action: "completion",
+					subject: this.sessionId,
+					cwd: this._cwd,
+					repoRoot: this._cwd,
+				});
+				return decision.allowed
+					? { allowed: true }
+					: {
+							allowed: false,
+							summary:
+								decision.deterministic.decision === "deny"
+									? decision.deterministic.reason
+									: "Completion blocked by policy",
+						};
+			},
 			prepareRun: async () => {
 				config.admitRun?.();
 				this.agent.state.systemPrompt = this._systemPromptBuilder.enforceSystemPromptBudget(this.systemPrompt);
@@ -2568,96 +2509,6 @@ export class AgentSession {
 		await this._accountModels.refreshAfterAuthChange(provider);
 	}
 
-	/** System One semantic control plane controller, if active for this session. */
-	get systemOneEnabled(): boolean {
-		return this._semanticPlane.enabled;
-	}
-
-	get systemOneController(): SystemOneController | undefined {
-		return this._semanticPlane.controller;
-	}
-
-	/** Execution loop mode for this session. */
-	get executionLoopMode(): ExecutionLoopMode | undefined {
-		return this._executionLoopMode;
-	}
-
-	/** Objective execution controller, if active for this session. */
-	get objectiveExecutionController(): ObjectiveExecutionController | undefined {
-		return this._objectiveExecutionController;
-	}
-
-	/** Operator or trusted plugin registration. Repository scripts are not adapters. */
-	registerTrustedDeployAdapter(adapter: TrustedDeployAdapter): void {
-		this._deployAdapters.register(adapter);
-	}
-
-	private objectiveMutationId(): string {
-		return this._executionCharter?.objective_id ?? this.sessionId;
-	}
-
-	/** System One steering plane driving semantic validation and certification. */
-	get steeringPlane(): SystemOneSteeringPlane | undefined {
-		return this._semanticPlane.steeringPlane;
-	}
-
-	/** Diagnostic readiness gate for adaptive runtime components. */
-	get adaptiveReadiness(): AdaptiveRuntimeReadiness | undefined {
-		return this._adaptiveReadiness;
-	}
-
-	private _semanticDecisionEngine(): ReturnType<typeof createRetentionDecisionEngine> | undefined {
-		return this._semanticPlane.semanticDecisionEngine();
-	}
-
-	/** Lazy ledger access and unavailable fallback are owned by the semantic plane. */
-	getDecisionLedger(): DecisionLedgerStore | undefined {
-		return this._semanticPlane.getDecisionLedger();
-	}
-
-	getDecisionLedgerFailure(): string | undefined {
-		return this._semanticPlane.getDecisionLedgerFailure();
-	}
-
-	private _stageSinkForSession(): { readonly key: string; readonly sink: DecisionStageSink } | undefined {
-		return this._semanticPlane.stageSinkForSession();
-	}
-
-	/** Recent Jev evaluations: what was judged, when, and what it decided. */
-	getSemanticEvaluations(): readonly SemanticEvaluationRecord[] {
-		return this._semanticPlane.getSemanticEvaluations();
-	}
-
-	/** Subscribes to settled Jev evaluations (the Execution pane's Jev previews). */
-	onSemanticEvaluation(listener: (record: SemanticEvaluationRecord) => void): () => void {
-		return this._semanticPlane.onSemanticEvaluation(listener);
-	}
-
-	/** Observed health of this session's semantic plane. */
-	getSemanticPlaneHealth(): SemanticPlaneHealth {
-		return this._semanticPlane.getSemanticPlaneHealth();
-	}
-
-	/** Live semantic uncertainty decisions, scoped to this root session by the health recorder. */
-	getSemanticUncertainties(): SemanticUncertaintyPort {
-		return this._semanticPlane.getSemanticUncertainties();
-	}
-
-	/** Live foreground routing truth (root vs active model, route source) for the operator POV. */
-	getForegroundRouteSnapshot(): ForegroundRouteSnapshot {
-		return this._modelRouter.getForegroundRouteSnapshot();
-	}
-
-	/** The configured scope intersected with live router eligibility. */
-	getRouterCandidatePool(selectedAdvisorRef?: string, options?: AdvisorPoolOptions): RouterCandidatePool {
-		return resolveRouterCandidatePool(this._modelScope.router, this._modelRegistry, {
-			favorites: this.settingsManager.getModelFavorites(),
-			...options,
-			selectedAdvisorRef,
-			isRuntimeDisabled: (r) => !this.settingsManager.isLocalRuntimeEnabled(r),
-		});
-	}
-
 	/** Account-advertised speed tiers and the tier the catalog applies when none is saved, with bundled capabilities before discovery. */
 	getFastModeCatalog(model: Model<Api>) {
 		return this._accountModels.speedCatalog(model);
@@ -2671,26 +2522,6 @@ export class AgentSession {
 			() => (this._disposed ? undefined : this.model),
 			action,
 		);
-	}
-
-	/** The persisted `/toolprobe` record for a model, or undefined when never probed. */
-	getToolProbeRecord(model: Model<Api>): ModelToolProbe | undefined {
-		return this._toolProtocol.getToolProbe(model);
-	}
-
-	/** Deterministic route preview for an example task: no provider call, no session mutation. */
-	previewRoute(prompt: string): RoutePreview {
-		return this._modelRouter.previewRoute(prompt);
-	}
-
-	/** Live route preview (judge/H-MoE may run) on explicit operator request; no session mutation. */
-	previewRouteLive(prompt: string): Promise<LiveRoutePreview> {
-		return this._modelRouter.previewRouteLive(prompt);
-	}
-
-	/** The live operator projection owned by this session. */
-	get operatorProjection(): SessionOperatorProjection {
-		return this._operatorProjection;
 	}
 
 	/** Records adaptive work in flight so the projection can report the ADAPT phase truthfully. */
@@ -2745,16 +2576,6 @@ export class AgentSession {
 		return this._workerControl;
 	}
 
-	/** The session's compiled ExecutionCharter, once the adaptive runtime bound one. */
-	get executionCharter(): ExecutionCharter | undefined {
-		return this._executionCharter;
-	}
-
-	/** External-acquisition gate bound to the real execution boundary. */
-	get acquisitionGate(): ExternalCapabilityAcquisitionGate | undefined {
-		return this._acquisitionGate;
-	}
-
 	/**
 	 * Loads or reloads a single extension by path through the live extension runtime.
 	 * This is the owner that makes `extension` an activatable capability kind (ACT-009).
@@ -2764,46 +2585,6 @@ export class AgentSession {
 			this._runtimeBuilder.reloadExtension(extensionPath),
 		);
 		this._notifyExtensionsChanged();
-	}
-
-	/** Live worker supervision bound to the real worker lifecycle. */
-	get workerSupervision(): WorkerSupervisionCoordinator {
-		return this._workerSupervision;
-	}
-
-	/** Root semantic project rules: mutation acceptance, task postflight and completion. */
-	get projectRules(): SessionProjectRules {
-		return this._projectRules;
-	}
-
-	/** Durable RepairWork queued by a blocking project-rule violation. */
-	getQueuedRuleRepairWork(): readonly RuleRepairWork[] {
-		return this._projectRules.getQueuedRepairWork();
-	}
-
-	/** Durable owner development rules in force for this project. */
-	getOwnerRulePolicies(): readonly OwnerRulePolicy[] {
-		return this._ownerRules.list();
-	}
-
-	/** The owner rules block every worker, specialist and capability-builder mission carries. */
-	renderOwnerRulesForMission(): string {
-		return this._edgeIntent.renderOwnerRulesForMission();
-	}
-
-	/** Branch bound by a local-commit classification, or undefined when that rule is off. */
-	localCommitBranch(): string | undefined {
-		return this._edgeIntent.localCommitBranch();
-	}
-
-	/** Skill vault controller managing active and cached skills. */
-	get skillVault(): SkillVaultController {
-		return this._skillVault;
-	}
-
-	/** Background lane controller managing worker and research lanes. */
-	get backgroundLanes(): BackgroundLaneController {
-		return this._backgroundLanes;
 	}
 
 	/** Attach assembled adaptive runtime stack components to this live session. */
@@ -2911,190 +2692,12 @@ export class AgentSession {
 		return `summarizer: ${reason}, ~${Math.ceil(estimate / 1000)}k est input`;
 	}
 
-	/** Latest cost-guard decision (for the host footer/UI to surface a warning). Undefined if disabled. */
-	getLastCostGuardDecision(): CostGuardDecision | undefined {
-		return this._costGuard.getLastDecision();
-	}
-
-	/** Apply an explicit guard choice and invalidate all prior decision/envelope projections immediately. */
-	setCostGuardSettings(settings: CostGuardSettings, scope: SettingsScope = "global"): void {
-		this._runtimeAdmission.mutateResources("cost guard settings", () => {
-			this.settingsManager.setCostGuardSettings(settings, scope);
-			this._costGuard.invalidateDecision();
-			if (this._currentForegroundEnvelope) this._refreshForegroundEnvelope();
-		});
-	}
-
-	private get _skillCurator(): SkillCurator {
-		if (!this._skillCuratorInstance) {
-			this._skillCuratorInstance = new SkillCurator(resourceDir("skills", this._agentDir));
-		}
-		return this._skillCuratorInstance;
-	}
-
-	/**
-	 * Skill curator (#32): PROPOSE (never auto-apply) archival of stale reflection-promoted skills and
-	 * consolidation of overlapping ones. The host surfaces these (e.g. a `/curate` command) for approval.
-	 */
-	proposeSkillCuration(options?: { staleDays?: number; overlapThreshold?: number }): CurationProposals {
-		return this._skillCurator.proposeCuration(Date.now(), options);
-	}
-
-	/**
-	 * Session-start auto-curation (#32, default ON): archive stale reflection-promoted skills in one locked batch and
-	 * return the names archived so the host can ANNOUNCE it (never silent). Only where the session curates the owner's
-	 * skills and `curator.autoArchive` is on; restorable via `/curate restore`.
-	 */
-	async runStartupSkillCuration(): Promise<string[]> {
-		if (!this._caps.curatesOwnerSkills) return [];
-		const settings = this.settingsManager.getCuratorSettings();
-		if (!settings.autoArchive) return [];
-		return this._skillCurator.autoArchiveStale(Date.now(), { staleDays: settings.staleDays });
-	}
-
-	/** Archive a promoted skill into `skills/.archive/` (restorable, non-destructive). Returns true if moved. */
-	archivePromotedSkill(name: string, expectedDigest?: string): boolean {
-		const archived = this._skillCurator.archiveSkill(name, expectedDigest);
-		if (archived) this._resourceLoader.refreshSkills?.();
-		return archived;
-	}
-
-	/** Restore a previously-archived promoted skill. Returns true if moved back. */
-	restorePromotedSkill(name: string): boolean {
-		const restored = this._skillCurator.restoreSkill(name);
-		if (restored) this._resourceLoader.refreshSkills?.();
-		return restored;
-	}
-
-	private _verificationTracker(): VerificationObligationTracker {
-		return new VerificationObligationTracker(this.agent.state.messages);
-	}
-
-	getTranscriptHistoryStatus(): TranscriptHistoryStatus {
-		return this._memory.getTranscriptHistoryStatus();
-	}
-
-	/** The operator's `/memory` authority: managed-file drift, history forgetting and knowledge-collection status. */
-	get memoryOperator(): MemoryOperatorPort {
-		return this._memory;
-	}
-
 	/** Owner-screen confirmation; absent when no host UI is bound. */
 	get ownerConfirm(): ExtensionUIContext["confirm"] | undefined {
 		const runner = this._extensionRunner;
 		if (!runner.hasUI()) return undefined;
 		const ui = runner.getUIContext();
 		return (title, message, options) => ui.confirm(title, message, options);
-	}
-	private obligationProjection?: {
-		messages: readonly AgentMessage[];
-		revision: number;
-		values: VerificationObligationView[];
-	};
-	getVerificationObligations(): VerificationObligationView[] {
-		const messages = this.agent.state.messages;
-		const revision = messageRevision(messages);
-		const cached = this.obligationProjection;
-		if (revision !== undefined && cached?.messages === messages && cached.revision === revision)
-			return cached.values.map((value) => ({ ...value }));
-		const values = this._verificationTracker().getActiveObligations();
-		this.obligationProjection = revision === undefined ? undefined : { messages, revision, values };
-		return values.map((value) => ({ ...value }));
-	}
-
-	/** Bind the branch-scoped durable repository outcome journal after session construction. */
-	setWorkEvidenceJournal(journal: RepositoryWorkEvidenceJournal): void {
-		this._repositoryObserver.setWorkEvidenceJournal(journal);
-	}
-
-	/** Replay this objective's pending host journal handoffs before new repository work is admitted. */
-	recoverGoalWorkEvidence(): Promise<void> {
-		return this._repositoryObserver.recoverWorkEvidence(this.objectiveMutationId());
-	}
-
-	/** Repository scope and mutations for the current objective, resolved through its authoritative id. */
-	getGoalWorkEvidence(): readonly RepositoryWorkEvidenceScope[] {
-		return this._repositoryObserver.getWorkEvidence(this.objectiveMutationId());
-	}
-
-	/** Mandatory System One findings for projections that display them separately from advisory doubts. */
-	getSemanticVerificationObligations(): readonly SemanticVerificationObligationView[] {
-		return this._semanticPlane.controller?.verification.status().obligations ?? [];
-	}
-
-	/**
-	 * The operator resolves obligations by their own authority (`/verify dismiss`). The record is a
-	 * user-plane custom message the tracker honours; it is never a passing test, so goal evidence
-	 * that needs a real receipt still needs one. Returns the ids submitted for dismissal.
-	 */
-	async dismissVerificationObligations(ids: readonly string[], note?: string): Promise<string[]> {
-		const details = this._verificationTracker().createDismissalDetails(ids, note);
-		if (!details) return [];
-		const { ids: dismissed, note: reason, overflowGeneration } = details.piVerificationDismissal;
-		const label =
-			overflowGeneration === undefined
-				? dismissed.join(", ")
-				: "overflow (lost check identities, no passing evidence)";
-		await this.sendCustomMessage(
-			{
-				customType: VERIFICATION_DISMISSAL_CUSTOM_TYPE,
-				content: `Operator requested dismissal of verification obligation${dismissed.length > 1 ? "s" : ""}: ${label}${reason ? ` — ${reason}` : ""}`,
-				display: true,
-				details,
-			},
-			{},
-		);
-		return [...dismissed];
-	}
-
-	// ---- The edge (agent-session-edge.ts owns the logic; this coordinator supplies the session) ----
-
-	private _edgeDeps(): SessionEdgeDeps {
-		return this._edgeIntent.edgeDeps();
-	}
-
-	getEdgeGrants(): EdgeGrantView[] {
-		return this._edgeIntent.getEdgeGrants();
-	}
-
-	/** The open semantic verification findings, for the owner's `/verification` command. */
-	listVerificationFindings(): readonly SemanticVerificationObligationView[] {
-		return this._semanticPlane.listVerificationFindings();
-	}
-
-	/** The owner's decision to close findings (ids, or every one) without proof; no tool reaches it. */
-	waiveVerificationFindings(
-		ids: readonly string[] | "all",
-		note: string,
-	): readonly SemanticVerificationObligationView[] {
-		return this._semanticPlane.waiveVerificationFindings(ids, note);
-	}
-
-	/** The owner's current model pool policy. */
-	getModelPolicy(): ModelPoolPolicy {
-		return this._edgeIntent.getModelPolicy();
-	}
-
-	/** Whether the owner's model policy allows allocating this model. */
-	isModelAllowed(model: Model<Api>): boolean {
-		return this._edgeIntent.isModelAllowed(model);
-	}
-
-	/** Holds this session's moves to metered models to a host's gate (`MeteredMoveGate`) until the returned release. */
-	holdMeteredMoves(gate: MeteredMoveGate): () => void {
-		return this._modelAccess.holdMeteredMoves(gate);
-	}
-
-	grantEdge(edgeClass: EdgeClass, source: "operator" | "instructions", details: EdgeGrantDetails = {}): void {
-		this._edgeIntent.grantEdge(edgeClass, source, details);
-	}
-
-	revokeEdge(edgeClass: EdgeClass): boolean {
-		return this._edgeIntent.revokeEdge(edgeClass);
-	}
-
-	get automaticReflectionEnabled(): boolean {
-		return this._reflection.isAutomaticReflectionEnabled();
 	}
 
 	private _scheduleIdleWork(options: PromptOptions | undefined, allowHandoff: boolean): void {
@@ -3131,84 +2734,12 @@ export class AgentSession {
 		);
 	}
 
-	async probeToolCalling(target?: string): Promise<ToolProbeReport> {
-		return this._toolProtocol.probeToolCalling(target);
-	}
-
-	/** Tool-build call-site delegation to {@link ContextPipeline.getToolArtifactStore}. */
-	private _getToolArtifactStore(): ArtifactStore {
-		return this._pipeline.getToolArtifactStore();
-	}
-
-	private _imageStoreCache: { key: string; store: SessionImageStore } | undefined;
-
-	/** The session's image store, built once per (session, cwd, directory) so queue changes do not rebuild it. */
-	private _getSessionImageStore(): SessionImageStore | undefined {
-		const directory = this.settingsManager.getClipboardImageDirectory();
-		if (!this.sessionManager.isPersisted() && !directory) return undefined;
-		const key = JSON.stringify([this.sessionId, this._cwd, this._agentDir, directory ?? null]);
-		if (this._imageStoreCache?.key === key) return this._imageStoreCache.store;
-		const store = new SessionImageStore({
-			agentDir: this._agentDir,
-			cwd: this._cwd,
-			sessionId: this.sessionId,
-			directory,
-		});
-		this._imageStoreCache = { key, store };
-		return store;
-	}
-
-	/** Read-only inspection of the context audit (delegates to {@link ContextPipeline.getContextAuditReport}). */
-	getContextAuditReport(messages?: AgentMessage[]): ContextAuditReport {
-		return this._pipeline.getContextAuditReport(messages);
-	}
-
-	/** Read-only latest accepted provider-context projection, or a pure preview for explicit messages. */
-	getContextProjection(messages?: readonly AgentMessage[]): ContextProjection {
-		return this._pipeline.getContextProjection(messages);
-	}
-
-	/** Read-only inspection of the shadow policy plan (delegates to {@link ContextPipeline.getPromptPolicyReport}). */
-	getPromptPolicyReport(messages?: AgentMessage[]): PromptPolicyShadowReport {
-		return this._pipeline.getPromptPolicyReport(messages);
-	}
-
-	/** Read-only inspection of the latest shadow-plan/legacy-gc correlation, for tests/debugging. */
-	getPromptPolicyGcCorrelation(): PromptPolicyGcCorrelationReport {
-		return this._pipeline.getPromptPolicyGcCorrelation();
-	}
-
 	private _refreshAfterCompaction(): void {
 		// A cheap routed turn's buffered messages are live but not in the session yet: the rebuild cannot see them, and
 		// the compaction did not summarize them, so they follow the rebuilt history as the newest messages.
 		const pending = this._modelRouter.pendingSessionMessages(this.agent.state.messages);
 		this._cache.refreshAfterCompaction();
 		if (pending.length > 0) this.agent.state.messages = [...this.agent.state.messages, ...pending];
-	}
-
-	/**
-	 * Takes the warnings this session raised while no subscriber was attached, once. A discarded candidate has no subscriber,
-	 * so its host takes them to deliver on the session that survives.
-	 */
-	takeUndeliveredWarnings(): string[] {
-		return this._foregroundLifecycle.drainWarnings();
-	}
-
-	/**
-	 * Surface one bounded host warning to the session's subscribers (a UI shows it; it never changes the run).
-	 * One raised before anyone subscribes is kept for the first subscriber.
-	 */
-	emitHostWarning(message: string): void {
-		this._foregroundLifecycle.warn(message);
-	}
-
-	/**
-	 * The live path-alias table, for expanding aliases back to real paths on any surface a person
-	 * reads (see context/path-alias-display.ts). Aliases are a wire-format token optimization; the
-	 * operator always sees their own paths.
-	 */
-	peekPathAliasTable(): PathAliasTable {
-		return this._pipeline.peekDisplayPathAliasTable();
 	}
 
 	/**
@@ -3242,57 +2773,6 @@ export class AgentSession {
 	/** Bounded plain-text rendering of {@link getContextCompositionReport} for the /context command. */
 	formatContextCompositionDashboard(): string {
 		return formatContextCompositionDashboard(this.getContextCompositionReport());
-	}
-
-	formatToolRepairHealthReport(): string {
-		return [
-			this._toolProtocol.formatRepairHealth(this._toolRecoveryLogger.getStats()),
-			formatToolSelectionReport(this._toolSelection.getReport()),
-			this._toolSelection.formatTimingReport(),
-		].join("\n\n");
-	}
-
-	async flushToolRecoveryLogsForTests(): Promise<void> {
-		await this._toolRecoveryLogger.drain();
-	}
-
-	removeToolRepairRule(model: string, mode: string): boolean {
-		return this._toolProtocol.removeRepairRule(model, mode);
-	}
-
-	resetToolProtocolCalibration(model: string): boolean {
-		return this._toolProtocol.resetProtocolCalibration(model);
-	}
-
-	/** Curation status for diagnostics/dashboard (delegates to {@link ContextPipeline.getContextCurationStatus}). */
-	getContextCurationStatus(): {
-		enabled: boolean;
-		model?: string;
-		telemetry: CurationTelemetrySnapshot;
-		lastSkipReason?: string;
-		lastPreDigestSkipReason?: string;
-	} {
-		return this._pipeline.getContextCurationStatus();
-	}
-
-	/** Read-only inspection of the latest prompt-enforcement report, for tests/debugging. */
-	getPromptEnforcementReport(): PromptEnforcementReport {
-		return this._pipeline.getPromptEnforcementReport();
-	}
-
-	/** Read-only inspection of the latest memory-retrieval report, for tests/debugging. */
-	getMemoryRetrievalReport(): MemoryRetrievalReport {
-		return this._memory.getMemoryRetrievalReport();
-	}
-
-	/** Read-only inspection of the latest memory-prompt-inclusion decision, for tests/debugging and context_audit. */
-	getMemoryPromptInclusionReport(): MemoryPromptInclusionReport {
-		return this._memory.getMemoryPromptInclusionReport();
-	}
-
-	/** Read-only inspection of the latest context-gc report (delegates to {@link ContextPipeline.getContextGcReport}). */
-	getContextGcReport(messages?: AgentMessage[]): ContextGcReport {
-		return this._pipeline.getContextGcReport(messages);
 	}
 
 	private _installAgentToolHooks(): void {
@@ -3335,7 +2815,7 @@ export class AgentSession {
 
 	// ---- Event Subscription ----
 
-	private _emit(event: AgentSessionEvent): void {
+	protected _emit(event: AgentSessionEvent): void {
 		this._agentEvents.emit(event);
 	}
 
@@ -3639,7 +3119,7 @@ export class AgentSession {
 	}
 
 	/** Build a foreground {@link CapabilityEnvelope} from the live session state (active tools, cwd, cost ceiling). */
-	private _buildForegroundEnvelopeFromState(): CapabilityEnvelope {
+	protected _buildForegroundEnvelopeFromState(): CapabilityEnvelope {
 		return buildForegroundEnvelope({
 			turnIndex: this._agentEvents.turnIndex,
 			activeToolNames: this.getActiveToolNames(),
@@ -3652,7 +3132,7 @@ export class AgentSession {
 	 * (Re)build the foreground envelope for the current turn. Visibility only -- the foreground
 	 * envelope is NOT enforced this round. Best-effort: never throws into the turn.
 	 */
-	private _refreshForegroundEnvelope(): void {
+	protected _refreshForegroundEnvelope(): void {
 		try {
 			this._currentForegroundEnvelope = this._buildForegroundEnvelopeFromState();
 		} catch {
@@ -4078,6 +3558,17 @@ export class AgentSession {
 		}
 	}
 
+	private _syncContextEngineLane(model: Model<Api> | undefined, reason: string): void {
+		const nextLaneFingerprint = laneFingerprintForModel(model);
+		if (this._contextEngine.epoch.laneFingerprint === nextLaneFingerprint) return;
+		this._contextEngine.applyMutation({
+			kind: "lane_reset",
+			expectedEpoch: this._contextEngine.epoch,
+			nextLaneFingerprint,
+			reason,
+		});
+	}
+
 	private async _switchSessionModel(
 		model: Model<Api>,
 		options: ModelSelectionOptions,
@@ -4085,6 +3576,7 @@ export class AgentSession {
 	): Promise<void> {
 		this._compaction.cancelIdlePreparation();
 		await this._modelSelection.setModel(model, options, assertCurrent);
+		this._syncContextEngineLane(this.agent.state.model, "model switch");
 		this._localPrefixWarm.schedule(this.agent.state.model);
 	}
 
@@ -4097,6 +3589,7 @@ export class AgentSession {
 			const activeToolNames = this._requestedActiveToolNames ?? this.getActiveToolNames();
 			this._runtimeBuilder.refreshToolRegistry({ activeToolNames, includeAllExtensionTools: true });
 			if (!modelsAreEqual(previousModel, this.model)) {
+				this._syncContextEngineLane(this.model, "profile model reload");
 				this._localPrefixWarm.schedule(this.model);
 			}
 		} finally {
@@ -4108,7 +3601,10 @@ export class AgentSession {
 		const reader = await this._runtimeAdmission.admit("model", "model cycle");
 		try {
 			const result = await this._modelSelection.cycleModel(direction, () => reader.assertCurrent());
-			if (result) await this._modelAccess.recordSelectedTalker(result.model, () => reader.assertCurrent());
+			if (result) {
+				await this._modelAccess.recordSelectedTalker(result.model, () => reader.assertCurrent());
+				this._syncContextEngineLane(result.model, "model cycle");
+			}
 			this._localPrefixWarm.schedule(result?.model);
 			return result;
 		} finally {
@@ -4240,7 +3736,7 @@ export class AgentSession {
 	 * memory-mode change applies. A session without the owner's history has no project chat (an activation failure
 	 * installs the block without checking), so its wire is its own history and its compaction stays session-wide.
 	 */
-	private _continuousChatWire(): ContinuousChatWire | undefined {
+	protected _continuousChatWire(): ContinuousChatWire | undefined {
 		return this._caps.ownsHistory ? this._memory.continuousChatWire() : undefined;
 	}
 
@@ -4332,21 +3828,6 @@ export class AgentSession {
 			() => this._memory.registerContextMemoryProvider(provider),
 			assertCurrent,
 		);
-	}
-
-	/** Registered channels: registration for a deployment wrapper and their read-only states; the session starts them. */
-	get channels(): SessionChannelsView {
-		return this._backgroundLanes.channels;
-	}
-
-	/** Register a deployment-supplied transport channel; it starts only under its `channels.<name>` policy. */
-	registerChannelProvider(provider: ChannelProvider): void {
-		this._backgroundLanes.channels.registerChannel(provider);
-	}
-
-	/** Register a deployment-supplied job scheduler (cron). */
-	registerJobScheduler(provider: JobSchedulerProvider): void {
-		this._backgroundLanes.channels.registerScheduler(provider);
 	}
 
 	async reload(): Promise<void> {
@@ -4468,63 +3949,10 @@ export class AgentSession {
 		return this._treeNavigator.getUserMessagesForForking();
 	}
 
-	getSessionStats(): SessionStats {
-		return this._analytics.getSessionStats();
-	}
-
-	getCumulativeUsage(): Usage {
-		return this._analytics.getCumulativeUsage();
-	}
-
-	getDurableCumulativeUsage(...read: Parameters<SessionAnalytics["getDurableCumulativeUsage"]>): DurableUsageReading {
-		return this._analytics.getDurableCumulativeUsage(...read);
-	}
-
-	addSpawnedUsage(usage: Usage, opts?: SpawnedUsageOptions): string | undefined {
-		return this._analytics.addSpawnedUsage(usage, opts);
-	}
-
-	getSpawnedUsage(): SpawnedUsageTotals {
-		return this._analytics.getSpawnedUsage();
-	}
-
-	getDailyUsageTotals(now = new Date()): DailyUsageTotals {
-		return this._analytics.getDailyUsageTotals(now);
-	}
-
-	getCostSummary(now = new Date()): SessionCostSummary {
-		return this._analytics.getCostSummary(now);
-	}
-
-	getTaskAndModelMetrics(nowMs = Date.now()): SessionTaskAndModelSummary {
-		return this._analytics.getTaskAndModelMetrics({ nowMs });
-	}
-
-	getDailyUsageBreakdown(formatLabel?: (label: string) => string, now = new Date()): string {
-		return this._analytics.getDailyUsageBreakdown(formatLabel, now);
-	}
-
 	readonly goalSourcePosition = (goal: GoalState) => goalSourcePosition(this.sessionManager, goal);
 	readonly recordGoalOwnerCorrection = (goal: GoalState, objective: string, now: string, entryId?: string) =>
 		recordGoalOwnerCorrection(this.sessionManager, goal, objective, now, entryId);
-	saveGoalStateSnapshot(state: GoalState, expected?: GoalStateRevision): string {
-		return this._goals.saveState(state, expected);
-	}
-	/** Persist a branch-scoped tombstone and stop goal-owned execution without resurrecting old state. */
-	clearGoalStateSnapshot(state: GoalState, now: string): string {
-		return this._goals.clearState(state, now);
-	}
-
-	getGoalStateSnapshot(): GoalState | undefined {
-		return this._goals.getState();
-	}
-
 	readonly observeGoalEvidence = (evidence: GoalEvidenceRef) => this._runtimeBuilder.observeGoalEvidence(evidence);
-
-	/** Persist one submitted continuation pass's turn and active-wall-clock telemetry. */
-	recordGoalContinuationPass(pass: { turns: number; wallClockMs: number }): void {
-		this._goals.recordContinuationTelemetry(pass);
-	}
 
 	/** Restored run modes call this after extensions, subscriptions and any runtime-update recovery are ready. */
 	restoreOrdinaryWorkAfterResume(): void {
@@ -4545,50 +3973,6 @@ export class AgentSession {
 		const prev = this.getTaskStepsStateSnapshot();
 		this._runtimeBuilder.assertTaskStepsTransition(prev?.steps, state.steps);
 		return appendTaskStepsStateSnapshot(this.sessionManager, state);
-	}
-
-	/** Retrieve the latest valid native task-step state from the active session log. */
-	getTaskStepsStateSnapshot(): TaskStepsState | undefined {
-		return getLatestTaskStepsStateSnapshot(this.sessionManager);
-	}
-
-	/** Save the active ICM pipeline run pointer to the session log. */
-	savePipelineRunSnapshot(run: PipelineRun): string {
-		return appendPipelineRunSnapshot(this.sessionManager, run);
-	}
-
-	/** Latest valid pipeline run snapshot on the active branch. */
-	getPipelineRunSnapshot(): PipelineRun | undefined {
-		return getLatestPipelineRunSnapshot(this.sessionManager);
-	}
-
-	/** Save a snapshot of the evidence bundle to the session log. */
-	saveEvidenceBundleSnapshot(bundle: EvidenceBundle): string {
-		return appendEvidenceBundleSnapshot(this.sessionManager, bundle);
-	}
-
-	/** Retrieve the latest valid evidence bundle snapshot from the active branch. */
-	getEvidenceBundleSnapshot(): EvidenceBundle | undefined {
-		return getLatestEvidenceBundleSnapshot(getActiveSessionBranchEntries(this.sessionManager));
-	}
-
-	/** Retrieve all valid evidence bundle snapshots from the active branch. */
-	getEvidenceBundleSnapshots(): EvidenceBundle[] {
-		return getEvidenceBundleSnapshots(getActiveSessionBranchEntries(this.sessionManager));
-	}
-
-	/** Live lane records tracked by this process (running and terminal). */
-	getLaneRecords(): LaneRecord[] {
-		return this._backgroundLanes.getLaneRecords();
-	}
-
-	onLaneRecordsChanged(listener: (records: readonly LaneRecord[]) => void): () => void {
-		return this._backgroundLanes.subscribeLaneRecords(listener);
-	}
-
-	/** Copies of the bounded gate-outcome history, oldest first, latest last. */
-	getGateOutcomeHistory(): GateOutcomeHistoryEntry[] {
-		return this._autonomyTelemetry.getGateOutcomeHistory();
 	}
 
 	/**
@@ -4616,124 +4000,13 @@ export class AgentSession {
 		return this._continuousChatPrefix.resolve(() => continuousChatPrefixOf(this.agent.state));
 	}
 
-	saveWorkerClaimSnapshot(
-		claim: WorkerClaim,
-		request?: WorkerRequest,
-		options?: { cwd?: string; parentWriteId?: string },
-	): string {
-		const entryId = appendWorkerClaimSnapshot(this.sessionManager, claim, request, options);
-		this.recordAcceptedWorkerEvidence();
-		return entryId;
-	}
-
 	/** Mirrors accepted worker receipts after a claim save or review acknowledgement. */
 	recordAcceptedWorkerEvidence(): void {
 		this.goalProof.recordAcceptedWorkerEvidence();
 	}
 
-	getWorkerClaimSnapshots(): WorkerClaim[] {
-		return getWorkerClaimSnapshots(getActiveSessionBranchEntries(this.sessionManager));
-	}
-
-	saveLearningDecisionSnapshot(decision: LearningDecision): string {
-		return appendLearningDecisionSnapshot(this.sessionManager, decision);
-	}
-
-	getLearningDecisionSnapshots(): LearningDecision[] {
-		return getLearningDecisionSnapshots(getActiveSessionBranchEntries(this.sessionManager));
-	}
-
-	/** The single lane-aware goal-continuation snapshot: the goal loop and the idle scheduler both read live lane state here. */
-	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot {
-		return this._goals.getRuntimeSnapshot(settings);
-	}
-
-	/**
-	 * Capability profile derived from the CURRENT session model's own metadata (context window),
-	 * honoring the modelCapability.mode setting ("off" disables, a class name forces).
-	 */
-	getModelCapabilityProfile(): ModelCapabilityProfile {
-		return configuredModelCapabilityProfile(this.model, this.settingsManager);
-	}
-
-	/**
-	 * The evidence-driven tier inside the capability class (see capability-tier.ts): the class says
-	 * what a model can carry, the tier says which defaults it has earned. Read from the adaptation
-	 * store so a demotion recorded by an earlier session still applies.
-	 */
-	getCapabilityTierPolicy(): CapabilityTierPolicy {
-		const demotion = this.model
-			? this._modelAdaptationStore.get(formatModelRef(this.model)).capabilityTier
-			: undefined;
-		return capabilityTierPolicy(
-			resolveCapabilityTier({ capabilityClass: this.getModelCapabilityProfile().class, demotion }),
-		);
-	}
-
-	/**
-	 * Whether the CURRENT session model may drive a lane worker. This is the authoritative check a
-	 * launched worker runs on the model it actually resolved; see {@link laneWorkerRefusalFor}.
-	 */
-	getLaneWorkerRefusal(): LaneWorkerRefusal | undefined {
-		return this.laneWorkerRefusalFor(this.model);
-	}
-
-	/** Parent-side pre-launch check for child pi process. */
-	async getLaunchedWorkerLaneRefusal(
-		selection: { provider?: string; model?: string } = {},
-	): Promise<LaneWorkerRefusal | undefined> {
-		const child = await resolveLaunchedChildModel({
-			cliProvider: selection.provider,
-			cliModel: selection.model,
-			settings: this.settingsManager,
-			modelRegistry: this._modelRegistry,
-		});
-		return child ? this.laneWorkerRefusalFor(child) : { reason: "model_unresolved", capabilityClass: "chat" };
-	}
-
-	/** Lane-worker eligibility of model. */
-	private laneWorkerRefusalFor(model: Model<Api> | undefined): LaneWorkerRefusal | undefined {
-		if (!model) return { reason: "model_unresolved", capabilityClass: "chat" };
-		return evaluateLaneWorkerModelRefusal({
-			model,
-			capabilityMode: this.settingsManager.getModelCapabilitySettings().mode,
-			toolProtocol: this._toolProtocol.resolveModelToolProtocol(model),
-		});
-	}
-
-	/** Run one durable worker-agent turn. */
-	async runWorkerDelegationOnce(
-		request: WorkerDelegationRequest,
-		onStarted?: (record: LaneRecord) => void,
-	): Promise<WorkerDelegationRunOutcome> {
-		return this._backgroundLanes.runWorkerDelegationOnce(request, onStarted);
-	}
-
-	/** Probe a candidate model against the subagent contracts. */
-	async runModelFitness(args: {
-		model: string;
-		trials?: number;
-	}): Promise<{ started: true; model: string; report: ModelFitnessReport } | { started: false; skipReason: string }> {
-		return this._backgroundLanes.runModelFitness(args);
-	}
-
-	/** Fitness reports persisted for THIS host (measured evidence for architect/profile decisions). */
-	getStoredFitnessReports(): StoredFitnessReport[] {
-		return this._backgroundLanes.getStoredFitnessReports();
-	}
-
-	async continueGoalOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
-		return this._goals.continueOnce(options);
-	}
-
-	/** Public entry point for both autosteer and manual continuation. */
-	async continueGoalLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
-		return this._backgroundLanes.continueGoalLoopExclusive(options);
-	}
-
-	/** Run one explicit isolated completion for bounded host-owned consumers. */
-	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
-		return this._reflection.runIsolatedCompletion(opts);
+	protected _recordAcceptedWorkerEvidence(): void {
+		this.recordAcceptedWorkerEvidence();
 	}
 
 	/** Machine-wide provider load: in-flight requests, recorded limits, provider windows, the stop. */
@@ -4753,20 +4026,6 @@ export class AgentSession {
 			return true;
 		}
 		return liftEmergencyStop(this._agentDir);
-	}
-
-	/** Explicit compatibility/application reflection pass. */
-	async runReflectionPass(input: Parameters<ReflectionController["runReflectionPass"]>[0]) {
-		return this._reflection.runReflectionPass(input);
-	}
-
-	getLearningAuditRecords(): LearningAuditRecord[] {
-		return this._reflection.getLearningAuditRecords();
-	}
-
-	/** Roll back one applied durable learning change. Delegates to {@link ReflectionController}. */
-	async rollbackLearningWrite(auditId: string): Promise<{ ok: boolean; reason: string }> {
-		return this._reflection.rollbackLearningWrite(auditId);
 	}
 
 	get cwd(): string {
@@ -4794,52 +4053,6 @@ export class AgentSession {
 		);
 	}
 
-	getSelfCompactionView(): SelfCompactionView {
-		return this._selfCompaction.view();
-	}
-	/** What this session's compactions recorded so far, every summary call of each (`recordedCompactionUsd`). */
-	getRecordedCompactionUsd(): number {
-		return recordedCompactionUsd(this._semanticUsage);
-	}
-	/** The saved note's handoff as a headless session's turn boundary and bounds read and stop it. */
-	get selfCompactionHandoff(): SelfCompactionHandoff {
-		return this._selfCompaction.handoff;
-	}
-	resumeSelfCompaction(): boolean {
-		return this._selfCompaction.schedule();
-	}
-	waitForSelfCompactionHandoff(): Promise<void> {
-		return this._selfCompaction.whenSettled();
-	}
-	getSelfCompactionInfo(): SelfCompactionInfo {
-		return this._selfCompaction.info();
-	}
-	selfCompactNow(): Promise<SelfCompactionNowOutcome> {
-		return this._selfCompaction.compactNow();
-	}
-	getContextUsage(): ContextUsage | undefined {
-		return this._analytics.getContextUsage();
-	}
-	async exportToHtml(outputPath?: string): Promise<string> {
-		return this._analytics.exportToHtml(outputPath);
-	}
-	exportToJsonl(outputPath?: string): string {
-		return this._analytics.exportToJsonl(outputPath);
-	}
-
-	getLastAssistantText(): string | undefined {
-		return this._analytics.getLastAssistantText();
-	}
-
-	public getAutonomyStatusSnapshot(): AutonomyStatusSnapshot {
-		return this._autonomyTelemetry.getStatusSnapshot();
-	}
-
-	/** Read-only effectiveness/autonomy diagnostic snapshot. */
-	public getAutonomyDiagnosticSnapshot(options?: { maxEntriesPerFamily?: number }): AutonomyDiagnosticSnapshot {
-		return this._autonomyTelemetry.getDiagnosticSnapshot(options);
-	}
-
 	createReplacedSessionContext(): ReplacedSessionContext {
 		const context = Object.defineProperties(
 			{},
@@ -4859,98 +4072,17 @@ export class AgentSession {
 		return this._runtimeBuilder.credentialManager;
 	}
 
-	get modelRegistry(): ModelRegistry {
-		return this._modelRegistry;
+	setWorkEvidenceJournal(journal: RepositoryWorkEvidenceJournal): void {
+		this._repositoryObserver.setWorkEvidenceJournal(journal);
 	}
-	listPersistentBots(defaultModelRef?: string, teamId?: string): PersistentBotView[] {
-		return this._backgroundLanes.listPersistentBots(defaultModelRef, teamId);
+
+	/** Replay this objective's pending host journal handoffs before new repository work is admitted. */
+	recoverGoalWorkEvidence(): Promise<void> {
+		return this._repositoryObserver.recoverWorkEvidence(this.objectiveMutationId());
 	}
-	listManagedLanes(): ManagedLaneView[] {
-		return this._backgroundLanes.listManagedLanes();
-	}
-	listPersistentTeams(): PersistentTeamRecord[] {
-		return this._backgroundLanes.listPersistentTeams();
-	}
-	getPersistentTeam(teamId: string): PersistentTeamRecord | undefined {
-		return this._backgroundLanes.getPersistentTeam(teamId);
-	}
-	createPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
-		return this._backgroundLanes.createPersistentBot(input);
-	}
-	upsertPersistentBot(input: UpsertPersistentBotInput): PersistentBotRecord {
-		return this._backgroundLanes.upsertPersistentBot(input);
-	}
-	retirePersistentBot(agentId: string): { retired: boolean; detail: string } {
-		return this._backgroundLanes.retirePersistentBot(agentId);
-	}
-	stopPersistentBot(agentId: string): { stopped: boolean; detail: string } {
-		return this._backgroundLanes.stopPersistentBot(agentId);
-	}
-	upsertPersistentTeam(input: UpsertPersistentTeamInput): PersistentTeamRecord {
-		return this._backgroundLanes.upsertPersistentTeam(input);
-	}
-	setPersistentTeamMembers(teamId: string, memberAgentIds: readonly string[]): PersistentTeamRecord {
-		return this._backgroundLanes.setPersistentTeamMembers(teamId, memberAgentIds);
-	}
-	deletePersistentTeam(teamId: string): boolean {
-		return this._backgroundLanes.deletePersistentTeam(teamId);
-	}
-	readBotChatMessages(agentId: string, teamId?: string): AgentMessage[] {
-		return this._backgroundLanes.readBotChatMessages(agentId, teamId);
-	}
-	readTeamChatMessages(teamId: string): AgentMessage[] {
-		return this._backgroundLanes.readTeamChatMessages(teamId);
-	}
-	subscribeOrchestrationStore(listener: () => void): () => void {
-		return this._backgroundLanes.subscribeOrchestrationStore(listener);
-	}
-	subscribeBotTeamUpdates(listener: Parameters<BackgroundLaneController["subscribeBotTeamUpdates"]>[0]): () => void {
-		return this._backgroundLanes.subscribeBotTeamUpdates(listener);
-	}
-	resolveModelSpec(rawModel?: string) {
-		return this._backgroundLanes.resolveModelSpec(rawModel);
-	}
-	getRootModelLabel(): string {
-		return this._backgroundLanes.getRootModelLabel();
-	}
-	getRootStatusLabel(): string {
-		return this.isStreaming ? "streaming" : "idle";
-	}
-	sendSessionRootWorkerAgentMessage(agentId: string, message: string) {
-		return this._backgroundLanes.sendSessionRootWorkerAgentMessage(agentId, message);
-	}
-	followUpSessionRootWorkerAgent(agentId: string, message: string) {
-		return this._backgroundLanes.followUpSessionRootWorkerAgent(agentId, message);
-	}
-	sendOperatorMessageToBot(
-		agentId: string,
-		message: string,
-		options?: Parameters<BackgroundLaneController["sendOperatorMessageToBot"]>[2],
-	) {
-		return this._backgroundLanes.sendOperatorMessageToBot(agentId, message, options);
-	}
-	sendOperatorMessageToTeam(teamId: string, message: string) {
-		return this._backgroundLanes.sendOperatorMessageToTeam(teamId, message);
-	}
-	getBotTeamStore() {
-		return this._backgroundLanes.getBotTeamStore();
-	}
-	tickPersistentRoutines(routineId?: string) {
-		return this._backgroundLanes.tickPersistentRoutines(routineId);
-	}
-	getPersistentBotDaemonStatus() {
-		return this._backgroundLanes.getPersistentBotDaemonStatus();
-	}
-	/** Read-only snapshot of the session's automatic work (`core/autonomy-status`): builds no owner, writes nothing. */
-	autonomyStatus() {
-		return this._backgroundLanes
-			.readAutonomyStatus(this._foregroundRecovery, this._harnessNotices, this._memory, this.ordinaryWork)
-			.then((status) => this._ownerReturnBrief.withOwnerDecisions(status));
-	}
-	startPersistentBotDaemon() {
-		return this._backgroundLanes.startPersistentBotDaemon();
-	}
-	stopPersistentBotDaemon() {
-		return this._backgroundLanes.stopPersistentBotDaemon();
+
+	/** Repository scope and mutations for the current objective, resolved through its authoritative id. */
+	getGoalWorkEvidence(): readonly RepositoryWorkEvidenceScope[] {
+		return this._repositoryObserver.getWorkEvidence(this.objectiveMutationId());
 	}
 }

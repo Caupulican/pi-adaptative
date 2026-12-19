@@ -1,11 +1,11 @@
 import { readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { getAgentDir, getSessionsDir } from "../config.ts";
 import { reconcileAccountingFragment } from "../core/cost/accounting-fragments.ts";
 import { readAccountedSession, reconcileSessionAccounting } from "../core/cost/accounting-history.ts";
 import { aggregateCurrentSessionCostsFromEntries } from "../core/cost/cost-summary.ts";
 import { computeSessionTaskAndModelMetrics } from "../core/cost/task-cost-metrics.ts";
 import { sessionStorageRootsOfFile } from "../core/orchestration-homes.ts";
+import { getAgentDir, getSessionsDir } from "../core/storage/runtime-config.ts";
 import { getDefaultSessionDirCandidates, readSessionHeaderResult } from "../kernel/session/session-manager.ts";
 import { readDirectoryNamesIfPresent } from "../kernel/storage/atomic-file.ts";
 import { ACCOUNTING_RECONCILE_HELP, answeringRefusals, CommandRefusal } from "./maintenance-command.ts";

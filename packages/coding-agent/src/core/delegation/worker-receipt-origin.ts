@@ -6,7 +6,7 @@ import {
 	type WorkerReceiptOrigin,
 	workerReceiptOriginFromValue,
 } from "../orchestration/worker-receipt-origin.ts";
-import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
+import { isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 
 /** The custom type a worker receipt's origin anchor is written under (a host entry; an extension may not record it). */
 export const WORKER_RECEIPT_ORIGIN_CUSTOM_TYPE = "worker_receipt_origin";

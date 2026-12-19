@@ -13,12 +13,12 @@ import {
 	type OrchestrationProfile,
 } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
-import { LOCAL_TEST_RULE } from "../../../../src/core/provider-prompt-contracts.ts";
 import { getInFlightWorkUnits } from "../../../../src/core/reload-blockers.ts";
 import { orchestrationSessionDir, ownerOrchestrationHome } from "../../../../src/core/storage/agent-paths.ts";
 import { createAskQuestionToolDefinition } from "../../../../src/core/tools/ask-question.ts";
 import { createBashToolDefinition } from "../../../../src/core/tools/bash.ts";
 import { disposeShellExecutionSessionAndWait } from "../../../../src/core/tools/shell-execution-session.ts";
+import { LOCAL_TEST_RULE } from "../../../../src/kernel/provider-prompt-contracts.ts";
 import { calls, createBarrier, type ScriptedReply } from "../scripted-provider.ts";
 import {
 	HARNESS_PROJECT_CWD,

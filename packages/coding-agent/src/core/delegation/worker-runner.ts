@@ -1,5 +1,6 @@
 import { isAbsolute, relative } from "node:path";
 import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../kernel/index.ts";
+import { buildVerifierRolePrompt, buildWorkerRolePrompt } from "../../kernel/provider-prompt-contracts.ts";
 import { type InfraDegradationSnapshot, RunInfraDegradationTracker } from "../../kernel/reliability/index.ts";
 import { withRunInfraDegradationTracker } from "../../kernel/reliability/node.ts";
 import type { WorkerControlBody } from "../../kernel/worker-control-stamp.ts";
@@ -22,7 +23,6 @@ import type { LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
 import { CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { WorkerBudgetRefusalContract, WorkerRole } from "../orchestration/contracts.ts";
 import { isVerdictReasonCodeList, REASON_CODE_LIST_CORRECTION } from "../orchestration/verification-verdict.ts";
-import { buildVerifierRolePrompt, buildWorkerRolePrompt } from "../provider-prompt-contracts.ts";
 import { createEvidenceBundle } from "../research/evidence-bundle.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isRecordObject } from "../util/value-guards.ts";

@@ -15,7 +15,7 @@
  * var is additive evidence for "worker", never a downgrade signal.
  */
 
-import { getParentPid } from "./process-identity.ts";
+import { getParentPid } from "../kernel/process-identity.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
 
 export type SessionRole = "main" | "worker";

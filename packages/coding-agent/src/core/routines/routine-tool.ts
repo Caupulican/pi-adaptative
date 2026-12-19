@@ -14,7 +14,7 @@ import {
 	operationFailureReason,
 	operationTextResult,
 	operationJsonResult as result,
-} from "../tools/operation-result.ts";
+} from "../util/operation-result.ts";
 import type { RoutineAwayReadiness } from "./routine-away-readiness.ts";
 import {
 	parseRoutineAuthoringInput,

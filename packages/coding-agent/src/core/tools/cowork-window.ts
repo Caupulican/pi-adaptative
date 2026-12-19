@@ -13,7 +13,7 @@ import type {
 } from "../../kernel/cowork-contracts.ts";
 import type { ManagedWindowManager } from "../cowork/managed-window-manager.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { operationJsonResult } from "./operation-result.ts";
+import { operationJsonResult } from "../util/operation-result.ts";
 
 export const COWORK_WINDOW_TOOL_NAME = "cowork_window";
 

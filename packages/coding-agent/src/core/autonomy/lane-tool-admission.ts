@@ -6,6 +6,7 @@ import {
 	type ExecutionContext,
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
+import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
 import { type CapabilityGateway, CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
@@ -16,7 +17,6 @@ import {
 	DENY_MODE_ESCALATION,
 } from "../secrets/credential-exposure-guard.ts";
 import { requiredEnvelopeCapabilities, type ToolCallFacts } from "../tool-capability-policy.ts";
-import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 import { classifyYoloBoundary } from "./edge-policy.ts";

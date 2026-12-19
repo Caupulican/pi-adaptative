@@ -1,8 +1,8 @@
 import { resolve } from "node:path";
-import { getAgentDir } from "../config.ts";
 import { OllamaRuntime } from "../core/models/local-runtime.ts";
 import { redactKnownSecrets } from "../core/security/secret-text.ts";
 import { stateFile } from "../core/storage/agent-paths.ts";
+import { getAgentDir } from "../core/storage/runtime-config.ts";
 import { writeFileAtomicSync } from "../core/util/atomic-file.ts";
 import { isSha256Hex } from "../core/util/value-guards.ts";
 import { sha256Hex } from "../kernel/utils/sha256.ts";

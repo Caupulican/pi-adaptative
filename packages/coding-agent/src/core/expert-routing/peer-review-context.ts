@@ -17,7 +17,7 @@ import { findCandidateRepository } from "../system-one/candidate-snapshot.ts";
 import { discoverWorkRepositoryAsync } from "../system-one/work-diff.ts";
 import { TASK_DIRECTORY_STATE_CUSTOM_TYPE } from "../tasks/session-task-directory-store.ts";
 import { restoreTaskDirectoryState } from "../tasks/task-directory-state.ts";
-import { resolveToCwd } from "../tools/path-utils.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
 import { type ConsultationExcerpt, captureConsultation } from "./peer-consultation.ts";
 import type { PeerConsultation, PeerReport, PeerResponse } from "./peer-review-contract.ts";
 import { PeerReviewJournal, type PeerReviewScope } from "./peer-review-journal.ts";

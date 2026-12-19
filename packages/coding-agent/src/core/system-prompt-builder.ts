@@ -14,8 +14,8 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CONFIG_DIR_NAME } from "../config.ts";
 import { estimateTokensFromChars } from "../kernel/compaction/token-budget.ts";
+import { PERSISTENT_MODE_RULE } from "../kernel/provider-prompt-contracts.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import { localDayKey } from "../kernel/utils/local-day.ts";
 import { resolvePath } from "../utils/paths.ts";
@@ -36,7 +36,6 @@ import {
 } from "./model-capability.ts";
 import type { ModelAdaptationRule } from "./models/adaptation-store.ts";
 import { buildProjectInstructionIsolationPrompt } from "./project-instruction-isolation.ts";
-import { PERSISTENT_MODE_RULE } from "./provider-prompt-contracts.ts";
 import { normalizeProviderPromptGuidelines, normalizeProviderPromptSnippet } from "./provider-tool-text.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
@@ -46,6 +45,7 @@ import type {
 	MemorySystem,
 	ResolvedWorkerDelegationSettings,
 } from "./settings/settings-schema.ts";
+import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 import { buildSystemPrompt } from "./system-prompt.ts";
 import { formatToolSelectionHints, type ToolSelectionHint } from "./tool-selection/promotion.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";

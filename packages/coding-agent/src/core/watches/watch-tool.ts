@@ -22,7 +22,7 @@ import {
 	operationFailureReason,
 	operationTextResult,
 	operationJsonResult as result,
-} from "../tools/operation-result.ts";
+} from "../util/operation-result.ts";
 import { GITHUB_WATCH_SHAPES, githubWatchSourceSchema } from "./github-watch-source.ts";
 import { parseSessionWatchSource, type SessionWatchSource } from "./session-watch-ledger.ts";
 import type { SessionWatchView } from "./session-watch-service.ts";

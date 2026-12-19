@@ -6,10 +6,10 @@
  * - Direct calls from modes that need bash execution
  */
 
-import { getAgentDir } from "../config.ts";
 import { sanitizeBinaryOutput } from "../kernel/utils/shell-output.ts";
 import { stripAnsi } from "../utils/ansi.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
+import { getAgentDir } from "./storage/runtime-config.ts";
 import { prepareFilteredGit } from "./tools/git-filter.ts";
 import { prepareFilteredGitDisplay } from "./tools/git-filter-display.ts";
 import { OutputAccumulator } from "./tools/output-accumulator.ts";

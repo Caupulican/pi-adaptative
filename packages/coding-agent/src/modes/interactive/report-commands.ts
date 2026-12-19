@@ -10,7 +10,6 @@
 
 import type { Component, Container, Keybinding, MarkdownTheme, TUI } from "@caupulican/pi-tui";
 import { Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
-import { getDebugLogPath } from "../../config.ts";
 import type { AgentSession, SessionStats } from "../../core/agent-session.ts";
 import {
 	backgroundCostBreakdown,
@@ -25,6 +24,7 @@ import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../../core/le
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
 import { isForegroundTurnLive } from "../../core/slash-commands.ts";
+import { getDebugLogPath } from "../../core/storage/runtime-config.ts";
 import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";

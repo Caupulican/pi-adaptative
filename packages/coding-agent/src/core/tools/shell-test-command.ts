@@ -1,4 +1,11 @@
 import {
+	isChangeDirectoryInvocation,
+	parseShellCommandSequence,
+	parseShellInvocationPrefixes,
+	type ShellCommandSequence,
+	tokenizeShellCommand,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
+import {
 	assertExecutionAbsolutePath,
 	type ExecutionPathFlavor,
 	executionPathApi,
@@ -6,13 +13,6 @@ import {
 	resolveExecutionPath,
 } from "../../kernel/utils/paths.ts";
 import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
-import {
-	isChangeDirectoryInvocation,
-	parseShellCommandSequence,
-	parseShellInvocationPrefixes,
-	type ShellCommandSequence,
-	tokenizeShellCommand,
-} from "./shell-command-parser.ts";
 import type { VerificationRunner } from "./test-verification-output.ts";
 
 const DIRECT_TEST_RUNNERS = new Set([

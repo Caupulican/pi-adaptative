@@ -2,11 +2,11 @@ import { resolve } from "node:path";
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { GoalState } from "../goals/goal-state.ts";
-import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
+import { isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import {
 	captureCandidateSnapshot,
 	captureCandidateSnapshotAsync,

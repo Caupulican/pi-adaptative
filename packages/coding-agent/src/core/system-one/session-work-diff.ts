@@ -4,7 +4,7 @@ import type {
 	RepositoryWorkEvidenceJournal,
 	RepositoryWorkEvidenceScope,
 } from "../objective-execution/repository-mutation-observer.ts";
-import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
+import { isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { AddedSuppression } from "./suppression-scan.ts";
 import {

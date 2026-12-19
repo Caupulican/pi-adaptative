@@ -8,7 +8,7 @@ import type { WorkerDelegationController } from "../delegation/worker-delegation
 import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import { type ParentWakeDelivery, parentTurnWakes, parentWakeDelivery } from "../proactivity/proactivity-controller.ts";
-import { captureSessionBinding, isSessionBindingCurrent } from "../session-snapshot.ts";
+import { captureSessionBinding, isSessionBindingCurrent } from "../storage/session-snapshot.ts";
 import type { CiAttemptTerminalEvent } from "./host-event-contract.ts";
 import { HostEventSessionController, type HostEventSessionControllerDeps } from "./host-event-session-controller.ts";
 

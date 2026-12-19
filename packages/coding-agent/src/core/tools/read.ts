@@ -12,7 +12,6 @@ import {
 	stat as fsStat,
 } from "fs/promises";
 import type { TSchema } from "typebox";
-import { getAgentDir, getReadmePath } from "../../config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentTool, AgentToolResult } from "../../kernel/types.ts";
 import { isRelativeContained, toPosixPath } from "../../kernel/utils/paths.ts";
@@ -25,8 +24,7 @@ import type { PathInputOptions } from "../../utils/paths.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.ts";
 import { getProcessWorkRun } from "../../utils/work-directory.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
-import { readBoundedLocalText } from "./bounded-local-text.ts";
-import { buildCodeOutline, renderCodeOutline } from "./code-outline.ts";
+import { getAgentDir, getReadmePath } from "../storage/runtime-config.ts";
 import {
 	describeFileEncodingSource,
 	type FileEncodingRule,
@@ -35,7 +33,10 @@ import {
 	recallDetectedFileEncoding,
 	rememberDetectedFileEncoding,
 	resolveFileEncoding,
-} from "./file-encoding-metadata.ts";
+} from "../util/file-encoding-metadata.ts";
+import { formatMissingPathLocateEvidence, resolveReadPathAsync, resolveToCwd } from "../util/path-utils.ts";
+import { readBoundedLocalText } from "./bounded-local-text.ts";
+import { buildCodeOutline, renderCodeOutline } from "./code-outline.ts";
 import {
 	FILE_CURRENT_TEXT_RECOVERY_TARGET_KIND,
 	FILE_EXISTS_RECOVERY_TARGET_KIND,
@@ -45,7 +46,6 @@ import {
 } from "./file-failure-recovery.ts";
 import { decodeReadText, decodeTextChunks } from "./file-text-decoder.ts";
 import { LocalReadSession } from "./local-read-io.ts";
-import { formatMissingPathLocateEvidence, resolveReadPathAsync, resolveToCwd } from "./path-utils.ts";
 import { type ReadLine, readLineWindow } from "./read-line-window.ts";
 import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
 import { getTextOutput, renderToolPath, replaceTabs, str } from "./render-utils.ts";

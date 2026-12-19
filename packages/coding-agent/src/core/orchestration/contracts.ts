@@ -18,17 +18,17 @@ export {
 	type ResourcePointerKind,
 } from "../../kernel/session/agent-identity.ts";
 
+import { HARNESS_CAPABILITIES, type HarnessCapability } from "../../kernel/capability-contract.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { ExecutionContext } from "../../kernel/utils/paths.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 import type { JsonObject, JsonValue, WorkerReportProgress } from "../autonomy/contracts.ts";
-import { HARNESS_CAPABILITIES, type HarnessCapability } from "../capability-contract.ts";
 import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
 import { VALID_THINKING_LEVELS } from "../thinking-level.ts";
 import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import type { WorkerContextForkReference } from "./worker-context-fork-reference.ts";
 
-export { HARNESS_CAPABILITIES, type HarnessCapability } from "../capability-contract.ts";
+export { HARNESS_CAPABILITIES, type HarnessCapability } from "../../kernel/capability-contract.ts";
 
 /**
  * Versioned control-plane contracts. These records are the durable truth exchanged between the

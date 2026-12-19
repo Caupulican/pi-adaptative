@@ -3,12 +3,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { EditorComponent, TUI } from "@caupulican/pi-tui";
-import { getAgentDir, getShareViewerUrl } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import { latestAssistantText } from "../../core/context/message-text.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { isSavedProactiveDecline } from "../../core/message-phase.ts";
+import { getAgentDir, getShareViewerUrl } from "../../core/storage/runtime-config.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../../utils/child-process.ts";

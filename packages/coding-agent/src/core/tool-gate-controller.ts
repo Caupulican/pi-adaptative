@@ -22,6 +22,7 @@ import {
 	AgentToolPolicyDeniedError,
 	type BeforeToolCallResult,
 } from "../kernel/index.ts";
+import { LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
 import type { CapabilityEnvelope, GateOutcome } from "./autonomy/contracts.ts";
 import { classifyAllEdgeOperations, type EdgeClass } from "./autonomy/edge-policy.ts";
 import { evaluateToolGateAsync } from "./autonomy/gates.ts";
@@ -47,7 +48,6 @@ import type { SystemOneController } from "./system-one/index.ts";
 import type { ToolCallFacts } from "./tool-capability-policy.ts";
 import type { ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
 import { retireToolCall } from "./tools/file-mutation-queue.ts";
-import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import type { NestedCall, NestedCallAdmitter, NestedCallPurpose } from "./tools/nested-tool-call.ts";
 import {
 	isPlainContainer,

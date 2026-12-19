@@ -5,7 +5,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { type SessionTreeEntryLike, visitSessionAncestry } from "../../kernel/session/session-tree.ts";
-import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "../session-snapshot.ts";
+import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "../storage/session-snapshot.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	readBoundedDirectoryNamesSync,

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { type SemanticUsageLedgerIdentity, sameIdentity } from "../../kernel/cost-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	judgeOwner,
@@ -18,7 +19,6 @@ import {
 	readSummarySpendReceipt,
 	requestSummarySpendRecovery,
 } from "../cost/semantic-usage-journal.ts";
-import { type SemanticUsageLedgerIdentity, sameIdentity } from "../cost/session-ledger-port.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hasOnlyKeys, isEpochMillis, isNonNegativeFinite, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";

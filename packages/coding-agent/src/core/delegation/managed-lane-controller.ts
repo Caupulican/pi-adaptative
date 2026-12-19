@@ -49,7 +49,7 @@ import {
 import { JobStore } from "../remote/job-store.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
+import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";
 import type { WorktreeLaneLifecycle } from "../worktree-sync/lane-lifecycle.ts";
 import { getWorkerClaimSnapshotForAttempt } from "./session-worker-claim.ts";
 import {

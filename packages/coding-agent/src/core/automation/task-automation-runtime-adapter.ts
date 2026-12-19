@@ -1,6 +1,10 @@
 import path from "node:path";
 import type { SessionManager } from "../../kernel/node.ts";
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
+import {
+	parseShellCommandSequence,
+	stripShellInvocationPrefixes,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
 import {
@@ -11,7 +15,6 @@ import {
 	type ToolkitScriptAuthorizationRequest,
 	type ToolkitScriptAuthorizer,
 } from "../toolkit/script-runner.ts";
-import { parseShellCommandSequence, stripShellInvocationPrefixes } from "../tools/shell-command-parser.ts";
 import { createTaskAutomationToolDefinition, type TaskAutomationInput } from "../tools/task-automation.ts";
 import type { TaskAutomationDefinition, TaskStepLike } from "./contracts.ts";
 import { TASK_AUTOMATION_STATE_CUSTOM_TYPE } from "./session-task-automation.ts";

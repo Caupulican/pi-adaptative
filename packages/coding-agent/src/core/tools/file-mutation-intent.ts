@@ -7,6 +7,7 @@ import { assertExecutionAbsolutePath, executionPathApi, type PathInputOptions } 
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { createProcessScratchDirectory } from "../process-scratch.ts";
 import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
 import {
 	type FileFailureRecoveryAuthority,
 	fileMutationRecovery,
@@ -19,7 +20,6 @@ import {
 	retainMutationLockScope,
 	withFileMutationQueue,
 } from "./file-mutation-queue.ts";
-import { resolveToCwd } from "./path-utils.ts";
 
 const DEFAULT_CONTENT_REFERENCE_LIMIT = 64;
 const DEFAULT_CONTENT_REFERENCE_TTL_MS = 60 * 60 * 1000;

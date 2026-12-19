@@ -1,4 +1,6 @@
 import chalk from "chalk";
+import { DefaultPackageManager } from "./core/package-manager.ts";
+import { SettingsManager } from "./core/settings-manager.ts";
 import {
 	APP_NAME,
 	detectInstallMethod,
@@ -8,9 +10,7 @@ import {
 	getStandaloneInstallInstruction,
 	type InstallMethod,
 	isRunningManagedStandaloneRelease,
-} from "./config.ts";
-import { DefaultPackageManager } from "./core/package-manager.ts";
-import { SettingsManager } from "./core/settings-manager.ts";
+} from "./core/storage/runtime-config.ts";
 import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts";
 import { selectConfig } from "./modes/interactive/standalone/config-selector.ts";
 import { spawnProcess, waitForChildProcess, waitForChildProcessWithTermination } from "./utils/child-process.ts";

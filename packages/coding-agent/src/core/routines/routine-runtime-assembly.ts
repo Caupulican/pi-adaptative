@@ -43,7 +43,7 @@ import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { findSteeredDelivery } from "../parent-input-steer.ts";
 import { rollingDayWindow } from "../proactivity/proactivity-controller.ts";
 import { sessionLedgerPath } from "../session-ledger.ts";
-import { persistedSessionFile } from "../session-snapshot.ts";
+import { persistedSessionFile } from "../storage/session-snapshot.ts";
 import { latestBranchOrigin, turnAuthorityOf } from "../turn-origin.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { type GithubWatchLink, GithubWatchPoller } from "../watches/github-watch-poller.ts";

@@ -1,6 +1,5 @@
 import { minimatch } from "minimatch";
 import path from "path";
-import { getAgentDir } from "../../config.ts";
 import type { AgentTool } from "../../kernel/index.ts";
 import { isRelativeContained, normalizeSlashes } from "../../kernel/utils/paths.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
@@ -9,6 +8,8 @@ import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { type BroadQueryTracker, packSearchOutput, type SearchPackingOptions } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { getAgentDir } from "../storage/runtime-config.ts";
+import { pathExists, resolveToCwd } from "../util/path-utils.ts";
 import { boundedFind } from "./bounded-local-search.ts";
 import {
 	type FffSearchBackend,
@@ -20,7 +21,6 @@ import {
 	resolveRoutedFffFinder,
 } from "./fff-search-backend.ts";
 import { type ManagedSearchToolOptions, runManagedSearchTool } from "./managed-search-tool.ts";
-import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { traceToolCalls } from "./read.ts";
 import { renderSearchCall, renderSearchResult, toolTextResult } from "./render-utils.ts";
 import { type FindOperations, type FindToolDetails, findSchema } from "./schemas/find.ts";

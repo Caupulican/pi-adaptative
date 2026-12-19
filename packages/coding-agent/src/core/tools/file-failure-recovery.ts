@@ -8,8 +8,8 @@ import {
 	createAgentToolFailureRecoveryAuthority,
 } from "../../kernel/types.ts";
 import type { PathInputOptions } from "../../utils/paths.ts";
+import { resolveToCwd } from "../util/path-utils.ts";
 import type { FileMutationIntentController, FileMutationKind } from "./file-mutation-intent.ts";
-import { resolveToCwd } from "./path-utils.ts";
 
 export const FILE_EXISTS_RECOVERY_TARGET_KIND = "filesystem.file.exists";
 /** Invited file creation. Observation kinds such as `filesystem.file.exists` must not load this. */
