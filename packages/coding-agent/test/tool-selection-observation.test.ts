@@ -1,4 +1,4 @@
-import { mkdtempDisposableSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -79,4 +79,42 @@ it("freezes prompt evidence until the model changes while keeping tool access an
 		reads.mockRestore();
 		store.close();
 	}
+});
+
+it("prunes folded legacy host entries on write and shares cached state across instances", () => {
+	using home = mkdtempDisposableSync(join(tmpdir(), "pi-tool-hints-legacy-"));
+	const file = join(home.path, "tool-performance.json");
+	const open = (id: string) =>
+		new ToolPerformanceStore(file, {
+			fingerprint: () => ({ id, cpu: "cpu", cores: 8, totalMemGb: 32 }),
+			readOnly: false,
+			writeBehind: {},
+		});
+	const legacy = open("cpu-8c-32g");
+	const legacyController = new ToolSelectionController({
+		store: legacy,
+		getModelRef: () => "m",
+		getActiveTools: () => [{ name: "read" }],
+		env: {},
+	});
+	try {
+		legacyController.begin("call", "read", {}, { modelRef: "m" });
+		legacyController.complete("call", true);
+	} finally {
+		legacy.close();
+	}
+	const saved = JSON.parse(readFileSync(file, "utf8")).hosts["cpu-8c-32g"];
+	writeFileSync(file, JSON.stringify({ version: 1, hosts: { "cpu-8c-32g": saved } }));
+	const current = open("current");
+	const reader = open("current");
+	try {
+		expect(current.getStatsForModel("m", "read")).toMatchObject([{ tool: "read", sampleCount: 1 }]);
+		expect(reader.getStatsForModel("m", "read")).toMatchObject([{ tool: "read", sampleCount: 1 }]);
+		current.recordValidation({ modelRef: "m", intentClass: "read", tool: "read" }, "repaired");
+	} finally {
+		current.close();
+		reader.close();
+	}
+	const hosts = JSON.parse(readFileSync(file, "utf8")).hosts;
+	expect(Object.keys(hosts)).toEqual(["current"]);
 });

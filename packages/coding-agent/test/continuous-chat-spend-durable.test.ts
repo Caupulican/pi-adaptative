@@ -496,4 +496,52 @@ describe("durable continuous-chat accounting", () => {
 		expect(h.meter().claim(key, h.identity)).toEqual(expect.any(String));
 		expect(JSON.parse(readFileSync(h.file, "utf8"))).toMatchObject({ usd: 1, archivedMeasuredUsd: 3 });
 	});
+
+	it("prunes clean expired holds on UTC day rollover while keeping active and unexpired entries", () => {
+		const h = setup();
+		const expiredKey = "1".repeat(64);
+		const unexpiredKey = "2".repeat(64);
+		const pendingKey = "3".repeat(64);
+		const liveKey = "4".repeat(64);
+		const token = "11111111-1111-1111-1111-111111111111";
+		const expiredUntil = Date.UTC(2026, 0, 1, 23, 0, 0);
+		const unexpiredUntil = Date.UTC(2026, 0, 2, 1, 0, 0);
+		writeFileSync(
+			h.file,
+			JSON.stringify({
+				schemaVersion: 2,
+				day: "2026-01-01",
+				usd: 2,
+				archivedMeasuredUsd: 1,
+				circuits: {
+					[expiredKey]: { status: "held", token, until: expiredUntil },
+					[unexpiredKey]: { status: "held", token, until: unexpiredUntil },
+					[pendingKey]: {
+						status: "held",
+						token,
+						until: expiredUntil,
+						pendingCancel: h.identity,
+					},
+				},
+			}),
+		);
+		h.advance(120_000); // 2026-01-02T00:01:00Z
+		const meter = h.meter();
+		const liveToken = meter.claim(liveKey, h.identity);
+		const observedAtMs = Date.UTC(2026, 0, 2, 0, 1, 0);
+		meter.settle(liveKey, liveToken, true, 0.5, observedAtMs, true, true);
+		const saved = JSON.parse(readFileSync(h.file, "utf8")) as {
+			day: string;
+			usd: number;
+			archivedMeasuredUsd: number;
+			circuits: Record<string, unknown>;
+		};
+		expect(saved.day).toBe("2026-01-02");
+		expect(saved.archivedMeasuredUsd).toBe(3);
+		expect(saved.usd).toBe(0.5);
+		expect(saved.circuits[expiredKey]).toBeUndefined();
+		expect(saved.circuits[unexpiredKey]).toBeDefined();
+		expect(saved.circuits[pendingKey]).toBeDefined();
+		expect(saved.circuits[liveKey]).toBeDefined();
+	});
 });

@@ -265,7 +265,7 @@ describe("independent peer review", () => {
 			reason: expect.stringContaining("distinct model"),
 		});
 		const first = await controller.review(request);
-		if (first.status !== "reviewed") throw new Error(first.reason);
+		if (first.status !== "reviewed") throw new Error(first.status === "unavailable" ? first.reason : first.status);
 		const { id } = first.reviewerSession;
 		expect(first.reviewerSession).toMatchObject({ consultation: 1, persistent: false, historyTurns: 0 });
 		expect(id).not.toBe(manager.getSessionId());
@@ -510,7 +510,7 @@ describe("independent peer review", () => {
 			const first = reviewHarness(undefined, SessionManager.create(root, roots));
 			first.deps.runtime!.isSystemOneEnabled = () => true;
 			const paid = await first.controller.review({ ...request, stage: "delivery" });
-			if (paid.status !== "reviewed") throw new Error(paid.reason);
+			if (paid.status !== "reviewed") throw new Error(paid.status === "unavailable" ? paid.reason : paid.status);
 			const second = reviewHarness(undefined, SessionManager.create(root, roots));
 			second.deps.runtime!.isSystemOneEnabled = () => true;
 			expect(second.controller.status().reviews).toEqual([]);
@@ -741,7 +741,8 @@ describe("independent peer review", () => {
 			artifact: "persist(...rows);",
 			evidence: 'receivedBatch(); if (saved) return "ok";',
 		});
-		if (result.status !== "reviewed") throw new Error(result.reason);
+		if (result.status !== "reviewed")
+			throw new Error(result.status === "unavailable" ? result.reason : result.status);
 		expect(result.review.verdict).toBe("findings");
 		expect(result.review.findings).toEqual([{ ...finding, evidence: quotes.join(" … ") }]);
 		expect(result.droppedFindings).toHaveLength(7);
@@ -2029,4 +2030,219 @@ it("isolates the peer's input before callbacks and sends its requested reasoning
 		controller.dispose();
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+describe("PeerReviewJournal v2 deltas", () => {
+	const makeReceipt = (
+		sessionId: string,
+		key: string,
+		overrides: Partial<import("../src/core/expert-routing/peer-review-journal.ts").PeerReviewReceipt> = {},
+	): import("../src/core/expert-routing/peer-review-journal.ts").PeerReviewReceipt => ({
+		key,
+		scope: {
+			sessionId,
+			objectiveId: "obj-1",
+			contractDigest: "contract",
+			semanticEnabled: false,
+			candidateId: "cand-1",
+			candidateKind: "snapshot",
+		},
+		stage: "delivery",
+		outcome: "reviewed",
+		verdict: "no_findings",
+		peer: peerRef,
+		summary: `summary-${key}`,
+		limitations: [],
+		findings: [],
+		...overrides,
+	});
+
+	it("emits v2 deltas preserving chronology on in-place update vs moveToEnd, evicts at capacity, and rolls over at depth 63->64", () => {
+		const manager = memorySession();
+		const sessionId = manager.getSessionId();
+		const journal = new PeerReviewJournal(() => manager);
+		const latestEntry = () => manager.getLatestCustomEntryOnBranch("pi_root_peer_reviews")!;
+
+		// First write is a v1 checkpoint.
+		journal.record(makeReceipt(sessionId, "k1"));
+		expect(latestEntry().data).toMatchObject({ version: 1, sessionId });
+
+		// Second write is a v2 delta (depth 1).
+		journal.record(makeReceipt(sessionId, "k2"));
+		expect(latestEntry().data).toMatchObject({ version: 2, sessionId, depth: 1 });
+		expect((latestEntry().data as Record<string, unknown>).moveToEnd).toBeUndefined();
+		expect((latestEntry().data as Record<string, unknown>).evictedKey).toBeUndefined();
+
+		// In-place reviewed -> reviewed omits moveToEnd and keeps k1 before k2.
+		journal.record(makeReceipt(sessionId, "k1", { acknowledgement: "ack", settled: true }));
+		expect(latestEntry().data).toMatchObject({ version: 2, depth: 2 });
+		expect((latestEntry().data as Record<string, unknown>).moveToEnd).toBeUndefined();
+		expect(journal.read().map((item) => item.key)).toEqual(["k1", "k2"]);
+		expect(new PeerReviewJournal(() => manager).read().map((item) => item.key)).toEqual(["k1", "k2"]);
+
+		// Transition reviewed -> pending sets moveToEnd: true and moves k1 to tail.
+		journal.record(makeReceipt(sessionId, "k1", { outcome: "pending", verdict: undefined }));
+		expect(latestEntry().data).toMatchObject({ version: 2, depth: 3, moveToEnd: true });
+		expect(journal.read().map((item) => item.key)).toEqual(["k2", "k1"]);
+		expect(new PeerReviewJournal(() => manager).read().map((item) => item.key)).toEqual(["k2", "k1"]);
+
+		// Fill to capacity (32 items) then add item 33 to trigger eviction with evictedKey.
+		for (let i = 3; i <= 32; i++) {
+			journal.record(makeReceipt(sessionId, `k${i}`));
+		}
+		expect(journal.read()).toHaveLength(32);
+		journal.record(makeReceipt(sessionId, "k33"));
+		expect(latestEntry().data).toMatchObject({ version: 2, depth: 34, evictedKey: "k2" });
+		expect(journal.read()).toHaveLength(32);
+		expect(journal.read().some((item) => item.key === "k2")).toBe(false);
+		expect(journal.read().at(-1)?.key).toBe("k33");
+
+		// Advance to depth 63, then verify next write (64th delta step) rolls over to a v1 checkpoint.
+		for (let i = 34; i <= 62; i++) {
+			journal.record(makeReceipt(sessionId, `k${i}`));
+		}
+		expect(latestEntry().data).toMatchObject({ version: 2, depth: 63 });
+		journal.record(makeReceipt(sessionId, "k63"));
+		expect(latestEntry().data).toMatchObject({ version: 1, sessionId });
+		expect(new PeerReviewJournal(() => manager).read()).toHaveLength(32);
+		journal.record(makeReceipt(sessionId, "k64"));
+		expect(latestEntry().data).toMatchObject({ version: 2, depth: 1 });
+	});
+
+	it("recovers sibling publishedAttempt from v2 deltas and resets to v1 checkpoint on forked lineage", () => {
+		const manager = memorySession();
+		const sessionId = manager.getSessionId();
+		const journal = new PeerReviewJournal(() => manager);
+		const binding = { partition: "a".repeat(64), attempt: "11111111-1111-4111-8111-111111111111" };
+		const reviewerSession = {
+			id: "22222222-2222-4222-8222-222222222222",
+			persistent: true,
+			consultation: 1,
+			historyTurns: 1,
+			cacheReadTokens: 0,
+		};
+		const pending = makeReceipt(sessionId, "shared-key", {
+			outcome: "pending",
+			verdict: undefined,
+			sessionBinding: binding,
+		});
+		const pendingEntryId = journal.record(pending);
+		const paid = makeReceipt(sessionId, "shared-key", {
+			outcome: "reviewed",
+			verdict: "no_findings",
+			summary: "clean review",
+			sessionBinding: binding,
+			reviewerSession,
+		});
+		journal.record(paid);
+		expect(manager.getLatestCustomEntryOnBranch("pi_root_peer_reviews")?.data).toMatchObject({ version: 2 });
+
+		// Branch back to the pending entry: sibling's v2 delta supplies publishedAttempt in O(1).
+		manager.branch(pendingEntryId);
+		expect(journal.read()[0]?.outcome).toBe("pending");
+		expect(journal.publishedAttempt(pending)).toEqual({
+			session: reviewerSession,
+			report: { verdict: "no_findings", summary: "clean review", findings: [], limitations: [] },
+		});
+
+		// Forked lineage returns [] and writes a fresh v1 checkpoint.
+		const child = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		const childId = child.getSessionId();
+		const ancestorEntry = manager.getLatestCustomEntryOnBranch("pi_root_peer_reviews")!;
+		child.appendCustomEntry("pi_root_peer_reviews", ancestorEntry.data);
+		const lineageSpy = vi.spyOn(child, "getSessionLineageIds").mockReturnValue([childId, sessionId]);
+		const forkedJournal = new PeerReviewJournal(() => child);
+		expect(forkedJournal.read()).toEqual([]);
+		forkedJournal.record(makeReceipt(childId, "child-k1"));
+		expect(child.getLatestCustomEntryOnBranch("pi_root_peer_reviews")?.data).toMatchObject({
+			version: 1,
+			sessionId: childId,
+		});
+
+		// Foreign session throws.
+		const foreign = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		foreign.appendCustomEntry("pi_root_peer_reviews", ancestorEntry.data);
+		expect(() => new PeerReviewJournal(() => foreign).read()).toThrow(/belongs to another session/);
+		lineageSpy.mockRestore();
+	});
+
+	it("fails closed on malformed v2 delta chains", () => {
+		const buildBad = (mutate: (manager: SessionManager, sessionId: string, baseId: string) => void) => {
+			const manager = memorySession();
+			const sessionId = manager.getSessionId();
+			const baseId = manager.appendCustomEntry("pi_root_peer_reviews", {
+				version: 1,
+				sessionId,
+				reviews: [makeReceipt(sessionId, "k1")],
+			});
+			mutate(manager, sessionId, baseId);
+			return () => new PeerReviewJournal(() => manager).read();
+		};
+
+		// Missing evictedKey in base reviews
+		expect(
+			buildBad((manager, sessionId, baseId) => {
+				manager.appendCustomEntry("pi_root_peer_reviews", {
+					version: 2,
+					sessionId,
+					baseEntryId: baseId,
+					depth: 1,
+					review: makeReceipt(sessionId, "k2"),
+					evictedKey: "does-not-exist",
+				});
+			}),
+		).toThrow("Root peer review journal is malformed.");
+
+		// Non-consecutive depth
+		expect(
+			buildBad((manager, sessionId, baseId) => {
+				manager.appendCustomEntry("pi_root_peer_reviews", {
+					version: 2,
+					sessionId,
+					baseEntryId: baseId,
+					depth: 2,
+					review: makeReceipt(sessionId, "k2"),
+				});
+			}),
+		).toThrow("Root peer review journal is malformed.");
+
+		// Broken baseEntryId
+		expect(
+			buildBad((manager, sessionId) => {
+				manager.appendCustomEntry("pi_root_peer_reviews", {
+					version: 2,
+					sessionId,
+					baseEntryId: "wrong-id",
+					depth: 1,
+					review: makeReceipt(sessionId, "k2"),
+				});
+			}),
+		).toThrow("Root peer review journal is malformed.");
+
+		// moveToEnd on non-existing key
+		expect(
+			buildBad((manager, sessionId, baseId) => {
+				manager.appendCustomEntry("pi_root_peer_reviews", {
+					version: 2,
+					sessionId,
+					baseEntryId: baseId,
+					depth: 1,
+					review: makeReceipt(sessionId, "k-new"),
+					moveToEnd: true,
+				});
+			}),
+		).toThrow("Root peer review journal is malformed.");
+
+		// v2 delta with null parentId
+		const orphan = memorySession();
+		const orphanSessionId = orphan.getSessionId();
+		orphan.appendCustomEntry("pi_root_peer_reviews", {
+			version: 2,
+			sessionId: orphanSessionId,
+			baseEntryId: "missing-parent",
+			depth: 1,
+			review: makeReceipt(orphanSessionId, "k1"),
+		});
+		expect(() => new PeerReviewJournal(() => orphan).read()).toThrow("Root peer review journal is malformed.");
+	});
 });

@@ -185,12 +185,32 @@ export function pollWorkerDirective(
 	return { code: "none" };
 }
 
+/** Shorter TTL for resumable `parent_lost` workers whose own PID and parent PID are both proven dead. */
+export const PROCESS_MATRIX_PARENT_LOST_RETENTION_MS = 24 * 60 * 60_000;
+
 export interface ReconcileMatrixDeps {
 	/** Judges each `running`/`winding_down` entry as its own process's owner record. */
 	judge: OwnerJudge;
 	/** Epoch ms "now", compared against an entry's `heartbeatAt` (or terminal `observedAt`). */
 	now: number;
 	resumableTtlMs: number;
+	/** Optional override for dead `parent_lost` resumable workers; defaults to {@link PROCESS_MATRIX_PARENT_LOST_RETENTION_MS}. */
+	parentLostTtlMs?: number;
+}
+
+/** Shorter TTL applies only when a `parent_lost` resumable worker and its parent are both dead on this host. */
+function entryResumableTtlMs(entry: ProcessMatrixEntry, deps: ReconcileMatrixDeps): number {
+	if (
+		entry.status === "resumable" &&
+		entry.role === "worker" &&
+		entry.windDownReason === "parent_lost" &&
+		entry.parentPid !== undefined &&
+		deps.judge(entry) === "dead" &&
+		deps.judge({ pid: entry.parentPid, hostname: entry.hostname, machineId: entry.machineId }) === "dead"
+	) {
+		return Math.min(deps.resumableTtlMs, deps.parentLostTtlMs ?? PROCESS_MATRIX_PARENT_LOST_RETENTION_MS);
+	}
+	return deps.resumableTtlMs;
 }
 
 /** True once `at` (an ISO timestamp) is unparseable or older than `ttlMs` before `now`. */
@@ -248,8 +268,8 @@ export function reconcileMatrix(entries: ProcessMatrixEntry[], deps: ReconcileMa
 			kept.push(entry);
 			continue;
 		}
-		// resumable / adopted: TTL-gated on the entry's own last heartbeat.
-		if (isExpired(entry.heartbeatAt, deps.now, deps.resumableTtlMs)) prunedEntryIds.push(entry.entryId);
+		// resumable / adopted: TTL-gated on the entry's own last heartbeat (shorter for dead parent_lost workers).
+		if (isExpired(entry.heartbeatAt, deps.now, entryResumableTtlMs(entry, deps))) prunedEntryIds.push(entry.entryId);
 		else kept.push(entry);
 	}
 	return { code: "reconciled", kept, prunedEntryIds, recoveredEntryIds };

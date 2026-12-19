@@ -1,11 +1,16 @@
-import { statSync } from "node:fs";
+import { type BigIntStats, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { withSessionBundleAdmission } from "../../kernel/session/session-bundle-lifecycle.ts";
 import type { OrchestrationHome, SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { parseSessionEntries } from "../../kernel/session/session-manager.ts";
-import { FileSnapshotChangedError, readBoundedFile, readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
+import {
+	FileSnapshotChangedError,
+	readBoundedFile,
+	readBoundedFileSync,
+	sameFileVersion,
+} from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
 import { orchestrationHomeOfSession, sessionStorageRootsOfDir } from "../orchestration-homes.ts";
@@ -80,14 +85,34 @@ function annotateEvidence(
 	projection: HistoricalAccountingProjection,
 	states: ReadonlyMap<string, string>,
 ): HistoricalAccountingProjection {
+	const groupEvidencePaths = new Set(
+		projection.groups.flatMap((group) => (group.origin?.taskId ? group.evidence.map((source) => source.path) : [])),
+	);
+	const sharedWorkerChanges = (projection.workerSources ?? [])
+		.filter((source) => !groupEvidencePaths.has(source.path))
+		.map((source) => {
+			const key = revisionKey(source);
+			const state = states.get(key);
+			return state ? ([key, state] as const) : undefined;
+		})
+		.filter((entry): entry is readonly [string, string] => entry !== undefined);
 	return {
 		...projection,
 		groups: projection.groups.map((group) => {
-			const changed = group.evidence.filter((source) => states.has(revisionKey(source)));
+			const changed = new Map<string, string>();
+			for (const source of group.evidence) {
+				const key = revisionKey(source);
+				const state = states.get(key);
+				if (state) changed.set(key, state);
+			}
+			if (group.origin?.taskId) {
+				for (const [key, state] of sharedWorkerChanges) changed.set(key, state);
+			}
 			const base = group.diagnostic?.split("\nEvidence status:")[0]?.slice(0, 3500) ?? "";
-			const absent = changed.filter((source) => states.get(revisionKey(source))?.startsWith("absent")).length;
-			const status = changed.length
-				? `\nEvidence status: ${absent} absent, ${changed.length - absent} changed after reconciliation; retained parent accounting.`
+			let absent = 0;
+			for (const state of changed.values()) if (state.startsWith("absent")) absent++;
+			const status = changed.size
+				? `\nEvidence status: ${absent} absent, ${changed.size - absent} changed after reconciliation; retained parent accounting.`
 				: "";
 			return { ...group, diagnostic: base + status || undefined };
 		}),
@@ -264,19 +289,42 @@ export async function readAccountedSession(
 	return { projection: loaded.projection, entries: projectHistoricalAccounting(entries, loaded.projection) };
 }
 
+async function readRawAccountingProjection(sessionFile: string): Promise<HistoricalAccountingProjection | undefined> {
+	try {
+		const serialized = await readBoundedFile(
+			accountingProjectionPath(sessionFile),
+			MAX_ACCOUNTING_BYTES,
+			"Accounting projection",
+		);
+		return decodeAccountingProjection(JSON.parse(decodeBytes(serialized)));
+	} catch (error) {
+		return ignoreMissing(error);
+	}
+}
+
 /** Reconcile existing evidence only. No transcript writes, runtime creation or execution recovery. */
 export async function reconcileSessionAccounting(
 	/** The storage roots of the session the file holds, as its opener derived them (its manager's). */
 	roots: SessionStorageRoots,
 	sessionFile: string,
 ): Promise<HistoricalAccountingProjection> {
-	const previous = await readAccountingProjection(sessionFile);
+	const previous = await readRawAccountingProjection(sessionFile);
 	const before = await stat(sessionFile, { bigint: true });
 	const raw = await readBoundedFile(sessionFile, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting session source");
+	const rawSha256 = sha256Hex(raw);
+	const sourceRevision: AccountingSourceRevision = { path: sessionFile, size: raw.length, sha256: rawSha256 };
 	const loaded = parseSessionEntries(decodeBytes(raw), { requireComplete: true });
 	const header = loaded[0];
 	if (header?.type !== "session") throw new Error("Historical accounting requires an existing session header.");
-	if (previous && (previous.sessionId !== header.id || !matchesBytes(previous.source, raw, true)))
+	if (
+		previous &&
+		(previous.sessionId !== header.id ||
+			previous.source.path !== sessionFile ||
+			raw.length < previous.source.size ||
+			(raw.length === previous.source.size
+				? rawSha256 !== previous.source.sha256
+				: sha256Hex(raw.subarray(0, previous.source.size)) !== previous.source.sha256))
+	)
 		throw new FileSnapshotChangedError("Parent accounting source changed before reconciliation.");
 	const entries = loaded.filter((entry): entry is SessionEntry => entry.type !== "session");
 	// Historical accounting reads the session's evidence in its own home, and the evidence its entries inherited from
@@ -289,6 +337,7 @@ export async function reconcileSessionAccounting(
 			? [entry.data as SemanticUsageReport]
 			: [],
 	);
+	const semanticVersions = new Map<string, BigIntStats>();
 	const [workerEvidence, semanticGroups] = await Promise.all([
 		collectWorkerAccountingEvidenceWithSources(homeOf, header.id, entries),
 		readSemanticAccountingEvidence({
@@ -296,6 +345,7 @@ export async function reconcileSessionAccounting(
 			sessionId: header.id,
 			reports,
 			entries,
+			capturedVersions: semanticVersions,
 			// Where the session was made, by its file's directory: a bot session's bundle may be gone or still in the
 			// owner's home, while what an earlier build kept is in its bot's home.
 			legacyEvidenceDir: legacyBotSystemOneEvidenceDir(
@@ -304,13 +354,15 @@ export async function reconcileSessionAccounting(
 			),
 		}),
 	]);
+	const capturedVersions = new Map<string, BigIntStats>(workerEvidence.capturedVersions);
+	for (const [path, version] of semanticVersions) capturedVersions.set(path, version);
 	let groups: AccountingEvidenceGroup[] = [...workerEvidence.groups, ...semanticGroups];
 	const workerSources = workerEvidence.workerSources;
 	const missingTranscripts = workerEvidence.missingTranscripts;
 	const publicationSources = revisions({
 		version: 1,
 		sessionId: header.id,
-		source: { path: sessionFile, size: raw.length, sha256: sha256Hex(raw) },
+		source: sourceRevision,
 		createdAt: "",
 		groups,
 		workerSources,
@@ -350,7 +402,7 @@ export async function reconcileSessionAccounting(
 		version: 1,
 		sessionId: header.id,
 		createdAt: new Date().toISOString(),
-		source: { path: sessionFile, size: raw.length, sha256: sha256Hex(raw) },
+		source: sourceRevision,
 		groups,
 		workerSources,
 		missingTranscripts,
@@ -370,7 +422,20 @@ export async function reconcileSessionAccounting(
 		)
 			throw new FileSnapshotChangedError("Session changed before historical accounting publication.");
 		for (const source of publicationSources) {
-			if (
+			if (source.path === sessionFile) continue;
+			const captured = capturedVersions.get(source.path);
+			if (captured) {
+				let currentVersion: BigIntStats;
+				try {
+					currentVersion = statSync(source.path, { bigint: true });
+				} catch (error) {
+					if (isMissingFileError(error))
+						throw new FileSnapshotChangedError("Accounting evidence disappeared before publication.");
+					throw error;
+				}
+				if (!sameFileVersion(currentVersion, captured))
+					throw new FileSnapshotChangedError("Accounting evidence changed before publication.");
+			} else if (
 				!matchesBytes(source, readBoundedFileSync(source.path, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting evidence"))
 			)
 				throw new FileSnapshotChangedError("Accounting evidence changed before publication.");

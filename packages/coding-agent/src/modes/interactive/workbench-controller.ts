@@ -211,6 +211,7 @@ export class WorkbenchController {
 	private fileEffects = 0;
 	private executionLayout?: Omit<ExecutionLayout, "rows">;
 	private readonly executionLayouts = new Map<number, ExecutionLayout>();
+	private executionRev = 0;
 	private readingExecution = false;
 	/** A failed evaluation keeps its own row: it needs attention, unlike a routine judgment. */
 	private readonly systemOneFailures = new Map<string, Component>();
@@ -252,7 +253,7 @@ export class WorkbenchController {
 		this.observationTurn++;
 		this.submissionEpoch = undefined;
 		this.previews = [];
-		this.executionLayouts.clear();
+		this.clearExecutionLayouts();
 		this.executionLayout = undefined;
 		this.runningPreviews.clear();
 		this.resetSystemOneEvidence();
@@ -470,9 +471,14 @@ export class WorkbenchController {
 		if (observations.length) this.refreshExecution();
 	}
 
+	private clearExecutionLayouts(): void {
+		this.executionRev++;
+		this.executionLayouts.clear();
+	}
+
 	refreshExecution(): void {
 		if (this.disposed) return;
-		this.executionLayouts.clear();
+		this.clearExecutionLayouts();
 		const { current, retained, partial } = this.invocations.snapshot();
 		const inFlight = this.ports.activeForegroundCount?.() ?? 0;
 		const background = this.ports.activeBackgroundCount?.() ?? 0;
@@ -508,13 +514,18 @@ export class WorkbenchController {
 			...(background ? [`${background} in background`] : []),
 			...(this.fileEffects ? [`${this.fileEffects} file ${this.fileEffects === 1 ? "change" : "changes"}`] : []),
 		].join(" · ");
+		const controller = this;
 		this.view.setExecution({
 			cycle: this.previews,
 			meta: theme.fg("muted", accounting),
+			hasContent: () => this.previews.length > 0 || summary.length > 0,
+			get renderRevision() {
+				return controller.executionRev;
+			},
 			entries: () => this.executionLayout?.entries,
 			render: (width: number) => this.renderExecution(width, summary),
 			invalidate: () => {
-				this.executionLayouts.clear();
+				this.clearExecutionLayouts();
 				for (const { preview } of this.previews) preview.invalidate();
 			},
 		});
@@ -595,7 +606,7 @@ export class WorkbenchController {
 			return false;
 		target.slot.choice =
 			target.role === "more" ? "full" : target.slot.drawn === "collapsed" ? "expanded" : "collapsed";
-		this.executionLayouts.clear();
+		this.clearExecutionLayouts();
 		this.ports.requestPresentationRender();
 		return true;
 	}
@@ -933,23 +944,16 @@ export class WorkbenchController {
 
 	async copy(all: boolean): Promise<void> {
 		const requestId = ++this.copyRequestId;
+		const pane = interfaceText().panes.executionPane;
 		try {
 			const text = all ? fullConversationText(this.ports.messages()) : this.selectionText();
 			if (!text) {
-				this.ports.notice(
-					all
-						? interfaceText().panes.executionPane.copyNoConversation
-						: interfaceText().panes.executionPane.copySelectFirst,
-				);
+				this.ports.notice(all ? pane.copyNoConversation : pane.copySelectFirst);
 				return;
 			}
 			await this.ports.copy(text);
 			if (!this.disposed && requestId === this.copyRequestId)
-				this.ports.notice(
-					all
-						? interfaceText().panes.executionPane.copyConversation
-						: interfaceText().panes.executionPane.copySelection,
-				);
+				this.ports.notice(all ? pane.copyConversation : pane.copySelection);
 		} catch (error) {
 			if (!this.disposed && requestId === this.copyRequestId)
 				this.ports.notice(error instanceof Error ? error.message : String(error), true);

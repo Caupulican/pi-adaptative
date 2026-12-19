@@ -39,9 +39,10 @@ export function applyLaunchEnvironment(parsed: Args, env: NodeJS.ProcessEnv = pr
 
 /**
  * Whether this launch is an operator's interactive session that runs under runtime supervision: an
- * interactive terminal session of the main role, not a command, not a listing or export, and not a
- * startup benchmark (which measures the session in-process). Reads the environment the launch will
- * have, without changing the process's own.
+ * interactive terminal session of the main role, not a command, not a listing or export, and not
+ * explicitly marked unsupervised (e.g. for in-process `--cpu-prof`). `PI_STARTUP_BENCHMARK` stays
+ * supervised so it measures the real launch path. Reads the environment the launch will have,
+ * without changing the process's own.
  */
 export function isSupervisedInteractiveLaunch(
 	args: readonly string[],
@@ -53,7 +54,7 @@ export function isSupervisedInteractiveLaunch(
 	if (parsed.diagnostics.some((diagnostic) => diagnostic.type === "error")) return false;
 	if (resolveAppMode(parsed, stdinIsTTY) !== "interactive") return false;
 	if (parsed.help || parsed.listModels !== undefined || parsed.export) return false;
-	if (isTruthyEnvFlag(env.PI_STARTUP_BENCHMARK)) return false;
+	if (isTruthyEnvFlag(env.PI_UNSUPERVISED)) return false;
 	const launchEnv = { ...env };
 	applyLaunchEnvironment(parsed, launchEnv);
 	return getSessionRole(launchEnv) === "main";

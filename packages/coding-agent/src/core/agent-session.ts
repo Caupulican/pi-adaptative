@@ -522,8 +522,7 @@ export class AgentSession {
 	private _branchGeneration = 0;
 	/** Owns the lifetime of the one detached end-of-work reflection turn; see reflection-turn-lifecycle.ts. */
 	private readonly _reflectionTurnLifecycle: ReflectionTurnLifecycle;
-	/** Root-owned version transition state; construction performs no filesystem I/O. */
-	private readonly _durableLearningState: DurableLearningState | undefined;
+	private readonly _durableLearningState: DurableLearningState | undefined; // root-owned; skipped in ICM mode
 	/** Root current-turn reflection cue + explicit learning-apply/rollback compatibility path. */
 	private readonly _reflection: ReflectionController;
 	/** Durable goal lifecycle, accounting, and raw continuation loop. */
@@ -1021,7 +1020,8 @@ export class AgentSession {
 		this._timers = config.timers;
 		const pinHost = { isDisposed, warn: (message: string) => this.emitHostWarning(message) };
 		if (this._caps.answersForCheckout) void reportGithubOriginPinForSession(this._cwd, this.sessionManager, pinHost);
-		this._durableLearningState = this._caps.ownsLearning ? DurableLearningState.forAgentDir(agentDir) : undefined;
+		const legacyLearning = this._caps.ownsLearning && this.getMemorySystem() !== "icm";
+		this._durableLearningState = legacyLearning ? DurableLearningState.forAgentDir(agentDir) : undefined;
 		this._skillVault = new SkillVaultController({
 			getSkills: () => skillsForSessionRole(this._resourceLoader.getActiveSkills()),
 			getFullSkills: () => skillsForSessionRole(this._resourceLoader.getSkills().skills),
@@ -2006,7 +2006,7 @@ export class AgentSession {
 			getReportingRequirementClassifier: () =>
 				this._semanticPlane.controller ? this._unsettledLadder.judges.classifyReportingRequirement : undefined,
 			getAgentDir,
-			getDurableLearningState: () => this._durableLearningState,
+			getDurableLearningState: () => (this.getMemorySystem() === "icm" ? undefined : this._durableLearningState),
 			getRuntimeVersion: () => (VERSION_SOURCE_AVAILABLE ? VERSION : undefined),
 			getMemoryPolicyVersion: () => DURABLE_LEARNING_MEMORY_POLICY_VERSION,
 			warn: (message) => this._emit({ type: "warning", message }),
@@ -2456,7 +2456,8 @@ export class AgentSession {
 					signal,
 				),
 			getSystemOneController,
-			reviewNewCode: ({ toolName, args, cwd }) => this._unsettledLadder.codeDuplicates.review(toolName, args, cwd),
+			reviewNewCode: ({ toolName, args, cwd, signal }) =>
+				this._unsettledLadder.codeDuplicates.review(toolName, args, cwd, signal),
 			reviewPlan: ({ toolName, args }) => this._reviewPublishedPlan(toolName, args),
 			validateMutationAcceptance: (input) =>
 				this._projectRules.acceptMutation(input, this._edgeIntent.ruleAuthority),
@@ -2465,9 +2466,7 @@ export class AgentSession {
 				const objectiveId = this.objectiveMutationId();
 				for (const filePath of paths) this._mutationLedger.recordOwnedWrite(objectiveId, cwd, filePath);
 			},
-			noteShellMutation: () => {
-				this._mutationLedger.markShellUnsafe(this.objectiveMutationId());
-			},
+			noteShellMutation: () => this._mutationLedger.markShellUnsafe(this.objectiveMutationId()),
 			repositoryObserver: this._repositoryObserver,
 			getObjectiveId: () => this.objectiveMutationId(),
 			deliveryActive: () => {

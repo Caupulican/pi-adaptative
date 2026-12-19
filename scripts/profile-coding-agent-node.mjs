@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -36,6 +36,8 @@ Options:
   --runtime <name>       node, bun, or auto (default: auto)
   --agent-dir <dir>      Use a specific ${agentDirEnvName} for the benchmark run
   --isolated-agent-dir   Use a fresh temporary agent dir instead of the normal one
+  --in-process           Set PI_UNSUPERVISED=1 (use when --cpu-profile needs the CLI process directly)
+  --realistic            Use a seeded temp agent dir without --no-session/--no-extensions
   --no-offline           Do not force PI_OFFLINE=1 / PI_SKIP_VERSION_CHECK=1
   --skip-build           Reuse the current dist/cli.js without rebuilding first (Node only)
   --cpu-profile          Write CPU profiles for benchmark runs
@@ -43,6 +45,8 @@ Options:
 
 Notes:
   - By default the benchmark uses your normal configured agent dir, so global models/auth/settings work.
+  - Supervised mode is the default; --in-process sets PI_UNSUPERVISED=1 for direct CPU profiling.
+  - --realistic seeds a fresh temporary agent dir and omits --no-session/--no-extensions.
   - TUI mode measures startup until the interactive UI reaches first usable state.
   - RPC mode measures startup until a real get_state request receives a response, then closes stdin to exit cleanly.
   - CPU profiles are kept in the selected profile directory for later analysis.
@@ -66,6 +70,8 @@ function parseMode(value) {
 function parseStartupFlag(arg, takeValue, options) {
 	if (arg === "--no-offline") options.offline = false;
 	else if (arg === "--isolated-agent-dir") options.isolatedAgentDir = true;
+	else if (arg === "--in-process") options.inProcess = true;
+	else if (arg === "--realistic") options.realistic = true;
 	else if (arg === "--skip-build") options.build = false;
 	else if (arg === "--cpu-profile") options.cpuProfile = true;
 	else if (arg === "--mode") options.mode = parseMode(takeValue());
@@ -118,28 +124,45 @@ function summarize(values) {
 
 function parseStartupTimings(stderr) {
 	const lines = stderr.split(/\r?\n/);
-	const timings = new Map();
-	let inBlock = false;
+	const blocks = [];
+	let current;
 
 	for (const line of lines) {
 		if (line.includes("--- Startup Timings ---")) {
-			inBlock = true;
+			current = new Map();
 			continue;
 		}
-		if (!inBlock) {
+		if (!current) {
 			continue;
 		}
 		if (line.includes("------------------------")) {
-			break;
+			blocks.push(current);
+			current = undefined;
+			continue;
 		}
 		const match = line.match(/^\s+([^:]+):\s+(\d+)ms$/);
 		if (!match) {
 			continue;
 		}
-		timings.set(match[1], Number.parseInt(match[2], 10));
+		current.set(match[1], Number.parseInt(match[2], 10));
 	}
+	if (current && current.size > 0) blocks.push(current);
+	if (blocks.length <= 1) return blocks[0] ?? new Map();
 
-	return timings;
+	const labelCounts = new Map();
+	for (const block of blocks) {
+		for (const label of block.keys()) {
+			labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+		}
+	}
+	const merged = new Map();
+	for (let index = 0; index < blocks.length; index++) {
+		for (const [label, value] of blocks[index].entries()) {
+			const key = (labelCounts.get(label) ?? 0) > 1 ? `${label} (block ${index + 1})` : label;
+			merged.set(key, value);
+		}
+	}
+	return merged;
 }
 
 function summarizeTimingMaps(runs) {
@@ -228,12 +251,13 @@ async function runBuild() {
 	process.stdout.write(`Build completed in ${formatMs(performance.now() - startedAt)}\n`);
 }
 
-function getRuntimeCommand(runtime, mode, profileDir, profileName, cpuProfile) {
+function getRuntimeCommand(runtime, options, profileDir, profileName) {
 	const bun = runtime === "bun";
 	const args = [];
-	if (cpuProfile) args.push("--cpu-prof", `--cpu-prof-dir=${profileDir}`, `--cpu-prof-name=${profileName}`);
-	args.push(bun ? srcCliPath : distCliPath, "--no-session");
-	if (mode === "rpc") args.push("--mode", "rpc");
+	if (options.cpuProfile) args.push("--cpu-prof", `--cpu-prof-dir=${profileDir}`, `--cpu-prof-name=${profileName}`);
+	args.push(bun ? srcCliPath : distCliPath);
+	if (!options.realistic) args.push("--no-session");
+	if (options.mode === "rpc") args.push("--mode", "rpc");
 	return { executable: bun ? "bun" : process.execPath, args };
 }
 
@@ -247,6 +271,9 @@ function createBenchmarkEnv(options, isolatedAgentDir) {
 	if (options.mode === "tui") {
 		env[startupBenchmarkEnvName] = "1";
 	}
+	if (options.inProcess) {
+		env.PI_UNSUPERVISED = "1";
+	}
 	if (options.offline) {
 		env.PI_OFFLINE = "1";
 		env.PI_SKIP_VERSION_CHECK = "1";
@@ -258,7 +285,8 @@ function createBenchmarkRunContext(runIndex, options) {
 	const runNumber = runIndex + 1;
 	const suffix = String(runNumber).padStart(3, "0");
 	const profileName = `${options.label}-${suffix}.cpuprofile`;
-	const workRun = options.isolatedAgentDir ? acquireScriptWorkRun("benchmarks", "startup") : undefined;
+	const needsTempDir = options.isolatedAgentDir || options.realistic;
+	const workRun = needsTempDir ? acquireScriptWorkRun("benchmarks", "startup") : undefined;
 	const isolatedAgentDir = workRun ? join(workRun.path, "agent") : undefined;
 	return { runNumber, profileName, workRun, isolatedAgentDir };
 }
@@ -329,9 +357,14 @@ function watchRpcStartup(child, runNumber) {
 async function runBenchmarkRun({ runtime, runIndex, measuredIndex, options, profileDir }) {
 	const { runNumber, profileName, workRun, isolatedAgentDir } = createBenchmarkRunContext(runIndex, options);
 	try {
-		if (isolatedAgentDir) mkdirSync(isolatedAgentDir, { recursive: true });
+		if (isolatedAgentDir) {
+			mkdirSync(isolatedAgentDir, { recursive: true });
+			if (options.realistic) {
+				writeFileSync(join(isolatedAgentDir, "settings.json"), "{}\n", "utf8");
+			}
+		}
 		const rpc = options.mode === "rpc";
-		const command = getRuntimeCommand(runtime, options.mode, profileDir, profileName, options.cpuProfile);
+		const command = getRuntimeCommand(runtime, options, profileDir, profileName);
 		const child = spawn(command.executable, command.args, {
 			cwd: packageDir,
 			env: createBenchmarkEnv(options, isolatedAgentDir),
@@ -376,6 +409,8 @@ async function main() {
 			build: true,
 			runtime: "auto",
 			isolatedAgentDir: false,
+			inProcess: false,
+			realistic: false,
 			cpuProfile: false,
 		},
 		printHelp,
@@ -383,8 +418,8 @@ async function main() {
 	);
 	if (!options) return;
 
-	if (options.agentDir && options.isolatedAgentDir) {
-		throw new Error("--agent-dir and --isolated-agent-dir cannot be combined");
+	if (options.agentDir && (options.isolatedAgentDir || options.realistic)) {
+		throw new Error("--agent-dir cannot be combined with --isolated-agent-dir or --realistic");
 	}
 
 	if (options.mode === "tui" && (!process.stdin.isTTY || !process.stdout.isTTY)) {
@@ -440,10 +475,15 @@ async function main() {
 	const elapsedSummary = summarize(measuredRuns.map((run) => run.elapsedMs));
 	const timingSummaries = summarizeTimingMaps(measuredRuns);
 	const maxElapsedRun = measuredRuns.reduce((slowest, run) => (run.elapsedMs > slowest.elapsedMs ? run : slowest));
-	if (measuredRuns.length === 1) {
-		process.stdout.write("\nResult\n");
+	const writeHeader = (title) => {
+		process.stdout.write(`\n${title}\n`);
 		process.stdout.write(`  runtime:          ${runtime}\n`);
-		process.stdout.write(`  mode:             ${options.mode}\n`);
+		process.stdout.write(`  target:           ${options.mode}${options.realistic ? " (realistic)" : " (no-session)"}\n`);
+		process.stdout.write(`  mode:             ${options.inProcess ? "in-process" : "supervised"}\n`);
+		process.stdout.write(`  offline:          ${options.offline}\n`);
+	};
+	if (measuredRuns.length === 1) {
+		writeHeader("Result");
 		process.stdout.write(`  elapsed:          ${formatMs(measuredRuns[0].elapsedMs)}\n`);
 		for (const [label, summary] of timingSummaries.entries()) {
 			process.stdout.write(`  ${label}: ${formatMs(summary.median)}\n`);
@@ -454,9 +494,7 @@ async function main() {
 		return;
 	}
 
-	process.stdout.write("\nSummary\n");
-	process.stdout.write(`  runtime:          ${runtime}\n`);
-	process.stdout.write(`  mode:             ${options.mode}\n`);
+	writeHeader("Summary");
 	process.stdout.write(`  elapsed min:      ${formatMs(elapsedSummary.min)}\n`);
 	process.stdout.write(`  elapsed median:   ${formatMs(elapsedSummary.median)}\n`);
 	process.stdout.write(`  elapsed avg:      ${formatMs(elapsedSummary.avg)}\n`);

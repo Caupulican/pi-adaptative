@@ -60,8 +60,10 @@ export interface ContinuousChatTurnBoundary {
  */
 export const CONTINUOUS_CHAT_FOREGROUND_QUIET_MS = 2_000;
 
-/** Leave a second of the session's five-second memory shutdown budget for cancellation and lease release. */
-export const CONTINUOUS_CHAT_CLOSE_GRACE_MS = 4_000;
+/** Leave room inside the session's five-second memory shutdown budget for post-abort drain and lease release. */
+export const CONTINUOUS_CHAT_CLOSE_GRACE_MS = 2_500;
+/** Bound the post-abort drain wait so stop() completes within 4,000 ms total before lease release. */
+const CONTINUOUS_CHAT_ABORT_DRAIN_MS = 1_500;
 
 /** The earliest a hold's wake fires, so a hold that still reports itself at its own wake cannot spin dispatch. */
 const CONTINUOUS_CHAT_HOLD_MIN_WAKE_MS = 1_000;
@@ -444,7 +446,13 @@ export class ContinuousChatRuntime {
 			await runSettlesWithin(drained, CONTINUOUS_CHAT_CLOSE_GRACE_MS, this.timers);
 		}
 		this.abort.abort();
-		await drained;
+		const settled = await runSettlesWithin(drained, CONTINUOUS_CHAT_ABORT_DRAIN_MS, this.timers);
+		if (!settled) {
+			harnessLog.warn("memory", "continuous-chat work did not finish draining after abort", {
+				pendingJobs: this.jobs.size,
+				budgetMs: CONTINUOUS_CHAT_ABORT_DRAIN_MS,
+			});
+		}
 		// Last pass for claims that could not be recorded; one still unrecorded stays claimed for the next owner's recovery.
 		this.workReleases.close();
 		const unrecorded = await this.workReleases.retry({ report: false, lastChance: true });

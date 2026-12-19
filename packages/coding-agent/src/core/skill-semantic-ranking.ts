@@ -10,6 +10,7 @@ import type { SkillHeader } from "./skill-header-discovery.ts";
 import { withinPlanRequestBound } from "./system-one/plan-request-bound.ts";
 
 export const SKILL_RANKING_TIMEOUT_MS = 3_000;
+export const TURN_SKILL_RANKING_TIMEOUT_MS = 1_500;
 const OUTAGE_COOLDOWN_MS = 10_000;
 const RESULT_TTL_MS = 120_000;
 const MAX_RESULTS = 16;
@@ -29,6 +30,7 @@ interface RankRequest {
 	readonly evaluationScope?: SemanticEvaluationScope;
 	readonly signal?: AbortSignal;
 	readonly timeoutMs?: number;
+	readonly armCooldown?: boolean;
 }
 
 type DecisiveRanking = { readonly kind: "match"; readonly name: string } | { readonly kind: "no_match" };
@@ -166,7 +168,7 @@ export class SkillSemanticRanking {
 				.catch((): Ranking => ({ kind: "unavailable" }))
 				.then((result) => {
 					if (controller.signal.aborted || this.state !== state) return result;
-					if (result.kind === "unavailable" && input.timeoutMs === undefined) {
+					if (result.kind === "unavailable" && (input.armCooldown ?? input.timeoutMs === undefined)) {
 						state.unavailableUntil = this.now() + OUTAGE_COOLDOWN_MS;
 					}
 					if (result.kind === "match" || result.kind === "no_match") {

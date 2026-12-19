@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 /**
- * Turn the long-session profile report (host-session-profile.txt, written by
- * the host long-session profile test, removed 2026-10-04 and rebuilt by area) into Markdown plus
- * ADVISORY GitHub warning annotations. Never fails: the profile job is a monitor the owner fires
- * on demand to see where the harness stands, not a merge gate.
+ * Turn a long-session profile report (format produced by the historical host long-session profiler,
+ * removed 2026-10-04) into Markdown plus warning annotations. Advisory by default; pass
+ * `--fail-on-growth` to exit 1 when an eligible timing row or memory pressure row exceeds `--warn-ratio`.
  *
  * A row's growth is its last decile over its warm baseline -- the median of deciles two to five --
  * so JIT warm-up in the first tenth of calls does not read as growth. A flat row is ~1.0; a
@@ -11,11 +10,11 @@
  * hide growth in the last decile; the full decile row in the report artifact shows the shape.
  *
  * Usage: node scripts/report-long-session-growth.mjs <host-session-profile.txt> [host-session-pressure.txt]
- *        [--warn-ratio 2] [--min-n 40] [--request-budget-ms 25] [--tool-budget-ms 15]
+ *        [--warn-ratio 2] [--min-n 40] [--request-budget-ms 25] [--tool-budget-ms 15] [--fail-on-growth]
  *
  * The optional second positional argument is the pressure report written alongside the profile
- * (host-session-pressure.txt, from the same test): when given, an advisory rss/heapUsed growth
- * table and the pressure totals line are appended. Omit it to keep the original single-file output.
+ * (host-session-pressure.txt): when given, an rss/heapUsed growth table and the pressure totals line
+ * are appended. Omit it to keep the original single-file output.
  */
 import { readFileSync } from "node:fs";
 
@@ -26,13 +25,16 @@ let minN = 40;
 // Absolute advisory budgets for the warm baseline, in ms: the level a series sits at even when flat.
 let requestBudgetMs = 25;
 let toolBudgetMs = 15;
+let failOnGrowth = false;
 for (let i = 0; i < args.length; i++) {
 	if (args[i] === "--warn-ratio") warnRatio = Number(args[++i]);
 	else if (args[i] === "--min-n") minN = Number(args[++i]);
 	else if (args[i] === "--request-budget-ms") requestBudgetMs = Number(args[++i]);
 	else if (args[i] === "--tool-budget-ms") toolBudgetMs = Number(args[++i]);
+	else if (args[i] === "--fail-on-growth") failOnGrowth = true;
 	else positional.push(args[i]);
 }
+let growthDetected = false;
 const [file, pressureFile] = positional;
 if (!file) {
 	console.error("report-long-session-growth: report path required");
@@ -82,6 +84,7 @@ for (const row of rows) {
 		console.log(`::warning title=Long-session cost::${row.name}: warm baseline ${baseline.toFixed(1)}ms exceeds the ${budget}ms advisory budget`);
 	}
 	if (eligible && result.status === "⚠ growing") {
+		growthDetected = true;
 		console.log(`::warning title=Long-session growth::${row.name}: peak decile ${peak.toFixed(1)}ms, last ${last.toFixed(1)}ms vs warm baseline ${baseline.toFixed(1)}ms (${peakGrowth.toFixed(2)}x peak over ${row.n} calls) exceeds ${warnRatio}x`);
 	}
 }
@@ -90,9 +93,9 @@ for (const line of text.split("\n")) {
 }
 console.log("");
 
-// Advisory memory growth, from the pressure report's decile table: same warm-baseline/peak method
-// as the timing rows above, applied to rss and heapUsed instead of per-call ms. Warnings only --
-// this never fails the run, matching the timing table's contract.
+// Memory growth from the pressure report's decile table: same warm-baseline/peak method as the
+// timing rows above, applied to rss and heapUsed instead of per-call ms. Advisory unless
+// --fail-on-growth is passed.
 if (pressureFile) {
 	const pressureText = readFileSync(pressureFile, "utf-8");
 	const rssDeciles = [];
@@ -118,6 +121,7 @@ if (pressureFile) {
 			`| ${name} | ${baseline.toFixed(1)} | ${last.toFixed(1)} | ${peak.toFixed(1)} | ${growth.toFixed(2)}x | ${peakGrowth.toFixed(2)}x | ${status} |`,
 		);
 		if (status === "⚠ growing") {
+			growthDetected = true;
 			console.log(
 				`::warning title=Long-session memory growth::${name}: peak decile ${peak.toFixed(1)}MB, last ${last.toFixed(1)}MB vs warm baseline ${baseline.toFixed(1)}MB (${peakGrowth.toFixed(2)}x peak) exceeds ${warnRatio}x`,
 			);
@@ -125,4 +129,8 @@ if (pressureFile) {
 	}
 	if (totalsLine) console.log(`\n${totalsLine}`);
 	console.log("");
+}
+
+if (failOnGrowth && growthDetected) {
+	process.exit(1);
 }

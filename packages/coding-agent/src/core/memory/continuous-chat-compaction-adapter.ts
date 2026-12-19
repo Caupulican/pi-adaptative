@@ -52,6 +52,7 @@ import { renderContinuousChatViewBlocks } from "./continuous-chat-projection.ts"
 import { CONTINUOUS_CHAT_SYSTEM_PROMPT } from "./continuous-chat-prompt.ts";
 import type { ContinuousChatSummaryModelResolution } from "./continuous-chat-settings.ts";
 import {
+	ContinuousChatAccountingBusy,
 	ContinuousChatAccountingClaimWriteError,
 	type ContinuousChatAccountingRepairResult,
 	ContinuousChatAccountingUnresolved,
@@ -153,6 +154,8 @@ export interface ContinuousChatCompactionAdapterDeps {
 	onAccountingHoldObserved?(diagnostic: ContinuousChatAccountingHoldDiagnostic | undefined): void;
 }
 
+const UNMETERED_SUMMARY_SLOTS = 4;
+
 export class ContinuousChatCompactionAdapter implements ContinuousChatCompactionAdapterPort {
 	private readonly deps: ContinuousChatCompactionAdapterDeps;
 	private readonly timers: TimerPort;
@@ -185,6 +188,13 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 
 	private accountingKey(model: CacheLaneModel, sessionId: string): string {
 		return sha256Json([sessionId, model.provider, model.id, model.api, model.baseUrl]);
+	}
+
+	private accountingKeys(model: CacheLaneModel, sessionId: string, metered: boolean): string[] {
+		if (metered) return [this.accountingKey(model, sessionId)];
+		return Array.from({ length: UNMETERED_SUMMARY_SLOTS }, (_, slot) =>
+			sha256Json([sessionId, model.provider, model.id, model.api, model.baseUrl, slot]),
+		);
 	}
 
 	/** Whether a summary on `model` counts against the daily dollar limit (`countsAgainstDollars`). */
@@ -266,13 +276,23 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		}
 	}
 
-	private accountingHold(key: string): ContinuousChatAccountingWait {
-		this.flushSettlements();
+	private waitForKey(key: string): ContinuousChatAccountingWait {
 		try {
 			return this.deps.spend.accountingWait(key);
 		} catch {
 			return DEFAULT_RETRY_POLICY.maxDelayMs;
 		}
+	}
+
+	private accountingHoldForKeys(keys: readonly string[]): ContinuousChatAccountingWait {
+		this.flushSettlements();
+		let best: ContinuousChatAccountingWait | undefined;
+		for (const key of keys) {
+			const wait = this.waitForKey(key);
+			if (wait === 0) return 0;
+			if (best === undefined || best === "in-flight" || (typeof wait === "number" && wait < best)) best = wait;
+		}
+		return best ?? "in-flight";
 	}
 
 	private accountingAdmission(key: string, identity: SemanticUsageLedgerIdentity, metered: boolean): string {
@@ -282,6 +302,36 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			if (error instanceof ContinuousChatAccountingClaimWriteError) this.settleAccounting(key, error.token, false);
 			throw new ContinuousChatAccountingHold(error);
 		}
+	}
+
+	private claimAvailableSlot(
+		keys: readonly string[],
+		identity: SemanticUsageLedgerIdentity,
+		metered: boolean,
+	): { key: string; token: string } {
+		if (keys.length === 1) {
+			const key = keys[0]!;
+			return { key, token: this.accountingAdmission(key, identity, metered) };
+		}
+		this.flushSettlements();
+		let lastBusy: unknown;
+		for (const key of keys) {
+			if (this.waitForKey(key) !== 0) continue;
+			try {
+				return { key, token: this.deps.spend.claim(key, identity, metered) };
+			} catch (error) {
+				if (error instanceof ContinuousChatAccountingClaimWriteError) {
+					this.settleAccounting(key, error.token, false);
+					throw new ContinuousChatAccountingHold(error);
+				}
+				if (error instanceof ContinuousChatAccountingBusy) {
+					lastBusy = error;
+					continue;
+				}
+				throw new ContinuousChatAccountingHold(error);
+			}
+		}
+		throw new ContinuousChatAccountingHold(lastBusy);
 	}
 
 	validate(): void {
@@ -347,9 +397,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		if (!summary.ok) {
 			return { message: summary.reason, reasons: ["configuration"], retryInMs: DEFAULT_RETRY_POLICY.maxDelayMs };
 		}
+		const metered = this.metered(summary.model);
 		let spend: string | undefined;
 		try {
-			spend = meter.hold(this.metered(summary.model));
+			spend = meter.hold(metered);
 		} catch (error) {
 			const diagnostic =
 				error instanceof ContinuousChatAccountingUnresolved ? this.checkAccountingHealth() : undefined;
@@ -364,8 +415,8 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			};
 		}
 		const providerWaitMs = this.providerHoldUntil - this.timers.now();
-		const accountingWait = this.accountingHold(
-			this.accountingKey(summary.model, this.deps.usage().captureOrigin().sessionId),
+		const accountingWait = this.accountingHoldForKeys(
+			this.accountingKeys(summary.model, this.deps.usage().captureOrigin().sessionId, metered),
 		);
 		if (spend === undefined && providerWaitMs <= 0 && accountingWait === 0) {
 			if (this.lastObservedAccountingHoldKey !== undefined) this.checkAccountingHealth();
@@ -493,8 +544,9 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		const head = this.deps.prefixHead();
 		const { model: pinnedModel, thinkingLevel: pinnedThinking } = this.summaryResolution();
 		const pinned: PinnedSummary = { model: pinnedModel, thinkingLevel: pinnedThinking };
-		const accountingKey = this.accountingKey(pinnedModel, capturedOrigin.sessionId);
 		const metered = this.metered(pinnedModel);
+		const accountingKeys = this.accountingKeys(pinnedModel, capturedOrigin.sessionId, metered);
+		let accountingKey = accountingKeys[0]!;
 		const view: Message = {
 			role: "user",
 			content: renderContinuousChatViewBlocks(prefix.view, prefix.viewCache),
@@ -505,12 +557,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			send: async ({ task, correction }, signal) => {
 				signal?.throwIfAborted();
 				closing?.throwIfAborted();
-				if (this.accountingHold(accountingKey) !== 0) throw new ContinuousChatAccountingHold();
-				let reservedToken: string | undefined = this.accountingAdmission(
-					accountingKey,
-					accountingIdentity,
-					metered,
-				);
+				if (this.accountingHoldForKeys(accountingKeys) !== 0) throw new ContinuousChatAccountingHold();
+				const initialClaim = this.claimAvailableSlot(accountingKeys, accountingIdentity, metered);
+				accountingKey = initialClaim.key;
+				let reservedToken: string | undefined = initialClaim.token;
 				let usage: CompletionResponseUsage;
 				try {
 					usage = new CompletionResponseUsage(
@@ -551,7 +601,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 									if (
 										(admission && !admission.available()) ||
 										this.providerHoldUntil > this.timers.now() ||
-										(reservedToken === undefined && this.accountingHold(accountingKey) !== 0)
+										(reservedToken === undefined && this.accountingHoldForKeys(accountingKeys) !== 0)
 									)
 										throw new ContinuousChatAccountingHold();
 									usage.assertAvailable();
@@ -587,11 +637,21 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 								providerResponseObserver: {
 									begin: (requestModel, requestSignal) => {
 										let token: string | undefined;
+										let admittedKey = accountingKey;
 										try {
-											token =
-												reservedToken ??
-												this.accountingAdmission(accountingKey, accountingIdentity, metered);
-											reservedToken = undefined;
+											if (reservedToken !== undefined) {
+												token = reservedToken;
+												reservedToken = undefined;
+											} else {
+												const claimed = this.claimAvailableSlot(
+													accountingKeys,
+													accountingIdentity,
+													metered,
+												);
+												admittedKey = claimed.key;
+												accountingKey = admittedKey;
+												token = claimed.token;
+											}
 											const admittedToken = token;
 											let returnReservation: (() => void) | undefined;
 											let observedAtMs: number | undefined;
@@ -605,7 +665,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 													if (settlement.undispatched === true) {
 														returnReservation?.();
 														return this.settleAccounting(
-															accountingKey,
+															admittedKey,
 															admittedToken,
 															false,
 															undefined,
@@ -626,7 +686,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 														});
 													}
 													return this.settleAccounting(
-														accountingKey,
+														admittedKey,
 														admittedToken,
 														settlement.error === undefined,
 														settlement.measuredCostUsd,
@@ -644,7 +704,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 														returnReservation = admission?.reserve();
 														if (admission && !returnReservation) throw new ContinuousChatAccountingHold();
 														try {
-															this.deps.spend.attempt(accountingKey, admittedToken, metered);
+															this.deps.spend.attempt(admittedKey, admittedToken, metered);
 														} catch (error) {
 															returnReservation?.();
 															throw error;
@@ -683,7 +743,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 											};
 										} catch (error) {
 											admittedInFlight = false;
-											if (token) this.settleAccounting(accountingKey, token, false);
+											if (token) this.settleAccounting(admittedKey, token, false);
 											if (error instanceof CompletionAccountingAdmissionError) {
 												accountingRejection = new ContinuousChatAccountingHold(error);
 												throw accountingRejection;

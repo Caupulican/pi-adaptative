@@ -49,7 +49,14 @@ import { projectParentInputs } from "../src/core/parent-input-projection.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
 import { buildRequestSnapshotInput } from "../src/core/request-snapshot-fingerprints.ts";
 import type { SkillPromptSection } from "../src/core/skill-header-discovery.ts";
-import { DISCOVERED_SKILL_RECORD_KIND_PREFIX, discoveredSkillDigest } from "../src/core/skill-header-record.ts";
+import {
+	ACTIVE_SKILL_RECORD_KIND,
+	ACTIVE_SKILL_RECORD_KIND_PREFIX,
+	activeSkillClearedText,
+	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
+	discoveredSkillDigest,
+	replayableActiveSkill,
+} from "../src/core/skill-header-record.ts";
 import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
@@ -58,7 +65,8 @@ import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-r
 import { PROACTIVE_ANGLE_CUSTOM_TYPE, parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
-import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
+import { transientRecordDigest } from "../src/kernel/transient-record-decision.ts";
+import { HOST_REQUEST_ONLY_DETAILS, TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 const model: Model<Api> = {
@@ -1180,4 +1188,121 @@ it("a frame limit cannot authorize a different request surface or a changed mess
 		expect(custody.classify({ ...change, ...other }).classification).toBe("unsanctioned");
 		expect(custody.classify(change).classification).toBe("unsanctioned");
 	}
+});
+
+describe("active_skill_context:* prefix retention and refusal codes", () => {
+	function activeSkillRecord(name: string, section: string, recordId = name) {
+		const content = `${section}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`;
+		return createCustomMessage(
+			`${ACTIVE_SKILL_RECORD_KIND_PREFIX}${recordId}`,
+			content,
+			false,
+			{
+				superseding: true,
+				digest: transientRecordDigest(section),
+				record: { v: 1, k: ACTIVE_SKILL_RECORD_KIND, name },
+			},
+			new Date(100 + section.length).toISOString(),
+		);
+	}
+
+	function activeSkillClear(name: string, recordId = name) {
+		const section = activeSkillClearedText(recordId);
+		return createCustomMessage(
+			`${ACTIVE_SKILL_RECORD_KIND_PREFIX}${recordId}`,
+			`${section}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`,
+			false,
+			{ superseding: true, digest: transientRecordDigest(section) },
+			new Date(200 + name.length).toISOString(),
+		);
+	}
+
+	it("validates replayable active skill records and rejects tampered envelopes", () => {
+		const valid = activeSkillRecord("deploy", "ACTIVE SKILL deploy\nUse blue/green.");
+		expect(replayableActiveSkill(valid)).toBe(transientRecordDigest("ACTIVE SKILL deploy\nUse blue/green."));
+		const cleared = activeSkillClear("deploy");
+		expect(replayableActiveSkill(cleared)).toBeNull();
+		expect(
+			replayableActiveSkill({
+				...valid,
+				details: { ...(valid.details as Record<string, unknown>), digest: "bad-digest" },
+			}),
+		).toBeUndefined();
+		expect(
+			replayableActiveSkill({
+				...valid,
+				details: { ...(valid.details as Record<string, unknown>), packed: true },
+			}),
+		).toBeUndefined();
+		expect(
+			replayableActiveSkill({
+				...valid,
+				details: { ...(valid.details as Record<string, unknown>), superseding: false },
+			}),
+		).toBeUndefined();
+	});
+
+	it("retains active_skill_context across mid-turn load, cross-turn carry, and unload clear", async () => {
+		const f = fixture(true);
+		const rebuilds: string[] = [];
+		f.controls.onTurnFrameRebuilt = (reason) => rebuilds.push(reason);
+		const skill = activeSkillRecord("deploy", "ACTIVE SKILL deploy\nUse blue/green.");
+
+		await f.begin("Start deploy planning.");
+		await f.send([{ type: "toolCall", name: "skill", id: "load", arguments: { name: "deploy" } }]);
+		f.transient.push(skill);
+		await f.send();
+		const midTurnWire = f.wires.at(-1)!.messages;
+		expect(providerMessagePrefix(midTurnWire)?.count).toBe(f.wires[0]!.messages.length);
+		expect(JSON.stringify(midTurnWire)).toContain("Use blue/green.");
+
+		// Unchanged carry across turns appends no duplicate skill record.
+		await f.begin("Continue deploy.");
+		await f.send();
+		const carryWire = f.wires.at(-1)!.messages;
+		expect(providerMessagePrefix(carryWire)?.count).toBe(midTurnWire.length);
+		const occurrences = JSON.stringify(carryWire).match(/Use blue\/green\./g) ?? [];
+		expect(occurrences).toHaveLength(1);
+
+		// Unload with valid clear record keeps prefix intact and appends the clear.
+		f.transient[0] = activeSkillClear("deploy");
+		await f.begin("Wrap up.");
+		await f.send();
+		const clearWire = f.wires.at(-1)!.messages;
+		expect(providerMessagePrefix(clearWire)?.count).toBe(carryWire.length);
+		expect(JSON.stringify(clearWire)).toContain("no longer active");
+		expect(rebuilds).toEqual([]);
+	});
+
+	it("rebuilds with missing_skill_clear on out-of-band removal and with fixed_head_changed on authority_context edit", async () => {
+		const f = fixture(true);
+		const rebuilds: string[] = [];
+		f.controls.onTurnFrameRebuilt = (reason) => rebuilds.push(reason);
+		f.frameRecords.push(activeSkillRecord("deploy", "ACTIVE SKILL deploy\nRules."));
+		await f.begin("Turn 1.");
+		await f.send();
+		f.frameRecords.length = 0;
+		await f.begin("Turn 2.");
+		await f.send();
+		expect(rebuilds.at(-1)).toContain("missing_skill_clear");
+
+		const f2 = fixture(true);
+		const authRebuilds: string[] = [];
+		f2.controls.onTurnFrameRebuilt = (reason) => authRebuilds.push(reason);
+		f2.frameRecords.push(
+			createCustomMessage("authority_context", "scope-a", false, undefined, new Date(0).toISOString()),
+		);
+		await f2.begin("Turn 1.");
+		await f2.send();
+		f2.frameRecords[0] = createCustomMessage(
+			"authority_context",
+			"scope-b",
+			false,
+			undefined,
+			new Date(0).toISOString(),
+		);
+		await f2.begin("Turn 2.");
+		await f2.send();
+		expect(authRebuilds.at(-1)).toContain("fixed_head_changed");
+	});
 });

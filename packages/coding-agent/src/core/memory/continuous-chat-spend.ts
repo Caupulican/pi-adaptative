@@ -167,6 +167,12 @@ export class ContinuousChatSpendMeter {
 			if (!Number.isFinite(state.archivedMeasuredUsd)) throw new Error("Continuous-chat archived spend overflow.");
 			state.day = day;
 			state.usd = 0;
+			const now = this.timers.now();
+			for (const [key, circuit] of Object.entries(state.circuits)) {
+				if (circuit.status === "held" && !circuit.pendingAck && !circuit.pendingCancel && circuit.until <= now) {
+					delete state.circuits[key];
+				}
+			}
 		}
 	}
 

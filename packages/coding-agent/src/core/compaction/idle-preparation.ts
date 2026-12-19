@@ -12,6 +12,7 @@ interface Preparation {
 	readonly abort: AbortController;
 	readonly settingsKey: string;
 	readonly done: Promise<boolean>;
+	isStillValid?: () => boolean;
 }
 
 type Pending = { kind: "timer" | "runtime"; settingsKey: string; view: Armed; stop: () => void };
@@ -62,7 +63,8 @@ export class IdlePreparation {
 		view: Armed,
 		settingsKey: string,
 		runtime: Pick<RuntimeGenerationAdmission, "subscribeAvailability" | "tryAdmitWork">,
-		prepare: (signal: AbortSignal) => Promise<boolean>,
+		prepare: (signal: AbortSignal, setStillValid?: (check: () => boolean) => void) => Promise<boolean>,
+		isStillValid?: () => boolean,
 	): void {
 		this.disarm();
 		if (this.job) return;
@@ -81,10 +83,15 @@ export class IdlePreparation {
 			const job: Preparation = {
 				abort,
 				settingsKey,
+				isStillValid,
 				done: Promise.resolve().then(async () => {
 					let prepared = false;
 					try {
-						prepared = !abort.signal.aborted && (await prepare(abort.signal));
+						prepared =
+							!abort.signal.aborted &&
+							(await prepare(abort.signal, (check) => {
+								job.isStillValid = check;
+							}));
 						return prepared && !abort.signal.aborted;
 					} finally {
 						reader.release();

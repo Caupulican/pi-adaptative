@@ -100,7 +100,7 @@ export class RuntimeArtifactStore {
 		});
 		let entries = 0;
 		let bytes = 0;
-		const copies: Array<{ source: string; target: string }> = [];
+		const copies: Array<{ source: string; target: string; stat: BigIntStats }> = [];
 		const links: string[] = [];
 		const inside = (path: string): string => {
 			const child = relative(root, path);
@@ -112,7 +112,7 @@ export class RuntimeArtifactStore {
 			if (basename(dirname(source)) === "node_modules" && [".cache", ".vite"].includes(basename(source))) return;
 			if (++entries > MAX_RUNTIME_ARTIFACT_ENTRIES || depth > 64)
 				throw new Error("Runtime snapshot entry/depth limit exceeded.");
-			const stat = lstatSync(source);
+			const stat = lstatSync(source, { bigint: true });
 			if (stat.isSymbolicLink()) {
 				// Match fs/promises.realpath's native spelling (Windows 8.3 aliases differ otherwise).
 				const resolved = realpathSync.native(source);
@@ -128,7 +128,7 @@ export class RuntimeArtifactStore {
 				// The origin can be a read-only installed release (0555). A snapshot is privately
 				// staged and must still be able to create its descendants, so preserve the source
 				// mode while ensuring the owning process can traverse and populate the copy.
-				mkdirSync(destination, { recursive: true, mode: stat.mode | 0o700 });
+				mkdirSync(destination, { recursive: true, mode: Number(stat.mode) | 0o700 });
 				for (const child of readBoundedDirectoryNamesSync(
 					source,
 					Math.max(1, MAX_RUNTIME_ARTIFACT_ENTRIES - entries),
@@ -136,9 +136,9 @@ export class RuntimeArtifactStore {
 				))
 					visit(join(source, child), join(destination, child), depth + 1);
 			} else if (stat.isFile()) {
-				bytes += stat.size;
+				bytes += Number(stat.size);
 				if (bytes > 1024 * 1024 * 1024) throw new Error("Runtime snapshot exceeds 1 GiB.");
-				copies.push({ source, target: destination });
+				copies.push({ source, target: destination, stat });
 			} else throw new Error(`Unsupported runtime file type: ${source}`);
 		};
 		try {
@@ -173,7 +173,7 @@ export class RuntimeArtifactStore {
 					for (;;) {
 						const item = copies[index++];
 						if (!item) break;
-						await this.materialize(item.source, item.target, linkable, shards);
+						await this.materialize(item.source, item.target, item.stat, linkable, shards);
 					}
 				}),
 			);
@@ -201,11 +201,12 @@ export class RuntimeArtifactStore {
 	private async materialize(
 		source: string,
 		target: string,
+		initialStat: BigIntStats,
 		pool: string | undefined,
 		shards: Set<string>,
 	): Promise<void> {
 		for (let attempt = 1; attempt <= RUNTIME_FILE_CAPTURE_ATTEMPTS; attempt++) {
-			const before = await lstat(source, { bigint: true });
+			const before = attempt === 1 ? initialStat : await lstat(source, { bigint: true });
 			if (!before.isFile()) throw new Error(`Runtime source is no longer a regular file: ${source}`);
 			const version = fileVersion(before);
 			let pooled: string | undefined;
@@ -242,7 +243,6 @@ export class RuntimeArtifactStore {
 
 	/** Links a pooled copy into a generation; false when the pool does not hold it. */
 	private linkPooled(pooled: string, target: string): boolean {
-		if (!lstatSync(pooled, { throwIfNoEntry: false })) return false;
 		try {
 			linkSync(pooled, target);
 			return true;

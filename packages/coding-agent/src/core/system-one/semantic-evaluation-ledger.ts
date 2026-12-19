@@ -447,8 +447,16 @@ export const NOUL_BAND_LABEL: Readonly<Record<NoulBand, string>> = Object.freeze
 	hard_fail: "fail",
 });
 
+export interface SemanticVerdictOptions {
+	/** Consumer settles ambiguous boolean middle bands locally, so they do not record open doubts. */
+	readonly selfSettledMiddleBand?: boolean;
+}
+
 /** What a raw evaluation decided, without inventing a judgment it did not make. */
-export function verdictFromEvaluation(evaluation: DecisionEvaluation): {
+export function verdictFromEvaluation(
+	evaluation: DecisionEvaluation,
+	options?: SemanticVerdictOptions,
+): {
 	verdict?: string;
 	reasons: readonly string[];
 	questionStates: readonly SemanticQuestionState[];
@@ -467,7 +475,7 @@ export function verdictFromEvaluation(evaluation: DecisionEvaluation): {
 				line = `${id}: P(yes)=${result.probabilityTrue.toFixed(2)} · ${NOUL_BAND_LABEL[result.band]} (${
 					result.direction === "required_false" ? "needs no" : "needs yes"
 				})`;
-				uncertain = result.band === "ambiguous";
+				uncertain = result.band === "ambiguous" && options?.selfSettledMiddleBand !== true;
 				break;
 			}
 			case "choice": {

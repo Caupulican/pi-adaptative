@@ -16,6 +16,8 @@ export interface PeerAdvisorConfiguration {
 	enabled: boolean;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	timeoutMs?: number;
+	planThinkingLevel?: ThinkingLevel;
 	error?: string;
 	revision: number;
 }
@@ -85,6 +87,8 @@ export class PeerReviewSelection {
 			current.enabled !== expected.enabled ||
 			current.model !== expected.model ||
 			current.thinkingLevel !== expected.thinkingLevel ||
+			current.timeoutMs !== expected.timeoutMs ||
+			current.planThinkingLevel !== expected.planThinkingLevel ||
 			current.error !== expected.error
 		)
 			throw new Error("Peer settings changed; review selection is stale.");
@@ -109,10 +113,15 @@ export class PeerReviewSelection {
 		if (!settings.enabled) return { ok: false, reason: "Peer is disabled. Enable it in /settings > Peer." };
 		if (settings.model && request?.peer && request.peer !== settings.model)
 			return { ok: false, reason: `Peer is set to ${settings.model}; omit peer or use the configured model.` };
-		if (settings.thinkingLevel && request?.thinkingLevel && request.thinkingLevel !== settings.thinkingLevel)
+		const isPlanOrConsult = !request || request.stage === "plan";
+		const pinnedThinking =
+			isPlanOrConsult && settings.planThinkingLevel !== undefined
+				? settings.planThinkingLevel
+				: settings.thinkingLevel;
+		if (pinnedThinking && request?.thinkingLevel && request.thinkingLevel !== pinnedThinking)
 			return {
 				ok: false,
-				reason: `Peer thinking is set to ${settings.thinkingLevel}; omit thinkingLevel or use that level.`,
+				reason: `Peer thinking is set to ${pinnedThinking}; omit thinkingLevel or use that level.`,
 			};
 		if (!lead) return { ok: false, reason: "No foreground model is available for an independent review." };
 		// An unpinned consultation stays on the current lead. Never grant it the pinned-model pool exception.
@@ -136,7 +145,7 @@ export class PeerReviewSelection {
 					"Automatic context cannot cross the lead provider, API or endpoint. Use peer review with explicitly selected evidence.",
 			};
 		const thinkingLevel =
-			settings.thinkingLevel ??
+			pinnedThinking ??
 			request?.thinkingLevel ??
 			(!request && !settings.model ? lead.thinkingLevel : resolveModelThinkingLevel(candidate.model, undefined));
 		if (request?.selection === "stronger" && sameReviewModel(lead.model.id, candidate.model.id))

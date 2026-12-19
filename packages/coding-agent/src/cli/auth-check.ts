@@ -51,12 +51,24 @@ export function parseAuthCheckArgs(args: string[]): AuthCheckOptions {
 
 /** Upgrade stored, provider-owned model catalogs before CLI model selection on an online launch. */
 export async function refreshStaleModelCatalogs(storage: AuthStorage): Promise<void> {
+	const staleProviders: string[] = [];
+	const seen = new Set<string>();
 	for (const provider of storage.getOAuthProviders()) {
+		if (seen.has(provider.id)) continue;
 		if (!provider.modifyModels || storage.get(provider.id)?.type !== "oauth") continue;
 		if (!storage.getAuthStatus(provider.id).oauth?.metadataStale) continue;
-		const report = await checkProviderAuth(provider.id, storage);
+		seen.add(provider.id);
+		staleProviders.push(provider.id);
+	}
+	const results = await Promise.all(
+		staleProviders.map(async (providerId) => ({
+			providerId,
+			report: await checkProviderAuth(providerId, storage),
+		})),
+	);
+	for (const { providerId, report } of results) {
 		if (report.error || report.metadataStale) {
-			console.error(`Could not refresh the ${provider.id} model catalog. Using cached models.`);
+			console.error(`Could not refresh the ${providerId} model catalog. Using cached models.`);
 		}
 	}
 }
@@ -173,10 +185,12 @@ export async function runAuthCheck(
 		}
 	}
 
-	for (const provider of Array.from(providersToCheck).sort()) {
-		const report = await checkProviderAuth(provider, storage, { noRefresh: options.noRefresh });
-		reports.push(report);
-	}
+	const checked = await Promise.all(
+		Array.from(providersToCheck)
+			.sort()
+			.map((provider) => checkProviderAuth(provider, storage, { noRefresh: options.noRefresh })),
+	);
+	reports.push(...checked);
 
 	const success = reports.every(
 		(r) =>

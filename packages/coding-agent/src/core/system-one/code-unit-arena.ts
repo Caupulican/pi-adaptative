@@ -176,7 +176,7 @@ function bisect(sorted: Int32Array, value: number, from = 0, to = sorted.length)
 	return -1;
 }
 
-function sortedIntersection(
+export function sortedIntersection(
 	a: Int32Array,
 	aFrom: number,
 	aTo: number,

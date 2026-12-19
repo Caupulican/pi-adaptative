@@ -1,8 +1,24 @@
 import { isOfflineModeEnabled } from "./managed-tool-policy.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
 
+const LATEST_REDIRECT_URL = "https://github.com/Caupulican/pi-adaptative/releases/latest";
 const LATEST_VERSION_URL = "https://api.github.com/repos/Caupulican/pi-adaptative/releases/latest";
 const DEFAULT_VERSION_CHECK_TIMEOUT_MS = 10000;
+
+function parseReleaseTagFromUrl(rawUrl: string): string | undefined {
+	const match = rawUrl.match(/\/releases\/tag\/([^/?#]+)$/);
+	if (!match?.[1]) return undefined;
+	try {
+		const decoded = decodeURIComponent(match[1]).trim();
+		return decoded || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function normalizeReleaseVersion(tag: string): string {
+	return tag.startsWith("v") ? tag.slice(1) : tag;
+}
 
 export interface LatestPiRelease {
 	version: string;
@@ -92,12 +108,36 @@ export async function getLatestPiRelease(
 ): Promise<LatestPiRelease | undefined> {
 	if (isOfflineModeEnabled()) return undefined;
 
+	const userAgent = getPiUserAgent(currentVersion);
+	const signal = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_VERSION_CHECK_TIMEOUT_MS);
+
+	// Prefer the web redirect (0 GitHub API rate-limit quota); fall back to the REST API if unavailable.
+	try {
+		const redirect = await fetch(LATEST_REDIRECT_URL, {
+			method: "HEAD",
+			redirect: "manual",
+			headers: { "User-Agent": userAgent },
+			signal,
+		});
+		const tag =
+			redirect.status >= 300 && redirect.status < 400
+				? parseReleaseTagFromUrl(redirect.headers.get("location") ?? "")
+				: redirect.ok
+					? parseReleaseTagFromUrl(redirect.url)
+					: undefined;
+		if (tag) return { version: normalizeReleaseVersion(tag) };
+	} catch {
+		if (signal.aborted) throw signal.reason;
+	}
+
+	const token = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim();
 	const response = await fetch(LATEST_VERSION_URL, {
 		headers: {
-			"User-Agent": getPiUserAgent(currentVersion),
+			"User-Agent": userAgent,
 			accept: "application/json",
+			...(token ? { Authorization: `Bearer ${token}` } : {}),
 		},
-		signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_VERSION_CHECK_TIMEOUT_MS),
+		signal,
 	});
 	if (!response.ok) return undefined;
 
@@ -122,7 +162,7 @@ export async function getLatestPiRelease(
 	const noteValue = typeof data.body === "string" ? data.body : data.note;
 	const note = typeof noteValue === "string" && noteValue.trim() ? noteValue.trim() : undefined;
 	return {
-		version: version.startsWith("v") ? version.slice(1) : version,
+		version: normalizeReleaseVersion(version),
 		packageName,
 		...(note ? { note } : {}),
 	};

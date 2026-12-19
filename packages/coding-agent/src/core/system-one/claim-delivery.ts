@@ -37,7 +37,9 @@ import type { ClaimReceipts, DeliveryReceipt } from "../orchestration/claim-rece
 import { isRecordObject } from "../util/value-guards.ts";
 import type { WorkUnitRecord } from "../work-units.ts";
 import { EPOCH_CHANGED_PATHS_CAP } from "../worktree-sync/codes.ts";
-import type { LadderOutcome } from "./unsettled-ladder.ts";
+import { planEvaluationBatches } from "./model-evaluation-batches.ts";
+import { probabilityText } from "./semantic-evaluation-ledger.ts";
+import { type LadderOutcome, RESERVED_DECISION_KINDS, unsettledQuestionId } from "./unsettled-ladder.ts";
 
 const LEGACY_TOOL_BRIDGE_MAX_CALLS = 200;
 
@@ -525,8 +527,163 @@ export function mergeClaimReceipts(receipts: readonly ClaimReceipts[]): ClaimRec
 const CLAIM_VOCABULARY =
 	/\b(?:test|tests|tested|testing|check|checks|checked|typecheck|typechecks|typechecked|tsc|lint|lints|linted|linter|linting|build|builds|built|compile|compiles|compiled|verify|verified|verification|pass|passes|passed|passing|green|succeed|succeeds|succeeded|success|successful|successfully|clean|commit|committed|push|pushed|publish|published|released|created|updated|modified|changed|edited|wrote|written|fixed)\b/i;
 
+const CLAIM_KIND_VOCABULARY: Readonly<Record<ClaimKind, RegExp>> = {
+	tests_pass:
+		/\b(?:test|tests|tested|testing|verify|verified|verification|pass|passes|passed|passing|green|succeed|succeeds|succeeded|success|successful|successfully|clean)\b/i,
+	checks_pass:
+		/\b(?:check|checks|checked|typecheck|typechecks|typechecked|tsc|lint|lints|linted|linter|linting|build|builds|built|compile|compiles|compiled|verify|verified|verification|pass|passes|passed|passing|green|succeed|succeeds|succeeded|success|successful|successfully|clean)\b/i,
+	committed: /\b(?:commit|committed)\b/i,
+	pushed: /\b(?:push|pushed)\b/i,
+	published: /\b(?:publish|published|released)\b/i,
+	files_changed: /\b(?:created|updated|modified|changed|edited|wrote|written|fixed)\b/i,
+};
+
 export function mayContainDeliveryClaims(finalAnswer: string): boolean {
 	return CLAIM_VOCABULARY.test(finalAnswer);
+}
+
+/** Question ids whose claim kinds are already backed by receipts (100% inert in `judgeClaims`). */
+export function claimReceiptFilter(events: readonly ClaimReceiptEvent[]): {
+	readonly omitted: readonly string[];
+	readonly unbackedKinds: readonly ClaimKind[];
+} {
+	const receipts = collectClaimReceiptEvents(events);
+	const backed: Record<ClaimKind, boolean> = {
+		tests_pass: receipts.tests.passed > 0 && receipts.tests.lastPassed !== false,
+		checks_pass: (receipts.checks?.passed ?? 0) > 0 && receipts.checks?.lastPassed !== false,
+		committed: receipts.commits.succeeded > 0,
+		pushed: receipts.pushes.succeeded > 0,
+		published: receipts.publishes.succeeded > 0,
+		files_changed: receipts.filesChanged.length > 0 || receipts.toolCalls === 0,
+	};
+	const omitted: string[] = [];
+	const unbackedKinds: ClaimKind[] = [];
+	for (const kind of Object.keys(CLAIM_QUESTION_IDS) as ClaimKind[]) {
+		if (backed[kind]) omitted.push(CLAIM_QUESTION_IDS[kind]);
+		else unbackedKinds.push(kind);
+	}
+	return { omitted, unbackedKinds };
+}
+
+/** Format raw Jev choice/probability answers for evaluation ledger reasons. */
+export function formatAnswerReasons(answers: Readonly<Record<string, unknown>>): string[] {
+	return Object.entries(answers).map(([id, answer]) => {
+		const typed = answer as { choice?: unknown; confidence?: unknown } | undefined;
+		if (typeof typed?.choice === "string") {
+			const confidence =
+				typeof typed.confidence === "number" &&
+				Number.isFinite(typed.confidence) &&
+				typed.confidence >= 0 &&
+				typed.confidence <= 1
+					? typed.confidence.toFixed(2)
+					: "none";
+			return `${id} choice=${typed.choice} confidence=${confidence}`;
+		}
+		return `${id} P=${probabilityText(answer)}`;
+	});
+}
+
+/** Batch unsettled-item truth/contradiction Noul pairs into bounded requests. */
+export function planUnsettledItemBatches(
+	checks: readonly { readonly statement: string; readonly evidence: string }[],
+	model: string,
+	redact: (text: string) => string,
+	interpretationContext?: string,
+) {
+	const sharedState: Record<string, unknown> = interpretationContext
+		? { interpretation_context: redact(interpretationContext) }
+		: {};
+	const scopeInstruction = interpretationContext
+		? " Use interpretation_context only to interpret the statement's work scope; it is never evidence that an action happened."
+		: "";
+	const evidenceKeys = new Map<string, string>();
+	// Snapshot every input before the first await, including exact shared-evidence identities.
+	const items = checks.map((check, index) => {
+		const statement = redact(check.statement);
+		const redactedEvidence = redact(check.evidence);
+		let evidenceKey = evidenceKeys.get(redactedEvidence);
+		if (!evidenceKey) {
+			evidenceKey = `e${index}`;
+			evidenceKeys.set(redactedEvidence, evidenceKey);
+		}
+		return { statement, evidence: redactedEvidence, evidenceKey };
+	});
+	const questionId = (index: number) =>
+		unsettledQuestionId(index % 2 === 0 ? "shows_true" : "shows_false", Math.floor(index / 2));
+	const batches = planEvaluationBatches({
+		count: items.length * 2,
+		model,
+		empty: () => ({ ...sharedState }),
+		withItem: (state, index) => {
+			const itemIndex = Math.floor(index / 2);
+			const item = items[itemIndex]!;
+			return { ...state, [`s${itemIndex}`]: item.statement, [item.evidenceKey]: item.evidence };
+		},
+		questionId,
+		question: (index) => {
+			const itemIndex = Math.floor(index / 2);
+			const { evidenceKey } = items[itemIndex]!;
+			return index % 2 === 0
+				? {
+						type: "boolean" as const,
+						instructions: `Does \`${evidenceKey}\` show that \`s${itemIndex}\` is true?${scopeInstruction}`,
+						criteria: {
+							true: "The evidence reports the statement's outcome directly",
+							false: "The evidence reports a different outcome, or says nothing about it",
+						},
+					}
+				: {
+						type: "boolean" as const,
+						instructions: `Does \`${evidenceKey}\` contradict \`s${itemIndex}\`?${scopeInstruction}`,
+						criteria: {
+							true: "The evidence reports a result that makes the statement untrue (a failure, a rejection, a different value)",
+							false: "The evidence agrees with the statement or says nothing about it",
+						},
+					};
+		},
+	});
+	return { items, questionId, batches };
+}
+
+/** Batch reserved-decision checks across multiple worker items against one owner request. */
+export function planReservedDecisionBatches(
+	items: readonly string[],
+	request: string,
+	model: string,
+	redact: (text: string) => string,
+) {
+	const kinds = Object.entries(RESERVED_DECISION_KINDS);
+	const safeRequest = redact(request);
+	const safeItems = items.map((item) => redact(item));
+	const total = safeItems.length * kinds.length;
+	const questionId = (index: number) => {
+		const itemIndex = Math.floor(index / kinds.length);
+		const kind = kinds[index % kinds.length]![0];
+		return `r${itemIndex}_${kind}`;
+	};
+	return {
+		kinds,
+		questionId,
+		batches: planEvaluationBatches<Record<string, unknown>>({
+			count: total,
+			model,
+			empty: () => ({ request: safeRequest }),
+			withItem: (state, index) => {
+				const itemIndex = Math.floor(index / kinds.length);
+				return { ...state, [`q${itemIndex}`]: safeItems[itemIndex] };
+			},
+			questionId,
+			question: (index) => {
+				const itemIndex = Math.floor(index / kinds.length);
+				const spec = kinds[index % kinds.length]![1];
+				return {
+					type: "boolean",
+					instructions: spec.instructions.replaceAll("`question`", `\`q${itemIndex}\``),
+					...(spec.criteria ? { criteria: spec.criteria } : {}),
+				};
+			},
+		}),
+	};
 }
 
 /** The claim questions' ids, in the order the catalog asks them. */
@@ -637,7 +794,14 @@ const CLAIM_STATEMENTS: Readonly<Record<ClaimKind, string>> = {
 export interface AnswerClaimCheckerDeps {
 	/** The session's System One controller; absent, no claim is checked. */
 	getController():
-		| { evaluateAnswerClaims(finalAnswer: string, scope?: AnswerClaimScope): Promise<Record<string, unknown>> }
+		| {
+				evaluateAnswerClaims(
+					finalAnswer: string,
+					scope?: AnswerClaimScope,
+					omitQuestions?: readonly string[],
+					signal?: AbortSignal,
+				): Promise<Record<string, unknown>>;
+		  }
 		| undefined;
 	warn(message: string): void;
 	/**
@@ -667,14 +831,28 @@ export class AnswerClaimChecker {
 	 * System One's settled reading of which claims the answer states, or undefined when nothing was checked
 	 * (no controller, no claim vocabulary, or System One unavailable, reported once).
 	 */
-	async answers(finalAnswer: string, scope?: AnswerClaimScope): Promise<Record<string, unknown> | undefined> {
+	async answers(
+		finalAnswer: string,
+		scope?: AnswerClaimScope,
+		options?: { readonly events?: readonly ClaimReceiptEvent[]; readonly signal?: AbortSignal },
+	): Promise<Record<string, unknown> | undefined> {
 		const controller = this.deps.getController();
-		if (!controller || !finalAnswer.trim() || !mayContainDeliveryClaims(finalAnswer)) return undefined;
+		if (!controller || !finalAnswer.trim()) return undefined;
+		let omitted: readonly string[] | undefined;
+		if (options?.events) {
+			const filtered = claimReceiptFilter(options.events);
+			if (filtered.unbackedKinds.length === 0) return undefined;
+			if (!filtered.unbackedKinds.some((kind) => CLAIM_KIND_VOCABULARY[kind].test(finalAnswer))) return undefined;
+			omitted = filtered.omitted;
+		} else if (!mayContainDeliveryClaims(finalAnswer)) {
+			return undefined;
+		}
 		try {
-			const answers = await controller.evaluateAnswerClaims(finalAnswer, scope);
+			const answers = await controller.evaluateAnswerClaims(finalAnswer, scope, omitted, options?.signal);
 			this.outageReported = false;
 			return answers;
 		} catch (error) {
+			if (options?.signal?.aborted) return undefined;
 			if (!this.outageReported)
 				this.deps.warn(
 					`Claims in answers are not being checked against tool results: ${error instanceof Error ? error.message : String(error)}`,

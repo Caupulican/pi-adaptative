@@ -154,6 +154,7 @@ export class SessionAnalytics {
 	/** Incremental aggregate over append-ordered session entries. */
 	private _currentSessionCostCache?: {
 		entryCount: number;
+		projectionRevision: number;
 		accumulator: CurrentSessionCostAccumulator;
 	};
 	/** Memoized daily usage totals with a short TTL, keyed by the resolved scope dir and local-day window. */
@@ -476,23 +477,37 @@ export class SessionAnalytics {
 	private getCurrentSessionCostTotals(): CurrentSessionCostAccumulator {
 		const { session: sessionManager, entryCount } = this.getAccountingSession();
 		const entries = this.accountingHistory.entries();
+		const projectionRevision = this.accountingHistory.projectionRevision();
 		let cache = this._currentSessionCostCache;
 		const getEntriesSince = sessionManager.getEntriesSince?.bind(sessionManager);
 		if (
 			!cache ||
 			entryCount < cache.entryCount ||
 			!getEntriesSince ||
-			(entryCount !== cache.entryCount && this.accountingHistory.hasProjection())
+			cache.projectionRevision !== projectionRevision
 		) {
 			cache = {
 				entryCount,
+				projectionRevision,
 				accumulator: accumulateCurrentSessionCostsFromEntries(createCurrentSessionCostAccumulator(), entries),
 			};
 			this._currentSessionCostCache = cache;
 		} else if (entryCount > cache.entryCount) {
 			const appended = getEntriesSince(cache.entryCount);
-			accumulateCurrentSessionCostsFromEntries(cache.accumulator, appended);
-			cache.entryCount = entryCount;
+			if (
+				!this.accountingHistory.hasProjection() ||
+				(!this.accountingHistory.hasPendingReports() && !this.accountingHistory.touchesProjection(appended))
+			) {
+				accumulateCurrentSessionCostsFromEntries(cache.accumulator, appended);
+				cache.entryCount = entryCount;
+			} else {
+				cache = {
+					entryCount,
+					projectionRevision,
+					accumulator: accumulateCurrentSessionCostsFromEntries(createCurrentSessionCostAccumulator(), entries),
+				};
+				this._currentSessionCostCache = cache;
+			}
 		}
 		return cache.accumulator;
 	}

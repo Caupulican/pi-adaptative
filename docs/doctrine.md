@@ -402,11 +402,35 @@ continues. Current conversation activity, new imports, turn preparation, summary
 required projection rebuilds can activate the budgeted queue. Replaying already stored messages
 from an unrelated prior conversation leaves it idle. Unresolved charges keep their accounting holds.
 At session close, keep already admitted history requests counted while they settle for up
-to four seconds within the memory shutdown budget. Start no new summary or correction.
+to 2.5 seconds (plus a 1.5 second post-abort drain cap inside the 5 second memory shutdown
+budget). Start no new summary or correction.
 If cleanup outlasts the budget, keep its provider slots until memory actually shuts down.
 Reload and lease loss still cancel immediately. Missing usage stays unknown until an exact
 receipt arrives. A later attempt at the same node cannot settle a different request.
 Exercise both startup and recovery through the history store, scheduler and accounting adapter.
+(2026-12-19 WS1–WS10 invariants updated: compaction summarization clamps `model.reasoning` and
+adds output headroom instead of defaulting `off` to the model's `defaultThinkingLevel`; idle
+preparation skips cold non-shared lanes, filters floating-point dust, and cancels stale
+in-flight preparations before foreground waits; Responses reasoning summary deltas stream past
+delimiter prefixes; evidence retention runs lazily after compaction admission, scopes past the
+last whole-path compaction boundary, caps concurrency at 4, and marks self-settled middle bands
+non-uncertain; `verification-obligations` uses v3 compact deltas with 256-char truncated previews
+and `peer-review-journal` uses v2 single-review deltas; `active_skill_context:*` participates in
+ICM prefix retention with exact refusal codes; `gc_pack` calibrates rewritten tokens, guards thin
+Kaplan-Meier tails, and gates unmetered mid-turn rewrites below 65% of trigger; `tools.peer`
+enforces hard request timeouts, optional bounded `waitMs` detach/join, and optional
+`planThinkingLevel`; `AccountWindows` bounds epoch timestamps and decays stale `ssthresh` after
+30m keeping `lastDecreaseAt`; `continuous-chat-spend` prunes clean expired holds on rollover and
+allows 4 unmetered summary slots while keeping 1 metered slot; `SessionAccountingHistory` skips
+non-`system_one_tool` `semantic_usage`, debounces retries, and deduplicates `group.evidence`;
+`SteeringCertificateStore` keeps ephemeral `JEV-WORKER-SUPERVISION` entries in memory;
+`CodeDuplicateReviewer` updates live postings incrementally scoped to the file's repo root;
+`HostStateStore` caches stat-validated reads, prunes folded legacy host IDs, and flushes async;
+managed releases launch directly without boot-time staging while `PI_UNSUPERVISED` separates
+in-process CPU profiling from supervised startup benchmarks; `process-matrix` applies a 24h TTL
+to dead `parent_lost` resumable workers; `pi-chat` prunes `.key` files past 30 days on creation;
+`scripts/check-file-size.mjs` enforces the shrink-only aggregate `totalLimit` runtime LOC
+ratchet.)
 Enforced by: packages/coding-agent/src/core/memory/continuous-chat-runtime.ts, packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts, packages/coding-agent/test/session-shutdown.test.ts
 
 ## Tool surfaces

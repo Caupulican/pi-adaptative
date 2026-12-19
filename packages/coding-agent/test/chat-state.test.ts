@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -164,4 +174,30 @@ it("preserves legacy metadata while reserving broadcast for a privately re-saved
 	for (const path of [paths.identity, paths.peers, paths.config]) expect(assertPrivate).toHaveBeenCalledWith(path);
 	expect(chatBroadcastEnabled(root)).toBe(true);
 	expect(readChatConfig(root)).toEqual(config);
+});
+
+it("prunes credentials older than 30 days even below the cap and refreshes mtime on valid reads", () => {
+	const paths = getChatStatePaths(root);
+	const stale = loadSessionCredential(root, "stale-session");
+	const active = loadSessionCredential(root, "active-session");
+	expect(stale).toMatch(/^[a-f0-9]{64}$/);
+	expect(active).toMatch(/^[a-f0-9]{64}$/);
+
+	const files = readdirSync(paths.credentials)
+		.filter((name) => name.endsWith(".key"))
+		.map((name) => join(paths.credentials, name));
+	expect(files).toHaveLength(2);
+	const thirtyOneDaysAgo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+	for (const file of files) utimesSync(file, thirtyOneDaysAgo, thirtyOneDaysAgo);
+
+	// Reading the active credential refreshes its mtime so it survives pruning.
+	expect(loadSessionCredential(root, "active-session")).toBe(active);
+	const refreshedFiles = files.filter((file) => Date.now() - statSync(file).mtimeMs < 60_000);
+	expect(refreshedFiles).toHaveLength(1);
+
+	// Creating a new credential prunes the stale one even though count << MAX_CREDENTIAL_FILES.
+	expect(loadSessionCredential(root, "fresh-session")).toMatch(/^[a-f0-9]{64}$/);
+	const remaining = readdirSync(paths.credentials).filter((name) => name.endsWith(".key"));
+	expect(remaining).toHaveLength(2);
+	expect(existsSync(refreshedFiles[0])).toBe(true);
 });

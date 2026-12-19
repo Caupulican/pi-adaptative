@@ -23,6 +23,8 @@ interface PackageCommandOptions {
 	command: PackageCommand;
 	source?: string;
 	updateTarget?: UpdateTarget;
+	version?: string;
+	force: boolean;
 	local: boolean;
 	projectTrustOverride?: boolean;
 	help: boolean;
@@ -61,7 +63,7 @@ function getPackageCommandUsage(command: PackageCommand): string {
 		case "remove":
 			return `${APP_NAME} ${command} <source> [-l] [--approve|--no-approve]`;
 		case "update":
-			return `${APP_NAME} update [source|self|pi] [--self] [--extensions] [--extension <source>] [--approve|--no-approve] [--force]`;
+			return `${APP_NAME} update [source|self|pi] [--self] [--extensions] [--extension <source>] [--version <semver>] [--approve|--no-approve] [--force]`;
 		case "list":
 			return `${APP_NAME} list [--approve|--no-approve]`;
 	}
@@ -116,9 +118,10 @@ Options:
   --self                  Download and run the standalone pi installer
   --extensions            Update installed packages only
   --extension <source>    Update one package only
+  --version <semver>      Install a specific standalone release version (PI_VERSION)
   -a, --approve           Trust project-local files for this command
   -na, --no-approve       Ignore project-local files for this command
-  --force                 Compatibility flag for standalone self-updates
+  --force                 Force replacing an existing managed release (PI_INSTALL_FORCE=1)
 
 Short forms:
   ${APP_NAME} update                Update extensions, then run the standalone pi installer
@@ -162,6 +165,8 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let source: string | undefined;
 	let selfFlag = false;
 	let extensionsFlag = false;
+	let force = false;
+	let version: string | undefined;
 	let extensionFlagSource: string | undefined;
 
 	for (let index = 0; index < rest.length; index++) {
@@ -184,32 +189,32 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			if (command !== "update") invalidOption ??= arg;
 			else if (arg === "--self") selfFlag = true;
 			else if (arg === "--extensions") extensionsFlag = true;
-			// --force remains accepted for compatibility with standalone updates.
+			else force = true;
+			continue;
+		}
+
+		if (arg === "--version" || arg === "--extension") {
+			if (command !== "update") {
+				invalidOption ??= arg;
+				continue;
+			}
+			const value = rest[index + 1];
+			if (!value || value.startsWith("-")) {
+				missingOptionValue ??= arg;
+			} else if (arg === "--version" ? version : extensionFlagSource) {
+				conflictingOptions ??= `${arg} can only be provided once`;
+				index++;
+			} else {
+				if (arg === "--version") version = value;
+				else extensionFlagSource = value;
+				index++;
+			}
 			continue;
 		}
 
 		const trust = projectTrustFlag(arg);
 		if (trust !== undefined) {
 			projectTrustOverride = trust;
-			continue;
-		}
-
-		if (arg === "--extension") {
-			if (command !== "update") {
-				invalidOption = invalidOption ?? arg;
-				continue;
-			}
-
-			const value = rest[index + 1];
-			if (!value || value.startsWith("-")) {
-				missingOptionValue = missingOptionValue ?? arg;
-			} else if (extensionFlagSource) {
-				conflictingOptions = conflictingOptions ?? "--extension can only be provided once";
-				index++;
-			} else {
-				extensionFlagSource = value;
-				index++;
-			}
 			continue;
 		}
 
@@ -227,6 +232,9 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 
 	let updateTarget: UpdateTarget | undefined;
 	if (command === "update") {
+		if (version && (extensionsFlag || extensionFlagSource || (source && source !== "self" && source !== "pi"))) {
+			conflictingOptions = conflictingOptions ?? "--version only applies to standalone self-updates";
+		}
 		if (extensionFlagSource) {
 			if (selfFlag || extensionsFlag) {
 				conflictingOptions = conflictingOptions ?? "--extension cannot be combined with --self or --extensions";
@@ -261,6 +269,8 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		command,
 		source,
 		updateTarget,
+		version,
+		force,
 		local,
 		projectTrustOverride,
 		help,
@@ -287,9 +297,12 @@ function isInstallerManaged(dependencies: PackageCommandDependencies): boolean {
 	return (dependencies.installMethod ?? detectInstallMethod()) !== "unknown";
 }
 
-async function runStandaloneInstaller(dependencies: PackageCommandDependencies): Promise<void> {
+async function runStandaloneInstaller(
+	dependencies: PackageCommandDependencies,
+	options: { version?: string; force?: boolean } = {},
+): Promise<void> {
 	const platform = dependencies.platform ?? process.platform;
-	const installer = getStandaloneInstallerCommand(platform);
+	const installer = getStandaloneInstallerCommand(platform, options);
 	if (!installer) {
 		throw new Error(getStandaloneInstallInstruction(platform));
 	}
@@ -474,7 +487,7 @@ export async function handlePackageCommand(
 						console.log(chalk.yellow(`Skipped ${APP_NAME} self-update: ${instruction}`));
 						return true;
 					}
-					await runStandaloneInstaller(dependencies);
+					await runStandaloneInstaller(dependencies, { version: options.version, force: options.force });
 					console.log(chalk.green(`Updated ${APP_NAME}`));
 					return true;
 				}

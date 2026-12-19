@@ -178,7 +178,12 @@ import type {
 	WorkerThinkingPolicy,
 } from "./settings/settings-schema.ts";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "./settings/settings-schema.ts";
-import { FileSettingsStorage, InMemorySettingsStorage, type SettingsStorage } from "./settings/settings-storage.ts";
+import {
+	FileSettingsStorage,
+	InMemorySettingsStorage,
+	readSettingsScope,
+	type SettingsStorage,
+} from "./settings/settings-storage.ts";
 import {
 	resolveBackgroundToolSettings,
 	resolveCodeModeSettings,
@@ -504,13 +509,7 @@ export class SettingsManager {
 		const directory = scope === "directoryProfile" && storage instanceof FileSettingsStorage ? storage : undefined;
 		const info = directory?.getDirectoryResourceProfileInfo() ?? null;
 		try {
-			let content: string | undefined;
-			if (directory) content = directory.readDirectoryResourceProfile();
-			else if (scope !== "project" || projectTrusted)
-				storage.withLock(scope, (current) => {
-					content = current;
-					return undefined;
-				});
+			const content = scope !== "project" || projectTrusted ? readSettingsScope(storage, scope) : undefined;
 			return { settings: content ? migrateSettings(JSON.parse(stripBom(content))) : {}, error: null, info };
 		} catch (error) {
 			return { settings: {}, error: error as Error, info };

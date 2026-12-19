@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Usage } from "@caupulican/pi-ai";
@@ -32,6 +33,7 @@ import {
 
 type Source = {
 	evidence: AccountingSourceRevision;
+	version: BigIntStats;
 	unchanged(): Promise<boolean>;
 };
 
@@ -49,6 +51,7 @@ async function captureSource(path: string): Promise<Source> {
 			throw new FileSnapshotChangedError(`Accounting source changed while reading: ${path}`);
 		return {
 			evidence: { path, ...digest },
+			version: before,
 			unchanged: async () => {
 				try {
 					return sameFileVersion(before, await stat(path, { bigint: true }));
@@ -217,6 +220,7 @@ export async function collectWorkerAccountingEvidenceWithSources(
 	groups: AccountingEvidenceGroup[];
 	workerSources: AccountingSourceRevision[];
 	missingTranscripts: string[];
+	capturedVersions: Map<string, BigIntStats>;
 }> {
 	const byOrigin = new Map<string, SessionEntry[]>();
 	for (const entry of entries) {
@@ -235,12 +239,14 @@ export async function collectWorkerAccountingEvidenceWithSources(
 	const workerSourceMap = new Map<string, AccountingSourceRevision>(
 		own.sources.map((source) => [source.path, source]),
 	);
+	const capturedVersions = new Map<string, BigIntStats>(own.capturedVersions);
 	const missingTranscripts = new Set<string>(own.missingTranscripts);
 	for (const [parent, inherited] of byOrigin) {
 		if (parent === sessionId) continue;
 		const inheritedEvidence = await collectSessionWorkerEvidence(homeOf(parent), parent, inherited, false);
 		groups.push(...inheritedEvidence.groups);
 		for (const source of inheritedEvidence.sources) workerSourceMap.set(source.path, source);
+		for (const [path, version] of inheritedEvidence.capturedVersions) capturedVersions.set(path, version);
 		for (const path of inheritedEvidence.missingTranscripts) missingTranscripts.add(path);
 	}
 	const grouped = new Set(groups.flatMap((group) => group.reportIds));
@@ -262,6 +268,7 @@ export async function collectWorkerAccountingEvidenceWithSources(
 		groups,
 		workerSources: [...workerSourceMap.values()],
 		missingTranscripts: [...missingTranscripts],
+		capturedVersions,
 	};
 }
 
@@ -270,7 +277,12 @@ async function collectSessionWorkerEvidence(
 	sessionId: string,
 	entries: readonly SessionEntry[],
 	includePending: boolean,
-): Promise<{ groups: AccountingEvidenceGroup[]; sources: AccountingSourceRevision[]; missingTranscripts: string[] }> {
+): Promise<{
+	groups: AccountingEvidenceGroup[];
+	sources: AccountingSourceRevision[];
+	missingTranscripts: string[];
+	capturedVersions: Map<string, BigIntStats>;
+}> {
 	const reports = new Map<string, Usage>();
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== SPAWNED_USAGE_CUSTOM_TYPE || !isPlainRecord(entry.data))
@@ -391,10 +403,7 @@ async function collectSessionWorkerEvidence(
 						},
 					}
 				: {}),
-			evidence: [
-				...sources.map((source) => source.evidence),
-				...(transcriptSource ? [transcriptSource.evidence] : []),
-			],
+			evidence: transcriptSource ? [transcriptSource.evidence] : [],
 		});
 	}
 	if (
@@ -408,12 +417,13 @@ async function collectSessionWorkerEvidence(
 		throw new FileSnapshotChangedError(
 			"Historical worker accounting sources changed; retry the read-only projection.",
 		);
+	const allSources = [...sources, ...[...transcripts.values()].map((item) => item.source)];
+	const capturedVersions = new Map<string, BigIntStats>();
+	for (const source of allSources) capturedVersions.set(source.evidence.path, source.version);
 	return {
 		groups,
-		sources: [
-			...sources.map((source) => source.evidence),
-			...[...transcripts.values()].map((item) => item.source.evidence),
-		],
+		sources: allSources.map((source) => source.evidence),
 		missingTranscripts: [...missingTranscripts],
+		capturedVersions,
 	};
 }

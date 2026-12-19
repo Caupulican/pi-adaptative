@@ -39,6 +39,10 @@ import { allowanceWaitKey } from "./allowance-room.ts";
 
 /** The starting window of an account never seen refusing. */
 export const ACCOUNT_WINDOW_SEED = 4;
+/** ECMAScript TimeClip bound: timestamps outside this throw RangeError in Date#toISOString(). */
+const MAX_TIME_CLIP_MS = 8_640_000_000_000_000;
+/** Idle window after a congestion decrease before ssthresh recovers and healthy successes lift w toward seed. */
+export const STALE_CONGESTION_DECAY_MS = 30 * 60_000;
 /** Accounts kept in the shared file; the least recently updated beyond it are dropped. */
 const MAX_ACCOUNT_RECORDS = 256;
 /** Live fleet workers kept in the shared file. */
@@ -93,21 +97,31 @@ function finiteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
 
+function validEpochMs(value: unknown): value is number {
+	return finiteNumber(value) && Math.abs(value) <= MAX_TIME_CLIP_MS;
+}
+
+function formatRetryUntil(timestamp: number): string {
+	if (!validEpochMs(timestamp)) return "an unknown reset time";
+	const date = new Date(timestamp);
+	return Number.isFinite(date.getTime()) ? date.toISOString() : "an unknown reset time";
+}
+
 function parseAccountsFile(value: unknown): AccountsFile | undefined {
 	if (!isPlainRecord(value) || value.v !== 1 || !isPlainRecord(value.accounts)) return undefined;
 	const accounts: Record<string, WindowRecord> = {};
 	for (const [key, raw] of Object.entries(value.accounts)) {
 		if (!isPlainRecord(raw)) continue;
 		const { w, ssthresh, lastDecreaseAt, updatedAt, blockedUntil, blockedAt } = raw;
-		if (!finiteNumber(w) || !finiteNumber(ssthresh) || !finiteNumber(lastDecreaseAt) || !finiteNumber(updatedAt))
+		if (!finiteNumber(w) || !finiteNumber(ssthresh) || !validEpochMs(lastDecreaseAt) || !validEpochMs(updatedAt))
 			continue;
 		accounts[key] = {
 			w: Math.max(1, w),
 			ssthresh: Math.max(1, ssthresh),
 			lastDecreaseAt,
 			updatedAt,
-			...(finiteNumber(blockedUntil) ? { blockedUntil } : {}),
-			...(finiteNumber(blockedAt) ? { blockedAt } : {}),
+			...(validEpochMs(blockedUntil) ? { blockedUntil } : {}),
+			...(validEpochMs(blockedAt) ? { blockedAt } : {}),
 		};
 	}
 	const workers: Record<string, WorkerRecord> = {};
@@ -223,17 +237,17 @@ export class AccountWindows {
 	 */
 	term(accountKey: string, providerLimit: number | undefined, caller: AccountWindowCaller): RoomTerm {
 		this.adoptDisk(caller.now());
-		const record = this.record(accountKey, caller);
 		const now = caller.now();
+		const record = this.decayStaleCongestion(accountKey, this.record(accountKey, caller), now, caller);
 		const waitKey = allowanceWaitKey(accountKey);
-		if (record.blockedUntil !== undefined && record.blockedUntil > now) {
+		if (record.blockedUntil !== undefined && validEpochMs(record.blockedUntil) && record.blockedUntil > now) {
 			this.blocked.add(accountKey);
 			return {
 				reason: "account_window",
 				room: 0,
 				waitKey,
 				retryAt: record.blockedUntil,
-				detail: `the provider refused more requests on this account until ${new Date(record.blockedUntil).toISOString()}`,
+				detail: `the provider refused more requests on this account until ${formatRetryUntil(record.blockedUntil)}`,
 			};
 		}
 		if (this.blocked.delete(accountKey)) this.reopen(accountKey, record);
@@ -266,20 +280,25 @@ export class AccountWindows {
 
 	/** Every account the fleet started work on, or that holds a block or a learned window. */
 	snapshot(caller: AccountWindowCaller): AccountWindowSnapshot[] {
-		this.adoptDisk(caller.now());
+		const now = caller.now();
+		this.adoptDisk(now);
 		const keys = new Set([
 			...this.records.keys(),
 			...this.running.keys(),
 			...this.liveOthers(Date.now()).map((worker) => worker.account),
 		]);
 		return [...keys].map((accountKey) => {
-			const record = this.record(accountKey, caller);
+			const record = this.records.has(accountKey)
+				? this.decayStaleCongestion(accountKey, this.record(accountKey, caller), now, caller)
+				: this.record(accountKey, caller);
 			return {
 				accountKey,
 				window: Math.floor(record.w),
 				ssthresh: record.ssthresh,
 				running: this.runningOf(accountKey),
-				...(record.blockedUntil !== undefined ? { blockedUntil: record.blockedUntil } : {}),
+				...(record.blockedUntil !== undefined && validEpochMs(record.blockedUntil)
+					? { blockedUntil: record.blockedUntil }
+					: {}),
 			};
 		});
 	}
@@ -323,6 +342,37 @@ export class AccountWindows {
 		);
 	}
 
+	private isStaleCongestion(record: WindowRecord, now: number): boolean {
+		return (
+			record.lastDecreaseAt > 0 &&
+			now - record.lastDecreaseAt >= STALE_CONGESTION_DECAY_MS &&
+			(!validEpochMs(record.blockedUntil) || record.blockedUntil <= now)
+		);
+	}
+
+	/**
+	 * Restores a stale congestion threshold without advancing `lastDecreaseAt`, so multi-process mergeRecord()
+	 * accepts the decayed record over older peers while newer refusals still take precedence.
+	 */
+	private decayStaleCongestion(
+		accountKey: string,
+		record: WindowRecord,
+		now: number,
+		caller: AccountWindowCaller,
+	): WindowRecord {
+		if (!this.isStaleCongestion(record, now)) return record;
+		const ceiling = Math.max(1, caller.ceiling());
+		const age = now - record.lastDecreaseAt;
+		const target =
+			age >= 2 * STALE_CONGESTION_DECAY_MS
+				? ceiling
+				: Math.min(ceiling, Math.max(ACCOUNT_WINDOW_SEED, Math.ceil(record.w * 2)));
+		if (target <= record.ssthresh) return record;
+		const updated: WindowRecord = { ...record, ssthresh: target };
+		this.update(accountKey, updated, now);
+		return { ...updated, updatedAt: now };
+	}
+
 	private reopen(accountKey: string, record: WindowRecord): void {
 		const { blockedUntil: _blockedUntil, blockedAt: _blockedAt, ...open } = record;
 		this.records.set(accountKey, open);
@@ -349,12 +399,12 @@ export class AccountWindows {
 			case "other":
 				return;
 			case "usage_window":
-				if (outcome.resetAt === undefined || outcome.resetAt <= now) return;
+				if (outcome.resetAt === undefined || !validEpochMs(outcome.resetAt) || outcome.resetAt <= now) return;
 				this.update(
 					accountKey,
 					{
 						...record,
-						blockedUntil: Math.max(record.blockedUntil ?? 0, outcome.resetAt),
+						blockedUntil: Math.max(validEpochMs(record.blockedUntil) ? record.blockedUntil : 0, outcome.resetAt),
 						blockedAt: now,
 					},
 					now,
@@ -368,8 +418,14 @@ export class AccountWindows {
 				if (startedAt <= record.lastDecreaseAt) return;
 				const halved = halfWindow(record.w);
 				const blocked =
-					outcome.resetAt !== undefined && outcome.resetAt > now
-						? { blockedUntil: Math.max(record.blockedUntil ?? 0, outcome.resetAt), blockedAt: now }
+					outcome.resetAt !== undefined && validEpochMs(outcome.resetAt) && outcome.resetAt > now
+						? {
+								blockedUntil: Math.max(
+									validEpochMs(record.blockedUntil) ? record.blockedUntil : 0,
+									outcome.resetAt,
+								),
+								blockedAt: now,
+							}
 						: {};
 				this.update(accountKey, { ...record, w: halved, ssthresh: halved, lastDecreaseAt: now, ...blocked }, now);
 				this.ramps.delete(accountKey);
@@ -381,12 +437,19 @@ export class AccountWindows {
 			}
 			case "success": {
 				const reopened = this.ramps.delete(accountKey);
-				const before = Math.floor(record.w);
+				const active = this.decayStaleCongestion(accountKey, record, now, caller);
+				const before = Math.floor(active.w);
 				let after = before;
-				if (inUse) {
+				const staleBelowSeed = active.w < ACCOUNT_WINDOW_SEED && this.isStaleCongestion(active, now);
+				if (inUse || staleBelowSeed) {
 					const ceiling = Math.max(1, caller.ceiling());
-					const w = Math.min(ceiling, record.w < record.ssthresh ? record.w + 1 : record.w + 1 / record.w);
-					if (w !== record.w) this.update(accountKey, { ...record, w }, now);
+					const rawW = inUse
+						? active.w < active.ssthresh
+							? active.w + 1
+							: active.w + 1 / active.w
+						: Math.min(ACCOUNT_WINDOW_SEED, active.w + 1);
+					const w = Math.min(ceiling, rawW);
+					if (w !== active.w) this.update(accountKey, { ...active, w }, now);
 					after = Math.floor(w);
 					if (after > before && (after & (after - 1)) === 0)
 						harnessLog.info("fleet", "an account's window grew", () => ({

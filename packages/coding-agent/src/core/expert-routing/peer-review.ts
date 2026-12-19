@@ -99,6 +99,9 @@ interface ReviewedPeerResult {
 	reviewLoop?: PeerReviewLoopSummary;
 	usage?: Usage;
 }
+export const DEFAULT_PEER_PLAN_TIMEOUT_MS = 180_000;
+export const DEFAULT_PEER_DELIVERY_TIMEOUT_MS = 240_000;
+
 export type PeerReviewResult = (
 	| {
 			status: "unavailable";
@@ -107,6 +110,11 @@ export type PeerReviewResult = (
 			peer?: ReviewedPeerResult["peer"];
 			retainedReview?: PeerReport;
 	  }
+	| {
+			status: "pending";
+			reviewId: string;
+			nextAction: string;
+	  }
 	| (ReviewedPeerResult & { selection: "independent" })
 	| (ReviewedPeerResult & {
 			selection: "stronger";
@@ -114,11 +122,50 @@ export type PeerReviewResult = (
 	  })
 ) & { reviewId?: string; replayed?: true };
 
+const PENDING_NEXT_ACTION =
+	"Peer review is still running in the background. Call peer status or repeat this exact request to collect the result once complete.";
+
+function waitWithDeadline<T>(
+	promise: Promise<T>,
+	waitMs: number | undefined,
+	signal: AbortSignal | undefined,
+): Promise<{ done: true; value: T } | { done: false }> {
+	if (waitMs === undefined) return awaitWithSignal(promise, signal).then((value) => ({ done: true as const, value }));
+	if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			cleanup();
+			resolve({ done: false });
+		}, waitMs);
+		const onAbort = () => {
+			cleanup();
+			reject(signal?.reason ?? new Error("Aborted"));
+		};
+		const cleanup = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				cleanup();
+				resolve({ done: true, value });
+			},
+			(error) => {
+				cleanup();
+				reject(error);
+			},
+		);
+	});
+}
+
 const UNRESOLVED_ATTEMPT =
 	"No saved report was found. Inspect peer status and wait for any active review. Use dispose_attempt only after confirming the attempt is inactive.";
 
 function usageFields(result: PeerReviewResult) {
-	return result.usage ? { usage: result.usage, ...(result.peer ? { peer: result.peer } : {}) } : {};
+	return "usage" in result && result.usage
+		? { usage: result.usage, ...("peer" in result && result.peer ? { peer: result.peer } : {}) }
+		: {};
 }
 
 /** Owns admission and review evidence; the foreground remains responsible for execution and checks. */
@@ -528,13 +575,13 @@ export class PeerReviewController {
 		};
 	}
 
-	async consult(input: PeerConsultation = {}, signal?: AbortSignal): Promise<PeerReviewResult> {
+	async consult(input: PeerConsultation = {}, signal?: AbortSignal, waitMs?: number): Promise<PeerReviewResult> {
 		if (!Value.Check(peerConsultationSchema, input) || (input.question !== undefined && !input.question.trim()))
 			return {
 				status: "unavailable",
 				reason: "Consult accepts only an optional nonblank question and recover flag.",
 			};
-		const result = await this.submit({ consultation: input }, signal);
+		const result = await this.submit({ consultation: input }, signal, waitMs);
 		if (result.status !== "reviewed" || result.review.verdict !== "insufficient_evidence") return result;
 		return {
 			// A bounded Code Mode result can end halfway through the report.
@@ -543,16 +590,17 @@ export class PeerReviewController {
 		};
 	}
 
-	async review(request: PeerReviewRequest, signal?: AbortSignal): Promise<PeerReviewResult> {
+	async review(request: PeerReviewRequest, signal?: AbortSignal, waitMs?: number): Promise<PeerReviewResult> {
 		if (!Value.Check(peerReviewRequestSchema, request))
 			return { status: "unavailable", reason: "Invalid or oversized peer review request" };
-		return this.submit({ request }, signal);
+		return this.submit({ request }, signal, waitMs);
 	}
 
 	/** Both entry points reserve, charge, replay and publish through the same branch journal. */
 	private async submit(
 		input: { request: PeerReviewRequest; consultation?: never } | { consultation: PeerConsultation; request?: never },
 		signal?: AbortSignal,
+		waitMs?: number,
 	): Promise<PeerReviewResult> {
 		const { request, consultation } = structuredClone(input);
 		const runtime = this.deps.runtime;
@@ -655,11 +703,12 @@ export class PeerReviewController {
 		const prior = reviews.find((record) => record.key === key);
 		const attempt = prior && this.attempts.resolve(runtime, prior);
 		if (attempt && "promise" in attempt) {
-			const result = await awaitWithSignal(attempt.promise, signal);
+			const waited = await waitWithDeadline(attempt.promise, waitMs, signal);
+			if (!waited.done) return { status: "pending", reviewId: key, nextAction: PENDING_NEXT_ACTION };
 			await context.assertCurrent();
 			const failure = checkSelection();
 			if (failure) return { status: "unavailable", reason: failure };
-			return this.replay(runtime, attempt.receipt, result);
+			return this.replay(runtime, attempt.receipt, waited.value);
 		}
 		if (attempt?.phase === "unreadable")
 			return { status: "unavailable", reason: attempt.error.message, reviewId: key };
@@ -741,8 +790,21 @@ export class PeerReviewController {
 			findings: [],
 		};
 		const pendingEntryId = this.recordReceipt(runtime, pending, open, protectedIds);
-		return this.attempts.run({ pendingEntryId, receipt: pending }, async (run) => {
+		const timeoutMs =
+			settings.timeoutMs ??
+			(bound.stage === "delivery" ? DEFAULT_PEER_DELIVERY_TIMEOUT_MS : DEFAULT_PEER_PLAN_TIMEOUT_MS);
+		const foregroundAbort = waitMs !== undefined ? new AbortController() : undefined;
+		let foregroundDetached = false;
+		const onForegroundAbort = () => {
+			if (!foregroundDetached) foregroundAbort?.abort(signal?.reason);
+		};
+		if (foregroundAbort && signal) {
+			if (signal.aborted) foregroundAbort.abort(signal.reason);
+			else signal.addEventListener("abort", onForegroundAbort, { once: true });
+		}
+		const run = this.attempts.start({ pendingEntryId, receipt: pending }, async (run) => {
 			const settingsAbort = new AbortController();
+			const timeoutSignal = AbortSignal.timeout(timeoutMs);
 			const checkRevision = () => {
 				if (this.deps.getAdvisorSettings().revision !== settings.revision)
 					settingsAbort.abort("Peer settings changed.");
@@ -750,7 +812,10 @@ export class PeerReviewController {
 			const unsubscribe = this.deps.subscribeAdvisorSettings(checkRevision);
 			try {
 				checkRevision();
-				const reviewSignal = signal ? AbortSignal.any([signal, settingsAbort.signal]) : settingsAbort.signal;
+				const cancelSignal = foregroundAbort ? foregroundAbort.signal : signal;
+				const reviewSignal = cancelSignal
+					? AbortSignal.any([cancelSignal, settingsAbort.signal, timeoutSignal])
+					: AbortSignal.any([settingsAbort.signal, timeoutSignal]);
 				const { result, paidReviewed } = await this.executeReview(
 					{
 						sessions: runtime.sessions,
@@ -764,6 +829,7 @@ export class PeerReviewController {
 					context.objective,
 					reviewSignal,
 					reviewLoop,
+					{ signal: timeoutSignal, timeoutMs },
 				);
 				try {
 					await context.assertCurrent();
@@ -790,6 +856,16 @@ export class PeerReviewController {
 				unsubscribe();
 			}
 		});
+		if (waitMs === undefined) return run.promise;
+		run.promise.catch(() => {});
+		try {
+			const waited = await waitWithDeadline(run.promise, waitMs, signal);
+			if (!waited.done) return { status: "pending", reviewId: key, nextAction: PENDING_NEXT_ACTION };
+			return waited.value;
+		} finally {
+			foregroundDetached = true;
+			signal?.removeEventListener("abort", onForegroundAbort);
+		}
 	}
 
 	/** A failed receipt write must leave the registration marker in place for replay. */
@@ -858,6 +934,7 @@ export class PeerReviewController {
 		const { key } = run.receipt;
 		const pending = recoveryNote ? { ...run.receipt, recoveryNote } : run.receipt;
 		const reviewed = result.status === "reviewed" ? result : undefined;
+		if (result.status === "pending") return result;
 		const receipt: PeerReviewReceipt =
 			result.status === "reviewed"
 				? this.reviewedReceipt(pending, result.review, result.reviewerSession, staleReason)
@@ -908,6 +985,7 @@ export class PeerReviewController {
 		objective: unknown,
 		signal?: AbortSignal,
 		reviewLoop?: PeerReviewLoopSummary,
+		timeout?: { signal: AbortSignal; timeoutMs: number },
 	): Promise<{ result: PeerReviewResult; paidReviewed?: Extract<PeerReviewResult, { status: "reviewed" }> }> {
 		let usage: Usage | undefined;
 		let paidPeer: ReviewedPeerResult["peer"] | undefined;
@@ -983,11 +1061,13 @@ export class PeerReviewController {
 			return {
 				result: {
 					status: "unavailable",
-					reason: signal?.aborted
-						? "Peer review cancelled"
-						: error instanceof Error
-							? error.message.slice(0, 1000)
-							: "Peer review failed",
+					reason: timeout?.signal.aborted
+						? `Peer review timed out after ${timeout.timeoutMs}ms`
+						: signal?.aborted
+							? "Peer review cancelled"
+							: error instanceof Error
+								? error.message.slice(0, 1000)
+								: "Peer review failed",
 					...(paidReviewed ? { retainedReview: paidReviewed.review } : {}),
 					...(usage ? { usage, ...(paidPeer ? { peer: paidPeer } : {}) } : {}),
 				},

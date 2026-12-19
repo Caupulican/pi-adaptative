@@ -83,6 +83,7 @@ import {
 import { getSessionRole } from "./core/session-role.ts";
 import { SessionSupervisionRuntime } from "./core/session-supervision-runtime.ts";
 import { hostedSessionRefusal, hostedSessionRefusalOf } from "./core/session-switch-failures.ts";
+import { readGlobalProjectTrustDefault } from "./core/settings/settings-storage.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { describeCause, neutralizeControls, TerminalWarnings } from "./core/terminal-warnings.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
@@ -587,11 +588,13 @@ export async function main(args: string[], options?: MainOptions) {
 	time("runMigrations");
 
 	const cwd = process.cwd();
+	const startupCwd = cwd;
 	const agentDir = getAgentDir();
 	const trustStore = new ProjectTrustStore(agentDir);
-	const trustDefault = SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getProjectTrustDefault();
+	const trustDefault = readGlobalProjectTrustDefault(agentDir);
 	const startupProjectTrusted = parsed.projectTrustOverride ?? resolveProjectTrust(cwd, trustStore, trustDefault);
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: startupProjectTrusted });
+	let reusableStartupSettings: SettingsManager | undefined = startupSettingsManager;
 	reportDiagnostics(collectSettingsDiagnostics(startupSettingsManager, "startup session lookup"));
 
 	// Decide the final runtime cwd before creating cwd-bound runtime services.
@@ -645,11 +648,18 @@ export async function main(args: string[], options?: MainOptions) {
 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
 	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
 	const authStorage = AuthStorage.create();
-	if (!offlineMode && !parsed.help) {
-		await (await import("./cli/auth-check.ts")).refreshStaleModelCatalogs(authStorage);
-		await refreshCliCommandCodeCatalog(parsed, agentDir, authStorage);
-	}
-	if (canUseFastListModelsPath(parsed, resolvedExtensionPaths, options?.extensionFactories)) {
+	const fastListModels = canUseFastListModelsPath(parsed, resolvedExtensionPaths, options?.extensionFactories);
+	const authRefresh =
+		!offlineMode && !parsed.help
+			? Promise.all([
+					import("./cli/auth-check.ts").then(({ refreshStaleModelCatalogs }) =>
+						refreshStaleModelCatalogs(authStorage),
+					),
+					refreshCliCommandCodeCatalog(parsed, agentDir, authStorage),
+				])
+			: undefined;
+	if (fastListModels) {
+		await authRefresh;
 		const modelRegistry = await prepareFastListModelsRegistry({
 			authStorage,
 			settingsManager: startupSettingsManager,
@@ -659,9 +669,14 @@ export async function main(args: string[], options?: MainOptions) {
 		return;
 	}
 	const [
+		,
 		{ CreatedSessionFailure, createAgentSessionRuntime, prepareAgentSessionRuntime },
 		{ activatePreparedCliSession, createAgentSessionServices },
-	] = await Promise.all([import("./core/agent-session-runtime.ts"), import("./core/agent-session-services.ts")]);
+	] = await Promise.all([
+		authRefresh,
+		import("./core/agent-session-runtime.ts"),
+		import("./core/agent-session-services.ts"),
+	]);
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -672,7 +687,11 @@ export async function main(args: string[], options?: MainOptions) {
 			cwd === sessionManager.getCwd()
 				? projectTrustedForSession
 				: (parsed.projectTrustOverride ?? resolveProjectTrust(cwd, trustStore, trustDefault));
-		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+		const runtimeSettingsManager =
+			reusableStartupSettings && cwd === startupCwd && projectTrusted === startupProjectTrusted
+				? reusableStartupSettings
+				: SettingsManager.create(cwd, agentDir, { projectTrusted });
+		reusableStartupSettings = undefined;
 		const orchestrationDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 		const orchestrationProfileId =
 			parsed.orchestrationProfile?.trim() || runtimeSettingsManager.getActiveOrchestrationProfile();

@@ -623,7 +623,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			.filter((e) => e.type === "custom" && e.customType === VERIFICATION_OBLIGATIONS_CUSTOM_TYPE);
 		expect(entriesAfterDup).toHaveLength(entriesAfterFirst.length);
 
-		// Oversized read/grep payloads are stripped of details bloat and capped below 12 KB.
+		// Oversized read/grep payloads are stripped of details bloat and truncated receipt previews are capped at 256 chars.
 		tracker.recordReceipt({
 			callId: "call-big",
 			receiverId,
@@ -631,14 +631,17 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			candidateAfter: "cand-a",
 			succeeded: true,
 			tool: "grep",
-			args: captureVerificationArguments({ pattern: "foo" }),
+			args: captureVerificationArguments({ pattern: "foo", pad: "x".repeat(4_500) }),
 			output: { content: [{ type: "text", text: "a".repeat(12_000) }], details: { extra: "b".repeat(8_000) } },
 		});
 		const bigReceipt = tracker.status().receipts.at(-1)!;
-		expect(bigReceipt.output.length).toBeLessThanOrEqual(2_000);
+		expect(bigReceipt.args.length).toBe(256);
+		expect(bigReceipt.args.endsWith("…")).toBe(true);
+		expect(bigReceipt.output.length).toBe(256);
+		expect(bigReceipt.output.endsWith("…")).toBe(true);
 		expect(bigReceipt.truncated).toBe(true);
 
-		// Write > 40 unique receipts and verify v2 deltas omit unchanged obligations/judgedTokens and stay delta-encoded past 32.
+		// Write > 40 unique receipts and verify v3 deltas omit unchanged obligations/judgedTokens/receiptIds and stay delta-encoded past 32.
 		for (let index = 0; index < 45; index++) {
 			tracker.recordReceipt({
 				callId: `call-batch-${index}`,
@@ -655,12 +658,14 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			.getBranch()
 			.filter((e) => e.type === "custom" && e.customType === VERIFICATION_OBLIGATIONS_CUSTOM_TYPE);
 		const latestEntry = customEntries.at(-1)!;
-		expect(latestEntry.type === "custom" && latestEntry.data).toMatchObject({ version: 2 });
+		expect(latestEntry.type === "custom" && latestEntry.data).toMatchObject({ version: 3 });
 		if (latestEntry.type === "custom") {
 			const data = latestEntry.data as Record<string, unknown>;
 			expect(data.obligations).toBeUndefined();
+			expect(data.obligationChanges).toBeUndefined();
 			expect(data.judgedTokens).toBeUndefined();
 			expect(data.reportRegistrations).toBeUndefined();
+			expect(data.receiptIds).toBeUndefined();
 		}
 
 		// Cold reload reconstructs exact state across the delta chain.
@@ -1055,7 +1060,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			.filter((e) => e.type === "custom" && e.customType === VERIFICATION_OBLIGATIONS_CUSTOM_TYPE);
 		const clearEntry = entriesAfterClear.at(-1)!;
 		expect(clearEntry.type === "custom" && clearEntry.data).toMatchObject({
-			version: 2,
+			version: 3,
 			depth: 1,
 			reportRegistrations: [],
 		});
@@ -1093,7 +1098,7 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			.getBranch()
 			.filter((e) => e.type === "custom" && e.customType === VERIFICATION_OBLIGATIONS_CUSTOM_TYPE)
 			.at(-1)!;
-		expect(at255.type === "custom" && at255.data).toMatchObject({ version: 2, depth: 255, sequence: 255 });
+		expect(at255.type === "custom" && at255.data).toMatchObject({ version: 3, depth: 255, sequence: 255 });
 
 		storage.appendRecord(branchKey, {
 			version: 1,
@@ -1125,7 +1130,337 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			.getBranch()
 			.filter((e) => e.type === "custom" && e.customType === VERIFICATION_OBLIGATIONS_CUSTOM_TYPE)
 			.at(-1)!;
-		expect(at257.type === "custom" && at257.data).toMatchObject({ version: 2, depth: 1, sequence: 257 });
+		expect(at257.type === "custom" && at257.data).toMatchObject({ version: 3, depth: 1, sequence: 257 });
 		expect(createSessionVerificationStorage(() => manager).readRecords(branchKey)?.sequence).toBe(257);
+	});
+
+	it("emits compact v3 removedReceiptIds and obligationChanges with reorder/clear fallbacks", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		const storage = createSessionVerificationStorage(() => manager);
+		const branchKey = storage.getBranchKey();
+		const receiverId = manager.getSessionId();
+		const makeObligation = (id: string, seq: number, status: "active" | "resolved" = "active") => ({
+			id,
+			source: "peer_review",
+			reason: `reason-${id}`,
+			receiverId,
+			candidateKind: "repository" as const,
+			candidateId: "cand-a",
+			scope: "/repo",
+			sequence: seq,
+			status,
+			...(status === "resolved"
+				? {
+						resolution: {
+							disposition: "waived" as const,
+							candidateId: "cand-a",
+							evidenceIds: ["ref-1"],
+							judgmentId: "ref-1",
+							resolvedAt: "2026-12-08T00:00:00.000Z",
+						},
+					}
+				: {}),
+		});
+		const makeReceipt = (id: string, seq: number) => ({
+			id,
+			callId: `c-${id}`,
+			receiverId,
+			candidateBefore: "cand-a",
+			candidateAfter: "cand-a",
+			succeeded: true,
+			tool: "read",
+			args: `{"id":"${id}"}`,
+			output: "ok",
+			truncated: false,
+			sequence: seq,
+			createdAt: "2026-12-08T00:00:00.000Z",
+		});
+		const latestData = () => {
+			const entry = manager.getLatestCustomEntryOnBranch(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE)!;
+			return entry.data as Record<string, unknown>;
+		};
+
+		// Seed checkpoint with two obligations and two receipts.
+		storage.appendRecord(branchKey, {
+			version: 1,
+			branchKey,
+			sequence: 0,
+			evidenceRevision: 0,
+			obligations: [makeObligation("o1", 0), makeObligation("o2", 0)],
+			receipts: [makeReceipt("r1", 0), makeReceipt("r2", 0)],
+			judgedTokens: [],
+		});
+
+		// Evict oldest receipt and append newest: omit receiptIds, emit removedReceiptIds only.
+		storage.appendRecord(branchKey, {
+			version: 1,
+			branchKey,
+			sequence: 1,
+			evidenceRevision: 1,
+			obligations: [makeObligation("o1", 0), makeObligation("o2", 0)],
+			receipts: [makeReceipt("r2", 0), makeReceipt("r3", 1)],
+			judgedTokens: [],
+		});
+		expect(latestData()).toMatchObject({ version: 3, removedReceiptIds: ["r1"] });
+		expect(latestData().receiptIds).toBeUndefined();
+		expect(latestData().obligations).toBeUndefined();
+		expect(latestData().obligationChanges).toBeUndefined();
+
+		// In-place update o1 + append o3 + remove o2: emit obligationChanges without full obligations array.
+		storage.appendRecord(branchKey, {
+			version: 1,
+			branchKey,
+			sequence: 2,
+			evidenceRevision: 2,
+			obligations: [makeObligation("o1", 0, "resolved"), makeObligation("o3", 2)],
+			receipts: [makeReceipt("r2", 0), makeReceipt("r3", 1)],
+			judgedTokens: [],
+		});
+		expect(latestData()).toMatchObject({
+			version: 3,
+			obligationChanges: {
+				removeIds: ["o2"],
+				upsert: [makeObligation("o1", 0, "resolved"), makeObligation("o3", 2)],
+			},
+		});
+		expect(latestData().obligations).toBeUndefined();
+		expect(
+			createSessionVerificationStorage(() => manager)
+				.readRecords(branchKey)
+				?.obligations.map((o) => o.id),
+		).toEqual(["o1", "o3"]);
+
+		// Reorder receipts and obligations: fall back to full receiptIds and obligations arrays.
+		storage.appendRecord(branchKey, {
+			version: 1,
+			branchKey,
+			sequence: 3,
+			evidenceRevision: 2,
+			obligations: [makeObligation("o3", 2), makeObligation("o1", 0, "resolved")],
+			receipts: [makeReceipt("r3", 1), makeReceipt("r2", 0)],
+			judgedTokens: [],
+		});
+		expect(latestData().receiptIds).toEqual(["r3", "r2"]);
+		expect(latestData().removedReceiptIds).toBeUndefined();
+		expect(Array.isArray(latestData().obligations)).toBe(true);
+		expect(latestData().obligationChanges).toBeUndefined();
+
+		// Clear obligations to []: fall back to full obligations: [].
+		storage.appendRecord(branchKey, {
+			version: 1,
+			branchKey,
+			sequence: 4,
+			evidenceRevision: 3,
+			obligations: [],
+			receipts: [],
+			judgedTokens: [],
+		});
+		expect(latestData().obligations).toEqual([]);
+		expect(latestData().obligationChanges).toBeUndefined();
+		expect(latestData().receiptIds).toEqual([]);
+		expect(latestData().removedReceiptIds).toBeUndefined();
+		const reloaded = createSessionVerificationStorage(() => manager).readRecords(branchKey);
+		expect(reloaded?.obligations).toEqual([]);
+		expect(reloaded?.receipts).toEqual([]);
+	});
+
+	it("reads legacy v2 deltas, chains v3 on top, and fails closed on malformed v2/v3 deltas", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		const branchKey = manager.getSessionId();
+		const baseId = manager.appendCustomEntry(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE, {
+			version: 1,
+			branchKey,
+			sequence: 0,
+			evidenceRevision: 0,
+			obligations: [],
+			receipts: [
+				{
+					id: "r1",
+					callId: "c1",
+					receiverId: branchKey,
+					candidateBefore: "cand-a",
+					candidateAfter: "cand-a",
+					succeeded: true,
+					tool: "read",
+					args: "{}",
+					output: "one",
+					truncated: false,
+					sequence: 0,
+					createdAt: "2026-12-08T00:00:00.000Z",
+				},
+			],
+			judgedTokens: [],
+		});
+		// Legacy v2 delta appending r2.
+		const v2Id = manager.appendCustomEntry(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE, {
+			version: 2,
+			branchKey,
+			baseEntryId: baseId,
+			depth: 1,
+			sequence: 1,
+			evidenceRevision: 1,
+			receiptIds: ["r1", "r2"],
+			receipts: [
+				{
+					id: "r2",
+					callId: "c2",
+					receiverId: branchKey,
+					candidateBefore: "cand-a",
+					candidateAfter: "cand-a",
+					succeeded: true,
+					tool: "search",
+					args: "{}",
+					output: "two",
+					truncated: false,
+					sequence: 1,
+					createdAt: "2026-12-08T00:00:00.000Z",
+				},
+			],
+		});
+		const storage = createSessionVerificationStorage(() => manager);
+		expect(storage.readRecords(branchKey)?.receipts.map((r) => r.id)).toEqual(["r1", "r2"]);
+
+		// Append a v3 delta on top of the legacy v2 delta.
+		storage.appendRecord(branchKey, {
+			version: 1,
+			branchKey,
+			sequence: 2,
+			evidenceRevision: 2,
+			obligations: [],
+			receipts: [storage.readRecords(branchKey)!.receipts[1]!],
+			judgedTokens: [],
+		});
+		const v3Entry = manager.getLatestCustomEntryOnBranch(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE)!;
+		expect(v3Entry.data).toMatchObject({ version: 3, baseEntryId: v2Id, depth: 2, removedReceiptIds: ["r1"] });
+		expect(
+			createSessionVerificationStorage(() => manager)
+				.readRecords(branchKey)
+				?.receipts.map((r) => r.id),
+		).toEqual(["r2"]);
+
+		// Malformed delta cases must fail closed.
+		const badPayloads = [
+			// Mutually exclusive receiptIds + removedReceiptIds
+			{
+				version: 3,
+				branchKey,
+				baseEntryId: v3Entry.id,
+				depth: 3,
+				sequence: 3,
+				evidenceRevision: 2,
+				receiptIds: ["r2"],
+				removedReceiptIds: ["r1"],
+				receipts: [],
+			},
+			// Mutually exclusive obligations + obligationChanges
+			{
+				version: 3,
+				branchKey,
+				baseEntryId: v3Entry.id,
+				depth: 3,
+				sequence: 3,
+				evidenceRevision: 2,
+				obligations: [],
+				obligationChanges: { removeIds: ["o1"] },
+				receipts: [],
+			},
+			// Unknown removedReceiptIds entry
+			{
+				version: 3,
+				branchKey,
+				baseEntryId: v3Entry.id,
+				depth: 3,
+				sequence: 3,
+				evidenceRevision: 2,
+				removedReceiptIds: ["missing"],
+				receipts: [],
+			},
+			// Duplicate removedReceiptIds
+			{
+				version: 3,
+				branchKey,
+				baseEntryId: v3Entry.id,
+				depth: 3,
+				sequence: 3,
+				evidenceRevision: 2,
+				removedReceiptIds: ["r2", "r2"],
+				receipts: [],
+			},
+			// v2 carrying v3-only removedReceiptIds
+			{
+				version: 2,
+				branchKey,
+				baseEntryId: v3Entry.id,
+				depth: 3,
+				sequence: 3,
+				evidenceRevision: 2,
+				removedReceiptIds: ["r2"],
+				receipts: [],
+			},
+			// Broken baseEntryId
+			{
+				version: 3,
+				branchKey,
+				baseEntryId: "wrong-base",
+				depth: 3,
+				sequence: 3,
+				evidenceRevision: 2,
+				receipts: [],
+			},
+		];
+		for (const payload of badPayloads) {
+			const badManager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+			const goodBase = badManager.appendCustomEntry(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE, {
+				version: 1,
+				branchKey: badManager.getSessionId(),
+				sequence: 0,
+				evidenceRevision: 0,
+				obligations: [],
+				receipts: [
+					{
+						id: "r2",
+						callId: "c2",
+						receiverId: badManager.getSessionId(),
+						candidateBefore: "cand-a",
+						candidateAfter: "cand-a",
+						succeeded: true,
+						tool: "read",
+						args: "{}",
+						output: "two",
+						truncated: false,
+						sequence: 0,
+						createdAt: "2026-12-08T00:00:00.000Z",
+					},
+				],
+				judgedTokens: [],
+			});
+			badManager.appendCustomEntry(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE, {
+				...payload,
+				branchKey: badManager.getSessionId(),
+				baseEntryId: payload.baseEntryId === "wrong-base" ? "wrong-base" : goodBase,
+				depth: 1,
+				sequence: 1,
+				evidenceRevision: 0,
+			});
+			expect(() =>
+				createSessionVerificationStorage(() => badManager).readRecords(badManager.getSessionId()),
+			).toThrow(/Invalid semantic verification delta/);
+		}
+
+		// v3 delta with null parentId must fail closed.
+		const orphan = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		const orphanKey = orphan.getSessionId();
+		orphan.appendCustomEntry(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE, {
+			version: 3,
+			branchKey: orphanKey,
+			baseEntryId: "missing-parent",
+			depth: 1,
+			sequence: 1,
+			evidenceRevision: 0,
+			receipts: [],
+		});
+		expect(() => createSessionVerificationStorage(() => orphan).readRecords(orphanKey)).toThrow(
+			/Invalid semantic verification delta/,
+		);
 	});
 });

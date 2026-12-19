@@ -814,6 +814,9 @@ describe("ordinary stop canonical host evidence", () => {
 						pendingBackgroundWork: "not_checked",
 					});
 					expect(projection.hasCompleteReceipt).toBe(scenario !== "omitted");
+					if (scenario === "omitted") {
+						expect(projection.receipts).toContain("Omitted tool receipts summary: read: 1 (1 ok, 0 failed).");
+					}
 					if (scenario === "code-mode") {
 						const header = `[execute ${JSON.stringify(tool.arguments)}] `;
 						expect(projection.receipts).toBe(`${header}Report title`);

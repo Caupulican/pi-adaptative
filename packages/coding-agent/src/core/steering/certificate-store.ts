@@ -3,12 +3,11 @@
  * Implements S1A-002..S1A-007, S1A-170, PH-020..PH-028.
  */
 
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { isWorkerSession } from "../session-role.ts";
 import { isMissingFileError, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
-import { canonicalJson } from "./canonical.ts";
 import type { CertificateLookupQuery, SteeringCertificate } from "./types.ts";
 
 export class SteeringCertificateStoreError extends Error {
@@ -42,19 +41,48 @@ export function isValidCertificateRecord(item: unknown): item is SteeringCertifi
 
 /** Bound the persisted judgment cache. An evicted judgment is evaluated again. */
 export const MAX_RETAINED_CERTIFICATES = 512;
+export const EPHEMERAL_STEERING_CHECKPOINTS: ReadonlySet<string> = new Set(["JEV-WORKER-SUPERVISION"]);
+export const MAX_EPHEMERAL_CERTIFICATES = 64;
 const CERTIFICATE_WRITE_DELAY_MS = 20;
+
+function isEphemeralCheckpoint(checkpointId: string): boolean {
+	return EPHEMERAL_STEERING_CHECKPOINTS.has(checkpointId);
+}
+
+function fileSignature(stats: { mtimeMs: number; size: number }): string {
+	return `${stats.mtimeMs}:${stats.size}`;
+}
 
 function certificateMap(text: string): Map<string, SteeringCertificate> {
 	const parsed: unknown = JSON.parse(text);
 	return new Map(
-		Array.isArray(parsed) ? parsed.filter(isValidCertificateRecord).map((cert) => [cert.certificate_id, cert]) : [],
+		Array.isArray(parsed)
+			? parsed
+					.filter(
+						(item): item is SteeringCertificate =>
+							isValidCertificateRecord(item) && !isEphemeralCheckpoint(item.checkpoint_id),
+					)
+					.map((cert) => [cert.certificate_id, cert])
+			: [],
 	);
 }
 
-function evictBeyondBound(certificates: Map<string, SteeringCertificate>): void {
-	while (certificates.size > MAX_RETAINED_CERTIFICATES) {
+function evictBeyondBound(certificates: Map<string, SteeringCertificate>, limit = MAX_RETAINED_CERTIFICATES): void {
+	while (certificates.size > limit) {
 		certificates.delete(certificates.keys().next().value!);
 	}
+}
+
+function matchesCertificateQuery(cert: SteeringCertificate, query: CertificateLookupQuery): boolean {
+	const { request } = query;
+	if (cert.objective_id !== query.objectiveId || cert.checkpoint_id !== request.checkpointId) return false;
+	if ((cert.task_id ?? null) !== (request.taskId ?? null)) return false;
+	if ((cert.work_unit_id ?? null) !== (request.workUnitId ?? null)) return false;
+	if (cert.consequence !== query.consequence) return false;
+	if (cert.state_digest !== query.stateDigest || cert.evidence_revision !== query.evidenceRevision) return false;
+	if (cert.policy.digest !== query.policyDigest || cert.question_pack.digest !== query.programDigest) return false;
+	if (cert.engine.provider !== query.provider || cert.engine.model !== query.model) return false;
+	return isDeepStrictEqual(cert.parent_certificate_ids ?? [], request.parentCertificateIds ?? []);
 }
 
 interface CertificateBatch {
@@ -64,10 +92,12 @@ interface CertificateBatch {
 
 export class SteeringCertificateStore {
 	private certificatesById = new Map<string, SteeringCertificate>();
+	private readonly ephemeralById = new Map<string, SteeringCertificate>();
 	readonly persistentPath?: string;
 	private readonly readOnly: boolean;
 	private loaded = false;
 	private closed = false;
+	private lastDiskSignature?: string;
 	private pending?: CertificateBatch;
 	private timer?: ReturnType<typeof setTimeout>;
 	private writing = Promise.resolve();
@@ -84,9 +114,11 @@ export class SteeringCertificateStore {
 	private ensureLoaded(): void {
 		if (this.loaded || !this.persistentPath) return;
 		try {
+			this.lastDiskSignature = fileSignature(statSync(this.persistentPath));
 			this.certificatesById = certificateMap(readFileSync(this.persistentPath, "utf8"));
 			evictBeyondBound(this.certificatesById);
 		} catch (error) {
+			this.lastDiskSignature = undefined;
 			if (!isMissingFileError(error))
 				throw new SteeringCertificateStoreError("Failed to read steering certificates", error);
 		}
@@ -96,16 +128,28 @@ export class SteeringCertificateStore {
 	private async saveBatch(path: string, certificates: ReadonlyMap<string, SteeringCertificate>): Promise<void> {
 		try {
 			await withFileLock(path, async () => {
-				let merged: Map<string, SteeringCertificate>;
+				let merged: Map<string, SteeringCertificate> | undefined;
 				try {
-					merged = certificateMap(await readFile(path, "utf8"));
+					const diskSignature = fileSignature(await stat(path));
+					if (this.loaded && this.lastDiskSignature !== undefined && diskSignature === this.lastDiskSignature) {
+						merged = new Map(this.certificatesById);
+					} else {
+						merged = certificateMap(await readFile(path, "utf8"));
+					}
 				} catch (error) {
 					if (!isMissingFileError(error) && !(error instanceof SyntaxError)) throw error;
 					merged = new Map();
 				}
-				for (const [id, cert] of certificates) merged.set(id, cert);
+				for (const [id, cert] of certificates) {
+					if (!isEphemeralCheckpoint(cert.checkpoint_id)) merged.set(id, cert);
+				}
 				evictBeyondBound(merged);
-				await writeFileAtomic(path, canonicalJson([...merged.values()]));
+				await writeFileAtomic(path, JSON.stringify([...merged.values()]));
+				try {
+					this.lastDiskSignature = fileSignature(await stat(path));
+				} catch {
+					this.lastDiskSignature = undefined;
+				}
 				this.certificatesById = merged;
 				this.loaded = true;
 			});
@@ -138,6 +182,12 @@ export class SteeringCertificateStore {
 			const certId = (cert as unknown as Record<string, unknown>)?.certificate_id ?? "unknown";
 			throw new SteeringCertificateStoreError(`Cannot persist invalid certificate: ${certId}`);
 		}
+		if (isEphemeralCheckpoint(cert.checkpoint_id)) {
+			this.ephemeralById.delete(cert.certificate_id);
+			this.ephemeralById.set(cert.certificate_id, cert);
+			evictBeyondBound(this.ephemeralById, MAX_EPHEMERAL_CERTIFICATES);
+			return cert;
+		}
 		if (!this.persistentPath || this.readOnly) {
 			this.ensureLoaded();
 			this.certificatesById.set(cert.certificate_id, cert);
@@ -157,6 +207,8 @@ export class SteeringCertificateStore {
 	}
 
 	get(certificateId: string): SteeringCertificate | undefined {
+		const ephemeral = this.ephemeralById.get(certificateId);
+		if (ephemeral) return ephemeral;
 		this.ensureLoaded();
 		return this.certificatesById.get(certificateId);
 	}
@@ -164,8 +216,15 @@ export class SteeringCertificateStore {
 	listForObjective(objectiveId: string): readonly SteeringCertificate[] {
 		this.ensureLoaded();
 		const results: SteeringCertificate[] = [];
-		for (const cert of this.certificatesById.values()) {
+		const seen = new Set<string>();
+		for (const cert of this.ephemeralById.values()) {
 			if (cert.objective_id === objectiveId) {
+				results.push(cert);
+				seen.add(cert.certificate_id);
+			}
+		}
+		for (const cert of this.certificatesById.values()) {
+			if (cert.objective_id === objectiveId && !seen.has(cert.certificate_id)) {
 				results.push(cert);
 			}
 		}
@@ -174,18 +233,13 @@ export class SteeringCertificateStore {
 
 	/** Reuse a verdict only for the scope, evidence and confidence floor that earned it. */
 	findCurrent(query: CertificateLookupQuery): SteeringCertificate | undefined {
+		for (const cert of this.ephemeralById.values()) {
+			if (matchesCertificateQuery(cert, query)) return cert;
+		}
+		if (isEphemeralCheckpoint(query.request.checkpointId)) return undefined;
 		this.ensureLoaded();
-		const { request } = query;
 		for (const cert of this.certificatesById.values()) {
-			if (cert.objective_id !== query.objectiveId || cert.checkpoint_id !== request.checkpointId) continue;
-			if ((cert.task_id ?? null) !== (request.taskId ?? null)) continue;
-			if ((cert.work_unit_id ?? null) !== (request.workUnitId ?? null)) continue;
-			if (cert.consequence !== query.consequence) continue;
-			if (cert.state_digest !== query.stateDigest || cert.evidence_revision !== query.evidenceRevision) continue;
-			if (cert.policy.digest !== query.policyDigest || cert.question_pack.digest !== query.programDigest) continue;
-			if (cert.engine.provider !== query.provider || cert.engine.model !== query.model) continue;
-			if (!isDeepStrictEqual(cert.parent_certificate_ids ?? [], request.parentCertificateIds ?? [])) continue;
-			return cert;
+			if (matchesCertificateQuery(cert, query)) return cert;
 		}
 		return undefined;
 	}
@@ -199,6 +253,8 @@ export class SteeringCertificateStore {
 
 	clear(): void {
 		this.loaded = true;
+		this.lastDiskSignature = undefined;
+		this.ephemeralById.clear();
 		this.certificatesById.clear();
 	}
 }

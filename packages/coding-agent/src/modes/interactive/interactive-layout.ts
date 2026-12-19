@@ -48,7 +48,7 @@ import {
 	type DecisionGraphModel,
 	type DecisionPlanStepStatus,
 } from "./components/decision-graph-model.ts";
-import type { FooterComponent } from "./components/footer.ts";
+import { type FooterComponent, footerCacheStatus } from "./components/footer.ts";
 import {
 	buildOperatorPovSegments,
 	OperatorPovBarComponent,
@@ -313,6 +313,8 @@ export class InteractiveLayout {
 	private quotaExpiryAt: number | undefined;
 	private cacheTicker: ReturnType<typeof setInterval> | undefined;
 	private cacheBoundaryTimer: ReturnType<typeof setTimeout> | undefined;
+	private operatorStatusBar: OperatorPovBarComponent | undefined;
+	private lastCacheClockKey: string | undefined;
 	/** The objective the session listeners last saw; a change clears the flow trace and System One evidence. */
 	private lastObjectiveId: string | undefined;
 	/** The completed goal whose flow trace and evidence were already cleared, so the clear runs once per goal. */
@@ -517,6 +519,7 @@ export class InteractiveLayout {
 	private subscribe(): void {
 		this.disposeOperatorProjection?.();
 		this.cacheClock = new CacheClock();
+		this.lastCacheClockKey = undefined;
 		this.quotaSelection = undefined;
 		this.graphProjection.reset();
 		this.statusProjection?.reset();
@@ -692,9 +695,18 @@ export class InteractiveLayout {
 		this.cacheTicker.unref();
 	}
 
+	private cacheClockKeyOf(hitPercent: number | undefined, remainingMs: number | undefined): string {
+		const cache = footerCacheStatus(hitPercent, remainingMs);
+		return `${cache.hitText ?? ""}\0${cache.clock ?? ""}\0${cache.live ? 1 : 0}\0${cache.expiring ? 1 : 0}`;
+	}
+
 	private tickCacheClock(): void {
-		this.statusProjection?.markStale();
-		this.port.ui.requestPresentationRender();
+		const key = this.cacheClockKeyOf(this.port.footer.cacheHitPercent(true), this.cacheClock.remainingMs());
+		if (key !== this.lastCacheClockKey) {
+			this.lastCacheClockKey = key;
+			this.operatorStatusBar?.bumpClock();
+			this.port.ui.requestPresentationRender();
+		}
 		this.syncCacheTicker();
 	}
 
@@ -908,7 +920,7 @@ export class InteractiveLayout {
 			return {
 				segments: buildOperatorPovSegments(
 					{ ...operatorStatusSource, getSessionWorkState: () => state },
-					{ omitContext: true },
+					{ omitContext: true, omitCache: true },
 				),
 				state,
 			};
@@ -925,7 +937,14 @@ export class InteractiveLayout {
 					statusProjection.read()?.state,
 				);
 			},
+			() => {
+				const hitPercent = port.footer.cacheHitPercent(true);
+				const remainingMs = this.cacheClock.remainingMs();
+				this.lastCacheClockKey = this.cacheClockKeyOf(hitPercent, remainingMs);
+				return { hitPercent, remainingMs };
+			},
 		);
+		this.operatorStatusBar = operatorStatus;
 		this.subscribe();
 		const view = new WorkbenchComponent({
 			conversation: port.chatContainer,

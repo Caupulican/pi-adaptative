@@ -140,7 +140,7 @@ export class SessionSemanticPlaneController {
 				try {
 					const evaluation = await engine.evaluate(program, state, options);
 					this.health.noteResponse(evaluationId, evaluation.audit ?? evaluation.engine);
-					const { verdict, reasons, questionStates } = verdictFromEvaluation(evaluation);
+					const { verdict, reasons, questionStates } = verdictFromEvaluation(evaluation, options);
 					this.health.settleOk(evaluationId, verdict, reasons, questionStates);
 					// The ledger id travels on the audit so the caller can attach its decision trace (`noteTrace`).
 					return {

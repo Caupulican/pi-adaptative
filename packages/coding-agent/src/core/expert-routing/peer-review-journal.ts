@@ -4,15 +4,18 @@ import {
 	appendCommittedCustomEntry,
 	SessionAppendCommittedError,
 } from "../../kernel/session/session-append-receipt.ts";
+import type { CustomEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
 import { type PeerReport, peerFindingsSchema } from "./peer-review-contract.ts";
 import { peerSessionBindingSchema, reviewerSessionSchema } from "./peer-session-store.ts";
 
 const CUSTOM_TYPE = "pi_root_peer_reviews";
 export const MAX_REVIEWS = 32;
+const MAX_DELTA_DEPTH = 63;
 const scopeSchema = Type.Object({
 	sessionId: Type.String(),
 	objectiveId: Type.Optional(Type.String()),
@@ -71,6 +74,25 @@ const journalSchema = Type.Object({
 	sessionId: Type.String(),
 	reviews: Type.Array(receiptSchema, { maxItems: MAX_REVIEWS }),
 });
+const journalDeltaSchema = Type.Object({
+	version: Type.Literal(2),
+	sessionId: Type.String(),
+	baseEntryId: Type.String({ minLength: 1 }),
+	depth: Type.Integer({ minimum: 1, maximum: MAX_DELTA_DEPTH }),
+	review: receiptSchema,
+	moveToEnd: Type.Optional(Type.Boolean()),
+	evictedKey: Type.Optional(Type.String()),
+});
+type PeerReviewJournalCheckpoint = Static<typeof journalSchema>;
+type PeerReviewJournalDelta = Static<typeof journalDeltaSchema>;
+
+interface CachedPeerReviews {
+	manager: SessionManager;
+	entry: CustomEntry;
+	sessionId: string;
+	reviews: readonly PeerReviewReceipt[];
+	depth: number;
+}
 
 export function pendingVerification(review: Omit<PeerReviewReceipt, "key">): boolean {
 	return (
@@ -129,21 +151,79 @@ export function scopedReviewId(
 /** Branch-owned, bounded receipts. A pending record survives a crash without pretending review completed. */
 export class PeerReviewJournal {
 	private readonly manager: () => SessionManager;
+	private cached?: CachedPeerReviews;
 
 	constructor(manager: () => SessionManager) {
 		this.manager = manager;
 	}
 
-	read(): readonly PeerReviewReceipt[] {
-		const manager = this.manager();
+	private readLatest(manager: SessionManager): CachedPeerReviews | undefined {
 		const entry = manager.getLatestCustomEntryOnBranch(CUSTOM_TYPE);
-		if (!entry) return [];
-		if (!Value.Check(journalSchema, entry.data)) throw new Error("Root peer review journal is malformed.");
-		if (entry.data.sessionId !== manager.getSessionId()) {
-			if (manager.getSessionLineageIds().includes(entry.data.sessionId)) return [];
-			throw new Error("Root peer review journal belongs to another session.");
+		if (!entry) {
+			this.cached = undefined;
+			return undefined;
 		}
-		return entry.data.reviews;
+		const sessionId = manager.getSessionId();
+		if (this.cached?.manager === manager && this.cached.entry === entry && this.cached.sessionId === sessionId) {
+			return this.cached;
+		}
+		const malformed = (): never => {
+			throw new Error("Root peer review journal is malformed.");
+		};
+		const deltas: PeerReviewJournalDelta[] = [];
+		let current = entry;
+		while (isPlainRecord(current.data) && current.data.version === 2) {
+			if (!Value.Check(journalDeltaSchema, current.data)) return malformed();
+			const delta = current.data;
+			if (delta.sessionId !== sessionId) {
+				if (deltas.length === 0 && manager.getSessionLineageIds().includes(delta.sessionId)) return undefined;
+				if (deltas.length === 0) throw new Error("Root peer review journal belongs to another session.");
+				return malformed();
+			}
+			if (deltas.length >= MAX_DELTA_DEPTH || current.parentId === null) return malformed();
+			const previous = manager.getLatestCustomEntryOnBranch(CUSTOM_TYPE, current.parentId);
+			if (!previous || previous.id !== delta.baseEntryId) return malformed();
+			deltas.push(delta);
+			current = previous;
+		}
+		if (!Value.Check(journalSchema, current.data)) return malformed();
+		if (current.data.sessionId !== sessionId) {
+			if (deltas.length === 0 && manager.getSessionLineageIds().includes(current.data.sessionId)) return undefined;
+			if (deltas.length === 0) throw new Error("Root peer review journal belongs to another session.");
+			return malformed();
+		}
+		const reviews: PeerReviewReceipt[] = deltas.length === 0 ? current.data.reviews : [...current.data.reviews];
+		let depth = 0;
+		for (const delta of deltas.reverse()) {
+			if (delta.depth !== depth + 1) return malformed();
+			if (delta.evictedKey !== undefined) {
+				if (delta.moveToEnd || delta.evictedKey === delta.review.key) return malformed();
+				if (reviews.some((item) => item.key === delta.review.key)) return malformed();
+				const evictedIndex = reviews.findIndex((item) => item.key === delta.evictedKey);
+				if (evictedIndex < 0) return malformed();
+				reviews.splice(evictedIndex, 1);
+			}
+			const existingIndex = reviews.findIndex((item) => item.key === delta.review.key);
+			if (existingIndex >= 0) {
+				if (delta.moveToEnd) {
+					reviews.splice(existingIndex, 1);
+					reviews.push(delta.review);
+				} else {
+					reviews[existingIndex] = delta.review;
+				}
+			} else {
+				if (delta.moveToEnd || reviews.length >= MAX_REVIEWS) return malformed();
+				reviews.push(delta.review);
+			}
+			if (reviews.length > MAX_REVIEWS) return malformed();
+			depth = delta.depth;
+		}
+		this.cached = { manager, entry, sessionId, reviews, depth };
+		return this.cached;
+	}
+
+	read(): readonly PeerReviewReceipt[] {
+		return this.readLatest(this.manager())?.reviews ?? [];
 	}
 
 	/** Verify the exact branch receipt after any asynchronous handoff. */
@@ -173,8 +253,15 @@ export class PeerReviewJournal {
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i]!;
 			if (entry.type !== "custom" || entry.customType !== CUSTOM_TYPE) continue;
-			if (!Value.Check(journalSchema, entry.data) || entry.data.sessionId !== pending.scope.sessionId) continue;
-			const paid = entry.data.reviews.find((review) => review.outcome === "reviewed" && matches(review));
+			let paid: PeerReviewReceipt | undefined;
+			if (isPlainRecord(entry.data) && entry.data.version === 2) {
+				if (!Value.Check(journalDeltaSchema, entry.data) || entry.data.sessionId !== pending.scope.sessionId)
+					continue;
+				if (entry.data.review.outcome === "reviewed" && matches(entry.data.review)) paid = entry.data.review;
+			} else {
+				if (!Value.Check(journalSchema, entry.data) || entry.data.sessionId !== pending.scope.sessionId) continue;
+				paid = entry.data.reviews.find((review) => review.outcome === "reviewed" && matches(review));
+			}
 			if (!paid?.verdict || !paid.reviewerSession || !manager.isEntryDurableForSession(entry.id)) continue;
 			const { verdict, summary, findings, limitations } = paid;
 			const report: PeerReport = { verdict, summary, findings, limitations };
@@ -184,45 +271,65 @@ export class PeerReviewJournal {
 
 	record(receipt: PeerReviewReceipt, protectedKeys?: ReadonlySet<string>, open?: ReadonlyMap<string, string>): string {
 		const manager = this.manager();
-		if (receipt.scope.sessionId !== manager.getSessionId()) throw new Error("Peer review session changed.");
+		const sessionId = manager.getSessionId();
+		if (receipt.scope.sessionId !== sessionId) throw new Error("Peer review session changed.");
 		if (!Value.Check(receiptSchema, receipt)) throw new Error("Invalid root peer review receipt.");
-		const existing = this.read();
-		const previousIndex = existing.findIndex((previous) => previous.key === receipt.key);
+		const previous = this.readLatest(manager);
+		const existing = previous?.reviews ?? [];
+		const previousIndex = existing.findIndex((item) => item.key === receipt.key);
 		let reviews: PeerReviewReceipt[];
+		let moveToEnd = false;
+		let evictedKey: string | undefined;
 		if (previousIndex >= 0 && existing[previousIndex]?.outcome === "reviewed" && receipt.outcome === "reviewed") {
 			reviews = [...existing];
 			reviews[previousIndex] = receipt;
 		} else {
-			reviews = existing.filter((previous) => previous.key !== receipt.key);
+			if (previousIndex >= 0) moveToEnd = true;
+			reviews = existing.filter((item) => item.key !== receipt.key);
 			if (reviews.length >= MAX_REVIEWS) {
 				const reusable = reviews.findIndex(
-					(previous) =>
-						!protectedKeys?.has(previous.key) &&
-						!open?.has(previous.key) &&
-						!((open || previous.scope.semanticEnabled) && pendingVerification(previous)) &&
-						(previous.scope.sessionId !== receipt.scope.sessionId ||
-							previous.scope.objectiveId !== receipt.scope.objectiveId ||
-							(previous.stage === "plan" && previous.outcome === "reviewed") ||
-							previous.settled ||
-							previous.acknowledgement ||
-							(open && previous.stage === "delivery" && previous.verificationRecorded) ||
-							(previous.outcome === "reviewed" &&
-								previous.verdict === "no_findings" &&
-								previous.limitations.length === 0)),
+					(item) =>
+						!protectedKeys?.has(item.key) &&
+						!open?.has(item.key) &&
+						!((open || item.scope.semanticEnabled) && pendingVerification(item)) &&
+						(item.scope.sessionId !== receipt.scope.sessionId ||
+							item.scope.objectiveId !== receipt.scope.objectiveId ||
+							(item.stage === "plan" && item.outcome === "reviewed") ||
+							item.settled ||
+							item.acknowledgement ||
+							(open && item.stage === "delivery" && item.verificationRecorded) ||
+							(item.outcome === "reviewed" && item.verdict === "no_findings" && item.limitations.length === 0)),
 				);
 				if (reusable < 0)
 					throw new Error(
 						"Peer receipt capacity reached; resolve reviewed findings or use peer dispose_attempt for a non-running failed attempt before adding another.",
 					);
+				evictedKey = reviews[reusable]!.key;
 				reviews.splice(reusable, 1);
 			}
 			reviews.push(receipt);
 		}
-		const entryId = appendCommittedCustomEntry(manager, CUSTOM_TYPE, {
-			version: 1,
-			sessionId: manager.getSessionId(),
-			reviews,
-		});
+		let data: PeerReviewJournalCheckpoint | PeerReviewJournalDelta;
+		let depth = 0;
+		if (previous && previous.sessionId === sessionId && previous.depth < MAX_DELTA_DEPTH) {
+			depth = previous.depth + 1;
+			data = {
+				version: 2,
+				sessionId,
+				baseEntryId: previous.entry.id,
+				depth,
+				review: receipt,
+				...(moveToEnd ? { moveToEnd: true } : {}),
+				...(evictedKey !== undefined ? { evictedKey } : {}),
+			};
+		} else {
+			data = {
+				version: 1,
+				sessionId,
+				reviews,
+			};
+		}
+		const entryId = appendCommittedCustomEntry(manager, CUSTOM_TYPE, data);
 		// A buffered first entry cannot anchor a paid dispatch or supersede its recovery copy.
 		try {
 			manager.flushBufferedEntries();
@@ -231,6 +338,11 @@ export class PeerReviewJournal {
 				throw error;
 		}
 		if (!manager.isEntryOnDurableBranch(entryId)) throw new Error("Peer receipt is not on the durable branch.");
+		const entry = manager.getEntry(entryId);
+		this.cached =
+			this.manager() === manager && manager.getSessionId() === sessionId && entry?.type === "custom"
+				? { manager, entry, sessionId, reviews, depth }
+				: undefined;
 		return entryId;
 	}
 }

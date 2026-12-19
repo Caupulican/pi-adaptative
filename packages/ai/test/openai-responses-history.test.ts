@@ -2,12 +2,13 @@ import type { ResponseOutputMessage, ResponseStreamEvent } from "openai/resource
 import { Type } from "typebox";
 import { expect, it } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix, responsesInputPrefix } from "../src/history-work.ts";
+import { getModel } from "../src/models.ts";
 import {
 	buildResponsesInput,
 	convertResponsesMessages,
 	processResponsesStream,
 } from "../src/providers/openai-responses-shared.ts";
-import { createAssistantMessage } from "../src/providers/provider-runtime.ts";
+import { buildClampedSimpleOptions, createAssistantMessage } from "../src/providers/provider-runtime.ts";
 import type { Message, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
@@ -188,4 +189,106 @@ it.each(["openai", "xai-cli"] as const)("keeps retired tool aliases out of the %
 	expect(prompt.instructions).toBe(format === "xai-cli" ? undefined : context.systemPrompt);
 	if (format === "xai-cli") expect(tools?.[0]).not.toHaveProperty("strict");
 	else expect(tools?.[0]).toHaveProperty("strict", false);
+});
+
+it("streams reasoning summary deltas before part.done and guards delimiter-only prefixes", async () => {
+	const reasoning = { type: "reasoning" as const, id: "r1", summary: [] };
+	let sawBeforeDone = false;
+	const seenDeltas: string[] = [];
+	const output = createAssistantMessage({ ...model, reasoning: true });
+	const stream = new AssistantMessageEventStream();
+	const drain = (async () => {
+		for await (const event of stream) {
+			if (event.type === "thinking_delta") seenDeltas.push(event.delta);
+		}
+	})();
+	async function* chunks() {
+		yield { type: "response.output_item.added", item: reasoning } as unknown as ResponseStreamEvent;
+		yield {
+			type: "response.reasoning_summary_part.added",
+			item_id: "r1",
+			output_index: 0,
+			summary_index: 0,
+			part: { type: "summary_text", text: "" },
+		} as ResponseStreamEvent;
+		yield { type: "response.reasoning_summary_text.delta", delta: "<!--" } as ResponseStreamEvent;
+		yield { type: "response.reasoning_summary_text.delta", delta: " note" } as ResponseStreamEvent;
+		yield { type: "response.reasoning_summary_text.delta", delta: " more" } as ResponseStreamEvent;
+		await Promise.resolve();
+		sawBeforeDone = output.content[0]?.type === "thinking" && output.content[0].thinking === "<!-- note more";
+		yield {
+			type: "response.reasoning_summary_part.done",
+			item_id: "r1",
+			output_index: 0,
+			summary_index: 0,
+			part: { type: "summary_text", text: "<!-- note more" },
+		} as ResponseStreamEvent;
+		yield {
+			type: "response.output_item.done",
+			item: { type: "reasoning", id: "r1", summary: [{ type: "summary_text", text: "<!-- note more" }] },
+		} as ResponseStreamEvent;
+		yield {
+			type: "response.completed",
+			response: {
+				status: "completed",
+				output: [{ type: "reasoning", id: "r1", summary: [{ type: "summary_text", text: "<!-- note more" }] }],
+			},
+		} as ResponseStreamEvent;
+	}
+	await processResponsesStream(chunks(), output, stream, { ...model, reasoning: true });
+	stream.end(output);
+	await drain;
+	expect(sawBeforeDone).toBe(true);
+	expect(seenDeltas).toEqual(["<!-- note", " more", "\n\n"]);
+	expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "<!-- note more" });
+});
+
+it("suppresses thinking_delta for delimiter-only <!-- --> reasoning summary parts", async () => {
+	const reasoning = { type: "reasoning" as const, id: "r2", summary: [] };
+	async function* chunks() {
+		yield { type: "response.output_item.added", item: reasoning } as unknown as ResponseStreamEvent;
+		yield {
+			type: "response.reasoning_summary_part.added",
+			item_id: "r2",
+			output_index: 0,
+			summary_index: 0,
+			part: { type: "summary_text", text: "" },
+		} as ResponseStreamEvent;
+		yield { type: "response.reasoning_summary_text.delta", delta: "<!--" } as ResponseStreamEvent;
+		yield { type: "response.reasoning_summary_text.delta", delta: " -->" } as ResponseStreamEvent;
+		yield {
+			type: "response.reasoning_summary_part.done",
+			item_id: "r2",
+			output_index: 0,
+			summary_index: 0,
+			part: { type: "summary_text", text: "<!-- -->" },
+		} as ResponseStreamEvent;
+		yield {
+			type: "response.completed",
+			response: {
+				status: "completed",
+				output: [{ type: "reasoning", id: "r2", summary: [{ type: "summary_text", text: "<!-- -->" }] }],
+			},
+		} as ResponseStreamEvent;
+	}
+	const output = createAssistantMessage({ ...model, reasoning: true });
+	const stream = new AssistantMessageEventStream();
+	await processResponsesStream(chunks(), output, stream, { ...model, reasoning: true });
+	stream.end(output);
+	const deltas: string[] = [];
+	for await (const event of stream) {
+		if (event.type === "thinking_delta") deltas.push(event.delta);
+	}
+	expect(deltas).toEqual([]);
+});
+
+it("clamps xai/grok-4.7 reasoning 'off' to 'low' instead of falling back to 'high'", () => {
+	const grok = getModel("xai", "grok-4.7");
+	expect(grok).toBeDefined();
+	const { clampedReasoning } = buildClampedSimpleOptions(
+		grok!,
+		{ apiKey: "unused", reasoning: "off" },
+		grok!.defaultThinkingLevel,
+	);
+	expect(clampedReasoning).toBe("low");
 });

@@ -472,136 +472,19 @@ export class ProviderRequestContextController {
 		// A brief is current for its one owner turn. Once that turn is past, the last record of its kind clears it, once:
 		// a cleared record reads back as the cleared text, so a later request does not repeat it.
 		const returnBriefPlan = await this.deps.previewReturnBrief?.();
-		const rawReturnBrief = returnBriefPlan?.content;
-		const priorReturnBrief = recorded.get(OWNER_RETURN_BRIEF_CUSTOM_TYPE)?.content;
-		const returnBriefContent =
-			rawReturnBrief ??
-			(priorReturnBrief !== undefined && priorReturnBrief !== RETURN_BRIEF_CLEARED_TEXT
-				? RETURN_BRIEF_CLEARED_TEXT
-				: undefined);
-		const selfCompaction = this.deps.previewSelfCompactionGuidance?.();
-		const selfCompactionText =
-			selfCompaction?.content ??
-			(selfCompaction && recorded.has(SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE) ? selfCompaction.cleared : undefined);
-		const taskStepsPlan = this.deps.previewTaskStepsContext?.();
-		const taskStepsContent = taskStepsPlan?.content;
-		const providerTransients = [...extensionPlan.transientMessages];
-		// A summary may have displaced the original message IDs. Keep the reminder out of durable history.
-		const countReplies =
-			this.deps.openReplyCount && hasConversationSummaryMarker(messages) ? this.deps.openReplyCount : undefined;
-		const openReplies = countReplies?.();
-		const repliesCurrent = () => !countReplies || countReplies() === openReplies;
-		if (openReplies) {
-			providerTransients.push(
-				providerTransient(
-					"worker-open-replies",
-					`${openReplies} ${openReplies === 1 ? "request awaits" : "requests await"} your reply. Use bot_message list to recover the questions and reply IDs.`,
-					HOST_REQUEST_ONLY_DETAILS,
-				),
-			);
-		}
-		if (taskStepsContent !== undefined) {
-			providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, taskStepsContent));
-		} else if (taskStepsPlan && (recorded.has(TASK_STEPS_CONTEXT_CUSTOM_TYPE) || hasSummary())) {
-			providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, TASK_STEPS_CONTEXT_CLEARED));
-		}
-		if (reflectionCuePlan) providerTransients.push(reflectionCuePlan.message);
-		if (selfCompaction && selfCompactionText)
-			providerTransients.push(
-				providerTransient(
-					SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE,
-					selfCompactionText,
-					selfCompaction.content === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
-				),
-			);
-		if (directoryContent)
-			providerTransients.push(
-				providerTransient(
-					TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE,
-					directoryContent,
-					directoryPlan?.content !== undefined && directoryPlan.record
-						? { record: directoryPlan.record }
-						: undefined,
-				),
-			);
-		if (automationContent)
-			providerTransients.push(providerTransient(TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE, automationContent));
-		if (returnBriefContent)
-			providerTransients.push(
-				providerTransient(
-					OWNER_RETURN_BRIEF_CUSTOM_TYPE,
-					returnBriefContent,
-					rawReturnBrief === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
-				),
-			);
-		const durableMessages = extensionPlan.messages;
-		// Prefix marks index source rows. Keep the trigger in place through all planning stages. Its
-		// wire projection is identical across continuation turns, resumed sessions and compaction.
-		const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, durableMessages);
-		const extensionMessages = appendPlanningMessages(durableMessages, providerTransients);
-		const auditReport = this.deps.runContextAudit?.(durableMessages, providerTransients);
-		const shadowReport = auditReport ? this.deps.runPromptPolicyPlanning?.(auditReport) : undefined;
-		const memoryReport = this.deps.runMemoryRetrieval
-			? await this.deps.runMemoryRetrieval(extensionMessages)
-			: undefined;
-		const previewGc = this.deps.applyContextGc(durableMessages, false, frozenBelow, wire);
-		inheritHistoryWork(messages, previewGc.messages);
-		const pathAliasPlan = this.deps.applyPathAliases(previewGc.messages);
-		inheritHistoryWork(messages, pathAliasPlan.messages);
-		const previewProviderMessages = appendPlanningMessages(pathAliasPlan.messages, providerTransients);
-		const previewEnforcement: Omit<EnforcePromptPolicyResult, "report"> = this.deps.runPromptEnforcement
-			? this.deps.runPromptEnforcement(previewProviderMessages, shadowReport ?? { turnIndex: 0, items: [] }, {
-					sourceMessages: extensionMessages,
-					frozenBelow,
-					gcReport: previewGc.report,
-					modelScope,
-					alignedPolicyHistory:
-						(previewGc.messages === durableMessages || previewGc.preservesToolPolicyIdentity) &&
-						(pathAliasPlan.messages === previewGc.messages || pathAliasPlan.preservesToolPolicyIdentity) &&
-						!providerTransients.some((message) => message.role === "toolResult")
-							? durableMessages
-							: undefined,
-				})
-			: { messages: previewProviderMessages, transientMessages: [], isCurrent: () => true };
-		if (previewEnforcement.messages.length !== previewProviderMessages.length) {
-			throw new Error("Provider request enforcement changed message cardinality");
-		}
-		const compactableCount = previewGc.messages.length;
-		let compactableMessages = previewEnforcement.messages;
-		if (
-			previewEnforcement.messages === previewProviderMessages &&
-			pathAliasPlan.messages.length === compactableCount
-		) {
-			compactableMessages = pathAliasPlan.messages;
-		} else if (compactableMessages.length !== compactableCount) {
-			compactableMessages = compactableMessages.slice(0, compactableCount);
-			countHistoryWork(messages, "copiedRows", compactableCount);
-		}
-		inheritHistoryWork(messages, compactableMessages);
-		const goalState = this.deps.getGoalState?.();
-		const withExtensionTransients = [
-			...previewEnforcement.messages.slice(previewGc.messages.length),
-			...previewEnforcement.transientMessages,
-		];
-		const beforeMemory = appendPlanningMessages(compactableMessages, withExtensionTransients);
-		const memoryPlan =
-			memoryReport && this.deps.appendMemoryEvidence
-				? this.deps.appendMemoryEvidence(beforeMemory, memoryReport, wire.messages ?? [])
-				: undefined;
-		const withMemory = memoryPlan?.messages ?? beforeMemory;
-		const goalRecord = goalContextRecord(
-			goalState,
-			goalTurnContext,
-			goalAutoContinueNote,
-			this.deps.getGoalState !== undefined &&
-				(recorded.has(ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE) ||
-					recorded.has(GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE) ||
-					hasSummary()),
-		);
-		const beforeSkill = goalRecord ? appendPlanningMessages(withMemory, [goalRecord]) : withMemory;
-		if (!sameMessagePrefix(beforeSkill, compactableMessages)) {
-			throw new Error("Provider request transient contributors changed compactable history");
-		}
+		// Launch turn-start skill discovery immediately after previewReturnBrief() resolves so it overlaps
+		// with memory retrieval and synchronous GC/alias/enforcement without racing older plans.
+		let pendingTurnDiscovery:
+			| {
+					readonly promise: Promise<{
+						readonly changed: boolean;
+						readonly headers: readonly SkillPromptSection[];
+					}>;
+					readonly attempt: AbortController;
+					readonly discoverySignal: AbortSignal;
+					readonly turnKey: string;
+			  }
+			| undefined;
 		if (this.deps.discoverTurnSkillHeaders) {
 			let lastUserIndex = -1;
 			let lastAssistantIndex = -1;
@@ -627,17 +510,166 @@ export class ProviderRequestContextController {
 					const attempt = new AbortController();
 					this.turnDiscovery = attempt;
 					const discoverySignal = signal ? AbortSignal.any([signal, attempt.signal]) : attempt.signal;
-					try {
-						const discovery = await this.deps.discoverTurnSkillHeaders(text, discoverySignal);
-						discoverySignal.throwIfAborted();
-						this.lastDiscoveredUserTurnKey = turnKey;
-						if (discovery.changed && wire.carry !== true) {
-							this.deps.onSkillHeadersUpdated?.("turn-start automatic skill discovery", modelScope);
-						}
-					} finally {
-						if (this.turnDiscovery === attempt) this.turnDiscovery = undefined;
-					}
+					const promise = Promise.resolve().then(() => this.deps.discoverTurnSkillHeaders!(text, discoverySignal));
+					void promise.catch(() => undefined);
+					pendingTurnDiscovery = { promise, attempt, discoverySignal, turnKey };
 				}
+			}
+		}
+		let settledTurnDiscovery = false;
+		let beforeSkill: AgentMessage[];
+		let compactableMessages: AgentMessage[];
+		let previewGc: ContextGcResult;
+		let pathAliasPlan: PathAliasSyncResult;
+		let previewEnforcement: Omit<EnforcePromptPolicyResult, "report">;
+		let memoryPlan: MemoryPromptPlan | undefined;
+		let goalState: GoalState | undefined;
+		let shadowReport: PromptPolicyShadowReport | undefined;
+		let extensionMessages: AgentMessage[];
+		const rawReturnBrief = returnBriefPlan?.content;
+		const priorReturnBrief = recorded.get(OWNER_RETURN_BRIEF_CUSTOM_TYPE)?.content;
+		const returnBriefContent =
+			rawReturnBrief ??
+			(priorReturnBrief !== undefined && priorReturnBrief !== RETURN_BRIEF_CLEARED_TEXT
+				? RETURN_BRIEF_CLEARED_TEXT
+				: undefined);
+		const selfCompaction = this.deps.previewSelfCompactionGuidance?.();
+		const selfCompactionText =
+			selfCompaction?.content ??
+			(selfCompaction && recorded.has(SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE) ? selfCompaction.cleared : undefined);
+		const taskStepsPlan = this.deps.previewTaskStepsContext?.();
+		const taskStepsContent = taskStepsPlan?.content;
+		const providerTransients = [...extensionPlan.transientMessages];
+		// A summary may have displaced the original message IDs. Keep the reminder out of durable history.
+		const countReplies =
+			this.deps.openReplyCount && hasConversationSummaryMarker(messages) ? this.deps.openReplyCount : undefined;
+		const openReplies = countReplies?.();
+		const repliesCurrent = () => !countReplies || countReplies() === openReplies;
+		try {
+			if (openReplies) {
+				providerTransients.push(
+					providerTransient(
+						"worker-open-replies",
+						`${openReplies} ${openReplies === 1 ? "request awaits" : "requests await"} your reply. Use bot_message list to recover the questions and reply IDs.`,
+						HOST_REQUEST_ONLY_DETAILS,
+					),
+				);
+			}
+			if (taskStepsContent !== undefined) {
+				providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, taskStepsContent));
+			} else if (taskStepsPlan && (recorded.has(TASK_STEPS_CONTEXT_CUSTOM_TYPE) || hasSummary())) {
+				providerTransients.push(providerTransient(TASK_STEPS_CONTEXT_CUSTOM_TYPE, TASK_STEPS_CONTEXT_CLEARED));
+			}
+			if (reflectionCuePlan) providerTransients.push(reflectionCuePlan.message);
+			if (selfCompaction && selfCompactionText)
+				providerTransients.push(
+					providerTransient(
+						SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE,
+						selfCompactionText,
+						selfCompaction.content === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
+					),
+				);
+			if (directoryContent)
+				providerTransients.push(
+					providerTransient(
+						TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE,
+						directoryContent,
+						directoryPlan?.content !== undefined && directoryPlan.record
+							? { record: directoryPlan.record }
+							: undefined,
+					),
+				);
+			if (automationContent)
+				providerTransients.push(providerTransient(TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE, automationContent));
+			if (returnBriefContent)
+				providerTransients.push(
+					providerTransient(
+						OWNER_RETURN_BRIEF_CUSTOM_TYPE,
+						returnBriefContent,
+						rawReturnBrief === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
+					),
+				);
+			const durableMessages = extensionPlan.messages;
+			// Prefix marks index source rows. Keep the trigger in place through all planning stages. Its
+			// wire projection is identical across continuation turns, resumed sessions and compaction.
+			const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, durableMessages);
+			extensionMessages = appendPlanningMessages(durableMessages, providerTransients);
+			const auditReport = this.deps.runContextAudit?.(durableMessages, providerTransients);
+			shadowReport = auditReport ? this.deps.runPromptPolicyPlanning?.(auditReport) : undefined;
+			const memoryReport = this.deps.runMemoryRetrieval
+				? await this.deps.runMemoryRetrieval(extensionMessages)
+				: undefined;
+			previewGc = this.deps.applyContextGc(durableMessages, false, frozenBelow, wire);
+			inheritHistoryWork(messages, previewGc.messages);
+			pathAliasPlan = this.deps.applyPathAliases(previewGc.messages);
+			inheritHistoryWork(messages, pathAliasPlan.messages);
+			const previewProviderMessages = appendPlanningMessages(pathAliasPlan.messages, providerTransients);
+			previewEnforcement = this.deps.runPromptEnforcement
+				? this.deps.runPromptEnforcement(previewProviderMessages, shadowReport ?? { turnIndex: 0, items: [] }, {
+						sourceMessages: extensionMessages,
+						frozenBelow,
+						gcReport: previewGc.report,
+						modelScope,
+						alignedPolicyHistory:
+							(previewGc.messages === durableMessages || previewGc.preservesToolPolicyIdentity) &&
+							(pathAliasPlan.messages === previewGc.messages || pathAliasPlan.preservesToolPolicyIdentity) &&
+							!providerTransients.some((message) => message.role === "toolResult")
+								? durableMessages
+								: undefined,
+					})
+				: { messages: previewProviderMessages, transientMessages: [], isCurrent: () => true };
+			if (previewEnforcement.messages.length !== previewProviderMessages.length) {
+				throw new Error("Provider request enforcement changed message cardinality");
+			}
+			const compactableCount = previewGc.messages.length;
+			compactableMessages = previewEnforcement.messages;
+			if (
+				previewEnforcement.messages === previewProviderMessages &&
+				pathAliasPlan.messages.length === compactableCount
+			) {
+				compactableMessages = pathAliasPlan.messages;
+			} else if (compactableMessages.length !== compactableCount) {
+				compactableMessages = compactableMessages.slice(0, compactableCount);
+				countHistoryWork(messages, "copiedRows", compactableCount);
+			}
+			inheritHistoryWork(messages, compactableMessages);
+			goalState = this.deps.getGoalState?.();
+			const withExtensionTransients = [
+				...previewEnforcement.messages.slice(previewGc.messages.length),
+				...previewEnforcement.transientMessages,
+			];
+			const beforeMemory = appendPlanningMessages(compactableMessages, withExtensionTransients);
+			memoryPlan =
+				memoryReport && this.deps.appendMemoryEvidence
+					? this.deps.appendMemoryEvidence(beforeMemory, memoryReport, wire.messages ?? [])
+					: undefined;
+			const withMemory = memoryPlan?.messages ?? beforeMemory;
+			const goalRecord = goalContextRecord(
+				goalState,
+				goalTurnContext,
+				goalAutoContinueNote,
+				this.deps.getGoalState !== undefined &&
+					(recorded.has(ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE) ||
+						recorded.has(GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE) ||
+						hasSummary()),
+			);
+			beforeSkill = goalRecord ? appendPlanningMessages(withMemory, [goalRecord]) : withMemory;
+			if (!sameMessagePrefix(beforeSkill, compactableMessages)) {
+				throw new Error("Provider request transient contributors changed compactable history");
+			}
+			if (pendingTurnDiscovery) {
+				const discovery = await pendingTurnDiscovery.promise;
+				pendingTurnDiscovery.discoverySignal.throwIfAborted();
+				this.lastDiscoveredUserTurnKey = pendingTurnDiscovery.turnKey;
+				if (discovery.changed && wire.carry !== true) {
+					this.deps.onSkillHeadersUpdated?.("turn-start automatic skill discovery", modelScope);
+				}
+				settledTurnDiscovery = true;
+			}
+		} finally {
+			if (pendingTurnDiscovery) {
+				if (!settledTurnDiscovery) pendingTurnDiscovery.attempt.abort();
+				if (this.turnDiscovery === pendingTurnDiscovery.attempt) this.turnDiscovery = undefined;
 			}
 		}
 		const skillVault = this.deps.skillVault;

@@ -162,6 +162,158 @@ function safeShellSet(args: readonly string[]): boolean {
  * cache, as a test run writes its runner's caches. Options that create files, build projects or never finish are not.
  */
 const TSC_CHECK_EFFECT_RE = /^(?:--init|--build|-b|--watch|-w|--generateTrace|--tsBuildInfoFile)(?:=|$)/u;
+const TSC_SAFE_FLAGS = new Set(["--noEmit", "--noErrorTruncation", "--skipLibCheck", "--pretty"]);
+const BIOME_CHECK_SUBCOMMANDS = new Set(["check", "lint", "ci"]);
+const BIOME_MUTATING_FLAG_RE =
+	/^(?:--write|--unsafe|--apply|--apply-unsafe|--fix|--stdin-file-path|--log-file)(?:=|$)/u;
+const BIOME_SAFE_FLAGS = new Set([
+	"--no-errors-on-unmatched",
+	"--error-on-warnings",
+	"--verbose",
+	"--json-pretty",
+	"--changed",
+	"--staged",
+]);
+const BIOME_SAFE_PREFIX_RE =
+	/^--(?:files-ignore-unknown|reporter|diagnostic-level|max-diagnostics|config-path|vcs-enabled|formatter-enabled|linter-enabled|assist-enabled|since|skip|only|colors)=/u;
+const BIOME_SAFE_VALUE_OPTIONS = new Set([
+	"--reporter",
+	"--diagnostic-level",
+	"--max-diagnostics",
+	"--config-path",
+	"--since",
+	"--skip",
+	"--only",
+	"--colors",
+]);
+const CARGO_CHECK_SUBCOMMANDS = new Set(["check", "clippy"]);
+const CARGO_MUTATING_FLAG_RE = /^(?:--fix|--allow-dirty|--allow-staged|--allow-no-vcs)(?:=|$)/u;
+const CARGO_SAFE_FLAGS = new Set([
+	"--workspace",
+	"--all-targets",
+	"--all-features",
+	"--no-default-features",
+	"--locked",
+	"--offline",
+	"--frozen",
+	"--quiet",
+	"-q",
+	"--keep-going",
+	"--release",
+	"--no-deps",
+	"--lib",
+	"--tests",
+	"--examples",
+	"--benches",
+]);
+const CARGO_SAFE_VALUE_OPTIONS = new Set([
+	"--message-format",
+	"--features",
+	"-F",
+	"-p",
+	"--package",
+	"--bin",
+	"--target",
+	"--manifest-path",
+]);
+const CARGO_SAFE_PREFIX_RE = /^--(?:message-format|features|package|bin|target|manifest-path)=/u;
+const CLIPPY_LINT_FLAGS = new Set(["-D", "-W", "-A", "-F"]);
+
+function tscVerificationViolation(args: readonly string[]): string | null {
+	const rest = args.slice(1);
+	if (!rest.includes("--noEmit")) return "tsc has unverified options for local evidence collection";
+	for (let index = 0; index < rest.length; index++) {
+		const arg = rest[index]!;
+		if (TSC_CHECK_EFFECT_RE.test(arg)) return `tsc ${arg} writes files or never finishes`;
+		if (arg === "-p" || arg === "--project") {
+			if (!rest[index + 1] || rest[index + 1]!.startsWith("-"))
+				return "tsc has unverified options for local evidence collection";
+			index++;
+			continue;
+		}
+		if (arg.startsWith("--project=") || arg.startsWith("--pretty=")) continue;
+		if (!TSC_SAFE_FLAGS.has(arg)) return "tsc has unverified options for local evidence collection";
+	}
+	return null;
+}
+
+function checkVerificationArgs(
+	args: readonly string[],
+	label: string,
+	start: number,
+	opts: {
+		safeFlags: ReadonlySet<string>;
+		safePrefix: RegExp;
+		safeValueOptions: ReadonlySet<string>;
+		mutatingRe: RegExp;
+		mutatingMsg: string;
+		allowBare?: boolean;
+		checkPostDoubleDash?: boolean;
+		clippyLints?: ReadonlySet<string>;
+	},
+): string | null {
+	let pastDoubleDash = false;
+	for (let index = start; index < args.length; index++) {
+		const arg = args[index]!;
+		if (!pastDoubleDash && arg === "--") {
+			pastDoubleDash = true;
+			continue;
+		}
+		if (pastDoubleDash) {
+			if (!opts.checkPostDoubleDash) continue;
+			if (opts.mutatingRe.test(arg)) return opts.mutatingMsg.replace("{arg}", arg);
+			if (opts.clippyLints?.has(arg)) {
+				if (args[index + 1] === undefined) return `${label} has unverified options for local evidence collection`;
+				index++;
+				continue;
+			}
+			if (arg.startsWith("-") && arg !== "--no-deps")
+				return `${label} has unverified options for local evidence collection`;
+			continue;
+		}
+		if (!arg.startsWith("-")) {
+			if (opts.allowBare) continue;
+			return `${label} has unverified options for local evidence collection`;
+		}
+		if (opts.mutatingRe.test(arg)) return opts.mutatingMsg.replace("{arg}", arg);
+		if (opts.safeFlags.has(arg) || opts.safePrefix.test(arg)) continue;
+		if (opts.safeValueOptions.has(arg)) {
+			if (args[index + 1] === undefined) return `${label} has unverified options for local evidence collection`;
+			index++;
+			continue;
+		}
+		return `${label} has unverified options for local evidence collection`;
+	}
+	return null;
+}
+
+function biomeVerificationViolation(args: readonly string[]): string | null {
+	const subcommand = args[1];
+	if (!subcommand || !BIOME_CHECK_SUBCOMMANDS.has(subcommand))
+		return "biome has unverified options for local evidence collection";
+	return checkVerificationArgs(args, "biome", 2, {
+		safeFlags: BIOME_SAFE_FLAGS,
+		safePrefix: BIOME_SAFE_PREFIX_RE,
+		safeValueOptions: BIOME_SAFE_VALUE_OPTIONS,
+		mutatingRe: BIOME_MUTATING_FLAG_RE,
+		mutatingMsg: "biome {arg} modifies files or writes output",
+		allowBare: true,
+	});
+}
+
+function cargoVerificationViolation(args: readonly string[]): string | null | undefined {
+	const subcommand = args[1];
+	if (!subcommand || !CARGO_CHECK_SUBCOMMANDS.has(subcommand)) return undefined;
+	return checkVerificationArgs(args, `cargo ${subcommand}`, 2, {
+		safeFlags: CARGO_SAFE_FLAGS,
+		safePrefix: CARGO_SAFE_PREFIX_RE,
+		safeValueOptions: CARGO_SAFE_VALUE_OPTIONS,
+		mutatingRe: CARGO_MUTATING_FLAG_RE,
+		mutatingMsg: `cargo ${subcommand} {arg} modifies files`,
+		checkPostDoubleDash: true,
+		clippyLints: subcommand === "clippy" ? CLIPPY_LINT_FLAGS : undefined,
+	});
+}
 
 /** Undefined leaves the command to the general rules. Null admits this specialized command. */
 export function limitedShellCommand(
@@ -174,11 +326,10 @@ export function limitedShellCommand(
 			? null
 			: "set may only enable errexit, nounset or pipefail";
 	if (name === "type" && context.dialect === "posix") return safePosixType(args.slice(1));
-	if (context.admitVerificationChecks && (name === "tsc" || name === "biome")) {
-		const expected = name === "tsc" ? "--noEmit" : "check";
-		return args.length === 2 && args[0] === name && args[1] === expected
-			? null
-			: `${name} has unverified options for local evidence collection`;
+	if (context.admitVerificationChecks) {
+		if (name === "tsc" && args[0] === "tsc") return tscVerificationViolation(args);
+		if (name === "biome" && args[0] === "biome") return biomeVerificationViolation(args);
+		if (name === "cargo" && args[0] === "cargo") return cargoVerificationViolation(args);
 	}
 	if (name === "tsc" && context.admitTestRuns) {
 		const option = args.find((arg) => TSC_CHECK_EFFECT_RE.test(arg));

@@ -43,15 +43,17 @@ function projectionState(value: unknown): ParentProjectionState {
 export class ContinuousChatRecordProjection {
 	private readonly db: SqliteDatabase;
 	private readonly path: string;
+	private readonly writable: boolean;
 	private readonly fileIdentity: { dev: number; ino: number };
 	constructor(path: string, allowCreate: boolean, writable = true) {
 		this.path = path;
+		this.writable = writable;
 		const opened = constructSqliteDatabase({ databasePath: path }, (db) => {
 			db.exec("PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;");
 			const version = db.prepare("PRAGMA user_version").get()?.user_version;
 			if (version !== 1 && !(version === 0 && allowCreate))
 				throw new Error("Unsupported continuous-chat projection schema.");
-			if (writable) db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+			if (writable) db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
 			if (version === 0) {
 				const created = withSqliteTransaction(
 					db,
@@ -85,6 +87,11 @@ export class ContinuousChatRecordProjection {
 		this.fileIdentity = opened.fileIdentity;
 	}
 	close(): void {
+		if (this.writable) {
+			try {
+				this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+			} catch {}
+		}
 		this.db[Symbol.dispose]();
 	}
 	meta(): ProjectionMeta {

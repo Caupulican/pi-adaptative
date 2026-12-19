@@ -45,6 +45,27 @@ function visibleAnswer(message: AssistantMessage | undefined): string {
 	return assistantAnswerTextParts(message).join("\n");
 }
 
+function summarizeOmittedToolResults(
+	toolResults: readonly AgentMessage[],
+	included: readonly { readonly source?: { readonly callId: string } }[],
+): string {
+	const includedIds = new Set(included.flatMap((receipt) => (receipt.source?.callId ? [receipt.source.callId] : [])));
+	const counts = new Map<string, { ok: number; failed: number }>();
+	for (const message of toolResults) {
+		if (message.role !== "toolResult") continue;
+		if (includedIds.has(message.toolCallId)) continue;
+		const entry = counts.get(message.toolName) ?? { ok: 0, failed: 0 };
+		if (message.isError) entry.failed += 1;
+		else entry.ok += 1;
+		counts.set(message.toolName, entry);
+	}
+	if (counts.size === 0) return "";
+	const parts = [...counts.entries()]
+		.sort(([left], [right]) => left.localeCompare(right))
+		.map(([tool, { ok, failed }]) => `${tool}: ${ok + failed} (${ok} ok, ${failed} failed)`);
+	return `Omitted tool receipts summary: ${parts.join("; ")}.`;
+}
+
 export async function reviewOrdinaryWork(
 	work: OrdinaryWorkController,
 	judges: Pick<SettlementJudges, "decideOrdinaryWorkStop">,
@@ -174,7 +195,8 @@ export async function reviewOrdinaryWork(
 			);
 		return;
 	}
-	const resultCount = evidence.messages.filter((message) => message.role === "toolResult").length;
+	const toolResults = evidence.messages.filter((message) => message.role === "toolResult");
+	const resultCount = toolResults.length;
 	const note =
 		"Only the listed receipts are evidence. Omitted results cannot establish success, failure, or missing work.";
 	const label = "Background reports from the matching producers:";
@@ -187,9 +209,21 @@ export async function reviewOrdinaryWork(
 		available -= report.length + 1;
 	}
 	const complete = toolResultEvidence(evidence.messages, available, "complete").results;
-	const receiptParts = complete.length < resultCount || reports.length > background.length ? [note] : [];
+	const omittedToolResults = complete.length < resultCount ? summarizeOmittedToolResults(toolResults, complete) : "";
+	const backgroundBytes = background.length ? label.length + 1 + background.reduce((n, r) => n + r.length + 1, 0) : 0;
+	const completeBytes = complete.reduce((n, receipt) => n + receipt.text.length + 1, 0);
+	const hasOmitted = complete.length < resultCount || reports.length > background.length;
+	const summaryRoom = ORDINARY_WORK_EVIDENCE_CHARS - note.length - 1 - completeBytes - backgroundBytes - 1;
+	const boundedSummary =
+		omittedToolResults && summaryRoom >= 24
+			? omittedToolResults.length <= summaryRoom
+				? omittedToolResults
+				: `${omittedToolResults.slice(0, summaryRoom - 1)}…`
+			: "";
+	const headerNote = hasOmitted ? (boundedSummary ? `${note}\n${boundedSummary}` : note) : undefined;
+	const receiptParts = headerNote ? [headerNote] : [];
 	const receiptSources: NonNullable<OrdinaryWorkStopEvidence["receiptSources"]>[number][] = [];
-	let receiptOffset = receiptParts.length ? note.length + 1 : 0;
+	let receiptOffset = headerNote ? headerNote.length + 1 : 0;
 	for (const receipt of complete) {
 		if (receipt.source)
 			receiptSources.push({

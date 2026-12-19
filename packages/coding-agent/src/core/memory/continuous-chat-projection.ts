@@ -468,7 +468,7 @@ export function createContinuousChatPlanWrapper(
 				return "turn_gap";
 			if (lastCommittedTurnHandle?.latestCompaction !== undefined) return "prior_turn_compacted";
 			if (!sawOffer) return "offer_not_called";
-			return offerAccepted ? "retention_commit_refused" : "retention_offer_refused";
+			return offerAccepted ? "retention_commit_refused" : (baseHistory?.refusalReason ?? "retention_offer_refused");
 		};
 		const notifyTurnFrameRebuilt = (loss?: string): void => {
 			const lane = request.model

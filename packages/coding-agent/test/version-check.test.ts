@@ -36,7 +36,13 @@ it("orders integers beyond the number precision limit", () => {
 });
 
 it("uses the documented offline flags while tool switches also recognize trimmed on", async () => {
-	const fetchRelease = vi.fn(async () => Response.json({ tag_name: "v1.0.0" }));
+	const fetchRelease = vi.fn(
+		async () =>
+			new Response(null, {
+				status: 302,
+				headers: { location: "https://github.com/Caupulican/pi-adaptative/releases/tag/v1.0.0" },
+			}),
+	);
 	vi.stubGlobal("fetch", fetchRelease);
 	try {
 		for (const value of ["1", "TRUE", "Yes", "0", "false", " on "]) {
@@ -48,6 +54,43 @@ it("uses the documented offline flags while tool switches also recognize trimmed
 			expect(fetchRelease).toHaveBeenCalledTimes(online ? 1 : 0);
 			expect(resolveToolRepairSettings({}).teach).toBe(online && value !== " on ");
 		}
+	} finally {
+		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
+	}
+});
+
+it("prefers the GitHub releases redirect and falls back to the authenticated REST API", async () => {
+	const fetchMock = vi.fn();
+	vi.stubGlobal("fetch", fetchMock);
+	try {
+		vi.stubEnv("PI_OFFLINE", "0");
+		vi.stubEnv("GITHUB_TOKEN", "test-token-123");
+		fetchMock.mockResolvedValueOnce(
+			new Response(null, {
+				status: 302,
+				headers: { location: "https://github.com/Caupulican/pi-adaptative/releases/tag/v2.1.0" },
+			}),
+		);
+		expect(await getLatestPiRelease("2.0.0")).toEqual({ version: "2.1.0" });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://github.com/Caupulican/pi-adaptative/releases/latest");
+
+		fetchMock.mockClear();
+		fetchMock
+			.mockResolvedValueOnce(new Response(null, { status: 500 }))
+			.mockResolvedValueOnce(Response.json({ tag_name: "v2.2.0", body: "notes" }));
+		expect(await getLatestPiRelease("2.0.0")).toEqual({
+			version: "2.2.0",
+			packageName: undefined,
+			note: "notes",
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+			"https://api.github.com/repos/Caupulican/pi-adaptative/releases/latest",
+		);
+		const headers = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>;
+		expect(headers.Authorization).toBe("Bearer test-token-123");
 	} finally {
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();

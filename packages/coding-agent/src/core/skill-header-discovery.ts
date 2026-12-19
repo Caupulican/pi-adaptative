@@ -11,6 +11,7 @@ import {
 	type SkillRankingSource,
 	SkillSemanticRanking,
 	sameSkillRankingSource,
+	TURN_SKILL_RANKING_TIMEOUT_MS,
 } from "./skill-semantic-ranking.ts";
 import { triggerWords } from "./skill-triggers.ts";
 import type { Skill } from "./skills.ts";
@@ -20,6 +21,8 @@ export const EMPTY_SKILL_PROMPT_SECTIONS: readonly SkillPromptSection[] = Object
 const MAX_SEARCH_DESCRIPTION_CHARS = 240;
 const MAX_SKILL_SEARCH_QUERY_CHARS = 500;
 const MAX_SEMANTIC_SKILL_CANDIDATES = 200;
+const TURN_REFRESH_THROTTLE_MS = 30_000;
+const BARE_ACK_RE = /^(?:ok|yes|no|thanks|continue|proceed|done|lgtm|sure|go|yep|nope|sim|nao|não|obrigado)[.!?\s]*$/iu;
 export const MAX_DISCOVERED_SKILL_HEADERS = 8;
 export const DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3;
 export const NEAR_DUPLICATE_SKILL_OVERLAP = 0.7;
@@ -353,6 +356,7 @@ export class SkillDiscovery {
 	private restored = false;
 	private latestOrder = 0;
 	private workflowRevision = 0;
+	private lastDiscoverRefreshAt = 0;
 	private headerProjection: readonly SkillPromptSection[] | undefined;
 	private catalog: SkillCatalog | undefined;
 	private recentRank?: {
@@ -379,6 +383,7 @@ export class SkillDiscovery {
 		this.recentRank = undefined;
 		this.semanticRanking.clear();
 		this.latestOrder = 0;
+		this.lastDiscoverRefreshAt = 0;
 		this.generation++;
 	}
 
@@ -581,7 +586,11 @@ export class SkillDiscovery {
 		const terms = searchTerms(query);
 		if (terms.size > 0 && picked.size < limit) {
 			let prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
-			if (!direct && !prepared.ranked[0]?.score && this.deps.refreshSkills) {
+			const canRefresh =
+				this.lastDiscoverRefreshAt === 0 ||
+				this.deps.now() - this.lastDiscoverRefreshAt >= TURN_REFRESH_THROTTLE_MS;
+			if (!direct && !prepared.ranked[0]?.score && this.deps.refreshSkills && canRefresh) {
+				this.lastDiscoverRefreshAt = this.deps.now();
 				this.deps.refreshSkills();
 				eligible = this.deps.getEligibleSkills();
 				direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
@@ -620,7 +629,7 @@ export class SkillDiscovery {
 				collect(candidateSkill, "lexical");
 			}
 			const semanticCandidates = legacy.candidates;
-			if (picked.size === 0 && semanticCandidates.length > 0) {
+			if (picked.size === 0 && semanticCandidates.length > 0 && !BARE_ACK_RE.test(normalizedQuery)) {
 				const source = this.semanticSource();
 				if (source) {
 					const generation = this.generation;
@@ -632,7 +641,8 @@ export class SkillDiscovery {
 						origin: this.deps.getOrigin?.(),
 						evaluationScope: options.evaluationScope,
 						signal: options.signal,
-						timeoutMs: SKILL_RANKING_TIMEOUT_MS,
+						timeoutMs: TURN_SKILL_RANKING_TIMEOUT_MS,
+						armCooldown: true,
 					});
 					options.signal?.throwIfAborted();
 					if (generation === this.generation && semantic.kind === "match") {

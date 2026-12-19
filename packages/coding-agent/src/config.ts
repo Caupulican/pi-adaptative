@@ -38,6 +38,24 @@ export interface StandaloneInstallerCommand {
 	url: string;
 }
 
+export interface StandaloneInstallerOptions {
+	version?: string;
+	force?: boolean;
+}
+
+const RELEASE_SEMVER_RE =
+	/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function normalizeReleaseVersion(version: string): string {
+	const trimmed = version.trim();
+	const normalized = trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
+	const match = RELEASE_SEMVER_RE.exec(normalized);
+	if (!match || match[4]?.split(".").some((part) => /^0\d+$/.test(part))) {
+		throw new Error(`Invalid release version '${version}': expected semantic version (e.g. 1.2.3 or v1.2.3).`);
+	}
+	return normalized;
+}
+
 export function getManagedInstallDir(platform: NodeJS.Platform = process.platform): string {
 	const envInstallDir = process.env.PI_INSTALL_DIR?.trim();
 	if (envInstallDir) {
@@ -79,8 +97,20 @@ export function isRunningManagedStandaloneRelease(): boolean {
 
 export function getStandaloneInstallerCommand(
 	platform: NodeJS.Platform = process.platform,
+	options: StandaloneInstallerOptions = {},
 ): StandaloneInstallerCommand | undefined {
+	const rawVersion = options.version ?? (process.env.PI_VERSION?.trim() || undefined);
+	const version = rawVersion ? normalizeReleaseVersion(rawVersion) : undefined;
+	const releaseBase = "https://github.com/Caupulican/pi-adaptative/releases/download";
 	if (platform === "win32") {
+		const url = version ? `${releaseBase}/v${version}/install.ps1` : PI_ADAPTATIVE_WINDOWS_INSTALLER_URL;
+		const fetchScript = version
+			? `try { $installer = Invoke-RestMethod -UseBasicParsing -Uri '${url}' } catch { $installer = Invoke-RestMethod -UseBasicParsing -Uri '${PI_ADAPTATIVE_WINDOWS_INSTALLER_URL}' }`
+			: `$installer = Invoke-RestMethod -UseBasicParsing -Uri '${PI_ADAPTATIVE_WINDOWS_INSTALLER_URL}'`;
+		const envLines = [
+			...(version ? [`$env:PI_VERSION = 'v${version}'`] : []),
+			...(options.force ? [`$env:PI_INSTALL_FORCE = '1'`] : []),
+		].join("; ");
 		return {
 			command: "powershell.exe",
 			args: [
@@ -89,19 +119,27 @@ export function getStandaloneInstallerCommand(
 				"-ExecutionPolicy",
 				"Bypass",
 				"-Command",
-				`& { $ErrorActionPreference = 'Stop'; $installer = Invoke-RestMethod -UseBasicParsing -Uri '${PI_ADAPTATIVE_WINDOWS_INSTALLER_URL}'; & ([scriptblock]::Create($installer)) }`,
+				`& { $ErrorActionPreference = 'Stop'; ${envLines ? `${envLines}; ` : ""}${fetchScript}; & ([scriptblock]::Create($installer)) }`,
 			],
-			url: PI_ADAPTATIVE_WINDOWS_INSTALLER_URL,
+			url,
 		};
 	}
 	if (platform === "linux") {
+		const url = version ? `${releaseBase}/v${version}/install.sh` : PI_ADAPTATIVE_LINUX_INSTALLER_URL;
+		const curlCmd = version
+			? `curl -fsSL --connect-timeout 10 --max-time 60 -o "$installer" ${url} || curl -fsSL --connect-timeout 10 --max-time 60 -o "$installer" ${PI_ADAPTATIVE_LINUX_INSTALLER_URL}`
+			: `curl -fsSL --connect-timeout 10 --max-time 60 -o "$installer" ${PI_ADAPTATIVE_LINUX_INSTALLER_URL}`;
+		const envPrefix = [
+			...(version ? [`PI_VERSION='v${version}'`] : []),
+			...(options.force ? ["PI_INSTALL_FORCE=1"] : []),
+		].join(" ");
 		return {
 			command: "sh",
 			args: [
 				"-c",
-				`(set -eu; installer=$(mktemp); trap 'rm -f "$installer"' EXIT; trap 'exit 1' HUP INT TERM; curl -fsSL --connect-timeout 10 --max-time 60 -o "$installer" ${PI_ADAPTATIVE_LINUX_INSTALLER_URL}; sh "$installer")`,
+				`(set -eu; installer=$(mktemp); trap 'rm -f "$installer"' EXIT; trap 'exit 1' HUP INT TERM; ${curlCmd}; ${envPrefix ? `${envPrefix} ` : ""}sh "$installer")`,
 			],
-			url: PI_ADAPTATIVE_LINUX_INSTALLER_URL,
+			url,
 		};
 	}
 	return undefined;

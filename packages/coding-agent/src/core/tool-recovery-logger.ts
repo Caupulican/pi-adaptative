@@ -101,6 +101,7 @@ export class ToolRecoveryLogger {
 	private batchId = 0;
 	// A session can be revisited before its worker flushes or with logging in read-only mode.
 	private readonly validation = new Map<string, ReturnType<typeof recoverToolValidationStats>>();
+	private readonly cleanCounts = new Map<string, number>();
 	private dropped = 0;
 	private failures = 0;
 	private workerStarts = 0;
@@ -137,13 +138,22 @@ export class ToolRecoveryLogger {
 	}
 
 	validationStats(): ToolArgumentValidationStats {
-		return structuredClone(this.validationSummary().stats);
+		const sessionId = this.session.getSessionId();
+		const stats = structuredClone(this.validationSummary().stats);
+		stats.clean += this.cleanCounts.get(sessionId) ?? 0;
+		return stats;
 	}
 
 	recordToolArgumentValidation(
 		event: ToolArgumentValidationTelemetryEvent,
 	): ToolArgumentValidationLogRecord | undefined {
-		if (!this.enabled || event.outcome === "clean") return undefined;
+		if (!this.enabled) return undefined;
+		if (event.outcome === "clean") {
+			// Count clean validations in memory only so they never flood tool-recovery-events.jsonl or advance its sequence.
+			const sessionId = this.session.getSessionId();
+			this.cleanCounts.set(sessionId, (this.cleanCounts.get(sessionId) ?? 0) + 1);
+			return undefined;
+		}
 		const summary = this.validationSummary();
 		const sequence = summary.lastRecordSequence + 1;
 		if (!isRecordSequence(sequence)) {

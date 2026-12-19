@@ -5,9 +5,14 @@ import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { priceSentPrefixRewrite } from "../src/core/compaction/early-compaction-economics.ts";
+import {
+	calibratedSentPrefixRewriteTokens,
+	planIdlePreparation,
+	priceSentPrefixRewrite,
+} from "../src/core/compaction/early-compaction-economics.ts";
 import { AcceptedPromptPreviews } from "../src/core/context/accepted-prompt-previews.ts";
 import { readContextOriginal } from "../src/core/context/artifact-retrieval.ts";
+import { lineageRemainingRequests, MIN_LINEAGE_EXPOSED_WEIGHT } from "../src/core/context/cache-survival.ts";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
 import {
@@ -835,4 +840,50 @@ it("keeps already-accepted frozen packed bytes in plain unversioned arrays acros
 	} finally {
 		rmSync(agentDir, { recursive: true, force: true });
 	}
+});
+
+it("calibrates rewrite tokens, gates unmetered rewrites, suppresses cold idle dust, and guards thin KM tails", () => {
+	expect(calibratedSentPrefixRewriteTokens(10_000, 10_000, 20_000, 500)).toBe(20_500);
+	expect(calibratedSentPrefixRewriteTokens(10_000, 10_000, 5_000, 0)).toBe(10_000);
+	expect(
+		priceSentPrefixRewrite({
+			savedTokens: 10_000,
+			rewrittenTokens: 20_000,
+			remainingRequests: 4,
+			cacheReadUsdPerMillion: 1,
+			coldUsdPerMillion: 3,
+			metered: false,
+			currentTokens: 50_000,
+			compactionTriggerTokens: 100_000,
+		}).admit,
+	).toBe(false);
+	expect(
+		planIdlePreparation({
+			prefixTokens: 100_000,
+			compactedTokens: 10_000,
+			summaryOutputTokens: 1_000,
+			remainingRequests: 1,
+			cacheReadUsdPerMillion: 1,
+			coldUsdPerMillion: 10,
+			outputUsdPerMillion: 1,
+			summarizerSharesLane: false,
+			candidateTimesMs: [10, 50],
+			returnGapsMs: [100, 200],
+			retainedAt: (gap) => ({ retained: gap <= 50 ? 1 : 0, standardError: 0 }),
+		}),
+	).toBeUndefined();
+	const now = 10_000;
+	const thin = Array.from({ length: MIN_LINEAGE_EXPOSED_WEIGHT - 1 }, (_, i) => ({
+		sessionId: `s${i}`,
+		lineage: "l",
+		requests: 5,
+		lastObservedAt: now,
+	}));
+	expect(
+		lineageRemainingRequests(thin, { sessionId: "live", lineage: "l" }, now, Number.POSITIVE_INFINITY).remaining,
+	).toBeUndefined();
+	const enough = [...thin, { sessionId: "extra", lineage: "l", requests: 5, lastObservedAt: now }];
+	expect(
+		lineageRemainingRequests(enough, { sessionId: "live", lineage: "l" }, now, Number.POSITIVE_INFINITY).remaining,
+	).toBe(5);
 });

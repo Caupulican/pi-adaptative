@@ -113,9 +113,41 @@ function Get-ReleaseVersion {
         return $env:PI_VERSION
     }
 
-    # Resolve latest exactly once. Every subsequent request uses this validated tag.
-    $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/Caupulican/pi-adaptative/releases/latest" -Headers @{ Accept = "application/vnd.github+json" }
-    $version = [string]$release.tag_name
+    # Resolve latest exactly once. Prefer the web redirect (no API rate-limit quota), falling back to the REST API.
+    $version = $null
+    try {
+        $request = [System.Net.HttpWebRequest]::Create("https://github.com/Caupulican/pi-adaptative/releases/latest")
+        $request.Method = "HEAD"
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = 60000
+        $response = $null
+        try {
+            $response = $request.GetResponse()
+        } catch [System.Net.WebException] {
+            $response = $_.Exception.Response
+        }
+        if ($null -ne $response) {
+            try {
+                $location = [string]$response.Headers["Location"]
+                if ($location -match '/releases/tag/([^/?#]+)$') {
+                    $version = [Uri]::UnescapeDataString($Matches[1]).Trim()
+                }
+            } finally {
+                $response.Close()
+            }
+        }
+    } catch {
+        $version = $null
+    }
+
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        $headers = @{ Accept = "application/vnd.github+json" }
+        $token = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) { $env:GITHUB_TOKEN.Trim() } elseif (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { $env:GH_TOKEN.Trim() } else { $null }
+        if (-not [string]::IsNullOrWhiteSpace($token)) { $headers["Authorization"] = "Bearer $token" }
+        $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/Caupulican/pi-adaptative/releases/latest" -Headers $headers
+        $version = [string]$release.tag_name
+    }
+
     Assert-Version $version
     return $version
 }

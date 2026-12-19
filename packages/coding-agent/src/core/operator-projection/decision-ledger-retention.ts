@@ -15,12 +15,28 @@ export interface DecisionLedgerRetentionPolicy {
 	readonly tables: readonly DecisionLedgerTablePolicy[];
 }
 
+export type DecisionLedgerReclaimMode = "vacuum" | "threshold-vacuum" | "checkpoint-passive" | "none";
+
+export interface DecisionLedgerPruneOptions {
+	readonly reclaim?: DecisionLedgerReclaimMode;
+}
+
 export interface DecisionLedgerPruneReport {
 	readonly deletedRows: number;
 	readonly perTable: Readonly<Record<string, number>>;
 }
 
+/** Secondary indexes covering hot gap, session, route, compaction, and retired-doubt queries. */
+export const DECISION_LEDGER_EXTRA_INDEXES_SQL = `
+	CREATE INDEX IF NOT EXISTS cache_observations_holder_gap ON cache_observations (holder, observed_at, gap_ms) WHERE holder IS NOT NULL AND gap_ms IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS cache_observations_session_observed ON cache_observations (session_id, observed_at);
+	CREATE INDEX IF NOT EXISTS route_decisions_session_decided ON route_decisions (session_id, decided_at, id);
+	CREATE INDEX IF NOT EXISTS compaction_outcomes_observed ON compaction_outcomes (observed_at, id);
+	CREATE INDEX IF NOT EXISTS semantic_evaluations_retired_doubts ON semantic_evaluations (session_id, evaluation_id) WHERE retired_doubt_keys IS NOT NULL;
+`;
+
 const DAY_MS = 24 * 60 * 60 * 1_000;
+const MIN_VACUUM_PAGES = 256;
 export const DEFAULT_DECISION_LEDGER_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1_000;
 
 export const VERIFICATION_OBSERVATION_RETENTION = Object.freeze({
@@ -94,6 +110,7 @@ export function pruneDecisionLedger(
 	database: SqliteDatabase,
 	nowMs = Date.now(),
 	policy: DecisionLedgerRetentionPolicy = DEFAULT_DECISION_LEDGER_RETENTION,
+	options?: DecisionLedgerPruneOptions,
 ): DecisionLedgerPruneReport {
 	const existingTables = new Set(
 		database
@@ -120,13 +137,24 @@ export function pruneDecisionLedger(
 	};
 	if (database.isTransaction) prune();
 	else withSqliteTransaction(database, prune, "Decision ledger retention");
-	if (!database.isTransaction) {
+	const reclaim = options?.reclaim ?? "vacuum";
+	if (!database.isTransaction && reclaim !== "none") {
 		try {
-			const free = database.prepare("PRAGMA freelist_count").get()?.freelist_count;
-			const pages = database.prepare("PRAGMA page_count").get()?.page_count;
-			if (deletedRows > 0 || Number(free) > Number(pages) * 0.25) {
-				database.exec("VACUUM");
-				database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+			if (reclaim === "checkpoint-passive") {
+				database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+			} else {
+				const free = Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count);
+				const pages = Number(database.prepare("PRAGMA page_count").get()?.page_count);
+				const shouldVacuum =
+					reclaim === "vacuum"
+						? deletedRows > 0 || free > pages * 0.25
+						: free > pages * 0.25 && pages >= MIN_VACUUM_PAGES;
+				if (shouldVacuum) {
+					database.exec("VACUUM");
+					database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+				} else if (reclaim === "threshold-vacuum") {
+					database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+				}
 			}
 		} catch {
 			// Busy readers may delay disk reclamation. The committed deletes still stand.
@@ -140,6 +168,7 @@ export function maybePruneDecisionLedger(
 	database: SqliteDatabase,
 	nowMs = Date.now(),
 	policy: DecisionLedgerRetentionPolicy = DEFAULT_DECISION_LEDGER_RETENTION,
+	options?: DecisionLedgerPruneOptions,
 ): DecisionLedgerPruneReport | undefined {
 	try {
 		const row = database.prepare("SELECT value FROM ledger_meta WHERE key = 'last_pruned_at'").get() as
@@ -149,9 +178,26 @@ export function maybePruneDecisionLedger(
 		if (Number.isFinite(lastPrunedAt) && nowMs - lastPrunedAt < policy.pruneIntervalMs) {
 			return undefined;
 		}
-		return pruneDecisionLedger(database, nowMs, policy);
+		return pruneDecisionLedger(database, nowMs, policy, { reclaim: options?.reclaim ?? "threshold-vacuum" });
 	} catch {
 		// Concurrent lock or transient SQLite busy state must never fail store initialization.
 		return undefined;
 	}
+}
+
+/** Schedules non-blocking deferred retention off the constructor critical path. */
+export function scheduleDecisionLedgerMaintenance(database: SqliteDatabase, delayMs = 5_000): () => void {
+	let cancelled = false;
+	const timer = setTimeout(() => {
+		if (!cancelled) {
+			maybePruneDecisionLedger(database, Date.now(), DEFAULT_DECISION_LEDGER_RETENTION, {
+				reclaim: "threshold-vacuum",
+			});
+		}
+	}, delayMs);
+	timer.unref?.();
+	return () => {
+		cancelled = true;
+		clearTimeout(timer);
+	};
 }

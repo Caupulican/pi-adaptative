@@ -14,7 +14,12 @@ import {
 	writeEntryIfUnchanged,
 	writeEntryIfUnchangedSync,
 } from "../src/core/process-matrix/store.ts";
-import { buildProcessEntry, markClosed } from "../src/core/process-matrix/supervisor.ts";
+import {
+	buildProcessEntry,
+	markClosed,
+	PROCESS_MATRIX_PARENT_LOST_RETENTION_MS,
+	reconcileMatrix,
+} from "../src/core/process-matrix/supervisor.ts";
 
 vi.mock("../src/core/process-matrix/presence.ts", () => ({ watchPresence: () => ({ dispose() {} }) }));
 vi.mock("../src/kernel/reliability/host-identity.ts", () => ({
@@ -128,4 +133,49 @@ it("uses the same disk identity for legacy reads, registration, conditional writ
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("expires dead parent_lost resumable workers after 24h while keeping other resumable workers longer", () => {
+	const now = 3 * 24 * 60 * 60_000;
+	const heartbeatAt = new Date(now - PROCESS_MATRIX_PARENT_LOST_RETENTION_MS - 1).toISOString();
+	const recentHeartbeatAt = new Date(now - PROCESS_MATRIX_PARENT_LOST_RETENTION_MS + 60_000).toISOString();
+	const base = buildProcessEntry(agent, { pid: 101, hostname: "fixture" }, heartbeatAt, {
+		parentPid: 202,
+		parentSessionId: "parent",
+	});
+	const resumablePayload = { agent, lastCode: "resumable" as const };
+	const expiredParentLost: ProcessMatrixEntry = {
+		...base,
+		status: "resumable",
+		windDownReason: "parent_lost",
+		resumable: resumablePayload,
+	};
+	const recentParentLost: ProcessMatrixEntry = {
+		...expiredParentLost,
+		entryId: "worker-recent",
+		heartbeatAt: recentHeartbeatAt,
+	};
+	const parentShutdown: ProcessMatrixEntry = {
+		...expiredParentLost,
+		entryId: "worker-shutdown",
+		windDownReason: "parent_shutdown",
+	};
+	const aliveParent: ProcessMatrixEntry = {
+		...expiredParentLost,
+		entryId: "worker-alive-parent",
+		parentPid: 303,
+	};
+
+	const result = reconcileMatrix([expiredParentLost, recentParentLost, parentShutdown, aliveParent], {
+		judge: (owner) => (owner.pid === 303 ? "alive" : "dead"),
+		now,
+		resumableTtlMs: 30 * 24 * 60 * 60_000,
+	});
+
+	expect(result.prunedEntryIds).toEqual([expiredParentLost.entryId]);
+	expect(result.kept.map((entry) => entry.entryId)).toEqual([
+		"worker-recent",
+		"worker-shutdown",
+		"worker-alive-parent",
+	]);
 });

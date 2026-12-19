@@ -399,13 +399,20 @@ export interface LineageEpisode {
 	readonly weight?: number;
 }
 
+/** Minimum exposed survivor weight required by learned lineage Kaplan-Meier estimates to avoid thin-tail spikes. */
+export const MIN_LINEAGE_EXPOSED_WEIGHT = 8;
+
 /**
  * Median number of further requests a lineage makes, given it has already made `elapsed`: the
  * weighted Kaplan-Meier survival of lineage lengths, conditioned on surviving past `elapsed`, read at
  * one half. Open lineages count as survivors up to their length and are then censored. Undefined when
- * the evidence never falls to one half past `elapsed` (too few lineages that long have ended).
+ * the evidence never falls to one half past `elapsed` (or when exposed weight falls below `minExposedWeight`).
  */
-export function medianRemainingRequests(episodes: readonly LineageEpisode[], elapsed: number): number | undefined {
+export function medianRemainingRequests(
+	episodes: readonly LineageEpisode[],
+	elapsed: number,
+	minExposedWeight = 0,
+): number | undefined {
 	const lengths = new Map<number, { requests: number; exposed: number; ended: number }>();
 	for (const { requests, ended, weight = 1 } of episodes) {
 		if (!(requests > elapsed) || weight === 0) continue;
@@ -422,6 +429,7 @@ export function medianRemainingRequests(episodes: readonly LineageEpisode[], ela
 	for (let i = ordered.length - 2; i >= 0; i--) ordered[i]!.exposed += ordered[i + 1]!.exposed;
 	let survival = 1;
 	for (const { requests, exposed, ended } of ordered) {
+		if (exposed < minExposedWeight) return undefined;
 		if (ended === 0 || exposed <= 0) continue;
 		survival *= 1 - ended / exposed;
 		if (survival <= 0.5) return requests - elapsed;
@@ -464,6 +472,7 @@ export function lineageRemainingRequests(
 	current: { readonly sessionId: string; readonly lineage: string },
 	now: number,
 	halfLifeMs: number,
+	minExposedWeight = MIN_LINEAGE_EXPOSED_WEIGHT,
 ): { elapsed: number; remaining: number | undefined; lineages: number } {
 	let elapsed = 0;
 	const episodes = recorded.map((row) => {
@@ -471,5 +480,9 @@ export function lineageRemainingRequests(
 		if (open) elapsed = row.requests;
 		return { requests: row.requests, ended: !open, weight: decayWeight(now - row.lastObservedAt, halfLifeMs) };
 	});
-	return { elapsed, remaining: medianRemainingRequests(episodes, elapsed), lineages: episodes.length };
+	return {
+		elapsed,
+		remaining: medianRemainingRequests(episodes, elapsed, minExposedWeight),
+		lineages: episodes.length,
+	};
 }

@@ -32,7 +32,7 @@ import type {
 } from "../system-one/semantic-evaluation-ledger.ts";
 import { getBoundWorktreeLaneKey } from "../worktree-sync/lane-binding.ts";
 import { cacheObservationRows } from "./cache-observation-row.ts";
-import { maybePruneDecisionLedger } from "./decision-ledger-retention.ts";
+import { DECISION_LEDGER_EXTRA_INDEXES_SQL, scheduleDecisionLedgerMaintenance } from "./decision-ledger-retention.ts";
 import type {
 	DecisionStage,
 	DecisionStageSink,
@@ -214,6 +214,7 @@ const STAGE_SET: ReadonlySet<string> = new Set([
 
 export class DecisionLedgerStore {
 	private readonly database: SqliteDatabase;
+	private readonly cancelMaintenance: () => void;
 	private ordinaryWorkStore?: OrdinaryWorkStore;
 	private ownerPreferenceStore?: OwnerPreferenceAttestationStore;
 	private readonly attribution: DecisionLedgerAttribution;
@@ -235,9 +236,8 @@ export class DecisionLedgerStore {
 				...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
 			},
 			(database) => {
-				database.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 5_000};`);
 				database.exec(`
-			PRAGMA journal_mode = WAL;
+			PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2048;
 			CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 			CREATE TABLE IF NOT EXISTS stage_entries (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -426,10 +426,7 @@ export class DecisionLedgerStore {
 						if (!columns.has(column)) database.exec(`ALTER TABLE cache_observations ADD COLUMN ${column} TEXT`);
 					}
 					database.exec(
-						"CREATE INDEX IF NOT EXISTS cache_observations_lineage ON cache_observations (session_id, lineage, observed_at)",
-					);
-					database.exec(
-						"CREATE INDEX IF NOT EXISTS cache_observations_measured_at ON cache_observations (observed_at) WHERE measured_cache_policy IS NOT NULL",
+						"CREATE INDEX IF NOT EXISTS cache_observations_lineage ON cache_observations (session_id, lineage, observed_at); CREATE INDEX IF NOT EXISTS cache_observations_measured_at ON cache_observations (observed_at) WHERE measured_cache_policy IS NOT NULL;",
 					);
 					const evaluationColumns = tableColumns("semantic_evaluations");
 					for (const column of [
@@ -445,6 +442,7 @@ export class DecisionLedgerStore {
 					])
 						if (!evaluationColumns.has(column))
 							database.exec(`ALTER TABLE semantic_evaluations ADD COLUMN ${column} TEXT`);
+					database.exec(DECISION_LEDGER_EXTRA_INDEXES_SQL);
 					if (!tableColumns("semantic_doubt_decisions").has("worker_task_fit"))
 						database.exec(
 							"ALTER TABLE semantic_doubt_decisions ADD COLUMN worker_task_fit TEXT CHECK (worker_task_fit IN ('adequate', 'inadequate'))",
@@ -462,10 +460,10 @@ export class DecisionLedgerStore {
 					if (database.isTransaction) database.exec("ROLLBACK");
 					throw error;
 				}
-				maybePruneDecisionLedger(database);
 				return database;
 			},
 		);
+		this.cancelMaintenance = scheduleDecisionLedgerMaintenance(this.database);
 	}
 
 	get ownerPreferences(): OwnerPreferenceAttestationStore {
@@ -503,18 +501,14 @@ export class DecisionLedgerStore {
 	/** Who wrote a session's rows, or undefined for a session recorded before attribution existed. */
 	sessionAttribution(sessionId: string): DecisionLedgerAttribution | undefined {
 		const row = this.database
-			.prepare("SELECT role, lane_key, parent_pid FROM session_attribution WHERE session_id = ?")
+			.statement("SELECT role, lane_key, parent_pid FROM session_attribution WHERE session_id = ?")
 			.get(sessionId);
 		if (!row) return undefined;
 		const role = asText(row.role);
 		if (role !== "main" && role !== "worker") return undefined;
 		const laneKey = asText(row.lane_key);
 		const parentPid = asInteger(row.parent_pid);
-		return {
-			role,
-			...(laneKey !== undefined ? { laneKey } : {}),
-			...(parentPid !== undefined ? { parentPid } : {}),
-		};
+		return { role, ...(laneKey !== undefined ? { laneKey } : {}), ...(parentPid !== undefined ? { parentPid } : {}) };
 	}
 
 	/** A sink bound to one session, for the stage log. */
@@ -545,27 +539,29 @@ export class DecisionLedgerStore {
 		const rowId = asInteger((result as { lastInsertRowid?: unknown } | undefined)?.lastInsertRowid);
 		if (rowId !== undefined) return rowId;
 		// bun:sqlite reports the rowid the same way; a driver that does not is answered by a query.
-		const row = this.database.prepare("SELECT MAX(id) AS id FROM stage_entries WHERE session_id = ?").get(sessionId);
+		const row = this.database
+			.statement("SELECT MAX(id) AS id FROM stage_entries WHERE session_id = ?")
+			.get(sessionId);
 		return asInteger(row?.id) ?? 0;
 	}
 
 	closeStage(rowId: number, endedAt: number): void {
 		this.database
-			.prepare("UPDATE stage_entries SET ended_at = ? WHERE id = ? AND ended_at IS NULL")
+			.statement("UPDATE stage_entries SET ended_at = ? WHERE id = ? AND ended_at IS NULL")
 			.run(endedAt, rowId);
 	}
 
 	/** Restarts an open stage at `enteredAt`. A closed row is left alone. */
 	reanchorStage(rowId: number, enteredAt: number): void {
 		this.database
-			.prepare("UPDATE stage_entries SET entered_at = ? WHERE id = ? AND ended_at IS NULL")
+			.statement("UPDATE stage_entries SET entered_at = ? WHERE id = ? AND ended_at IS NULL")
 			.run(enteredAt, rowId);
 	}
 
 	/** Every stage entry of a session, oldest first. */
 	loadStages(sessionId: string): DecisionStageStoredEntry[] {
 		const rows = this.database
-			.prepare(
+			.statement(
 				"SELECT id, objective_id, stage, entered_at, ended_at, loop, reason_code, note FROM stage_entries WHERE session_id = ? ORDER BY id",
 			)
 			.all(sessionId);
@@ -654,7 +650,7 @@ export class DecisionLedgerStore {
 		},
 	): void {
 		this.database
-			.prepare(
+			.statement(
 				"UPDATE semantic_evaluations SET ended_at = ?, outcome = ?, verdict = COALESCE(?, verdict), reasons = COALESCE(?, reasons), question_states = COALESCE(?, question_states), trace = COALESCE(?, trace), model = COALESCE(?, model), provider = COALESCE(?, provider), usage_refs = COALESCE(?, usage_refs), certificate_id = COALESCE(?, certificate_id) WHERE evaluation_id = ?",
 			)
 			.run(
@@ -675,7 +671,7 @@ export class DecisionLedgerStore {
 	/** The decision trace of an evaluation, open or settled (already bounded and redacted by the recorder). */
 	noteSemanticTrace(evaluationId: string, trace: SemanticDecisionTrace): void {
 		this.database
-			.prepare("UPDATE semantic_evaluations SET trace = ? WHERE evaluation_id = ?")
+			.statement("UPDATE semantic_evaluations SET trace = ? WHERE evaluation_id = ?")
 			.run(JSON.stringify(trace), evaluationId);
 	}
 
@@ -687,7 +683,7 @@ export class DecisionLedgerStore {
 		questionStates?: readonly SemanticQuestionState[],
 	): void {
 		this.database
-			.prepare(
+			.statement(
 				"UPDATE semantic_evaluations SET verdict = ?, reasons = COALESCE(?, reasons), question_states = COALESCE(?, question_states) WHERE evaluation_id = ?",
 			)
 			.run(
@@ -701,7 +697,7 @@ export class DecisionLedgerStore {
 	/** Sessions recorded for a working directory, newest activity first, bounded. */
 	listSessions(cwd: string, limit: number): DecisionLedgerSessionRow[] {
 		const rows = this.database
-			.prepare(
+			.statement(
 				`SELECT session_id, MIN(first_at) AS first_at, MAX(last_at) AS last_at,
 					SUM(stage_entries) AS stage_entries, SUM(evaluations) AS evaluations
 				FROM (
@@ -800,7 +796,7 @@ export class DecisionLedgerStore {
 	/** A session's cache decisions, oldest first. */
 	cacheDecisions(sessionId: string): CacheDecisionRow[] {
 		const rows = this.database
-			.prepare("SELECT * FROM cache_decisions WHERE session_id = ? ORDER BY decided_at, id")
+			.statement("SELECT * FROM cache_decisions WHERE session_id = ? ORDER BY decided_at, id")
 			.all(sessionId);
 		const out: CacheDecisionRow[] = [];
 		for (const row of rows) {
@@ -828,7 +824,7 @@ export class DecisionLedgerStore {
 	/** An effect reading kept for `cacheKey`, or undefined when absent or older than `notBefore`. */
 	readOperationEffects(cacheKey: string, notBefore: number): Record<string, number | null> | undefined {
 		const row = this.database
-			.prepare("SELECT readings FROM operation_effects WHERE cache_key = ? AND updated_at >= ?")
+			.statement("SELECT readings FROM operation_effects WHERE cache_key = ? AND updated_at >= ?")
 			.all(cacheKey, notBefore)[0];
 		const text = asText(row?.readings);
 		if (text === undefined) return undefined;
@@ -861,7 +857,7 @@ export class DecisionLedgerStore {
 	/** How many times each completion-account claim was left unsettled in a session, by claim fingerprint. */
 	readAccountClaimPasses(sessionId: string): Record<string, number> {
 		const rows = this.database
-			.prepare("SELECT fingerprint, passes FROM account_claim_passes WHERE session_id = ?")
+			.statement("SELECT fingerprint, passes FROM account_claim_passes WHERE session_id = ?")
 			.all(sessionId);
 		const passes: Record<string, number> = {};
 		for (const row of rows) {
@@ -1076,7 +1072,7 @@ export class DecisionLedgerStore {
 	/** A lane's most recent observations across sessions, newest first, bounded. */
 	recentCacheObservations(lane: string, limit: number): CacheObservationRow[] {
 		const rows = this.database
-			.prepare("SELECT * FROM cache_observations WHERE lane = ? ORDER BY observed_at DESC LIMIT ?")
+			.statement("SELECT * FROM cache_observations WHERE lane = ? ORDER BY observed_at DESC LIMIT ?")
 			.all(lane, ledgerRowLimit(limit));
 		return cacheObservationRows(rows);
 	}
@@ -1102,7 +1098,7 @@ export class DecisionLedgerStore {
 
 	noteRouteExecutor(sessionId: string, cycleId: string, executor: string, objectiveId?: string): void {
 		this.database
-			.prepare(`UPDATE route_decisions SET executor = ? WHERE session_id = ? AND cycle_id = ? AND (? IS NULL OR objective_id = ?)
+			.statement(`UPDATE route_decisions SET executor = ? WHERE session_id = ? AND cycle_id = ? AND (? IS NULL OR objective_id = ?)
 				AND (SELECT COUNT(*) FROM route_decisions WHERE session_id = ? AND cycle_id = ?) = 1
 				AND (executor IS NULL OR executor = 'retrieve')`)
 			.run(executor, sessionId, cycleId, objectiveId ?? null, objectiveId ?? null, sessionId, cycleId);
@@ -1116,7 +1112,7 @@ export class DecisionLedgerStore {
 	/** The objective's recent routes, oldest first, bounded. */
 	recentRoutes(sessionId: string, objectiveId: string, limit: number, strategyOnly = false): RouteDecisionRow[] {
 		const rows = this.database
-			.prepare(
+			.statement(
 				"SELECT * FROM route_decisions WHERE session_id = ? AND objective_id = ? AND (? = 0 OR (executor IS NOT NULL AND route NOT IN (?, ?))) ORDER BY id DESC LIMIT ?",
 			)
 			.all(sessionId, objectiveId, Number(strategyOnly), ...OBJECTIVE_WAIT_ROUTES, ledgerRowLimit(limit));
@@ -1159,7 +1155,7 @@ export class DecisionLedgerStore {
 		outcome?: SemanticEvaluationOutcome,
 	): SemanticEvaluationLedgerRow[] {
 		const rows = this.database
-			.prepare(
+			.statement(
 				"SELECT * FROM semantic_evaluations WHERE session_id = ? AND (? IS NULL OR outcome = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?",
 			)
 			.all(sessionId, outcome ?? null, outcome ?? null, ledgerRowLimit(limit));
@@ -1169,7 +1165,7 @@ export class DecisionLedgerStore {
 	/** Every evaluation of a session, in durable start order for live doubt restoration. */
 	semanticEvaluations(sessionId: string): SemanticEvaluationLedgerRow[] {
 		const rows = this.database
-			.prepare("SELECT * FROM semantic_evaluations WHERE session_id = ? ORDER BY started_at ASC, rowid ASC")
+			.statement("SELECT * FROM semantic_evaluations WHERE session_id = ? ORDER BY started_at ASC, rowid ASC")
 			.all(sessionId);
 		return semanticEvaluationRows(rows, sessionId);
 	}
@@ -1193,6 +1189,10 @@ export class DecisionLedgerStore {
 		return readSemanticDoubtDecisions(this.database, sessionId);
 	}
 	close(): void {
+		this.cancelMaintenance();
+		try {
+			this.database.exec("PRAGMA wal_checkpoint(PASSIVE);");
+		} catch {}
 		this.database[Symbol.dispose]();
 	}
 }

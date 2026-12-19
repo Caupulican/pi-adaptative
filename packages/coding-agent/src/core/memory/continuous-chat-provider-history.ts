@@ -17,7 +17,7 @@ import {
 } from "../../kernel/provider-request-estimator.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { PathAliasLegendEntry } from "../comms/host-injection-records.ts";
-import { isDiscoveredSkillRecord, replayableDiscoveredSkill } from "../skill-header-record.ts";
+import { isActiveSkillRecord, isReplayableSkillRecord, replayableSkillRecord } from "../skill-header-record.ts";
 import {
 	mergeRetainedAliases,
 	renderRetainedAliasAdditions,
@@ -108,6 +108,7 @@ interface PreviousTurn {
 
 interface RetentionPlan extends AgentProviderHistoryPlan {
 	isCurrent(): boolean;
+	readonly refusalReason?: string;
 }
 
 function equalJson(left: unknown, right: unknown): boolean {
@@ -157,9 +158,10 @@ function fixedFrameEvidence(candidate: ProviderHistoryCandidate, frame: Provider
 		const record = frame.head[index];
 		const wire = candidate.context.messages[index];
 		if (!wire) return undefined;
-		if (record && isDiscoveredSkillRecord(record)) {
-			const digest = replayableDiscoveredSkill(record);
-			if (typeof digest !== "string" || !wasDelivered(record, wire)) return undefined;
+		if (record && isReplayableSkillRecord(record)) {
+			const digest = replayableSkillRecord(record);
+			const admissible = isActiveSkillRecord(record) ? digest !== undefined : typeof digest === "string";
+			if (!admissible || !wasDelivered(record, wire)) return undefined;
 		} else {
 			fixedHead.push(wire);
 			fixedIndices.push(index);
@@ -173,7 +175,7 @@ function skillHeaderRows(candidate: ProviderHistoryCandidate, frame: ProviderHis
 	const records = new Map<number, CustomMessage[]>();
 	for (const rows of [frame.head, frame.turnMessages, candidate.transientTail]) {
 		for (const record of rows) {
-			if (!isDiscoveredSkillRecord(record)) continue;
+			if (!isReplayableSkillRecord(record)) continue;
 			const atTime = records.get(record.timestamp);
 			if (atTime) atTime.push(record);
 			else records.set(record.timestamp, [record]);
@@ -183,7 +185,7 @@ function skillHeaderRows(candidate: ProviderHistoryCandidate, frame: ProviderHis
 	if (records.size > 0) {
 		for (const [index, wire] of candidate.context.messages.entries()) {
 			const record = records.get(wire.timestamp)?.find((entry) => wasDelivered(entry, wire));
-			if (record) rows.set(index, { kind: record.customType, digest: replayableDiscoveredSkill(record) });
+			if (record) rows.set(index, { kind: record.customType, digest: replayableSkillRecord(record) });
 		}
 	}
 	return rows;
@@ -307,6 +309,7 @@ export class ContinuousChatProviderHistory {
 			active?.handle === handle ? active.previous : this.previousTurn(handle, messages, start, sourceMessage);
 		let selected: HistoryOffer | undefined;
 		let declined: { candidate: ProviderHistoryCandidate; limit: HistoryLimit } | undefined;
+		let refusalReason: string | undefined;
 		let offeredAliases: readonly PathAliasLegendEntry[] | undefined;
 		let committed: AcceptedRequest | undefined;
 		let continuation: ProviderHistoryContinuation | undefined;
@@ -370,9 +373,13 @@ export class ContinuousChatProviderHistory {
 
 		return {
 			trackDependencies: (messages) => dependencies.add(messages),
+			get refusalReason() {
+				return refusalReason;
+			},
 			offer: (candidate) => {
 				selected = undefined;
 				declined = undefined;
+				refusalReason = undefined;
 				offeredAliases = undefined;
 				continuation = undefined;
 				handoff = undefined;
@@ -432,15 +439,24 @@ export class ContinuousChatProviderHistory {
 					receipts.push(evidence);
 					return true;
 				});
-				if (!bodyAliases) return undefined;
+				if (!bodyAliases) {
+					refusalReason = "unreplayable_body";
+					return undefined;
+				}
 				const tail = replayableBodyAliases(candidate.transientTail, true);
-				if (!tail) return undefined;
+				if (!tail) {
+					refusalReason = "unreplayable_transient_tail";
+					return undefined;
+				}
 				const aliases = [...(frame.legend ?? []), ...bodyAliases, ...tail];
 				const local = mergeRetainedAliases([], aliases);
 				if (!local || !aliasesCurrent(aliases)) return undefined;
 				offeredAliases = indexedAliases(local);
 				continuation = prove();
-				if (!previous || !continuation) return undefined;
+				if (!previous || !continuation) {
+					refusalReason = "continuation_unproven";
+					return undefined;
+				}
 				const handoffs = handoffEvidence(previous);
 				if (!admissibleHandoffs(handoffs)) return undefined;
 				const priorMappings = mergeRetainedAliases([], previous.request.aliases)!;
@@ -457,6 +473,9 @@ export class ContinuousChatProviderHistory {
 					handle.boundary.totalMessages,
 					continuation,
 					handoffs,
+					(reason) => {
+						refusalReason = reason;
+					},
 				);
 				if (extension && "reason" in extension) {
 					declined = { candidate, limit: extension };
@@ -633,6 +652,7 @@ export class ContinuousChatProviderHistory {
 		endId: number,
 		continuation: ProviderHistoryContinuation,
 		handoffs: HistoryOffer["handoffs"],
+		onRefusal?: (reason: string) => void,
 	): HistoryOffer | HistoryLimit | undefined {
 		const fresh = candidate.context;
 		const old = previous.request.envelope;
@@ -640,17 +660,24 @@ export class ContinuousChatProviderHistory {
 		const end = start + candidate.requestOnly.count;
 		const oldStart = old.requestOnly.start;
 		const state = fresh.messages[frame.headMessages + 1];
+		if (previous.request.scope !== scope) {
+			onRefusal?.("scope_changed");
+			return undefined;
+		}
+		if (start !== frame.headMessages + 2 || state?.role !== "user") return undefined;
+		if (!equalWireMessages(previous.request.fixedHead, fixed.fixedHead, true)) {
+			onRefusal?.("fixed_head_changed");
+			return undefined;
+		}
 		if (
-			previous.request.scope !== scope ||
-			start !== frame.headMessages + 2 ||
-			state?.role !== "user" ||
-			!equalWireMessages(previous.request.fixedHead, fixed.fixedHead, true) ||
 			!equalWireMessages(
 				old.context.messages.slice(oldStart, oldStart + old.requestOnly.count),
 				fresh.messages.slice(start, end),
 			)
-		)
+		) {
+			onRefusal?.("request_only_changed");
 			return undefined;
+		}
 		const firstId = previous.request.handle.boundary.totalMessages;
 		const content =
 			typeof state.content === "string" ? [{ type: "text" as const, text: state.content }] : state.content;
@@ -691,7 +718,12 @@ export class ContinuousChatProviderHistory {
 		const current = new Set(
 			[...skillRows.values()].flatMap(({ kind, digest }) => (digest === undefined ? [] : [kind])),
 		);
-		for (const kind of headers.keys()) if (!current.has(kind)) return undefined;
+		for (const kind of headers.keys()) {
+			if (!current.has(kind)) {
+				onRefusal?.("missing_skill_clear");
+				return undefined;
+			}
+		}
 		const predecessor = candidate.certifiedWire ? previous.request.dispatched : undefined;
 		const stableTail = predecessor ? this.copyMessages(tail) : undefined;
 		const certified = !!predecessor && !!stableTail && !hasImages(stableTail);

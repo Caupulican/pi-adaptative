@@ -123,7 +123,7 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		try {
 			return constructSqliteDatabase({ databasePath }, (db) => {
 				db.exec(
-					"PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
+					"PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
 				);
 				const schemaVersion = (failure: string) => {
 					const version = db.prepare("PRAGMA user_version").get()?.user_version;
@@ -553,6 +553,9 @@ export class KnowledgeStore implements KnowledgeStorePort {
 
 	close(): void {
 		if (this.closed) return;
+		try {
+			this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+		} catch {}
 		this.db[Symbol.dispose]();
 		this.closed = true;
 	}

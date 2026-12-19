@@ -269,7 +269,12 @@ export interface ToolGateControllerDeps {
 	 * Semantic duplicate review of the code a successful edit/write added. Returns a note appended to the
 	 * tool result (the edit stands; the model is steered to reuse the existing logic), or undefined.
 	 */
-	reviewNewCode?(input: { toolName: string; args: unknown; cwd: string }): Promise<string | undefined>;
+	reviewNewCode?(input: {
+		toolName: string;
+		args: unknown;
+		cwd: string;
+		signal?: AbortSignal;
+	}): Promise<string | undefined>;
 	/**
 	 * System One's review of a plan the model just published or changed (task_steps set/intake/add).
 	 * Returns a steer appended to the tool result, or undefined when the plan passes.
@@ -1067,6 +1072,7 @@ export class ToolGateController {
 						toolName: toolCall.name,
 						args,
 						cwd: executionContext?.cwd ?? this.deps.getCwd(),
+						signal: _signal,
 					});
 					if (duplicateNote) content = [...content, { type: "text", text: duplicateNote }];
 				}

@@ -121,11 +121,11 @@ export class PeerReviewAttempts {
 		}
 	}
 
-	/** Install the joinable promise before calling out. A failed recovery returns the exact retained result. */
-	async run(
+	/** Install the joinable promise before calling out without awaiting it, so bounded waits can detach cleanly. */
+	start(
 		input: Reservation | RetainedPeerReview,
 		execute: (run: PeerReviewRun) => Promise<PeerReviewResult>,
-	): Promise<PeerReviewResult> {
+	): PeerReviewRun {
 		const { pendingEntryId, receipt } = input;
 		const retained = "phase" in input ? input : undefined;
 		if (this.work.get(pendingEntryId) !== retained) throw new Error("Peer attempt already changed.");
@@ -137,15 +137,22 @@ export class PeerReviewAttempts {
 			promise: reservation.promise,
 		};
 		this.work.set(pendingEntryId, run);
-		try {
-			reservation.resolve(execute(run));
-			return await run.promise;
-		} finally {
+		const done = execute(run).finally(() => {
 			if (this.work.get(pendingEntryId) === run) {
 				if (retained) this.work.set(pendingEntryId, retained);
 				else this.work.delete(pendingEntryId);
 			}
-		}
+		});
+		reservation.resolve(done);
+		return run;
+	}
+
+	/** Install the joinable promise before calling out. A failed recovery returns the exact retained result. */
+	async run(
+		input: Reservation | RetainedPeerReview,
+		execute: (run: PeerReviewRun) => Promise<PeerReviewResult>,
+	): Promise<PeerReviewResult> {
+		return this.start(input, execute).promise;
 	}
 
 	assertCurrent(runtime: PeerRuntime, run: PeerReviewRun): void {
@@ -177,7 +184,8 @@ export class PeerReviewAttempts {
 		if (this.work.get(run.pendingEntryId) !== run) return;
 		this.work.delete(run.pendingEntryId);
 		const { key, sessionBinding } = run.receipt;
-		this.results.set(entryId, { key, sessionBinding, result: { ...result, usage: undefined } });
+		const stored = result.status === "pending" ? result : { ...result, usage: undefined };
+		this.results.set(entryId, { key, sessionBinding, result: stored });
 		while (this.results.size > MAX_REVIEWS) this.results.delete(this.results.keys().next().value!);
 	}
 }

@@ -862,3 +862,43 @@ it("automatically discovers up to top-3 distinct skill headers once per user tur
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+it("skips semantic fallback on bare conversational acks, throttles refreshes, and arms outage cooldown", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-cooldown-"));
+	try {
+		writeSkill(root, "deploy-helper", "Guidance for deployment rollouts.");
+		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
+		let nowMs = 1_000;
+		const refreshSkills = vi.fn();
+		const evaluate = vi.fn<SemanticDecisionEngine["evaluate"]>(async () => {
+			throw new Error("outage");
+		});
+		const discovery = new SkillDiscovery({
+			getEligibleSkills: () => skills,
+			refreshSkills,
+			getSemanticEngine: () => fakeEngine(evaluate),
+			matchesWorkPaths: () => false,
+			workPathsRevision: () => 0,
+			now: () => nowMs,
+		});
+		for (const ack of ["ok", "thanks", "sim", "continue", "lgtm"]) {
+			expect(await discovery.discoverTopK(ack)).toEqual([]);
+		}
+		expect(evaluate).not.toHaveBeenCalled();
+		expect(refreshSkills).toHaveBeenCalledTimes(1);
+
+		await discovery.discoverTopK("assess the cluster rollout");
+		expect(evaluate).toHaveBeenCalledTimes(1);
+		expect(refreshSkills).toHaveBeenCalledTimes(1);
+		nowMs += 1_000;
+		await discovery.discoverTopK("review another unrelated topic");
+		expect(evaluate).toHaveBeenCalledTimes(1);
+		expect(refreshSkills).toHaveBeenCalledTimes(1);
+		nowMs += 31_000;
+		await discovery.discoverTopK("review another unrelated topic");
+		expect(evaluate).toHaveBeenCalledTimes(2);
+		expect(refreshSkills).toHaveBeenCalledTimes(2);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

@@ -99,7 +99,7 @@ function preparePathAliasReads(database: SqliteDatabase): Pick<SqlitePathAliasRe
 export function createSqlitePathAliasStore(options: SqliteRuntimeIndexOptions): SqlitePathAliasStore {
 	if (options.databasePath !== ":memory:") mkdirSync(dirname(options.databasePath), { recursive: true });
 	return constructSqliteDatabase(options, (database) => {
-		database.exec("PRAGMA journal_mode = WAL;");
+		database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 		migrateSqliteRuntimeIndex(database);
 		const { list, getMeta } = preparePathAliasReads(database);
 		const insert = database.prepare(

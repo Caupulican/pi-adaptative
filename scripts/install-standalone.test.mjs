@@ -65,14 +65,24 @@ function createHarness() {
 set -eu
 output=""
 url=""
+head_only=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o|--output) output="$2"; shift 2 ;;
-    --*) shift ;;
+    -H|--header)
+      if [ -n "\${PI_TEST_HEADER_LOG:-}" ]; then printf '%s\\n' "$2" >> "$PI_TEST_HEADER_LOG"; fi
+      shift 2 ;;
+    -I|--head) head_only=1; shift ;;
+    -*) shift ;;
     *) url="$1"; shift ;;
   esac
 done
 printf '%s\\n' "$url" >> "$PI_TEST_URL_LOG"
+if [ "$head_only" -eq 1 ]; then
+  if [ "\${PI_TEST_REDIRECT_FAIL:-0}" = "1" ]; then exit 22; fi
+  printf 'HTTP/2 302\\r\\nLocation: https://github.com/Caupulican/pi-adaptative/releases/tag/%s\\r\\n\\r\\n' "\${PI_TEST_LATEST_TAG:-v1.2.3}"
+  exit 0
+fi
 case "$url" in
   */api.github.com/repos/Caupulican/pi-adaptative/releases/latest)
     printf '{"tag_name":"%s"}\\n' "\${PI_TEST_LATEST_TAG:-v1.2.3}" > "$output" ;;
@@ -365,7 +375,76 @@ posixBehaviorTest("latest resolves once to an exact release tag before downloadi
 	assert.equal(execFileSync(join(binDir, "pi"), ["--version"], { encoding: "utf8" }).trim(), "1.2.3");
 	const urls = readFileSync(harness.urlLog, "utf8").trim().split("\n");
 	assert.equal(urls.filter((url) => url.endsWith("/releases/latest")).length, 1);
+	assert.equal(urls.filter((url) => url.includes("api.github.com")).length, 0);
 	assert.equal(urls.filter((url) => url.includes("/releases/download/v1.2.3/")).length, 2);
+});
+
+posixBehaviorTest("latest falls back to authenticated GitHub API when redirect fails", (context) => {
+	const harness = createHarness();
+	context.after(() => rmSync(harness.root, { recursive: true, force: true }));
+	const fixture = createFixture(harness.root, "pi-linux-x64.tar.gz", "1.2.3");
+	const headerLog = join(harness.root, "headers.log");
+	const result = runInstaller(harness, {
+		PI_INSTALL_DIR: join(harness.root, "data", "pi"),
+		PI_BIN_DIR: join(harness.root, "bin-installed"),
+		PI_TEST_ARCHIVE: fixture.archivePath,
+		PI_TEST_CHECKSUM: fixture.checksumPath,
+		PI_TEST_LATEST_TAG: "v1.2.3",
+		PI_TEST_REDIRECT_FAIL: "1",
+		PI_TEST_HEADER_LOG: headerLog,
+		GITHUB_TOKEN: "fixture-token",
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const urls = readFileSync(harness.urlLog, "utf8").trim().split("\n");
+	assert.equal(urls.filter((url) => url.includes("api.github.com/repos/Caupulican/pi-adaptative/releases/latest")).length, 1);
+	assert.match(readFileSync(headerLog, "utf8"), /Authorization: Bearer fixture-token/u);
+});
+
+posixBehaviorTest("PI_INSTALL_FORCE=1 replaces managed releases while still refusing unowned directories", (context) => {
+	const harness = createHarness();
+	context.after(() => rmSync(harness.root, { recursive: true, force: true }));
+	const first = createFixture(harness.root, "pi-linux-x64.tar.gz", "1.2.3");
+	const installDir = join(harness.root, "data", "pi");
+	const binDir = join(harness.root, "bin-installed");
+	assert.equal(
+		runInstaller(harness, {
+			PI_VERSION: "v1.2.3",
+			PI_INSTALL_DIR: installDir,
+			PI_BIN_DIR: binDir,
+			PI_TEST_ARCHIVE: first.archivePath,
+			PI_TEST_CHECKSUM: first.checksumPath,
+		}).status,
+		0,
+	);
+	const managedRelease = join(installDir, "releases", "v1.2.3");
+	const staleFile = join(managedRelease, "stale.txt");
+	writeFileSync(staleFile, "old\n");
+	const forced = runInstaller(harness, {
+		PI_VERSION: "v1.2.3",
+		PI_INSTALL_FORCE: "1",
+		PI_INSTALL_DIR: installDir,
+		PI_BIN_DIR: binDir,
+		PI_TEST_ARCHIVE: first.archivePath,
+		PI_TEST_CHECKSUM: first.checksumPath,
+	});
+	assert.equal(forced.status, 0, forced.stderr);
+	assert.equal(existsSync(staleFile), false);
+
+	const unownedRelease = join(installDir, "releases", "v1.2.4");
+	mkdirSync(unownedRelease, { recursive: true });
+	const sentinel = join(unownedRelease, "keep.txt");
+	writeFileSync(sentinel, "unowned\n");
+	const next = createFixture(harness.root, "pi-linux-x64.tar.gz", "1.2.4");
+	const rejected = runInstaller(harness, {
+		PI_VERSION: "v1.2.4",
+		PI_INSTALL_FORCE: "1",
+		PI_INSTALL_DIR: installDir,
+		PI_BIN_DIR: binDir,
+		PI_TEST_ARCHIVE: next.archivePath,
+		PI_TEST_CHECKSUM: next.checksumPath,
+	});
+	assert.notEqual(rejected.status, 0);
+	assert.equal(readFileSync(sentinel, "utf8"), "unowned\n");
 });
 
 posixBehaviorTest("release workflow test mode installs from a local verified artifact directory without network", (context) => {

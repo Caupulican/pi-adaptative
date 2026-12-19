@@ -147,3 +147,28 @@ it("prices each useful return once, counts early returns, and prefers the latest
 	expect(retainedAt).not.toHaveBeenCalled();
 	expect(planIdlePreparation({ ...input, retainedAt: () => undefined })).toBeUndefined();
 });
+
+it("exposes isStillValid on an in-flight preparation once the worker binds its read leaf", async () => {
+	vi.useFakeTimers();
+	const runtime = new RuntimeGenerationAdmission();
+	const idle = new IdlePreparation();
+	let valid = true;
+	const release = Promise.withResolvers<boolean>();
+	idle.arm(
+		{ state: "armed", prepareAt: Date.now() + 10, valueUsd: 1 },
+		"current",
+		runtime,
+		async (_signal, setValid) => {
+			setValid?.(() => valid);
+			return await release.promise;
+		},
+	);
+	vi.advanceTimersByTime(10);
+	await Promise.resolve();
+	expect(idle.job?.isStillValid?.()).toBe(true);
+	valid = false;
+	expect(idle.job?.isStillValid?.()).toBe(false);
+	release.resolve(false);
+	await idle.job?.done;
+	expect(idle.job).toBeUndefined();
+});

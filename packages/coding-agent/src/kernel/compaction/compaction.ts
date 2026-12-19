@@ -5,6 +5,7 @@
  * and after compaction the session is reloaded.
  */
 
+import { clampThinkingLevel } from "@caupulican/pi-ai/models";
 import { completeSimple } from "@caupulican/pi-ai/stream";
 import type {
 	AssistantMessage,
@@ -69,10 +70,7 @@ import {
 	verifySummary,
 } from "./verification.ts";
 
-// ============================================================================
 // File Operation Tracking
-// ============================================================================
-
 /** Details stored in CompactionEntry.details for file tracking */
 export interface CompactionVerificationCheckStats {
 	failures: number;
@@ -544,9 +542,7 @@ export function findCutPoint(
 	};
 }
 
-// ============================================================================
 // Summarization
-// ============================================================================
 
 function createSummarizationOptions(
 	model: Model<any>,
@@ -557,23 +553,21 @@ function createSummarizationOptions(
 	thinkingLevel: ThinkingLevel | undefined,
 	affinity?: Pick<StructuredCompactionRequest, "sessionId" | "cacheRetention">,
 ): SimpleStreamOptions {
-	// Standalone summaries are isolated one-shot prompts. A session-replacement request deliberately
-	// reuses the live affinity so the provider can reuse and validate the exact structured prefix.
 	const modelMaxTokens = model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY;
-	const hasReasoning = Boolean(model.reasoning && thinkingLevel && thinkingLevel !== "off");
-	const options: SimpleStreamOptions = {
-		maxTokens: hasReasoning ? Math.min(modelMaxTokens, maxTokens + 2048) : maxTokens,
+	const requested: ThinkingLevel =
+		!thinkingLevel || thinkingLevel === "off" ? "off" : thinkingLevel === "minimal" ? "minimal" : "low";
+	const effectiveReasoning = model.reasoning ? clampThinkingLevel(model, requested) : "off";
+	const hasReasoning = Boolean(model.reasoning && effectiveReasoning !== "off");
+	const reasoningHeadroom = Math.max(4_096, Math.min(maxTokens, 8_192));
+	return {
+		maxTokens: hasReasoning ? Math.min(modelMaxTokens, maxTokens + reasoningHeadroom) : maxTokens,
 		signal,
 		apiKey,
 		headers,
 		cacheRetention: affinity?.cacheRetention ?? "none",
 		sessionId: affinity?.sessionId ?? uuidv7(),
+		...(model.reasoning ? { reasoning: effectiveReasoning } : {}),
 	};
-	if (hasReasoning && thinkingLevel) {
-		options.reasoning =
-			thinkingLevel === "xhigh" || thinkingLevel === "high" || thinkingLevel === "medium" ? "low" : thinkingLevel;
-	}
-	return options;
 }
 
 const STRUCTURED_SUMMARIZATION_CONTROL = `Create a replacement checkpoint for the conversation above.

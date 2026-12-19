@@ -1,4 +1,4 @@
-import { type Component, Container, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { type Component, Container, RenderRevision, visibleWidth } from "@caupulican/pi-tui";
 import type { SelfCompactionView } from "../../../core/compaction/self-compaction-controller.ts";
 import type { ActiveChatTarget } from "../../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
@@ -27,16 +27,18 @@ import { FlowAnimator } from "./flow-animator.ts";
 import type { ActiveQuotaWindows } from "./usage-window-status.ts";
 import { ViewportSelection, type ViewportSelectionBounds } from "./viewport-selection.ts";
 import {
+	ConversationRowsCache,
 	compactEditorRows,
 	composePaneTitle,
 	dividerJunctions,
 	dockSeparator,
 	fitRow,
-	gutterFitRow,
 	joinPaneRows,
 	labelRow,
 	paneHeaderRow,
+	readWorkbenchRenderRevision,
 	renderDockSurfaceRows,
+	renderWorkbenchDivider,
 	surfaceRow,
 	type WorkbenchDividerJunction,
 	type WorkbenchHit,
@@ -208,6 +210,9 @@ export class WorkbenchComponent extends Container {
 	/** Who owns the mouse; the status line reports the terminal owning it so a silent wheel is never a mystery. */
 	private mouseMode = false;
 	private readonly statusLineCache = new WorkbenchStatusLineCache();
+	private readonly conversationRowCache = new ConversationRowsCache();
+	private readonly revTracker = new RenderRevision();
+	private localRevision = 0;
 	private readonly inspectorPane = new WorkbenchPane();
 	private readonly executionPane = new WorkbenchPane(() =>
 		this.displayedShell ? undefined : this.execution?.entries?.(),
@@ -275,6 +280,7 @@ export class WorkbenchComponent extends Container {
 	/** Key labels resolve once; the keybinding manager is static after startup. */
 	setMouseMode(enabled: boolean): void {
 		this.mouseMode = enabled;
+		this.localRevision++;
 	}
 
 	setTranscriptKey(readKey: () => string): void {
@@ -311,6 +317,7 @@ export class WorkbenchComponent extends Container {
 		const childIndex = this.children.indexOf(current);
 		if (childIndex !== -1) this.children[childIndex] = next;
 		else this.addChild(next);
+		this.localRevision++;
 	}
 	setInspector(sections: WorkbenchSection[]): void {
 		// Work starting opens the plan even for an operator who hid it during earlier work; hiding holds until the next start.
@@ -319,15 +326,18 @@ export class WorkbenchComponent extends Container {
 		}
 		this.sections = sections;
 		if (!sections.length) this.inspectorPane.reset();
+		this.localRevision++;
 	}
 	setHeadline(headline: WorkbenchHeadline): void {
 		this.headlineState = headline;
+		this.localRevision++;
 	}
 	setOperatorStatus(component: Component | undefined): void {
 		if (this.operatorStatus === component) return;
 		if (this.operatorStatus) this.removeChild(this.operatorStatus);
 		this.operatorStatus = component;
 		if (component) this.addChild(component);
+		this.localRevision++;
 	}
 	getOperatorStatus(): Component | undefined {
 		return this.operatorStatus;
@@ -339,6 +349,7 @@ export class WorkbenchComponent extends Container {
 		this.frameExecutionLines.clear();
 		if ((component?.cycle ?? component) !== (this.execution?.cycle ?? this.execution)) this.executionPane.reset();
 		this.execution = component;
+		this.localRevision++;
 	}
 	/** The Execution content row under a pointer, or undefined outside the pane's content. */
 	executionRowAt(column: number, row: number): number | undefined {
@@ -361,6 +372,7 @@ export class WorkbenchComponent extends Container {
 			this.graphPane.reset();
 			clock?.(false);
 		}
+		this.localRevision++;
 	}
 	/** Stops the carrier timer; the controller calls it when the workbench is disposed. */
 	disposeGraphMotion(): void {
@@ -395,6 +407,7 @@ export class WorkbenchComponent extends Container {
 	toggleGraphStage(stage: DecisionStage): void {
 		this.graphPane.toggleStage(stage);
 		if (this.graphPane.getSelectedStage() !== undefined) this.graphView = "list";
+		this.localRevision++;
 	}
 	/** Pointer column on the graph | chat gutter: the graph's share of the conversation zone. */
 	resizeGraphFromPointer(column: number): void {
@@ -408,23 +421,28 @@ export class WorkbenchComponent extends Container {
 	dismissUserShell(): void {
 		this.frameExecutionLines.clear();
 		this.dismissedShell = lastUserShell(this.options.conversation);
+		this.localRevision++;
 	}
 	toggleUpper(): void {
 		this.collapsed = !this.collapsed;
+		this.localRevision++;
 	}
 	/** Hide the Work plan / Team inspector so Execution takes the full width, or show it again. */
 	toggleInspector(): void {
 		this.inspectorHidden = !this.inspectorHidden;
+		this.localRevision++;
 	}
 	/** Give Execution every row the conversation minimum leaves (inspector hidden meanwhile), or return to the operator's rows. */
 	toggleExecutionMaximized(): void {
 		this.executionMaximized = !this.executionMaximized;
 		if (this.executionMaximized) this.collapsed = false;
+		this.localRevision++;
 	}
 	/** Stacked (work above conversation) stays the default; columns puts conversation left and execution right. */
 	toggleLayout(): void {
 		this.columns = !this.columns;
 		if (this.columns) this.collapsed = false;
+		this.localRevision++;
 	}
 	geometry(): WorkbenchGeometry {
 		return {
@@ -453,15 +471,18 @@ export class WorkbenchComponent extends Container {
 		if (geometry.graph !== undefined) this.graphHidden = geometry.graph === "hidden";
 		if (geometry.graphFraction !== undefined) this.resizeGraph(geometry.graphFraction);
 		if (geometry.graphView !== undefined) this.graphView = geometry.graphView;
+		this.localRevision++;
 	}
 	/** Hide the whole left pane, or show it again (alt+g). */
 	toggleLeftPane(): void {
 		if (this.leftPaneHidden) this.showLeftPane();
 		else this.leftPaneHidden = true;
+		this.localRevision++;
 	}
 	/** Hide the whole left pane, regardless of which view it draws. */
 	hideLeftPane(): void {
 		this.leftPaneHidden = true;
+		this.localRevision++;
 	}
 	/** Show the left pane; a hidden graph returns only when nothing else fits. */
 	showLeftPane(): void {
@@ -469,17 +490,21 @@ export class WorkbenchComponent extends Container {
 		this.leftPaneHidden = false;
 		this.chatRosterShownExplicitly = true;
 		if (opens === "graph") this.graphHidden = false;
+		this.localRevision++;
 	}
 	cycleGraphView(): void {
 		// The view list's order, wrapping: List → Diagram → Lanes → List.
 		this.graphView =
 			WORKBENCH_GRAPH_VIEWS[(WORKBENCH_GRAPH_VIEWS.indexOf(this.graphView) + 1) % WORKBENCH_GRAPH_VIEWS.length]!;
+		this.localRevision++;
 	}
 	followCurrentGraph(): void {
 		this.graphPane.unpin();
+		this.localRevision++;
 	}
 	resizeGraph(fraction: number): void {
 		this.graphFraction = Math.max(MIN_GRAPH_FRACTION, Math.min(MAX_GRAPH_FRACTION, fraction));
+		this.localRevision++;
 	}
 	stepLeftPaneWidth(direction: -1 | 1): boolean {
 		const width = this.resolvedGraphWidth(this.zoneWidth);
@@ -492,6 +517,7 @@ export class WorkbenchComponent extends Container {
 	}
 	resizeUpper(rows: number): void {
 		this.upperLimit = clampUpperRows(rows);
+		this.localRevision++;
 	}
 	/** The rows the work area has now: the operator's number, or the even split of the last frame. */
 	private currentUpperRows(): number {
@@ -505,6 +531,7 @@ export class WorkbenchComponent extends Container {
 	}
 	resizeInspector(fraction: number): void {
 		this.inspectorFraction = Math.max(MIN_INSPECTOR_FRACTION, Math.min(MAX_INSPECTOR_FRACTION, fraction));
+		this.localRevision++;
 	}
 	/** Pointer row on the horizontal divider: grow or shrink the work area, or collapse below two rows. */
 	resizeUpperFromPointer(row: number): void {
@@ -525,6 +552,7 @@ export class WorkbenchComponent extends Container {
 	}
 	resizeConversation(fraction: number): void {
 		this.conversationFraction = Math.max(MIN_CONVERSATION_FRACTION, Math.min(MAX_CONVERSATION_FRACTION, fraction));
+		this.localRevision++;
 	}
 	/** Pointer column on the conversation/execution gutter. */
 	resizeConversationFromPointer(column: number): void {
@@ -662,9 +690,29 @@ export class WorkbenchComponent extends Container {
 		};
 	}
 
+	override get renderRevision(): number | undefined {
+		return readWorkbenchRenderRevision(this.revTracker, {
+			options: this.options,
+			localRevision: this.localRevision,
+			conversationRevision: this.conversation.frameRevision,
+			children: this.children,
+			execution: this.execution,
+			sectionBodies: this.sections.map((section) => section.body),
+			transcriptKey: this.transcriptKey,
+			selectionFrozen: this.viewportSelection.isFrozen(),
+			dynamicGraphOrRoster:
+				this.graphPane.motionUntil !== undefined ||
+				this.displayedShell !== undefined ||
+				this.graphSource !== undefined ||
+				this.options.chatRoster !== undefined,
+		});
+	}
+
 	override invalidate(): void {
 		super.invalidate();
+		this.localRevision++;
 		this.statusLineCache.invalidate();
+		this.conversationRowCache.invalidate();
 		this.inspectorPane.invalidate();
 		this.executionPane.invalidate();
 		this.chatRosterPane.invalidate();
@@ -734,30 +782,12 @@ export class WorkbenchComponent extends Container {
 
 	/** Expanded: a drag handle and nothing else; the editor's placeholder and `?` carry the keys. Collapsed: the summary, or a bare rule when there is nothing to name. */
 	private divider(columns: number, expanded: boolean, junctions: readonly WorkbenchDividerJunction[]): string {
-		const summary = expanded ? "↕" : this.collapsedSummary(columns);
-		const label = summary ? truncateToWidth(` ${summary} `, Math.max(0, columns - 2), "…") : "";
-		const labelWidth = visibleWidth(label);
-		const center = Math.max(1, Math.floor((columns - labelWidth) / 2));
-		const fits = (start: number) =>
-			start >= 0 &&
-			start + labelWidth <= columns &&
-			junctions.every(({ column }) => column < start || column >= start + labelWidth);
-		const starts = [center, ...junctions.flatMap(({ column }) => [column + 1, column - labelWidth])];
-		const left = starts.filter(fits).sort((a, b) => Math.abs(a - center) - Math.abs(b - center))[0] ?? center;
-		const right = Math.max(0, columns - labelWidth - left);
-		const paint = (start: number, length: number): string => {
-			const cells = Array.from({ length }, () => "─");
-			for (const junction of junctions) {
-				const index = junction.column - start;
-				if (index >= 0 && index < length) cells[index] = junction.glyph;
-			}
-			return theme.fg("borderMuted", cells.join(""));
-		};
-		const labelTone = expanded && !this.mouseMode ? "dim" : "muted";
-		return truncateToWidth(
-			paint(0, left) + theme.fg(labelTone, label) + paint(left + labelWidth, right),
+		return renderWorkbenchDivider(
 			columns,
-			"",
+			expanded,
+			expanded ? "↕" : this.collapsedSummary(columns),
+			junctions,
+			this.mouseMode,
 		);
 	}
 
@@ -830,6 +860,8 @@ export class WorkbenchComponent extends Container {
 	private hasExecutionEvidence(columns: number): boolean {
 		const shell = lastUserShell(this.options.conversation);
 		if (shell && shell !== this.dismissedShell) return true;
+		if (!this.execution) return false;
+		if (this.execution.hasContent) return this.execution.hasContent();
 		return this.renderSourceLines(this.execution, "exec", columns - 2).length > 0;
 	}
 
@@ -859,126 +891,67 @@ export class WorkbenchComponent extends Container {
 		const executionLines = (width: number): string[] => this.renderSourceLines(executionSource, sourceKind, width);
 		const executionMeta = visibleShell ? "" : (this.execution?.meta ?? "");
 		const follow = Boolean(executionSource);
-		const fullWidthLines = executionLines(Math.max(1, columns - 2));
-		const hasExecution = fullWidthLines.length > 0;
-		if (!this.showsInspector()) {
-			return this.executionPane.render(
+		const drawExec = (lines: string[], x: number, w: number, h: number, autoFollow: boolean) =>
+			this.executionPane.render(
 				executionTitle,
 				executionMeta,
-				fullWidthLines,
-				originX,
+				lines,
+				x,
 				top,
-				columns,
-				height,
-				follow,
+				w,
+				h,
+				autoFollow,
 				this.executionTitleButtons(),
 				this.mouseMode,
 			);
-		}
-		if (!hasExecution) {
-			// Nothing has run: the plan has the whole width instead of sitting beside an empty pane.
-			const inspector = this.inspectorContent(Math.max(1, columns - 2));
+		const drawInsp = (w: number, y: number, h: number, iw = Math.max(1, w - 2)) => {
+			const i = this.inspectorContent(iw);
 			return this.inspectorPane.render(
-				inspector.title,
-				inspector.meta,
-				inspector.lines,
+				i.title,
+				i.meta,
+				i.lines,
 				originX,
-				top,
-				columns,
-				height,
+				y,
+				w,
+				h,
 				false,
 				this.inspectorTitleButtons(),
 				this.mouseMode,
 			);
-		}
+		};
+		if (!this.showsInspector())
+			return drawExec(executionLines(Math.max(1, columns - 2)), originX, columns, height, follow);
+		if (!visibleShell && (!this.execution || this.execution.hasContent?.() === false))
+			return drawInsp(columns, top, height);
 		if (columns >= SIDE_BY_SIDE_MIN_COLUMNS) {
 			const alignedWidth = originX === 0 ? this.resolvedGraphWidth(columns) : 0;
 			const leftWidth = alignedWidth || Math.max(MIN_INSPECTOR_WIDTH, Math.floor(columns * this.inspectorFraction));
 			const rightX = leftWidth + 2;
+			const rightWidth = columns - rightX;
+			const rightLines = executionLines(rightWidth - 2);
+			if (rightLines.length === 0) return drawInsp(columns, top, height);
 			this.splitStart = originX + Math.max(0, leftWidth - 1);
 			this.splitEnd = originX + Math.min(columns, rightX + 1);
-			const rightWidth = columns - rightX;
-			const inspector = this.inspectorContent(leftWidth - 2);
-			const left = this.inspectorPane.render(
-				inspector.title,
-				inspector.meta,
-				inspector.lines,
-				originX,
-				top,
-				leftWidth,
-				height,
-				false,
-				this.inspectorTitleButtons(),
-				this.mouseMode,
-			);
-			const right = this.executionPane.render(
-				executionTitle,
-				executionMeta,
-				executionLines(rightWidth - 2),
-				originX + rightX,
-				top,
-				rightWidth,
-				height,
-				follow,
-				this.executionTitleButtons(),
-				this.mouseMode,
-			);
+			const left = drawInsp(leftWidth, top, height, leftWidth - 2);
+			const right = drawExec(rightLines, originX + rightX, rightWidth, height, follow);
 			// One-column rule between the panes, on every row including the titles; then one space.
 			this.paneRuleColumn = originX + leftWidth;
 			return joinPaneRows(left, right, true);
 		}
 		const width = Math.max(1, columns - 2);
-		const inspector = this.inspectorContent(width);
+		const lines = executionLines(width);
+		if (lines.length === 0) return drawInsp(columns, top, height);
 		if (height < 5) {
+			const i = this.inspectorContent(width);
 			// Too short for two surfaces: evidence leads and the inspector follows inside the same viewport.
-			const lines = [
-				...executionLines(width),
-				"",
-				labelRow(inspector.title, inspector.meta, width),
-				...inspector.lines,
-			];
-			return this.executionPane.render(
-				executionTitle,
-				executionMeta,
-				lines,
-				originX,
-				top,
-				columns,
-				height,
-				false,
-				this.executionTitleButtons(),
-				this.mouseMode,
-			);
+			return drawExec([...lines, "", labelRow(i.title, i.meta, width), ...i.lines], originX, columns, height, false);
 		}
 		const executionHeight = Math.ceil((height - 1) / 2);
-		const inspectorHeight = height - 1 - executionHeight;
 		this.secondaryUpperHeader = executionHeight + 1;
 		return [
-			...this.executionPane.render(
-				executionTitle,
-				executionMeta,
-				executionLines(width),
-				originX,
-				top,
-				columns,
-				executionHeight,
-				follow,
-				this.executionTitleButtons(),
-				this.mouseMode,
-			),
+			...drawExec(lines, originX, columns, executionHeight, follow),
 			" ".repeat(columns),
-			...this.inspectorPane.render(
-				inspector.title,
-				inspector.meta,
-				inspector.lines,
-				originX,
-				top + executionHeight + 1,
-				columns,
-				inspectorHeight,
-				false,
-				this.inspectorTitleButtons(),
-				this.mouseMode,
-			),
+			...drawInsp(columns, top + executionHeight + 1, height - 1 - executionHeight, width),
 		];
 	}
 
@@ -1083,8 +1056,8 @@ export class WorkbenchComponent extends Container {
 		const inner = Math.max(1, width - 2);
 		this.conversationLeft = originX + 1;
 		this.conversationWidth = inner;
-		const body = this.conversation.render(inner, height).map((line) => gutterFitRow(line, inner, width));
-		while (body.length < height) body.push(" ".repeat(width));
+		const raw = this.conversation.render(inner, height);
+		const body = this.conversationRowCache.fit(raw, inner, width, height, this.conversation.frameRevision);
 		return [paneHeaderRow(this.conversationHeader(width, originX), width), ...body];
 	}
 

@@ -76,7 +76,12 @@ export interface DecisionEngine {
 		program: DecisionEngineProgram,
 		state?: Record<string, unknown>,
 		/** `occupancy` passes through to the semantic engine: omitted, the evaluation holds the foreground. */
-		options?: { consequence?: string; signal?: AbortSignal; occupancy?: SemanticEvaluationOccupancy },
+		options?: {
+			consequence?: string;
+			signal?: AbortSignal;
+			occupancy?: SemanticEvaluationOccupancy;
+			selfSettledMiddleBand?: boolean;
+		},
 	): Promise<{
 		/** The model that answered, when the engine reports it. */
 		model?: string;
@@ -124,6 +129,7 @@ const MAX_ARGUMENTS_EXCERPT_CHARS = 300;
  */
 const RETENTION_PAIRS_PER_REQUEST = 12;
 const RETENTION_REQUEST_STATE_BYTES = 24 * 1024;
+const MAX_CONCURRENT_RETENTION_REQUESTS = 4;
 
 /**
  * Builds batched System One program with keep_call and keep_result questions, one pair of questions per entry of
@@ -137,12 +143,20 @@ export function buildRetentionProgram(pairs: readonly ToolCallResultPair[]): Dec
 			kind: "boolean",
 			type: "noul",
 			instruction: `Does knowing that the tool call in \`pairs[${index}]\` happened remain useful to completing the current objective?`,
+			criteria: {
+				true: "The call itself establishes an action, constraint, failure, or provenance still needed for the current objective.",
+				false: "The call is superseded, redundant, or unrelated to completing the current objective.",
+			},
 		});
 		decisions.push({
 			id: `keep_result::${pair.callId}`,
 			kind: "boolean",
 			type: "noul",
 			instruction: `Is the exact result of the tool call in \`pairs[${index}]\` still needed, so that truncating it would risk losing important proof? \`resultExcerpt\` shows its start and end; \`resultBytes\` is its full size.`,
+			criteria: {
+				true: "The exact result contains facts, identifiers, errors, or proof not safely replaceable by a summary or reference.",
+				false: "The exact result is superseded, already summarized, or safely replaceable by a bounded reference without losing needed proof.",
+			},
 		});
 	});
 
@@ -356,13 +370,22 @@ export class EvidenceRetentionPlanner {
 
 		try {
 			const engine = input.decisionEngine;
-			const evaluations = await Promise.all(
-				requests.map((request) =>
-					engine.evaluate(buildRetentionProgram(request.pairs), request.state, {
-						consequence: "medium",
-						signal: input.signal,
-					}),
-				),
+			const evaluations: Awaited<ReturnType<DecisionEngine["evaluate"]>>[] = new Array(requests.length);
+			let nextIndex = 0;
+			const workerCount = Math.min(MAX_CONCURRENT_RETENTION_REQUESTS, requests.length);
+			await Promise.all(
+				Array.from({ length: workerCount }, async () => {
+					while (nextIndex < requests.length) {
+						input.signal?.throwIfAborted();
+						const index = nextIndex++;
+						const request = requests[index]!;
+						evaluations[index] = await engine.evaluate(buildRetentionProgram(request.pairs), request.state, {
+							consequence: "medium",
+							signal: input.signal,
+							selfSettledMiddleBand: true,
+						});
+					}
+				}),
 			);
 
 			// 3. Conservative retention policy (FR-026, FR-027)
@@ -388,6 +411,7 @@ export class EvidenceRetentionPlanner {
 				noteDecisionTrace(engine, evaluations[index] ?? {}, {
 					decision: `kept ${counts.keep_exact}, truncated ${counts.keep_call_truncate_result}, dropped ${counts.drop_pair}`,
 					drove,
+					read: () => ({ family: "advisory", direction: "required_true" }),
 				});
 			});
 		} catch (error) {

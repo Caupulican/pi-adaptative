@@ -115,3 +115,23 @@ test("requires paired first-shell metrics from one Linux and at least one Window
 		/firstShellReady/u,
 	);
 });
+
+test("requires and enforces explicit coldRpc latency budgets", () => {
+	assert.throws(
+		() => evaluateReleaseBinaryPerformance({ linux: benchmark("linux-x64", { coldRpc: undefined }), windows: [benchmark("windows-x64", {})] }),
+		/coldRpc/u,
+	);
+	assert.throws(
+		() => evaluateReleaseBinaryPerformance({ linux: benchmark("linux-x64", {}), windows: [benchmark("windows-x64", { coldRpc: undefined })] }),
+		/coldRpc/u,
+	);
+	const report = evaluateReleaseBinaryPerformance({
+		linux: benchmark("linux-x64", {}),
+		windows: [benchmark("windows-x64", { coldRpc: metric(2_501, 2_501) })],
+	});
+	assert.equal(report.passed, false);
+	assert.deepEqual(
+		report.platforms[0].checks.filter((check) => !check.passed).map((check) => check.name),
+		["coldRpc.medianMs", "coldRpc.p95Ms"],
+	);
+});

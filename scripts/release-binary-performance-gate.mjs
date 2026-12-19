@@ -10,6 +10,9 @@ const DEFAULT_BUDGETS = Object.freeze({
 	// release binary. The session now warms the Windows shell engine during startup (measured on a
 	// Windows host through this same RPC protocol: 38 ms median), so this is headroom for runner
 	// variance, not cover for a known regression.
+	// Derived from firstShellReady (3,000 ms) minus coldShell (500 ms) so cold RPC startup is explicitly gated.
+	coldRpcMedianMs: 2_500,
+	coldRpcP95Ms: 2_500,
 	coldShellMedianMs: 500,
 	coldShellP95Ms: 500,
 	// Owner decision 2026-10-27: allow three seconds for Windows startup and first shell readiness.
@@ -49,7 +52,7 @@ function validateBenchmark(benchmark, expectedPlatform) {
 	if (benchmark.platform !== expectedPlatform) {
 		throw new Error(`${benchmark.label} reports platform ${String(benchmark.platform)}; expected ${expectedPlatform}`);
 	}
-	for (const metricName of ["coldShell", "firstShellReady", "warmRpc", "warmShell"]) {
+	for (const metricName of ["coldRpc", "coldShell", "firstShellReady", "warmRpc", "warmShell"]) {
 		validateMetric(benchmark, metricName);
 	}
 }
@@ -73,6 +76,8 @@ export function evaluateReleaseBinaryPerformance({ linux, windows, budgets = DEF
 	const linuxReady = linux.metrics.firstShellReady;
 	const platforms = windows.map((benchmark) => {
 		const checks = [
+			check("coldRpc.medianMs", benchmark.metrics.coldRpc.medianMs, budgets.coldRpcMedianMs),
+			check("coldRpc.p95Ms", benchmark.metrics.coldRpc.p95Ms, budgets.coldRpcP95Ms),
 			check("coldShell.medianMs", benchmark.metrics.coldShell.medianMs, budgets.coldShellMedianMs),
 			check("coldShell.p95Ms", benchmark.metrics.coldShell.p95Ms, budgets.coldShellP95Ms),
 			check(

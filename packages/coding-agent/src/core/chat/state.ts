@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	statSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -166,14 +167,27 @@ export function createDefaultChatConfig(now = new Date()): ChatConfig {
  * A 256-bit secret kept in a file (mode 0600), created by the first process that needs it. A file readable by group or
  * others is not trusted: no secret is returned for it. `beforeCreate` runs only when the file is about to be created.
  */
-function readOrCreateSecretFile(file: string, beforeCreate?: () => void): string | undefined {
+function readOrCreateSecretFile(
+	file: string,
+	beforeCreate?: () => void,
+	options?: { touchOnRead?: boolean },
+): string | undefined {
 	const readSecret = (): string | undefined => {
 		if (process.platform === "win32") {
 			assertPrivateWindowsPath(dirname(file), true, true);
 			assertPrivateWindowsPath(file, false, true);
 		} else if ((statSync(file).mode & 0o077) !== 0) return undefined;
 		const secret = readFileSync(file, "utf8").trim();
-		return /^[0-9a-f]{64}$/.test(secret) ? secret : undefined;
+		if (!/^[0-9a-f]{64}$/.test(secret)) return undefined;
+		if (options?.touchOnRead) {
+			try {
+				const now = new Date();
+				utimesSync(file, now, now);
+			} catch {
+				// Best-effort refresh so active credentials do not age out.
+			}
+		}
+		return secret;
 	};
 	// A concurrent first reader must wait for the exclusive creator to finish writing its key.
 	const result = withFileLockSync(file, () => {
@@ -211,17 +225,28 @@ export function readChatSessionSecret(root: string): string | undefined {
 	return readOrCreateSecretFile(join(process.platform === "win32" ? paths.localSessions : root, "session.key"));
 }
 
-/** Credential files kept at most this many; past it, files unused for {@link CREDENTIAL_MAX_AGE_MS} are removed. */
+/** Credential files kept at most this many; files unused for {@link CREDENTIAL_MAX_AGE_MS} are always pruned on creation. */
 const MAX_CREDENTIAL_FILES = 2048;
-const CREDENTIAL_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const CREDENTIAL_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 function pruneCredentialFiles(dir: string, now: number): void {
 	const names = readdirSync(dir).filter((name) => name.endsWith(".key"));
-	if (names.length < MAX_CREDENTIAL_FILES) return;
+	const survivors: Array<{ file: string; mtimeMs: number }> = [];
 	for (const name of names) {
 		const file = join(dir, name);
 		try {
-			if (now - statSync(file).mtimeMs > CREDENTIAL_MAX_AGE_MS) unlinkSync(file);
+			const mtimeMs = statSync(file).mtimeMs;
+			if (now - mtimeMs > CREDENTIAL_MAX_AGE_MS) unlinkSync(file);
+			else survivors.push({ file, mtimeMs });
+		} catch (error: unknown) {
+			if (!isMissingFileError(error)) throw error;
+		}
+	}
+	if (survivors.length < MAX_CREDENTIAL_FILES) return;
+	survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+	for (let i = 0; i <= survivors.length - MAX_CREDENTIAL_FILES; i++) {
+		try {
+			unlinkSync(survivors[i].file);
 		} catch (error: unknown) {
 			if (!isMissingFileError(error)) throw error;
 		}
@@ -244,7 +269,7 @@ export function loadSessionCredential(root: string, peerId: string): string | un
 	}
 	const digest = sha256Hex(`pi-chat-credential-v1\0${peerId}`).slice(0, 40);
 	const file = join(dir, `${digest}.key`);
-	return readOrCreateSecretFile(file, () => pruneCredentialFiles(dir, Date.now()));
+	return readOrCreateSecretFile(file, () => pruneCredentialFiles(dir, Date.now()), { touchOnRead: true });
 }
 
 export function readChatConfig(root: string): ChatConfig | undefined {

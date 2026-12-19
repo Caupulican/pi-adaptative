@@ -46,7 +46,13 @@ import {
 	toTypeSafeEvaluationQuestions,
 	USER_AUTHORIZATION_QUESTIONS,
 } from "./catalog.ts";
-import { type AnswerClaimScope, projectAnswerClaimScope } from "./claim-delivery.ts";
+import {
+	type AnswerClaimScope,
+	formatAnswerReasons,
+	planReservedDecisionBatches,
+	planUnsettledItemBatches,
+	projectAnswerClaimScope,
+} from "./claim-delivery.ts";
 import { type CodeUnit, duplicateQuestionId, planCodeDuplicateBatches } from "./code-duplicates.ts";
 import {
 	type AccountClaim,
@@ -104,7 +110,7 @@ import {
 	verificationEvaluationReasons,
 } from "./semantic-evaluation-ledger.ts";
 import type { ExecutionState, ToolImpact, ValidationDecision, ValidationStage } from "./types.ts";
-import { CONSULT_GROUNDING_QUESTIONS, RESERVED_DECISION_KINDS, unsettledQuestionId } from "./unsettled-ladder.ts";
+import { CONSULT_GROUNDING_QUESTIONS, RESERVED_DECISION_KINDS } from "./unsettled-ladder.ts";
 import type { VerificationCalibrationPort } from "./verification-calibration-loop.ts";
 import {
 	COMPLETION_FINDING_SOURCE,
@@ -451,6 +457,16 @@ export class SystemOneController {
 		this.evaluationIdleListener = listener;
 	}
 
+	private readStage(
+		stage: ValidationStage,
+		state: Record<string, unknown>,
+		signal?: AbortSignal,
+		questions?: Readonly<QuestionPack>,
+		omit: readonly string[] = [],
+	) {
+		return this.runStageValidation(stage, state, "read_only", omit, questions, signal);
+	}
+
 	private async runStageValidation(
 		stage: ValidationStage,
 		stateView: Record<string, unknown>,
@@ -778,11 +794,11 @@ export class SystemOneController {
 	 * Validate preflight step before execution.
 	 * R-018: A semantic preflight validation MUST run before each repo mutation and before high-impact external actions.
 	 */
-	async validatePreflight(stepId: string): Promise<void> {
-		const scope = this.beginStage("preflight");
+	async validatePreflight(stepId: string, signal?: AbortSignal): Promise<void> {
+		const scope = this.beginStage("preflight", signal);
 		if (!this.store.hasLiveObjective()) return;
 		const projection = this.projector.preflight(this.store.snapshot(), stepId);
-		const { decision, answers, evaluationId } = await this.runStageValidation("preflight", projection);
+		const { decision, answers, evaluationId } = await this.readStage("preflight", projection, signal);
 
 		const route = decidePreflight(answers, this.config);
 		this.sealDecision(decision, route, evaluationId, undefined, undefined, scope);
@@ -799,42 +815,36 @@ export class SystemOneController {
 	 * objective: a plain session's answer is the user's delivery too. The receipts are combined with
 	 * these answers in code; System One never judges whether something happened from the answer's own words.
 	 */
-	async evaluateAnswerClaims(finalAnswer: string, scope?: AnswerClaimScope): Promise<Record<string, unknown>> {
-		const { decision, answers, evaluationId } = await this.runStageValidation("claim_delivery", {
+	async evaluateAnswerClaims(
+		finalAnswer: string,
+		scope?: AnswerClaimScope,
+		omitQuestions: readonly string[] = [],
+		signal?: AbortSignal,
+	): Promise<Record<string, unknown>> {
+		const state = {
 			final_answer: this.projector.redactText(finalAnswer),
 			...(scope ? { work_scope: projectAnswerClaimScope(scope, (text) => this.projector.redactText(text)) } : {}),
-		});
-		// What the ledger keeps: the typed claim judgment (including current-vs-historical provenance).
-		const reasons = Object.entries(answers).map(([id, answer]) => {
-			const typed = answer as { choice?: unknown; confidence?: unknown } | undefined;
-			if (typeof typed?.choice === "string") {
-				const confidence =
-					typeof typed.confidence === "number" &&
-					Number.isFinite(typed.confidence) &&
-					typed.confidence >= 0 &&
-					typed.confidence <= 1
-						? typed.confidence.toFixed(2)
-						: "none";
-				return `${id} choice=${typed.choice} confidence=${confidence}`;
-			}
-			return `${id} P=${probabilityText(answer)}`;
-		});
-		this.sealDecision(decision, "evaluated", evaluationId, reasons);
+		};
+		const { decision, answers, evaluationId } = await this.readStage(
+			"claim_delivery",
+			state,
+			signal,
+			undefined,
+			omitQuestions,
+		);
+		this.sealDecision(decision, "evaluated", evaluationId, formatAnswerReasons(answers));
 		return answers;
 	}
 
 	private readonly ordinaryJudge = new OrdinaryWorkStopJudge({
 		redact: (text) => this.projector.redactText(text),
 		evaluate: async (stage, state, omit, signal) => {
-			const { decision, evaluationId, answers } = await this.runStageValidation(
-				stage,
-				state,
-				"read_only",
-				omit,
-				undefined,
-				signal,
-			);
-			return { answers, seal: (result) => this.sealDecision(decision, result, evaluationId, [result]) };
+			const { decision, evaluationId, answers } = await this.readStage(stage, state, signal, undefined, omit);
+			return {
+				answers,
+				seal: (result) =>
+					this.sealDecision(decision, result, evaluationId, [...formatAnswerReasons(answers), result]),
+			};
 		},
 	});
 
@@ -862,14 +872,7 @@ export class SystemOneController {
 		);
 		for (const batch of batches) {
 			signal?.throwIfAborted();
-			const result = await this.runStageValidation(
-				"code_duplicate",
-				batch.state,
-				"read_only",
-				[],
-				batch.questions,
-				signal,
-			);
+			const result = await this.readStage("code_duplicate", batch.state, signal, batch.questions);
 			Object.assign(answers, result.answers);
 			// What the ledger keeps: every judged pair and the probability it is the same job, so a scan or a
 			// later review can track duplicates the way a clone report does.
@@ -893,60 +896,12 @@ export class SystemOneController {
 		interpretationContext?: string,
 	): Promise<Record<string, unknown>> {
 		signal?.throwIfAborted();
-		const sharedState: Record<string, unknown> = interpretationContext
-			? { interpretation_context: this.projector.redactText(interpretationContext) }
-			: {};
-		const scopeInstruction = interpretationContext
-			? " Use interpretation_context only to interpret the statement's work scope; it is never evidence that an action happened."
-			: "";
-		const evidenceKeys = new Map<string, string>();
-		// Snapshot every input before the first await, including exact shared-evidence identities.
-		const items = checks.map((check, index) => {
-			const statement = this.projector.redactText(check.statement);
-			const redactedEvidence = this.projector.redactText(check.evidence);
-			let evidenceKey = evidenceKeys.get(redactedEvidence);
-			if (!evidenceKey) {
-				evidenceKey = `e${index}`;
-				evidenceKeys.set(redactedEvidence, evidenceKey);
-			}
-			return { statement, evidence: redactedEvidence, evidenceKey };
-		});
-		const questionId = (index: number) =>
-			unsettledQuestionId(index % 2 === 0 ? "shows_true" : "shows_false", Math.floor(index / 2));
-		const batches = planEvaluationBatches({
-			count: items.length * 2,
-			model: this.config.model.production || SYSTEM_ONE_PINNED_MODEL,
-			empty: () => ({ ...sharedState }),
-			withItem: (state, index) => {
-				const itemIndex = Math.floor(index / 2);
-				const item = items[itemIndex];
-				return { ...state, [`s${itemIndex}`]: item.statement, [item.evidenceKey]: item.evidence };
-			},
-			questionId,
-			question: (index): QuestionDefinition => {
-				const itemIndex = Math.floor(index / 2);
-				const { evidenceKey } = items[itemIndex];
-				// Wording measured against live System One (docs/system-one.md): refutation is asked as "contradict",
-				// with criteria naming what a contradicting result looks like.
-				return index % 2 === 0
-					? {
-							type: "boolean",
-							instructions: `Does \`${evidenceKey}\` show that \`s${itemIndex}\` is true?${scopeInstruction}`,
-							criteria: {
-								true: "The evidence reports the statement's outcome directly",
-								false: "The evidence reports a different outcome, or says nothing about it",
-							},
-						}
-					: {
-							type: "boolean",
-							instructions: `Does \`${evidenceKey}\` contradict \`s${itemIndex}\`?${scopeInstruction}`,
-							criteria: {
-								true: "The evidence reports a result that makes the statement untrue (a failure, a rejection, a different value)",
-								false: "The evidence agrees with the statement or says nothing about it",
-							},
-						};
-			},
-		});
+		const { items, questionId, batches } = planUnsettledItemBatches(
+			checks,
+			this.config.model.production || SYSTEM_ONE_PINNED_MODEL,
+			(text) => this.projector.redactText(text),
+			interpretationContext,
+		);
 		return this.evaluateBatches(
 			"unsettled_item",
 			batches,
@@ -968,9 +923,25 @@ export class SystemOneController {
 		const questions: QuestionPack = Object.fromEntries(
 			Object.entries(RESERVED_DECISION_KINDS).map(([id, question]) => [id, { type: "boolean", ...question }]),
 		);
-		const question = this.projector.redactText(input.question);
-		const request = this.projector.redactText(input.request);
-		return this.judgeUnsettledItem({ question, request }, questions, signal);
+		return this.judgeUnsettledItem(
+			{ question: this.projector.redactText(input.question), request: this.projector.redactText(input.request) },
+			questions,
+			signal,
+		);
+	}
+
+	async evaluateReservedDecisions(
+		items: readonly string[],
+		request: string,
+		signal?: AbortSignal,
+	): Promise<Record<string, unknown>[]> {
+		if (items.length === 0) return [];
+		const model = this.config.model.production || SYSTEM_ONE_PINNED_MODEL;
+		const { kinds, questionId, batches } = planReservedDecisionBatches(items, request, model, (t) =>
+			this.projector.redactText(t),
+		);
+		const combined = await this.evaluateBatches("unsettled_item", batches, questionId, questionId, signal);
+		return items.map((_, i) => Object.fromEntries(kinds.map(([k]) => [k, combined[`r${i}_${k}`]])));
 	}
 
 	/** Whether a consult answer's quoted basis tells the agent to do what the answer says. */
@@ -1033,13 +1004,11 @@ export class SystemOneController {
 		});
 		// Both judgments must read the same evidence under one evaluation identity.
 		if (batches.length !== 1) throw new ModelEvaluationBudgetError(WORKER_TASK_FIT_SUFFICIENT_ID);
-		const { decision, answers, evaluationId } = await this.runStageValidation(
+		const { decision, answers, evaluationId } = await this.readStage(
 			"route_choice",
 			batches[0]!.state,
-			"read_only",
-			[],
-			batches[0]!.questions,
 			signal,
+			batches[0]!.questions,
 		);
 		const fit = decideWorkerTaskFit(answers);
 		const uncertain = fit.verdict === "open" && options?.bound !== false;
@@ -1184,8 +1153,13 @@ export class SystemOneController {
 	 * Validate postflight after tool or repo mutation.
 	 * R-019: A postflight validation MUST run after each repo mutation, material failed action, or material evidence update.
 	 */
-	async validatePostflight(stepId: string, source: "turn" | "objective", route?: ObjectiveRoute): Promise<void> {
-		const scope = this.beginStage("postflight");
+	async validatePostflight(
+		stepId: string,
+		source: "turn" | "objective",
+		route?: ObjectiveRoute,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const scope = this.beginStage("postflight", signal);
 		const previous = this.reviewedTurn;
 		this.reviewedTurn = undefined;
 		if (!this.store.hasLiveObjective()) return;
@@ -1212,7 +1186,7 @@ export class SystemOneController {
 			previous.stateHash === this.store.computeStateHash()
 		)
 			return;
-		const { decision, answers, evaluationId } = await this.runStageValidation("postflight", projection);
+		const { decision, answers, evaluationId } = await this.readStage("postflight", projection, signal);
 
 		const verdict = decidePostflight(answers, this.config);
 		const nextStatus = verdict ?? "continue";

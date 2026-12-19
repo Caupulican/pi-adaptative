@@ -20,6 +20,7 @@ const MAX_RECEIPT_TOOL_LENGTH = 100;
 const MAX_RECEIPT_ARGUMENTS_LENGTH = 4_000;
 const MAX_RECEIPT_OUTPUT_LENGTH = 4_000;
 const MAX_READ_INSPECTION_OUTPUT_LENGTH = 2_000;
+const MAX_TRUNCATED_RECEIPT_PREVIEW_LENGTH = 256;
 const READ_INSPECTION_TOOLS: ReadonlySet<string> = new Set([
 	"read",
 	"grep",
@@ -30,6 +31,8 @@ const READ_INSPECTION_TOOLS: ReadonlySet<string> = new Set([
 	"view_file",
 	"list_dir",
 	"grep_search",
+	"search",
+	"zoom",
 ]);
 const MAX_REMEDIATION_RECEIPTS = 16;
 export const MIN_RESOLUTION_CONFIDENCE = 0.93;
@@ -902,6 +905,12 @@ export class SemanticVerificationObligationTracker {
 			: MAX_RECEIPT_OUTPUT_LENGTH;
 		const output = safeBoundedJson(compactReceiptOutput(input.output), outputLimit);
 		const truncated = args.truncated || output.truncated;
+		const preview = (text: string) =>
+			truncated && text.length > MAX_TRUNCATED_RECEIPT_PREVIEW_LENGTH
+				? `${text.slice(0, MAX_TRUNCATED_RECEIPT_PREVIEW_LENGTH - 1)}…`
+				: text;
+		const storedArgs = preview(args.text);
+		const storedOutput = preview(output.text);
 		if (input.candidateBefore === input.candidateAfter) {
 			let maxActiveSequence = 0;
 			for (const item of snapshot.obligations) {
@@ -915,8 +924,8 @@ export class SemanticVerificationObligationTracker {
 					item.candidateAfter === input.candidateAfter &&
 					item.succeeded === input.succeeded &&
 					item.tool === input.tool &&
-					item.args === args.text &&
-					item.output === output.text &&
+					item.args === storedArgs &&
+					item.output === storedOutput &&
 					item.truncated === truncated,
 			);
 			if (duplicate && (snapshot.judgedTokens.length === 0 || duplicate.sequence === snapshot.sequence)) {
@@ -931,8 +940,8 @@ export class SemanticVerificationObligationTracker {
 			candidateAfter: input.candidateAfter,
 			succeeded: input.succeeded,
 			tool: input.tool,
-			args: args.text,
-			output: output.text,
+			args: storedArgs,
+			output: storedOutput,
 			truncated,
 			sequence: snapshot.sequence + 1,
 			createdAt: this.now(),

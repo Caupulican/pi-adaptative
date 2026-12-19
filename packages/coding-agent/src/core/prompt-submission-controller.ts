@@ -202,7 +202,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	getSystemOneController(): SystemOneController | undefined;
 	announceOwnerFollowUpsWhenPresent(): void;
 	/** The turn is found from its opening message: the first message its run sends. */
-	claimCorrection(turnOpening: AgentMessage): Promise<string | undefined> | undefined;
+	claimCorrection(turnOpening: AgentMessage, signal?: AbortSignal): Promise<string | undefined> | undefined;
 	flushOwnerItems(lease?: ForegroundSubmissionLease): Promise<void>;
 	scheduleIdleWork(options: PromptOptions | undefined, afterPrompt: boolean): void;
 	readonly workState: Pick<AgentSessionWorkState, "settlePrompt" | "cancelSettlement">;
@@ -998,10 +998,10 @@ export class PromptSubmissionController {
 			// A submission cancelled while it waits here (an owner interrupt, or the session closing) ends as a cancelled preflight,
 			// not as the abort error of whatever it was waiting on.
 			try {
-				await this.deps.ownerPolicy.settle("backlog", submissionSignal);
-
-				// Before anything is routed or sent: what the owner's accounts actually offer.
-				await this.deps.accountModels.ready(submissionSignal);
+				await Promise.all([
+					this.deps.ownerPolicy.settle("backlog", submissionSignal),
+					this.deps.accountModels.ready(submissionSignal),
+				]);
 			} catch (error: unknown) {
 				if (submissionSignal?.aborted) throw new SubmissionPreflightAborted();
 				throw error;
@@ -1210,9 +1210,8 @@ export class PromptSubmissionController {
 				await this.deps.runtimeBuilder.withTaskDirectoryContext(
 					async () => {
 						try {
-							await this.deps
-								.getSystemOneController()
-								?.validatePreflight(String(this.deps.agent.state.messages.length + 1));
+							const s1 = this.deps.getSystemOneController();
+							await s1?.validatePreflight(String(this.deps.agent.state.messages.length + 1), submissionSignal);
 						} catch (error) {
 							if (error instanceof SystemOneStageInterruptedError) throw error;
 							// An unavailable classifier never suppresses the owner's turn.
@@ -1243,7 +1242,7 @@ export class PromptSubmissionController {
 					: (submissionSignal ?? presentation);
 			if (postflightSignal?.aborted) return;
 			// Claim check and objective postflight read disjoint state, so await them together.
-			const claimCheck = this.deps.claimCorrection(turnOpening);
+			const claimCheck = this.deps.claimCorrection(turnOpening, postflightSignal);
 			// Observe immediately and join before releasing the submission even if postflight is interrupted.
 			const claimSettlement = Promise.allSettled([claimCheck]);
 			let postflightFailure: { readonly error: unknown } | undefined;
@@ -1252,9 +1251,10 @@ export class PromptSubmissionController {
 					await this.deps.runtimeBuilder.withTaskDirectoryContext(
 						() => {
 							if (postflightSignal?.aborted) return;
+							const s1 = this.deps.getSystemOneController();
 							const route = this.deps.goals.assertExecutionGoalCurrent();
 							const step = route?.route ?? String(this.deps.agent.state.messages.length);
-							return this.deps.getSystemOneController()?.validatePostflight(step, "turn", route);
+							return s1?.validatePostflight(step, "turn", route, postflightSignal);
 						},
 						postflightSignal,
 						noteTaskDirectoryUnavailable,

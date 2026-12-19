@@ -30,6 +30,7 @@ import type { WorkerProgressObservation } from "../supervision/worker-supervisio
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { raceAbort } from "../tools/abortable-queue-wait.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "../util/timer-port.ts";
+import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
 import { WorkerActionJournal } from "./worker-action-journal.ts";
 import type { AppliedActionsReport, WorkerAction } from "./worker-actions.ts";
 import type {
@@ -227,10 +228,7 @@ export interface WorkerAttemptExecutorOptions {
 	/** Task-bound canonical knowledge; its projection is request-only and independently revocable. */
 	knowledgeBroker?: Pick<WorkerMemoryBroker, "projectKnowledge">;
 	knowledgeCompactionReserveTokens?: number;
-	/**
-	 * The cache guard: each accepted provider request of this worker, as its recorded snapshot, with the
-	 * tokens of its fixed prefix (system prompt and tool schemas) on the attempt's first request.
-	 */
+	/** Cache guard: accepted provider request snapshot and fixed-prefix tokens on the attempt's first request. */
 	observeWorkerRequest?(agentId: string, snapshot: SessionRequestSnapshotInput, prefixTokens?: number): void;
 	/** Each accepted provider request of this worker, as sent: the receiving capacity a memory read sizes against. */
 	onRequestAccepted?(context: Context): void;
@@ -241,7 +239,7 @@ export interface WorkerAttemptExecutorOptions {
 	/** Each worker provider response, recorded as a cache observation on the worker's own history. */
 	observeWorkerResponse?(message: AssistantMessage, observation: WorkerResponseObservation): void;
 	/** Parent semantic duplicate review of code this worker's edit or write added; see the controller dep. */
-	reviewNewCode?(input: { toolName: string; args: unknown; cwd: string }): Promise<string | undefined>;
+	reviewNewCode?: ParentExecutionPolicy["reviewNewCode"];
 	/** Parent objective ledger. Shell edits stay unattributed. Successful writes record a content digest. */
 	recordObjectiveMutation?(event: {
 		readonly kind: "owned_write" | "shell";
@@ -1104,11 +1102,12 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 												const mutation = successfulMutations.get(toolCall.id);
 												successfulMutations.delete(toolCall.id);
 												const duplicateNote =
-													mutation?.kind === "direct" && !isError
-														? await options.reviewNewCode?.({
+													mutation?.kind === "direct" && !isError && options.reviewNewCode
+														? await options.reviewNewCode({
 																toolName: toolCall.name,
 																args,
 																cwd: options.cwd,
+																signal,
 															})
 														: undefined;
 												signal.throwIfAborted();

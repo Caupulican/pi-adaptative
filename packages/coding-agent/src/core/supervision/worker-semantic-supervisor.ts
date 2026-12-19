@@ -60,11 +60,13 @@ export interface WorkerSemanticSupervisorDeps {
 export const STEER_GRACE_TOOL_CALLS = 3;
 
 /**
- * Tool calls between assessments of otherwise unchanged evidence. The state System One judges carries the tool
- * calls, the failures and the changed files, so a worker that keeps working changes what is being judged; one
- * assessment per window keeps the cost to a round trip every few calls while a worker never goes unseen for long.
+ * Tool calls between assessments of otherwise unchanged evidence for healthy workers. The state System One judges
+ * carries the tool calls, the failures and the changed files, so a worker that keeps working changes what is being
+ * judged; unhealthy, failing, or steered workers keep the tighter cadence below.
  */
-export const ASSESSMENT_TOOL_CALL_STEP = 4;
+export const ASSESSMENT_TOOL_CALL_STEP = 8;
+export const UNHEALTHY_ASSESSMENT_TOOL_CALL_STEP = 4;
+export const HEALTHY_ASSESSMENT_DEBOUNCE_MS = 15_000;
 
 /** Tool calls a worker needs before the semantic judgment reads it: the smallest count it was measured on. */
 export const MIN_ASSESSED_TOOL_CALLS = 5;
@@ -132,6 +134,7 @@ export class WorkerSemanticSupervisor {
 	private readonly steering?: SteeringPlane;
 	private readonly decisionEngine?: DecisionEngine;
 	private readonly debounceMs: number;
+	private readonly explicitDebounceMs: boolean;
 	private readonly minToolCalls: number;
 	private readonly minElapsedMs: number;
 
@@ -147,6 +150,7 @@ export class WorkerSemanticSupervisor {
 	constructor(deps: WorkerSemanticSupervisorDeps) {
 		this.steering = deps.steering;
 		this.decisionEngine = deps.decisionEngine;
+		this.explicitDebounceMs = deps.debounceMs !== undefined;
 		this.debounceMs = deps.debounceMs ?? 5000;
 		this.minToolCalls = deps.minToolCalls ?? MIN_ASSESSED_TOOL_CALLS;
 		this.minElapsedMs = deps.minElapsedMs ?? 3000;
@@ -227,18 +231,26 @@ export class WorkerSemanticSupervisor {
 		}
 
 		// FR-062: Early churn is deterministic. Semantic assessment needs a full observation window.
+		const priorSteeringCount = this.getPriorSteeringCount(attempt.attemptId);
+		const isHealthy =
+			!attempt.isStalled &&
+			!attempt.isRepeating &&
+			(attempt.recentFailures?.length ?? 0) === 0 &&
+			priorSteeringCount === 0;
+		const effectiveDebounceMs =
+			isHealthy && !this.explicitDebounceMs ? HEALTHY_ASSESSMENT_DEBOUNCE_MS : this.debounceMs;
+		const toolCallStep = isHealthy ? ASSESSMENT_TOOL_CALL_STEP : UNHEALTHY_ASSESSMENT_TOOL_CALL_STEP;
 		if (
 			this.openBreakers.has(attempt.attemptId) ||
 			attempt.toolCalls < this.minToolCalls ||
 			attempt.elapsedMs < this.minElapsedMs ||
 			this.inFlightAssessments.has(attempt.attemptId) ||
-			Date.now() - (this.lastAssessmentAt.get(attempt.attemptId) ?? 0) < this.debounceMs
+			Date.now() - (this.lastAssessmentAt.get(attempt.attemptId) ?? 0) < effectiveDebounceMs
 		)
 			return undefined;
 
 		// FR-061: A stalled worker's evidence may be unchanged when the grace window expires.
 		const tail = attempt.outputTail ? attempt.outputTail.slice(-2000) : "";
-		const priorSteeringCount = this.getPriorSteeringCount(attempt.attemptId);
 		const assessmentHash = [
 			attempt.evidenceRevision ?? 1,
 			tail,
@@ -246,7 +258,7 @@ export class WorkerSemanticSupervisor {
 			Boolean(attempt.isRepeating),
 			priorSteeringCount,
 			this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls),
-			Math.floor(attempt.toolCalls / ASSESSMENT_TOOL_CALL_STEP),
+			Math.floor(attempt.toolCalls / toolCallStep),
 			attempt.recentFailures?.length ?? 0,
 			attempt.changedFiles?.length ?? 0,
 		].join(":");

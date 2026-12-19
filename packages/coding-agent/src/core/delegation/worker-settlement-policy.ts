@@ -12,7 +12,7 @@ export function createWorkerSettlementPolicy(
 	recordUnsettledForOwner: ParentWritePort["recordUnsettledForOwner"],
 ): Required<Pick<ParentExecutionPolicy, "reviewNewCode" | "reviewWorkerReport" | "settleInconclusive">> {
 	return {
-		reviewNewCode: ({ toolName, args, cwd }) => judges.codeDuplicates.review(toolName, args, cwd),
+		reviewNewCode: ({ toolName, args, cwd, signal }) => judges.codeDuplicates.review(toolName, args, cwd, signal),
 		reviewWorkerReport: (input) => judges.answerClaims.workerReportBlockers(input),
 		settleInconclusive: (input) =>
 			judges.settleWorkerInconclusive(input, (items) =>

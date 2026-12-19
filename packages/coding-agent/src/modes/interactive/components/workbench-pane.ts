@@ -3,6 +3,7 @@ import {
 	type Container,
 	CURSOR_MARKER,
 	fitToWidth,
+	type RenderRevision,
 	sanitizeTerminalLine,
 	truncateToWidth,
 	visibleWidth,
@@ -198,6 +199,150 @@ export interface WorkbenchPaneSource extends Component {
 	readonly cycle?: object;
 	readonly meta?: string;
 	readonly entries?: () => readonly WorkbenchPaneEntry[] | undefined;
+	readonly hasContent?: () => boolean;
+	readonly renderRevision?: number;
+}
+
+/** 1-entry cache for gutter-fitted conversation body rows keyed by width, height, and frame revision. */
+export class ConversationRowsCache {
+	private cached?: { inner: number; width: number; height: number; revision: number; body: string[] };
+
+	invalidate(): void {
+		this.cached = undefined;
+	}
+
+	fit(lines: readonly string[], inner: number, width: number, height: number, revision: number): string[] {
+		const cached = this.cached;
+		if (
+			cached &&
+			cached.inner === inner &&
+			cached.width === width &&
+			cached.height === height &&
+			cached.revision === revision
+		) {
+			return cached.body;
+		}
+		const body = lines.map((line) => gutterFitRow(line, inner, width));
+		while (body.length < height) body.push(" ".repeat(width));
+		this.cached = { inner, width, height, revision, body };
+		return body;
+	}
+}
+
+/** Expanded: a drag handle and nothing else. Collapsed: the summary, or a bare rule when empty. */
+export function renderWorkbenchDivider(
+	columns: number,
+	expanded: boolean,
+	summary: string,
+	junctions: readonly WorkbenchDividerJunction[],
+	mouseMode: boolean,
+): string {
+	const label = summary ? truncateToWidth(` ${summary} `, Math.max(0, columns - 2), "…") : "";
+	const labelWidth = visibleWidth(label);
+	const center = Math.max(1, Math.floor((columns - labelWidth) / 2));
+	const fits = (start: number) =>
+		start >= 0 &&
+		start + labelWidth <= columns &&
+		junctions.every(({ column }) => column < start || column >= start + labelWidth);
+	const starts = [center, ...junctions.flatMap(({ column }) => [column + 1, column - labelWidth])];
+	const left = starts.filter(fits).sort((a, b) => Math.abs(a - center) - Math.abs(b - center))[0] ?? center;
+	const right = Math.max(0, columns - labelWidth - left);
+	const paint = (start: number, length: number): string => {
+		const cells = Array.from({ length }, () => "─");
+		for (const junction of junctions) {
+			const index = junction.column - start;
+			if (index >= 0 && index < length) cells[index] = junction.glyph;
+		}
+		return theme.fg("borderMuted", cells.join(""));
+	};
+	const labelTone = expanded && !mouseMode ? "dim" : "muted";
+	return truncateToWidth(paint(0, left) + theme.fg(labelTone, label) + paint(left + labelWidth, right), columns, "");
+}
+
+/** Computes a sound render revision for WorkbenchComponent, or undefined when any input is unversioned/animating. */
+export function readWorkbenchRenderRevision(
+	tracker: RenderRevision,
+	parts: {
+		options: {
+			viewportRows: () => number;
+			conversation: Component;
+			activeConversation?: () => Component;
+			title?: () => string;
+			branch?: () => string | null;
+			pullRequest?: () => { number: number; state: string; url: string } | undefined;
+			model?: () => { name: string; thinking?: string; fast?: boolean } | undefined;
+			conversationHeader?: () => { title: string; switchLabel?: string };
+			history?: { readonly loading?: boolean };
+			contextView?: () =>
+				| { usedTokens?: number | null; usedPercent?: number | null; phase?: string; cycles?: number }
+				| undefined;
+			quotaWindows?: () => unknown;
+		};
+		localRevision: number;
+		conversationRevision: number;
+		children: readonly Component[];
+		execution?: WorkbenchPaneSource;
+		sectionBodies: readonly (Component | string[])[];
+		transcriptKey?: () => string;
+		selectionFrozen: boolean;
+		dynamicGraphOrRoster: boolean;
+	},
+): number | undefined {
+	if (parts.dynamicGraphOrRoster) return undefined;
+	const o = parts.options;
+	const pr = o.pullRequest?.();
+	const m = o.model?.();
+	const h = o.conversationHeader?.();
+	const cv = o.contextView?.();
+	const keys: unknown[] = [
+		o.viewportRows(),
+		parts.localRevision,
+		parts.conversationRevision,
+		o.title?.(),
+		o.branch?.(),
+		pr?.number,
+		pr?.state,
+		pr?.url,
+		m?.name,
+		m?.thinking,
+		m?.fast,
+		h?.title,
+		h?.switchLabel,
+		o.history?.loading,
+		parts.transcriptKey?.(),
+		cv?.usedTokens,
+		cv?.usedPercent,
+		cv?.phase,
+		cv?.cycles,
+		o.quotaWindows?.(),
+		parts.selectionFrozen,
+	];
+	for (const child of parts.children) {
+		const rev = child.renderRevision;
+		if (rev === undefined) return undefined;
+		keys.push(child, rev);
+	}
+	const activeConversation = o.activeConversation?.();
+	if (activeConversation && activeConversation !== o.conversation) {
+		const rev = activeConversation.renderRevision;
+		if (rev === undefined) return undefined;
+		keys.push(activeConversation, rev);
+	}
+	if (parts.execution) {
+		const rev = parts.execution.renderRevision;
+		if (rev === undefined) return undefined;
+		keys.push(parts.execution, rev);
+	}
+	for (const body of parts.sectionBodies) {
+		if (Array.isArray(body)) {
+			keys.push(body);
+		} else {
+			const rev = body.renderRevision;
+			if (rev === undefined) return undefined;
+			keys.push(body, rev);
+		}
+	}
+	return tracker.read(keys);
 }
 
 /** Cells between a pane's meta text and its first title chip. */

@@ -1,9 +1,10 @@
-import { lstatSync } from "node:fs";
+import { type BigIntStats, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { getModel } from "@caupulican/pi-ai/models";
 import { indexSessionLifecycle } from "../../kernel/session/lifecycle-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { FileSnapshotChangedError, sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import { createEmptyUsage, getSessionEntryUsage } from "../../kernel/usage.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, typeSafeEvidenceDir } from "../agent-paths.ts";
@@ -196,6 +197,7 @@ export function readSemanticAccountingEvidence(options: {
 	reports: readonly SemanticUsageReport[];
 	entries?: readonly SessionEntry[];
 	legacyEvidenceDir: string | undefined;
+	capturedVersions?: Map<string, BigIntStats>;
 }): AccountingEvidenceGroup[] {
 	const directGroups = recordedDirectToolEvidence(options.entries ?? [], options.sessionId);
 	const directories = [typeSafeEvidenceDir(options.orchestrationHome, options.sessionId), options.legacyEvidenceDir]
@@ -214,7 +216,12 @@ export function readSemanticAccountingEvidence(options: {
 			const id = name.slice(0, -".meta.json".length);
 			const revisions: AccountingSourceRevision[] = [];
 			const read = (path: string): string => {
+				const before = lstatSync(path, { bigint: true });
 				const text = readBoundedTextFileSync(path, MAX_ARTIFACT_BYTES, "Semantic evidence artifact");
+				const after = lstatSync(path, { bigint: true });
+				if (!sameFileVersion(before, after))
+					throw new FileSnapshotChangedError(`Semantic evidence artifact changed while reading: ${path}`);
+				options.capturedVersions?.set(path, before);
 				const size = Buffer.byteLength(text);
 				totalBytes += size;
 				if (totalBytes > MAX_TOTAL_BYTES) throw new Error("Semantic evidence exceeds its total byte limit.");

@@ -272,7 +272,7 @@ import { WorktreeLaneGate } from "./worktree-sync/lane-gate.ts";
 export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 	getCodeModeSettings(): Required<NonNullable<Settings["codeMode"]>>;
 	createReloadSnapshot(): SettingsReloadSnapshot;
-	getAdvisorSettings(): { enabled: boolean; model?: string; thinkingLevel?: ThinkingLevel; error?: string };
+	getAdvisorSettings(): NonNullable<Settings["advisor"]> & { enabled: boolean; error?: string };
 	getAdvisorSettingsRevision(): number;
 	subscribeChanges(listener: () => void): () => void;
 	getAutoLearnSettings(): AutoLearnSettings;

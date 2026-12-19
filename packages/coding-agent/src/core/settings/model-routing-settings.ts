@@ -4,6 +4,7 @@
  * verification scope. The resolvers are pure; the manager delegates to them.
  */
 
+import type { ThinkingLevel } from "../../kernel/index.ts";
 import { modelIdentityKey } from "../models/model-identity.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {
@@ -81,11 +82,20 @@ export function resolveModelCapabilitySettings(
 	return { mode };
 }
 
+export interface ResolvedAdvisorSettings extends AdvisorSettings {
+	enabled: boolean;
+	timeoutMs?: number;
+	planThinkingLevel?: ThinkingLevel;
+	error?: string;
+}
+
+const MAX_ADVISOR_TIMEOUT_MS = 3_600_000;
+
 /** The peer advisor settings, or the reason they are off when the stored value is malformed. */
-export function resolveAdvisorSettings(
-	settings: Pick<Settings, "advisor">,
-): AdvisorSettings & { enabled: boolean; error?: string } {
-	const configured = settings.advisor;
+export function resolveAdvisorSettings(settings: Pick<Settings, "advisor">): ResolvedAdvisorSettings {
+	const configured = settings.advisor as
+		| (AdvisorSettings & { timeoutMs?: unknown; planThinkingLevel?: unknown })
+		| undefined;
 	if (configured === undefined) return { enabled: true };
 	if (!isRecordObject(configured)) return { enabled: false, error: "Peer settings must be an object." };
 	if (configured.enabled !== undefined && typeof configured.enabled !== "boolean")
@@ -97,10 +107,22 @@ export function resolveAdvisorSettings(
 		return { enabled: false, error: "Peer model must be an exact nonempty provider/model reference." };
 	if (configured.thinkingLevel !== undefined && !isThinkingLevel(configured.thinkingLevel))
 		return { enabled: false, error: "Peer thinkingLevel is unsupported." };
+	if (
+		configured.timeoutMs !== undefined &&
+		(typeof configured.timeoutMs !== "number" ||
+			!Number.isFinite(configured.timeoutMs) ||
+			configured.timeoutMs <= 0 ||
+			configured.timeoutMs > MAX_ADVISOR_TIMEOUT_MS)
+	)
+		return { enabled: false, error: "Peer timeoutMs must be a positive finite number up to 3600000." };
+	if (configured.planThinkingLevel !== undefined && !isThinkingLevel(configured.planThinkingLevel))
+		return { enabled: false, error: "Peer planThinkingLevel is unsupported." };
 	return {
 		enabled: configured.enabled ?? true,
 		model: configured.model?.trim(),
 		thinkingLevel: configured.thinkingLevel,
+		...(configured.timeoutMs !== undefined ? { timeoutMs: Math.round(configured.timeoutMs) } : {}),
+		...(configured.planThinkingLevel !== undefined ? { planThinkingLevel: configured.planThinkingLevel } : {}),
 	};
 }
 

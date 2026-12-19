@@ -13,6 +13,7 @@ import { type CompactionLoopDeps, runCompactionLoop } from "../src/kernel/compac
 import { COMPACTION_WORKED_EXAMPLE_SENTINEL, createFileOps } from "../src/kernel/compaction/utils.ts";
 import { deterministicallyFillSummaryGaps, verifySummary } from "../src/kernel/compaction/verification.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { createEmptyUsage } from "../src/kernel/usage.ts";
 
 it("keeps previous compactions in branch summaries and tool results in compaction input", () => {
 	const shared = { timestamp: "2026-09-15T00:00:00Z", parentId: null };
@@ -465,3 +466,58 @@ it("keeps the actual immediate budget fallback cause without claiming a retry hi
 	expect(outcome.result.summary).not.toMatch(/repeated|exhausted|retries/);
 	expect(outcome.result.summary).not.toContain(facts().cancelledText);
 });
+
+it.each([undefined, "off", "low", "medium", "high", "xhigh"] as const)(
+	"clamps always-on reasoning compaction options for xai/grok-4.7 when thinkingLevel is %s",
+	async (thinkingLevel) => {
+		const grokModel: Model<"openai-responses"> = {
+			id: "grok-4.7",
+			name: "Grok 4.7",
+			api: "openai-responses",
+			provider: "xai",
+			baseUrl: "https://api.x.ai/v1",
+			reasoning: true,
+			defaultThinkingLevel: "high",
+			thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh" },
+			input: ["text"],
+			contextWindow: 500_000,
+			maxTokens: 500_000,
+			cost: { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+		};
+		const captured: { reasoning?: string; maxTokens?: number }[] = [];
+		const prepared: CompactionPreparation = {
+			...preparation(),
+			messagesToSummarize: [{ role: "user", content: "Summarize this session.", timestamp: 1 }],
+		};
+		const result = await compact(
+			prepared,
+			grokModel,
+			"offline",
+			undefined,
+			undefined,
+			undefined,
+			thinkingLevel,
+			async (_m, _ctx, opts) => {
+				captured.push({ reasoning: opts?.reasoning, maxTokens: opts?.maxTokens });
+				return {
+					result: async () => ({
+						role: "assistant" as const,
+						api: grokModel.api,
+						provider: grokModel.provider,
+						model: grokModel.id,
+						content: [{ type: "text" as const, text: "## Goal\nDone\n## Files\n- none" }],
+						usage: createEmptyUsage(),
+						stopReason: "stop" as const,
+						timestamp: Date.now(),
+					}),
+				} as any;
+			},
+		);
+		expect(result.summary).toContain("## Goal");
+		expect(captured.length).toBeGreaterThan(0);
+		for (const call of captured) {
+			expect(call.reasoning).toBe("low");
+			expect(call.maxTokens).toBeGreaterThanOrEqual(4_096);
+		}
+	},
+);

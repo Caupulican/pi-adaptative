@@ -677,6 +677,10 @@ export interface AdvisorSettings {
 	/** Exact provider/model reference; absent lets the root choose for each review. */
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** Optional effort override for plan reviews and ad-hoc consultations. */
+	planThinkingLevel?: ThinkingLevel;
+	/** Optional hard upper timeout in ms for peer review completions. */
+	timeoutMs?: number;
 }
 
 export interface ModelCapabilitySettings {

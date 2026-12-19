@@ -11,7 +11,7 @@
 import { execFile } from "node:child_process";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { availableParallelism, freemem } from "node:os";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { normalizeSlashes } from "../../kernel/utils/paths.ts";
@@ -20,14 +20,14 @@ import { defaultFffSearchBackend, type FffSearchBackend } from "../tools/fff-sea
 import { resolveManagedSearchTool } from "../tools/managed-search-tool.ts";
 import { createConcurrencyLimiter } from "../tools/search-tool-runtime.ts";
 import { noulProbability } from "./answer-acceptance.ts";
+import { findCandidateRepository } from "./candidate-snapshot.ts";
 import { SYSTEM_ONE_PINNED_MODEL } from "./catalog.ts";
 import {
 	type ArenaBuffers,
-	arenaUnitFeatures,
 	buildArena,
+	informativePostingLimit,
 	type ScoringParameters,
-	ScoringScratch,
-	scoreProbe,
+	sortedIntersection,
 	type UnitFeatures,
 } from "./code-unit-arena.ts";
 import { ModelEvaluationBudgetError, planEvaluationBatches } from "./model-evaluation-batches.ts";
@@ -45,6 +45,10 @@ const MAX_UNIT_CHARS = 4000;
 const MIN_UNIT_LINES = 3;
 const MAX_NEW_UNITS = 3;
 const MAX_CANDIDATES = 5;
+export const MAX_LIVE_INDEX_FILES = 5_000;
+export const CODE_DUPLICATE_REVIEW_BUDGET_MS = 2_000;
+const COLD_WARM_CAP_MS = 500;
+const BACKGROUND_REFRESH_INTERVAL_MS = 120_000;
 
 const NOT_A_NAME = new Set([
 	"if",
@@ -448,64 +452,213 @@ const SCORING: ScoringParameters = {
 	limit: MAX_CANDIDATES,
 };
 
+function sortedHas(values: Int32Array, target: number): boolean {
+	let low = 0;
+	let high = values.length - 1;
+	while (low <= high) {
+		const mid = (low + high) >> 1;
+		const found = values[mid]!;
+		if (found < target) low = mid + 1;
+		else if (found > target) high = mid - 1;
+		else return true;
+	}
+	return false;
+}
+
+function updatePosting(map: Map<number, Set<number>>, key: number, slot: number, add: boolean): void {
+	if (add) {
+		let set = map.get(key);
+		if (!set) {
+			set = new Set();
+			map.set(key, set);
+		}
+		set.add(slot);
+	} else {
+		const set = map.get(key);
+		if (set) {
+			set.delete(slot);
+			if (set.size === 0) map.delete(key);
+		}
+	}
+}
+
+function sortedOverlap(a: Int32Array, b: Int32Array): number {
+	return sortedIntersection(a, 0, a.length, b, 0, b.length);
+}
+
+type IndexedFileEntry = { mtimeMs: number; units: readonly LocatedUnit[]; features: readonly UnitFeatures[] };
+
 /**
- * Every function-like unit of one language family in the repository, held as a feature arena. Each
- * source is read and tokenized once, and again only when its mtime changes. Call rarity is the exact
- * document frequency across the indexed units, so what makes a call distinctive is measured, never
- * listed by hand. Scoring touches postings, never all pairs.
+ * Every function-like unit of one language family in the repository, held in mutable live postings for
+ * incremental edits. The CSR SharedArrayBuffer arena is built lazily inside `snapshot()` for offline scans.
  */
 export class SemanticUnitIndex {
 	private readonly root: string;
 	private readonly glob: string;
 	private readonly lister: FileLister;
+	private readonly maxFiles?: number;
 	private readonly vocabularies = createVocabularies();
-	private readonly files = new Map<
-		string,
-		{ mtimeMs: number; units: readonly LocatedUnit[]; features: readonly UnitFeatures[] }
-	>();
+	private readonly files = new Map<string, IndexedFileEntry>();
+	private readonly fileSlots = new Map<string, number[]>();
+	private readonly fileGen = new Map<string, number>();
+	private readonly liveUnits: (LocatedUnit | undefined)[] = [];
+	private readonly liveFeatures: (UnitFeatures | undefined)[] = [];
+	private readonly livePositions = new Map<CodeUnit, number>();
+	private readonly freeSlots: number[] = [];
+	private readonly callPostings = new Map<number, Set<number>>();
+	private readonly windowPostings = new Map<number, Set<number>>();
+	private liveUnitCount = 0;
+	private liveDirtyArena = true;
+	private liveUnitsDirty = true;
 	private units: LocatedUnit[] = [];
-	private positions = new Map<CodeUnit, number>();
 	private arena: ArenaBuffers = buildArena([], 0);
-	private scratch = new ScoringScratch(0);
+	private _lastRefreshAt = 0;
+	private warmed = false;
+	private warmPromise?: Promise<void>;
+	private refreshGeneration = 0;
+	private fileMutationGen = 0;
 
 	/** A production manifest supplies whole parsed bodies and requires every enrolled source. */
 	private readonly manifestUnits?: typeof locateCodeUnits;
 
-	constructor(root: string, glob: string, lister: FileLister, manifestUnits?: typeof locateCodeUnits) {
+	constructor(
+		root: string,
+		glob: string,
+		lister: FileLister,
+		manifestUnits?: typeof locateCodeUnits,
+		options?: { readonly maxFiles?: number },
+	) {
 		this.manifestUnits = manifestUnits;
 		this.root = root;
 		this.glob = glob;
 		this.lister = lister;
+		this.maxFiles = manifestUnits ? undefined : options?.maxFiles;
 	}
 
-	private refreshGeneration = 0;
+	get hasWarmed(): boolean {
+		return this.warmed;
+	}
+	get lastRefreshAt(): number {
+		return this._lastRefreshAt;
+	}
+	private removeSlot(slot: number): void {
+		const unit = this.liveUnits[slot];
+		const features = this.liveFeatures[slot];
+		if (unit) this.livePositions.delete(unit);
+		if (features) {
+			for (const call of features.calls) updatePosting(this.callPostings, call, slot, false);
+			for (const hash of features.windows) updatePosting(this.windowPostings, hash, slot, false);
+		}
+		this.liveUnits[slot] = undefined;
+		this.liveFeatures[slot] = undefined;
+		this.freeSlots.push(slot);
+		this.liveUnitCount -= 1;
+	}
+
+	private addSlot(unit: LocatedUnit, features: UnitFeatures): number {
+		const slot = this.freeSlots.pop() ?? this.liveUnits.length;
+		this.liveUnits[slot] = unit;
+		this.liveFeatures[slot] = features;
+		this.livePositions.set(unit, slot);
+		this.liveUnitCount += 1;
+		for (const call of features.calls) updatePosting(this.callPostings, call, slot, true);
+		for (const hash of features.windows) updatePosting(this.windowPostings, hash, slot, true);
+		return slot;
+	}
+
+	private replaceFile(path: string, entry: IndexedFileEntry | undefined): boolean {
+		const oldSlots = this.fileSlots.get(path);
+		if (oldSlots) {
+			for (const slot of oldSlots) this.removeSlot(slot);
+			this.fileSlots.delete(path);
+		}
+		if (!entry) {
+			const existed = this.files.delete(path);
+			if (existed || oldSlots) {
+				this.liveDirtyArena = true;
+				this.liveUnitsDirty = true;
+			}
+			return existed;
+		}
+		this.files.set(path, entry);
+		const slots = entry.units.map((unit, index) => this.addSlot(unit, entry.features[index]!));
+		this.fileSlots.set(path, slots);
+		this.liveDirtyArena = true;
+		this.liveUnitsDirty = true;
+		return true;
+	}
+
+	private async readFileEntry(root: string, path: string, signal?: AbortSignal) {
+		const absolute = await realpath(join(root, path));
+		if (!scopedDuplicatePath(root, absolute)) {
+			if (this.manifestUnits) throw new Error(`Duplicate scan path left the repository: ${path}`);
+			return undefined;
+		}
+		const { mtimeMs } = await stat(absolute);
+		const previous = this.files.get(path);
+		if (previous?.mtimeMs === mtimeMs) return { path, previous };
+		const text = await readFile(absolute, { encoding: "utf8", signal });
+		signal?.throwIfAborted();
+		const tokens = tokenizeFile(text);
+		const units = (this.manifestUnits ?? locateCodeUnits)(path, text, tokens);
+		const features = units.map((unit) => unitFeatures(unit, tokens, this.vocabularies, true));
+		return { path, file: { mtimeMs, units, features } };
+	}
+
+	ensureWarmed(): Promise<void> {
+		if (this.warmed) return Promise.resolve();
+		this.warmPromise ??= this.refresh().finally(() => {
+			this.warmPromise = undefined;
+		});
+		return this.warmPromise;
+	}
+
+	/** Incrementally update only the touched repository-relative file(s), with zero lister walk or arena rebuild. */
+	async updateFiles(relativePaths: readonly string[], signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		if (relativePaths.length === 0) return;
+		const root = await realpath(this.root);
+		const unique = [...new Set(relativePaths.flatMap((raw) => scopedDuplicatePath(this.root, raw) ?? []))];
+		await Promise.all(
+			unique.map(async (path) => {
+				try {
+					const entry = await this.readFileEntry(root, path, signal);
+					signal?.throwIfAborted();
+					this.fileGen.set(path, ++this.fileMutationGen);
+					if (entry?.file) this.replaceFile(path, entry.file);
+					else if (!entry) this.replaceFile(path, undefined);
+				} catch (error) {
+					signal?.throwIfAborted();
+					if (this.manifestUnits) throw error;
+					this.fileGen.set(path, ++this.fileMutationGen);
+					this.replaceFile(path, undefined);
+				}
+			}),
+		);
+	}
 
 	async refresh(signal?: AbortSignal): Promise<void> {
 		const generation = ++this.refreshGeneration;
+		const startMutationGen = this.fileMutationGen;
 		signal?.throwIfAborted();
 		const root = await realpath(this.root);
-		const listed = new Set(
-			(await this.lister(this.root, this.glob, signal)).flatMap((raw) => scopedDuplicatePath(this.root, raw) ?? []),
-		);
+		const rawListed = [
+			...new Set(
+				(await this.lister(this.root, this.glob, signal)).flatMap(
+					(raw) => scopedDuplicatePath(this.root, raw) ?? [],
+				),
+			),
+		];
+		const listed =
+			this.maxFiles !== undefined && rawListed.length > this.maxFiles
+				? rawListed.slice(0, this.maxFiles)
+				: rawListed;
 		const run = createConcurrencyLimiter(16);
 		const entries = await Promise.all(
-			[...listed].map((path) =>
+			listed.map((path) =>
 				run(async () => {
 					try {
-						const absolute = await realpath(join(root, path));
-						if (!scopedDuplicatePath(root, absolute)) {
-							if (this.manifestUnits) throw new Error(`Duplicate scan path left the repository: ${path}`);
-							return undefined;
-						}
-						const { mtimeMs } = await stat(absolute);
-						const previous = this.files.get(path);
-						if (previous?.mtimeMs === mtimeMs) return { path, previous };
-						const text = await readFile(absolute, { encoding: "utf8", signal });
-						signal?.throwIfAborted();
-						const tokens = tokenizeFile(text);
-						const units = (this.manifestUnits ?? locateCodeUnits)(path, text, tokens);
-						const features = units.map((unit) => unitFeatures(unit, tokens, this.vocabularies, true));
-						return { path, file: { mtimeMs, units, features } };
+						return await this.readFileEntry(root, path, signal);
 					} catch (error) {
 						signal?.throwIfAborted();
 						if (this.manifestUnits) throw error;
@@ -516,57 +669,133 @@ export class SemanticUnitIndex {
 		);
 		signal?.throwIfAborted();
 		if (generation !== this.refreshGeneration) return;
-		let changed = false;
 		const retained = new Set<string>();
 		for (const entry of entries) {
 			if (!entry) continue;
 			retained.add(entry.path);
 			if (!entry.file) continue;
-			this.files.set(entry.path, entry.file);
-			changed = true;
+			if ((this.fileGen.get(entry.path) ?? 0) > startMutationGen) continue;
+			this.replaceFile(entry.path, entry.file);
 		}
-		for (const path of this.files.keys())
-			if (!retained.has(path)) {
-				this.files.delete(path);
-				changed = true;
-			}
-		if (!changed && this.units.length > 0) return;
-		const units: LocatedUnit[] = [];
-		const features: UnitFeatures[] = [];
-		for (const file of this.files.values()) {
-			units.push(...file.units);
-			features.push(...file.features);
+		for (const path of [...this.files.keys()]) {
+			if (!retained.has(path) && (this.fileGen.get(path) ?? 0) <= startMutationGen)
+				this.replaceFile(path, undefined);
 		}
-		this.units = units;
-		this.positions = new Map(units.map((unit, index) => [unit, index]));
-		this.arena = buildArena(features, this.vocabularies.calls.size);
-		this.scratch = new ScoringScratch(units.length);
+		this.warmed = true;
+		this._lastRefreshAt = Date.now();
 	}
 
 	/** All indexed units, for a whole-repository scan. */
 	allUnits(): readonly CodeUnit[] {
+		if (this.liveUnitsDirty) {
+			const units: LocatedUnit[] = [];
+			for (const file of this.files.values()) units.push(...file.units);
+			this.units = units;
+			this.liveUnitsDirty = false;
+		}
 		return this.units;
 	}
 
-	/** The arena and its units, for scan workers. */
+	/** Lazily build the CSR SharedArrayBuffer arena and its units, for offline scan workers. */
 	snapshot(): { readonly arena: ArenaBuffers; readonly units: readonly CodeUnit[] } {
+		if (this.liveDirtyArena) {
+			const units: LocatedUnit[] = [];
+			const features: UnitFeatures[] = [];
+			for (const file of this.files.values()) {
+				units.push(...file.units);
+				features.push(...file.features);
+			}
+			this.units = units;
+			this.arena = buildArena(features, this.vocabularies.calls.size);
+			this.liveDirtyArena = false;
+			this.liveUnitsDirty = false;
+		}
 		return { arena: this.arena, units: this.units };
 	}
 
-	/** The indexed units most similar to `unit`, by calls or by structure, excluding the unit itself. */
+	/** The indexed units most similar to `unit`, scored directly on live postings without rebuilding the arena. */
 	candidates(unit: CodeUnit, limit = MAX_CANDIDATES): DuplicateCandidate[] {
-		const self = this.positions.get(unit) ?? -1;
-		let probe: UnitFeatures;
-		if (self >= 0) probe = arenaUnitFeatures(this.arena, self);
-		else {
-			const located: LocatedUnit = { ...unit, start: 0, end: unit.code.length };
-			probe = unitFeatures(located, tokenizeFile(unit.code), this.vocabularies, false);
+		const unitCount = this.liveUnitCount;
+		if (unitCount === 0) return [];
+		const self = this.livePositions.get(unit) ?? -1;
+		const probe =
+			self >= 0
+				? this.liveFeatures[self]!
+				: unitFeatures(
+						{ ...unit, start: 0, end: unit.code.length },
+						tokenizeFile(unit.code),
+						this.vocabularies,
+						false,
+					);
+		const informativeLimit = informativePostingLimit(unitCount);
+		const weightOf = (call: number) => {
+			const freq = this.callPostings.get(call)?.size ?? 0;
+			return Math.log((unitCount + 1) / (freq + 1)) ** 2;
+		};
+		const dotMap = new Map<number, number>();
+		const winMap = new Map<number, number>();
+		const touched = new Set<number>();
+		let probeNorm = 0;
+		const commonCalls: number[] = [];
+		for (const call of probe.calls) {
+			const weight = weightOf(call);
+			probeNorm += weight;
+			const posting = this.callPostings.get(call);
+			if (!posting) continue;
+			if (posting.size > informativeLimit) {
+				commonCalls.push(call);
+				continue;
+			}
+			for (const slot of posting) {
+				touched.add(slot);
+				dotMap.set(slot, (dotMap.get(slot) ?? 0) + weight);
+			}
 		}
-		return scoreProbe(this.arena, probe, self, { ...SCORING, limit }, this.scratch).map((scored) => ({
-			unit: this.units[scored.unit]!,
-			callSimilarity: scored.callSimilarity,
-			structuralSimilarity: scored.structuralSimilarity,
-		}));
+		let commonWindows = 0;
+		for (const hash of probe.windows) {
+			const posting = this.windowPostings.get(hash);
+			if (!posting) continue;
+			if (posting.size > informativeLimit) {
+				commonWindows += 1;
+				continue;
+			}
+			for (const slot of posting) {
+				touched.add(slot);
+				winMap.set(slot, (winMap.get(slot) ?? 0) + 1);
+			}
+		}
+		const scored: DuplicateCandidate[] = [];
+		for (const slot of touched) {
+			if (slot === self) continue;
+			const cand = this.liveFeatures[slot];
+			const candUnit = this.liveUnits[slot];
+			if (!cand || !candUnit) continue;
+			if (cand.pathId === probe.pathId && (cand.nameId === probe.nameId || cand.codeId === probe.codeId)) continue;
+			const dotInformative = dotMap.get(slot) ?? 0;
+			const windowsInformative = winMap.get(slot) ?? 0;
+			const largest = Math.max(probe.windows.length, cand.windows.length);
+			const structurallyReachable = largest > 0 && windowsInformative + commonWindows >= MIN_SIMILARITY * largest;
+			if (dotInformative === 0 && !structurallyReachable) continue;
+			let callSimilarity = 0;
+			if (probeNorm > 0 && cand.calls.length > 0) {
+				let unitNorm = 0;
+				for (const call of cand.calls) unitNorm += weightOf(call);
+				if (unitNorm > 0) {
+					let dot = dotInformative;
+					for (const call of commonCalls) if (sortedHas(cand.calls, call)) dot += weightOf(call);
+					callSimilarity = dot / Math.sqrt(probeNorm * unitNorm);
+				}
+			}
+			let structuralSimilarity = 0;
+			if (Math.min(probe.tokenCount, cand.tokenCount) >= STRUCTURAL_MIN_TOKENS && structurallyReachable) {
+				structuralSimilarity = sortedOverlap(probe.windows, cand.windows) / largest;
+			}
+			if (Math.max(callSimilarity, structuralSimilarity) >= MIN_SIMILARITY) {
+				scored.push({ unit: candUnit, callSimilarity, structuralSimilarity });
+			}
+		}
+		const rank = (c: DuplicateCandidate) => Math.max(c.callSimilarity, c.structuralSimilarity);
+		return scored.sort((a, b) => rank(b) - rank(a)).slice(0, limit);
 	}
 }
 
@@ -620,28 +849,76 @@ export class CodeDuplicateReviewer {
 		const key = `${root}\u0000${glob}`;
 		let index = this.indexes.get(key);
 		if (!index) {
-			index = new SemanticUnitIndex(root, glob, this.deps.lister ?? harnessFileLister);
+			index = new SemanticUnitIndex(root, glob, this.deps.lister ?? harnessFileLister, undefined, {
+				maxFiles: MAX_LIVE_INDEX_FILES,
+			});
 			this.indexes.set(key, index);
 		}
 		return index;
 	}
 
+	private reviewRootFor(cwd: string, unit: CodeUnit): { root: string; unit: CodeUnit } {
+		if (this.deps.lister) return { root: cwd, unit };
+		try {
+			const repo = findCandidateRepository(dirname(resolve(cwd, unit.path)));
+			if (repo && scopedDuplicatePath(cwd, repo)) {
+				const relPath = scopedDuplicatePath(repo, resolve(cwd, unit.path));
+				if (relPath) return { root: repo, unit: { ...unit, path: relPath } };
+			}
+		} catch {
+			// Fall back to cwd if repository resolution fails.
+		}
+		return { root: cwd, unit };
+	}
+
 	async review(toolName: string, args: unknown, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
 		const controller = this.deps.getController();
 		if (!controller) return undefined;
-		const units = newCodeUnits(toolName, args, cwd);
-		if (units.length === 0) return undefined;
-		const globs = [...new Set(units.map((unit) => sourceGlobFor(unit.path)).filter((glob) => glob !== undefined))];
-		await Promise.all(globs.map((glob) => this.index(cwd, glob).refresh(signal)));
+		const rawUnits = newCodeUnits(toolName, args, cwd);
+		if (rawUnits.length === 0) return undefined;
+		const budgetSignal = AbortSignal.timeout(CODE_DUPLICATE_REVIEW_BUDGET_MS);
+		const reviewSignal = signal ? AbortSignal.any([signal, budgetSignal]) : budgetSignal;
+		const scoped = rawUnits.map((unit) => this.reviewRootFor(cwd, unit));
+		const byIndex = new Map<string, { index: SemanticUnitIndex; paths: Set<string> }>();
+		for (const { root, unit } of scoped) {
+			const glob = sourceGlobFor(unit.path);
+			if (!glob) continue;
+			const key = `${root}\u0000${glob}`;
+			let bucket = byIndex.get(key);
+			if (!bucket) {
+				bucket = { index: this.index(root, glob), paths: new Set() };
+				byIndex.set(key, bucket);
+			}
+			bucket.paths.add(unit.path);
+		}
+		try {
+			await Promise.all(
+				[...byIndex.values()].map(async ({ index, paths }) => {
+					if (!index.hasWarmed) {
+						let timer: ReturnType<typeof setTimeout> | undefined;
+						await Promise.race([
+							index.ensureWarmed().catch(() => undefined),
+							new Promise<void>((resolve) => {
+								timer = setTimeout(resolve, COLD_WARM_CAP_MS);
+							}),
+						]);
+						clearTimeout(timer);
+					}
+					await index.updateFiles([...paths], reviewSignal);
+				}),
+			);
+		} catch {
+			if (signal?.aborted || budgetSignal.aborted) return undefined;
+		}
 		const findings: DuplicateFinding[] = [];
 		const pairs: { unit: CodeUnit; candidates: CodeUnit[] }[] = [];
-		for (const unit of units) {
+		for (const { root, unit } of scoped) {
 			const glob = sourceGlobFor(unit.path);
 			if (!glob) continue;
 			// Identical structure with names and literals erased ranks a candidate high, but it is not the
 			// same job (two predicates of one shape test different values): every candidate is judged.
 			// Production code is never told to reuse a test helper; test code may reuse anything.
-			const judged = this.index(cwd, glob)
+			const judged = this.index(root, glob)
 				.candidates(unit)
 				.map((candidate) => candidate.unit)
 				.filter((candidate) => isTestPath(unit.path) || !isTestPath(candidate.path));
@@ -649,7 +926,7 @@ export class CodeDuplicateReviewer {
 		}
 		if (pairs.length > 0) {
 			try {
-				const answers = await controller.evaluateCodeDuplicates(pairs, signal);
+				const answers = await controller.evaluateCodeDuplicates(pairs, reviewSignal);
 				this.outageReported = false;
 				pairs.forEach(({ unit, candidates }, unitIndex) => {
 					candidates.forEach((candidate, candidateIndex) => {
@@ -661,11 +938,18 @@ export class CodeDuplicateReviewer {
 					});
 				});
 			} catch (error) {
+				if (signal?.aborted || budgetSignal.aborted) return undefined;
 				if (!this.outageReported)
 					this.deps.warn(
 						`New code is not being checked for semantic duplicates: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				this.outageReported = true;
+			}
+		}
+		const now = Date.now();
+		for (const { index } of byIndex.values()) {
+			if (index.hasWarmed && now - index.lastRefreshAt >= BACKGROUND_REFRESH_INTERVAL_MS) {
+				void index.refresh().catch(() => undefined);
 			}
 		}
 		// The operator sees every finding: the note in the tool result steers the model, but a model that

@@ -151,6 +151,32 @@ describe("RuntimeArtifactStore", () => {
 			}
 		},
 	);
+
+	it("links warm pooled entries across captures and copies when the pool entry is missing", async () => {
+		using temporary = mkdtempDisposableSync(join(tmpdir(), "pi-runtime-warm-pool-"));
+		const root = join(temporary.path, "origin");
+		const generations = join(temporary.path, "generations");
+		const pool = join(temporary.path, "pool");
+		mkdirSync(root);
+		mkdirSync(generations);
+		const cli = join(root, "cli.mjs");
+		writeFileSync(cli, "export const ok = true;\n");
+		const store = new RuntimeArtifactStore(
+			{ root, entries: ["cli.mjs"], target: { executable: cli, argsPrefix: [] } },
+			generations,
+			pool,
+		);
+		const first = await store.capture();
+		const second = await store.capture();
+		try {
+			expect(statSync(join(second, "cli.mjs")).ino).toBe(statSync(join(first, "cli.mjs")).ino);
+			expect(statSync(join(second, "cli.mjs")).ino).not.toBe(statSync(cli).ino);
+		} finally {
+			await store.retire(first);
+			await store.retire(second);
+			await store.settle();
+		}
+	});
 });
 
 function readdirPoolHasContent(pool: string): boolean {

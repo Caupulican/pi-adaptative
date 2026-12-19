@@ -1008,18 +1008,14 @@ it("ticks warm cache and the cold boundary through presentation renders, ignorin
 		redraw.mockClear();
 		await vi.advanceTimersByTimeAsync(999);
 		expect(redraw).toHaveBeenCalled();
-		expect(frame().at(-2)).toContain("◷ 0:02");
+		expect(frame().at(-2)).toContain("◷ 0:01");
 		await vi.advanceTimersByTimeAsync(1);
 		expect(frame().at(-2)).toContain("◷ 0:01");
 		await vi.advanceTimersByTimeAsync(999);
-		frame();
-		await vi.advanceTimersByTimeAsync(1);
 		expect(frame().at(-2)).not.toContain("◷");
 		redraw.mockClear();
-		await vi.advanceTimersByTimeAsync(1999);
+		await vi.advanceTimersByTimeAsync(2000);
 		expect(redraw).toHaveBeenCalled();
-		frame();
-		await vi.advanceTimersByTimeAsync(1);
 		expect(frame().at(-2)).toContain("◷ cold");
 		expect(renderRevision()).toBe(revision);
 	} finally {

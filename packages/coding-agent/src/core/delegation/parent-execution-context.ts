@@ -287,7 +287,12 @@ export interface ParentExecutionPolicy {
 	 * The parent's semantic duplicate review of code a worker's edit or write added. Its note is appended
 	 * to that tool result so the worker reuses existing logic, exactly as the root's own edits are steered.
 	 */
-	reviewNewCode?(input: { toolName: string; args: unknown; cwd: string }): Promise<string | undefined>;
+	reviewNewCode?(input: {
+		toolName: string;
+		args: unknown;
+		cwd: string;
+		signal?: AbortSignal;
+	}): Promise<string | undefined>;
 	/**
 	 * Blockers for a worker's report from its own transcript: claims the transcript's tool results
 	 * contradict, and a verifier's acceptance its own transcript does not back. Any blocker makes the

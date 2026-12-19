@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
-import { type Component, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { type Component, RenderRevision, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import type { CiStatusView } from "../../../core/ci-status-view.ts";
 import type { SelfCompactionView } from "../../../core/compaction/self-compaction-controller.ts";
 import {
@@ -150,13 +150,48 @@ function ciStyled(state: "running" | "red"): string {
 	return state === "red" ? theme.fg("error", operator.ciFailed) : theme.fg("warning", operator.ciRunning);
 }
 
+export interface OperatorPovCacheClockReading {
+	readonly hitPercent?: number;
+	readonly remainingMs?: number;
+}
+
+/** Builds the live prompt-cache POV segment shared by `buildOperatorPovSegments` and `OperatorPovBarComponent`. */
+export function buildCachePovSegment(reading?: OperatorPovCacheClockReading): OperatorPovSegment | undefined {
+	if (!reading) return undefined;
+	const cache = footerCacheStatus(reading.hitPercent, reading.remainingMs);
+	const cacheHitText = cache.hitText;
+	const cacheClockText = cache.clock !== undefined ? `◷ ${cache.clock}` : undefined;
+	const compactClockText = cache.clock !== undefined ? `◷${cache.clock}` : undefined;
+	if (!cacheHitText && !cacheClockText) return undefined;
+	const cacheText = [cacheHitText, cacheClockText].filter(Boolean).join(" ");
+	const coldWithoutHit = !cacheHitText && cache.clock !== undefined && !cache.live;
+	const cacheColor = cache.expiring ? "warning" : coldWithoutHit ? "dim" : "muted";
+	const compactHitText = cache.percent !== undefined ? `${cache.percent}%` : undefined;
+	const compactCacheText =
+		compactHitText && compactClockText
+			? `${compactHitText} ${compactClockText}`
+			: !cacheHitText && cache.live
+				? compactClockText
+				: undefined;
+	return {
+		id: "cache",
+		label: interfaceText().frame.operator.cache,
+		value: cacheText,
+		...(compactCacheText ? { compact: compactCacheText } : {}),
+		dropOrder: 18,
+		...(cache.expiring ? { tone: "warning" as const } : {}),
+		bare: true,
+		styled: theme.fg(cacheColor, cacheText),
+	};
+}
+
 /**
  * Builds the full segment list from live state. Width handling is separate so the content is
  * testable as data; see {@link layoutOperatorPovSegments}.
  */
 export function buildOperatorPovSegments(
 	source: OperatorPovSource,
-	options?: { omitContext?: boolean },
+	options?: { omitContext?: boolean; omitCache?: boolean },
 ): OperatorPovSegment[] {
 	const operator = interfaceText().frame.operator;
 	const projection = source.getProjection();
@@ -428,31 +463,12 @@ export function buildOperatorPovSegments(
 		}
 	}
 
-	const cache = footerCacheStatus(source.getCacheHitPercent?.(), source.getCacheRemainingMs?.());
-	const cacheHitText = cache.hitText;
-	const cacheClockText = cache.clock !== undefined ? `◷ ${cache.clock}` : undefined;
-	const compactClockText = cache.clock !== undefined ? `◷${cache.clock}` : undefined;
-	if (cacheHitText || cacheClockText) {
-		const cacheText = [cacheHitText, cacheClockText].filter(Boolean).join(" ");
-		const coldWithoutHit = !cacheHitText && cache.clock !== undefined && !cache.live;
-		const cacheColor = cache.expiring ? "warning" : coldWithoutHit ? "dim" : "muted";
-		const compactHitText = cache.percent !== undefined ? `${cache.percent}%` : undefined;
-		const compactCacheText =
-			compactHitText && compactClockText
-				? `${compactHitText} ${compactClockText}`
-				: !cacheHitText && cache.live
-					? compactClockText
-					: undefined;
-		segments.push({
-			id: "cache",
-			label: operator.cache,
-			value: cacheText,
-			...(compactCacheText ? { compact: compactCacheText } : {}),
-			dropOrder: 18,
-			...(cache.expiring ? { tone: "warning" as const } : {}),
-			bare: true,
-			styled: theme.fg(cacheColor, cacheText),
+	if (!options?.omitCache) {
+		const cacheSegment = buildCachePovSegment({
+			hitPercent: source.getCacheHitPercent?.(),
+			remainingMs: source.getCacheRemainingMs?.(),
 		});
+		if (cacheSegment) segments.push(cacheSegment);
 	}
 
 	const { agentCost, icmCost, icmReports } = backgroundCostBreakdown(cost);
@@ -648,25 +664,91 @@ export class OperatorPovBarComponent implements Component {
 	private readonly readSegments: () => readonly OperatorPovSegment[] | undefined;
 	private readonly invalidateSegments: () => void;
 	private readonly readActivity: () => ActivityStatusRow | undefined;
+	private readonly readCacheClock?: () => OperatorPovCacheClockReading;
+	private readonly revisionTracker = new RenderRevision();
+	private clockRevision = 0;
+	private renderCache?: {
+		width: number;
+		segments: readonly OperatorPovSegment[] | undefined;
+		cacheClockKey: string;
+		activityKey: string;
+		rows: string[];
+	};
 
 	constructor(
 		readSegments: () => readonly OperatorPovSegment[] | undefined,
 		invalidateSegments: () => void,
 		readActivity: () => ActivityStatusRow | undefined,
+		readCacheClock?: () => OperatorPovCacheClockReading,
 	) {
 		this.readSegments = readSegments;
 		this.invalidateSegments = invalidateSegments;
 		this.readActivity = readActivity;
+		this.readCacheClock = readCacheClock;
+	}
+
+	/** Advance the clock revision when only the formatted cache countdown changed. */
+	bumpClock(): void {
+		this.clockRevision++;
+		this.renderCache = undefined;
+	}
+
+	private resolveCacheSegment(): { segment?: OperatorPovSegment; key: string } {
+		if (!this.readCacheClock) return { key: "" };
+		const segment = buildCachePovSegment(this.readCacheClock());
+		if (!segment) return { key: "" };
+		return { segment, key: `${segment.styled ?? segment.value}\0${segment.tone ?? ""}` };
+	}
+
+	private mergeCacheSegment(
+		base: readonly OperatorPovSegment[],
+		cacheSegment: OperatorPovSegment | undefined,
+	): readonly OperatorPovSegment[] {
+		if (!this.readCacheClock) return base;
+		const filtered = base.filter((segment) => segment.id !== "cache");
+		if (!cacheSegment) return filtered;
+		const costIndex = filtered.findIndex((segment) => segment.id === "cost");
+		if (costIndex < 0) return [...filtered, cacheSegment];
+		return [...filtered.slice(0, costIndex), cacheSegment, ...filtered.slice(costIndex)];
+	}
+
+	get renderRevision(): number | undefined {
+		const activity = this.readActivity();
+		if (activity !== undefined) return undefined;
+		const segments = this.readSegments();
+		const { key } = this.resolveCacheSegment();
+		return this.revisionTracker.read([segments, this.clockRevision, key]);
 	}
 
 	render(width: number): string[] {
-		const row = layoutOperatorPovSegments(this.readSegments() ?? [], Math.max(0, width), {
-			activity: this.readActivity(),
+		const safeWidth = Math.max(0, width);
+		const segments = this.readSegments();
+		const activity = this.readActivity();
+		const { segment: cacheSegment, key: cacheClockKey } = this.resolveCacheSegment();
+		const activityKey = activity
+			? `${activity.preferredWidth}\0${activity.minimumWidth ?? ""}\0${activity.awaitingInput ? 1 : 0}\0${activity.render(safeWidth)}`
+			: "";
+		const cached = this.renderCache;
+		if (
+			cached &&
+			cached.width === safeWidth &&
+			cached.segments === segments &&
+			cached.cacheClockKey === cacheClockKey &&
+			cached.activityKey === activityKey
+		) {
+			return cached.rows;
+		}
+		const row = layoutOperatorPovSegments(this.mergeCacheSegment(segments ?? [], cacheSegment), safeWidth, {
+			activity,
 		});
-		return [row];
+		const rows = [row];
+		this.renderCache = { width: safeWidth, segments, cacheClockKey, activityKey, rows };
+		return rows;
 	}
 
 	invalidate(): void {
+		this.renderCache = undefined;
+		this.clockRevision++;
 		this.invalidateSegments();
 	}
 }

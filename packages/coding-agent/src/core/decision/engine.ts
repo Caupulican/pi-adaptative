@@ -23,6 +23,8 @@ export interface DecisionOptions {
 	readonly evaluationScope?: SemanticEvaluationScope;
 	/** Omitted evaluations retain foreground ownership; advisory background work opts out explicitly. */
 	readonly occupancy?: SemanticEvaluationOccupancy;
+	/** Consumer deterministically handles the middle band (e.g., retention advisory), so do not emit doubt rows for it. */
+	readonly selfSettledMiddleBand?: boolean;
 }
 
 export interface SemanticDecisionEngine {

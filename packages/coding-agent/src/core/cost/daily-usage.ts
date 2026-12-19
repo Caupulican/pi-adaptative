@@ -14,8 +14,8 @@ import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";
 import { ignoreMissing, readDirectoryEntriesIfPresent } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { accountingProjectionPath } from "./accounting-evidence.ts";
-import { accountingFragmentPath } from "./accounting-fragments.ts";
-import { readAccountingRevision, readProjectedSessionEntries } from "./accounting-history.ts";
+import { accountingFragmentPath, readAccountingFragment } from "./accounting-fragments.ts";
+import { readAccountedSession } from "./accounting-history.ts";
 import { type ChargedRange, sweepChargedRanges } from "./charged-ranges.ts";
 import { chargedRangeOf } from "./session-usage.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE, usageOfReceipt, usageReceiptOf } from "./usage-receipt.ts";
@@ -446,7 +446,7 @@ const MAX_CACHED_USAGE_RECORDS = 50_000;
 const MAX_CACHED_USAGE_BYTES = 8 * 1024 * 1024;
 const fileUsageCache = new Map<
 	string,
-	{ key: string; records: DailyUsageRecord[]; bytes: number; projection?: string }
+	{ key: string; records: DailyUsageRecord[]; bytes: number; pending?: boolean }
 >();
 let cachedUsageRecords = 0;
 let cachedUsageBytes = 0;
@@ -455,7 +455,7 @@ async function retainUsageRecords(
 	path: string,
 	key: string,
 	records: DailyUsageRecord[],
-	projection?: string,
+	pending = false,
 ): Promise<void> {
 	const remove = (target: string): void => {
 		const cached = fileUsageCache.get(target);
@@ -489,7 +489,7 @@ async function retainUsageRecords(
 		if (oldest === undefined) return;
 		remove(oldest);
 	}
-	fileUsageCache.set(path, { key, records, bytes, projection });
+	fileUsageCache.set(path, { key, records, bytes, pending });
 	cachedUsageRecords += records.length;
 	cachedUsageBytes += bytes;
 }
@@ -531,20 +531,35 @@ export async function aggregateDailyUsageAsync(
 				window.startMs
 			)
 				continue;
-			const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projectionRevision?.mtimeMs ?? 0}:${fragmentRevision?.mtimeMs ?? 0}`;
+			const projKey = projectionRevision
+				? `${projectionRevision.dev}:${projectionRevision.ino}:${projectionRevision.size}:${projectionRevision.mtimeMs}:${projectionRevision.ctimeMs}`
+				: "0";
+			const fragKey = fragmentRevision
+				? `${fragmentRevision.dev}:${fragmentRevision.ino}:${fragmentRevision.size}:${fragmentRevision.mtimeMs}:${fragmentRevision.ctimeMs}`
+				: "0";
+			const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projKey}:${fragKey}`;
 			let records: DailyUsageRecord[];
 			const isLiveSource = liveSession && resolve(filePath) === resolve(liveSession.filePath);
 			if (isLiveSource) {
 				records = await liveUsageRecords(liveSession);
 			} else {
-				const materialized = projectionRevision ? await readAccountingRevision(filePath) : undefined;
-				if (projectionRevision && !materialized) totals.pending = true;
 				const cached = fileUsageCache.get(filePath);
-				if (cached?.key === key && cached.projection === materialized) records = cached.records;
+				if (cached?.key === key && (!projectionRevision || !cached.pending)) records = cached.records;
 				else {
 					records = [];
-					const projected =
-						projectionRevision || fragmentRevision ? await readProjectedSessionEntries(filePath) : undefined;
+					let projected: readonly SessionEntry[] | undefined;
+					let pending = false;
+					if (projectionRevision) {
+						const accounted = await readAccountedSession(filePath);
+						if (accounted) projected = accounted.entries;
+						else {
+							pending = true;
+							totals.pending = true;
+							if (fragmentRevision) projected = await readAccountingFragment(filePath);
+						}
+					} else if (fragmentRevision) {
+						projected = await readAccountingFragment(filePath);
+					}
 					if (projected) {
 						for (const entry of projected) {
 							records.push(...usageRecords(entry));
@@ -557,7 +572,7 @@ export async function aggregateDailyUsageAsync(
 								records.push(...usageRecords(entry));
 							},
 						);
-					await retainUsageRecords(filePath, key, records, materialized);
+					await retainUsageRecords(filePath, key, records, pending);
 				}
 			}
 			for (let index = 0; index < records.length; index++) {

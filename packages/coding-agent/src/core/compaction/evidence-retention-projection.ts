@@ -12,6 +12,7 @@
 
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@caupulican/pi-ai";
 import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
+import { isWholePathCompaction } from "../../kernel/session/session-context-builder.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type {
@@ -67,19 +68,42 @@ function resultText(result: ToolResultMessage): string {
 }
 
 /**
+ * Index of the first entry not yet covered by the latest whole-path compaction on `branch`, or 0.
+ * Matches `compaction.ts` boundary computation so already-compacted pairs are never re-evaluated.
+ */
+export function findLastCompactionBoundary(branch: readonly SessionEntry[]): number {
+	let prevCompactionIndex = -1;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry?.type === "compaction" && isWholePathCompaction(branch, entry)) {
+			prevCompactionIndex = i;
+			break;
+		}
+	}
+	if (prevCompactionIndex < 0) return 0;
+	const prevCompaction = branch[prevCompactionIndex]!;
+	if (prevCompaction.type !== "compaction") return 0;
+	const firstKeptEntryIndex = branch.findIndex((entry) => entry.id === prevCompaction.firstKeptEntryId);
+	return firstKeptEntryIndex >= 0 ? firstKeptEntryIndex : prevCompactionIndex + 1;
+}
+
+/**
  * Pairs every tool call on the branch with its result, in branch order.
  * A call with no result is not a pair: it is an open operation and is never eligible.
  */
 export function collectToolCallResultPairs(
 	branch: readonly SessionEntry[],
 	pins: RetentionPinContext = {},
+	range?: { readonly startIndex?: number; readonly endIndex?: number },
 ): readonly ToolCallResultPair[] {
 	const callSites = new Map<string, BranchToolCallSite>();
 	const pairs: ToolCallResultPair[] = [];
 	const pinnedToolNames = new Set([...ALWAYS_PINNED_TOOL_NAMES, ...(pins.pinnedToolNames ?? [])]);
 	const obligations = pins.unresolvedProofObligations ?? [];
+	const startIndex = Math.max(0, range?.startIndex ?? 0);
+	const endIndex = Math.min(branch.length, range?.endIndex ?? branch.length);
 
-	for (let index = 0; index < branch.length; index++) {
+	for (let index = startIndex; index < endIndex; index++) {
 		const message = entryMessage(branch[index]!);
 		if (!message) continue;
 		if (message.role === "assistant") {

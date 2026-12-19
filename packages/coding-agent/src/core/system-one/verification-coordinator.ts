@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { AgentToolPolicyDeniedError, type AgentToolResult, safeErrorMessage } from "../../kernel/types.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
 import {
 	canonicalPathScopeIdentity,
@@ -197,6 +198,8 @@ interface OperationJudgment {
 	candidate: VerificationCandidate;
 	local: VerificationLocalEffects;
 	answers: Record<string, unknown>;
+	targetScope: string;
+	relevantObligations: readonly SemanticVerificationObligationView[];
 }
 export type VerificationResolutionRequest = Parameters<SemanticVerificationObligationTracker["prepareResolution"]>[0];
 
@@ -455,6 +458,13 @@ function missingResolutionProof(
 	});
 }
 
+const MAX_HELD_REFUSAL_CACHE = 64;
+
+interface HeldRefusalEntry {
+	readonly message: string;
+	readonly correction?: string;
+}
+
 /** One mandatory semantic lifecycle. Permissions, routing and tool success cannot discharge it. */
 export class VerificationCoordinator {
 	private host: VerificationHost;
@@ -463,6 +473,8 @@ export class VerificationCoordinator {
 	private bound = false;
 	private directiveCache?: { active: readonly SemanticVerificationObligationView[]; value: SystemOneControlDirective };
 	private pendingReceipts = 0;
+	private readonly heldRefusals = new Map<string, HeldRefusalEntry>();
+	private readonly lastRefusalCandidate = new Map<string, string>();
 
 	private readonly operationWeights?: VerificationOperationWeights;
 	private calibrationPort?: VerificationCalibrationPort;
@@ -482,6 +494,28 @@ export class VerificationCoordinator {
 
 	setCalibrationPort(port: VerificationCalibrationPort | undefined): void {
 		this.calibrationPort = port;
+		this.heldRefusals.clear();
+		this.lastRefusalCandidate.clear();
+	}
+
+	private refusalKey(
+		obligations: readonly SemanticVerificationObligationView[],
+		candidateId: string,
+		tool: string,
+		args: unknown,
+	): string {
+		const obligationIdsDigest = sha256Json(obligations.map((item) => item.id).sort());
+		const calibrationId = this.calibrationPort?.getActiveCalibration()?.id ?? "";
+		return `${obligationIdsDigest}:${candidateId}:${tool}:${sha256Json(args)}:${calibrationId}`;
+	}
+
+	private rememberHeldRefusal(targetScope: string, candidateId: string, key: string, entry: HeldRefusalEntry): void {
+		this.heldRefusals.delete(key);
+		this.heldRefusals.set(key, entry);
+		while (this.heldRefusals.size > MAX_HELD_REFUSAL_CACHE) {
+			this.heldRefusals.delete(this.heldRefusals.keys().next().value!);
+		}
+		this.lastRefusalCandidate.set(targetScope, candidateId);
 	}
 
 	bindHost(host: VerificationHost): void {
@@ -489,6 +523,8 @@ export class VerificationCoordinator {
 		this.bound = true;
 		this.host = host;
 		this.tracker = new SemanticVerificationObligationTracker(host.storage);
+		this.heldRefusals.clear();
+		this.lastRefusalCandidate.clear();
 		// The controller may have received a finding before the session existed. Transfer it once
 		// into the host journal, with the host's actual candidate and receiving lane.
 		for (const obligation of outstanding) this.require(obligation.source, [obligation.reason]);
@@ -724,6 +760,9 @@ export class VerificationCoordinator {
 				outcome = { result: await execute(args) };
 			} catch (error) {
 				outcome = { error };
+			} finally {
+				// Any executed operation may change the candidate; re-capture before reusing any refusal memo.
+				this.lastRefusalCandidate.delete(targets.targetScope);
 			}
 			// The tool has run. Failure to retain evidence must never turn its outcome into a retry.
 			try {
@@ -807,9 +846,23 @@ export class VerificationCoordinator {
 			)
 				return;
 		}
+		const knownCandidateId = this.lastRefusalCandidate.get(targetScope);
+		if (knownCandidateId !== undefined && this.heldRefusals.size > 0) {
+			const memoized = this.heldRefusals.get(
+				this.refusalKey(relevantObligations, knownCandidateId, input.tool, input.args),
+			);
+			if (memoized) throw new AgentToolPolicyDeniedError(memoized.message, undefined, memoized.correction);
+		}
 		signal?.throwIfAborted();
 		const candidate = await host.captureCandidate(targetScope);
 		assertCurrent();
+		const memoizedAfterCapture = this.heldRefusals.get(
+			this.refusalKey(relevantObligations, candidate.id, input.tool, input.args),
+		);
+		if (memoizedAfterCapture) {
+			this.lastRefusalCandidate.set(targetScope, candidate.id);
+			throw new AgentToolPolicyDeniedError(memoizedAfterCapture.message, undefined, memoizedAfterCapture.correction);
+		}
 		const finding = relevantObligations.find((item) => item.scope === candidate.scope) ?? relevantObligations[0];
 		if (pushesGit && finding) assertOperationResolved(finding);
 		const localScope =
@@ -838,12 +891,12 @@ export class VerificationCoordinator {
 				OPERATION_RECOVERY_GUIDANCE,
 			);
 		}
-		return { candidate, local, answers: verdict.answers };
+		return { candidate, local, answers: verdict.answers, targetScope, relevantObligations };
 	}
 
 	private admitOperation(
 		input: VerificationOperation,
-		{ candidate, local, answers }: OperationJudgment,
+		{ candidate, local, answers, targetScope, relevantObligations }: OperationJudgment,
 		currentCandidate: VerificationCandidate,
 	) {
 		if (!isDeepStrictEqual(currentCandidate, candidate))
@@ -872,12 +925,17 @@ export class VerificationCoordinator {
 						calibrationId: calibration?.id,
 					})
 				: undefined;
-		if (!verificationOperationAdmitted(decision))
-			throw new AgentToolPolicyDeniedError(
-				`same_lane_verification_required: ${decision}.`,
-				undefined,
-				operationRecoveryGuidance(answers),
+		if (!verificationOperationAdmitted(decision)) {
+			const message = `same_lane_verification_required: ${decision}.`;
+			const correction = operationRecoveryGuidance(answers);
+			this.rememberHeldRefusal(
+				targetScope,
+				candidate.id,
+				this.refusalKey(relevantObligations, candidate.id, input.tool, input.args),
+				{ message, correction },
 			);
+			throw new AgentToolPolicyDeniedError(message, undefined, correction);
+		}
 		return port && observationId ? { observationId, port } : undefined;
 	}
 

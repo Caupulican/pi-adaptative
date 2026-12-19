@@ -1,7 +1,8 @@
-import { readFileSync } from "node:fs";
+import { type BigIntStats, readFileSync, statSync } from "node:fs";
 import { arch, cpus, platform, totalmem } from "node:os";
+import { resolve } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { withFileLock, withFileLockSync, writeFileAtomic, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
 import { isNonNegativeFinite, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
@@ -39,6 +40,33 @@ export function currentHostFingerprint(): HostFingerprint {
 	const totalMemGb = Math.round(totalmem() / 1024 ** 3);
 	const id = `${cpuSlug(cpu)}-${platform()}-${arch()}-${memoryBucketGb(totalMemGb)}g`;
 	return { id, cpu, cores, totalMemGb };
+}
+
+let cachedDefaultHostFingerprint: HostFingerprint | undefined;
+
+function defaultHostFingerprint(): HostFingerprint {
+	cachedDefaultHostFingerprint ??= currentHostFingerprint();
+	return cachedDefaultHostFingerprint;
+}
+
+const MAX_SHARED_CACHE_KEYS = 64;
+const MAX_SHARED_ENTRIES_PER_KEY = 4;
+const COARSE_MTIME_GUARD_MS = 15;
+
+interface SharedParsedEntry<THostData = unknown> {
+	readonly parseHost: (value: unknown, hostId: string) => THostData | undefined;
+	readonly foldLegacyHosts: HostStateStoreOptions<THostData>["foldLegacyHosts"];
+	readonly statKey: string;
+	readonly text: string;
+	readonly file: HostStateFile<THostData>;
+	readonly writtenAtomically: boolean;
+	readonly unpersistedFold: { hosts: number; rows: number } | undefined;
+}
+
+const sharedParsedCache = new Map<string, SharedParsedEntry[]>();
+
+function hostFileStatKey(stat: BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
 /** An id of the earlier shape, `<cpu>-<cores>c-<gb>g`, that names `host`'s machine but not its current id. */
@@ -116,9 +144,10 @@ export interface HostStateStoreOptions<THostData> {
 	/**
 	 * Fold the rows stored under earlier host ids of this machine into one row for the current id. Called
 	 * when a file holds no row for the current id but at least one legacy-id row (see
-	 * {@link isLegacyHostIdOf}); the result is persisted by the next locked write. Rows keep their
-	 * legacy ids untouched. Per key, the entry backed by the larger sample count wins, never a sum, so a
-	 * second fold of the same rows cannot double-count. Without it, legacy rows are only readable by id.
+	 * {@link isLegacyHostIdOf}); the result is persisted by the next locked write, which prunes those
+	 * legacy-id rows once the current id is written. Per key, the entry backed by the larger sample
+	 * count wins, never a sum, so a second fold of the same rows cannot double-count. Without it,
+	 * legacy rows are only readable by id.
 	 */
 	foldLegacyHosts?(legacy: readonly THostData[], host: HostFingerprint): { data: THostData; rows: number };
 	/** Optional cross-host retention invoked before persisting to bound host-keyed state files. */
@@ -186,7 +215,8 @@ export class HostStateStore<THostData> {
 	 * mutators work on a structured clone of it, and a mutation ends with the clone frozen and cached
 	 * as what was written.
 	 */
-	private parsed: { readonly text: string; readonly file: HostStateFile<THostData> } | undefined;
+	private parsed: SharedParsedEntry<THostData> | undefined;
+	private cacheKey: string | undefined;
 	private readonly writeBehind: Required<HostStateWriteBehindOptions> | undefined;
 	/**
 	 * Write-behind state. `working` is the mutable tree every pending mutation has been applied to
@@ -200,13 +230,15 @@ export class HostStateStore<THostData> {
 	private workingBaseText: string | undefined;
 	private pending: Array<(file: HostStateFile<THostData>) => HostStateMutation<unknown>> = [];
 	private flushTimer: NodeJS.Timeout | undefined;
+	private inFlightFlush: Promise<void> | undefined;
+	private syncFlushRequested = false;
 	private closed = false;
 	private unregisterExitFlush: (() => void) | undefined;
 
 	constructor(options: HostStateStoreOptions<THostData>) {
 		this.filePath = options.filePath;
 		this.version = options.version;
-		this.fingerprint = options.fingerprint ?? currentHostFingerprint;
+		this.fingerprint = options.fingerprint ?? defaultHostFingerprint;
 		this.readOnly = options.readOnly ?? false;
 		this.parseHost = options.parseHost;
 		this.foldLegacyHosts = options.foldLegacyHosts;
@@ -260,9 +292,74 @@ export class HostStateStore<THostData> {
 		if (this.pending.length === 0) this.workingBaseText = undefined;
 	}
 
-	private replayPending(file: HostStateFile<THostData>): HostStateFile<THostData> {
+	private getCacheKey(): string {
+		if (!this.cacheKey) {
+			const resolved = resolve(this.filePath);
+			const normalized = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+			this.cacheKey = `${normalized}\0${this.version}\0${this.currentHost().id}`;
+		}
+		return this.cacheKey;
+	}
+
+	private getCachedEntry(): SharedParsedEntry<THostData> | undefined {
+		const key = this.getCacheKey();
+		const bucket = sharedParsedCache.get(key);
+		if (bucket) {
+			const index = bucket.findIndex(
+				(item) => item.parseHost === this.parseHost && item.foldLegacyHosts === this.foldLegacyHosts,
+			);
+			if (index >= 0) {
+				sharedParsedCache.delete(key);
+				sharedParsedCache.set(key, bucket);
+				return bucket[index] as SharedParsedEntry<THostData>;
+			}
+		}
+		return this.parsed;
+	}
+
+	private storeCachedEntry(entry: SharedParsedEntry<THostData>): void {
+		this.parsed = entry;
+		this.unpersistedFold = entry.unpersistedFold;
+		const key = this.getCacheKey();
+		const bucket = sharedParsedCache.get(key);
+		if (bucket) {
+			sharedParsedCache.delete(key);
+			const index = bucket.findIndex(
+				(item) => item.parseHost === entry.parseHost && item.foldLegacyHosts === entry.foldLegacyHosts,
+			);
+			if (index >= 0) bucket.splice(index, 1);
+			bucket.push(entry);
+			if (bucket.length > MAX_SHARED_ENTRIES_PER_KEY) bucket.shift();
+			sharedParsedCache.set(key, bucket);
+			return;
+		}
+		if (sharedParsedCache.size >= MAX_SHARED_CACHE_KEYS) {
+			const oldest = sharedParsedCache.keys().next().value;
+			if (oldest !== undefined) sharedParsedCache.delete(oldest);
+		}
+		sharedParsedCache.set(key, [entry]);
+	}
+
+	private evictCachedEntry(): void {
+		this.parsed = undefined;
+		this.unpersistedFold = undefined;
+		const key = this.getCacheKey();
+		const bucket = sharedParsedCache.get(key);
+		if (!bucket) return;
+		const index = bucket.findIndex(
+			(item) => item.parseHost === this.parseHost && item.foldLegacyHosts === this.foldLegacyHosts,
+		);
+		if (index < 0) return;
+		bucket.splice(index, 1);
+		if (bucket.length === 0) sharedParsedCache.delete(key);
+	}
+
+	private replayPending(
+		file: HostStateFile<THostData>,
+		mutations: readonly ((file: HostStateFile<THostData>) => HostStateMutation<unknown>)[] = this.pending,
+	): HostStateFile<THostData> {
 		const next = structuredClone(file);
-		for (const apply of this.pending) apply(next);
+		for (const apply of mutations) apply(next);
 		return next;
 	}
 
@@ -311,12 +408,47 @@ export class HostStateStore<THostData> {
 		return this.readOnly ? execute() : withFileLockSync(this.filePath, execute);
 	}
 
-	private persistFile(file: HostStateFile<THostData>, currentHostId: string): void {
-		const bounded = this.pruneHosts ? { ...file, hosts: this.pruneHosts(file.hosts, currentHostId) } : file;
-		const text = encodeHostState(bounded);
-		writeFileAtomicSync(this.filePath, text);
-		this.parsed = { text, file: deepFreeze(bounded) };
+	private preparePersistFile(
+		file: HostStateFile<THostData>,
+		currentHostId: string,
+	): { bounded: HostStateFile<THostData>; text: string } {
+		let hosts = file.hosts;
+		if (this.foldLegacyHosts && hosts[currentHostId] !== undefined) {
+			const host = this.currentHost();
+			const legacyKeys = Object.keys(hosts).filter((id) => isLegacyHostIdOf(host, id));
+			if (legacyKeys.length > 0) {
+				hosts = { ...hosts };
+				for (const key of legacyKeys) delete hosts[key];
+			}
+		}
+		const prunedHosts = this.pruneHosts ? this.pruneHosts(hosts, currentHostId) : hosts;
+		const bounded = prunedHosts === file.hosts ? file : { ...file, hosts: prunedHosts };
+		return { bounded, text: encodeHostState(bounded) };
+	}
+
+	private recordPersistedFile(bounded: HostStateFile<THostData>, text: string): void {
+		let statKey = "";
+		try {
+			statKey = hostFileStatKey(statSync(this.filePath, { bigint: true }));
+		} catch {
+			// Leave statKey empty if the file disappeared immediately after rename.
+		}
 		this.reportPersistedFold();
+		this.storeCachedEntry({
+			parseHost: this.parseHost,
+			foldLegacyHosts: this.foldLegacyHosts,
+			statKey,
+			text,
+			file: deepFreeze(bounded),
+			writtenAtomically: statKey !== "",
+			unpersistedFold: undefined,
+		});
+	}
+
+	private persistFile(file: HostStateFile<THostData>, currentHostId: string): void {
+		const { bounded, text } = this.preparePersistFile(file, currentHostId);
+		writeFileAtomicSync(this.filePath, text);
+		this.recordPersistedFile(bounded, text);
 	}
 
 	/**
@@ -331,6 +463,10 @@ export class HostStateStore<THostData> {
 		if (this.flushTimer) {
 			clearTimeout(this.flushTimer);
 			this.flushTimer = undefined;
+		}
+		if (this.inFlightFlush) {
+			this.syncFlushRequested = true;
+			return;
 		}
 		if (this.pending.length === 0) {
 			this.discardWorkingState();
@@ -354,37 +490,128 @@ export class HostStateStore<THostData> {
 		// A failed close retains batching and its exit hook until the batch is durable.
 		this.flush();
 		this.closed = true;
-		this.unregisterExitFlush?.();
-		this.unregisterExitFlush = undefined;
+		if (!this.inFlightFlush) {
+			this.unregisterExitFlush?.();
+			this.unregisterExitFlush = undefined;
+		}
 	}
 
 	private scheduleFlush(): void {
-		if (!this.writeBehind || this.flushTimer) return;
+		if (!this.writeBehind || this.flushTimer || this.inFlightFlush) return;
 		this.flushTimer = setTimeout(() => {
 			this.flushTimer = undefined;
-			try {
-				this.flush();
-			} catch {
-				// A failed batch flush keeps its mutations pending for the next flush.
-			}
+			this.startAsyncFlush();
 		}, this.writeBehind.debounceMs);
 		this.flushTimer.unref?.();
 	}
 
+	private startAsyncFlush(): void {
+		if (this.inFlightFlush || this.pending.length === 0) return;
+		const host = this.currentHost();
+		let succeeded = false;
+		const task = withFileLock(this.filePath, async () => {
+			if (this.pending.length === 0) return;
+			const batchCount = this.pending.length;
+			const batch = this.pending.slice(0, batchCount);
+			const current = this.load("mutation");
+			const next =
+				this.working && this.parsed?.text === this.workingBaseText
+					? structuredClone(this.working)
+					: this.replayPending(current, batch);
+			const { bounded, text } = this.preparePersistFile(next, host.id);
+			await writeFileAtomic(this.filePath, text);
+			this.recordPersistedFile(bounded, text);
+			this.pending.splice(0, batchCount);
+			if (this.pending.length === 0) {
+				this.discardWorkingState();
+			} else {
+				// Mutations arrived while writeFileAtomic was in flight; rebase onto the persisted text.
+				this.workingBaseText = text;
+				this.working = undefined;
+			}
+			succeeded = true;
+		})
+			.catch(() => {
+				// A failed batch flush keeps its mutations pending for the next flush.
+			})
+			.finally(() => {
+				if (this.inFlightFlush === task) this.inFlightFlush = undefined;
+				if (this.syncFlushRequested) {
+					this.syncFlushRequested = false;
+					if (this.pending.length > 0) {
+						try {
+							this.flush();
+						} catch {
+							// Keep remaining pending mutations queued.
+						}
+					}
+				} else if (succeeded && this.pending.length > 0 && !this.closed) {
+					this.scheduleFlush();
+				}
+				if (this.closed && this.pending.length === 0) {
+					this.unregisterExitFlush?.();
+					this.unregisterExitFlush = undefined;
+				}
+			});
+		this.inFlightFlush = task;
+	}
+
 	private load(access: "read" | "mutation" = "read"): HostStateFile<THostData> {
+		let stat: BigIntStats;
+		try {
+			stat = statSync(this.filePath, { bigint: true });
+		} catch (error) {
+			// Advisory reads may fall back, but a write must not treat unreadable state as absent.
+			if (access === "mutation" && !isMissingPathError(error)) throw error;
+			this.evictCachedEntry();
+			return { version: this.version, hosts: {} };
+		}
+		const statKey = hostFileStatKey(stat);
+		const cached = this.getCachedEntry();
+		if (
+			cached &&
+			cached.statKey === statKey &&
+			(cached.writtenAtomically || Date.now() - Number(stat.mtimeNs / 1_000_000n) > COARSE_MTIME_GUARD_MS)
+		) {
+			this.parsed = cached;
+			this.unpersistedFold = cached.unpersistedFold;
+			return cached.file;
+		}
 		let text: string;
 		try {
 			text = readFileSync(this.filePath, "utf-8");
 		} catch (error) {
 			// Advisory reads may fall back, but a write must not treat unreadable state as absent.
 			if (access === "mutation" && !isMissingPathError(error)) throw error;
-			this.parsed = undefined;
-			this.unpersistedFold = undefined;
+			this.evictCachedEntry();
 			return { version: this.version, hosts: {} };
 		}
-		if (this.parsed?.text === text) return this.parsed.file;
+		let postStatKey = "";
+		try {
+			postStatKey = hostFileStatKey(statSync(this.filePath, { bigint: true }));
+		} catch {
+			// Leave statKey empty so the next load re-validates via readFileSync.
+		}
+		const stableStatKey = postStatKey === statKey ? statKey : "";
+		if (cached && cached.text === text) {
+			const refreshed: SharedParsedEntry<THostData> = {
+				...cached,
+				statKey: stableStatKey,
+				writtenAtomically: false,
+			};
+			this.storeCachedEntry(refreshed);
+			return refreshed.file;
+		}
 		const file = deepFreeze(this.parseFile(text));
-		this.parsed = { text, file };
+		this.storeCachedEntry({
+			parseHost: this.parseHost,
+			foldLegacyHosts: this.foldLegacyHosts,
+			statKey: stableStatKey,
+			text,
+			file,
+			writtenAtomically: false,
+			unpersistedFold: this.unpersistedFold,
+		});
 		return file;
 	}
 
@@ -398,7 +625,7 @@ export class HostStateStore<THostData> {
 	/**
 	 * The current host's row is built from the legacy rows of the same machine when the file has none.
 	 * Done at parse time so every reader, the locked mutation that persists it and a write-behind replay see
-	 * one state; the file keeps the legacy rows, so the fold runs again only while no write has landed.
+	 * one state; the next locked write persists the folded row and prunes those legacy rows.
 	 */
 	private withLegacyFold(file: HostStateFile<THostData>): HostStateFile<THostData> {
 		this.unpersistedFold = undefined;

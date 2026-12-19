@@ -36,6 +36,7 @@ import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import type { EdgeGrantView } from "./autonomy/edge-policy.ts";
 import {
+	calibratedSentPrefixRewriteTokens,
 	coldInputPrice,
 	priceSentPrefixRewrite,
 	resolveEffectiveModelPricing,
@@ -1034,14 +1035,7 @@ export class ContextPipeline {
 		}
 	}
 
-	/**
-	 * Prices a crossing's already-sent packing batch on the model executing this request. The saving
-	 * lasts until the prefix is rewritten anyway, so the remaining requests are the fewer of the requests
-	 * left before the compaction trigger (at this history's own measured growth per request) and the
-	 * further requests lineages that lived this long went on to make (learned from the decision ledger).
-	 * Without that evidence the lineage's own elapsed count stands in: with nothing known about its
-	 * length, a lineage's median remaining life is the life it has already had.
-	 */
+	/** Prices a sent-prefix packing batch using learned lineage life, trigger headroom, and actual-usage calibration. */
 	private _priceSentPrefixRewrite(
 		messages: AgentMessage[],
 		batch: SentPrefixRewriteBatch,
@@ -1059,15 +1053,24 @@ export class ContextPipeline {
 			trigger !== undefined && growthPerRequest > 0
 				? Math.max(0, Math.floor((trigger - currentTokens) / growthPerRequest))
 				: Number.POSITIVE_INFINITY;
-		// A worker conversation's lineage lengths are not recorded: it prices on its own elapsed requests.
 		const lineage = lane ? undefined : this.deps.estimateLineageRemainingRequests?.();
 		const learned = lineage?.remaining;
-		const expected = learned ?? lineage?.elapsed ?? requests;
-		const remainingRequests = Math.min(expected, untilCompaction, lane ? 12 : Number.POSITIVE_INFINITY);
+		const remainingRequests = Math.min(
+			learned ?? lineage?.elapsed ?? requests,
+			untilCompaction,
+			lane ? 12 : Number.POSITIVE_INFINITY,
+		);
 		const pricing = resolveEffectiveModelPricing(model, currentTokens);
+		const anchor = this._messageTokens.estimateContext(messages);
+		const registry = this.deps.getModelRegistry();
 		return priceSentPrefixRewrite({
 			savedTokens: batch.savedTokens,
-			rewrittenTokens: batch.rewrittenTokens + (frame?.frameReused ? 0 : frameTokens),
+			rewrittenTokens: calibratedSentPrefixRewriteTokens(
+				batch.rewrittenTokens,
+				frameTokens + turnTokens - anchor.trailingTokens,
+				anchor.lastUsageIndex !== null ? anchor.usageTokens : 0,
+				frame?.frameReused ? 0 : frameTokens,
+			),
 			remainingRequests,
 			remainingBasis:
 				remainingRequests === untilCompaction
@@ -1077,6 +1080,9 @@ export class ContextPipeline {
 						: "the lineage's elapsed requests",
 			cacheReadUsdPerMillion: pricing?.cacheRead,
 			coldUsdPerMillion: pricing && coldInputPrice(pricing),
+			metered: typeof registry.isUsingSubscription === "function" ? !registry.isUsingSubscription(model) : true,
+			currentTokens,
+			compactionTriggerTokens: trigger,
 		});
 	}
 

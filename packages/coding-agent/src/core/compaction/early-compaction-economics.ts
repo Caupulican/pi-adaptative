@@ -203,6 +203,7 @@ export interface IdlePreparationInput extends Omit<CompactionEconomicsInput, "re
 export function planIdlePreparation(
 	input: IdlePreparationInput,
 ): { prepareAtMs: number; valueUsd: number } | undefined {
+	if (!input.summarizerSharesLane) return undefined;
 	const costs = compactionCosts(input);
 	if (!costs) return undefined;
 	const candidates = [...new Set(input.candidateTimesMs)]
@@ -237,7 +238,7 @@ export function planIdlePreparation(
 		const value = candidate.sum / samples;
 		// Among equally valuable moments the latest wins: a later preparation wastes less on a return the
 		// learned gaps did not show.
-		if (value > 0 && (!best || value >= best.valueUsd)) best = { prepareAtMs: candidate.time, valueUsd: value };
+		if (value > 1e-6 && (!best || value >= best.valueUsd)) best = { prepareAtMs: candidate.time, valueUsd: value };
 	}
 	return best;
 }
@@ -392,6 +393,23 @@ export interface SentPrefixRewriteEconomicsInput {
 	readonly cacheReadUsdPerMillion?: number;
 	/** What a prefix the provider has not cached costs: its cache-write price, else its input price. */
 	readonly coldUsdPerMillion?: number;
+	/** When false (unmetered/subscription lane), gate rewrites behind compaction pressure and higher margins. */
+	readonly metered?: boolean;
+	/** Current estimated context size in tokens, checked against `compactionTriggerTokens` for unmetered lanes. */
+	readonly currentTokens?: number;
+	/** Compaction trigger threshold in tokens for the executing lane. */
+	readonly compactionTriggerTokens?: number;
+}
+
+/** Scale an estimated rewrite suffix up when a live usage anchor exceeds its heuristic token estimate. */
+export function calibratedSentPrefixRewriteTokens(
+	rewrittenTokens: number,
+	estimatedAnchoredTokens: number,
+	actualUsageTokens: number,
+	frameOverheadTokens: number,
+): number {
+	const scale = actualUsageTokens > 0 ? Math.max(1, actualUsageTokens / Math.max(1, estimatedAnchoredTokens)) : 1;
+	return Math.round(rewrittenTokens * scale) + frameOverheadTokens;
 }
 
 export interface SentPrefixRewriteVerdict {
@@ -433,6 +451,15 @@ function priceRewriteVerdict(input: SentPrefixRewriteEconomicsInput): SentPrefix
 		return { admit: false, reason: "prices unknown; the sent prefix stays as sent" };
 	}
 	if (input.savedTokens <= 0) return { admit: false, reason: "the batch saves nothing" };
+	const unmetered = input.metered === false;
+	if (
+		unmetered &&
+		input.compactionTriggerTokens !== undefined &&
+		input.currentTokens !== undefined &&
+		input.currentTokens < 0.65 * input.compactionTriggerTokens
+	) {
+		return { admit: false, reason: "unmetered lane is below compaction pressure; keeping sent prefix intact" };
+	}
 	const reprefilled = Math.max(0, input.rewrittenTokens - input.savedTokens);
 	const costUsd = usd(reprefilled, Math.max(0, cold - read));
 	const savingUsd = usd(input.savedTokens, read) * Math.max(0, input.remainingRequests);
@@ -440,7 +467,9 @@ function priceRewriteVerdict(input: SentPrefixRewriteEconomicsInput): SentPrefix
 	if (costUsd <= 0) {
 		return { admit: false, reason: "no positive re-prefill cost was established", savingUsd, costUsd };
 	}
-	return savingUsd >= costUsd * 1.5 && savingUsd - costUsd >= 0.01
+	const margin = unmetered ? 2.5 : 1.5;
+	const minNetUsd = unmetered ? 0.05 : 0.01;
+	return savingUsd >= costUsd * margin && savingUsd - costUsd >= minNetUsd
 		? {
 				admit: true,
 				reason: `saves ${savingUsd.toFixed(6)} USD over ${requestsText} against a ${costUsd.toFixed(6)} USD re-prefill`,

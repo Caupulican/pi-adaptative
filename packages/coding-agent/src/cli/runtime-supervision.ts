@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { getAgentDir, getPackageDir, isBunBinary } from "../config.ts";
 import { pruneInactiveRuntimeGenerations } from "../core/agent-disk-retention.ts";
 import { RUNTIME_SUPERVISOR_ENV } from "../core/harness-environment.ts";
@@ -50,9 +50,28 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 					].map((entry) => `packages/${name}/${entry}`),
 				),
 			]
-		: await readdir(root);
+		: [];
 	const origin: RuntimeOrigin = { root, entries: entries.filter((entry) => existsSync(join(root, entry))), target };
 	const installed = source ? undefined : await createStandaloneRuntimeOrigin(packageDir, target);
+	const originalRoot = installed ? await realpath(packageDir) : undefined;
+	// Managed releases under <installRoot>/releases/vX.Y.Z are immutable, so boot directly from them
+	// as a non-owned knownGood artifact without copying/hardlinking files at startup.
+	const managed =
+		installed !== undefined &&
+		originalRoot !== undefined &&
+		installed.origin !== originalRoot &&
+		basename(dirname(originalRoot)) === "releases" &&
+		installed.origin === dirname(dirname(originalRoot));
+	const external =
+		managed && originalRoot !== undefined
+			? {
+					artifact: originalRoot,
+					target: {
+						executable: join(originalRoot, basename(target.executable)),
+						argsPrefix: [...target.argsPrefix],
+					},
+				}
+			: undefined;
 	const stableLaunch = source ? normalizeSelfLaunchTarget(target, root) : installed?.stableTarget;
 	const stableTarget: StableSelfLaunchTarget | null = stableLaunch
 		? {
@@ -64,7 +83,6 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 			}
 		: null;
 	const agentDir = getAgentDir();
-	pruneInactiveRuntimeGenerations(agentDir, { maxRuns: 0 });
 	const lease = acquireWorkRun({ agentDir, category: "runtime", tenant: "generations", retention: false });
 	const store = new RuntimeArtifactStore(
 		installed?.capture ?? origin,
@@ -74,12 +92,13 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 	let supervisor: RuntimeSupervisor | undefined;
 	const stopping = () => supervisor?.stop();
 	try {
-		const initial = await store.capture();
-		time("supervisor runtime capture");
+		const initial = external ? external.artifact : await store.capture();
+		time(external ? "supervisor direct managed boot" : "supervisor runtime capture");
 		printTimings();
 		supervisor = new RuntimeSupervisor({
 			capture: () => store.capture(),
-			retire: (artifact) => store.retire(artifact),
+			retire: (artifact) =>
+				external && artifact === external.artifact ? Promise.resolve() : store.retire(artifact),
 			record: (record) =>
 				writeFileAtomicSync(join(lease.path, "handoff.json"), JSON.stringify(record), { mode: 0o600 }),
 			watch: (milliseconds, expired) => {
@@ -88,7 +107,10 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 			},
 			report: (message) => process.stderr.write(`${message}\n`),
 			launch: (artifact, handoff): RuntimeChild => {
-				const launch = store.target(artifact);
+				const launch =
+					external && artifact === external.artifact
+						? { executable: external.target.executable, argsPrefix: [...external.target.argsPrefix] }
+						: store.target(artifact);
 				const env: NodeJS.ProcessEnv = {
 					...process.env,
 					PI_PACKAGE_DIR: source ? join(artifact, "packages", "coding-agent") : artifact,
@@ -108,9 +130,19 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 		// Ctrl+C cancellation into a parent-driven teardown while the child is still flushing state.
 		const ignoreTerminalInterrupt = () => {};
 		process.on("SIGINT", ignoreTerminalInterrupt);
+		const runPromise = supervisor.run(initial);
+		const pruneTimer = setImmediate(() => {
+			try {
+				pruneInactiveRuntimeGenerations(agentDir, { maxRuns: 0 });
+			} catch {
+				// Best-effort retention after child spawn; never abort an active session.
+			}
+		});
+		pruneTimer.unref?.();
 		try {
-			process.exitCode = await supervisor.run(initial);
+			process.exitCode = await runPromise;
 		} finally {
+			clearImmediate(pruneTimer);
 			process.off("SIGINT", ignoreTerminalInterrupt);
 		}
 		return true;

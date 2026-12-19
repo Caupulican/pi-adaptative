@@ -804,3 +804,101 @@ it("distinguishes a busy extension refusal from failure after unload starts", as
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });
+
+it("broadens read-only verification checks while rejecting mutating flags", () => {
+	for (const command of [
+		"tsc --noEmit -p tsconfig.json",
+		"tsc --noEmit --pretty --noErrorTruncation --skipLibCheck",
+		"biome check src/a.ts",
+		"biome lint --diagnostic-level=error src",
+		"biome ci src",
+		"cargo check --workspace",
+		"cargo clippy --all-targets",
+		"git diff --check",
+	]) {
+		expect(isBoundedLocalShellRecovery("bash", { command }, true), command).toBe(true);
+	}
+	for (const command of [
+		"tsc --noEmit --watch",
+		"tsc --init",
+		"tsc --build",
+		"tsc --noEmit --generateTrace trace",
+		"tsc --noEmit --tsBuildInfoFile build.tsbuildinfo",
+		"biome check --write src",
+		"biome check --unsafe src",
+		"biome lint --apply src",
+		"cargo clippy --fix",
+	]) {
+		expect(isBoundedLocalShellRecovery("bash", { command }, true), command).toBe(false);
+	}
+});
+
+it("updates live duplicate postings incrementally without calling the lister and builds the arena lazily", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-live-dup-"));
+	try {
+		const a =
+			"export function computeOrderTotal(items, tax) {\n  const sub = sumItems(items);\n  const fee = applyTax(sub, tax);\n  return finalizeAmount(sub, fee);\n}\n";
+		const b =
+			"export function calculateCartTotal(items, tax) {\n  const sub = sumItems(items);\n  const fee = applyTax(sub, tax);\n  return finalizeAmount(sub, fee);\n}\n";
+		writeFileSync(join(dir, "a.ts"), a);
+		writeFileSync(join(dir, "b.ts"), b);
+		const lister = vi.fn(async () => ["a.ts"]);
+		const index = new SemanticUnitIndex(dir, "**/*.ts", lister);
+		await index.refresh();
+		expect(lister).toHaveBeenCalledTimes(1);
+		await index.updateFiles(["b.ts"]);
+		expect(lister).toHaveBeenCalledTimes(1);
+		const unitB = index.allUnits().find((u) => u.path === "b.ts")!;
+		expect(index.candidates(unitB).map((c) => c.unit.path)).toEqual(["a.ts"]);
+		expect(index.snapshot().units).toHaveLength(2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("memoizes held verification refusals per obligation and candidate and clears them on bindHost", async () => {
+	const candidate = { id: "cand-1", scope: process.cwd(), kind: "repository" } as const;
+	let snapshot: SemanticVerificationSnapshot | undefined;
+	const host = {
+		getReceiverId: () => "recv-1",
+		getCandidate: () => candidate,
+		getCandidateScope: () => candidate.scope,
+		captureCandidate: vi.fn(async () => candidate),
+		captureFence: () => () => true,
+		storage: {
+			getBranchKey: () => "branch",
+			readRecords: () => snapshot,
+			appendRecord: (_k: string, v: SemanticVerificationSnapshot) => {
+				snapshot = v;
+			},
+		},
+	};
+	const judge = vi.fn(async () => ({
+		id: "j1",
+		answers: {
+			verification_operation_safe: { noul: 0.05 },
+			verification_operation_effects_missing: { noul: 0.9 },
+			verification_operation_advances_finding: { noul: 0.05 },
+			verification_operation_unrequested: { noul: 0.9 },
+		},
+	}));
+	const coordinator = new VerificationCoordinator(host, judge);
+	coordinator.require("peer_review", ["Check invariant"]);
+	const invoke = vi.fn(async () => ({ content: [], details: {} }));
+	await expect(
+		coordinator.executeOperation({ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() }, invoke),
+	).rejects.toThrow("same_lane_verification_required");
+	expect(host.captureCandidate).toHaveBeenCalledTimes(1);
+	expect(judge).toHaveBeenCalledTimes(1);
+	await expect(
+		coordinator.executeOperation({ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() }, invoke),
+	).rejects.toThrow("same_lane_verification_required");
+	expect(host.captureCandidate).toHaveBeenCalledTimes(1);
+	expect(judge).toHaveBeenCalledTimes(1);
+	coordinator.bindHost(host);
+	await expect(
+		coordinator.executeOperation({ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() }, invoke),
+	).rejects.toThrow("same_lane_verification_required");
+	expect(host.captureCandidate).toHaveBeenCalledTimes(2);
+	expect(judge).toHaveBeenCalledTimes(2);
+});

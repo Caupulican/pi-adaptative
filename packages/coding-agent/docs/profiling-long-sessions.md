@@ -1,9 +1,8 @@
 # Profiling long sessions
 
-Where the harness's CPU goes on a long session, measured instead of guessed. Three instruments,
-one reading method, and an on-demand GitHub workflow that runs all of them and publishes the
-results. None of it gates a merge: it is a monitor the owner fires when they want to know where
-to tackle next.
+Where the harness's CPU goes on a long session, measured instead of guessed. The live scripts
+under `scripts/` cover startup profiling, per-turn loop profiling, CPU/heap analysis, growth
+reporting, and compiled release binary RPC benchmarking.
 
 ## What grows, and how it was found
 
@@ -17,20 +16,30 @@ session id space) and to fixed-but-heavy per-call work (the host state store's p
 `os.cpus()` call per read). The per-request assembly path was then profiled directly and found to
 run its GC, path-alias and enforcement passes three times per request.
 
-## Instruments
+## Live instruments
 
-- **Host long-session profile** — `packages/coding-agent/test/profiling/host-long-session.profile.test.ts`. It was a test and was removed with the test suite on 2026-10-04; it returns when the profiling area is rebuilt, and the sections below that name `PI_PROFILE_*` describe it.
-  Drives a REAL `AgentSession` through the faux provider for N tool turns, records every tool call
-  and every request's host assembly time from the session-log markers above, prints them by session
-  decile, and writes a V8 `.cpuprofile`. Skipped unless opted in. `PI_PROFILE_SCENARIO` picks the
-  mix: `goal` (default: task_steps, get_goal, update_goal, read -- what dominates real sessions),
-  `tools` (bash, grep, read with large outputs, so the tool-output reducers run on every call),
-  `delegate` (the goal mix plus one in-process worker delegation every 30 turns, reported as the
-  `delegate-run` series). A load generator: its scripted mix may produce a few tool errors, which are
-  reported, not asserted away -- they exercise the failure-ledger path the profile measures.
+- **Startup profile** — `scripts/profile-coding-agent-node.mjs`. Profiles TUI or RPC startup on Node
+  (`dist/cli.js`) or Bun (`src/cli.ts`), merges multiple `--- Startup Timings ---` blocks from parent
+  and child stderr, and logs `mode: supervised|in-process` and `offline: true|false`. Pass
+  `--in-process` to set `PI_UNSUPERVISED=1` when `--cpu-profile` needs the CLI process directly;
+  pass `--realistic` to seed a temp `agentDir` and omit `--no-session`/`--no-extensions`.
 - **Agent-core per-turn profile** — `scripts/profile-coding-agent-turn.mjs`. The agent-core loop
   alone, against a stub stream, with turn durations by decile.
-- **Startup profile** — `scripts/profile-coding-agent-node.mjs`.
+- **CPU profile analyzer** — `scripts/analyze-cpuprofile.mjs`. Ranks a V8 `.cpuprofile` by self time
+  and supports `--owner <frame>` to attribute native frames to project code.
+- **Heap snapshot analyzer** — `scripts/analyze-heapsnapshot.mjs`. Ranks a `.heapsnapshot` by self size
+  (node types/constructors and normalized long strings).
+- **Growth report** — `scripts/report-long-session-growth.mjs`. Turns decile timing reports (and an
+  optional pressure report) into Markdown and warning annotations; advisory by default, or pass
+  `--fail-on-growth` to exit 1 when an eligible timing or memory series exceeds `--warn-ratio`.
+- **Release binary RPC benchmark & gate** — `scripts/release-binary-rpc-benchmark.mjs` and
+  `scripts/release-binary-performance-gate.mjs`. Measures and gates `coldRpc`, `coldShell`,
+  `firstShellReady`, `warmRpc`, and `warmShell` latencies for compiled release binaries.
+
+*(Historical note: the former `packages/coding-agent/test/profiling/host-long-session.profile.test.ts`
+and `.github/workflows/profile.yml` workflow were removed and are not part of the live repo; the
+reading methodology below describes the decile and pressure report format consumed by
+`scripts/report-long-session-growth.mjs`.)*
 
 ## Running locally
 
@@ -75,8 +84,9 @@ Or from the repo root: `npm run profile:analyze -- <file.cpuprofile>`,
   on Windows against 10ms on Linux and `bash` 80ms against 50ms, flat by decile: that is spawning
   ripgrep or the shell, not harness bookkeeping. A rising row is the signal; a high flat row on one
   platform is a platform cost.
-- **Thresholds are advisory.** The growth report warns above 2x growth and above 25ms per request /
-  15ms per tool call at the warm baseline. Warnings annotate the workflow run; nothing fails.
+- **Thresholds.** By default the growth report warns above 2x growth and above 25ms per request /
+  15ms per tool call at the warm baseline. Pass `--fail-on-growth` to make growth above
+  `--warn-ratio` exit with status 1.
 
 ## Pressure: memory, disk, CPU, processes
 
@@ -156,15 +166,10 @@ own 460 MB: the request events kept 120-character heads cut from each serialized
 keeps such a slice as a view onto its parent, so every event pinned a whole prompt. Snapshots are
 tens of megabytes; they stay local and are not uploaded by the workflow.
 
-## The Profile workflow
+## Automation note
 
-`.github/workflows/profile.yml`, `workflow_dispatch` only. Inputs: `host_turns` (default 1500),
-`tools_turns` (400), `delegate_turns` (600) and `loop_turns` (600). It runs the three host scenarios
-plus the agent-core and startup instruments on ubuntu-latest AND windows-latest as separate matrix
-jobs, writes each platform's growth table and ranked self-time tables to the job
-summary, and uploads every `.cpuprofile` and report as the `cpu-profiles-<os>-<run id>` artifact
-(30 days). Fire it from the Actions tab whenever a baseline is wanted; compare summaries across
-runs, and across the two platforms, to see the trend and where they diverge.
+There is currently no `.github/workflows/profile.yml` workflow in this repository; run the live
+scripts under `scripts/` directly when profiling or gating growth.
 
 ## Both platforms, always
 

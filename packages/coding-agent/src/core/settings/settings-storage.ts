@@ -4,13 +4,19 @@
  * The manager owns the in-memory generation; the storage owns locking, atomic writes and the host-transition journal.
  */
 
-import { existsSync, readFileSync, rmdirSync, rmSync } from "fs";
+import { existsSync, rmdirSync, rmSync } from "fs";
 import { dirname, join } from "path";
 import { CONFIG_DIR_NAME, getProfilesDir } from "../../config.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { resolvePath } from "../../utils/paths.ts";
+import { stripBom } from "../../utils/text.ts";
 import { configFile, hostTransitionsFile } from "../agent-paths.ts";
-import { LOW_LATENCY_FILE_LOCK_OPTIONS, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import {
+	LOW_LATENCY_FILE_LOCK_OPTIONS,
+	readTextIfPresent,
+	withFileLockSync,
+	writeFileAtomicSync,
+} from "../util/atomic-file.ts";
 import { getDirectoryResourceProfileInfo } from "./settings-rules.ts";
 import type { DirectoryResourceProfileInfo, SettingsScope } from "./settings-schema.ts";
 
@@ -21,6 +27,8 @@ export interface SettingsSnapshot {
 }
 
 export interface SettingsStorage {
+	/** Read one scope without taking a write lock; atomic writes guarantee read consistency. */
+	read?(scope: SettingsScope): string | undefined;
 	/** Hold all settings scopes while validating and replacing the global generation. */
 	updateGlobalSnapshot?(fn: (snapshot: SettingsSnapshot) => string): void;
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
@@ -30,7 +38,32 @@ export interface SettingsStorage {
 }
 
 function readSettings(path: string): string | undefined {
-	return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+	return readTextIfPresent(path);
+}
+
+/** Read one scope lock-free when the adapter exposes `read`, falling back to `withLock` for custom mocks. */
+export function readSettingsScope(storage: SettingsStorage, scope: SettingsScope): string | undefined {
+	if (storage.read) return storage.read(scope);
+	let content: string | undefined;
+	storage.withLock(scope, (current) => {
+		content = current;
+		return undefined;
+	});
+	return content;
+}
+
+/** Read only the global `projectTrust` default without loading a full SettingsManager. */
+export function readGlobalProjectTrustDefault(agentDir: string): "trusted" | "untrusted" {
+	try {
+		const raw = readSettings(configFile(resolvePath(agentDir), "settings.json"));
+		if (!raw) return "trusted";
+		const parsed: unknown = JSON.parse(stripBom(raw));
+		return parsed && typeof parsed === "object" && "projectTrust" in parsed && parsed.projectTrust === "untrusted"
+			? "untrusted"
+			: "trusted";
+	} catch {
+		return "trusted";
+	}
 }
 
 export class FileSettingsStorage implements SettingsStorage {
@@ -74,6 +107,11 @@ export class FileSettingsStorage implements SettingsStorage {
 
 	readDirectoryResourceProfile(): string | undefined {
 		return readSettings(this.directoryProfileInfo.path) ?? readSettings(this.legacyDirectoryProfilePath);
+	}
+
+	read(scope: SettingsScope): string | undefined {
+		if (scope === "directoryProfile") return this.readDirectoryResourceProfile();
+		return readSettings(scope === "global" ? this.globalSettingsPath : this.projectSettingsPath);
 	}
 
 	private removeMigratedDirectoryProfile(): void {
@@ -156,6 +194,10 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	private global: string | undefined;
 	private project: string | undefined;
 	private directoryProfile: string | undefined;
+
+	read(scope: SettingsScope): string | undefined {
+		return scope === "global" ? this.global : scope === "project" ? this.project : this.directoryProfile;
+	}
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
 		const current = scope === "global" ? this.global : scope === "project" ? this.project : this.directoryProfile;

@@ -601,6 +601,16 @@ function isReasoningSummaryDelimiterOnly(text: string): boolean {
 	return REASONING_SUMMARY_DELIMITER_ONLY.test(text.trim());
 }
 
+function isReasoningSummaryDelimiterPrefix(text: string): boolean {
+	const trimmed = text.trim();
+	return (
+		trimmed.length === 0 ||
+		"<!--".startsWith(trimmed) ||
+		isReasoningSummaryDelimiterOnly(trimmed) ||
+		(trimmed.startsWith("<!--") && /^<!--[\s-]*$/.test(trimmed) && trimmed.length <= 16)
+	);
+}
+
 function cleanReasoningSummaryText(text: string): string {
 	if (isReasoningSummaryDelimiterOnly(text)) return "";
 	return text.replace(REASONING_SUMMARY_EMPTY_HTML_COMMENT, "").trimEnd();
@@ -669,6 +679,8 @@ export async function processResponsesStream<TApi extends Api>(
 	let currentItem: ResponseReasoningItem | ResponseOutputMessage | ResponseFunctionToolCall | null = null;
 	let currentBlock: ThinkingContent | TextContent | (ToolCall & { partialJson?: string }) | null = null;
 	let currentReasoningSummaryPartText = "";
+	let currentReasoningSummaryPartBuffer = "";
+	let currentReasoningSummaryPartEmitted = false;
 	let sawTerminalResponseEvent = false;
 	let committedSuccessfulTerminal = false;
 	let reportedCost: number | undefined;
@@ -929,6 +941,8 @@ export async function processResponsesStream<TApi extends Api>(
 					currentItem = item;
 					currentBlock = { type: "thinking", thinking: "" };
 					currentReasoningSummaryPartText = "";
+					currentReasoningSummaryPartBuffer = "";
+					currentReasoningSummaryPartEmitted = false;
 					output.content.push(currentBlock);
 					if (item.id) reasoningBlocksById.set(item.id, currentBlock);
 					stream.push({ type: "thinking_start", contentIndex: blockIndex(), partial: output });
@@ -958,7 +972,10 @@ export async function processResponsesStream<TApi extends Api>(
 				if (currentItem && currentItem.type === "reasoning") {
 					currentItem.summary = currentItem.summary || [];
 					currentItem.summary.push(event.part);
-					currentReasoningSummaryPartText = event.part.text ?? "";
+					const initialText = event.part.text ?? "";
+					currentReasoningSummaryPartText = initialText;
+					currentReasoningSummaryPartBuffer = initialText;
+					currentReasoningSummaryPartEmitted = false;
 				}
 			} else if (event.type === "response.reasoning_summary_text.delta") {
 				if (currentItem?.type === "reasoning") {
@@ -967,6 +984,19 @@ export async function processResponsesStream<TApi extends Api>(
 					if (lastPart) {
 						lastPart.text += event.delta;
 						currentReasoningSummaryPartText += event.delta;
+						if (currentBlock?.type === "thinking") {
+							if (currentReasoningSummaryPartEmitted) {
+								appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), event.delta);
+							} else {
+								currentReasoningSummaryPartBuffer += event.delta;
+								if (!isReasoningSummaryDelimiterPrefix(currentReasoningSummaryPartBuffer)) {
+									const toEmit = currentReasoningSummaryPartBuffer;
+									currentReasoningSummaryPartBuffer = "";
+									currentReasoningSummaryPartEmitted = true;
+									appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), toEmit);
+								}
+							}
+						}
 					}
 				}
 			} else if (event.type === "response.reasoning_summary_part.done") {
@@ -977,11 +1007,14 @@ export async function processResponsesStream<TApi extends Api>(
 					if (lastPart) {
 						lastPart.text = partText;
 					}
-					if (partText.trim().length > 0) {
-						const delta = `${partText}\n\n`;
-						appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), delta);
+					if (currentReasoningSummaryPartEmitted) {
+						appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), "\n\n");
+					} else if (partText.trim().length > 0 && !isReasoningSummaryDelimiterOnly(partText)) {
+						appendTextOrThinkingDelta(stream, output, currentBlock, blockIndex(), `${partText}\n\n`);
 					}
 					currentReasoningSummaryPartText = "";
+					currentReasoningSummaryPartBuffer = "";
+					currentReasoningSummaryPartEmitted = false;
 				}
 			} else if (event.type === "response.reasoning_text.delta") {
 				if (currentItem?.type === "reasoning" && currentBlock?.type === "thinking") {

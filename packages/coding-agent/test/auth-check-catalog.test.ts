@@ -504,3 +504,65 @@ it("never resolves malformed local OAuth access for direct requests", async () =
 	storage.set(id, { type: "oauth", access: "", refresh: "", expires: 0 });
 	await expect(storage.getApiKey(id)).rejects.toBeInstanceOf(OAuthCredentialUnusableError);
 });
+
+it("refreshes distinct stale catalogs and auth checks in parallel with deterministic output order", async () => {
+	const ids = ["parallel-alpha", "parallel-beta"] as const;
+	for (const id of ids) {
+		registerOAuthProvider(
+			{
+				id,
+				name: id,
+				login: async () => {
+					throw new Error("Unexpected login");
+				},
+				refreshToken: async () => {
+					throw new Error("Unexpected refresh");
+				},
+				getApiKey: (credential) => credential.access,
+				modifyModels: (models) => models,
+				needsCredentialUpdate: () => true,
+			},
+			id,
+		);
+		onTestFinished(() => unregisterOAuthProviders(id));
+	}
+	const makeCredential = () => ({
+		type: "oauth" as const,
+		refresh: "r",
+		access: "a",
+		expires: Date.now() + 3_600_000,
+	});
+	const storage = AuthStorage.inMemory({
+		[ids[0]]: makeCredential(),
+		[ids[1]]: makeCredential(),
+	});
+	let releaseAlpha: (() => void) | undefined;
+	const alphaGate = new Promise<void>((resolve) => {
+		releaseAlpha = resolve;
+	});
+	const started: string[] = [];
+	vi.spyOn(storage, "getOAuthApiKey").mockImplementation(async (provider) => {
+		started.push(provider);
+		if (provider === ids[0]) {
+			await alphaGate;
+			return undefined;
+		}
+		releaseAlpha?.();
+		return undefined;
+	});
+	const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+	const log = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		await refreshStaleModelCatalogs(storage);
+		expect(started).toEqual([ids[0], ids[1]]);
+		expect(warn.mock.calls.map(([msg]) => msg)).toEqual(
+			ids.map((id) => `Could not refresh the ${id} model catalog. Using cached models.`),
+		);
+		const result = await runAuthCheck(["--json"], storage, ModelRegistry.inMemory(storage));
+		const rows = result.providers.filter((row) => (ids as readonly string[]).includes(row.provider));
+		expect(rows.map((row) => row.provider)).toEqual([ids[0], ids[1]]);
+	} finally {
+		warn.mockRestore();
+		log.mockRestore();
+	}
+});

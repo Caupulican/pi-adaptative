@@ -1,7 +1,12 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
-import { AnswerClaimChecker, collectClaimReceipts, judgeClaims } from "../src/core/system-one/claim-delivery.ts";
+import {
+	AnswerClaimChecker,
+	claimReceiptFilter,
+	collectClaimReceipts,
+	judgeClaims,
+} from "../src/core/system-one/claim-delivery.ts";
 import { classifyShellVerificationCommand } from "../src/core/tools/shell-test-command.ts";
 import { WORKER_RECEIPTS_CUSTOM_TYPE, workUnitWindow } from "../src/core/work-units.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
@@ -144,4 +149,45 @@ it("warns on missing check evidence without a paid consultation or correction tu
 	expect(warn).toHaveBeenCalledOnce();
 	const failed = { ...empty, checks: { passed: 0, failed: 1, lastPassed: false } };
 	await expect(checker.resolve(judgeClaims(answers, failed), "The checks pass.", [])).resolves.toContain("failed");
+});
+
+it("pre-filters claim questions already backed by receipts and skips inert Jev calls", async () => {
+	const events = [
+		{
+			kind: "message" as const,
+			message: {
+				role: "assistant" as const,
+				api: "openai-completions" as const,
+				provider: "fixture",
+				model: "fixture",
+				timestamp: 1,
+				usage: createEmptyUsage(),
+				stopReason: "toolUse" as const,
+				content: [{ type: "toolCall" as const, id: "e1", name: "edit", arguments: { path: "a.ts" } }],
+			},
+		},
+		{
+			kind: "message" as const,
+			message: {
+				role: "toolResult" as const,
+				toolCallId: "e1",
+				toolName: "edit",
+				content: [],
+				timestamp: 2,
+				isError: false,
+			},
+		},
+	];
+	expect(claimReceiptFilter(events).omitted).toContain("states_files_changed");
+	const evaluateAnswerClaims = vi.fn(async () => ({}));
+	const checker = new AnswerClaimChecker({ getController: () => ({ evaluateAnswerClaims }), warn: vi.fn() });
+	expect(await checker.answers("Updated a.ts.", undefined, { events })).toBeUndefined();
+	expect(evaluateAnswerClaims).not.toHaveBeenCalled();
+	await checker.answers("Updated a.ts and committed it.", undefined, { events });
+	expect(evaluateAnswerClaims).toHaveBeenCalledWith(
+		"Updated a.ts and committed it.",
+		undefined,
+		["states_files_changed"],
+		undefined,
+	);
 });

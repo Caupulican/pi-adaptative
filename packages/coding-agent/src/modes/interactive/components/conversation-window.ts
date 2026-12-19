@@ -171,6 +171,7 @@ export class ConversationWindow {
 	private readonly selection = new ViewportSelection();
 	private bytes = 0;
 	private cachedRows = 0;
+	private _frameRevision = 0;
 	private frame?: {
 		snapshot: ConversationWindowSnapshot;
 		width: number;
@@ -201,6 +202,10 @@ export class ConversationWindow {
 
 	get pageHeight(): number {
 		return this.height;
+	}
+
+	get frameRevision(): number {
+		return this._frameRevision;
 	}
 
 	/** Disk records may project to zero conversation lines. Stop as soon as the requested area is covered. */
@@ -238,6 +243,7 @@ export class ConversationWindow {
 
 	invalidate(component?: Component): void {
 		this.frame = undefined;
+		this._frameRevision++;
 		if (component) {
 			const cached = this.cache.get(component);
 			this.bytes -= cached?.bytes ?? 0;
@@ -262,6 +268,7 @@ export class ConversationWindow {
 	/** Forgets one container's scroll position and row keys, so a rebuilt transcript starts at its tail. */
 	resetContainerScroll(container: object): void {
 		this.frame = undefined;
+		this._frameRevision++;
 		this.scrollStates.delete(container);
 		for (const component of this.containerEntries.get(container)?.entries ?? []) this.invalidate(component);
 		this.containerEntries.delete(container);
@@ -275,6 +282,7 @@ export class ConversationWindow {
 
 	latest(): void {
 		this.frame = undefined;
+		this._frameRevision++;
 		this.reader.follow();
 		this.clearSelection();
 		this.history?.follow();
@@ -400,6 +408,7 @@ export class ConversationWindow {
 		const snapshot = this.getSnapshot();
 		if (this.selection.frame) {
 			this.visible = this.selection.frame.slice(0, this.height);
+			this._frameRevision++;
 			return this.selection.highlight(this.visible, this.width, this.selectionStyle());
 		}
 		const previous = this.frame;
@@ -464,6 +473,7 @@ export class ConversationWindow {
 			else lines.unshift("");
 		}
 		this.visible = lines;
+		this._frameRevision++;
 		this.frame = { snapshot, width: this.width, height: this.height, revisions: this.frameRevisions };
 		this.frameRevisions = undefined;
 		this.anchorRoot = top && (snapshot.rootOwners?.get(top.component) ?? top.component);
@@ -473,6 +483,7 @@ export class ConversationWindow {
 	scroll(delta: number): void {
 		if (delta === 0) return;
 		this.frame = undefined;
+		this._frameRevision++;
 		this.history?.scrolling(delta);
 		const snapshot = this.getSnapshot();
 		const { entries, indexMap } = snapshot;

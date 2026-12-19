@@ -2,11 +2,13 @@
 set -eu
 
 REPOSITORY="https://github.com/Caupulican/pi-adaptative"
+LATEST_REDIRECT="$REPOSITORY/releases/latest"
 API_LATEST="https://api.github.com/repos/Caupulican/pi-adaptative/releases/latest"
 HOME_DIR=${HOME:-}
 INSTALL_DIR=${PI_INSTALL_DIR:-${XDG_DATA_HOME:-${HOME_DIR}/.local/share}/pi-adaptative}
 BIN_DIR=${PI_BIN_DIR:-${HOME_DIR}/.local/bin}
 VERSION=${PI_VERSION:-}
+FORCE=${PI_INSTALL_FORCE:-0}
 TEST_MODE=${PI_INSTALL_TEST_MODE:-0}
 TEST_BASE=${PI_INSTALL_TEST_BASE_URL:-}
 MARKER_NAME='.pi-adaptative-managed'
@@ -15,6 +17,12 @@ MARKER_CONTENT='pi-adaptative-managed-release-v1'
 fail() {
 	printf '%s\n' "install.sh: $*" >&2
 	exit 1
+}
+
+is_managed_release() {
+	release=$1
+	marker="$release/$MARKER_NAME"
+	[ ! -L "$release" ] && [ -d "$release" ] && [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$MARKER_CONTENT" ]
 }
 
 ensure_managed_release() {
@@ -132,16 +140,46 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
+download_api_latest() {
+	destination=$1
+	if [ "$TEST_MODE" = "1" ]; then
+		download_file "$API_LATEST" "$destination" 60
+		return
+	fi
+	TOKEN=${GITHUB_TOKEN:-${GH_TOKEN:-}}
+	if [ -n "$TOKEN" ]; then
+		curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $TOKEN" -o "$destination" "$API_LATEST"
+	else
+		curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -o "$destination" "$API_LATEST"
+	fi
+}
+
+resolve_latest_via_redirect() {
+	[ "$TEST_MODE" = "1" ] && return 1
+	headers=$(curl -fsS -I --connect-timeout 10 --max-time 60 "$LATEST_REDIRECT" 2>/dev/null) || return 1
+	printf '%s\n' "$headers" | awk '
+		tolower($1) == "location:" {
+			sub(/\r$/, "", $2)
+			print $2
+			exit
+		}
+	' | sed -n 's|.*/releases/tag/\([^/?#]*\)$|\1|p'
+}
+
 if [ -n "$VERSION" ]; then
 	case "$VERSION" in
 		v[0-9]*|[0-9]*) RELEASE_TAG=${VERSION#v}; RELEASE_TAG="v$RELEASE_TAG" ;;
 		*) fail "PI_VERSION must be a release version" ;;
 	esac
 else
-	LATEST_JSON="$STAGE/latest-release.json"
-	download_file "$API_LATEST" "$LATEST_JSON" 60 || fail "could not resolve the latest release"
-	RELEASE_TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"/]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)
-	rm -f "$LATEST_JSON"
+	# Prefer the web redirect (no API rate-limit quota); fall back to the REST API if unavailable.
+	RELEASE_TAG=$(resolve_latest_via_redirect || true)
+	if [ -z "$RELEASE_TAG" ]; then
+		LATEST_JSON="$STAGE/latest-release.json"
+		download_api_latest "$LATEST_JSON" || fail "could not resolve the latest release"
+		RELEASE_TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"/]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)
+		rm -f "$LATEST_JSON"
+	fi
 	[ -n "$RELEASE_TAG" ] || fail "latest release did not contain a tag"
 fi
 
@@ -258,23 +296,54 @@ provision_herdr() {
 
 mkdir -p "$RELEASES"
 NEW_RELEASE="$RELEASES/$RELEASE_TAG"
+REPLACED_BACKUP=""
+INSTALLED_NEW=0
 if [ "$HAD_CURRENT" -eq 1 ] && [ "$OLD_CURRENT" = "$NEW_RELEASE" ] && [ -x "$NEW_RELEASE/pi" ]; then
-	ACTIVE_VERSION=$("$NEW_RELEASE/pi" --version 2>/dev/null) || fail "active pi --version failed"
-	if [ "$ACTIVE_VERSION" != "$EXPECTED_VERSION" ]; then
-		fail "active pi --version '$ACTIVE_VERSION' does not match $EXPECTED_VERSION"
+	if [ "$FORCE" != "1" ]; then
+		ACTIVE_VERSION=$("$NEW_RELEASE/pi" --version 2>/dev/null) || fail "active pi --version failed"
+		if [ "$ACTIVE_VERSION" != "$EXPECTED_VERSION" ]; then
+			fail "active pi --version '$ACTIVE_VERSION' does not match $EXPECTED_VERSION"
+		fi
+		ensure_managed_release "$NEW_RELEASE"
+		printf 'Already installed %s at %s\n' "$STAGED_VERSION" "$NEW_RELEASE"
+		provision_herdr "$ACTIVE_VERSION"
+		printf 'Ensure %s is on PATH to invoke pi.\n' "$BIN_DIR"
+		exit 0
 	fi
 	ensure_managed_release "$NEW_RELEASE"
-	printf 'Already installed %s at %s\n' "$STAGED_VERSION" "$NEW_RELEASE"
-	provision_herdr "$ACTIVE_VERSION"
-	printf 'Ensure %s is on PATH to invoke pi.\n' "$BIN_DIR"
-	exit 0
+	REPLACED_BACKUP="$STAGE/old-release"
+	mv "$NEW_RELEASE" "$REPLACED_BACKUP" || fail "could not stage existing managed release for replacement"
+	create_managed_marker "$EXTRACT/pi"
+	if ! mv "$EXTRACT/pi" "$NEW_RELEASE"; then
+		mv "$REPLACED_BACKUP" "$NEW_RELEASE" 2>/dev/null || true
+		fail "could not install the versioned release tree"
+	fi
+	INSTALLED_NEW=1
+elif [ -e "$NEW_RELEASE" ] || [ -L "$NEW_RELEASE" ]; then
+	if ! is_managed_release "$NEW_RELEASE"; then
+		fail "refusing to replace an unowned existing release: $NEW_RELEASE"
+	fi
+	if [ "$FORCE" = "1" ]; then
+		REPLACED_BACKUP="$STAGE/old-release"
+		mv "$NEW_RELEASE" "$REPLACED_BACKUP" || fail "could not stage existing managed release for replacement"
+		create_managed_marker "$EXTRACT/pi"
+		if ! mv "$EXTRACT/pi" "$NEW_RELEASE"; then
+			mv "$REPLACED_BACKUP" "$NEW_RELEASE" 2>/dev/null || true
+			fail "could not install the versioned release tree"
+		fi
+		INSTALLED_NEW=1
+	else
+		EXISTING_VERSION=$("$NEW_RELEASE/pi" --version 2>/dev/null) || fail "existing managed pi --version failed"
+		if [ "$EXISTING_VERSION" != "$EXPECTED_VERSION" ]; then
+			fail "existing managed pi --version '$EXISTING_VERSION' does not match $EXPECTED_VERSION"
+		fi
+		printf 'Re-activating managed release %s at %s\n' "$EXISTING_VERSION" "$NEW_RELEASE"
+	fi
+else
+	create_managed_marker "$EXTRACT/pi"
+	mv "$EXTRACT/pi" "$NEW_RELEASE" || fail "could not install the versioned release tree"
+	INSTALLED_NEW=1
 fi
-
-if [ -e "$NEW_RELEASE" ] || [ -L "$NEW_RELEASE" ]; then
-	fail "refusing to replace an unowned existing release: $NEW_RELEASE"
-fi
-create_managed_marker "$EXTRACT/pi"
-mv "$EXTRACT/pi" "$NEW_RELEASE" || fail "could not install the versioned release tree"
 
 if [ ! -L "$BIN_DIR/pi" ] && [ ! -e "$BIN_DIR/pi" ]; then
 	ln -s "$CURRENT/pi" "$BIN_DIR/pi" || fail "could not create the pi launcher"
@@ -282,7 +351,15 @@ if [ ! -L "$BIN_DIR/pi" ] && [ ! -e "$BIN_DIR/pi" ]; then
 fi
 
 ln -s "$NEW_RELEASE" "$STAGE/current"
-mv -Tf "$STAGE/current" "$CURRENT" || fail "could not activate the new release"
+if ! mv -Tf "$STAGE/current" "$CURRENT"; then
+	if [ -n "$REPLACED_BACKUP" ]; then
+		rm -rf "$NEW_RELEASE"
+		mv "$REPLACED_BACKUP" "$NEW_RELEASE" 2>/dev/null || true
+	elif [ "$INSTALLED_NEW" -eq 1 ]; then
+		rm -rf "$NEW_RELEASE"
+	fi
+	fail "could not activate the new release"
+fi
 if ! "$BIN_DIR/pi" --version >/dev/null 2>&1; then
 	rm -f "$CURRENT"
 	if [ "$HAD_CURRENT" -eq 1 ]; then
@@ -290,7 +367,12 @@ if ! "$BIN_DIR/pi" --version >/dev/null 2>&1; then
 		mv -Tf "$STAGE/restore-current" "$CURRENT"
 	fi
 	[ "$BIN_CREATED" -eq 0 ] || rm -f "$BIN_DIR/pi"
-	rm -rf "$NEW_RELEASE"
+	if [ -n "$REPLACED_BACKUP" ]; then
+		rm -rf "$NEW_RELEASE"
+		mv "$REPLACED_BACKUP" "$NEW_RELEASE" 2>/dev/null || true
+	elif [ "$INSTALLED_NEW" -eq 1 ]; then
+		rm -rf "$NEW_RELEASE"
+	fi
 	fail "installed pi --version failed; previous release was preserved"
 fi
 

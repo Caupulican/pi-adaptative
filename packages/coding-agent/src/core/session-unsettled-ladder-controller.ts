@@ -143,7 +143,7 @@ export class SessionUnsettledLadderController {
 	 * receipts are pending evidence. Held claims are judged again here, at the end of the turn a worker's terminal
 	 * handoff opens, once none of their workers is in flight.
 	 */
-	async claimCorrection(turnOpening: AgentMessage): Promise<string | undefined> {
+	async claimCorrection(turnOpening: AgentMessage, signal?: AbortSignal): Promise<string | undefined> {
 		const turnMessages = resolveTurnMessages(this.deps.getSessionManager(), turnOpening, this.deps.getMessages());
 		if (turnMessages === undefined) return undefined;
 		const window = this.claimWindow(turnOpening, turnMessages);
@@ -159,7 +159,7 @@ export class SessionUnsettledLadderController {
 			(message) => message.role === "assistant" || message.role === "user" || message.role === "toolResult",
 		);
 		if (reply?.role === "assistant" && reply.stopReason === "stop") {
-			const current = await this.checkAnswerClaims(assistantAnswerText(reply), window, corrections);
+			const current = await this.checkAnswerClaims(assistantAnswerText(reply), window, corrections, signal);
 			if (current) corrections.push(current);
 		}
 		return corrections.length > 0 && sameRequest(window.scope, this.requestScope())
@@ -172,8 +172,12 @@ export class SessionUnsettledLadderController {
 		finalAnswer: string,
 		window: ReturnType<SessionUnsettledLadderController["claimWindow"]>,
 		corrections: string[],
+		signal?: AbortSignal,
 	): Promise<string | undefined> {
-		const answers = await this.answerClaims.answers(finalAnswer, window.scope);
+		const answers = await this.answerClaims.answers(finalAnswer, window.scope, {
+			events: window.events,
+			signal,
+		});
 		if (!answers || !sameRequest(window.scope, this.requestScope())) return undefined;
 		let findings = this.answerClaims.judge(answers, window.messages, window.events);
 		const unbacked = findings.filter((finding) => finding.verdict === "unsupported");
@@ -421,27 +425,32 @@ export class SessionUnsettledLadderController {
 		const owner = this.requestScope();
 		const judge = this.deps.getSystemOneController();
 		const workerItems = this.pendingWorkerItems.splice(0).filter((entry) => sameRequest(entry, owner));
-		let reservedWorkerItems: string[] = [];
-		if (judge) {
-			const decisions = await Promise.all(
-				workerItems.map(async (entry) => {
-					try {
-						const answers = await judge.evaluateReservedDecision(
-							{ question: entry.item, request: entry.request },
-							lease?.signal,
-						);
-						return Object.keys(RESERVED_DECISION_KINDS).some((id) => isDecisivelyTrue(answers[id]))
-							? entry
-							: undefined;
-					} catch (error) {
-						this.deps.emitWarning(
-							`Worker owner-decision routing unavailable; findings remain with the parent: ${error instanceof Error ? error.message : String(error)}`,
-						);
-						return undefined;
-					}
-				}),
-			);
-			reservedWorkerItems = decisions.flatMap((entry) => (entry ? [entry.item] : []));
+		const reservedWorkerItems: string[] = [];
+		if (judge && workerItems.length > 0) {
+			const byRequest = new Map<string, typeof workerItems>();
+			for (const entry of workerItems) {
+				const group = byRequest.get(entry.request) ?? [];
+				group.push(entry);
+				byRequest.set(entry.request, group);
+			}
+			const kindIds = Object.keys(RESERVED_DECISION_KINDS);
+			for (const [request, group] of byRequest) {
+				try {
+					const results = await judge.evaluateReservedDecisions(
+						group.map((entry) => entry.item),
+						request,
+						lease?.signal,
+					);
+					group.forEach((entry, index) => {
+						const answers = results[index] ?? {};
+						if (kindIds.some((id) => isDecisivelyTrue(answers[id]))) reservedWorkerItems.push(entry.item);
+					});
+				} catch (error) {
+					this.deps.emitWarning(
+						`Worker owner-decision routing unavailable; findings remain with the parent: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
 		}
 		if (this.pendingOwnerItems.length === 0 && reservedWorkerItems.length === 0) return;
 		// Whether the owner handed decisions off decides where these items go.

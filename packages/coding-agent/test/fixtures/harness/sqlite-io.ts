@@ -379,7 +379,7 @@ export class VirtualSqlite {
 					second !== null &&
 					authorized.handles.size > 1 &&
 					!connectionPragma &&
-					!["journal_mode", "user_version"].includes(name ?? "") &&
+					!["journal_mode", "user_version", "wal_checkpoint"].includes(name ?? "") &&
 					// RAM has no memory-mapped file. Disabling mmap changes no other handle's behavior.
 					!(name === "mmap_size" && second === "0")
 				) {

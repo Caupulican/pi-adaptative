@@ -46,6 +46,14 @@ const schema = Type.Object(
 			"consult",
 		]),
 		...peerConsultationSchema.properties,
+		waitMs: Type.Optional(
+			Type.Integer({
+				minimum: 0,
+				maximum: 600_000,
+				description:
+					"Optional foreground wait cap in ms. If exceeded, returns status pending while the peer run continues in the background.",
+			}),
+		),
 		review: Type.Optional(peerReviewRequestSchema),
 		resolution: Type.Optional(resolutionSchema),
 		attempt: Type.Optional(
@@ -185,10 +193,10 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 					isError: result.status !== "obligations" && result.status !== "resolved",
 				};
 			}
-			const { action: _action, ...consultation } = input;
+			const { action: _action, waitMs, ...consultation } = input;
 			const result =
 				input.action === "consult"
-					? await controller.consult(consultation, signal)
+					? await controller.consult(consultation, signal, waitMs)
 					: input.action === "recover_result"
 						? input.attempt
 							? await controller.recoverResult(input.attempt.reviewId, input.attempt.reason, signal)
@@ -196,7 +204,7 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 						: input.action === "options"
 							? controller.options()
 							: input.action === "review" && input.review
-								? await controller.review(input.review, signal)
+								? await controller.review(input.review, signal, waitMs)
 								: {
 										status: "unavailable" as const,
 										reason: "review is required; use peer options to discover eligible peers",

@@ -76,6 +76,7 @@ import {
 	applyRetentionDecisionsToBranch,
 	applyRetentionDecisionsToMessages,
 	collectToolCallResultPairs,
+	findLastCompactionBoundary,
 	type RetentionPinContext,
 	resolvePreserveRecentPairs,
 } from "./compaction/evidence-retention-projection.ts";
@@ -420,20 +421,15 @@ export class CompactionController {
 		return this.lastAppliedRetentionAudit;
 	}
 
-	/**
-	 * Plans evidence retention for this compaction run, once, before any branch is prepared.
-	 *
-	 * Deterministic pinning happens first and the planner only ever sees pairs that survived it.
-	 * A planner failure leaves the operation’s decisions unset, so the run compacts exactly as it
-	 * would have without retention: a failure here deletes nothing.
-	 */
+	/** Plans evidence retention over uncompacted pairs; failures keep everything untouched. */
 	private async planEvidenceRetention(operation: CompactionOperation): Promise<void> {
 		operation.assertCurrent();
 		const decisionEngine = this.deps.getRetentionDecisionEngine?.();
 		if (!decisionEngine) return;
 		const pins = this.deps.getRetentionPins?.() ?? {};
 		const rawBranch = this.getRawCompactionBranch();
-		const toolPairs = collectToolCallResultPairs(rawBranch, pins);
+		const boundaryStart = findLastCompactionBoundary(rawBranch);
+		const toolPairs = collectToolCallResultPairs(rawBranch, pins, { startIndex: boundaryStart });
 		if (toolPairs.length === 0) return;
 
 		try {
@@ -452,7 +448,10 @@ export class CompactionController {
 			});
 			operation.assertCurrent();
 			operation.retention = plan.decisions;
-			const projection = applyRetentionDecisionsToBranch(rawBranch, plan.decisions);
+			const projection = applyRetentionDecisionsToBranch(
+				boundaryStart > 0 ? rawBranch.slice(boundaryStart) : rawBranch,
+				plan.decisions,
+			);
 			const audit: AppliedRetentionAudit = {
 				stats: plan.stats,
 				summaryEvent: plan.summaryEvent,
@@ -463,7 +462,6 @@ export class CompactionController {
 			this.lastAppliedRetentionAudit = audit;
 			this.deps.persistRetentionAudit?.(audit);
 		} catch (error) {
-			// Jev or planner failure must delete nothing; the existing compaction continues unchanged.
 			operation.assertCurrent();
 			operation.retention = undefined;
 			this.deps.emit({
@@ -778,11 +776,7 @@ export class CompactionController {
 		return compactableBranch;
 	}
 
-	/**
-	 * The branch the real compaction reads. When this run planned evidence retention, its decisions
-	 * are applied here, so the planner changes what `prepareCompaction` actually sees rather than
-	 * producing an advisory report beside it.
-	 */
+	/** The compaction branch with planned retention decisions applied, when present. */
 	private getCompactionBranch(): ReturnType<SessionManager["getBranch"]> {
 		const branch = this.getRawCompactionBranch();
 		const decisions = this.active?.operation.retention;
@@ -1147,19 +1141,25 @@ export class CompactionController {
 		this.deps.emit({ type: "compaction_start", reason: "manual" });
 		const sessionModel = this.deps.getModel();
 		if (!sessionModel) throw new Error(formatNoModelSelectedMessage());
-		await this.planEvidenceRetention(operation);
-
 		const selectedCompactionModel = this.deps.resolveModel(sessionModel);
 		const selectionReason = this.deps.getSelectionReason() ?? "unknown";
 		const settings = this.deps.getAdaptedSettings();
-		const initialBranch = this.getCompactionBranch();
-		const initialPreparation = this.prepareCompactionWithPackedHostRecords(initialBranch, settings);
-		if (!initialPreparation) {
-			const lastEntry = initialBranch[initialBranch.length - 1];
-			if (lastEntry?.type === "compaction" && isWholePathCompaction(initialBranch, lastEntry))
+		const rawBranch = this.getRawCompactionBranch();
+		const rawPrep = this.prepareCompactionWithPackedHostRecords(rawBranch, settings);
+		if (!rawPrep) {
+			const lastEntry = rawBranch[rawBranch.length - 1];
+			if (lastEntry?.type === "compaction" && isWholePathCompaction(rawBranch, lastEntry))
 				throw new Error("Already compacted");
 			throw new Error("Nothing to compact (session too small)");
 		}
+		await this.planEvidenceRetention(operation);
+		const retainedBranch = operation.retention ? this.getCompactionBranch() : rawBranch;
+		const retainedPrep = operation.retention
+			? this.prepareCompactionWithPackedHostRecords(retainedBranch, settings)
+			: rawPrep;
+		if (!retainedPrep) operation.retention = undefined;
+		const initialBranch = retainedPrep ? retainedBranch : rawBranch;
+		const initialPreparation = retainedPrep ?? rawPrep;
 		operation.generate(initialPreparation);
 
 		// Resolve once for the complete retry ladder. Provider hooks can perform durable flushes and
@@ -1499,6 +1499,7 @@ export class CompactionController {
 		let extensionCancelled = false;
 		let instructions: string | undefined;
 		let instructionsReady = false;
+		let retentionPlanned = false;
 		try {
 			operation.prepare();
 			const scope = this.compactionScope();
@@ -1508,13 +1509,9 @@ export class CompactionController {
 				return decision(false, scope.reason);
 			}
 			if (!model) return skip("no model selected");
-			await this.planEvidenceRetention(operation);
 
 			const contextWindow = model.contextWindow;
 			const margin = Math.max(0, Math.floor(0.01 * contextWindow));
-			// When the caller supplied the exact request total (or recovery makes compaction mandatory),
-			// open the transaction before model/auth resolution. Threshold runs without an admitted total
-			// stay lazy so a changing live measurement cannot create a marker for a later no-op skip.
 			const canPreflight = reason !== "threshold" || options.initialTokens !== undefined;
 			const preflightShouldCompact =
 				reason !== "threshold" ||
@@ -1546,8 +1543,7 @@ export class CompactionController {
 						this.deps.resolveModelAndAuth(modelTier === "session" ? model : auxiliary, model),
 					summarizeAndVerify: async (params, compactModel, auth, branchEntries) => {
 						fromExtension = false;
-						const preparation = this.prepareRetry(branchEntries, settings, params, operation);
-						// One event-driven handoff per compaction run; every retry reuses this bounded value.
+						let preparation = this.prepareRetry(branchEntries, settings, params, operation);
 						if (!instructionsReady) {
 							instructions = await this.buildCompactionInstructions();
 							instructionsReady = true;
@@ -1563,6 +1559,12 @@ export class CompactionController {
 						if (extension.result) {
 							fromExtension = true;
 							return { result: extension.result };
+						}
+						if (!retentionPlanned && !options.forceDeterministic) {
+							retentionPlanned = true;
+							await this.planEvidenceRetention(operation);
+							if (operation.retention?.some((d) => d.disposition !== "keep_exact"))
+								preparation = this.prepareRetry(this.getCompactionBranch(), settings, params, operation);
 						}
 						const result = await this.retrySummary(
 							preparation,
@@ -1864,9 +1866,9 @@ export class CompactionController {
 			{ state: "armed", prepareAt: now + plan.prepareAtMs, valueUsd: plan.valueUsd },
 			settingsKey,
 			this.deps.runtimeAdmission,
-			async (signal) => {
+			async (signal, setStillValid) => {
 				try {
-					return await this.runIdlePreparation(signal, model, settingsKey);
+					return await this.runIdlePreparation(signal, model, settingsKey, setStillValid);
 				} catch (error) {
 					if (!signal.aborted)
 						this.deps.emit({
@@ -1931,16 +1933,12 @@ export class CompactionController {
 		await preparation.done;
 	}
 
-	/**
-	 * Summarize the history on the warm session lane without applying it, and record the result as a
-	 * `compaction_prepared` entry. Evidence-retention planning is skipped: it records an audit and spends a
-	 * System One evaluation, both wasted on a summary that may be discarded; the summary covers the raw
-	 * branch, as a compaction does when that planner is unavailable.
-	 */
+	/** Summarize idle history into `compaction_prepared` without running retention planning. */
 	private async runIdlePreparation(
 		signal: AbortSignal,
 		plannedModel: Model<Api>,
 		settingsKey: string,
+		setStillValid?: (check: () => boolean) => void,
 	): Promise<boolean> {
 		if (signal.aborted || this.closed || (this.isRunning() && this.active?.operation.signal !== signal)) return false;
 		const model = this.deps.getModel();
@@ -1962,9 +1960,9 @@ export class CompactionController {
 		const readLeafId = this.deps.sessionManager.getLeafEntry()?.id;
 		const preparation = this.prepareCompactionWithPackedHostRecords(this.getRawCompactionBranch(), settings);
 		if (!preparation || readLeafId === undefined) return false;
+		setStillValid?.(() => this.leadsFrom(readLeafId));
 		const summarizer = this.deps.resolveModel(model);
 		let auth = await this.deps.resolveModelAndAuth(summarizer, model);
-		// Idle preparation has no retry loop. Keep its raw-stream session fallback here.
 		if (auth.failure && auth.modelTier === "cheap" && this.deps.isRawStream() && !signal.aborted && !this.closed)
 			auth = await this.deps.resolveModelAndAuth(model, model);
 		if (auth.failure) throw new Error(auth.failure);
@@ -1992,10 +1990,9 @@ export class CompactionController {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			if (!message.includes("summary-length-stop") || signal.aborted) throw error;
+			if (!this.leadsFrom(readLeafId)) return false;
 			result = await runIdleCompact(2);
 		}
-		// Record it only on the history it read: the same session, whose branch still leads from the entry
-		// the preparation read up to, with no new conversational entry, request, or compaction since.
 		if (signal.aborted || this.closed || !this.leadsFrom(readLeafId)) return false;
 		assertCurrent();
 		const coveredThroughEntryId = result.coveredThroughEntryId ?? preparation.coveredThroughEntryId ?? readLeafId;
@@ -2029,11 +2026,7 @@ export class CompactionController {
 		return false;
 	}
 
-	/**
-	 * The prepared compaction the next request may still use: the latest `compaction_prepared` entry with
-	 * no request or compaction after it on the branch. Once a request has gone out on the full history the
-	 * summary no longer describes what the lane caches, and a compaction replaced the history it read.
-	 */
+	/** Whether the prepared compaction on this branch still applies to the next request. */
 	private findPreparedCompaction(
 		model: Model<Api>,
 		settingsKey: string,
@@ -2070,10 +2063,8 @@ export class CompactionController {
 	}
 
 	/**
-	 * At the admission gate, with a compaction prepared (or being prepared) while the lane idled: continue
-	 * from it when that is cheaper than resuming on the full history at the real idle gap (its summary is
-	 * already paid for), otherwise resume and let it go. A preparation still in flight is awaited only when
-	 * continuing from it wins; when resuming wins it is aborted.
+	 * At the admission gate, continue from a prepared (or in-flight) compaction when cheaper than
+	 * resuming on full history; otherwise cancel it and resume.
 	 */
 	private async admitPreparedCompaction(
 		model: Model<Api>,
@@ -2115,14 +2106,18 @@ export class CompactionController {
 			this.idle.cancel({ state: "resumed", fresh: false, at: now });
 			return false;
 		}
+		if (!recorded && inFlight?.isStillValid && !inFlight.isStillValid()) {
+			this.idle.cancel();
+			return false;
+		}
 		if (this.closed || this.isRunning()) return false;
-		// Publish occupancy before yielding to preparation or a start listener. Re-read the live branch
-		// instead of applying the result of a promise that may belong to a superseded turn.
 		const decision = await this.trackAutomaticCompaction(
 			"prepared",
 			"threshold",
 			async (operation) => {
 				const available = recorded || (await inFlight?.done);
+				if (!recorded && inFlight && !available)
+					harnessLog.debug("compaction", "in-flight idle preparation resolved unavailable");
 				const prepared =
 					available && !operation.signal.aborted && !this.closed
 						? this.findPreparedCompaction(model, settingsKey)
